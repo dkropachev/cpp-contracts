@@ -41,6 +41,10 @@ pub const DURABLE_KIND: &str = "combined-durable-inventory";
 /// Manifest filename inside a durable inventory directory.
 pub const DURABLE_MANIFEST_FILENAME: &str = "manifest.json";
 
+/// Hard upper bound on decompressed bytes per durable gzip artifact (64 MiB),
+/// preventing unbounded memory exhaustion from malicious gzip bombs.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Git provenance detected for `source_root`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,8 +322,15 @@ impl CombinedDurableInventory {
         let merged = merge_cross_profile_variants(profiles)?;
 
         let mut profile_indices = Vec::with_capacity(profiles.len());
+        let mut seen_safe_dirs = BTreeSet::new();
         for prof in profiles {
             let safe_pid = sanitize_profile_dir_name(&prof.id)?;
+            if !seen_safe_dirs.insert(safe_pid.clone()) {
+                return Err(CppFrontendError::Durable(format!(
+                    "sanitized durable directory collision for profile `{}` (`{safe_pid}`)",
+                    prof.id
+                )));
+            }
             let mut tu_chunks = Vec::with_capacity(prof.translation_units.len());
 
             for tu in &prof.translation_units {
@@ -655,8 +666,15 @@ fn validate_manifest_seal(manifest: &DurableManifest) -> Result<(), CppFrontendE
     Ok(())
 }
 
-fn sanitize_profile_dir_name(profile_id: &str) -> Result<String, CppFrontendError> {
+/// Lossless, injective, collision-free directory name sanitizer for profile IDs.
+///
+/// Rejects empty strings, `.`, `..`, path separators, and NUL bytes; encodes every
+/// byte outside `[A-Za-z0-9-]` losslessly and appends an 8-hex SHA-256 suffix so
+/// distinct profile IDs (e.g. `c++23-dev` vs `cpp23-dev`) can never collide.
+pub fn sanitize_profile_dir_name(profile_id: &str) -> Result<String, CppFrontendError> {
     if profile_id.trim().is_empty()
+        || profile_id == "."
+        || profile_id == ".."
         || profile_id.contains('/')
         || profile_id.contains('\\')
         || profile_id.contains("..")
@@ -666,7 +684,18 @@ fn sanitize_profile_dir_name(profile_id: &str) -> Result<String, CppFrontendErro
             "invalid profile id `{profile_id}` for durable storage"
         )));
     }
-    Ok(profile_id.replace('+', "p"))
+    let mut encoded = String::with_capacity(profile_id.len() + 12);
+    for b in profile_id.as_bytes() {
+        if b.is_ascii_alphanumeric() || *b == b'-' {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("_{b:02x}_"));
+        }
+    }
+    let hash = sha256_bytes(profile_id.as_bytes());
+    encoded.push('-');
+    encoded.push_str(&hash[..8]);
+    Ok(encoded)
 }
 
 fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>, CppFrontendError> {
@@ -683,11 +712,14 @@ fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>, CppFrontendError> {
     })
 }
 
-fn read_verified_gzip(
+/// Decompress a verified gzip artifact with an explicit upper byte bound,
+/// failing closed on SHA-256 mismatch, truncated/corrupt gzip, or bomb overflow.
+pub fn read_verified_gzip_with_limit(
     dir: &Path,
     rel_path: &str,
     expected_compressed_sha: &str,
     expected_uncompressed_sha: Option<&str>,
+    max_decompressed_bytes: u64,
 ) -> Result<Vec<u8>, CppFrontendError> {
     let full = strict_contained_path(dir, rel_path)?;
     let compressed = read_regular_bytes(&full)?;
@@ -697,11 +729,16 @@ fn read_verified_gzip(
             "durable artifact `{rel_path}` compressed SHA-256 mismatch: expected {expected_compressed_sha}, actual {actual_compressed_sha}"
         )));
     }
-    let mut decoder = GzDecoder::new(&compressed[..]);
+    let mut decoder = GzDecoder::new(&compressed[..]).take(max_decompressed_bytes.saturating_add(1));
     let mut uncompressed = Vec::new();
     decoder
         .read_to_end(&mut uncompressed)
         .map_err(|source| CppFrontendError::Io { path: full, source })?;
+    if uncompressed.len() as u64 > max_decompressed_bytes {
+        return Err(CppFrontendError::Durable(format!(
+            "durable gzip artifact `{rel_path}` exceeds maximum decompressed size limit ({max_decompressed_bytes} bytes)"
+        )));
+    }
     if let Some(exp_uncomp) = expected_uncompressed_sha {
         let actual_uncomp = sha256_bytes(&uncompressed);
         if actual_uncomp != exp_uncomp {
@@ -711,6 +748,21 @@ fn read_verified_gzip(
         }
     }
     Ok(uncompressed)
+}
+
+fn read_verified_gzip(
+    dir: &Path,
+    rel_path: &str,
+    expected_compressed_sha: &str,
+    expected_uncompressed_sha: Option<&str>,
+) -> Result<Vec<u8>, CppFrontendError> {
+    read_verified_gzip_with_limit(
+        dir,
+        rel_path,
+        expected_compressed_sha,
+        expected_uncompressed_sha,
+        MAX_DECOMPRESSED_BYTES,
+    )
 }
 
 fn verify_gzip_artifact(

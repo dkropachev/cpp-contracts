@@ -11,13 +11,13 @@ use contracts_frontend_cpp::{
     ProfileInventory, ProfileSpec, ScopeFilter,
 };
 use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, partition_feature_space, DriverConfig, FeatureSpace,
-    PinnedDriver,
+    build_driver_plan, execute_driver_plan, generate_random_nonce, partition_feature_space,
+    DriverConfig, FeatureSpace, PinnedDriver,
 };
 use contracts_schema::{
-    canonical_json_sha256, discover_config, load_config, to_pretty_canonical_json_string,
-    AnnotationStatus, ContractsConfig, ExitCode, ProjectLanguage, ProofStatus, RunManager,
-    SchemaError,
+    canonical_json_sha256, discover_config, load_config, reject_symlink_ancestors,
+    to_pretty_canonical_json_string, AnnotationStatus, ContractsConfig, ExitCode, ProjectLanguage,
+    ProofStatus, RunManager, SchemaError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -231,6 +231,11 @@ pub fn run<W1: Write, W2: Write>(
         root
     };
 
+    if let Err(e) = reject_symlink_ancestors(&repo_root, None) {
+        let _ = writeln!(err, "contracts inventory: invalid repository root: {e}");
+        return ExitCode::ToolOrIntegrityError;
+    }
+
     let language = cfg
         .as_ref()
         .map(|c| c.project.language)
@@ -398,7 +403,7 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
                 return ExitCode::ToolOrIntegrityError;
             }
         };
-        if inv.status == "unsupported" || inv.status == "tool-error" {
+        if inv.status != "inventoried" {
             any_failed = true;
         }
         profile_inventories.push(inv);
@@ -599,25 +604,36 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         }
     };
 
-    let declared_profiles: Vec<String> = cfg
-        .map(|c| c.profiles.keys().cloned().collect())
-        .unwrap_or_else(|| vec!["dev".to_string()]);
-    let selected_profile = args
-        .profile
-        .clone()
-        .unwrap_or_else(|| declared_profiles[0].clone());
-    if !declared_profiles.contains(&selected_profile) {
-        let _ = writeln!(
-            err,
-            "contracts inventory: unknown profile `{selected_profile}` (declared: {declared_profiles:?})"
-        );
-        return ExitCode::ToolOrIntegrityError;
+    // Build full declared profile map: profile_id -> (cargo_profile, features)
+    let mut declared_profiles: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    if let Some(c) = cfg {
+        for (pid, pcfg) in &c.profiles {
+            let cargo_profile = pcfg
+                .cargo_profile
+                .clone()
+                .or_else(|| pcfg.mode.clone())
+                .unwrap_or_else(|| "dev".to_string());
+            declared_profiles.insert(pid.clone(), (cargo_profile, pcfg.features.clone()));
+        }
+    } else {
+        declared_profiles.insert("dev".to_string(), ("dev".to_string(), Vec::new()));
     }
-    let unexamined_profiles: Vec<String> = declared_profiles
-        .iter()
-        .filter(|p| !args.all_profiles && *p != &selected_profile)
-        .cloned()
-        .collect();
+
+    let selected_ids: Vec<String> = if let Some(ref chosen) = args.profile {
+        if !declared_profiles.contains_key(chosen) {
+            let _ = writeln!(
+                err,
+                "contracts inventory: unknown profile `{chosen}` (declared: {:?})",
+                declared_profiles.keys().collect::<Vec<_>>()
+            );
+            return ExitCode::ToolOrIntegrityError;
+        }
+        vec![chosen.clone()]
+    } else if args.all_profiles || declared_profiles.len() == 1 {
+        declared_profiles.keys().cloned().collect()
+    } else {
+        vec![declared_profiles.keys().next().unwrap().clone()]
+    };
 
     let run_mgr = match &cli.output {
         Some(custom_out) => RunManager::create_at(custom_out, repo_root, "contracts inventory"),
@@ -634,42 +650,11 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         }
     };
 
-    let mut extracted_units_count = 0usize;
-    let driver_extraction: Option<Value> = if let Some(ref dpath) = driver_path {
-        let pinned = match PinnedDriver::locate_and_pin(dpath, args.driver_sha256.as_deref()) {
-            Ok(p) => p,
+    let pinned_driver = if let Some(ref dpath) = driver_path {
+        match PinnedDriver::locate_and_pin(dpath, args.driver_sha256.as_deref()) {
+            Ok(p) => Some(p),
             Err(e) => {
                 let _ = writeln!(err, "contracts inventory: {e}");
-                return ExitCode::ToolOrIntegrityError;
-            }
-        };
-        let target_dir = run_mgr.directory().join("driver-target");
-        let extract_out = run_mgr.directory().join("driver-raw.json");
-        let nonce = format!("inv-{}-{}", std::process::id(), space.fingerprint);
-        let dcfg = DriverConfig {
-            manifest_path: manifest_path.clone(),
-            packages: space.packages.clone(),
-            profile: selected_profile.clone(),
-            features: Vec::new(),
-            no_default_features: false,
-            toolchain: None,
-            target_dir,
-            coverage_mode: false,
-        };
-        let plan = match build_driver_plan(&dcfg, pinned, extract_out, nonce) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = writeln!(err, "contracts inventory: {e}");
-                return ExitCode::ToolOrIntegrityError;
-            }
-        };
-        match execute_driver_plan(&plan, &selected_profile) {
-            Ok(report) => {
-                extracted_units_count = report.units.len();
-                serde_json::to_value(&report).ok()
-            }
-            Err(e) => {
-                let _ = writeln!(err, "contracts inventory: rustc_driver failed: {e}");
                 return ExitCode::ToolOrIntegrityError;
             }
         }
@@ -677,16 +662,108 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         None
     };
 
+    let mut total_extracted_units = 0usize;
+    let mut profile_summaries = Vec::with_capacity(declared_profiles.len());
+    let mut profile_artifacts = Vec::with_capacity(declared_profiles.len());
+    let mut unexamined_profiles = Vec::new();
+
+    for (pid, (cargo_profile, features)) in &declared_profiles {
+        if !selected_ids.contains(pid) {
+            unexamined_profiles.push(pid.clone());
+            profile_summaries.push(ProfileSummary {
+                id: pid.clone(),
+                status: "unexamined".to_string(),
+                reason: Some("not selected".to_string()),
+                functions: 0,
+                records: 0,
+                error_diagnostics: 0,
+                unobserved_source_files: Vec::new(),
+            });
+            profile_artifacts.push(json!({
+                "id": pid,
+                "cargo_profile": cargo_profile,
+                "features": features,
+                "status": "unexamined",
+                "reason": "not selected",
+                "driver_extraction": Value::Null,
+            }));
+            continue;
+        }
+
+        let mut units_count = 0usize;
+        let driver_extraction: Option<Value> = if let Some(ref pinned) = pinned_driver {
+            let nonce = match generate_random_nonce() {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = writeln!(err, "contracts inventory: failed to generate nonce: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            let target_dir = run_mgr.directory().join(format!("driver-target-{pid}"));
+            let extract_out = run_mgr.directory().join(format!("driver-raw-{pid}.json"));
+            let dcfg = DriverConfig {
+                manifest_path: manifest_path.clone(),
+                packages: space.packages.clone(),
+                profile: cargo_profile.clone(),
+                features: features.clone(),
+                no_default_features: false,
+                toolchain: None,
+                target_dir,
+                coverage_mode: false,
+            };
+            let plan = match build_driver_plan(&dcfg, pinned.clone(), extract_out, nonce) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "contracts inventory: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            match execute_driver_plan(&plan, cargo_profile) {
+                Ok(report) => {
+                    units_count = report.units.len();
+                    serde_json::to_value(&report).ok()
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts inventory: rustc_driver failed for profile `{pid}`: {e}"
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        } else {
+            None
+        };
+
+        total_extracted_units += units_count;
+        profile_summaries.push(ProfileSummary {
+            id: pid.clone(),
+            status: "inventoried".to_string(),
+            reason: None,
+            functions: units_count,
+            records: 0,
+            error_diagnostics: 0,
+            unobserved_source_files: Vec::new(),
+        });
+        profile_artifacts.push(json!({
+            "id": pid,
+            "cargo_profile": cargo_profile,
+            "features": features,
+            "status": "inventoried",
+            "reason": Value::Null,
+            "driver_extraction": driver_extraction,
+        }));
+    }
+
     let inv_artifact = json!({
         "schema_version": 1,
         "kind": "rust-source-inventory",
-        "profile": selected_profile,
         "annotation_status": AnnotationStatus::Pending,
         "proof_status": ProofStatus::Unproved,
         "feature_space": space,
         "feature_partition": partition,
+        "profiles": profile_artifacts,
         "unexamined_profiles": unexamined_profiles,
-        "driver_extraction": driver_extraction,
     });
     if let Err(e) = run_mgr.add_artifact("inventory.json", &inv_artifact) {
         let _ = writeln!(err, "contracts inventory: failed to seal inventory.json: {e}");
@@ -706,17 +783,9 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         proof_status: ProofStatus::Unproved,
         run_dir: run_mgr.directory().display().to_string(),
         durable_dir: None,
-        total_functions: extracted_units_count,
+        total_functions: total_extracted_units,
         total_records: 0,
-        profiles: vec![ProfileSummary {
-            id: selected_profile,
-            status: "inventoried".to_string(),
-            reason: None,
-            functions: extracted_units_count,
-            records: 0,
-            error_diagnostics: 0,
-            unobserved_source_files: Vec::new(),
-        }],
+        profiles: profile_summaries,
         unexamined_profiles,
         unobserved_source_files: Vec::new(),
     };

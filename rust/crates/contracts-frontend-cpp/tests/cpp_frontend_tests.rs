@@ -2,17 +2,20 @@ use contracts_frontend_cpp::{
     build_virtual_dispatch_contract, compute_unobserved_source_files, extract_dispatch_table,
     extract_intrusive_model, extract_subobject_model, extract_template_receipts,
     extract_unwinding_model, load_compile_commands, merge_cross_profile_variants,
-    prefix_matches_component_boundary, seal_template_receipt, split_shell_command,
-    to_shared_verification_unit, validate_dispatch_contract, validate_intrusive_model,
-    validate_session_receipt, validate_subobject_model, validate_template_receipt,
-    validate_unwinding_model, AnnotationSession, CombinedDurableInventory, Cpp191Bundle,
-    ExceptionSpecKind, ExtractedBase, ExtractedField, ExtractedFunction, ExtractedRecord,
-    FunctionParam, FunctionQualifiers, IncludedFile, IntrusiveLinkMode, LandingPadCleanup,
-    LibClang, ProfileInventory, ProfileSpec, ScopeFilter, SourceLoc, SpecializationKind,
-    TemplateArgument, TuExtractionResult, UnwindingEdgeKind, INITIAL_BACKLOG_FILENAME,
-    SESSION_RECEIPT_FILENAME,
+    prefix_matches_component_boundary, read_verified_gzip_with_limit, sanitize_profile_dir_name,
+    seal_template_receipt, split_shell_command, to_shared_verification_unit,
+    validate_dispatch_contract, validate_intrusive_model, validate_session_receipt,
+    validate_subobject_model, validate_template_receipt, validate_unwinding_model,
+    AnnotationSession, CombinedDurableInventory, Cpp191Bundle, DispatchContract, ExceptionSpecKind,
+    ExtractedBase, ExtractedField, ExtractedFunction, ExtractedRecord, FunctionParam,
+    FunctionQualifiers, IncludedFile, IntrusiveLinkMode, LandingPadCleanup, LibClang,
+    ProfileInventory, ProfileSpec, ScopeFilter, SourceLoc, SpecializationKind, TemplateArgInfo,
+    TemplateArgument, TemplateSpecializationReceipt, TuExtractionResult,
+    UnresolvedDispatchAssumption, UnwindingEdgeKind, UnwindingModel,
+    COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST, INITIAL_BACKLOG_FILENAME, SESSION_RECEIPT_FILENAME,
+    UNCONDITIONAL_NOEXCEPT_EST,
 };
-use contracts_schema::{sha256_bytes, AnnotationStatus, ProofStatus};
+use contracts_schema::{canonical_json_sha256, sha256_bytes, AnnotationStatus, ProofStatus};
 use contracts_sidecar::{scaffold_from_inventory_file, ScaffoldOptions};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -987,5 +990,412 @@ int use_box() {
     assert!(
         broken_inv.functions.is_empty(),
         "failed profile must expose ZERO partial functions"
+    );
+
+    // Finding #10 live control: symlinked in-scope header fails closed during libclang extraction!
+    #[cfg(unix)]
+    {
+        let ext_hdr = root.join("outside_secret.hh");
+        fs::write(&ext_hdr, "namespace demo { int secret() noexcept { return 1; } }\n").unwrap();
+        let sym_hdr = root.join("include/demo/sym_included.hh");
+        symlink(&ext_hdr, &sym_hdr).unwrap();
+        fs::write(
+            root.join("src/uses_sym.cc"),
+            "#include \"demo/sym_included.hh\"\nint run_sym() { return demo::secret(); }\n",
+        )
+        .unwrap();
+        let sym_db_path = root.join("sym_cc.json");
+        fs::write(
+            &sym_db_path,
+            serde_json::to_string(&json!([{
+                "directory": root.to_str().unwrap(),
+                "file": "src/uses_sym.cc",
+                "arguments": ["/usr/local/bin/clang++", "-Iinclude", "-std=c++23", "-c", "src/uses_sym.cc"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let sym_db = load_compile_commands(&sym_db_path, &scope).unwrap();
+        assert!(
+            clang
+                .extract_profile_parallel(&sym_db, &prof_debug, &scope, 1, true)
+                .is_err(),
+            "symlinked in-scope header must fail closed during live libclang extraction"
+        );
+    }
+}
+
+#[test]
+fn review_cycle1_est_serde_unwinding_durable_session_and_compile_commands_hardening() {
+    // Finding #1: EST=7 (Uninstantiated) is NOT unconditional noexcept; EST=9 (NoThrow) IS!
+    assert_eq!(UNCONDITIONAL_NOEXCEPT_EST, &[1, 4, 9]);
+    assert_eq!(COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST, &[5, 6, 7, 8]);
+    assert!(!ExceptionSpecKind::is_unconditional_noexcept(7));
+    assert!(ExceptionSpecKind::is_computed_or_unevaluated(7));
+    assert!(ExceptionSpecKind::is_unconditional_noexcept(9));
+    assert!(!ExceptionSpecKind::is_computed_or_unevaluated(9));
+
+    let fn_est7 = synthetic_function(
+        "est7_tpl",
+        "demo::est7_tpl",
+        "include/demo/tpl.hh",
+        10,
+        "int (int)",
+        7,
+        false,
+    );
+    assert!(!fn_est7.qualifiers.is_unconditional_noexcept());
+    let uw7 = extract_unwinding_model(&fn_est7, true, vec![]).unwrap();
+    assert_eq!(uw7.exception_spec_kind, ExceptionSpecKind::Uninstantiated);
+    assert!(!uw7.is_unconditional_noexcept);
+    assert!(uw7.edges.iter().any(|e| e.kind == UnwindingEdgeKind::Unwind));
+    assert!(!uw7
+        .edges
+        .iter()
+        .any(|e| e.kind == UnwindingEdgeKind::NoexceptTerminate));
+
+    let fn_est9 = synthetic_function(
+        "est9_nothrow",
+        "demo::est9_nothrow",
+        "include/demo/tpl.hh",
+        20,
+        "int (int)",
+        9,
+        false,
+    );
+    assert!(fn_est9.qualifiers.is_unconditional_noexcept());
+    let uw9 = extract_unwinding_model(&fn_est9, true, vec![]).unwrap();
+    assert_eq!(uw9.exception_spec_kind, ExceptionSpecKind::NoThrow);
+    assert!(uw9.is_unconditional_noexcept);
+    assert!(uw9
+        .edges
+        .iter()
+        .any(|e| e.kind == UnwindingEdgeKind::NoexceptTerminate));
+
+    // Finding #8: validate_unwinding_model rejects inconsistent exception_spec_kind or is_unconditional_noexcept vs exception_spec_raw!
+    let mut forged_kind = uw7.clone();
+    forged_kind.exception_spec_kind = ExceptionSpecKind::BasicNoexcept;
+    assert!(validate_unwinding_model(&forged_kind).is_err());
+
+    let mut forged_flag = uw7.clone();
+    forged_flag.is_unconditional_noexcept = true;
+    assert!(validate_unwinding_model(&forged_flag).is_err());
+
+    // Finding #2: Direct serde_json::from_value rejects used_as_axiom=true, discharged_by_safety=true,
+    // tampered DispatchContract, forged UnwindingModel, and tampered TemplateSpecializationReceipt!
+    assert!(
+        serde_json::from_value::<UnresolvedDispatchAssumption>(json!({
+            "description": "open override",
+            "used_as_axiom": true,
+            "discharged_by_safety": false
+        }))
+        .is_err(),
+        "serde must reject used_as_axiom=true"
+    );
+    assert!(
+        serde_json::from_value::<UnresolvedDispatchAssumption>(json!({
+            "description": "open override",
+            "used_as_axiom": false,
+            "discharged_by_safety": true
+        }))
+        .is_err(),
+        "serde must reject discharged_by_safety=true"
+    );
+
+    let owner = SourceLoc {
+        file: "include/demo/task.hh".to_string(),
+        line: 5,
+        column: 1,
+        offset: 20,
+    };
+    let dc = build_virtual_dispatch_contract(
+        format!("clang:{}", sha256_bytes(b"task_run")),
+        "c:@S@task@F@run#".to_string(),
+        owner.clone(),
+        true,
+        false,
+        vec![],
+    )
+    .unwrap();
+    let mut dc_tampered = serde_json::to_value(&dc).unwrap();
+    dc_tampered["noexcept"] = json!(false);
+    assert!(serde_json::from_value::<DispatchContract>(dc_tampered).is_err());
+
+    let mut uw_tampered = serde_json::to_value(&uw7).unwrap();
+    uw_tampered["is_unconditional_noexcept"] = json!(true);
+    assert!(serde_json::from_value::<UnwindingModel>(uw_tampered).is_err());
+
+    let tpl = seal_template_receipt(
+        SpecializationKind::ClassTemplateSpecialization,
+        format!("clang-record:{}", sha256_bytes(b"Box")),
+        "c:@ST>1#T@Box".to_string(),
+        "demo::Box<int>".to_string(),
+        vec![TemplateArgument::Type {
+            index: 0,
+            canonical_type: "int".to_string(),
+        }],
+        owner.clone(),
+        sha256_bytes(b"src"),
+        Some(4),
+        Some(4),
+    )
+    .unwrap();
+    let mut tpl_tampered = serde_json::to_value(&tpl).unwrap();
+    tpl_tampered["qualified_name"] = json!("demo::Box<long>");
+    assert!(serde_json::from_value::<TemplateSpecializationReceipt>(tpl_tampered).is_err());
+
+    // Finding #10: extract_template_receipts fails closed on missing source_digests entry (no filename hash fallback!)
+    let rec_tpl = ExtractedRecord {
+        id: format!("clang-record:{}", sha256_bytes(b"Box")),
+        usr: "c:@S@Box>#I".to_string(),
+        kind: "StructDecl".to_string(),
+        cpp: "demo::Box<int>".to_string(),
+        qualified_name: "demo::Box<int>".to_string(),
+        size_bytes: 4,
+        align_bytes: 4,
+        bases: vec![],
+        fields: vec![],
+        owner: owner.clone(),
+        is_template_specialization: true,
+        primary_template_usr: Some("c:@ST>1#T@Box".to_string()),
+        template_args: vec![TemplateArgInfo {
+            index: 0,
+            kind: "type".to_string(),
+            cpp_type: Some("int".to_string()),
+            integral_value: None,
+        }],
+    };
+    assert!(
+        extract_template_receipts(&[rec_tpl], &[], &BTreeMap::new()).is_err(),
+        "missing source digest must fail closed instead of hashing filename"
+    );
+
+    // Finding #6: Gzip decompression bomb limit + injective profile directory sanitization!
+    assert_ne!(
+        sanitize_profile_dir_name("c++23-dev").unwrap(),
+        sanitize_profile_dir_name("cpp23-dev").unwrap()
+    );
+    assert!(sanitize_profile_dir_name(".").is_err());
+    assert!(sanitize_profile_dir_name("..").is_err());
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let bomb_gz = root.join("bomb.json.gz");
+    {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b'0'; 256 * 1024]).unwrap(); // 256 KiB zeroes -> compresses to < 500 bytes!
+        let compressed = enc.finish().unwrap();
+        let sha = sha256_bytes(&compressed);
+        fs::write(&bomb_gz, &compressed).unwrap();
+        // Limit to 4 KiB -> MUST fail closed on bomb overflow!
+        assert!(
+            read_verified_gzip_with_limit(root, "bomb.json.gz", &sha, None, 4096).is_err(),
+            "gzip bomb exceeding max_decompressed_bytes must fail closed"
+        );
+    }
+
+    // Finding #7 & #12a: compile_commands wrapper shells, -wrapper, symlink_dir/../file, PCH/module flags, --std!
+    fs::create_dir_all(root.join("include/demo")).unwrap();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::write(root.join("src/gate.cc"), "int gate() { return 0; }\n").unwrap();
+    let scope = ScopeFilter::new(root, vec!["include".to_string(), "src".to_string()], vec![]).unwrap();
+
+    for bad_args in [
+        json!(["/bin/sh", "-c", "clang++ -c src/gate.cc"]),
+        json!(["bash", "-c", "clang++ -c src/gate.cc"]),
+        json!(["clang++", "-wrapper", "/usr/bin/env", "-c", "src/gate.cc"]),
+        json!(["clang++", "-fprebuilt-module-path=/tmp", "-c", "src/gate.cc"]),
+        json!(["clang++", "-fimplicit-modules", "-c", "src/gate.cc"]),
+        json!(["clang++", "-fpch-instantiate-templates", "-c", "src/gate.cc"]),
+        json!(["clang++", "-emit-pch", "-c", "src/gate.cc"]),
+        json!(["clang++", "-x", "c++-header-unit", "-c", "src/gate.cc"]),
+        json!(["clang++", "-xpcm", "-c", "src/gate.cc"]),
+        json!([""]),
+    ] {
+        let p = root.join("bad_cc.json");
+        fs::write(
+            &p,
+            serde_json::to_string(&json!([{
+                "directory": root.to_str().unwrap(),
+                "file": "src/gate.cc",
+                "arguments": bad_args
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_compile_commands(&p, &scope).is_err(),
+            "compile_commands must reject {bad_args}"
+        );
+    }
+
+    // Strip `--std=c++20` and `-std c++20` cleanly
+    let std_db = root.join("std_cc.json");
+    fs::write(
+        &std_db,
+        serde_json::to_string(&json!([{
+            "directory": root.to_str().unwrap(),
+            "file": "src/gate.cc",
+            "arguments": ["/usr/local/bin/clang++", "--std=c++20", "-std", "c++17", "-Iinclude", "-c", "src/gate.cc"]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded_std = load_compile_commands(&std_db, &scope).unwrap();
+    assert_eq!(loaded_std.entries[0].cleaned_args, vec!["-Iinclude"]);
+
+    // Symlink before `..` normalization (`src/sym_sub/../gate.cc`) fails closed!
+    #[cfg(unix)]
+    {
+        let sym_sub = root.join("src/sym_sub");
+        symlink(root.join("src/sub"), &sym_sub).unwrap();
+        let sym_db = root.join("sym_dotdot.json");
+        fs::write(
+            &sym_db,
+            serde_json::to_string(&json!([{
+                "directory": root.to_str().unwrap(),
+                "file": "src/sym_sub/../gate.cc",
+                "arguments": ["/usr/local/bin/clang++", "-c", "src/sym_sub/../gate.cc"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_compile_commands(&sym_db, &scope).is_err(),
+            "symlink_dir/../file.cc must fail closed before lexical normalization"
+        );
+    }
+
+    // Finding #5: AnnotationSession bootstrap rejects missing or symlinked repo-relative dep;
+    // validate_session_receipt fails closed when inventory_dir is deleted, initial_annotation_status != pending, or capture_receipts empty!
+    let sroot = root.join("sess_repo");
+    fs::create_dir_all(sroot.join("include/demo")).unwrap();
+    let hdr = sroot.join("include/demo/a.hh");
+    fs::write(&hdr, "int a();\n").unwrap();
+    let hdr_sha = sha256_bytes(b"int a();\n");
+
+    let make_prof = |pid: &str, dep_path: &str, dep_sha: &str| ProfileInventory {
+        id: pid.to_string(),
+        dialect: "c++23".to_string(),
+        mode: "dev".to_string(),
+        status: "inventoried".to_string(),
+        reason: None,
+        translation_units: vec![TuExtractionResult {
+            context_id: "src/a.cc#0000000000000001".to_string(),
+            file: "src/a.cc".to_string(),
+            status: "parsed".to_string(),
+            exclusion_reason: None,
+            arguments: vec![],
+            diagnostics: vec![],
+            dependencies: vec![IncludedFile {
+                path: dep_path.to_string(),
+                sha256: dep_sha.to_string(),
+            }],
+            functions: vec![synthetic_function("a", "demo::a", "include/demo/a.hh", 1, "int ()", 0, false)],
+            records: vec![],
+        }],
+        functions: vec![synthetic_function("a", "demo::a", "include/demo/a.hh", 1, "int ()", 0, false)],
+        records: vec![],
+        unobserved_source_files: vec![],
+        error_diagnostic_count: 0,
+        input_fingerprint: sha256_bytes(pid.as_bytes()),
+    };
+
+    // 5a. Missing repo-relative dep fails closed in bootstrap!
+    let d_missing = sroot.join("build/d_missing");
+    CombinedDurableInventory::write(
+        &d_missing,
+        &sroot,
+        None,
+        &[make_prof("c++23-dev", "include/demo/deleted.hh", &hdr_sha)],
+    )
+    .unwrap();
+    assert!(
+        AnnotationSession::bootstrap(&d_missing, &sroot.join("build/s_missing"), &sroot, &[]).is_err(),
+        "bootstrap must fail closed on missing repo-relative dependency"
+    );
+
+    // 5b. Symlinked repo-relative dep fails closed in bootstrap!
+    #[cfg(unix)]
+    {
+        let sym_dep = sroot.join("include/demo/sym_a.hh");
+        symlink(&hdr, &sym_dep).unwrap();
+        let d_sym = sroot.join("build/d_sym");
+        CombinedDurableInventory::write(
+            &d_sym,
+            &sroot,
+            None,
+            &[make_prof("c++23-dev", "include/demo/sym_a.hh", &hdr_sha)],
+        )
+        .unwrap();
+        assert!(
+            AnnotationSession::bootstrap(&d_sym, &sroot.join("build/s_sym"), &sroot, &[]).is_err(),
+            "bootstrap must fail closed on symlinked repo-relative dependency"
+        );
+        fs::remove_file(&sym_dep).unwrap();
+    }
+
+    // 5c. Deleting durable inventory_dir after seal causes validate_session_receipt to fail closed!
+    let d_ok = sroot.join("build/d_ok");
+    CombinedDurableInventory::write(
+        &d_ok,
+        &sroot,
+        None,
+        &[
+            make_prof("c++23-dev", "include/demo/a.hh", &hdr_sha),
+            make_prof("cpp23-dev", "include/demo/a.hh", &hdr_sha), // also verifies Finding #6 non-collision!
+        ],
+    )
+    .unwrap();
+    let s_ok = sroot.join("build/s_ok");
+    let sess = AnnotationSession::bootstrap(&d_ok, &s_ok, &sroot, &[]).unwrap();
+    let mut receipt = sess.seal().unwrap();
+    validate_session_receipt(&s_ok, Some(&sroot)).unwrap();
+
+    // Tamper receipt: initial_annotation_status = ready (even with recomputed seal) MUST fail closed!
+    receipt.initial_annotation_status = AnnotationStatus::Ready;
+    let re_sealed_payload = json!({
+        "schema_version": receipt.schema_version,
+        "kind": receipt.kind,
+        "state": receipt.state,
+        "source_root": receipt.source_root,
+        "inventory_dir": receipt.inventory_dir,
+        "inventory_manifest_sha256": receipt.inventory_manifest_sha256,
+        "diagnostic_errors": receipt.diagnostic_errors,
+        "unobserved_source_files": receipt.unobserved_source_files,
+        "unexamined_profiles": receipt.unexamined_profiles,
+        "capture_receipts": receipt.capture_receipts,
+        "source_file_digests": receipt.source_file_digests,
+        "sidecar_file_digests": receipt.sidecar_file_digests,
+        "initial_annotation_status": receipt.initial_annotation_status,
+        "proof_status": receipt.proof_status,
+        "initial_backlog_sha256": receipt.initial_backlog_sha256,
+    });
+    receipt.receipt_sha256 = canonical_json_sha256(&re_sealed_payload).unwrap();
+    let s_bad_status = sroot.join("build/s_bad_status");
+    fs::create_dir_all(&s_bad_status).unwrap();
+    fs::copy(
+        s_ok.join(INITIAL_BACKLOG_FILENAME),
+        s_bad_status.join(INITIAL_BACKLOG_FILENAME),
+    )
+    .unwrap();
+    fs::write(
+        s_bad_status.join(SESSION_RECEIPT_FILENAME),
+        serde_json::to_string_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        validate_session_receipt(&s_bad_status, None).is_err(),
+        "initial_annotation_status=ready must be rejected by validate_session_receipt"
+    );
+
+    // Deleting inventory manifest.json causes validate_session_receipt(..., Some(&sroot)) to fail closed!
+    fs::remove_file(d_ok.join("manifest.json")).unwrap();
+    assert!(
+        validate_session_receipt(&s_ok, Some(&sroot)).is_err(),
+        "deleted durable inventory manifest must fail closed in validate_session_receipt"
     );
 }

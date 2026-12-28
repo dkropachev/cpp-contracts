@@ -3,10 +3,10 @@
 //!
 //! Extracts C++ functions, canonical USR/IDs (`clang:<sha256>`), signatures,
 //! return/parameter types, qualifiers (`const`, `static`, `virtual`, `pure_virtual`,
-//! `noexcept` EST `{1, 4, 7}` vs `{5, 6, 9}`), source locations (`owner`),
+//! `noexcept` EST `{1, 4, 9}` vs `{5, 6, 7, 8}`), source locations (`owner`),
 //! macro owners, class/record layouts, and diagnostics in parallel via `rayon`.
 
-use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file};
+use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file, strict_contained_path};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -22,12 +22,13 @@ use crate::compile_commands::{
 use crate::error::CppFrontendError;
 
 /// Unconditional `noexcept` Clang exception specification types (`DynamicNone=1`,
-/// `BasicNoexcept=4`, `Uninstantiated=7`).
-pub const UNCONDITIONAL_NOEXCEPT_EST: &[i32] = &[1, 4, 7];
+/// `BasicNoexcept=4`, `NoThrow=9` per Clang 22.1.8 `CXCursor_ExceptionSpecificationKind`).
+pub const UNCONDITIONAL_NOEXCEPT_EST: &[i32] = &[1, 4, 9];
 
-/// Conditional, computed, unevaluated, or MSVC nothrow exception specification types
-/// (`ComputedNoexcept=5`, `Unevaluated=6`, `NoThrow=9`).
-pub const COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST: &[i32] = &[5, 6, 9];
+/// Conditional, computed, unevaluated, uninstantiated, or unparsed exception
+/// specification types (`ComputedNoexcept=5`, `Unevaluated=6`, `Uninstantiated=7`,
+/// `Unparsed=8`).
+pub const COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST: &[i32] = &[5, 6, 7, 8];
 
 /// Default search paths for `libclang.so` when `LIBCLANG_LIBRARY` is unset.
 pub const DEFAULT_LIBCLANG_CANDIDATES: &[&str] = &[
@@ -136,12 +137,12 @@ pub struct FunctionQualifiers {
 }
 
 impl FunctionQualifiers {
-    /// True iff `exception_specification` is in unconditional noexcept EST `{1, 4, 7}`.
+    /// True iff `exception_specification` is in unconditional noexcept EST `{1, 4, 9}`.
     pub fn is_unconditional_noexcept(&self) -> bool {
         UNCONDITIONAL_NOEXCEPT_EST.contains(&self.exception_specification)
     }
 
-    /// True iff `exception_specification` is in computed/unevaluated/nothrow EST `{5, 6, 9}`.
+    /// True iff `exception_specification` is in computed/unevaluated/uninstantiated/unparsed EST `{5, 6, 7, 8}`.
     pub fn is_computed_or_unevaluated_noexcept(&self) -> bool {
         COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST.contains(&self.exception_specification)
     }
@@ -765,8 +766,8 @@ impl LibClang {
         let diagnostics = self.collect_diagnostics(tu, scope);
         let has_errors = diagnostics.iter().any(|d| d.severity >= 3);
 
-        // 2. Collect included files + parsed buffer SHA-256 digests.
-        let dependencies = self.collect_dependencies(tu, &entry.file, scope);
+        // 2. Collect included files + parsed buffer SHA-256 digests (fail closed on symlinked/unreadable in-scope deps).
+        let dependencies = self.collect_dependencies(tu, &entry.file, scope)?;
         let dep_hashes: BTreeMap<String, String> = dependencies
             .iter()
             .map(|d| (d.path.clone(), d.sha256.clone()))
@@ -1142,7 +1143,7 @@ impl LibClang {
         tu: CXTranslationUnit,
         tu_file: &Path,
         scope: &ScopeFilter,
-    ) -> Vec<IncludedFile> {
+    ) -> Result<Vec<IncludedFile>, CppFrontendError> {
         struct IncCtx<'a> {
             vt: &'a ClangVtable,
             files: BTreeSet<String>,
@@ -1174,10 +1175,25 @@ impl LibClang {
 
         let mut out = BTreeMap::new();
         for raw_path in ctx.files {
-            let c_name = match CString::new(raw_path.as_str()) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
+            let raw_p = Path::new(&raw_path);
+            let rel_in_repo = scope.relative_posix(raw_p);
+            let is_in_scope = rel_in_repo
+                .as_deref()
+                .map(|r| scope.is_rel_in_scope(r))
+                .unwrap_or(false);
+
+            // Fail closed on symlinked in-scope dependencies!
+            if let Some(ref rel) = rel_in_repo {
+                if is_in_scope {
+                    let _ = strict_contained_path(&scope.source_root, rel)?;
+                }
+            }
+
+            let c_name = CString::new(raw_path.as_str()).map_err(|_| {
+                CppFrontendError::Extraction(format!(
+                    "dependency path `{raw_path}` contains NUL byte"
+                ))
+            })?;
             let cx_file = unsafe { (self.vt.clang_getFile)(tu, c_name.as_ptr()) };
             let digest = if !cx_file.is_null() {
                 let mut size: libc::size_t = 0;
@@ -1185,25 +1201,34 @@ impl LibClang {
                 if !buf.is_null() {
                     let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size) };
                     sha256_bytes(slice)
-                } else if let Ok(h) = sha256_file(Path::new(&raw_path)) {
+                } else if is_in_scope {
+                    let contained = strict_contained_path(
+                        &scope.source_root,
+                        rel_in_repo.as_deref().unwrap(),
+                    )?;
+                    sha256_file(&contained)?
+                } else if let Ok(h) = sha256_file(raw_p) {
                     h
                 } else {
                     continue;
                 }
-            } else if let Ok(h) = sha256_file(Path::new(&raw_path)) {
+            } else if is_in_scope {
+                let contained =
+                    strict_contained_path(&scope.source_root, rel_in_repo.as_deref().unwrap())?;
+                sha256_file(&contained)?
+            } else if let Ok(h) = sha256_file(raw_p) {
                 h
             } else {
                 continue;
             };
-            let norm = scope
-                .relative_posix(Path::new(&raw_path))
-                .unwrap_or(raw_path);
+            let norm = rel_in_repo.unwrap_or(raw_path);
             out.insert(norm, digest);
         }
 
-        out.into_iter()
+        Ok(out
+            .into_iter()
             .map(|(path, sha256)| IncludedFile { path, sha256 })
-            .collect()
+            .collect())
     }
 
     fn semantic_contexts(&self, cursor: CXCursor) -> Vec<ContextEntry> {
@@ -1516,10 +1541,12 @@ impl LibClang {
             })
             .unwrap_or_default();
 
-        let source_fingerprint = dep_hashes
-            .get(&owner.file)
-            .cloned()
-            .unwrap_or_else(|| sha256_bytes(owner.file.as_bytes()));
+        let source_fingerprint = dep_hashes.get(&owner.file).cloned().ok_or_else(|| {
+            CppFrontendError::Extraction(format!(
+                "missing parsed buffer SHA-256 digest for in-scope source file `{}` (owner of `{qualified_name}`)",
+                owner.file
+            ))
+        })?;
 
         let template_args = self.extract_template_args(cursor);
         let spec_tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(cursor) };

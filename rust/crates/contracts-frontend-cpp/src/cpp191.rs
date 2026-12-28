@@ -10,7 +10,7 @@
 //!    and non-dangling unlink-on-destroy/move invariants.
 //! 4. `dispatch`: virtual dispatch resolution tables & explicit behavioral contracts
 //!    enforcing `used_as_axiom == false` and `discharged_by_safety == false`.
-//! 5. `unwinding`: `CXCursor_ExceptionSpecificationKind` (`{1,4,7}` vs `{5,6,9}`),
+//! 5. `unwinding`: `CXCursor_ExceptionSpecificationKind` (`{1,4,9}` vs `{5,6,7,8}`),
 //!    reverse-order RAII landingpad cleanups, and `noexcept`/double-exception edges.
 
 use contracts_frontend_rust::{
@@ -18,7 +18,7 @@ use contracts_frontend_rust::{
     SourceLocation, SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
 };
 use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex};
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,8 +51,9 @@ pub enum TemplateArgument {
 }
 
 /// Sealed concrete C++ template specialization receipt (`#191`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization validates all receipt invariants and cryptographic fingerprint fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TemplateSpecializationReceipt {
     pub schema_version: u32,
     pub kind: String,
@@ -66,6 +67,48 @@ pub struct TemplateSpecializationReceipt {
     pub size_bytes: Option<i64>,
     pub align_bytes: Option<i64>,
     pub receipt_fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTemplateSpecializationReceipt {
+    schema_version: u32,
+    kind: String,
+    specialization_kind: SpecializationKind,
+    specialization_id: String,
+    primary_template_usr: String,
+    qualified_name: String,
+    arguments: Vec<TemplateArgument>,
+    owner: SourceLoc,
+    source_sha256: String,
+    size_bytes: Option<i64>,
+    align_bytes: Option<i64>,
+    receipt_fingerprint: String,
+}
+
+impl<'de> Deserialize<'de> for TemplateSpecializationReceipt {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawTemplateSpecializationReceipt::deserialize(deserializer)?;
+        let receipt = Self {
+            schema_version: raw.schema_version,
+            kind: raw.kind,
+            specialization_kind: raw.specialization_kind,
+            specialization_id: raw.specialization_id,
+            primary_template_usr: raw.primary_template_usr,
+            qualified_name: raw.qualified_name,
+            arguments: raw.arguments,
+            owner: raw.owner,
+            source_sha256: raw.source_sha256,
+            size_bytes: raw.size_bytes,
+            align_bytes: raw.align_bytes,
+            receipt_fingerprint: raw.receipt_fingerprint,
+        };
+        validate_template_receipt(&receipt).map_err(de::Error::custom)?;
+        Ok(receipt)
+    }
 }
 
 #[derive(Serialize)]
@@ -148,10 +191,12 @@ pub fn extract_template_receipts(
             continue;
         }
         let arguments = convert_template_args(&rec.template_args)?;
-        let source_sha256 = source_digests
-            .get(&rec.owner.file)
-            .cloned()
-            .unwrap_or_else(|| contracts_schema::sha256_bytes(rec.owner.file.as_bytes()));
+        let source_sha256 = source_digests.get(&rec.owner.file).cloned().ok_or_else(|| {
+            CppFrontendError::Cpp191(format!(
+                "missing source SHA-256 digest for template specialization `{}` owner file `{}`",
+                rec.qualified_name, rec.owner.file
+            ))
+        })?;
         let receipt = seal_template_receipt(
             SpecializationKind::ClassTemplateSpecialization,
             rec.id.clone(),
@@ -663,8 +708,10 @@ pub enum TerminationMode {
 }
 
 /// Explicit unresolved assumption for open override sets or arbitrary callbacks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization strictly rejects `used_as_axiom: true`, `discharged_by_safety: true`,
+/// empty descriptions, and unknown fields fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnresolvedDispatchAssumption {
     pub description: String,
     /// Must strictly be `false` — unresolved assumptions NEVER become silent axioms!
@@ -673,9 +720,47 @@ pub struct UnresolvedDispatchAssumption {
     pub discharged_by_safety: bool,
 }
 
-/// Explicit sealed behavioral contract for virtual or callback dispatch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawUnresolvedDispatchAssumption {
+    description: String,
+    used_as_axiom: bool,
+    discharged_by_safety: bool,
+}
+
+impl<'de> Deserialize<'de> for UnresolvedDispatchAssumption {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawUnresolvedDispatchAssumption::deserialize(deserializer)?;
+        if raw.used_as_axiom {
+            return Err(de::Error::custom(
+                "unresolved dispatch assumption forbids used_as_axiom=true",
+            ));
+        }
+        if raw.discharged_by_safety {
+            return Err(de::Error::custom(
+                "unresolved dispatch assumption forbids discharged_by_safety=true",
+            ));
+        }
+        if raw.description.trim().is_empty() {
+            return Err(de::Error::custom(
+                "unresolved dispatch assumption requires non-empty description",
+            ));
+        }
+        Ok(Self {
+            description: raw.description,
+            used_as_axiom: raw.used_as_axiom,
+            discharged_by_safety: raw.discharged_by_safety,
+        })
+    }
+}
+
+/// Explicit sealed behavioral contract for virtual or callback dispatch.
+///
+/// Deserialization validates all contract invariants and cryptographic fingerprint fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DispatchContract {
     pub schema_version: u32,
     pub kind: DispatchContractKind,
@@ -693,6 +778,56 @@ pub struct DispatchContract {
     pub verified_overrides: Vec<String>,
     pub unresolved_assumptions: Vec<UnresolvedDispatchAssumption>,
     pub fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDispatchContract {
+    schema_version: u32,
+    kind: DispatchContractKind,
+    target_id: String,
+    target_usr: String,
+    owner: SourceLoc,
+    preconditions: Vec<String>,
+    postconditions: Vec<String>,
+    modifies: Vec<String>,
+    noexcept: bool,
+    reentrancy: ReentrancyMode,
+    frame_aliasing: FrameAliasingMode,
+    termination: TerminationMode,
+    override_set_closed: bool,
+    verified_overrides: Vec<String>,
+    unresolved_assumptions: Vec<UnresolvedDispatchAssumption>,
+    fingerprint: String,
+}
+
+impl<'de> Deserialize<'de> for DispatchContract {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawDispatchContract::deserialize(deserializer)?;
+        let contract = Self {
+            schema_version: raw.schema_version,
+            kind: raw.kind,
+            target_id: raw.target_id,
+            target_usr: raw.target_usr,
+            owner: raw.owner,
+            preconditions: raw.preconditions,
+            postconditions: raw.postconditions,
+            modifies: raw.modifies,
+            noexcept: raw.noexcept,
+            reentrancy: raw.reentrancy,
+            frame_aliasing: raw.frame_aliasing,
+            termination: raw.termination,
+            override_set_closed: raw.override_set_closed,
+            verified_overrides: raw.verified_overrides,
+            unresolved_assumptions: raw.unresolved_assumptions,
+            fingerprint: raw.fingerprint,
+        };
+        validate_dispatch_contract(&contract).map_err(de::Error::custom)?;
+        Ok(contract)
+    }
 }
 
 #[derive(Serialize)]
@@ -1047,8 +1182,9 @@ pub struct LandingPadCleanup {
 }
 
 /// Exception-unwinding and RAII landingpad model for a C++ function (`#191`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization validates EST consistency and unwinding edges fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnwindingModel {
     pub function_id: String,
     pub exception_spec_raw: i32,
@@ -1057,6 +1193,38 @@ pub struct UnwindingModel {
     pub body_may_throw: bool,
     pub landingpad_cleanups: Vec<LandingPadCleanup>,
     pub edges: Vec<UnwindingEdge>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUnwindingModel {
+    function_id: String,
+    exception_spec_raw: i32,
+    exception_spec_kind: ExceptionSpecKind,
+    is_unconditional_noexcept: bool,
+    body_may_throw: bool,
+    landingpad_cleanups: Vec<LandingPadCleanup>,
+    edges: Vec<UnwindingEdge>,
+}
+
+impl<'de> Deserialize<'de> for UnwindingModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawUnwindingModel::deserialize(deserializer)?;
+        let model = Self {
+            function_id: raw.function_id,
+            exception_spec_raw: raw.exception_spec_raw,
+            exception_spec_kind: raw.exception_spec_kind,
+            is_unconditional_noexcept: raw.is_unconditional_noexcept,
+            body_may_throw: raw.body_may_throw,
+            landingpad_cleanups: raw.landingpad_cleanups,
+            edges: raw.edges,
+        };
+        validate_unwinding_model(&model).map_err(de::Error::custom)?;
+        Ok(model)
+    }
 }
 
 /// Construct and validate an `UnwindingModel` for a C++ function.
@@ -1146,6 +1314,24 @@ pub fn validate_unwinding_model(model: &UnwindingModel) -> Result<(), CppFronten
         return Err(CppFrontendError::Cpp191(
             "unwinding model requires non-empty function_id".to_string(),
         ));
+    }
+    let expected_kind = ExceptionSpecKind::from_clang_est(model.exception_spec_raw);
+    if model.exception_spec_kind != expected_kind {
+        return Err(CppFrontendError::Cpp191(format!(
+            "unwinding model `{}` exception_spec_kind {:?} disagrees with exception_spec_raw {} (expected {:?})",
+            model.function_id, model.exception_spec_kind, model.exception_spec_raw, expected_kind
+        )));
+    }
+    let expected_unconditional =
+        ExceptionSpecKind::is_unconditional_noexcept(model.exception_spec_raw);
+    if model.is_unconditional_noexcept != expected_unconditional {
+        return Err(CppFrontendError::Cpp191(format!(
+            "unwinding model `{}` is_unconditional_noexcept={} disagrees with exception_spec_raw {} (expected {})",
+            model.function_id,
+            model.is_unconditional_noexcept,
+            model.exception_spec_raw,
+            expected_unconditional
+        )));
     }
     for pair in model.landingpad_cleanups.windows(2) {
         if pair[1].order <= pair[0].order {

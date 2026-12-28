@@ -445,4 +445,209 @@ fn contracts_inventory_live_cpp_durable_and_check_libclang_when_available() {
     let chk_j: Value = serde_json::from_str(&chk_out).unwrap();
     assert_eq!(chk_j["libclang_checked_tus"], 1);
     assert_eq!(chk_j["error_count"], 0);
+
+    // Finding #12c: Selected C++ profile with 0 in-scope parsed TUs fails closed (exit 1, NOT exit 0)!
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("tests/only_test.cc"), "int main() { return 0; }\n").unwrap();
+    let empty_cc = root.join("build/empty_cc.json");
+    fs::write(
+        &empty_cc,
+        serde_json::to_string(&json!([{
+            "directory": root_s,
+            "file": "tests/only_test.cc",
+            "arguments": ["/usr/local/bin/clang++", "-std=c++23", "-c", "tests/only_test.cc"]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let (zero_tu_code, zero_tu_out, _) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "inventory",
+        "--profile",
+        "cpp23-dev",
+        "--compilation-database",
+        empty_cc.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        zero_tu_code,
+        ExitCode::GateFailed,
+        "selected profile with 0 in-scope TUs must fail closed (out={zero_tu_out})"
+    );
+}
+
+#[test]
+fn review_cycle1_cli_rust_all_profiles_and_check_fail_closed_controls() {
+    // Finding #3: Rust `contracts inventory --all-profiles` inventories ALL declared profiles
+    // and reports every profile cleanly with `unexamined_profiles: []`!
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_s = root.to_str().unwrap();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"multi_rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\nfast = []\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn f(x: u32) -> u32 { x }\n").unwrap();
+
+    let (init_code, _, init_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "init",
+        "--lang",
+        "rust",
+        "--build",
+        "cargo",
+        "--name",
+        "multi_rust",
+    ]);
+    assert_eq!(init_code, ExitCode::Pass, "err={init_err}");
+
+    let mut cfg_text = fs::read_to_string(root.join("contracts.toml")).unwrap();
+    cfg_text.push_str(
+        "\n[profiles.rust-release]\nmode = \"release\"\ncargo_profile = \"release\"\nfeatures = [\"fast\"]\n",
+    );
+    fs::write(root.join("contracts.toml"), cfg_text).unwrap();
+
+    let (all_code, all_out, all_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "inventory",
+        "--all-profiles",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(all_code, ExitCode::Pass, "out={all_out}\nerr={all_err}");
+    let all_j: Value = serde_json::from_str(&all_out).unwrap();
+    assert_eq!(all_j["unexamined_profiles"], json!([]));
+    let profs = all_j["profiles"].as_array().unwrap();
+    assert_eq!(profs.len(), 2);
+    assert!(profs.iter().all(|p| p["status"] == "inventoried"));
+
+    // Finding #12c: Symlinked repo_root rejected in `contracts inventory`!
+    #[cfg(unix)]
+    {
+        let sym_root = tmp.path().join("sym_root");
+        symlink(root, &sym_root).unwrap();
+        let (sym_inv, _, _) = run_args(&[
+            "contracts",
+            "--root",
+            sym_root.to_str().unwrap(),
+            "--container",
+            "never",
+            "inventory",
+        ]);
+        assert_eq!(sym_inv, ExitCode::ToolOrIntegrityError);
+    }
+
+    // Finding #9 & #12b: `contracts check` fails closed (exit 2) on:
+    // - non-existent explicit path
+    // - unknown --profile
+    // - missing explicit --compilation-database
+    // - invalid explicit --libclang
+    // - symlinked boundary registry
+    // - broken symlinked adjacent sidecar under --changed-since
+    let tmp_cpp = TempDir::new().unwrap();
+    let croot = tmp_cpp.path();
+    let croot_s = croot.to_str().unwrap();
+    let (ci_code, _, ci_err) = run_args(&[
+        "contracts",
+        "--root",
+        croot_s,
+        "init",
+        "--lang",
+        "cpp",
+        "--build",
+        "cmake",
+        "--name",
+        "check_neg",
+    ]);
+    assert_eq!(ci_code, ExitCode::Pass, "err={ci_err}");
+
+    let (missing_path, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        croot_s,
+        "check",
+        "include/does_not_exist.hh",
+    ]);
+    assert_eq!(missing_path, ExitCode::ToolOrIntegrityError);
+
+    let (bad_profile, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        croot_s,
+        "check",
+        "--profile",
+        "no-such-profile",
+    ]);
+    assert_eq!(bad_profile, ExitCode::ToolOrIntegrityError);
+
+    let (missing_cc, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        croot_s,
+        "check",
+        "--compilation-database",
+        croot.join("missing_cc.json").to_str().unwrap(),
+    ]);
+    assert_eq!(missing_cc, ExitCode::ToolOrIntegrityError);
+
+    let (bad_libclang, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        croot_s,
+        "check",
+        "--libclang",
+        "/nonexistent/libclang.so",
+    ]);
+    assert_eq!(bad_libclang, ExitCode::ToolOrIntegrityError);
+
+    #[cfg(unix)]
+    {
+        // Broken symlinked adjacent sidecar under --changed-since exits 2!
+        fs::create_dir_all(croot.join("include/demo")).unwrap();
+        fs::write(croot.join("include/demo/x.hh"), "int x();\n").unwrap();
+        git_cmd(croot, &["init"]);
+        git_cmd(croot, &["config", "user.email", "t@example.com"]);
+        git_cmd(croot, &["config", "user.name", "T"]);
+        git_cmd(croot, &["add", "."]);
+        git_cmd(croot, &["commit", "-m", "init"]);
+
+        fs::write(croot.join("include/demo/x.hh"), "int x(); // changed\n").unwrap();
+        symlink(
+            croot.join("nonexistent_sidecar_target"),
+            croot.join("include/demo/x.hh.contracts.hpp"),
+        )
+        .unwrap();
+        let (broken_sc, _, _) = run_args(&[
+            "contracts",
+            "--root",
+            croot_s,
+            "check",
+            "--changed-since",
+            "HEAD",
+        ]);
+        assert_eq!(broken_sc, ExitCode::ToolOrIntegrityError);
+        fs::remove_file(croot.join("include/demo/x.hh.contracts.hpp")).unwrap();
+
+        // Symlinked boundaries.toml exits 2 (integrity error, NOT exit 1)!
+        let orig_b = croot.join("contracts/boundaries.toml");
+        let moved_b = croot.join("contracts/real_boundaries.toml");
+        fs::rename(&orig_b, &moved_b).unwrap();
+        symlink(&moved_b, &orig_b).unwrap();
+        let (sym_b, _, _) = run_args(&["contracts", "--root", croot_s, "check"]);
+        assert_eq!(sym_b, ExitCode::ToolOrIntegrityError);
+    }
 }

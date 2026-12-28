@@ -9,11 +9,14 @@
 
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, open_regular_no_symlink, read_regular_to_string,
-    sha256_bytes, sha256_file, AnnotationStatus, ProgressRecord, ProofStatus,
+    reject_symlink_ancestors, sha256_bytes, sha256_file, AnnotationStatus, ProgressRecord,
+    ProofStatus, SchemaError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -86,6 +89,32 @@ pub struct DriverInvocationPlan {
     pub driver: PinnedDriver,
 }
 
+/// Generate a fresh cryptographic random 128-bit hex nonce from OS entropy
+/// (`/dev/urandom` on Unix) so concurrent or container runs never collide.
+pub fn generate_random_nonce() -> Result<String, RustFrontendError> {
+    let mut bytes = [0u8; 16];
+    let mut urandom = File::open("/dev/urandom").map_err(|source| RustFrontendError::Io {
+        path: PathBuf::from("/dev/urandom"),
+        source,
+    })?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|source| RustFrontendError::Io {
+            path: PathBuf::from("/dev/urandom"),
+            source,
+        })?;
+    Ok(hex::encode(bytes))
+}
+
+fn is_safe_cargo_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s.starts_with('-')
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+}
+
 /// Construct the exact Cargo invocation plan without side effects.
 pub fn build_driver_plan(
     config: &DriverConfig,
@@ -98,19 +127,49 @@ pub fn build_driver_plan(
             "DriverConfig.packages must contain at least one package".to_string(),
         ));
     }
-    if config.profile.trim().is_empty() {
-        return Err(RustFrontendError::Driver(
-            "DriverConfig.profile must be non-empty".to_string(),
-        ));
+    for pkg in &config.packages {
+        if !is_safe_cargo_identifier(pkg) {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid Cargo package name {pkg:?} (must be non-empty, must not start with `-`, and must contain no whitespace or control chars)"
+            )));
+        }
+    }
+    if !is_safe_cargo_identifier(&config.profile) {
+        return Err(RustFrontendError::Driver(format!(
+            "invalid Cargo profile name {:?}",
+            config.profile
+        )));
+    }
+    for feat in &config.features {
+        if !is_safe_cargo_identifier(feat) {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid Cargo feature name {feat:?}"
+            )));
+        }
     }
     let nonce = nonce.into();
-    if nonce.trim().is_empty() {
+    if nonce.trim().is_empty() || nonce.contains('\0') {
         return Err(RustFrontendError::Driver(
-            "extraction nonce must be non-empty".to_string(),
+            "extraction nonce must be non-empty and contain no NUL bytes".to_string(),
         ));
     }
-    // Validate manifest_path is a regular non-symlink file.
+    // Validate manifest_path is a regular non-symlink file, and target_dir / output_path
+    // have no symlinked ancestors or symlink targets.
     let _ = open_regular_no_symlink(&config.manifest_path)?;
+    reject_symlink_ancestors(&config.target_dir, None)?;
+    reject_symlink_ancestors(&output_path, None)?;
+    if let Ok(meta) = fs::symlink_metadata(&output_path) {
+        if meta.file_type().is_symlink() {
+            return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                path: output_path,
+            }));
+        }
+        if meta.file_type().is_dir() {
+            return Err(RustFrontendError::Schema(SchemaError::NotRegularFile {
+                path: output_path,
+            }));
+        }
+    }
 
     let mut args = Vec::new();
     if let Some(ref tc) = config.toolchain {
@@ -291,7 +350,15 @@ pub fn parse_driver_output(
     }
 
     let mut units = Vec::with_capacity(raw.functions.len());
+    let mut seen_def_paths = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     for func in raw.functions {
+        if !seen_def_paths.insert(func.def_path.clone()) {
+            return Err(RustFrontendError::Driver(format!(
+                "duplicate extracted Rust function def_path `{}` in driver output",
+                func.def_path
+            )));
+        }
         // Validate progress explicitly before building SharedContract.
         if let Some(ref progress) = func.progress {
             progress.validate().map_err(|e| {
@@ -304,6 +371,11 @@ pub fn parse_driver_output(
 
         let canonical_id_seed = format!("{}::{}::{}", raw.crate_name, func.def_path, profile);
         let id = format!("rustc:{}", sha256_bytes(canonical_id_seed.as_bytes()));
+        if !seen_ids.insert(id.clone()) {
+            return Err(RustFrontendError::Driver(format!(
+                "duplicate extracted Rust unit id `{id}` in driver output"
+            )));
+        }
 
         let begin = SourceLocation {
             file: func.file.clone(),
@@ -386,6 +458,26 @@ pub fn execute_driver_plan(
 ) -> Result<RustExtractionReport, RustFrontendError> {
     // Re-verify pinned driver right before execution to prevent TOCTOU swap.
     let _ = PinnedDriver::locate_and_pin(&plan.driver.path, Some(&plan.driver.sha256))?;
+    reject_symlink_ancestors(&plan.output_path, None)?;
+
+    // Reject symlinks/directories at output_path and remove any stale regular file
+    // so a warm Cargo cache hit that skips RUSTC_WRAPPER can never reuse stale output.
+    if let Ok(meta) = fs::symlink_metadata(&plan.output_path) {
+        if meta.file_type().is_symlink() {
+            return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                path: plan.output_path.clone(),
+            }));
+        }
+        if !meta.file_type().is_file() {
+            return Err(RustFrontendError::Schema(SchemaError::NotRegularFile {
+                path: plan.output_path.clone(),
+            }));
+        }
+        fs::remove_file(&plan.output_path).map_err(|source| RustFrontendError::Io {
+            path: plan.output_path.clone(),
+            source,
+        })?;
+    }
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args);

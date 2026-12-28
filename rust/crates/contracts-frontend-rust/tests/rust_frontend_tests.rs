@@ -436,3 +436,246 @@ fn feature_185_partition_and_equivalence_justification_positive_and_negative() {
     forged.proof_status = ProofStatus::Proved;
     assert!(validate_equivalence_justification(&forged, &space, &evidence, false).is_err());
 }
+
+#[test]
+fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_consistency() {
+    // Finding #2: Direct serde_json::from_value rejects discharged_by_safety=true,
+    // empty conditional premises, MathematicalInteger, and tampered fingerprint!
+    let bad_contract_safety = json!({
+        "annotation_status": "ready",
+        "proof_status": "unproved",
+        "progress": {
+            "outcome": "conditional",
+            "discharged_by_safety": true,
+            "premises": ["fair-scheduler"]
+        }
+    });
+    assert!(
+        serde_json::from_value::<SharedContract>(bad_contract_safety).is_err(),
+        "SharedContract Deserialize must reject discharged_by_safety=true"
+    );
+
+    let bad_contract_empty_prem = json!({
+        "annotation_status": "ready",
+        "proof_status": "unproved",
+        "progress": {
+            "outcome": "conditional",
+            "discharged_by_safety": false,
+            "premises": []
+        }
+    });
+    assert!(
+        serde_json::from_value::<SharedContract>(bad_contract_empty_prem).is_err(),
+        "SharedContract Deserialize must reject empty conditional premises"
+    );
+
+    let unit = sample_valid_unit(SharedLanguage::Rust);
+    let mut unit_bad_fp = serde_json::to_value(&unit).unwrap();
+    unit_bad_fp["qualified_name"] = json!("demo::tampered_on_wire");
+    assert!(
+        serde_json::from_value::<SharedVerificationUnit>(unit_bad_fp).is_err(),
+        "SharedVerificationUnit Deserialize must reject tampered fingerprint"
+    );
+
+    let mut unit_bad_math = serde_json::to_value(&unit).unwrap();
+    unit_bad_math["return_type"] = json!({"kind": "mathematical-integer"});
+    assert!(
+        serde_json::from_value::<SharedVerificationUnit>(unit_bad_math).is_err(),
+        "SharedVerificationUnit Deserialize must reject MathematicalInteger"
+    );
+
+    // Finding #12d: '/' and '%' with OverflowMode::NotApplicable and no guard/abnormal outcome fail closed!
+    let u32_ty = SharedType::integer(32, false, Some("u32".to_string()));
+    let mut unguarded_div = unit.clone();
+    unguarded_div.body = Some(SharedExpr::Binary {
+        operator: "/".to_string(),
+        left: Box::new(SharedExpr::Parameter {
+            name: "a".to_string(),
+            ty: u32_ty.clone(),
+        }),
+        right: Box::new(SharedExpr::Parameter {
+            name: "b".to_string(),
+            ty: u32_ty.clone(),
+        }),
+        ty: u32_ty.clone(),
+        domain: ExprDomain {
+            arithmetic: ArithmeticDomain::Machine,
+            ty: u32_ty.clone(),
+            overflow: OverflowMode::NotApplicable,
+        },
+        requires: vec![],
+        outcomes: vec![OutcomeKind::Normal],
+    });
+    assert!(
+        unguarded_div.clone().seal().is_err(),
+        "unguarded '/' with OverflowMode::NotApplicable must fail closed"
+    );
+    if let Some(SharedExpr::Binary { ref mut requires, .. }) = unguarded_div.body {
+        requires.push("nonzero-divisor".to_string());
+    }
+    unguarded_div
+        .seal()
+        .expect("guarded '/' with nonzero-divisor must pass");
+
+    // Finding #4: Cryptographic random nonces, driver argument validation, symlink rejection, duplicate def_path!
+    let n1 = contracts_frontend_rust::generate_random_nonce().unwrap();
+    let n2 = contracts_frontend_rust::generate_random_nonce().unwrap();
+    assert_eq!(n1.len(), 32);
+    assert_ne!(n1, n2);
+
+    let tmp = TempDir::new().unwrap();
+    let driver_bin = tmp.path().join("driver");
+    fs::write(&driver_bin, b"driver-bytes").unwrap();
+    let pinned = PinnedDriver::locate_and_pin(&driver_bin, None).unwrap();
+    let manifest = tmp.path().join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+
+    // Leading `-` in package name rejected
+    let bad_pkg_cfg = DriverConfig {
+        manifest_path: manifest.clone(),
+        packages: vec!["--all-features".to_string()],
+        profile: "dev".to_string(),
+        features: vec![],
+        no_default_features: false,
+        toolchain: None,
+        target_dir: tmp.path().join("target"),
+        coverage_mode: false,
+    };
+    assert!(build_driver_plan(&bad_pkg_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err());
+
+    // Symlinked target_dir / output_path rejected
+    #[cfg(unix)]
+    {
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir(&real_dir).unwrap();
+        let sym_target = tmp.path().join("sym_target");
+        symlink(&real_dir, &sym_target).unwrap();
+        let sym_cfg = DriverConfig {
+            manifest_path: manifest.clone(),
+            packages: vec!["demo".to_string()],
+            profile: "dev".to_string(),
+            features: vec![],
+            no_default_features: false,
+            toolchain: None,
+            target_dir: sym_target,
+            coverage_mode: false,
+        };
+        assert!(build_driver_plan(&sym_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err());
+
+        let sym_out = tmp.path().join("sym_out.json");
+        symlink(tmp.path().join("other.json"), &sym_out).unwrap();
+        let ok_cfg = DriverConfig {
+            manifest_path: manifest.clone(),
+            packages: vec!["demo".to_string()],
+            profile: "dev".to_string(),
+            features: vec![],
+            no_default_features: false,
+            toolchain: None,
+            target_dir: tmp.path().join("target_ok"),
+            coverage_mode: false,
+        };
+        assert!(build_driver_plan(&ok_cfg, pinned, sym_out, "n").is_err());
+    }
+
+    // Duplicate def_path in parse_driver_output fails closed
+    let src_sha = sha256_bytes(b"pub fn dup() {}");
+    let dup_json = json!({
+        "driver_version": "0.1.0",
+        "crate_name": "demo",
+        "mir_stage": "mir_drops_elaborated_and_const_checked",
+        "nonce": "n1",
+        "functions": [
+            {
+                "def_path": "demo::dup",
+                "file": "src/lib.rs",
+                "line": 1,
+                "source_sha256": src_sha,
+                "return_type": {"kind": "unit"}
+            },
+            {
+                "def_path": "demo::dup",
+                "file": "src/lib.rs",
+                "line": 5,
+                "source_sha256": src_sha,
+                "return_type": {"kind": "unit"}
+            }
+        ]
+    });
+    assert!(parse_driver_output(&dup_json.to_string(), "n1", "dev").is_err());
+
+    // Finding #11: Symlinked Cargo.lock fails closed in FeatureSpace::from_cargo_manifest,
+    // and cross-member feature_only_symbols inconsistencies/omissions fail closed!
+    #[cfg(unix)]
+    {
+        let crate_dir = tmp.path().join("crate_sym");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"sym_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let ext_lock = tmp.path().join("external.lock");
+        fs::write(&ext_lock, "# lock").unwrap();
+        symlink(&ext_lock, crate_dir.join("Cargo.lock")).unwrap();
+        assert!(
+            FeatureSpace::from_cargo_manifest(
+                &crate_dir.join("Cargo.toml"),
+                &[],
+                &[],
+                "x86_64-unknown-linux-gnu"
+            )
+            .is_err(),
+            "symlinked Cargo.lock must fail closed"
+        );
+    }
+
+    let space = build_test_feature_space();
+    let d1 = sha256_bytes(b"art1");
+    let d2 = sha256_bytes(b"art2");
+    let p1 = sha256_bytes(b"proj1");
+    // Member 1 declares driver-core/std -> {"sym_std"}; Member 2 also has std active
+    // via defaults=true, omits feature_only_symbols map AND omits sym_std from exported_symbols -> MUST FAIL!
+    let inconsistent_ev = vec![
+        FeatureMemberEvidence {
+            request: FeatureRequest::canonical(false, vec!["driver-core/std".to_string()]),
+            profile: "release".to_string(),
+            lowered_artifact_digest: d1.clone(),
+            unit_graph_projection_digest: p1.clone(),
+            exported_symbols: BTreeSet::from(["core".to_string(), "sym_std".to_string()]),
+            feature_only_symbols: BTreeMap::from([(
+                "driver-core/std".to_string(),
+                BTreeSet::from(["sym_std".to_string()]),
+            )]),
+        },
+        FeatureMemberEvidence {
+            request: FeatureRequest::canonical(true, vec![]),
+            profile: "release".to_string(),
+            lowered_artifact_digest: d2,
+            unit_graph_projection_digest: p1.clone(),
+            exported_symbols: BTreeSet::from(["core".to_string()]),
+            feature_only_symbols: BTreeMap::new(),
+        },
+    ];
+    assert!(
+        build_equivalence_justification(&space, "release", &inconsistent_ev).is_err(),
+        "missing canonical feature-only symbol on another active member must fail closed"
+    );
+
+    // Inactive axis leaking feature-only symbol must also fail closed!
+    let leaked_ev = vec![
+        inconsistent_ev[0].clone(),
+        FeatureMemberEvidence {
+            request: FeatureRequest::canonical(false, vec![]),
+            profile: "release".to_string(),
+            lowered_artifact_digest: sha256_bytes(b"art3"),
+            unit_graph_projection_digest: p1,
+            exported_symbols: BTreeSet::from(["core".to_string(), "sym_std".to_string()]),
+            feature_only_symbols: BTreeMap::new(),
+        },
+    ];
+    assert!(
+        build_equivalence_justification(&space, "release", &leaked_ev).is_err(),
+        "leaked feature-only symbol on inactive axis must fail closed"
+    );
+}

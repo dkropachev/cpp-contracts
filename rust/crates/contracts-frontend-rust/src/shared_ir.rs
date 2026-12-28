@@ -9,7 +9,7 @@ use contracts_schema::{
     canonical_json_sha256, is_normalized_relpath, is_valid_sha256_hex, AnnotationStatus,
     ProgressRecord, ProofStatus,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -436,6 +436,14 @@ impl SharedExpr {
                             "{label}: arithmetic operator {operator:?} cannot omit overflow semantics"
                         )));
                     }
+                    if matches!(operator.as_str(), "/" | "%")
+                        && !outcomes.iter().any(|o| o.is_abnormal())
+                        && requires.is_empty()
+                    {
+                        return Err(RustFrontendError::SharedIr(format!(
+                            "{label}: division/remainder operator {operator:?} must declare an abnormal outcome or non-empty guard (e.g. nonzero-divisor)"
+                        )));
+                    }
                     if matches!(
                         domain.overflow,
                         OverflowMode::PanicOnOverflow | OverflowMode::Trap | OverflowMode::Undefined
@@ -529,9 +537,8 @@ pub struct SharedParameter {
 ///
 /// Strictly separates `annotation_status` (`pending`/`ready`) from
 /// `proof_status` (`unproved`/`proved`/`conditional`/`violated`/`unsupported`/`tool-error`),
-/// and enforces `progress.discharged_by_safety == false`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// and enforces `progress.discharged_by_safety == false` during deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SharedContract {
     pub annotation_status: AnnotationStatus,
     pub proof_status: ProofStatus,
@@ -547,6 +554,46 @@ pub struct SharedContract {
     pub progress: Option<ProgressRecord>,
     #[serde(default)]
     pub assumptions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSharedContract {
+    annotation_status: AnnotationStatus,
+    proof_status: ProofStatus,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    ensures: Vec<String>,
+    #[serde(default)]
+    modifies: Vec<String>,
+    #[serde(default)]
+    invariants: Vec<String>,
+    #[serde(default)]
+    progress: Option<ProgressRecord>,
+    #[serde(default)]
+    assumptions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for SharedContract {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawSharedContract::deserialize(deserializer)?;
+        let contract = Self {
+            annotation_status: raw.annotation_status,
+            proof_status: raw.proof_status,
+            requires: raw.requires,
+            ensures: raw.ensures,
+            modifies: raw.modifies,
+            invariants: raw.invariants,
+            progress: raw.progress,
+            assumptions: raw.assumptions,
+        };
+        contract.validate("contract").map_err(de::Error::custom)?;
+        Ok(contract)
+    }
 }
 
 impl SharedContract {
@@ -587,8 +634,10 @@ impl SharedContract {
 }
 
 /// Unified cross-language verification unit (`#[serde(deny_unknown_fields)]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization validates all structural, type, domain, status-separation,
+/// progress, and cryptographic `fingerprint` invariants fail-closed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SharedVerificationUnit {
     pub schema_version: u32,
     pub semantics: String,
@@ -607,6 +656,55 @@ pub struct SharedVerificationUnit {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lifetime_extensions: BTreeMap<String, Value>,
     pub fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSharedVerificationUnit {
+    schema_version: u32,
+    semantics: String,
+    language: SharedLanguage,
+    id: String,
+    qualified_name: String,
+    profile: String,
+    source: SourceSpan,
+    source_sha256: String,
+    #[serde(default)]
+    parameters: Vec<SharedParameter>,
+    return_type: SharedType,
+    #[serde(default)]
+    body: Option<SharedExpr>,
+    contract: SharedContract,
+    #[serde(default)]
+    lifetime_extensions: BTreeMap<String, Value>,
+    fingerprint: String,
+}
+
+impl<'de> Deserialize<'de> for SharedVerificationUnit {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawSharedVerificationUnit::deserialize(deserializer)?;
+        let unit = Self {
+            schema_version: raw.schema_version,
+            semantics: raw.semantics,
+            language: raw.language,
+            id: raw.id,
+            qualified_name: raw.qualified_name,
+            profile: raw.profile,
+            source: raw.source,
+            source_sha256: raw.source_sha256,
+            parameters: raw.parameters,
+            return_type: raw.return_type,
+            body: raw.body,
+            contract: raw.contract,
+            lifetime_extensions: raw.lifetime_extensions,
+            fingerprint: raw.fingerprint,
+        };
+        unit.validate().map_err(de::Error::custom)?;
+        Ok(unit)
+    }
 }
 
 #[derive(Serialize)]

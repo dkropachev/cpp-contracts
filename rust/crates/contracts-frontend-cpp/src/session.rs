@@ -20,7 +20,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::durable::{CombinedDurableInventory, DURABLE_MANIFEST_FILENAME};
+use crate::durable::CombinedDurableInventory;
 use crate::error::CppFrontendError;
 
 /// Schema version for `SessionReceipt`.
@@ -204,32 +204,34 @@ impl AnnotationSession {
                 });
             }
 
-            // Stream each TU chunk to snapshot every in-scope dependency file on disk.
+            // Stream each TU chunk to snapshot every repo-relative dependency file on disk.
+            // Skip ONLY external/system absolute paths; propagate symlink, traversal,
+            // missing-file, and non-regular errors fail-closed on every repo-relative path!
             for tu_res in inventory.stream_tu_chunks(&prof.id)? {
                 let tu = tu_res?;
                 if tu.status != "parsed" {
                     continue;
                 }
                 for dep in &tu.dependencies {
-                    if let Ok(full) = strict_contained_path(source_root, &dep.path) {
-                        if full.is_file() {
-                            let disk_sha = sha256_file(&full)?;
-                            if disk_sha != dep.sha256 {
-                                return Err(CppFrontendError::Session(format!(
-                                    "source file `{}` on disk differs from captured TU buffer (captured {}, disk {})",
-                                    dep.path, dep.sha256, disk_sha
-                                )));
-                            }
-                            if let Some(prev) =
-                                source_file_digests.insert(dep.path.clone(), disk_sha.clone())
-                            {
-                                if prev != disk_sha {
-                                    return Err(CppFrontendError::Session(format!(
-                                        "source file `{}` mutated across profiles during session bootstrap",
-                                        dep.path
-                                    )));
-                                }
-                            }
+                    if Path::new(&dep.path).is_absolute() {
+                        continue;
+                    }
+                    let full = strict_contained_path(source_root, &dep.path)?;
+                    let disk_sha = sha256_file(&full)?;
+                    if disk_sha != dep.sha256 {
+                        return Err(CppFrontendError::Session(format!(
+                            "source file `{}` on disk differs from captured TU buffer (captured {}, disk {})",
+                            dep.path, dep.sha256, disk_sha
+                        )));
+                    }
+                    if let Some(prev) =
+                        source_file_digests.insert(dep.path.clone(), disk_sha.clone())
+                    {
+                        if prev != disk_sha {
+                            return Err(CppFrontendError::Session(format!(
+                                "source file `{}` mutated across profiles during session bootstrap",
+                                dep.path
+                            )));
                         }
                     }
                 }
@@ -441,6 +443,17 @@ pub fn validate_session_receipt(
             receipt.proof_status
         )));
     }
+    if receipt.initial_annotation_status != AnnotationStatus::Pending {
+        return Err(CppFrontendError::Session(format!(
+            "session receipt must have initial_annotation_status=pending (got {})",
+            receipt.initial_annotation_status
+        )));
+    }
+    if receipt.capture_receipts.is_empty() {
+        return Err(CppFrontendError::Session(
+            "sealed session receipt must bind at least one capture receipt".to_string(),
+        ));
+    }
     if !is_valid_sha256_hex(&receipt.inventory_manifest_sha256)
         || !is_valid_sha256_hex(&receipt.receipt_sha256)
     {
@@ -505,15 +518,13 @@ pub fn validate_session_receipt(
             }
         }
         let inv_dir = Path::new(&receipt.inventory_dir);
-        if inv_dir.join(DURABLE_MANIFEST_FILENAME).exists() {
-            let inv = CombinedDurableInventory::open(inv_dir)?;
-            if inv.manifest().manifest_sha256 != receipt.inventory_manifest_sha256 {
-                return Err(CppFrontendError::Session(
-                    "durable inventory manifest changed after session seal".to_string(),
-                ));
-            }
-            inv.verify_integrity()?;
+        let inv = CombinedDurableInventory::open(inv_dir)?;
+        if inv.manifest().manifest_sha256 != receipt.inventory_manifest_sha256 {
+            return Err(CppFrontendError::Session(
+                "durable inventory manifest changed after session seal".to_string(),
+            ));
         }
+        inv.verify_integrity()?;
     }
 
     Ok(receipt)

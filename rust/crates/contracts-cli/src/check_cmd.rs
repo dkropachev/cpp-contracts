@@ -11,7 +11,7 @@
 //! 7. Emits compiler-style diagnostics (`human`), `json`, `markdown`, or SARIF v2.1.0 (`sarif`)
 //!    with deterministic exit codes (`0` pass, `1` gate failed, `2` tool/integrity error).
 
-use contracts_boundaries::{load_registry, BoundaryRegistry};
+use contracts_boundaries::{load_registry, BoundaryError, BoundaryRegistry};
 use contracts_frontend_cpp::{load_compile_commands, LibClang, ProfileSpec, ScopeFilter};
 use contracts_schema::{
     discover_config, load_config, reject_symlink_ancestors, to_pretty_canonical_json_string,
@@ -105,11 +105,20 @@ fn resolve_changed_since_files(
             }
             if meta.file_type().is_file() {
                 resolved.insert(full.clone());
-                // If a source file changed, also include its adjacent `.contracts.hpp` sidecar if present.
+                // If a source file changed, also inspect its adjacent `.contracts.hpp` sidecar
+                // via symlink_metadata so broken or live symlinked sidecars fail closed!
                 if !rel.ends_with(".contracts.hpp") {
                     let sidecar = repo_root.join(format!("{rel}.contracts.hpp"));
-                    if sidecar.is_file() {
-                        resolved.insert(sidecar);
+                    if let Ok(sc_meta) = std::fs::symlink_metadata(&sidecar) {
+                        if sc_meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "adjacent sidecar `{}` is a symlink (rejected fail-closed)",
+                                sidecar.display()
+                            ));
+                        }
+                        if sc_meta.file_type().is_file() {
+                            resolved.insert(sidecar);
+                        }
                     }
                 }
             }
@@ -118,20 +127,35 @@ fn resolve_changed_since_files(
     Ok(resolved.into_iter().collect())
 }
 
+enum BoundaryLoadOutcome {
+    None,
+    Loaded(Box<BoundaryRegistry>),
+    PolicyFailure(String),
+    IntegrityFailure(String),
+}
+
 fn load_optional_boundaries(
     cfg: Option<&ContractsConfig>,
     repo_root: &Path,
-) -> Result<Option<BoundaryRegistry>, String> {
+) -> BoundaryLoadOutcome {
+    let try_load = |path: &Path| -> BoundaryLoadOutcome {
+        match load_registry(path, repo_root, true) {
+            Ok((reg, _)) => BoundaryLoadOutcome::Loaded(Box::new(reg)),
+            Err(BoundaryError::Schema(se)) => BoundaryLoadOutcome::IntegrityFailure(format!(
+                "boundary registry `{}` integrity error: {se}",
+                path.display()
+            )),
+            Err(e) => BoundaryLoadOutcome::PolicyFailure(format!(
+                "boundary registry `{}` validation failed: {e}",
+                path.display()
+            )),
+        }
+    };
+
     if let Some(c) = cfg {
         let path = repo_root.join(&c.boundaries.registry);
         if std::fs::symlink_metadata(&path).is_ok() {
-            let (reg, _) = load_registry(&path, repo_root, true).map_err(|e| {
-                format!(
-                    "boundary registry `{}` validation failed: {e}",
-                    path.display()
-                )
-            })?;
-            return Ok(Some(reg));
+            return try_load(&path);
         }
     }
     for rel in [
@@ -140,12 +164,10 @@ fn load_optional_boundaries(
     ] {
         let cand = repo_root.join(rel);
         if std::fs::symlink_metadata(&cand).is_ok() {
-            let (reg, _) = load_registry(&cand, repo_root, true)
-                .map_err(|e| format!("boundary registry `{}` validation failed: {e}", cand.display()))?;
-            return Ok(Some(reg));
+            return try_load(&cand);
         }
     }
-    Ok(None)
+    BoundaryLoadOutcome::None
 }
 
 fn is_cpp_source_file(path: &Path) -> bool {
@@ -233,8 +255,51 @@ pub fn run<W1: Write, W2: Write>(
                 .collect()
         });
 
-    // 1. Resolve target paths (combining explicit PATHS and --changed-since).
-    let mut target_paths = args.paths.clone();
+    // Fail closed if an explicit --profile is not declared in contracts.toml.
+    if let (Some(ref chosen), Some(ref c)) = (&args.profile, &cfg) {
+        if !c.profiles.contains_key(chosen) {
+            let _ = writeln!(
+                err,
+                "contracts check: unknown profile `{chosen}` (declared: {:?})",
+                c.profiles.keys().collect::<Vec<_>>()
+            );
+            return ExitCode::ToolOrIntegrityError;
+        }
+    }
+
+    // 1. Validate explicit PATHS fail-closed (must exist and never be symlinks),
+    // then combine with --changed-since if provided.
+    let mut target_paths = Vec::with_capacity(args.paths.len());
+    for p in &args.paths {
+        let full = if p.is_absolute() {
+            p.clone()
+        } else {
+            repo_root.join(p)
+        };
+        if let Err(e) = reject_symlink_ancestors(&full, None) {
+            let _ = writeln!(err, "contracts check: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: target path `{}` is a symlink (rejected fail-closed)",
+                    full.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+            Ok(_) => target_paths.push(full),
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: explicit target path `{}` does not exist or is inaccessible: {e}",
+                    full.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
     if let Some(ref git_ref) = args.changed_since {
         match resolve_changed_since_files(&repo_root, git_ref) {
             Ok(changed) => target_paths.extend(changed),
@@ -250,12 +315,16 @@ pub fn run<W1: Write, W2: Write>(
 
     // 2. Validate boundary registry if configured or present.
     let boundary_registry = match load_optional_boundaries(cfg.as_ref(), &repo_root) {
-        Ok(Some(reg)) => {
+        BoundaryLoadOutcome::Loaded(reg) => {
             boundaries_checked = true;
-            Some(reg)
+            Some(*reg)
         }
-        Ok(None) => None,
-        Err(msg) => {
+        BoundaryLoadOutcome::None => None,
+        BoundaryLoadOutcome::IntegrityFailure(msg) => {
+            let _ = writeln!(err, "contracts check: {msg}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        BoundaryLoadOutcome::PolicyFailure(msg) => {
             diagnostics.push(CheckDiagnostic {
                 severity: "error".to_string(),
                 rule_id: "boundaries/registry-invalid".to_string(),
@@ -417,8 +486,20 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
-    // 5. Optional live libclang parse check when compilation database + libclang.so are available.
+    // 5. Live libclang parse check:
+    // - Explicit `--compilation-database` or `--libclang` MUST succeed fail-closed (exit 2 if missing/invalid).
+    // - Otherwise, run automatically when both configured compile_commands and host libclang.so exist.
     let mut libclang_checked_tus = 0usize;
+    let explicit_cc = args.compilation_database.is_some();
+    let explicit_libclang = args.libclang.is_some();
+
+    if explicit_libclang {
+        if let Err(e) = LibClang::load(args.libclang.as_deref()) {
+            let _ = writeln!(err, "contracts check: failed to load explicit --libclang: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    }
+
     let cc_candidate = args.compilation_database.clone().or_else(|| {
         cfg.as_ref().and_then(|c| {
             let prof = args
@@ -431,113 +512,145 @@ pub fn run<W1: Write, W2: Write>(
     });
 
     if let Some(ref db_path) = cc_candidate {
-        if db_path.is_file() && LibClang::find_library_path(args.libclang.as_deref()).is_some() {
-            match LibClang::load(args.libclang.as_deref()) {
-                Ok(clang) => {
-                    let scope = ScopeFilter::new(&repo_root, source_roots, exclude_prefixes);
-                    if let Ok(scope) = scope {
-                        match load_compile_commands(db_path, &scope) {
-                            Ok(db) => {
-                                let profile_id = args
-                                    .profile
-                                    .clone()
-                                    .or_else(|| {
-                                        cfg.as_ref()
-                                            .and_then(|c| c.profiles.keys().next().cloned())
-                                    })
-                                    .unwrap_or_else(|| "c++23-dev".to_string());
-                                let (dialect, mode) = cfg
-                                    .as_ref()
-                                    .and_then(|c| c.profiles.get(&profile_id))
-                                    .map(|p| {
-                                        (
-                                            p.std.clone().unwrap_or_else(|| "c++23".to_string()),
-                                            p.mode.clone().unwrap_or_else(|| "dev".to_string()),
-                                        )
-                                    })
-                                    .unwrap_or_else(|| ("c++23".to_string(), "dev".to_string()));
-                                let spec = ProfileSpec::new(
-                                    profile_id,
-                                    dialect,
-                                    mode.clone(),
-                                    ProfileSpec::default_mode_flags(&mode),
-                                );
+        let db_present = match std::fs::symlink_metadata(db_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: compilation database `{}` is a symlink (rejected fail-closed)",
+                    db_path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+            Ok(meta) if meta.file_type().is_file() => true,
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: compilation database `{}` is not a regular file",
+                    db_path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+            Err(_) if explicit_cc => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: explicit --compilation-database `{}` does not exist",
+                    db_path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+            Err(_) => false,
+        };
 
-                                let filter_set: BTreeSet<PathBuf> = target_paths
-                                    .iter()
-                                    .map(|p| {
-                                        let abs = if p.is_absolute() {
-                                            p.clone()
-                                        } else {
-                                            repo_root.join(p)
-                                        };
-                                        std::fs::canonicalize(&abs).unwrap_or(abs)
-                                    })
-                                    .collect();
+        let should_run_libclang = db_present
+            && (explicit_cc
+                || explicit_libclang
+                || LibClang::find_library_path(args.libclang.as_deref()).is_some());
 
-                                for entry in db.selected_entries(true) {
-                                    if !filter_set.is_empty() {
-                                        let entry_canon = std::fs::canonicalize(&entry.file)
-                                            .unwrap_or_else(|_| entry.file.clone());
-                                        if !filter_set.contains(&entry_canon) {
-                                            continue;
-                                        }
-                                    }
-                                    match clang.extract_translation_unit(entry, &spec, &scope) {
-                                        Ok(tu) => {
-                                            libclang_checked_tus += 1;
-                                            for diag in tu.diagnostics {
-                                                if diag.severity >= 3 {
-                                                    let (file, line, col) = diag
-                                                        .location
-                                                        .map(|l| {
-                                                            (l.file, l.line as usize, l.column as usize)
-                                                        })
-                                                        .unwrap_or_else(|| (tu.file.clone(), 1, 1));
-                                                    diagnostics.push(CheckDiagnostic {
-                                                        severity: "error".to_string(),
-                                                        rule_id: "libclang/parse-diagnostic"
-                                                            .to_string(),
-                                                        file,
-                                                        line,
-                                                        column: col,
-                                                        message: diag.message,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            diagnostics.push(CheckDiagnostic {
-                                                severity: "error".to_string(),
-                                                rule_id: "libclang/parse-error".to_string(),
-                                                file: entry
-                                                    .rel_path
-                                                    .clone()
-                                                    .unwrap_or_else(|| {
-                                                        entry.file.display().to_string()
-                                                    }),
-                                                line: 1,
-                                                column: 1,
-                                                message: e.to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                let _ = writeln!(
-                                    err,
-                                    "contracts check: invalid compile_commands `{}`: {e}",
-                                    db_path.display()
-                                );
-                                return ExitCode::ToolOrIntegrityError;
-                            }
-                        }
-                    }
-                }
+        if should_run_libclang {
+            let clang = match LibClang::load(args.libclang.as_deref()) {
+                Ok(c) => c,
                 Err(e) => {
                     let _ = writeln!(err, "contracts check: failed to load libclang: {e}");
                     return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            let scope = match ScopeFilter::new(&repo_root, source_roots, exclude_prefixes) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(err, "contracts check: invalid source scope: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            let db = match load_compile_commands(db_path, &scope) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts check: invalid compile_commands `{}`: {e}",
+                        db_path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+
+            let profile_id = args
+                .profile
+                .clone()
+                .or_else(|| {
+                    cfg.as_ref()
+                        .and_then(|c| c.profiles.keys().next().cloned())
+                })
+                .unwrap_or_else(|| "c++23-dev".to_string());
+            let (dialect, mode) = cfg
+                .as_ref()
+                .and_then(|c| c.profiles.get(&profile_id))
+                .map(|p| {
+                    (
+                        p.std.clone().unwrap_or_else(|| "c++23".to_string()),
+                        p.mode.clone().unwrap_or_else(|| "dev".to_string()),
+                    )
+                })
+                .unwrap_or_else(|| ("c++23".to_string(), "dev".to_string()));
+            let spec = ProfileSpec::new(
+                profile_id,
+                dialect,
+                mode.clone(),
+                ProfileSpec::default_mode_flags(&mode),
+            );
+
+            let filter_set: BTreeSet<PathBuf> = target_paths
+                .iter()
+                .map(|p| {
+                    let abs = if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        repo_root.join(p)
+                    };
+                    std::fs::canonicalize(&abs).unwrap_or(abs)
+                })
+                .collect();
+
+            for entry in db.selected_entries(true) {
+                if !filter_set.is_empty() {
+                    let entry_canon = std::fs::canonicalize(&entry.file)
+                        .unwrap_or_else(|_| entry.file.clone());
+                    if !filter_set.contains(&entry_canon) {
+                        continue;
+                    }
+                }
+                match clang.extract_translation_unit(entry, &spec, &scope) {
+                    Ok(tu) => {
+                        libclang_checked_tus += 1;
+                        for diag in tu.diagnostics {
+                            if diag.severity >= 3 {
+                                let (file, line, col) = diag
+                                    .location
+                                    .map(|l| (l.file, l.line as usize, l.column as usize))
+                                    .unwrap_or_else(|| (tu.file.clone(), 1, 1));
+                                diagnostics.push(CheckDiagnostic {
+                                    severity: "error".to_string(),
+                                    rule_id: "libclang/parse-diagnostic".to_string(),
+                                    file,
+                                    line,
+                                    column: col,
+                                    message: diag.message,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics.push(CheckDiagnostic {
+                            severity: "error".to_string(),
+                            rule_id: "libclang/parse-error".to_string(),
+                            file: entry
+                                .rel_path
+                                .clone()
+                                .unwrap_or_else(|| entry.file.display().to_string()),
+                            line: 1,
+                            column: 1,
+                            message: e.to_string(),
+                        });
+                    }
                 }
             }
         }

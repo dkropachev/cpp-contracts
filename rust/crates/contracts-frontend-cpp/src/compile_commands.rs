@@ -38,8 +38,24 @@ pub const CPP_SOURCE_EXTENSIONS: &[&str] = &["hh", "hpp", "h", "hxx", "cc", "cpp
 /// Header extensions used to recognize header-check probes.
 pub const CPP_HEADER_EXTENSIONS: &[&str] = &["hh", "hpp", "h", "hxx"];
 
-/// Compiler wrapper binaries forbidden in an expanded compilation database.
-const FORBIDDEN_WRAPPERS: &[&str] = &["ccache", "sccache", "env", "distcc"];
+/// Compiler wrapper and shell binaries forbidden in an expanded compilation database.
+const FORBIDDEN_WRAPPERS: &[&str] = &[
+    "ccache",
+    "sccache",
+    "env",
+    "distcc",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "icecc",
+    "gomacc",
+    "nix-shell",
+    "time",
+    "nice",
+    "timeout",
+    "stdbuf",
+];
 
 /// Raw JSON entry in a CMake/Clang `compile_commands.json` file.
 #[derive(Debug, Clone, Deserialize)]
@@ -408,6 +424,11 @@ pub fn load_compile_commands(
 
     let mut entries = Vec::with_capacity(raw_entries.len());
     for (idx, raw) in raw_entries.into_iter().enumerate() {
+        if raw.directory.trim().is_empty() || raw.file.trim().is_empty() {
+            return Err(CppFrontendError::CompileDatabase(format!(
+                "entry[{idx}] has empty directory or file"
+            )));
+        }
         if raw.directory.contains('\0') || raw.file.contains('\0') {
             return Err(CppFrontendError::CompileDatabase(format!(
                 "entry[{idx}] contains NUL byte in directory or file"
@@ -423,9 +444,9 @@ pub fn load_compile_commands(
                 )));
             }
         };
-        if raw_args.is_empty() {
+        if raw_args.is_empty() || raw_args[0].trim().is_empty() {
             return Err(CppFrontendError::CompileDatabase(format!(
-                "entry[{idx}] has empty compiler arguments"
+                "entry[{idx}] has empty compiler executable or arguments"
             )));
         }
         if raw_args.iter().any(|a| a.contains('\0')) {
@@ -438,27 +459,21 @@ pub fn load_compile_commands(
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if FORBIDDEN_WRAPPERS.contains(&compiler_name.as_str()) {
+        if compiler_name.is_empty() || FORBIDDEN_WRAPPERS.contains(&compiler_name.as_str()) {
             return Err(CppFrontendError::CompileDatabase(format!(
-                "entry[{idx}] uses forbidden compiler wrapper `{compiler_name}`; supply an unwrapped compiler command"
+                "entry[{idx}] uses forbidden compiler wrapper or shell `{compiler_name}`; supply an unwrapped compiler command"
             )));
         }
 
         let dir_path = PathBuf::from(&raw.directory);
-        let resolved_dir = if dir_path.is_absolute() {
-            normalize_lexical(&dir_path)
-        } else {
-            normalize_lexical(&scope.source_root.join(&dir_path))
-        };
-        reject_symlink_ancestors(&resolved_dir, None)?;
+        let resolved_dir = resolve_and_reject_symlinks_before_normalization(
+            &scope.source_root,
+            &dir_path,
+        )?;
 
         let file_path = PathBuf::from(&raw.file);
-        let resolved_file = if file_path.is_absolute() {
-            normalize_lexical(&file_path)
-        } else {
-            normalize_lexical(&resolved_dir.join(&file_path))
-        };
-        reject_symlink_ancestors(&resolved_file, None)?;
+        let resolved_file =
+            resolve_and_reject_symlinks_before_normalization(&resolved_dir, &file_path)?;
 
         // Detect header-check probes (`-x c++-header`, header extensions, or explicit probe paths).
         let mut is_header_probe = resolved_file
@@ -478,22 +493,40 @@ pub fn load_compile_commands(
             }
             if prev_was_x {
                 prev_was_x = false;
+                if matches!(arg.as_str(), "c++-header-unit" | "pcm") {
+                    return Err(CppFrontendError::CompileDatabase(format!(
+                        "entry[{idx}] uses unsupported language mode `-x {arg}` (header units and PCM require expanded compilation)"
+                    )));
+                }
                 if arg == "c++-header" || arg == "c-header" {
                     is_header_probe = true;
                 }
                 continue;
+            }
+            if arg == "-wrapper" {
+                return Err(CppFrontendError::CompileDatabase(format!(
+                    "entry[{idx}] uses forbidden `-wrapper` flag"
+                )));
             }
             if arg == "-x" {
                 prev_was_x = true;
                 continue;
             }
             if let Some(lang) = arg.strip_prefix("-x") {
+                if matches!(lang, "c++-header-unit" | "pcm") {
+                    return Err(CppFrontendError::CompileDatabase(format!(
+                        "entry[{idx}] uses unsupported language mode `-x{lang}`"
+                    )));
+                }
                 if lang == "c++-header" || lang == "c-header" {
                     is_header_probe = true;
                 }
                 continue;
             }
-            if matches!(arg.as_str(), "-o" | "-MF" | "-MT" | "-MQ" | "-MJ") {
+            if matches!(
+                arg.as_str(),
+                "-o" | "-MF" | "-MT" | "-MQ" | "-MJ" | "-std" | "--std"
+            ) {
                 skip_next = true;
                 continue;
             }
@@ -509,11 +542,18 @@ pub fn load_compile_commands(
                 || arg.starts_with("-MQ")
                 || arg.starts_with("-MJ")
                 || arg.starts_with("-std=")
+                || arg.starts_with("--std=")
             {
                 continue;
             }
             if arg.starts_with("-fmodules")
                 || arg.starts_with("-fmodule-")
+                || arg.starts_with("-fprebuilt-module-path")
+                || arg == "-fprebuilt-implicit-modules"
+                || arg == "-fimplicit-modules"
+                || arg == "-fimplicit-module-maps"
+                || arg.starts_with("-fpch-")
+                || arg == "-emit-pch"
                 || arg.starts_with("-include-pch")
                 || arg.starts_with('@')
             {
@@ -681,6 +721,52 @@ fn is_cpp_source_or_header(rel: &str) -> bool {
         .and_then(|e| e.to_str())
         .map(|ext| CPP_SOURCE_EXTENSIONS.contains(&ext))
         .unwrap_or(false)
+}
+
+/// Walk every raw prefix component of `raw` (anchored at `base` when relative)
+/// and reject any symlink BEFORE collapsing `..`, preventing `symlink_dir/../file`
+/// bypasses.
+fn resolve_and_reject_symlinks_before_normalization(
+    base: &Path,
+    raw: &Path,
+) -> Result<PathBuf, CppFrontendError> {
+    let mut cur = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        reject_symlink_ancestors(base, None)?;
+        base.to_path_buf()
+    };
+
+    for comp in raw.components() {
+        match comp {
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CppFrontendError::Schema(
+                            contracts_schema::SchemaError::SymlinkRejected { path: cur },
+                        ));
+                    }
+                }
+            }
+            Component::ParentDir => {
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CppFrontendError::Schema(
+                            contracts_schema::SchemaError::SymlinkRejected { path: cur },
+                        ));
+                    }
+                }
+                cur.pop();
+            }
+        }
+    }
+
+    reject_symlink_ancestors(&cur, None)?;
+    Ok(cur)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

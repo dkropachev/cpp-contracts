@@ -31,10 +31,10 @@ pub use cpp191::{
     VirtualDispatchTable, VirtualSlotEntry,
 };
 pub use durable::{
-    detect_git_provenance, merge_cross_profile_variants, variant_binding_key,
-    CombinedDurableInventory, DurableManifest, DurableProfileIndex, GitProvenance,
-    MergedFunctionVariant, MergedInventory, TuChunkRef, DURABLE_KIND, DURABLE_MANIFEST_FILENAME,
-    DURABLE_SCHEMA_VERSION,
+    detect_git_provenance, merge_cross_profile_variants, read_verified_gzip_with_limit,
+    sanitize_profile_dir_name, variant_binding_key, CombinedDurableInventory, DurableManifest,
+    DurableProfileIndex, GitProvenance, MergedFunctionVariant, MergedInventory, TuChunkRef,
+    DURABLE_KIND, DURABLE_MANIFEST_FILENAME, DURABLE_SCHEMA_VERSION, MAX_DECOMPRESSED_BYTES,
 };
 pub use error::CppFrontendError;
 pub use libclang::{

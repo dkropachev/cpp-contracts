@@ -402,10 +402,9 @@ impl FeatureSpace {
         let mut cargo_inputs = BTreeMap::new();
         for rel_file in ["Cargo.toml", "Cargo.lock"] {
             let p = workspace_root.join(rel_file);
-            if p.is_file() {
-                if let Ok(digest) = sha256_file(&p) {
-                    cargo_inputs.insert(rel_file.to_string(), digest);
-                }
+            if std::fs::symlink_metadata(&p).is_ok() {
+                let digest = sha256_file(&p)?;
+                cargo_inputs.insert(rel_file.to_string(), digest);
             }
         }
 
@@ -467,9 +466,8 @@ impl FeatureSpace {
             if let Some(mpath) = p.get("manifest_path").and_then(Value::as_str) {
                 let mp = Path::new(mpath);
                 if let Ok(rel) = mp.strip_prefix(workspace_root) {
-                    if let Ok(digest) = sha256_file(mp) {
-                        cargo_inputs.insert(rel.to_string_lossy().replace('\\', "/"), digest);
-                    }
+                    let digest = sha256_file(mp)?;
+                    cargo_inputs.insert(rel.to_string_lossy().replace('\\', "/"), digest);
                 }
             }
 
@@ -762,6 +760,28 @@ pub fn build_equivalence_justification(
     let mut seen_requests = BTreeSet::new();
     let mut covered_axes = BTreeSet::new();
 
+    // First pass: validate per-member feature_only_symbols declarations and build
+    // the canonical expected feature-only symbol set per axis across ALL evidence items.
+    let mut canonical_axis_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in evidence {
+        for (axis, syms) in &item.feature_only_symbols {
+            if !space.axes.iter().any(|a| a == axis) {
+                return Err(RustFrontendError::EquivalenceViolation(format!(
+                    "feature_only_symbols references undeclared axis `{axis}`"
+                )));
+            }
+            if let Some(prev) = canonical_axis_symbols.get(axis) {
+                if prev != syms {
+                    return Err(RustFrontendError::EquivalenceViolation(format!(
+                        "inconsistent feature_only_symbols declared across evidence items for axis `{axis}`"
+                    )));
+                }
+            } else {
+                canonical_axis_symbols.insert(axis.clone(), syms.clone());
+            }
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<
         (String, String),
@@ -791,7 +811,8 @@ pub fn build_equivalence_justification(
                 item.unit_graph_projection_digest
             )));
         }
-        let canonical_req = FeatureRequest::canonical(item.request.defaults, item.request.features.clone());
+        let canonical_req =
+            FeatureRequest::canonical(item.request.defaults, item.request.features.clone());
         let closure = space.closure(&canonical_req)?;
         if !seen_requests.insert(canonical_req.clone()) {
             return Err(RustFrontendError::EquivalenceViolation(format!(
@@ -800,16 +821,11 @@ pub fn build_equivalence_justification(
         }
         covered_axes.extend(closure.iter().cloned());
 
-        // Validate feature-only symbols: every symbol declared under an active
-        // feature axis MUST appear in exported_symbols, and no undeclared axis
-        // may claim feature-only symbols.
+        // Enforce cross-member feature-only symbol accounting consistently:
+        // Every active axis's canonical feature-only symbols MUST be present in
+        // `exported_symbols`, even if this item omitted `axis` from its local map.
         let mut active_feature_only = BTreeSet::new();
-        for (axis, syms) in &item.feature_only_symbols {
-            if !space.axes.iter().any(|a| a == axis) {
-                return Err(RustFrontendError::EquivalenceViolation(format!(
-                    "feature_only_symbols references undeclared axis `{axis}`"
-                )));
-            }
+        for (axis, syms) in &canonical_axis_symbols {
             if closure.contains(axis) {
                 for sym in syms {
                     if !item.exported_symbols.contains(sym) {
@@ -818,6 +834,18 @@ pub fn build_equivalence_justification(
                         )));
                     }
                     active_feature_only.insert(sym.clone());
+                }
+            }
+        }
+        // Reject feature-only symbols leaking when none of the axes providing them are active.
+        for (axis, syms) in &canonical_axis_symbols {
+            if !closure.contains(axis) {
+                for sym in syms {
+                    if item.exported_symbols.contains(sym) && !active_feature_only.contains(sym) {
+                        return Err(RustFrontendError::EquivalenceViolation(format!(
+                            "inactive feature axis `{axis}` leaked feature-only symbol `{sym}` into exported_symbols"
+                        )));
+                    }
                 }
             }
         }
