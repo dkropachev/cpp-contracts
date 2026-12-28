@@ -1,8 +1,9 @@
 //! Fail-closed dual-kernel AnTT runner, constructive `seplogic` subset isolator,
-//! `.oantt` binary/header/axiom inspector, and SHA-256 pinned `.antt` library
-//! packager for `dkropachev/cpp-contracts`.
+//! `.oantt` binary/header/axiom inspector, Bazel/Rattle backend validation, and
+//! SHA-256 pinned `.antt` library packager for `dkropachev/cpp-contracts`.
 
 pub mod auditor;
+pub mod backend;
 pub mod constructive;
 pub mod error;
 pub mod library;
@@ -17,9 +18,17 @@ pub use auditor::{
     upstream_seplogic_relpath, AuditDiagnostic, AuditViolationKind, StagedConstructiveFile,
     UPSTREAM_AXIOM_MODULES,
 };
+pub use backend::{
+    rattle_module_file, validate_verdict_action_graph, BackendConfig, BackendIdentity,
+    BackendPreset, BuildResources, VerdictActionSummary, LEGACY_BUILD_FILE,
+};
 pub use constructive::{
-    build_constructive_seplogic_overlay, materialize_constructive_closure,
-    ConstructiveModuleRecord, ConstructiveOverlayReceipt,
+    build_constructive_seplogic_overlay, has_upstream_axiom_modules,
+    materialize_constructive_closure, omitted_classical_items, prepare_constructive_caches,
+    prepare_constructive_caches_with_overlay, verify_constructive_isolation,
+    ConstructiveIsolationRecord, ConstructiveModuleRecord, ConstructiveOverlayReceipt,
+    IsolationVerifyOptions, MaterializedCacheFile, OmittedClassicalItems, OverlayCommandCheck,
+    PinnedBinaryIdentity, ISOLATION_KIND, ISOLATION_SCHEMA_VERSION,
 };
 pub use error::AnTTError;
 pub use library::{
@@ -36,6 +45,7 @@ pub use parser::{
     AnTTCheckSummary, AnTTCoreSummary, ModuleCheckLine, FORBIDDEN_ANTT_FLAGS,
 };
 pub use runner::{
-    AnTTProjectInput, AnTTReceipt, AnTTRunner, AnTTToolIdentity, AnTTToolchain, DualKernelVerdict,
-    OanttReceiptEntry, ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,
+    enable_child_subreaper, run_command_isolated, AnTTProjectInput, AnTTReceipt, AnTTRunner,
+    AnTTToolIdentity, AnTTToolchain, DualKernelVerdict, IsolatedProcessOutput, OanttReceiptEntry,
+    ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,
 };

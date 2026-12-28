@@ -478,28 +478,71 @@ impl AnTTReceipt {
 
 /// Captured subprocess execution result.
 #[derive(Debug, Clone)]
-pub(crate) struct ProcessOutput {
+pub struct IsolatedProcessOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
 }
 
-/// Execute a binary without a shell, enforcing a strict timeout.
-pub(crate) fn run_process_with_timeout(
+pub(crate) type ProcessOutput = IsolatedProcessOutput;
+
+/// Enable Linux `PR_SET_CHILD_SUBREAPER` on the current process so orphaned
+/// descendant processes spawned by proof tools or Bazel are reparented here
+/// rather than escaping to PID 1. No-op on non-Linux targets.
+pub fn enable_child_subreaper() -> Result<(), AnTTError> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` is a documented
+        // Linux syscall taking only integer arguments and returning 0 or -1.
+        let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        if rc != 0 {
+            return Err(AnTTError::Toolchain(format!(
+                "prctl(PR_SET_CHILD_SUBREAPER) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn terminate_process_group(child: &mut std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: Child was placed into its own session/process group via
+        // `setsid()` in `pre_exec`, so `pgid == pid`. Sending `SIGKILL` to
+        // that process group terminates the child and all of its descendants.
+        unsafe {
+            let _ = libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+}
+
+/// Execute an external command without a shell inside its own Unix session /
+/// process group (`setsid`), enforcing a strict timeout and killing the entire
+/// process group (`SIGKILL`) on timeout, error, or post-exit orphan cleanup.
+pub fn run_command_isolated(
     program: &Path,
     args: &[String],
     cwd: &Path,
     env_overrides: &[(&str, String)],
+    strip_antt_env: bool,
     timeout: Duration,
-) -> Result<ProcessOutput, AnTTError> {
-    validate_no_forbidden_flags(args)?;
-
+) -> Result<IsolatedProcessOutput, AnTTError> {
     let mut cmd = Command::new(program);
-    // Strip all inherited ANTT_* env vars so external cache/override state can never leak in.
-    for (k, _) in std::env::vars() {
-        if k.starts_with("ANTT_") {
-            cmd.env_remove(&k);
+    if strip_antt_env {
+        // Strip all inherited ANTT_* env vars so external cache/override state can never leak in.
+        for (k, _) in std::env::vars() {
+            if k.starts_with("ANTT_") {
+                cmd.env_remove(&k);
+            }
         }
     }
     cmd.args(args)
@@ -509,6 +552,21 @@ pub(crate) fn run_process_with_timeout(
         .stderr(Stdio::piped());
     for (k, v) in env_overrides {
         cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `libc::setsid()` is async-signal-safe per POSIX and places
+        // the child in a dedicated session + process group (`pgid == pid`).
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     let mut child = cmd.spawn().map_err(|source| AnTTError::Io {
@@ -545,7 +603,7 @@ pub(crate) fn run_process_with_timeout(
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
+                    terminate_process_group(&mut child);
                     let _ = child.wait();
                     timed_out = true;
                     break;
@@ -553,7 +611,7 @@ pub(crate) fn run_process_with_timeout(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(source) => {
-                let _ = child.kill();
+                terminate_process_group(&mut child);
                 let _ = child.wait();
                 return Err(AnTTError::Io {
                     path: program.to_path_buf(),
@@ -563,15 +621,41 @@ pub(crate) fn run_process_with_timeout(
         }
     }
 
+    // Best-effort cleanup of any surviving descendant processes in the child's
+    // session/process group so background helpers cannot leak or keep pipes open.
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: `pid` was the session leader created by `setsid()`.
+            unsafe {
+                let _ = libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+    }
+
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
-    Ok(ProcessOutput {
+    Ok(IsolatedProcessOutput {
         exit_code,
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
     })
+}
+
+/// Execute an AnTT binary without a shell, rejecting forbidden CLI flags and
+/// enforcing process-group isolation + strict timeout.
+pub(crate) fn run_process_with_timeout(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env_overrides: &[(&str, String)],
+    timeout: Duration,
+) -> Result<ProcessOutput, AnTTError> {
+    validate_no_forbidden_flags(args)?;
+    run_command_isolated(program, args, cwd, env_overrides, true, timeout)
 }
 
 /// Fail-closed dual-kernel `antt` + `antt-core --kernel both` runner.
