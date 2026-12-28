@@ -32,8 +32,8 @@ use crate::cache::{
 };
 use crate::error::IncrementalError;
 use crate::widening::{
-    compute_profile_dependencies_from_pinned, parse_and_pin_selected_sources,
-    TargetDependencyClosure,
+    compute_single_profile_dependency_graph, parse_and_pin_selected_sources, TargetDependencyClosure,
+    VerifiedPinnedSources,
 };
 
 /// Default explicit `#216` progress premises (safety NEVER discharges progress).
@@ -468,15 +468,14 @@ where
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
 
+    let verified_pinned = VerifiedPinnedSources::verify(&pinned_sources)?;
+
     for pid in &profile_ids {
-        let mut single_graphs = compute_profile_dependencies_from_pinned(
-            &pinned_sources,
-            std::slice::from_ref(pid),
+        let graph = compute_single_profile_dependency_graph(
+            &verified_pinned,
+            pid,
             &cfg.incomplete_closure_targets,
         )?;
-        let graph = single_graphs.remove(pid).ok_or_else(|| {
-            IncrementalError::Integrity(format!("missing dependency graph for profile `{pid}`"))
-        })?;
         let pcfg_val = &cfg.profiles[pid];
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut profile_checked_count = 0usize;
@@ -1097,16 +1096,15 @@ where
             ))
         })?;
 
+    let verified_pinned = VerifiedPinnedSources::verify(&pinned_sources)?;
+
     for pid in &profile_ids {
         checked_by_profile.insert(pid.clone(), 0);
-        let mut single_graphs = compute_profile_dependencies_from_pinned(
-            &pinned_sources,
-            std::slice::from_ref(pid),
+        let graph = compute_single_profile_dependency_graph(
+            &verified_pinned,
+            pid,
             &cfg.incomplete_closure_targets,
         )?;
-        let graph = single_graphs.remove(pid).ok_or_else(|| {
-            IncrementalError::Integrity(format!("missing dependency graph for profile `{pid}`"))
-        })?;
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut miss_items: Vec<MissWorkItem> = Vec::new();
 

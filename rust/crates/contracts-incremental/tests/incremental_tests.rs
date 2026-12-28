@@ -1602,65 +1602,169 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
     );
 
     // 4. Fail-closed integrity checks on mutated ParsedSourceUnit inputs.
+    let assert_integrity_contains = |res: Result<_, IncrementalError>, expected_substr: &str| {
+        match res {
+            Err(IncrementalError::Integrity(msg)) => assert!(
+                msg.contains(expected_substr),
+                "expected integrity error containing `{expected_substr}`, got `{msg}`"
+            ),
+            other => panic!("expected IncrementalError::Integrity containing `{expected_substr}`, got `{other:?}`"),
+        }
+    };
+
     // 4a. Stale/tampered transitive_headers_sha256 on consumer.hh.
     let mut tampered_digest = pinned.clone();
     tampered_digest
         .get_mut("include/demo/consumer.hh")
         .unwrap()
         .transitive_headers_sha256 = "0".repeat(64);
-    assert!(matches!(
+    assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&tampered_digest, &profiles, &BTreeSet::new()),
-        Err(IncrementalError::Integrity(_))
-    ));
+        "transitive_headers_sha256 mismatch",
+    );
 
-    // 4b. Mutated transitive_all_headers without updating transitive_headers_sha256.
+    // 4b. Mutated non-selected header digest in transitive_all_headers without updating transitive_headers_sha256.
     let mut tampered_headers = pinned.clone();
     tampered_headers
         .get_mut("include/demo/consumer.hh")
         .unwrap()
-        .transitive_all_headers[0]
+        .transitive_all_headers
+        .iter_mut()
+        .find(|h| h.relpath == "include/demo/leaf.hh")
+        .unwrap()
         .sha256 = "f".repeat(64);
-    assert!(matches!(
+    assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&tampered_headers, &profiles, &BTreeSet::new()),
-        Err(IncrementalError::Integrity(_))
-    ));
+        "transitive_headers_sha256 mismatch",
+    );
 
     // 4c. Mutated included unit's sidecar_sha256 without updating consumer's digest.
-    let mut tampered_included = pinned.clone();
-    tampered_included
+    let mut tampered_included_sidecar = pinned.clone();
+    tampered_included_sidecar
         .get_mut("include/demo/base.hh")
         .unwrap()
         .sidecar_sha256 = "e".repeat(64);
-    assert!(matches!(
-        compute_profile_dependencies_from_pinned(&tampered_included, &profiles, &BTreeSet::new()),
-        Err(IncrementalError::Integrity(_))
-    ));
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(
+            &tampered_included_sidecar,
+            &profiles,
+            &BTreeSet::new(),
+        ),
+        "transitive_headers_sha256 mismatch",
+    );
 
-    // 4d. Missing transitive_selected_includes key fails closed with Integrity (no panic).
+    // 4d. Mutated included unit's source_sha256 (even if consumer's transitive_all_headers is stale) fails closed.
+    let mut tampered_included_source = pinned.clone();
+    tampered_included_source
+        .get_mut("include/demo/base.hh")
+        .unwrap()
+        .source_sha256 = "d".repeat(64);
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(
+            &tampered_included_source,
+            &profiles,
+            &BTreeSet::new(),
+        ),
+        "does not match pinned source_sha256",
+    );
+
+    // 4e. Missing transitive_selected_includes key fails closed with Integrity (no panic).
     let mut missing_selected = pinned.clone();
     missing_selected
         .get_mut("include/demo/consumer.hh")
         .unwrap()
         .transitive_selected_includes
         .push("include/demo/does_not_exist.hh".to_string());
-    assert!(matches!(
+    assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&missing_selected, &profiles, &BTreeSet::new()),
-        Err(IncrementalError::Integrity(_))
-    ));
+        "missing transitive selected include",
+    );
 
-    // 4e. Even when a profile has zero active targets in base.hh (c++23-release),
+    // 4f. Even when a profile has zero active targets in base.hh (c++23-release),
     //     tampering with base.hh's transitive_headers_sha256 still fails closed.
     let mut tampered_inactive_file = pinned.clone();
     tampered_inactive_file
         .get_mut("include/demo/base.hh")
         .unwrap()
         .transitive_headers_sha256 = "1".repeat(64);
-    assert!(matches!(
+    assert_integrity_contains(
         compute_profile_dependencies_from_pinned(
             &tampered_inactive_file,
             &["c++23-release".to_string()],
-            &BTreeSet::new()
+            &BTreeSet::new(),
         ),
-        Err(IncrementalError::Integrity(_))
-    ));
+        "transitive_headers_sha256 mismatch",
+    );
+
+    // 4g. Map-key mismatch (`unit.source_relpath != rel`) fails closed.
+    let mut mismatched_rel = pinned.clone();
+    mismatched_rel
+        .get_mut("include/demo/consumer.hh")
+        .unwrap()
+        .source_relpath = "include/demo/other.hh".to_string();
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(&mismatched_rel, &profiles, &BTreeSet::new()),
+        "does not match unit.source_relpath",
+    );
+
+    // 4h. Omitting a selected include from transitive_selected_includes (even with a recomputed
+    //     transitive_headers_sha256!) fails closed.
+    let mut omitted_selected = pinned.clone();
+    {
+        let consumer = omitted_selected.get_mut("include/demo/consumer.hh").unwrap();
+        consumer.transitive_selected_includes.clear();
+        let all_hdrs: Vec<_> = consumer
+            .transitive_all_headers
+            .iter()
+            .map(|h| json!({"path": h.relpath, "sha256": h.sha256}))
+            .collect();
+        consumer.transitive_headers_sha256 = canonical_json_sha256(&json!({
+            "selected": [],
+            "all_headers": all_hdrs,
+        }))
+        .unwrap();
+    }
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(&omitted_selected, &profiles, &BTreeSet::new()),
+        "transitive_selected_includes does not match pinned transitive_all_headers",
+    );
+
+    // 4i. Self-referential transitive_selected_includes (even with recomputed digest) fails closed.
+    let mut self_selected = pinned.clone();
+    {
+        let base_u = self_selected.get_mut("include/demo/base.hh").unwrap();
+        base_u
+            .transitive_selected_includes
+            .push("include/demo/base.hh".to_string());
+        let all_hdrs: Vec<_> = base_u
+            .transitive_all_headers
+            .iter()
+            .map(|h| json!({"path": h.relpath, "sha256": h.sha256}))
+            .collect();
+        base_u.transitive_headers_sha256 = canonical_json_sha256(&json!({
+            "selected": [{
+                "path": "include/demo/base.hh",
+                "source_sha256": base_u.source_sha256,
+                "sidecar_sha256": base_u.sidecar_sha256,
+            }],
+            "all_headers": all_hdrs,
+        }))
+        .unwrap();
+    }
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(&self_selected, &profiles, &BTreeSet::new()),
+        "transitive_selected_includes does not match pinned transitive_all_headers",
+    );
+
+    // 4j. Unsorted or duplicate transitive_all_headers fails closed.
+    let mut unsorted_headers = pinned.clone();
+    unsorted_headers
+        .get_mut("include/demo/consumer.hh")
+        .unwrap()
+        .transitive_all_headers
+        .reverse();
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(&unsorted_headers, &profiles, &BTreeSet::new()),
+        "unsorted or duplicate transitive_all_headers",
+    );
 }
