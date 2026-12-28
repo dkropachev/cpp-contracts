@@ -81,8 +81,15 @@ class Source:
 
         return ANONYMOUS_LOCATION.sub(location, value)
 
-    def location(self, location):
-        return {**location, "file": self.path(location["file"]) if location["file"] else None}
+    def location(self, location, *, paths=None):
+        filename = location["file"]
+        if not filename:
+            return {**location, "file": None}
+        if paths is None:
+            return {**location, "file": self.path(filename)}
+        if filename not in paths:
+            paths[filename] = self.path(filename)
+        return {**location, "file": paths[filename]}
 
     def exclusion(self, filename):
         if not filename:
@@ -105,10 +112,10 @@ class Source:
         path = self.absolute(filename).resolve(strict=True)
         return {"path": self.path(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
-    def extent(self, clang, cursor):
+    def extent(self, clang, cursor, *, paths=None):
         extent = clang.getCursorExtent(cursor)
-        return {"begin": self.location(clang.location(clang.getRangeStart(extent))),
-                "end": self.location(clang.location(clang.getRangeEnd(extent)))}
+        return {"begin": self.location(clang.location(clang.getRangeStart(extent)), paths=paths),
+                "end": self.location(clang.location(clang.getRangeEnd(extent)), paths=paths)}
 
 
 def _constraint_key(clang, cursor, source):
@@ -564,9 +571,11 @@ def _function(clang, cursor, source, macros_by_file, is_lambda=False):
     identifier, usr, contexts = _identity(clang, cursor, source)
     kind = clang.kind(cursor)
     name = clang.string(clang.getCursorSpelling(cursor))
-    location = source.location(clang.location(clang.getCursorLocation(cursor)))
-    spelling = source.location(clang.location(clang.getCursorLocation(cursor), spelling=True))
-    extent = source.extent(clang, cursor)
+    # Share only display paths within this declaration. A later cursor can see a retargeted symlink.
+    paths = {}
+    location = source.location(clang.location(clang.getCursorLocation(cursor)), paths=paths)
+    spelling = source.location(clang.location(clang.getCursorLocation(cursor), spelling=True), paths=paths)
+    extent = source.extent(clang, cursor, paths=paths)
     type_ = clang.getCursorType(cursor)
     source_type = _source_type(clang, cursor, source)
     parameters = []
@@ -663,7 +672,7 @@ def _merge(entries, incoming):
     entries[incoming["id"]] = previous
 
 
-def _source_nodes(clang, tu, source):
+def _source_nodes(clang, tu, source, *, child_replay=None):
     """Yield actual source AST nodes with their callable owner and lambda flag."""
     root = clang.getTranslationUnitCursor(tu.handle)
     visited_lambdas, visited_functions = set(), set()
@@ -711,7 +720,12 @@ def _source_nodes(clang, tu, source):
                     yield from walk(child, owner)
             return
         yield cursor, owner, is_lambda
-        for child in clang.children(cursor):
+        # Different pruning or a nested callable can break preorder alignment.
+        # Only the very same parent object can supply this expansion.
+        if child_replay and child_replay[0][0] is not cursor:
+            child_replay.clear()
+        children = child_replay.popleft()[1] if child_replay else clang.children(cursor)
+        for child in children:
             # Preprocessor records are handled above, avoiding predefined macros.
             if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
                 yield from walk(child, owner)
@@ -721,13 +735,15 @@ def _source_nodes(clang, tu, source):
             yield from walk(cursor)
 
 
-def function_cursors(clang, tu, source):
+def function_cursors(clang, tu, source, *, child_replay=None):
     """Yield (cursor, is_lambda) under the same source policy as the inventory.
 
     Use only while ``tu`` is live. This includes hidden capture-initializer
     lambdas and never generates a parallel identity/traversal interpretation.
+    Type recovery can supply a TU-local deque of (parent, children) pairs
+    from its preorder loop walk while this iterator is suspended at a yield.
     """
-    for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
+    for cursor, owner, is_lambda in _source_nodes(clang, tu, source, child_replay=child_replay):
         if clang.kind(cursor) in FUNCTION_KINDS and not source.exclusion(clang.location(clang.getCursorLocation(cursor))["file"]):
             yield cursor, is_lambda
 

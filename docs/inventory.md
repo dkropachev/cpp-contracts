@@ -183,6 +183,11 @@ conversion templates.
 | `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
 | `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
 
+For each function declaration, the inventory resolves each distinct filename
+once across the expansion location, spelling location and both range endpoints.
+Each location retains its own line, column and byte offset. Scope checks and
+subsequent declarations resolve their paths independently.
+
 Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKind`:
 0 none, 1 dynamic-empty, 2 dynamic, 3 MS-any, 4 basic `noexcept`, 5 computed
 `noexcept`, 6 unevaluated, 7 uninstantiated, 8 unparsed and 9 no-throw; -1 means
@@ -373,6 +378,13 @@ With `annotate=True`, tokens also expose their raw AST cursors within that TU
 lifetime. `function_cursors(clang, tu, source_context)` yields
 `(cursor, is_lambda)` with the inventory's same traversal and exclusion policy,
 including nested capture-initializer lambdas.
+
+During fresh contract type recovery, the loop walk supplies `function_cursors`
+with up to 4,096 ordered child lists per matched function via `child_replay`.
+The iterator reuses a list only for the identical parent cursor object at the
+front of the deque. If the walks diverge, it discards the remaining lists and
+asks libclang for children. The deque stays within the live translation unit.
+The record and throw-operand walk remains separate.
 
 Run integration fixtures inside the pinned environment:
 

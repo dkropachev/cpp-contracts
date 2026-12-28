@@ -59,12 +59,19 @@ def _record(clang, source, type_, records):
             record["other_declarations"].append({"kind": kind, "source": source.extent(clang, child)})
 
 
-def _tree(clang, source, cursor, records=None):
+def _tree(clang, source, cursor, records=None, memo=None):
+    # Children and indexed arguments can expose the same cursor. Keep the
+    # complete native cursor bytes local to this root in the live translation unit.
+    if memo is None:
+        memo = {}
+    key = bytes(cursor)
+    if key in memo:
+        return memo[key]
     kind = clang.kind(cursor)
     node = {"kind": kind, "source": source.extent(clang, cursor),
             "type": _type(clang, clang.getCursorType(cursor), source, records),
             "tokens": clang.token_spellings(cursor),
-            "children": [_tree(clang, source, child, records) for child in clang.children(cursor)]}
+            "children": [_tree(clang, source, child, records, memo) for child in clang.children(cursor)]}
     if kind in {"BinaryOperator", "UnaryOperator", "CompoundAssignOperator"}:
         node["operator"] = clang.operator(cursor, "Unary" if kind == "UnaryOperator" else "Binary")
     if kind in {"IntegerLiteral", "CXXBoolLiteralExpr"}:
@@ -85,7 +92,9 @@ def _tree(clang, source, cursor, records=None):
         node["callee_kind"] = clang.kind(target)
         node["callee"] = canonical_identity(clang, target, source)[0] if node["callee_kind"] in FUNCTION_KINDS else None
         count = clang.Cursor_getNumArguments(cursor)
-        node["arguments"] = [_tree(clang, source, clang.Cursor_getArgument(cursor, i), records) for i in range(count)] if count >= 0 else None
+        node["arguments"] = [_tree(clang, source, clang.Cursor_getArgument(cursor, i), records, memo)
+                             for i in range(count)] if count >= 0 else None
+    memo[key] = node
     return node
 
 
@@ -141,6 +150,7 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, *, buil
 
     Definitions observed under different contexts are retained separately. The
     semantic checker must check each; no first-observation selection is allowed.
+    Treat the result as read-only. A call's children and arguments can share nodes.
     """
     return _capture(None, source_root, compilation_database, profiles, toolchain_lock,
                     builtin_targets=builtin_targets, builtin_receipts=builtin_receipts, **options)

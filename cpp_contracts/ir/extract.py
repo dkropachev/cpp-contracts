@@ -1,6 +1,7 @@
 """Source-linked scalar C++ extraction; no text parser or handwritten counterpart."""
 
 import copy
+from functools import cached_property, partial
 import hashlib
 from pathlib import Path
 
@@ -43,6 +44,13 @@ class Lowerer:
         # lowering uses the live source directly.
         self.source_context = None
         self.native_lifecycle_definitions = ()
+
+    @cached_property
+    def source_context(self):
+        """Materialize a deferred snapshot once, then release the unit's factory."""
+        context = self._copy_source_context()
+        del self._copy_source_context
+        return context
 
     def fail(self, cursor, reason):
         raise Unsupported(reason, self.source.extent(self.clang, cursor))
@@ -379,35 +387,47 @@ class Lowerer:
 
 def _link(functions):
     by_id = {function["id"]: function for function in functions}
+    callers = {}
+    pending = []
     for function in functions:
         dependencies = []
+        status = function["extraction_status"]
         targets = {node["target"] for node in walk_nodes(function["body"]) if node["op"] == "call"}
         references = {ref["id"]: ref for ref in function["source_references"]}
         for target in sorted(targets):
             external = references.get(target, {}).get("external", False)
+            resolved = target in by_id
+            if resolved:
+                callers.setdefault(target, []).append(function)
+            elif status == "extracted":
+                status = "incomplete"
             dependencies.append({"target": target, "kind": "external" if external else "internal",
-                                 "status": "unproved" if target in by_id else "assumption-required" if external else "missing",
+                                 "status": "unproved" if resolved else "assumption-required" if external else "missing",
                                  "used_as_axiom": False})
         function["dependencies"] = dependencies
-        function["closure_status"] = function["extraction_status"]
-        if function["closure_status"] == "extracted" and any(dep["target"] not in by_id for dep in dependencies):
-            function["closure_status"] = "incomplete"
-    changed = True
-    while changed:
-        changed = False
-        for function in functions:
-            statuses = {by_id[dep["target"]]["closure_status"] for dep in function["dependencies"] if dep["target"] in by_id}
-            status = function["closure_status"]
-            new = "unsupported" if status == "unsupported" or "unsupported" in statuses else "incomplete" if status == "incomplete" or "incomplete" in statuses else "extracted"
-            if new != status:
-                function["closure_status"] = new
-                changed = True
-            assumptions = sorted(set(function["assumptions"]) | {
-                assumption for dep in function["dependencies"] if dep["target"] in by_id
-                for assumption in by_id[dep["target"]]["assumptions"]})
-            if assumptions != function["assumptions"]:
-                function["assumptions"] = assumptions
-                changed = True
+        function["closure_status"] = status
+        if len(function["assumptions"]) > 1:
+            function["assumptions"] = sorted(set(function["assumptions"]))
+        if status != "extracted" or function["assumptions"]:
+            pending.append(function)
+
+    # Even in a cycle, only a stricter status or a new assumption can requeue a caller.
+    severity = {"extracted": 0, "incomplete": 1, "unsupported": 2}
+    while pending:
+        callee = pending.pop()
+        status = callee["closure_status"]
+        for caller in callers.get(callee["id"], ()):
+            changed = severity[status] > severity[caller["closure_status"]]
+            if changed:
+                caller["closure_status"] = status
+            if callee["assumptions"]:
+                assumptions = sorted(set(caller["assumptions"]).union(callee["assumptions"]))
+                if assumptions != caller["assumptions"]:
+                    caller["assumptions"] = assumptions
+                    changed = True
+            if changed:
+                pending.append(caller)
+
     for function in functions:
         for dependency in function["dependencies"]:
             target = by_id.get(dependency["target"])
@@ -711,6 +731,9 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                             if identity in entries or identity in supporting_entries or identity in native_functions:
                                 raise IRError("duplicate or multiple-context native supporting definition")
                             native_functions[identity] = native_function
+                    # Bind this unit's detached evidence even if the first read occurs later.
+                    copy_context = (partial(copy.deepcopy, compilation_context)
+                                    if getattr(extension, "defer_source_context", False) else None)
                     for cursor, _is_lambda in [*function_cursors(clang, tu, source),
                                                *((cursor, False) for cursor, _ in supporting)]:
                         identity, _, _ = canonical_identity(clang, cursor, source)
@@ -723,7 +746,10 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                         if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
-                                if extension is not None:
+                                if copy_context is not None:
+                                    lowerer._copy_source_context = copy_context
+                                    del lowerer.source_context  # Unshadow the cached property.
+                                elif extension is not None:
                                     lowerer.source_context = copy.deepcopy(compilation_context)
                                 lowerer.native_lifecycle_definitions = copy.deepcopy(lifecycle_descriptors)
                                 parameters, result_type, body = lowerer.lower(cursor)

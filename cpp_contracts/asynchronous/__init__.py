@@ -74,6 +74,7 @@ def extension(captures=None):
 
     class Extension:
         Lowerer = CapturingLowerer
+        defer_source_context = True
         # Ordinary runtime bodies use exactly the lifetime dialect. No new
         # scheduler or promise intrinsic is introduced by this adapter.
         semantics = schema.SEMANTICS
@@ -97,22 +98,73 @@ def extract_async(*arguments, **options):
               "proof_status": "unproved", "ir": ir,
               "coroutine_evidence": sorted(captures.values(), key=lambda item: item["fingerprint"])}
     result["fingerprint"] = digest(result)
-    return validate(result)
+    # extract_ir returns the exact report validated by our lifetime extension.
+    _validate_envelope(result)
+    return _validate_evidence(result)
 
 
 def validate(analysis):
+    """Validate a plain JSON artifact and return it unchanged."""
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
-    if (not isinstance(analysis, dict) or set(analysis) != {"kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint"}
-            or analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
+    _validate_envelope(analysis)
+    lifetime_validate(analysis["ir"])
+    return _validate_evidence(analysis)
+
+
+def _require_plain_data(value, completed):
+    # Repeated reads during hashing, schema validation and dispatch must agree.
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or kind is float or value is None:
+        return
+    if kind is not dict and kind is not list:
+        raise IRError("async artifact requires plain JSON data")
+
+    # A second visit is safe only after the first traversal has finished.
+    identity = id(value)
+    if identity in completed:
+        if not completed[identity]:
+            raise IRError("cyclic async artifact")
+        return
+    completed[identity] = False
+    if kind is dict:
+        for key, child in value.items():
+            if type(key) is not str:
+                raise IRError("async artifact requires plain string keys")
+            _require_plain_data(child, completed)
+    else:
+        for child in value:
+            _require_plain_data(child, completed)
+    completed[identity] = True
+
+
+_ENVELOPE_TYPES = {
+    "kind": str, "schema_version": int, "proof_status": str,
+    "ir": dict, "coroutine_evidence": list, "fingerprint": str,
+}
+
+
+def _validate_envelope(analysis):
+    # Check the root too. A shallow copy would still share the IR with
+    # a mapping whose finalizer could mutate it when the mapping is released.
+    if (type(analysis) is not dict or any(type(key) is not str for key in analysis)
+            or analysis.keys() != _ENVELOPE_TYPES.keys()
+            or any(type(analysis[key]) is not kind for key, kind in _ENVELOPE_TYPES.items())):
+        raise IRError("async artifact requires plain JSON fields of the expected types")
+    if (analysis["kind"] != "async-source-development"
             or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
         raise IRError("invalid async source development artifact")
-    if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
+    try:
+        _require_plain_data(analysis, {})
+        fingerprint = digest({key: value for key, value in analysis.items() if key != "fingerprint"})
+    except RecursionError as error:
+        raise IRError("async artifact is nested too deeply") from error
+    if fingerprint != analysis["fingerprint"]:
         raise IRError("async source development artifact changed")
-    lifetime_validate(analysis["ir"])
+
+
+def _validate_evidence(analysis):
     if analysis["ir"]["implementation"] != current_implementation(selected_definitions=tuple(analysis["ir"].get("selected_definitions", []))):
         raise IRError("async/lifetime/core implementation changed; re-extract")
-    if not isinstance(analysis["coroutine_evidence"], list):
-        raise IRError("invalid coroutine source evidence")
     functions = {(function["id"], function["source_fingerprint"], function["dependency_fingerprint"])
                  for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
     contexts = {(profile["id"], function["id"], function["source_fingerprint"], function["dependency_fingerprint"]): function["observing_contexts"]
@@ -183,7 +235,7 @@ def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(),
     are reported, never discharged or used to upgrade safety. Incomplete and
     unsupported transitive dependencies propagate strictly to the caller.
     """
-    validate(analysis)
+    analysis = validate(analysis)
     profile = next((item for item in analysis["ir"]["profiles"] if item["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
@@ -221,11 +273,17 @@ def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(),
 def execute(analysis, profile_id, function_id, arguments, **options):
     """A bounded reference trace, explicitly unproved, with no progress claim."""
     from cpp_contracts.lifetime.execute import execute_with_machine
-    from cpp_contracts.lifetime.schema import validate as lifetime_validate
-    validate(analysis)
-    selection = tuple(analysis["ir"].get("selected_definitions", []))
-    result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
-        validator=lifetime_validate,
+    analysis = validate(analysis)
+    ir = analysis["ir"]
+
+    def require_validated_ir(report):
+        if report is not ir:
+            raise IRError("execution report differs from the validated async IR")
+        return report
+
+    selection = tuple(ir.get("selected_definitions", []))
+    result = execute_with_machine(ir, profile_id, function_id, arguments,
+        validator=require_validated_ir,
         implementation=lambda: current_implementation(selected_definitions=selection), **options)
     result["progress"] = progress_report("unproved", scheduling_assumptions=())
     result["source_artifact"] = analysis["fingerprint"]

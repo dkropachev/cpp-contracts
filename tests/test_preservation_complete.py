@@ -46,6 +46,7 @@ from cpp_contracts.preservation.state import (
     write_state_project,
 )
 from cpp_contracts.preservation.strategy import StateCorrespondenceStrategy
+from cpp_contracts.verification import check as verification
 from cpp_contracts.verification.check import VerificationError, file_hash
 from cpp_contracts.verification.generate import Serialize, Unsupported as BackendUnsupported
 
@@ -2222,6 +2223,60 @@ class MultiAxisInvalidationTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_assessment_snapshots_verifier_but_retained_bindings_recheck_it(self):
+        ir, contracts, joined, ast, lock_file, _ = build_assess_fixture(self.root)
+        inputs = (self.root, self.root / "db.json", self.root / "p.json", lock_file)
+        tools = FakeAnTTTools(self.root)
+        with patch.object(check, "source_inputs", return_value=(ir, contracts, joined)), \
+             patch.object(check, "capture", return_value=ast):
+            with patch.object(check, "verification_identity", wraps=check.verification_identity) as identity, \
+                 patch.object(verification, "implementation_identity", identity):
+                report = check.assess(*inputs, self.root / "assessment", tools)
+                self.assertEqual(identity.call_count, 2)
+
+            # Rebuild all bindings independently, including unsupported and incomplete targets.
+            self.assertTrue(check.require_current_inputs(report, *inputs, tools))
+            backend = report["verification_implementation"]
+            changed = {**backend, "fingerprint": "changed"}
+            with patch.object(verification, "implementation_identity", side_effect=[backend, changed, backend]), \
+                 self.assertRaisesRegex(VerificationError, "function binding is stale"):
+                check.require_current_inputs(report, *inputs, tools)
+
+        bindings = [f["binding"]["verification"]["backend"] for f in report["profiles"][0]["functions"]]
+        bindings[0]["files"].clear()
+        bindings[0]["fingerprint"] = "tampered"
+        self.assertEqual(backend, check.verification_identity())
+        self.assertEqual(bindings[1:], [backend, backend])
+
+    def test_transient_scalar_model_change_during_generation_aborts_assessment(self):
+        ir, contracts, joined, ast, lock_file, _ = build_assess_fixture(self.root, include_unsupported=False)
+        out = self.root / "assessment"
+        model = Path(verification.__file__).with_name("Scalar.antt")
+        read_bytes = Path.read_bytes
+
+        # Only the generator sees the edit. Both verifier scans see the original file.
+        def transient_read(path):
+            data = read_bytes(path)
+            return data + b"\n-- transient edit\n" if path == model else data
+
+        with patch.object(check, "source_inputs", return_value=(ir, contracts, joined)), \
+             patch.object(check, "capture", return_value=ast), \
+             patch.object(Path, "read_bytes", transient_read), \
+             self.assertRaisesRegex(VerificationError, "Scalar[.]antt"):
+            check.assess(self.root, self.root / "db.json", self.root / "p.json", lock_file, out, FakeAnTTTools(self.root))
+        self.assertFalse((out / "report.json").exists())
+
+    def test_verifier_change_before_publication_aborts_assessment(self):
+        ir, contracts, joined, ast, lock_file, _ = build_assess_fixture(self.root)
+        backend = check.verification_identity()
+        out = self.root / "assessment"
+        with patch.object(check, "source_inputs", return_value=(ir, contracts, joined)), \
+             patch.object(check, "capture", return_value=ast), \
+             patch.object(check, "verification_identity", side_effect=[backend, {**backend, "fingerprint": "changed"}]), \
+             self.assertRaisesRegex(VerificationError, "changed during preservation checking"):
+            check.assess(self.root, self.root / "db.json", self.root / "p.json", lock_file, out, FakeAnTTTools(self.root))
+        self.assertFalse((out / "report.json").exists())
 
     def test_invalidation_across_source_contract_compiler_flags_profile_and_model(self):
         ir, contracts, joined, ast, lock_file, (fid_ok, _, _) = build_assess_fixture(

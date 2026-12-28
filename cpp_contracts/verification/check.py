@@ -25,7 +25,7 @@ from .evidence import capture_evidence, stage_reference, validate_history, retai
 from .generate import Unsupported
 from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
                       backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
-from .strategy import (ScalarStrategy, select_backend, strategy_identity,
+from .strategy import (ScalarStrategy, loaded_scalar_sources, select_backend, strategy_identity,
                        verification_input_fingerprint)
 from .resources import (BuildResources, DEFAULT_BUILD_RESOURCES, build_resource_arguments,
                         build_resource_settings)
@@ -332,8 +332,18 @@ class ProofTools:
                 **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
+def _copy_scalar_identity(identity):
+    """Copy the mutable maps in the built-in strategy identity, sharing immutable leaves."""
+    implementation = identity["implementation"]
+    return {**identity, "implementation_source": identity["implementation_source"].copy(),
+            "implementation": {**implementation, "files": implementation["files"].copy()}}
+
+
 def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None, source_evidence=None,
-               checked_targets=None):
+               checked_targets=None, backend_snapshot=None, strategy_snapshot=None):
+    """Bind one target. Callers supplying verifier or scalar snapshots must recheck them."""
+    backend = (implementation_identity() if backend_snapshot is None
+               else {**backend_snapshot, "files": backend_snapshot["files"].copy()})
     data = {"source_revision": ir["source_revision"], "source_dirty": ir["source_dirty"],
             "target_id": function["id"], "source_fingerprint": function["source_fingerprint"],
             "dependency_fingerprint": function["dependency_fingerprint"], "ir_fingerprint": function["ir_fingerprint"],
@@ -341,9 +351,10 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
             "type_contracts": contracts["types"], "profile_id": profile["id"],
             "profile_input_fingerprint": profile["input_fingerprint"], "profile_definitions": ir["profile_definitions"],
             "toolchain": ir["toolchain"], "tools": tools, "extractor": ir["implementation"],
-            "backend": implementation_identity(), "external_assumptions": function["assumptions"]}
+            "backend": backend, "external_assumptions": function["assumptions"]}
     if strategy is not None:
-        data["strategy"] = strategy_identity(strategy)
+        data["strategy"] = (strategy_identity(strategy) if strategy_snapshot is None
+                            else _copy_scalar_identity(strategy_snapshot))
         data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
     if source_evidence is not None:
         data["source_evidence"] = source_evidence
@@ -479,9 +490,33 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         raise VerificationError("counterexamples must map canonical IDs to argument lists")
     checked_targets = _checked_target_selection(checked_targets)
     checked_target_set = None if checked_targets is None else frozenset(checked_targets)
+    default_scalar = strategy is None
+    loaded = loaded_scalar_sources() if default_scalar else {}
+    strategy = ScalarStrategy() if default_scalar else strategy
     backend_before = implementation_identity()
-    strategy = ScalarStrategy() if strategy is None else strategy
     strategy_before = strategy_identity(strategy)
+    for name, source_hash in loaded.items():
+        path = name if name.startswith("shared/") else "verification/" + name
+        if (backend_before["files"].get(path) != source_hash
+                or strategy_before["implementation"]["files"].get(name) != source_hash
+                or (name == "strategy.py" and strategy_before["implementation_source"]["sha256"] != source_hash)):
+            raise VerificationError(f"loaded {path} does not match the captured identities")
+    # Injected strategies can have mutable configuration and need per-target validation.
+    snapshots = {"backend_snapshot": backend_before, "strategy_snapshot": strategy_before} if default_scalar else {}
+
+    def validate_scalar(source):
+        # Check the actual bytes read by the generator before AnTT's required LF normalization.
+        nonlocal expected_scalar
+        installed = hashlib.sha256(source).hexdigest()
+        if (backend_before["files"].get("verification/Scalar.antt") != installed
+                or strategy_before["implementation"]["files"]["Scalar.antt"] != installed):
+            raise VerificationError("installed Scalar.antt does not match the captured identities")
+        expected_scalar = installed
+        if b"\r" in source:
+            normalized = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            expected_scalar = hashlib.sha256(normalized).hexdigest()
+
+    generator_options = {"validate_scalar": validate_scalar} if default_scalar else {}
     native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
     selected_definitions = None if selected_definitions is None else copy.deepcopy(selected_definitions)
     current_implementation(extension=getattr(strategy, 'extension', None),
@@ -532,7 +567,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         for function in profile["functions"]:
             contract = joined[profile["id"], function["id"]]
             binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy,
-                                 source_evidence=initial_evidence, checked_targets=checked_targets)
+                                 source_evidence=initial_evidence, checked_targets=checked_targets, **snapshots)
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"],
                     "source": function["owner"], "annotation_status": contract["status"],
                     "binding": binding, "outcome": "unproved", "checks": {}}
@@ -559,14 +594,22 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
                     generator = getattr(strategy, "generate_source_contracts", generator)
                 if not callable(generator):
                     raise VerificationError("selected strategy has no generator for this proof scope")
+                expected_scalar = None
                 manifest = generator(ir, profile["id"], function["id"], contract, contracts,
-                                     project, tools.rattle_root, tools.antt_root)
+                                     project, tools.rattle_root, tools.antt_root, **generator_options)
                 manifest = select_backend(manifest, backend=tools.backend, semantics=ir["semantics"], project=project,
                                   proof_scope=proof_scope,
                                   input_fingerprint=verification_input_fingerprint(
                                       ir, profile["id"], function["id"], contract, contracts))
-                if set(manifest.files) != set(snapshot(project, proof_scope=proof_scope)):
+                generated_inputs = snapshot(project, proof_scope=proof_scope)
+                if set(manifest.files) != set(generated_inputs):
                     raise VerificationError("manifest does not enumerate the generated proof inputs")
+                if default_scalar and (
+                    expected_scalar is None
+                    or generated_inputs.get("specs/Scalar.antt") != expected_scalar
+                    or generated_inputs.get("specification/src/Scalar.antt") != expected_scalar
+                ):
+                    raise VerificationError("generated Scalar.antt does not match the captured identities")
                 if digest({"ir": ir, "contracts": contracts}) != inputs_fingerprint:
                     raise VerificationError("generator modified its actual source inputs")
             except Unsupported as error:
@@ -576,6 +619,8 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
             (project / "manifest.json").write_text(json.dumps(asdict(manifest), indent=2) + "\n")
             item["manifest"] = asdict(manifest)
             item.update(tools.check(project, manifest=manifest, proof_scope=proof_scope))
+            if default_scalar and item["generated_inputs"] != generated_inputs:
+                raise VerificationError("generated inputs changed before proof checking")
             if item["outcome"] == "proved" and binding["external_assumptions"]:
                 item["outcome"] = "conditional"
             witness = (counterexamples or {}).get(function["id"])

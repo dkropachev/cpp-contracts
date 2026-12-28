@@ -97,6 +97,15 @@ caller JSON nor certifies its semantic claims. New source assessment requires a
 fresh run. Parser and byte-mutation tests use synthetic metadata and inert
 files; they establish no optimization proof or successful Rattle invocation.
 
+`assess` checks the entire report with the driver's pinned AnTT root before
+building bridges for examined dev targets. Each bridge still checks its own
+source binding and evidence across both presets. Before publishing a nonempty
+batch, `assess` checks the report and staged bridges together, deriving the
+AnTT root from Rattle as a standalone consumer would. Failure leaves the
+bridge list off the report. These checks sample retained files at the batch
+boundaries and cannot detect every transient write. Standalone bridge creation
+and revalidation each check the entire report on every call.
+
 `kernel_cache_closure(graph, target="//:checked")` derives every proof-cache
 output from the transitive producer DAG of the selected actual verdict. It
 retains library contract and theorem caches, checked logic and verdict caches;
@@ -329,7 +338,10 @@ and all file digests match. Otherwise it runs both kernels again. A shared
 record names dev in `reused_from` and retains the original working directory
 and log. Each preset checks the transcript against its own MIR and quotation
 modules. Freshness validation requires the matching dev record and checks
-both input trees again. No run is imported from outside the assessment.
+both input trees again. The tool check for each preset and every Program
+check, including a shared run, independently reopen `antt-core` and hash
+it through EOF. Only the read buffer is reused within a digest. No run is
+imported from outside the assessment.
 
 The assessment requires the printed `Program.theorem` to match the complete expected
 `IsVerified` statement, including x86-64, type-depth limit, Linux system calls

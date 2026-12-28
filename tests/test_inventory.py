@@ -1,5 +1,6 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
+from collections import deque
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -469,6 +470,48 @@ inline std::function<void()> callback([] {});
     def test_source_cursor_bindings_cover_every_inventory_identity(self):
         self.assert_source_cursor_bindings()
 
+    def test_extract_resolves_each_filename_once_per_declaration(self):
+        from cpp_contracts.inventory.extract import _extract
+
+        header = self.root / "src/begin.hh"
+        header.write_text("void\n")
+        file = self.root / "src/first.cc"
+        file.write_text('void one();\n#include "begin.hh"\ntwo();\n')
+        clang, source = Clang(), SourceContext(self.root, ["."])
+        with clang.parse(file, ["-std=c++23"]) as tu:
+            with patch.object(source, "path", wraps=source.path) as resolve:
+                entries, excluded = _extract(clang, tu, source, "src/first.cc")
+        self.assertEqual(excluded, {})
+        self.assertEqual([Path(call.args[0]) for call in resolve.call_args_list], [file, file, header])
+        declarations = {entry["qualified_name"]: entry["declarations"][0] for entry in entries.values()}
+        self.assertIsNot(declarations["one"]["location"], declarations["one"]["spelling_location"])
+        self.assertEqual(declarations["two"]["extent"], {
+            "begin": {"file": "src/begin.hh", "line": 1, "column": 1, "offset": 0},
+            "end": {"file": "src/first.cc", "line": 3, "column": 6, "offset": file.read_text().index("two") + 5},
+        })
+
+    def test_declaration_paths_refresh_between_macro_expansions(self):
+        from cpp_contracts.inventory.extract import _function
+
+        file = self.root / "src/first.cc"
+        file.write_text("#define DECLARE(name) void name()\nDECLARE(one);\nDECLARE(two);\n")
+        other = self.root / "src/second.cc"
+        other.write_text(file.read_text())
+        alias = self.root / "src/alias.cc"
+        alias.symlink_to(file)
+        clang, source = Clang(), SourceContext(self.root, ["."])
+        with clang.parse(alias, ["-std=c++23"]) as tu:
+            (first, _), (second, _) = function_cursors(clang, tu, source)
+            before = _function(clang, first, source, {})["declarations"][0]
+            alias.unlink()
+            alias.symlink_to(other)
+            after = _function(clang, second, source, {})["declarations"][0]
+        for declaration, filename in ((before, "src/first.cc"), (after, "src/second.cc")):
+            self.assertEqual(declaration["location"]["file"], filename)
+            self.assertEqual(declaration["spelling_location"]["file"], filename)
+            self.assertEqual(declaration["location"]["column"], 1)
+            self.assertEqual(declaration["spelling_location"]["column"], 9)
+
     def test_source_walk_resolves_only_function_and_lambda_scope(self):
         from cpp_contracts.inventory.extract import _source_nodes
 
@@ -485,6 +528,19 @@ inline std::function<void()> callback([] {});
             self.assertEqual([(clang.kind(node), clang.string(clang.getCursorSpelling(owner)) if owner else None)
                               for node, owner, _ in nodes if clang.kind(node) in {"IntegerLiteral", "DeclRefExpr"}],
                              [("IntegerLiteral", None), ("DeclRefExpr", "twice"), ("DeclRefExpr", "twice")])
+
+    def test_source_walk_discards_replay_for_a_distinct_cursor_object(self):
+        file = self.root / "src/first.cc"
+        file.write_text("void f() { auto local = [] {}; }\n")
+        clang, source = Clang(), SourceContext(self.root, ["."])
+        with clang.parse(file, ["-std=c++23"]) as tu:
+            replay = deque()
+            functions = function_cursors(clang, tu, source, child_replay=replay)
+            outer, _ = next(functions)
+            # Identical native cursor data alone must never authorize reuse.
+            replay.append((type(outer).from_buffer_copy(outer), []))
+            self.assertEqual([is_lambda for _, is_lambda in functions], [True])
+            self.assertFalse(replay)
 
     def test_extract_skips_unused_body_locations_and_keeps_call_site(self):
         from cpp_contracts.inventory.extract import _extract

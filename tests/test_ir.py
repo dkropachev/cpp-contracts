@@ -18,7 +18,7 @@ from cpp_contracts.ir import extract_ir, IRError, validate, current_implementati
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.ir.identity import implementation_identity
-from cpp_contracts.ir.extract import Lowerer
+from cpp_contracts.ir.extract import Lowerer, _link
 from cpp_contracts.ir.schema import walk_nodes, SCHEMA_VERSION
 
 
@@ -41,6 +41,59 @@ def prepare(root):
 def extract(root, **options):
     return extract_ir(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                       ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+class LinkTests(unittest.TestCase):
+    @staticmethod
+    def function(name, *targets, external=(), assumptions=(), status="extracted"):
+        return {"id": name, "extraction_status": status, "assumptions": list(assumptions),
+                "body": [{"op": "call", "target": target} for target in targets] if status == "extracted" else None,
+                "source_references": [{"id": target, "external": target in external} for target in targets]}
+
+    def test_recursive_callers_propagate_status_and_assumptions_independently(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                entry = self.function("entry", "left", "right", "left")
+                left = self.function("left", "right", "missing", external=("missing",))
+                right = self.function("right", "left", "bad", "support", external=("support",))
+                bad = self.function("bad", status="unsupported")
+                support = self.function("support", assumptions=("standard-scalar-allocation-v1",))
+                functions = [entry, left, right, bad, support]
+                _link(functions[::-1] if reverse else functions)
+
+                for caller in (entry, left, right):
+                    self.assertEqual(caller["closure_status"], "unsupported")
+                    self.assertEqual(caller["proof_status"], "unsupported")
+                    self.assertEqual(caller["assumptions"], ["standard-scalar-allocation-v1"])
+                    self.assertIsNot(caller["assumptions"], support["assumptions"])
+                self.assertEqual(bad["assumptions"], [])
+                self.assertEqual(support["proof_status"], "unproved")
+                self.assertEqual([(d["target"], d["status"]) for d in entry["dependencies"]],
+                                 [("left", "unsupported"), ("right", "unsupported")])
+                self.assertEqual(left["dependencies"][0], {"target": "missing", "kind": "external",
+                                                           "status": "assumption-required", "used_as_axiom": False})
+                self.assertEqual(right["dependencies"][-1], {"target": "support", "kind": "external",
+                                                             "status": "unproved", "used_as_axiom": False})
+
+    def test_assumption_only_cycle_preserves_unproved_status_and_sorted_union(self):
+        first = self.function("first", "second", assumptions=("z",))
+        second = self.function("second", "first", "second", assumptions=("a",))
+        isolated = self.function("isolated", assumptions=("y", "b", "y"))
+        _link([first, second, isolated])
+        for function in (first, second, isolated):
+            self.assertEqual(function["closure_status"], "extracted")
+            self.assertEqual(function["proof_status"], "unproved")
+        self.assertEqual(first["assumptions"], ["a", "z"])
+        self.assertEqual(second["assumptions"], ["a", "z"])
+        self.assertEqual(isolated["assumptions"], ["b", "y"])
+
+    def test_missing_internal_target_seeds_incomplete_closure(self):
+        caller = self.function("caller", "callee")
+        callee = self.function("callee", "missing")
+        _link([caller, callee])
+        self.assertEqual(callee["dependencies"][0]["status"], "missing")
+        self.assertEqual(caller["dependencies"][0]["status"], "incomplete")
+        self.assertEqual(caller["proof_status"], "incomplete")
 
 
 class SourceCaptureTests(unittest.TestCase):

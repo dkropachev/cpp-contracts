@@ -9,7 +9,10 @@ into ambiguous arithmetic or silent axioms.
 
 import hashlib
 import json
+from pathlib import Path
 import re
+
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 SCHEMA_VERSION = 1
 SEMANTICS = "cpp-contracts.shared-scalar.v1"

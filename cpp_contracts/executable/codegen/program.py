@@ -4,14 +4,14 @@ import json
 from pathlib import Path
 import re
 
-from cpp_contracts.verification.check import invoke
+from cpp_contracts.verification.check import file_hash, invoke
 from ..constructive_logic import (
     ConstructiveIsolationError,
     has_upstream_axiom_modules,
     prepare_constructive_caches,
     verify_constructive_isolation,
 )
-from .actions import BackendError, input_snapshot, sha256
+from .actions import BackendError, input_snapshot
 from .closure import kernel_cache_closure
 from .transcript import kernel_observations
 
@@ -275,7 +275,7 @@ def require_current_program(
     elif run["cwd"] != str(root):
         raise BackendError("changed Program evidence")
     if (run["command"] != command
-            or sha256(core["file"]) != core["sha256"]
+            or file_hash(core["file"]) != core["sha256"]
             or type(run["exit_code"]) is not int
             or run["exit_code"] != 0
             or run["status"] != "checked"

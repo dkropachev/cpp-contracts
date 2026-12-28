@@ -1,4 +1,4 @@
-"""Actual Clang capture regression: unrelated pseudo/dependent types need no layout."""
+"""Regression tests for actual Clang AST capture."""
 import base64
 import json
 import os
@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory import SourceContext, function_cursors, inventory
+from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.preservation import ast
 from cpp_contracts.preservation.generate import AstModel, Unsupported
 
@@ -18,6 +19,35 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 
 
 class CaptureTests(unittest.TestCase):
+    def test_nested_call_arguments_are_captured_once_per_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested.cc"
+            path.write_text("""
+                #define VALUES 1u, 2u
+                unsigned combine(unsigned, unsigned);
+                unsigned selected() { return combine(combine(VALUES), 3u); }
+            """)
+            clang = ast.IRClang()
+            source = ast.SourceContext(path.parent, (".",))
+            with clang.parse(path, ["-std=c++23"]) as tu:
+                cursor, = (c for c, _ in ast.function_cursors(clang, tu, source) if clang.isCursorDefinition(c))
+                with patch.object(clang, "integer", wraps=clang.integer) as integer, \
+                        patch.object(clang, "Cursor_getArgument", wraps=clang.Cursor_getArgument) as argument:
+                    first = ast._tree(clang, source, cursor)
+                    self.assertEqual(integer.call_count, 3)
+                    self.assertEqual(argument.call_count, 4)
+                    second = ast._tree(clang, source, cursor)
+                    self.assertEqual(integer.call_count, 6)
+        self.assertEqual(first, second)
+        outer = first["children"][0]["children"][0]["children"][0]
+        inner, last = outer["arguments"]
+        self.assertEqual(outer["children"][1:], [inner, last])
+        self.assertEqual(inner["children"][1:], inner["arguments"])
+        # The two distinct literals have the same macro expansion extent.
+        self.assertEqual(inner["arguments"][0]["source"], inner["arguments"][1]["source"])
+        self.assertEqual([arg["literal"] for arg in inner["arguments"]], [1, 2])
+        self.assertEqual(last["literal"], 3)
+
     def test_bound_member_and_dependent_types_preserve_selected_scalar_capture(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"
@@ -125,6 +155,33 @@ class TargetCaptureTests(unittest.TestCase):
         self.inputs[1].write_text(json.dumps([{"directory": str(self.root), "file": name,
             "arguments": ["clang++", "-c", name]} for name in files]))
 
+    def test_tree_keeps_exact_spellings_without_per_token_locations(self):
+        path = self.root / "tokens.cc"
+        path.write_text("#define STEP 1u\nunsigned f(unsigned x) { return x /* increment */ + STEP; }\n")
+        clang = IRClang()
+        source = SourceContext(self.root, (".",))
+        with clang.parse(path, ["-std=c++23"]) as tu:
+            (cursor, _), = function_cursors(clang, tu, source)
+            with patch.object(clang, "token_spellings", lambda c: [t["spelling"] for t in clang.tokens(c)]):
+                expected = ast._tree(clang, source, cursor)
+            with patch.object(clang, "getTokenKind", wraps=clang.getTokenKind) as kind, \
+                    patch.object(clang, "getTokenLocation", wraps=clang.getTokenLocation) as location:
+                self.assertEqual(ast._tree(clang, source, cursor), expected)
+                kind.assert_not_called()
+                location.assert_not_called()
+
+    def test_spelling_failure_propagates_and_releases_tokens(self):
+        path = self.root / "tokens.cc"
+        path.write_text("unsigned f() { return 1u; }\n")
+        clang = IRClang()
+        with clang.parse(path, ["-std=c++23"]) as tu:
+            (cursor, _), = function_cursors(clang, tu, SourceContext(self.root, (".",)))
+            with patch.object(clang, "getTokenSpelling", side_effect=ValueError("bad spelling")), \
+                    patch.object(clang, "disposeTokens", wraps=clang.disposeTokens) as dispose:
+                with self.assertRaisesRegex(ValueError, "bad spelling"):
+                    clang.token_spellings(cursor)
+                dispose.assert_called_once()
+
     def test_target_keeps_each_header_context_and_checks_unrelated_buffers(self):
         (self.root / "shared.hpp").write_text("""
             inline unsigned helper() { return 1u; }
@@ -155,6 +212,18 @@ class TargetCaptureTests(unittest.TestCase):
         self.assertFalse(report["profiles"][1]["observations"])
         self.assertEqual(codec.b64encode.call_count, sum(len(o["parsed_buffers"]) for o in expected))
         codec.b64decode.assert_not_called()
+
+        spellings = IRClang.token_spellings
+        def reject_sibling(clang, cursor):
+            tokens = spellings(clang, cursor)
+            if "other" in tokens:
+                raise ValueError("unrelated definition failed")
+            return tokens
+
+        with patch.object(ast, "inventory", return_value=full["inventory"]), \
+                patch.object(IRClang, "token_spellings", reject_sibling), \
+                self.assertRaisesRegex(ValueError, "unrelated definition failed"):
+            ast._capture(target, *self.inputs, selected_profiles=profiles)
 
         sibling.write_text("unsigned other() { return 1u; }")
         with patch.object(ast, "inventory", return_value=full["inventory"]), \

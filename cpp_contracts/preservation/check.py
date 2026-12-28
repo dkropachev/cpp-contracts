@@ -563,6 +563,13 @@ class AnTTTools:
         return {"status": status, "scope": "AST-model-to-IR only", "project": str(project), "checks": checks, "generated_inputs": before}
 
 
+def _require_scalar_model(relation, verification):
+    """The generator can copy a transient edit between verifier identity scans."""
+    expected = verification["files"].get("verification/Scalar.antt")
+    if not expected or relation["generated_inputs"].get("src/Scalar.antt") != expected:
+        raise VerificationError("generated Scalar.antt differs from the bound verifier model")
+
+
 def _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
             relation_generator, semantics, external_assumptions=(), configuration=None,
             builtin_targets=(), builtin_ir_receipts=None, **options):
@@ -571,6 +578,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     This development API never emits a proved executable/source-preservation
     result. Its successful checks cover only the stated AST-model→IR relation.
     Source contracts are retained/bound, not established by this equality check.
+    Each binding uses the report's initial verifier identity. Recheck that
+    identity independently before publishing the report.
     """
     directory = Path(output_directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -625,7 +634,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
             fn_assumptions = sorted(set(external_assumptions) | set(function.get("assumptions", ())))
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"], "outcome": "unproved",
                     "source_location": source_location, "compiler_flags": compiler_flags, "assumptions": fn_assumptions,
-                    "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity),
+                    "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity,
+                                                           backend_snapshot=verification),
                                 "preservation": implementation, "ast_observations": observation_digest}, "relations": []}
             result["functions"].append(item)
             if function["closure_status"] != "extracted":
@@ -641,6 +651,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                 try:
                     relation_generator(observation, ir, profile, function, contract, contracts, project, tools.antt_root)
                     relation = tools.check(project)
+                    if semantics == SEMANTICS:
+                        _require_scalar_model(relation, verification)
                     relation["context"] = observation["context"]
                     item["relations"].append(relation)
                     if relation["status"] == "tool-error":
@@ -716,6 +728,12 @@ def assess_loops(source_root, compilation_database, profiles, toolchain_lock, ou
 
 def require_current_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
     """Reject stale provenance; this is not a semantic proof or receipt verifier."""
+    _validated_source_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options)
+    return True
+
+
+def _validated_source_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
+    """Return the fresh source capture only after validating all preservation evidence."""
     from .state import SEMANTICS as STATE_SEMANTICS
     from .loop_generate import SEMANTICS as LOOP_SEMANTICS
     if report.get("kind") != "preservation-development-assessment" or report.get("outcome") not in {"unproved", "tool-error"}:
@@ -741,7 +759,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     if report["semantics"] in {STATE_SEMANTICS, LOOP_SEMANTICS}:
         from cpp_contracts.lifetime import extension
         options = {**options, "extension": extension(builtin_targets=builtin_targets, builtin_receipts=[])}
-    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    inputs = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ir, contracts, joined = inputs
     ast = capture(source_root, compilation_database, profiles, toolchain_lock,
                   builtin_targets=builtin_targets, builtin_receipts=[], **options)
     lock = json.loads(Path(toolchain_lock).read_text())
@@ -804,6 +823,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
             for relation in item["relations"]:
                 if snapshot(relation["project"]) != relation["generated_inputs"]:
                     raise VerificationError("generated preservation model or theorem inputs are stale")
+                if report["semantics"] == SEMANTICS:
+                    _require_scalar_model(relation, expected_ver["backend"])
                 checks = relation.get("checks")
                 if not isinstance(checks, dict) or not checks:
                     raise VerificationError("preservation relation lacks checker receipts")
@@ -825,4 +846,4 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
         verify_preservation_summary(report["preservation_summary"])
         if report["preservation_summary"] != preservation_summary(report, ir=ir, ast=ast):
             raise VerificationError("retained preservation summary differs from fresh extraction")
-    return True
+    return inputs

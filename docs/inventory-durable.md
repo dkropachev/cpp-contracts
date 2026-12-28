@@ -34,9 +34,11 @@ Native parsing and per-TU extraction retain their existing resource needs.
 Only profile accumulation moves to disk. The original
 full record fields remain in storage and in `inventory.json.gz`. A canonical
 stream encoder computes the exact ordinary logical profile input fingerprint
-without constructing the entire JSON string in memory. After final validation,
-`manifest.json` is the atomic completion marker. A final archive without that
-marker is not a completed result.
+without constructing the entire JSON string in memory. It encodes small
+string-only objects such as dependency records in one call, preserving sorted
+keys and ASCII escapes. Larger objects and nested values still stream in parts.
+After final validation, `manifest.json` is the atomic completion marker.
+A final archive without that marker is not a completed result.
 
 The manifest binds Python/SQLite versions, every inventory/contracts/coverage implementation module,
 exact configuration file bytes, database/archive bytes, complete logical report,
@@ -45,6 +47,11 @@ artifact files, unexpected journal paths, corruption, missing/reordered records,
 incomplete profiles, stale installed implementations and concurrent artifact
 changes. Hashes detect changes; they are not signatures or independent source
 attestation. Guarded current-source/native replay remains required.
+
+When opening an inventoried profile, the reader checks the order of disk-backed
+function IDs while hashing the logical report. It validates each command while
+recomputing the profile input fingerprint. CLI dispatch rechecks command paths
+against the live filesystem, including paths for excluded translation units.
 
 ## Annotation and backlog access
 

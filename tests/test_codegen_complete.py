@@ -13,6 +13,7 @@ import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.executable.codegen import (
     CONDITIONAL_ASSUMPTIONS,
@@ -20,6 +21,8 @@ from cpp_contracts.executable.codegen import (
     TRUSTED_BACKEND_COMPONENTS,
     UNSUPPORTED_TRANSFORMATIONS,
     EntryConfig,
+    bridge,
+    check,
     connect_preservation_to_codegen,
     extract_optimization_flags,
     invalidation_axes,
@@ -48,7 +51,9 @@ from cpp_contracts.executable.codegen.observation import (
     _inputs as obs_inputs,
     _models as obs_models,
 )
-from cpp_contracts.executable.codegen.program import _command as program_command, _statement as program_statement
+from cpp_contracts.executable.codegen.program import (
+    _command as program_command, _statement as program_statement, require_current_program,
+)
 from cpp_contracts.executable.codegen.theorem import verdict_mir
 from cpp_contracts.executable.codegen.transcript import _GLOBAL, kernel_observations
 from cpp_contracts.executable.encoding import checksum
@@ -675,6 +680,87 @@ def _build_full_evidence_fixture(
     }
 
 
+class AssessmentBridgeTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fx = _build_full_evidence_fixture(root)
+        self.antt_root = root / "antt-root"
+        self.pres = fx["preservation"]
+        self.report = fx["codegen"]
+        self.second = "b" * 64
+
+        def second_binding(original):
+            binding = {**original, "target_id": self.second,
+                       "contract": {**original["contract"], "target_id": self.second}}
+            binding.pop("fingerprint")
+            return {**binding, "fingerprint": digest(binding)}
+
+        functions = self.pres["profiles"][0]["functions"]
+        binding = functions[0]["binding"]
+        functions.append({**functions[0], "target_id": self.second,
+                          "binding": {**binding, "verification": second_binding(binding["verification"])}})
+        metadata = self.report["source_preservation"]
+        Path(metadata["file"]).write_text(json.dumps(self.pres))
+        metadata["file_sha256"] = sha256(metadata["file"])
+        for config in self.report["configurations"]:
+            functions = config["profiles"][0]["functions"]
+            functions.append({"target_id": self.second, "outcome": "unproved", "source_outcome": "unsupported",
+                              "source_binding": second_binding(functions[0]["source_binding"])})
+
+    def batch(self):
+        return bridge._assessment_bridges(self.pres, self.report, antt_root=self.antt_root)
+
+    def test_batch_matches_individual_bridges_and_checks_both_boundaries(self):
+        with patch.object(check, "require_current_artifacts", wraps=require_current_artifacts) as validate:
+            bridges = self.batch()
+            self.assertEqual(validate.call_count, 2)
+            self.assertEqual(validate.call_args_list[0].kwargs, {"antt_root": self.antt_root})
+            self.assertEqual(validate.call_args_list[1].kwargs, {})
+        self.assertEqual(bridges, [
+            connect_preservation_to_codegen(self.pres, self.report, profile_id=PROFILE_ID, target_id=target)
+            for target in (TARGET_ID, self.second)
+        ])
+
+        # Even the target without a backend depends on the rest of the report.
+        Path(self.report["configurations"][1]["source_report"]).write_text("changed")
+        with self.assertRaisesRegex(BackendError, "retained source report changed"):
+            connect_preservation_to_codegen(self.pres, self.report, profile_id=PROFILE_ID, target_id=self.second)
+        with self.assertRaisesRegex(BackendError, "retained source report changed"):
+            require_current_bridge(bridges[1], self.pres, self.report)
+
+    def test_change_to_first_target_during_last_build_discards_batch(self):
+        build = bridge._build_bridge
+
+        def change_input(*args, **kwargs):
+            result = build(*args, **kwargs)
+            if result["target_id"] == self.second:
+                backend = self.report["configurations"][1]["profiles"][0]["functions"][0]["backend"]
+                (Path(backend["execution_root"]) / "checked_linux_logic/logic.bin").write_bytes(b"changed")
+            return result
+
+        with patch.object(bridge, "_build_bridge", change_input):
+            with self.assertRaisesRegex(BackendError, "retained backend input changed"):
+                self.batch()
+        self.assertNotIn("preservation_bridges", self.report)
+
+    def test_unexamined_still_checks_artifacts_once(self):
+        self.report["configurations"][0]["profiles"][0]["status"] = "unexamined"
+        with patch.object(check, "require_current_artifacts", wraps=require_current_artifacts) as validate:
+            self.assertEqual(self.batch(), [])
+            validate.assert_called_once_with(self.report, antt_root=self.antt_root)
+
+    def test_invalid_later_request_or_duplicate_target_discards_batch(self):
+        dev, o3 = [config["profiles"][0]["functions"] for config in self.report["configurations"]]
+        dev[1]["target_id"] = ""
+        with self.assertRaisesRegex(BackendError, "non-empty target_id"):
+            self.batch()
+        dev[1]["target_id"] = self.second
+        o3.append(o3[1])
+        with self.assertRaisesRegex(BackendError, "lacks unique target"):
+            self.batch()
+        self.assertNotIn("preservation_bridges", self.report)
+
+
 class PreservationToCodegenBridgeTests(unittest.TestCase):
     def test_supported_dev_and_o3_bridge_closure_and_shared_program_reuse(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -865,6 +951,36 @@ class ReportingAndBoundariesTests(unittest.TestCase):
 
 
 class NegativeTransformationFixturesTests(unittest.TestCase):
+    def test_core_changes_during_ordinary_and_shared_program_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original = bytes(1024 * 1024) + b"A"
+            changed = original[:-1] + b"B"
+            fixture = _build_full_evidence_fixture(Path(temporary), antt_core_bytes=original)
+            core = fixture["bins"]["antt_core"]
+            report = fixture["codegen"]
+            core.write_bytes(changed)
+            with self.assertRaisesRegex(BackendError, "retained proof tool binary changed"):
+                require_current_artifacts(report)
+            core.write_bytes(original)
+
+            for shared in (False, True):
+                def check_program(backend, *args, **kwargs):
+                    if ("reused_from" in backend["program"]) != shared:
+                        return require_current_program(backend, *args, **kwargs)
+                    # Change only the final byte after the preset's tool check, then
+                    # restore it before any end-of-configuration check could see it.
+                    core.write_bytes(changed)
+                    try:
+                        return require_current_program(backend, *args, **kwargs)
+                    finally:
+                        core.write_bytes(original)
+
+                with (self.subTest(shared=shared),
+                      patch("cpp_contracts.executable.codegen.check.require_current_program", check_program),
+                      self.assertRaisesRegex(BackendError, "changed Program evidence")):
+                    require_current_artifacts(report)
+            self.assertTrue(require_current_artifacts(report))
+
     def test_forbidden_optimization_and_fallback_flags_rejected_everywhere(self):
         forbidden_flags = (
             "--fallback", "--fallback=1", "--unproved", "--unproved=1",
