@@ -1,0 +1,1768 @@
+//! Native Rust dynamic FFI loader for pinned `libclang.so` (CINDEX 0.64 / Clang 22.1.8)
+//! using `libc::dlopen`/`dlsym`/`dladdr` with zero extra FFI crates.
+//!
+//! Extracts C++ functions, canonical USR/IDs (`clang:<sha256>`), signatures,
+//! return/parameter types, qualifiers (`const`, `static`, `virtual`, `pure_virtual`,
+//! `noexcept` EST `{1, 4, 7}` vs `{5, 6, 9}`), source locations (`owner`),
+//! macro owners, class/record layouts, and diagnostics in parallel via `rayon`.
+
+use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_longlong, c_uint, c_void};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+
+use crate::compile_commands::{
+    compute_unobserved_source_files, CompileCommandEntry, CompileDatabase, ProfileSpec, ScopeFilter,
+};
+use crate::error::CppFrontendError;
+
+/// Unconditional `noexcept` Clang exception specification types (`DynamicNone=1`,
+/// `BasicNoexcept=4`, `Uninstantiated=7`).
+pub const UNCONDITIONAL_NOEXCEPT_EST: &[i32] = &[1, 4, 7];
+
+/// Conditional, computed, unevaluated, or MSVC nothrow exception specification types
+/// (`ComputedNoexcept=5`, `Unevaluated=6`, `NoThrow=9`).
+pub const COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST: &[i32] = &[5, 6, 9];
+
+/// Default search paths for `libclang.so` when `LIBCLANG_LIBRARY` is unset.
+pub const DEFAULT_LIBCLANG_CANDIDATES: &[&str] = &[
+    "/usr/local/lib64/libclang.so",
+    "/usr/local/lib/libclang.so",
+    "/usr/lib/x86_64-linux-gnu/libclang.so",
+    "/usr/lib64/libclang.so",
+    "libclang.so",
+];
+
+// --- Raw CINDEX ABI Structs ---
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CXString {
+    data: *const c_void,
+    private_flags: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CXCursor {
+    kind: c_uint,
+    xdata: c_int,
+    data: [*const c_void; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CXType {
+    kind: c_uint,
+    data: [*const c_void; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CXSourceLocation {
+    ptr_data: [*const c_void; 2],
+    int_data: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CXSourceRange {
+    ptr_data: [*const c_void; 2],
+    begin_int_data: c_uint,
+    end_int_data: c_uint,
+}
+
+type CXIndex = *mut c_void;
+type CXTranslationUnit = *mut c_void;
+type CXFile = *mut c_void;
+type CXDiagnostic = *mut c_void;
+type CXPrintingPolicy = *mut c_void;
+
+type CXCursorVisitor =
+    extern "C" fn(cursor: CXCursor, parent: CXCursor, client_data: *mut c_void) -> c_uint;
+type CXInclusionVisitor = extern "C" fn(
+    included_file: CXFile,
+    inclusion_stack: *const CXSourceLocation,
+    include_len: c_uint,
+    client_data: *mut c_void,
+);
+
+const CX_CHILD_VISIT_CONTINUE: c_uint = 1;
+const CX_TU_DETAILED_PREPROCESSING_RECORD: c_uint = 0x01;
+
+// --- Public Extracted Data Types ---
+
+/// Resolved `libclang` shared library identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibClangIdentity {
+    pub requested_path: String,
+    pub resolved_path: Option<String>,
+    pub sha256: Option<String>,
+    pub clang_version: String,
+    pub resource_dir: Option<String>,
+}
+
+/// Source location matching `owner` schema in `contracts-sidecar`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLoc {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub offset: u32,
+}
+
+/// Function qualifiers extracted from libclang.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionQualifiers {
+    #[serde(rename = "const")]
+    pub is_const: bool,
+    #[serde(rename = "static")]
+    pub is_static: bool,
+    #[serde(rename = "virtual", default)]
+    pub is_virtual: bool,
+    #[serde(rename = "pure_virtual", default)]
+    pub is_pure_virtual: bool,
+    #[serde(rename = "ref")]
+    pub ref_qualifier: String,
+    pub exception_specification: i32,
+}
+
+impl FunctionQualifiers {
+    /// True iff `exception_specification` is in unconditional noexcept EST `{1, 4, 7}`.
+    pub fn is_unconditional_noexcept(&self) -> bool {
+        UNCONDITIONAL_NOEXCEPT_EST.contains(&self.exception_specification)
+    }
+
+    /// True iff `exception_specification` is in computed/unevaluated/nothrow EST `{5, 6, 9}`.
+    pub fn is_computed_or_unevaluated_noexcept(&self) -> bool {
+        COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST.contains(&self.exception_specification)
+    }
+}
+
+/// Extracted C++ function parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub cpp_type: String,
+    pub canonical_type: String,
+}
+
+/// Extracted C++ template parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateParam {
+    pub kind: String,
+    pub name: String,
+}
+
+/// Enclosing semantic context entry (namespace/class/template).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextEntry {
+    pub kind: String,
+    pub name: String,
+    pub usr: String,
+}
+
+/// Macro expansion overlapping a declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacroOwner {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub begin_offset: u32,
+    pub end_offset: u32,
+}
+
+/// Extracted concrete template argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateArgInfo {
+    pub index: u32,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpp_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integral_value: Option<i64>,
+}
+
+/// Extracted C++ function inventory entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedFunction {
+    pub id: String,
+    pub usr: String,
+    pub kind: String,
+    pub qualified_name: String,
+    pub display_name: String,
+    pub signature: String,
+    pub canonical_signature: String,
+    pub result_type: String,
+    pub canonical_result_type: String,
+    pub parameters: Vec<FunctionParam>,
+    pub template_parameters: Vec<TemplateParam>,
+    pub template_context: Vec<ContextEntry>,
+    pub qualifiers: FunctionQualifiers,
+    pub access: String,
+    pub classification: String,
+    pub owner: SourceLoc,
+    pub spelling_location: SourceLoc,
+    pub ownership: String,
+    pub macro_owners: Vec<MacroOwner>,
+    pub translation_units: Vec<String>,
+    pub source_fingerprint: String,
+    pub dependency_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_args: Vec<TemplateArgInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_template_usr: Option<String>,
+}
+
+/// Extracted class/struct/union field layout info.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedField {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub cpp_type: String,
+    pub canonical_type: String,
+    pub offset_bits: i64,
+    pub size_bytes: i64,
+    pub align_bytes: i64,
+    pub has_default_initializer: bool,
+}
+
+/// Extracted C++ base class specifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedBase {
+    #[serde(rename = "type")]
+    pub cpp_type: String,
+    pub canonical_type: String,
+    pub usr: String,
+}
+
+/// Extracted C++ record (class/struct/union/template) entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedRecord {
+    pub id: String,
+    pub usr: String,
+    pub kind: String,
+    pub cpp: String,
+    pub qualified_name: String,
+    pub size_bytes: i64,
+    pub align_bytes: i64,
+    pub bases: Vec<ExtractedBase>,
+    pub fields: Vec<ExtractedField>,
+    pub owner: SourceLoc,
+    pub is_template_specialization: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_template_usr: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_args: Vec<TemplateArgInfo>,
+}
+
+/// Extracted Clang diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractedDiagnostic {
+    pub severity: u32,
+    pub message: String,
+    pub location: Option<SourceLoc>,
+}
+
+/// Included file with SHA-256 of Clang's parsed file buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncludedFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Extraction outcome for a single translation unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuExtractionResult {
+    pub context_id: String,
+    pub file: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_reason: Option<String>,
+    pub arguments: Vec<String>,
+    pub diagnostics: Vec<ExtractedDiagnostic>,
+    pub dependencies: Vec<IncludedFile>,
+    pub functions: Vec<ExtractedFunction>,
+    pub records: Vec<ExtractedRecord>,
+}
+
+/// Complete extraction result for a single profile (`dialect` × `mode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInventory {
+    pub id: String,
+    pub dialect: String,
+    pub mode: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub translation_units: Vec<TuExtractionResult>,
+    pub functions: Vec<ExtractedFunction>,
+    pub records: Vec<ExtractedRecord>,
+    pub unobserved_source_files: Vec<String>,
+    pub error_diagnostic_count: usize,
+    pub input_fingerprint: String,
+}
+
+// --- Dynamic FFI Table ---
+
+#[allow(non_snake_case)]
+struct ClangVtable {
+    clang_getCString: unsafe extern "C" fn(CXString) -> *const c_char,
+    clang_disposeString: unsafe extern "C" fn(CXString),
+    clang_getClangVersion: unsafe extern "C" fn() -> CXString,
+    clang_createIndex: unsafe extern "C" fn(c_int, c_int) -> CXIndex,
+    clang_disposeIndex: unsafe extern "C" fn(CXIndex),
+    clang_parseTranslationUnit2: unsafe extern "C" fn(
+        CXIndex,
+        *const c_char,
+        *const *const c_char,
+        c_int,
+        *mut c_void,
+        c_uint,
+        c_uint,
+        *mut CXTranslationUnit,
+    ) -> c_int,
+    clang_disposeTranslationUnit: unsafe extern "C" fn(CXTranslationUnit),
+    clang_getTranslationUnitCursor: unsafe extern "C" fn(CXTranslationUnit) -> CXCursor,
+    clang_visitChildren: unsafe extern "C" fn(CXCursor, CXCursorVisitor, *mut c_void) -> c_uint,
+    clang_getCursorKindSpelling: unsafe extern "C" fn(c_uint) -> CXString,
+    clang_getCursorSpelling: unsafe extern "C" fn(CXCursor) -> CXString,
+    clang_getCursorDisplayName: unsafe extern "C" fn(CXCursor) -> CXString,
+    clang_getCursorUSR: unsafe extern "C" fn(CXCursor) -> CXString,
+    clang_getCanonicalCursor: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_getCursorSemanticParent: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_getSpecializedCursorTemplate: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_isCursorDefinition: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isDefaulted: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isDeleted: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isStatic: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isConst: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isVirtual: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_CXXMethod_isPureVirtual: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_getCXXAccessSpecifier: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_getCursorExceptionSpecificationType: unsafe extern "C" fn(CXCursor) -> c_int,
+    clang_getCursorType: unsafe extern "C" fn(CXCursor) -> CXType,
+    clang_getCursorResultType: unsafe extern "C" fn(CXCursor) -> CXType,
+    clang_getCanonicalType: unsafe extern "C" fn(CXType) -> CXType,
+    clang_getTypeSpelling: unsafe extern "C" fn(CXType) -> CXString,
+    clang_getTypeDeclaration: unsafe extern "C" fn(CXType) -> CXCursor,
+    clang_Type_getCXXRefQualifier: unsafe extern "C" fn(CXType) -> c_uint,
+    clang_Type_getSizeOf: unsafe extern "C" fn(CXType) -> c_longlong,
+    clang_Type_getAlignOf: unsafe extern "C" fn(CXType) -> c_longlong,
+    clang_Cursor_getOffsetOfField: unsafe extern "C" fn(CXCursor) -> c_longlong,
+    clang_Cursor_getNumTemplateArguments: unsafe extern "C" fn(CXCursor) -> c_int,
+    clang_Cursor_getTemplateArgumentKind: unsafe extern "C" fn(CXCursor, c_uint) -> c_int,
+    clang_Cursor_getTemplateArgumentType: unsafe extern "C" fn(CXCursor, c_uint) -> CXType,
+    clang_Cursor_getTemplateArgumentValue: unsafe extern "C" fn(CXCursor, c_uint) -> c_longlong,
+    clang_getCursorLocation: unsafe extern "C" fn(CXCursor) -> CXSourceLocation,
+    clang_getCursorExtent: unsafe extern "C" fn(CXCursor) -> CXSourceRange,
+    clang_getRangeStart: unsafe extern "C" fn(CXSourceRange) -> CXSourceLocation,
+    clang_getRangeEnd: unsafe extern "C" fn(CXSourceRange) -> CXSourceLocation,
+    clang_getSpellingLocation: unsafe extern "C" fn(
+        CXSourceLocation,
+        *mut CXFile,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+    ),
+    clang_getExpansionLocation: unsafe extern "C" fn(
+        CXSourceLocation,
+        *mut CXFile,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+    ),
+    clang_Location_isInSystemHeader: unsafe extern "C" fn(CXSourceLocation) -> c_int,
+    clang_getFileName: unsafe extern "C" fn(CXFile) -> CXString,
+    clang_getFile: unsafe extern "C" fn(CXTranslationUnit, *const c_char) -> CXFile,
+    clang_getFileContents:
+        unsafe extern "C" fn(CXTranslationUnit, CXFile, *mut libc::size_t) -> *const c_char,
+    clang_getInclusions: unsafe extern "C" fn(CXTranslationUnit, CXInclusionVisitor, *mut c_void),
+    clang_getNumDiagnostics: unsafe extern "C" fn(CXTranslationUnit) -> c_uint,
+    clang_getDiagnostic: unsafe extern "C" fn(CXTranslationUnit, c_uint) -> CXDiagnostic,
+    clang_getDiagnosticSeverity: unsafe extern "C" fn(CXDiagnostic) -> c_uint,
+    clang_getDiagnosticSpelling: unsafe extern "C" fn(CXDiagnostic) -> CXString,
+    clang_getDiagnosticLocation: unsafe extern "C" fn(CXDiagnostic) -> CXSourceLocation,
+    clang_disposeDiagnostic: unsafe extern "C" fn(CXDiagnostic),
+    clang_getCursorPrintingPolicy: unsafe extern "C" fn(CXCursor) -> CXPrintingPolicy,
+    clang_PrintingPolicy_setProperty: unsafe extern "C" fn(CXPrintingPolicy, c_uint, c_uint),
+    clang_PrintingPolicy_dispose: unsafe extern "C" fn(CXPrintingPolicy),
+    clang_getCursorPrettyPrinted: unsafe extern "C" fn(CXCursor, CXPrintingPolicy) -> CXString,
+}
+
+/// Thread-safe dynamically loaded `libclang` handle.
+pub struct LibClang {
+    handle: *mut c_void,
+    vt: ClangVtable,
+    identity: LibClangIdentity,
+}
+
+// SAFETY: The `dlopen` handle and resolved C function pointers are immutable after
+// construction. Every TU parse allocates and disposes its own `CXIndex` and
+// `CXTranslationUnit` on the calling thread, never sharing mutable CINDEX state
+// across threads.
+unsafe impl Send for LibClang {}
+unsafe impl Sync for LibClang {}
+
+impl Drop for LibClang {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, CppFrontendError> {
+    let c_name = CString::new(name).map_err(|_| CppFrontendError::LibClangSymbol {
+        symbol: name.to_string(),
+        reason: "symbol name contains NUL".to_string(),
+    })?;
+    let ptr = libc::dlsym(handle, c_name.as_ptr());
+    if ptr.is_null() {
+        let err = libc::dlerror();
+        let reason = if err.is_null() {
+            "dlsym returned NULL".to_string()
+        } else {
+            CStr::from_ptr(err).to_string_lossy().into_owned()
+        };
+        return Err(CppFrontendError::LibClangSymbol {
+            symbol: name.to_string(),
+            reason,
+        });
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+fn detect_clang_resource_dir() -> Option<String> {
+    if let Ok(val) = std::env::var("CPP_CONTRACTS_CLANG_RESOURCE_DIR") {
+        if !val.trim().is_empty() && Path::new(&val).is_dir() {
+            return Some(val);
+        }
+    }
+    for bin in ["/usr/local/bin/clang++", "clang++"] {
+        if let Ok(out) = Command::new(bin).arg("-print-resource-dir").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() && Path::new(&s).is_dir() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+impl LibClang {
+    /// Discover the candidate `libclang.so` path without loading it.
+    pub fn find_library_path(explicit: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = explicit {
+            return Some(p.to_path_buf());
+        }
+        if let Ok(env_path) = std::env::var("LIBCLANG_LIBRARY") {
+            if !env_path.trim().is_empty() {
+                return Some(PathBuf::from(env_path));
+            }
+        }
+        for cand in DEFAULT_LIBCLANG_CANDIDATES {
+            let p = Path::new(cand);
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
+    }
+
+    /// Dynamically load `libclang.so`, bind all required CINDEX symbols, and compute
+    /// its `dladdr` + SHA-256 identity receipt.
+    pub fn load(explicit: Option<&Path>) -> Result<Self, CppFrontendError> {
+        let candidate = Self::find_library_path(explicit).ok_or_else(|| {
+            CppFrontendError::LibClangUnavailable(
+                "libclang.so not found; set LIBCLANG_LIBRARY or pass --libclang".to_string(),
+            )
+        })?;
+        let requested_str = candidate.to_string_lossy().into_owned();
+        let c_path = CString::new(requested_str.as_str()).map_err(|_| {
+            CppFrontendError::LibClangUnavailable("libclang path contains NUL byte".to_string())
+        })?;
+
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err = unsafe { libc::dlerror() };
+            let msg = if err.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(CppFrontendError::LibClangUnavailable(format!(
+                "failed to load `{requested_str}`: {msg}"
+            )));
+        }
+
+        let vt_res = unsafe {
+            Ok::<ClangVtable, CppFrontendError>(ClangVtable {
+                clang_getCString: load_sym(handle, "clang_getCString")?,
+                clang_disposeString: load_sym(handle, "clang_disposeString")?,
+                clang_getClangVersion: load_sym(handle, "clang_getClangVersion")?,
+                clang_createIndex: load_sym(handle, "clang_createIndex")?,
+                clang_disposeIndex: load_sym(handle, "clang_disposeIndex")?,
+                clang_parseTranslationUnit2: load_sym(handle, "clang_parseTranslationUnit2")?,
+                clang_disposeTranslationUnit: load_sym(handle, "clang_disposeTranslationUnit")?,
+                clang_getTranslationUnitCursor: load_sym(handle, "clang_getTranslationUnitCursor")?,
+                clang_visitChildren: load_sym(handle, "clang_visitChildren")?,
+                clang_getCursorKindSpelling: load_sym(handle, "clang_getCursorKindSpelling")?,
+                clang_getCursorSpelling: load_sym(handle, "clang_getCursorSpelling")?,
+                clang_getCursorDisplayName: load_sym(handle, "clang_getCursorDisplayName")?,
+                clang_getCursorUSR: load_sym(handle, "clang_getCursorUSR")?,
+                clang_getCanonicalCursor: load_sym(handle, "clang_getCanonicalCursor")?,
+                clang_getCursorSemanticParent: load_sym(handle, "clang_getCursorSemanticParent")?,
+                clang_getSpecializedCursorTemplate: load_sym(
+                    handle,
+                    "clang_getSpecializedCursorTemplate",
+                )?,
+                clang_isCursorDefinition: load_sym(handle, "clang_isCursorDefinition")?,
+                clang_CXXMethod_isDefaulted: load_sym(handle, "clang_CXXMethod_isDefaulted")?,
+                clang_CXXMethod_isDeleted: load_sym(handle, "clang_CXXMethod_isDeleted")?,
+                clang_CXXMethod_isStatic: load_sym(handle, "clang_CXXMethod_isStatic")?,
+                clang_CXXMethod_isConst: load_sym(handle, "clang_CXXMethod_isConst")?,
+                clang_CXXMethod_isVirtual: load_sym(handle, "clang_CXXMethod_isVirtual")?,
+                clang_CXXMethod_isPureVirtual: load_sym(handle, "clang_CXXMethod_isPureVirtual")?,
+                clang_getCXXAccessSpecifier: load_sym(handle, "clang_getCXXAccessSpecifier")?,
+                clang_getCursorExceptionSpecificationType: load_sym(
+                    handle,
+                    "clang_getCursorExceptionSpecificationType",
+                )?,
+                clang_getCursorType: load_sym(handle, "clang_getCursorType")?,
+                clang_getCursorResultType: load_sym(handle, "clang_getCursorResultType")?,
+                clang_getCanonicalType: load_sym(handle, "clang_getCanonicalType")?,
+                clang_getTypeSpelling: load_sym(handle, "clang_getTypeSpelling")?,
+                clang_getTypeDeclaration: load_sym(handle, "clang_getTypeDeclaration")?,
+                clang_Type_getCXXRefQualifier: load_sym(handle, "clang_Type_getCXXRefQualifier")?,
+                clang_Type_getSizeOf: load_sym(handle, "clang_Type_getSizeOf")?,
+                clang_Type_getAlignOf: load_sym(handle, "clang_Type_getAlignOf")?,
+                clang_Cursor_getOffsetOfField: load_sym(handle, "clang_Cursor_getOffsetOfField")?,
+                clang_Cursor_getNumTemplateArguments: load_sym(
+                    handle,
+                    "clang_Cursor_getNumTemplateArguments",
+                )?,
+                clang_Cursor_getTemplateArgumentKind: load_sym(
+                    handle,
+                    "clang_Cursor_getTemplateArgumentKind",
+                )?,
+                clang_Cursor_getTemplateArgumentType: load_sym(
+                    handle,
+                    "clang_Cursor_getTemplateArgumentType",
+                )?,
+                clang_Cursor_getTemplateArgumentValue: load_sym(
+                    handle,
+                    "clang_Cursor_getTemplateArgumentValue",
+                )?,
+                clang_getCursorLocation: load_sym(handle, "clang_getCursorLocation")?,
+                clang_getCursorExtent: load_sym(handle, "clang_getCursorExtent")?,
+                clang_getRangeStart: load_sym(handle, "clang_getRangeStart")?,
+                clang_getRangeEnd: load_sym(handle, "clang_getRangeEnd")?,
+                clang_getSpellingLocation: load_sym(handle, "clang_getSpellingLocation")?,
+                clang_getExpansionLocation: load_sym(handle, "clang_getExpansionLocation")?,
+                clang_Location_isInSystemHeader: load_sym(
+                    handle,
+                    "clang_Location_isInSystemHeader",
+                )?,
+                clang_getFileName: load_sym(handle, "clang_getFileName")?,
+                clang_getFile: load_sym(handle, "clang_getFile")?,
+                clang_getFileContents: load_sym(handle, "clang_getFileContents")?,
+                clang_getInclusions: load_sym(handle, "clang_getInclusions")?,
+                clang_getNumDiagnostics: load_sym(handle, "clang_getNumDiagnostics")?,
+                clang_getDiagnostic: load_sym(handle, "clang_getDiagnostic")?,
+                clang_getDiagnosticSeverity: load_sym(handle, "clang_getDiagnosticSeverity")?,
+                clang_getDiagnosticSpelling: load_sym(handle, "clang_getDiagnosticSpelling")?,
+                clang_getDiagnosticLocation: load_sym(handle, "clang_getDiagnosticLocation")?,
+                clang_disposeDiagnostic: load_sym(handle, "clang_disposeDiagnostic")?,
+                clang_getCursorPrintingPolicy: load_sym(handle, "clang_getCursorPrintingPolicy")?,
+                clang_PrintingPolicy_setProperty: load_sym(
+                    handle,
+                    "clang_PrintingPolicy_setProperty",
+                )?,
+                clang_PrintingPolicy_dispose: load_sym(handle, "clang_PrintingPolicy_dispose")?,
+                clang_getCursorPrettyPrinted: load_sym(handle, "clang_getCursorPrettyPrinted")?,
+            })
+        };
+
+        let vt = match vt_res {
+            Ok(vt) => vt,
+            Err(e) => {
+                unsafe {
+                    libc::dlclose(handle);
+                }
+                return Err(e);
+            }
+        };
+
+        let clang_version = unsafe {
+            let s = (vt.clang_getClangVersion)();
+            cx_string_to_rust(&vt, s)
+        };
+
+        // Resolve actual DSO path via dladdr and hash canonical regular file.
+        let mut resolved_path = None;
+        let mut sha256 = None;
+        unsafe {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            let sym_ptr = vt.clang_getClangVersion as *const c_void;
+            if libc::dladdr(sym_ptr, &mut info) != 0 && !info.dli_fname.is_null() {
+                let raw_path = CStr::from_ptr(info.dli_fname)
+                    .to_string_lossy()
+                    .into_owned();
+                let canonical = std::fs::canonicalize(&raw_path)
+                    .unwrap_or_else(|_| PathBuf::from(&raw_path));
+                if let Ok(digest) = sha256_file(&canonical) {
+                    sha256 = Some(digest);
+                }
+                resolved_path = Some(canonical.to_string_lossy().into_owned());
+            }
+        }
+
+        let resource_dir = detect_clang_resource_dir();
+
+        Ok(Self {
+            handle,
+            vt,
+            identity: LibClangIdentity {
+                requested_path: requested_str,
+                resolved_path,
+                sha256,
+                clang_version,
+                resource_dir,
+            },
+        })
+    }
+
+    /// Return the resolved `libclang` identity receipt (version, path, SHA-256, resource dir).
+    pub fn identity(&self) -> &LibClangIdentity {
+        &self.identity
+    }
+
+    /// Parse and extract a single translation unit in isolation (allocating and disposing
+    /// its own `CXIndex` and `CXTranslationUnit`).
+    pub fn extract_translation_unit(
+        &self,
+        entry: &CompileCommandEntry,
+        profile: &ProfileSpec,
+        scope: &ScopeFilter,
+    ) -> Result<TuExtractionResult, CppFrontendError> {
+        let rel_display = entry
+            .rel_path
+            .clone()
+            .unwrap_or_else(|| entry.file.to_string_lossy().into_owned());
+
+        if let Some(ref reason) = entry.exclusion_reason {
+            return Ok(TuExtractionResult {
+                context_id: entry.context_id.clone(),
+                file: rel_display,
+                status: "excluded".to_string(),
+                exclusion_reason: Some(reason.clone()),
+                arguments: Vec::new(),
+                diagnostics: Vec::new(),
+                dependencies: Vec::new(),
+                functions: Vec::new(),
+                records: Vec::new(),
+            });
+        }
+
+        let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
+        let c_file = CString::new(entry.file.to_string_lossy().as_bytes()).map_err(|_| {
+            CppFrontendError::Extraction("source path contains NUL byte".to_string())
+        })?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| {
+                CString::new(a.as_bytes()).map_err(|_| {
+                    CppFrontendError::Extraction("compiler argument contains NUL byte".to_string())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let c_arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+
+        let index = unsafe { (self.vt.clang_createIndex)(0, 0) };
+        if index.is_null() {
+            return Err(CppFrontendError::Extraction(
+                "libclang clang_createIndex returned NULL".to_string(),
+            ));
+        }
+
+        let mut tu: CXTranslationUnit = ptr::null_mut();
+        let err_code = unsafe {
+            (self.vt.clang_parseTranslationUnit2)(
+                index,
+                c_file.as_ptr(),
+                c_arg_ptrs.as_ptr(),
+                c_arg_ptrs.len() as c_int,
+                ptr::null_mut(),
+                0,
+                CX_TU_DETAILED_PREPROCESSING_RECORD,
+                &mut tu,
+            )
+        };
+
+        struct TuGuard<'a> {
+            vt: &'a ClangVtable,
+            index: CXIndex,
+            tu: CXTranslationUnit,
+        }
+        impl Drop for TuGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.tu.is_null() {
+                        (self.vt.clang_disposeTranslationUnit)(self.tu);
+                    }
+                    if !self.index.is_null() {
+                        (self.vt.clang_disposeIndex)(self.index);
+                    }
+                }
+            }
+        }
+        let _guard = TuGuard {
+            vt: &self.vt,
+            index,
+            tu,
+        };
+
+        if err_code != 0 || tu.is_null() {
+            return Err(CppFrontendError::LibClangParse {
+                file: entry.file.clone(),
+                code: err_code,
+                message: "clang_parseTranslationUnit2 failed".to_string(),
+            });
+        }
+
+        // 1. Collect diagnostics.
+        let diagnostics = self.collect_diagnostics(tu, scope);
+        let has_errors = diagnostics.iter().any(|d| d.severity >= 3);
+
+        // 2. Collect included files + parsed buffer SHA-256 digests.
+        let dependencies = self.collect_dependencies(tu, &entry.file, scope);
+        let dep_hashes: BTreeMap<String, String> = dependencies
+            .iter()
+            .map(|d| (d.path.clone(), d.sha256.clone()))
+            .collect();
+        let dep_fingerprint = canonical_json_sha256(&dependencies)?;
+
+        if has_errors {
+            return Ok(TuExtractionResult {
+                context_id: entry.context_id.clone(),
+                file: rel_display,
+                status: "error".to_string(),
+                exclusion_reason: None,
+                arguments: args,
+                diagnostics,
+                dependencies,
+                functions: Vec::new(),
+                records: Vec::new(),
+            });
+        }
+
+        // 3. Collect macro expansions per file for macro-owner provenance.
+        let root_cursor = unsafe { (self.vt.clang_getTranslationUnitCursor)(tu) };
+        let top_children = self.cursor_children(root_cursor);
+        let mut macros_by_file: BTreeMap<String, Vec<MacroOwner>> = BTreeMap::new();
+        for &child in &top_children {
+            if self.cursor_kind_spelling(child) == "macro expansion" {
+                let extent = unsafe { (self.vt.clang_getCursorExtent)(child) };
+                let start = self.location_info(
+                    unsafe { (self.vt.clang_getRangeStart)(extent) },
+                    false,
+                    scope,
+                );
+                let end = self.location_info(
+                    unsafe { (self.vt.clang_getRangeEnd)(extent) },
+                    false,
+                    scope,
+                );
+                if let (Some(b), Some(e)) = (start, end) {
+                    if b.file == e.file {
+                        let name = self.cursor_spelling(child);
+                        macros_by_file.entry(b.file.clone()).or_default().push(MacroOwner {
+                            name,
+                            file: b.file,
+                            line: b.line,
+                            column: b.column,
+                            begin_offset: b.offset,
+                            end_offset: e.offset,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Walk AST cleanly, extracting in-scope functions, lambdas, and records.
+        let mut functions_map: BTreeMap<String, ExtractedFunction> = BTreeMap::new();
+        let mut records_map: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
+        let mut visited_functions: HashSet<CXCursor> = HashSet::new();
+        let mut visited_records: HashSet<CXCursor> = HashSet::new();
+        let mut visited_lambdas: HashSet<CXCursor> = HashSet::new();
+
+        for &child in &top_children {
+            let kind = self.cursor_kind_spelling(child);
+            if matches!(
+                kind.as_str(),
+                "macro definition" | "macro expansion" | "inclusion directive"
+            ) {
+                continue;
+            }
+            self.walk_cursor(
+                child,
+                scope,
+                &entry.context_id,
+                &macros_by_file,
+                &dep_hashes,
+                &dep_fingerprint,
+                &mut visited_functions,
+                &mut visited_records,
+                &mut visited_lambdas,
+                &mut functions_map,
+                &mut records_map,
+                false,
+            )?;
+        }
+
+        Ok(TuExtractionResult {
+            context_id: entry.context_id.clone(),
+            file: rel_display,
+            status: "parsed".to_string(),
+            exclusion_reason: None,
+            arguments: args,
+            diagnostics,
+            dependencies,
+            functions: functions_map.into_values().collect(),
+            records: records_map.into_values().collect(),
+        })
+    }
+
+    /// Extract all translation units for a single profile in parallel via `rayon`,
+    /// merge deterministically in sorted ID order, fail closed on Clang errors or
+    /// identity conflicts, and compute `unobserved_source_files`.
+    pub fn extract_profile_parallel(
+        &self,
+        db: &CompileDatabase,
+        profile: &ProfileSpec,
+        scope: &ScopeFilter,
+        jobs: usize,
+        include_header_probes: bool,
+    ) -> Result<ProfileInventory, CppFrontendError> {
+        let selected: Vec<&CompileCommandEntry> = db
+            .entries
+            .iter()
+            .filter(|e| include_header_probes || !e.is_header_probe)
+            .collect();
+
+        let run_parallel = || -> Vec<Result<TuExtractionResult, CppFrontendError>> {
+            selected
+                .par_iter()
+                .map(|entry| self.extract_translation_unit(entry, profile, scope))
+                .collect()
+        };
+
+        let tu_results: Vec<TuExtractionResult> = if jobs > 0 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs)
+                .build()
+                .map_err(|e| {
+                    CppFrontendError::Extraction(format!("failed to create rayon pool: {e}"))
+                })?;
+            pool.install(run_parallel)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            run_parallel().into_iter().collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut error_diagnostic_count = 0usize;
+        let mut parsed_count = 0usize;
+        let mut observed_paths: BTreeSet<String> = BTreeSet::new();
+        let mut merged_functions: BTreeMap<String, ExtractedFunction> = BTreeMap::new();
+        let mut merged_records: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
+
+        for tu in &tu_results {
+            let errs = tu.diagnostics.iter().filter(|d| d.severity >= 3).count();
+            error_diagnostic_count += errs;
+            if tu.status == "parsed" {
+                parsed_count += 1;
+                if scope.is_rel_in_scope(&tu.file) {
+                    observed_paths.insert(tu.file.clone());
+                }
+                for dep in &tu.dependencies {
+                    if scope.is_rel_in_scope(&dep.path) {
+                        observed_paths.insert(dep.path.clone());
+                    }
+                }
+            }
+        }
+
+        let unobserved_source_files = compute_unobserved_source_files(scope, &observed_paths)?;
+
+        if error_diagnostic_count > 0 {
+            let input_fingerprint = canonical_json_sha256(&(
+                &profile.id,
+                &self.identity,
+                &db.sha256,
+                &tu_results.len(),
+            ))?;
+            return Ok(ProfileInventory {
+                id: profile.id.clone(),
+                dialect: profile.dialect.clone(),
+                mode: profile.mode.clone(),
+                status: "unsupported".to_string(),
+                reason: Some(format!(
+                    "Clang reported {error_diagnostic_count} error/fatal diagnostic(s); exposing zero partial functions"
+                )),
+                translation_units: tu_results,
+                functions: Vec::new(),
+                records: Vec::new(),
+                unobserved_source_files,
+                error_diagnostic_count,
+                input_fingerprint,
+            });
+        }
+
+        if parsed_count == 0 {
+            let input_fingerprint = canonical_json_sha256(&(
+                &profile.id,
+                &self.identity,
+                &db.sha256,
+                &tu_results.len(),
+            ))?;
+            return Ok(ProfileInventory {
+                id: profile.id.clone(),
+                dialect: profile.dialect.clone(),
+                mode: profile.mode.clone(),
+                status: "unexamined".to_string(),
+                reason: Some("no in-scope translation units parsed".to_string()),
+                translation_units: tu_results,
+                functions: Vec::new(),
+                records: Vec::new(),
+                unobserved_source_files,
+                error_diagnostic_count: 0,
+                input_fingerprint,
+            });
+        }
+
+        for tu in &tu_results {
+            if tu.status != "parsed" {
+                continue;
+            }
+            for func in &tu.functions {
+                merge_extracted_function(&mut merged_functions, func)?;
+            }
+            for rec in &tu.records {
+                merged_records
+                    .entry(rec.id.clone())
+                    .or_insert_with(|| rec.clone());
+            }
+        }
+
+        let functions: Vec<ExtractedFunction> = merged_functions.into_values().collect();
+        let records: Vec<ExtractedRecord> = merged_records.into_values().collect();
+        let input_fingerprint = canonical_json_sha256(&(
+            &profile,
+            &self.identity,
+            &db.sha256,
+            &tu_results
+                .iter()
+                .map(|t| (&t.context_id, &t.status, &t.dependencies))
+                .collect::<Vec<_>>(),
+        ))?;
+
+        Ok(ProfileInventory {
+            id: profile.id.clone(),
+            dialect: profile.dialect.clone(),
+            mode: profile.mode.clone(),
+            status: "inventoried".to_string(),
+            reason: None,
+            translation_units: tu_results,
+            functions,
+            records,
+            unobserved_source_files,
+            error_diagnostic_count: 0,
+            input_fingerprint,
+        })
+    }
+
+    // --- Internal libclang Helpers ---
+
+    fn cursor_spelling(&self, cursor: CXCursor) -> String {
+        unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getCursorSpelling)(cursor)) }
+    }
+
+    fn cursor_display_name(&self, cursor: CXCursor) -> String {
+        unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getCursorDisplayName)(cursor)) }
+    }
+
+    fn cursor_usr(&self, cursor: CXCursor) -> String {
+        unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getCursorUSR)(cursor)) }
+    }
+
+    fn cursor_kind_spelling(&self, cursor: CXCursor) -> String {
+        unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getCursorKindSpelling)(cursor.kind)) }
+    }
+
+    fn type_spelling(&self, ty: CXType) -> String {
+        unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getTypeSpelling)(ty)) }
+    }
+
+    fn cursor_pretty_printed(&self, cursor: CXCursor) -> String {
+        unsafe {
+            let policy = (self.vt.clang_getCursorPrintingPolicy)(cursor);
+            if policy.is_null() {
+                return String::new();
+            }
+            (self.vt.clang_PrintingPolicy_setProperty)(policy, 6, 1); // SuppressInitializers
+            (self.vt.clang_PrintingPolicy_setProperty)(policy, 17, 1); // TerseOutput
+            let s = cx_string_to_rust(
+                &self.vt,
+                (self.vt.clang_getCursorPrettyPrinted)(cursor, policy),
+            );
+            (self.vt.clang_PrintingPolicy_dispose)(policy);
+            s.trim().to_string()
+        }
+    }
+
+    fn cursor_children(&self, cursor: CXCursor) -> Vec<CXCursor> {
+        extern "C" fn visitor(
+            child: CXCursor,
+            _parent: CXCursor,
+            client_data: *mut c_void,
+        ) -> c_uint {
+            let out = unsafe { &mut *(client_data as *mut Vec<CXCursor>) };
+            out.push(child);
+            CX_CHILD_VISIT_CONTINUE
+        }
+        let mut children = Vec::new();
+        unsafe {
+            (self.vt.clang_visitChildren)(
+                cursor,
+                visitor,
+                (&mut children as *mut Vec<CXCursor>).cast(),
+            );
+        }
+        children
+    }
+
+    fn location_info(
+        &self,
+        loc: CXSourceLocation,
+        spelling: bool,
+        scope: &ScopeFilter,
+    ) -> Option<SourceLoc> {
+        let mut file: CXFile = ptr::null_mut();
+        let mut line: c_uint = 0;
+        let mut column: c_uint = 0;
+        let mut offset: c_uint = 0;
+        unsafe {
+            if spelling {
+                (self.vt.clang_getSpellingLocation)(loc, &mut file, &mut line, &mut column, &mut offset);
+            } else {
+                (self.vt.clang_getExpansionLocation)(loc, &mut file, &mut line, &mut column, &mut offset);
+            }
+        }
+        if file.is_null() {
+            return None;
+        }
+        let raw_file = unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getFileName)(file)) };
+        if raw_file.is_empty() {
+            return None;
+        }
+        let norm_file = scope
+            .relative_posix(Path::new(&raw_file))
+            .unwrap_or(raw_file);
+        Some(SourceLoc {
+            file: norm_file,
+            line,
+            column,
+            offset,
+        })
+    }
+
+    fn collect_diagnostics(
+        &self,
+        tu: CXTranslationUnit,
+        scope: &ScopeFilter,
+    ) -> Vec<ExtractedDiagnostic> {
+        let count = unsafe { (self.vt.clang_getNumDiagnostics)(tu) };
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let diag = unsafe { (self.vt.clang_getDiagnostic)(tu, i) };
+            if diag.is_null() {
+                continue;
+            }
+            let severity = unsafe { (self.vt.clang_getDiagnosticSeverity)(diag) };
+            let message =
+                unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getDiagnosticSpelling)(diag)) };
+            let loc = unsafe { (self.vt.clang_getDiagnosticLocation)(diag) };
+            let location = self.location_info(loc, false, scope);
+            unsafe {
+                (self.vt.clang_disposeDiagnostic)(diag);
+            }
+            out.push(ExtractedDiagnostic {
+                severity,
+                message,
+                location,
+            });
+        }
+        out
+    }
+
+    fn collect_dependencies(
+        &self,
+        tu: CXTranslationUnit,
+        tu_file: &Path,
+        scope: &ScopeFilter,
+    ) -> Vec<IncludedFile> {
+        struct IncCtx<'a> {
+            vt: &'a ClangVtable,
+            files: BTreeSet<String>,
+        }
+        extern "C" fn inc_visitor(
+            included_file: CXFile,
+            _stack: *const CXSourceLocation,
+            _len: c_uint,
+            client_data: *mut c_void,
+        ) {
+            let ctx = unsafe { &mut *(client_data as *mut IncCtx<'_>) };
+            if !included_file.is_null() {
+                let name =
+                    unsafe { cx_string_to_rust(ctx.vt, (ctx.vt.clang_getFileName)(included_file)) };
+                if !name.is_empty() {
+                    ctx.files.insert(name);
+                }
+            }
+        }
+
+        let mut ctx = IncCtx {
+            vt: &self.vt,
+            files: BTreeSet::new(),
+        };
+        ctx.files.insert(tu_file.to_string_lossy().into_owned());
+        unsafe {
+            (self.vt.clang_getInclusions)(tu, inc_visitor, (&mut ctx as *mut IncCtx<'_>).cast());
+        }
+
+        let mut out = BTreeMap::new();
+        for raw_path in ctx.files {
+            let c_name = match CString::new(raw_path.as_str()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let cx_file = unsafe { (self.vt.clang_getFile)(tu, c_name.as_ptr()) };
+            let digest = if !cx_file.is_null() {
+                let mut size: libc::size_t = 0;
+                let buf = unsafe { (self.vt.clang_getFileContents)(tu, cx_file, &mut size) };
+                if !buf.is_null() {
+                    let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, size) };
+                    sha256_bytes(slice)
+                } else if let Ok(h) = sha256_file(Path::new(&raw_path)) {
+                    h
+                } else {
+                    continue;
+                }
+            } else if let Ok(h) = sha256_file(Path::new(&raw_path)) {
+                h
+            } else {
+                continue;
+            };
+            let norm = scope
+                .relative_posix(Path::new(&raw_path))
+                .unwrap_or(raw_path);
+            out.insert(norm, digest);
+        }
+
+        out.into_iter()
+            .map(|(path, sha256)| IncludedFile { path, sha256 })
+            .collect()
+    }
+
+    fn semantic_contexts(&self, cursor: CXCursor) -> Vec<ContextEntry> {
+        let mut contexts = Vec::new();
+        let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
+        while parent.kind != 0 {
+            let kind = self.cursor_kind_spelling(parent);
+            if matches!(
+                kind.as_str(),
+                "TranslationUnit" | "InvalidFile" | "NoDeclFound" | ""
+            ) {
+                break;
+            }
+            let name = self.cursor_spelling(parent);
+            let usr = self.cursor_usr(parent);
+            contexts.push(ContextEntry { kind, name, usr });
+            let next = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
+            if next == parent {
+                break;
+            }
+            parent = next;
+        }
+        contexts.reverse();
+        contexts
+    }
+
+    fn extract_template_args(&self, cursor: CXCursor) -> Vec<TemplateArgInfo> {
+        let num = unsafe { (self.vt.clang_Cursor_getNumTemplateArguments)(cursor) };
+        if num <= 0 {
+            return Vec::new();
+        }
+        let mut args = Vec::with_capacity(num as usize);
+        for i in 0..(num as u32) {
+            let kind_code = unsafe { (self.vt.clang_Cursor_getTemplateArgumentKind)(cursor, i) };
+            let kind = match kind_code {
+                0 => "null",
+                1 => "type",
+                2 => "declaration",
+                3 => "nullptr",
+                4 => "integral",
+                5 => "template",
+                6 => "template-expansion",
+                7 => "expression",
+                8 => "pack",
+                _ => "invalid",
+            }
+            .to_string();
+            let cpp_type = if kind_code == 1 {
+                let ty = unsafe { (self.vt.clang_Cursor_getTemplateArgumentType)(cursor, i) };
+                let canon = unsafe { (self.vt.clang_getCanonicalType)(ty) };
+                Some(self.type_spelling(canon))
+            } else {
+                None
+            };
+            let integral_value = if kind_code == 4 {
+                Some(unsafe { (self.vt.clang_Cursor_getTemplateArgumentValue)(cursor, i) })
+            } else {
+                None
+            };
+            args.push(TemplateArgInfo {
+                index: i,
+                kind,
+                cpp_type,
+                integral_value,
+            });
+        }
+        args
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_cursor(
+        &self,
+        cursor: CXCursor,
+        scope: &ScopeFilter,
+        context_id: &str,
+        macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
+        dep_hashes: &BTreeMap<String, String>,
+        dep_fingerprint: &str,
+        visited_functions: &mut HashSet<CXCursor>,
+        visited_records: &mut HashSet<CXCursor>,
+        visited_lambdas: &mut HashSet<CXCursor>,
+        functions_map: &mut BTreeMap<String, ExtractedFunction>,
+        records_map: &mut BTreeMap<String, ExtractedRecord>,
+        is_lambda: bool,
+    ) -> Result<(), CppFrontendError> {
+        let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
+        if unsafe { (self.vt.clang_Location_isInSystemHeader)(loc) } != 0 {
+            return Ok(());
+        }
+
+        let kind = self.cursor_kind_spelling(cursor);
+        let in_scope = self
+            .location_info(loc, false, scope)
+            .map(|l| scope.is_rel_in_scope(&l.file))
+            .unwrap_or(false);
+
+        if is_function_kind(&kind) {
+            if visited_functions.insert(cursor) && in_scope {
+                if let Some(func) = self.extract_function(
+                    cursor,
+                    &kind,
+                    is_lambda,
+                    scope,
+                    context_id,
+                    macros_by_file,
+                    dep_hashes,
+                    dep_fingerprint,
+                )? {
+                    merge_extracted_function(functions_map, &func)?;
+                }
+            }
+        } else if is_record_kind(&kind) {
+            if visited_records.insert(cursor) && in_scope {
+                if let Some(rec) = self.extract_record(cursor, &kind, scope)? {
+                    records_map.entry(rec.id.clone()).or_insert(rec);
+                }
+            }
+        } else if kind == "LambdaExpr" && in_scope && visited_lambdas.insert(cursor) {
+            let closure_ty = unsafe { (self.vt.clang_getCursorType)(cursor) };
+            let closure_decl = unsafe { (self.vt.clang_getTypeDeclaration)(closure_ty) };
+            for child in self.cursor_children(closure_decl) {
+                let ck = self.cursor_kind_spelling(child);
+                if is_function_kind(&ck) && self.cursor_spelling(child) == "operator()" {
+                    self.walk_cursor(
+                        child,
+                        scope,
+                        context_id,
+                        macros_by_file,
+                        dep_hashes,
+                        dep_fingerprint,
+                        visited_functions,
+                        visited_records,
+                        visited_lambdas,
+                        functions_map,
+                        records_map,
+                        true,
+                    )?;
+                }
+            }
+        }
+
+        for child in self.cursor_children(cursor) {
+            let ck = self.cursor_kind_spelling(child);
+            if matches!(
+                ck.as_str(),
+                "macro definition" | "macro expansion" | "inclusion directive"
+            ) {
+                continue;
+            }
+            self.walk_cursor(
+                child,
+                scope,
+                context_id,
+                macros_by_file,
+                dep_hashes,
+                dep_fingerprint,
+                visited_functions,
+                visited_records,
+                visited_lambdas,
+                functions_map,
+                records_map,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_function(
+        &self,
+        cursor: CXCursor,
+        raw_kind: &str,
+        is_lambda: bool,
+        scope: &ScopeFilter,
+        context_id: &str,
+        macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
+        dep_hashes: &BTreeMap<String, String>,
+        dep_fingerprint: &str,
+    ) -> Result<Option<ExtractedFunction>, CppFrontendError> {
+        let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
+        let usr = self.cursor_usr(canonical);
+        if usr.is_empty() {
+            return Ok(None);
+        }
+
+        let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
+        let Some(owner) = self.location_info(loc, false, scope) else {
+            return Ok(None);
+        };
+        let spelling_location = self
+            .location_info(loc, true, scope)
+            .unwrap_or_else(|| owner.clone());
+
+        let contexts = self.semantic_contexts(cursor);
+        let template_context: Vec<ContextEntry> = contexts
+            .iter()
+            .filter(|c| is_template_kind(&c.kind))
+            .cloned()
+            .collect();
+
+        let name = self.cursor_spelling(cursor);
+        let display_name = self.cursor_display_name(cursor);
+        let mut qparts: Vec<String> = contexts
+            .iter()
+            .map(|c| {
+                if c.name.is_empty() {
+                    "(anonymous)".to_string()
+                } else {
+                    c.name.clone()
+                }
+            })
+            .collect();
+        qparts.push(name);
+        let qualified_name = qparts.join("::");
+
+        let cx_type = unsafe { (self.vt.clang_getCursorType)(cursor) };
+        let canon_type = unsafe { (self.vt.clang_getCanonicalType)(cx_type) };
+        let signature = self.type_spelling(cx_type);
+        let canonical_signature = self.type_spelling(canon_type);
+
+        let res_ty = unsafe { (self.vt.clang_getCursorResultType)(cursor) };
+        let canon_res_ty = unsafe { (self.vt.clang_getCanonicalType)(res_ty) };
+        let result_type = self.type_spelling(res_ty);
+        let canonical_result_type = self.type_spelling(canon_res_ty);
+
+        let mut parameters = Vec::new();
+        let mut template_parameters = Vec::new();
+        for child in self.cursor_children(cursor) {
+            let ck = self.cursor_kind_spelling(child);
+            if ck == "ParmDecl" {
+                let pty = unsafe { (self.vt.clang_getCursorType)(child) };
+                let pcanon = unsafe { (self.vt.clang_getCanonicalType)(pty) };
+                parameters.push(FunctionParam {
+                    name: self.cursor_spelling(child),
+                    cpp_type: self.type_spelling(pty),
+                    canonical_type: self.type_spelling(pcanon),
+                });
+            } else if matches!(
+                ck.as_str(),
+                "TemplateTypeParameter" | "NonTypeTemplateParameter" | "TemplateTemplateParameter"
+            ) {
+                template_parameters.push(TemplateParam {
+                    kind: ck,
+                    name: self.cursor_spelling(child),
+                });
+            }
+        }
+
+        let is_const = unsafe { (self.vt.clang_CXXMethod_isConst)(cursor) } != 0;
+        let is_static = unsafe { (self.vt.clang_CXXMethod_isStatic)(cursor) } != 0;
+        let is_virtual = unsafe { (self.vt.clang_CXXMethod_isVirtual)(cursor) } != 0;
+        let is_pure_virtual = unsafe { (self.vt.clang_CXXMethod_isPureVirtual)(cursor) } != 0;
+        let ref_qualifier = match unsafe { (self.vt.clang_Type_getCXXRefQualifier)(cx_type) } {
+            1 => "&",
+            2 => "&&",
+            _ => "none",
+        }
+        .to_string();
+        let exception_specification =
+            unsafe { (self.vt.clang_getCursorExceptionSpecificationType)(cursor) };
+
+        let access = match unsafe { (self.vt.clang_getCXXAccessSpecifier)(cursor) } {
+            1 => "public",
+            2 => "protected",
+            3 => "private",
+            _ => "none",
+        }
+        .to_string();
+
+        let printed = self.cursor_pretty_printed(cursor);
+        let is_deleted = unsafe { (self.vt.clang_CXXMethod_isDeleted)(cursor) } != 0
+            || printed.ends_with("= delete");
+        let is_defaulted = unsafe { (self.vt.clang_CXXMethod_isDefaulted)(cursor) } != 0
+            || printed.ends_with("= default");
+        let is_def = unsafe { (self.vt.clang_isCursorDefinition)(cursor) } != 0;
+
+        let classification = if is_deleted {
+            "deleted"
+        } else if is_defaulted {
+            "defaulted"
+        } else if is_def {
+            "definition"
+        } else {
+            "declaration-only"
+        }
+        .to_string();
+        let ownership = if is_def || is_defaulted || is_deleted {
+            "definition"
+        } else {
+            "declaration"
+        }
+        .to_string();
+
+        let kind = if is_lambda {
+            "LambdaCallOperator".to_string()
+        } else {
+            raw_kind.to_string()
+        };
+
+        let id_hash = canonical_json_sha256(&(&usr, &kind, &canonical_signature, &template_context))?;
+        let id = format!("clang:{id_hash}");
+
+        let macro_owners: Vec<MacroOwner> = macros_by_file
+            .get(&owner.file)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.begin_offset <= owner.offset && owner.offset <= m.end_offset)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let source_fingerprint = dep_hashes
+            .get(&owner.file)
+            .cloned()
+            .unwrap_or_else(|| sha256_bytes(owner.file.as_bytes()));
+
+        let template_args = self.extract_template_args(cursor);
+        let spec_tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(cursor) };
+        let primary_template_usr = if spec_tpl.kind != 0 {
+            let u = self.cursor_usr(spec_tpl);
+            if u.is_empty() { None } else { Some(u) }
+        } else {
+            None
+        };
+
+        Ok(Some(ExtractedFunction {
+            id,
+            usr,
+            kind,
+            qualified_name,
+            display_name,
+            signature,
+            canonical_signature,
+            result_type,
+            canonical_result_type,
+            parameters,
+            template_parameters,
+            template_context,
+            qualifiers: FunctionQualifiers {
+                is_const,
+                is_static,
+                is_virtual,
+                is_pure_virtual,
+                ref_qualifier,
+                exception_specification,
+            },
+            access,
+            classification,
+            owner,
+            spelling_location,
+            ownership,
+            macro_owners,
+            translation_units: vec![context_id.to_string()],
+            source_fingerprint,
+            dependency_fingerprint: dep_fingerprint.to_string(),
+            template_args,
+            primary_template_usr,
+        }))
+    }
+
+    fn extract_record(
+        &self,
+        cursor: CXCursor,
+        kind: &str,
+        scope: &ScopeFilter,
+    ) -> Result<Option<ExtractedRecord>, CppFrontendError> {
+        let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
+        let usr = self.cursor_usr(canonical);
+        if usr.is_empty() {
+            return Ok(None);
+        }
+        let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
+        let Some(owner) = self.location_info(loc, false, scope) else {
+            return Ok(None);
+        };
+
+        let contexts = self.semantic_contexts(cursor);
+        let name = self.cursor_spelling(cursor);
+        let mut qparts: Vec<String> = contexts
+            .iter()
+            .map(|c| {
+                if c.name.is_empty() {
+                    "(anonymous)".to_string()
+                } else {
+                    c.name.clone()
+                }
+            })
+            .collect();
+        if !name.is_empty() {
+            qparts.push(name);
+        }
+        let qualified_name = qparts.join("::");
+
+        let cx_type = unsafe { (self.vt.clang_getCursorType)(cursor) };
+        let canon_type = unsafe { (self.vt.clang_getCanonicalType)(cx_type) };
+        let cpp = {
+            let s = self.type_spelling(canon_type);
+            if s.is_empty() {
+                qualified_name.clone()
+            } else {
+                s
+            }
+        };
+        let size_bytes = unsafe { (self.vt.clang_Type_getSizeOf)(canon_type) };
+        let align_bytes = unsafe { (self.vt.clang_Type_getAlignOf)(canon_type) };
+
+        let mut bases = Vec::new();
+        let mut fields = Vec::new();
+        for child in self.cursor_children(cursor) {
+            let ck = self.cursor_kind_spelling(child);
+            if child.kind == 44 || ck == "C++ base class specifier" || ck == "CXXBaseSpecifier" {
+                let bty = unsafe { (self.vt.clang_getCursorType)(child) };
+                let bcanon = unsafe { (self.vt.clang_getCanonicalType)(bty) };
+                let bdecl = unsafe { (self.vt.clang_getTypeDeclaration)(bcanon) };
+                bases.push(ExtractedBase {
+                    cpp_type: self.type_spelling(bty),
+                    canonical_type: self.type_spelling(bcanon),
+                    usr: self.cursor_usr(bdecl),
+                });
+            } else if ck == "FieldDecl" {
+                let fty = unsafe { (self.vt.clang_getCursorType)(child) };
+                let fcanon = unsafe { (self.vt.clang_getCanonicalType)(fty) };
+                let offset_bits = unsafe { (self.vt.clang_Cursor_getOffsetOfField)(child) };
+                let fsize = unsafe { (self.vt.clang_Type_getSizeOf)(fcanon) };
+                let falign = unsafe { (self.vt.clang_Type_getAlignOf)(fcanon) };
+                let fchildren = self.cursor_children(child);
+                let has_default_initializer = fchildren.iter().any(|fc| {
+                    let k = self.cursor_kind_spelling(*fc);
+                    k.ends_with("Literal")
+                        || k.ends_with("Expr")
+                        || k == "InitListExpr"
+                        || k == "CallExpr"
+                        || k == "UnexposedExpr"
+                });
+                fields.push(ExtractedField {
+                    name: self.cursor_spelling(child),
+                    cpp_type: self.type_spelling(fty),
+                    canonical_type: self.type_spelling(fcanon),
+                    offset_bits,
+                    size_bytes: fsize,
+                    align_bytes: falign,
+                    has_default_initializer,
+                });
+            }
+        }
+
+        let spec_tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(cursor) };
+        let primary_template_usr = if spec_tpl.kind != 0 {
+            let u = self.cursor_usr(spec_tpl);
+            if u.is_empty() { None } else { Some(u) }
+        } else {
+            None
+        };
+        let template_args = self.extract_template_args(cursor);
+        let is_template_specialization = primary_template_usr.is_some() || !template_args.is_empty();
+
+        let id_hash = canonical_json_sha256(&(&usr, &kind, &cpp))?;
+        let id = format!("clang-record:{id_hash}");
+
+        Ok(Some(ExtractedRecord {
+            id,
+            usr,
+            kind: kind.to_string(),
+            cpp,
+            qualified_name,
+            size_bytes,
+            align_bytes,
+            bases,
+            fields,
+            owner,
+            is_template_specialization,
+            primary_template_usr,
+            template_args,
+        }))
+    }
+}
+
+unsafe fn cx_string_to_rust(vt: &ClangVtable, s: CXString) -> String {
+    let ptr = (vt.clang_getCString)(s);
+    let out = if ptr.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    (vt.clang_disposeString)(s);
+    out
+}
+
+fn is_function_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "FunctionDecl"
+            | "CXXMethod"
+            | "CXXConstructor"
+            | "CXXDestructor"
+            | "CXXConversion"
+            | "FunctionTemplate"
+    )
+}
+
+fn is_template_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ClassTemplate" | "ClassTemplatePartialSpecialization" | "FunctionTemplate"
+    )
+}
+
+fn is_record_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ClassDecl"
+            | "StructDecl"
+            | "UnionDecl"
+            | "ClassTemplate"
+            | "ClassTemplatePartialSpecialization"
+    )
+}
+
+/// Merge a newly observed `ExtractedFunction` into a profile's function table,
+/// preferring definition ownership and rejecting conflicting canonical identities.
+pub fn merge_extracted_function(
+    table: &mut BTreeMap<String, ExtractedFunction>,
+    incoming: &ExtractedFunction,
+) -> Result<(), CppFrontendError> {
+    if let Some(existing) = table.get_mut(&incoming.id) {
+        if existing.qualified_name != incoming.qualified_name
+            || existing.canonical_signature != incoming.canonical_signature
+            || existing.kind != incoming.kind
+        {
+            return Err(CppFrontendError::Extraction(format!(
+                "conflicting canonical identity for `{}` (USR `{}`)",
+                incoming.id, incoming.usr
+            )));
+        }
+        for tu in &incoming.translation_units {
+            if !existing.translation_units.contains(tu) {
+                existing.translation_units.push(tu.clone());
+            }
+        }
+        existing.translation_units.sort();
+        for m in &incoming.macro_owners {
+            if !existing.macro_owners.contains(m) {
+                existing.macro_owners.push(m.clone());
+            }
+        }
+        existing.macro_owners.sort();
+        if existing.ownership != "definition" && incoming.ownership == "definition" {
+            existing.owner = incoming.owner.clone();
+            existing.spelling_location = incoming.spelling_location.clone();
+            existing.ownership = incoming.ownership.clone();
+            existing.classification = incoming.classification.clone();
+            existing.parameters = incoming.parameters.clone();
+            existing.signature = incoming.signature.clone();
+            existing.result_type = incoming.result_type.clone();
+        }
+        Ok(())
+    } else {
+        table.insert(incoming.id.clone(), incoming.clone());
+        Ok(())
+    }
+}
