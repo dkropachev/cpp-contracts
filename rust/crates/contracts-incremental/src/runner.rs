@@ -387,7 +387,10 @@ pub fn run_incremental_pass<F>(
     mut checker: F,
 ) -> Result<IncrementalPassResult, IncrementalError>
 where
-    F: FnMut(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>,
+    F: FnMut(
+        &TargetDependencyClosure,
+        &CacheKeyInputs,
+    ) -> Result<TargetCheckOutput, IncrementalError>,
 {
     let t0 = Instant::now();
     validate_strategy(&cfg.strategy)?;
@@ -422,11 +425,8 @@ where
     let boundary_registry_sha256 = reg_summary.registry_sha256;
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
-    let pinned_sources = parse_and_pin_selected_sources(
-        &cfg.repo_root,
-        &cfg.selected_sources,
-        &cfg.include_dirs,
-    )?;
+    let pinned_sources =
+        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
 
@@ -733,11 +733,8 @@ where
     }
 
     // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
-    let fresh_sources = parse_and_pin_selected_sources(
-        &cfg.repo_root,
-        &cfg.selected_sources,
-        &cfg.include_dirs,
-    )?;
+    let fresh_sources =
+        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
     let (_, fresh_reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let fresh_reg_sha = fresh_reg_summary.registry_sha256;
@@ -857,20 +854,12 @@ where
         }
     }
 
-    let overall_verdict = compute_overall_verdict(
-        cfg.proof_scope,
-        &bundled_targets,
-        registry.entries.len(),
-    );
+    let overall_verdict =
+        compute_overall_verdict(cfg.proof_scope, &bundled_targets, registry.entries.len());
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let telemetry = PhaseTelemetry::from_measured(
-        elapsed_ms,
-        peak_rss_kib(),
-        cache_hits,
-        cache_misses,
-        false,
-    )?;
+    let telemetry =
+        PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
@@ -924,17 +913,22 @@ fn compute_overall_verdict(
     if targets.iter().any(|t| t.outcome == ProofStatus::Violated) {
         return ProofStatus::Violated;
     }
-    if targets.iter().any(|t| t.outcome == ProofStatus::Unsupported) {
-        return ProofStatus::Unsupported;
-    }
     if targets
         .iter()
-        .all(|t| t.annotation_status == AnnotationStatus::Ready && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional))
+        .any(|t| t.outcome == ProofStatus::Unsupported)
     {
+        return ProofStatus::Unsupported;
+    }
+    if targets.iter().all(|t| {
+        t.annotation_status == AnnotationStatus::Ready
+            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+    }) {
         if boundary_entry_count > 0
-            || targets
-                .iter()
-                .any(|t| t.outcome == ProofStatus::Conditional || !t.assumptions.is_empty() || !t.matched_boundaries.is_empty())
+            || targets.iter().any(|t| {
+                t.outcome == ProofStatus::Conditional
+                    || !t.assumptions.is_empty()
+                    || !t.matched_boundaries.is_empty()
+            })
         {
             return ProofStatus::Conditional;
         }
@@ -1041,11 +1035,8 @@ where
     let boundary_registry_sha256 = reg_summary.registry_sha256;
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
-    let pinned_sources = parse_and_pin_selected_sources(
-        &cfg.repo_root,
-        &cfg.selected_sources,
-        &cfg.include_dirs,
-    )?;
+    let pinned_sources =
+        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
 
@@ -1287,17 +1278,17 @@ where
         // Bounded parallel execution over this profile's cache misses so only one profile's
         // dependency closures remain resident in memory at a time.
         cache_misses += miss_items.len() as u64;
-        let miss_outputs: Vec<Result<TargetCheckOutput, IncrementalError>> = if miss_items.is_empty()
-        {
-            Vec::new()
-        } else {
-            pool.install(|| {
-                miss_items
-                    .par_iter()
-                    .map(|item| checker(&item.closure, &item.key_inputs))
-                    .collect()
-            })
-        };
+        let miss_outputs: Vec<Result<TargetCheckOutput, IncrementalError>> =
+            if miss_items.is_empty() {
+                Vec::new()
+            } else {
+                pool.install(|| {
+                    miss_items
+                        .par_iter()
+                        .map(|item| checker(&item.closure, &item.key_inputs))
+                        .collect()
+                })
+            };
 
         for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
             let mut out = out_res?;
@@ -1341,7 +1332,9 @@ where
             }
 
             if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
-                *checked_by_profile.entry(item.profile_id.clone()).or_insert(0) += 1;
+                *checked_by_profile
+                    .entry(item.profile_id.clone())
+                    .or_insert(0) += 1;
             }
 
             bundled_targets.push(BundledTargetVerdict {
@@ -1401,11 +1394,8 @@ where
     }
 
     // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
-    let fresh_sources = parse_and_pin_selected_sources(
-        &cfg.repo_root,
-        &cfg.selected_sources,
-        &cfg.include_dirs,
-    )?;
+    let fresh_sources =
+        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
     let (_, fresh_reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let fresh_input_digest = canonical_json_sha256(&json!({
@@ -1522,20 +1512,12 @@ where
         }
     }
 
-    let overall_verdict = compute_overall_verdict(
-        cfg.proof_scope,
-        &bundled_targets,
-        registry.entries.len(),
-    );
+    let overall_verdict =
+        compute_overall_verdict(cfg.proof_scope, &bundled_targets, registry.entries.len());
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let telemetry = PhaseTelemetry::from_measured(
-        elapsed_ms,
-        peak_rss_kib(),
-        cache_hits,
-        cache_misses,
-        false,
-    )?;
+    let telemetry =
+        PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
@@ -1606,7 +1588,10 @@ pub fn verify_with_contracts_verify_custom<E, B>(
 ) -> Result<IncrementalPassResult, IncrementalError>
 where
     E: AnTTExecutor + Sync,
-    B: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<VerificationTarget, IncrementalError>
+    B: Fn(
+            &TargetDependencyClosure,
+            &CacheKeyInputs,
+        ) -> Result<VerificationTarget, IncrementalError>
         + Sync,
 {
     run_incremental_pass_parallel(cfg, max_workers, |closure, key_inputs| {
@@ -1711,7 +1696,7 @@ where
     let mut seen_tids = BTreeSet::new();
     let mut source_bytes_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut source_sha_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut spec_bytes_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut spec_bytes_map: BTreeMap<String, (BundledFileRole, Vec<u8>)> = BTreeMap::new();
     let mut spec_rel_by_tid: BTreeMap<String, String> = BTreeMap::new();
     let mut spec_sha_by_tid: BTreeMap<String, String> = BTreeMap::new();
 
@@ -1738,19 +1723,26 @@ where
         // canonical JSON contract specification artifact for Rust / inline-contract targets.
         let sidecar_cand_rel = format!("{}.contracts.hpp", t.source_file);
         let sidecar_cand_path = cfg.repo_root.join(&sidecar_cand_rel);
-        let (spec_rel, spec_bytes) = if fs::symlink_metadata(&sidecar_cand_path).is_ok() {
+        let (spec_rel, spec_role, spec_bytes) = if fs::symlink_metadata(&sidecar_cand_path).is_ok()
+        {
             let safe_sc = strict_contained_path(&cfg.repo_root, &sidecar_cand_rel)?;
-            (sidecar_cand_rel, read_regular_bytes(&safe_sc)?)
+            (
+                sidecar_cand_rel,
+                BundledFileRole::Sidecar,
+                read_regular_bytes(&safe_sc)?,
+            )
         } else {
             let tid_hash = &sha256_bytes(t.id.as_bytes())[..16];
             let rel = format!("contracts/specs/{tid_hash}.json");
             let spec_json = contracts_schema::to_canonical_json_string(t)?;
-            (rel, spec_json.into_bytes())
+            (rel, BundledFileRole::InlineSpec, spec_json.into_bytes())
         };
         let spec_sha = sha256_bytes(&spec_bytes);
         spec_sha_by_tid.insert(t.id.clone(), spec_sha);
         spec_rel_by_tid.insert(t.id.clone(), spec_rel.clone());
-        spec_bytes_map.entry(spec_rel).or_insert(spec_bytes);
+        spec_bytes_map
+            .entry(spec_rel)
+            .or_insert((spec_role, spec_bytes));
     }
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
@@ -2121,13 +2113,13 @@ where
         );
         file_contents.insert(rel, bytes);
     }
-    for (rel, bytes) in spec_bytes_map {
+    for (rel, (role, bytes)) in spec_bytes_map {
         files.insert(
             rel.clone(),
             BundledFileRecord {
                 relpath: rel.clone(),
                 bundle_relpath: format!("files/{rel}"),
-                role: BundledFileRole::Sidecar,
+                role,
                 sha256: sha256_bytes(&bytes),
                 size_bytes: bytes.len() as u64,
             },
@@ -2135,19 +2127,11 @@ where
         file_contents.insert(rel, bytes);
     }
 
-    let overall_verdict = compute_overall_verdict(
-        cfg.proof_scope,
-        &bundled_targets,
-        registry.entries.len(),
-    );
+    let overall_verdict =
+        compute_overall_verdict(cfg.proof_scope, &bundled_targets, registry.entries.len());
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let telemetry = PhaseTelemetry::from_measured(
-        elapsed_ms,
-        peak_rss_kib(),
-        cache_hits,
-        cache_misses,
-        false,
-    )?;
+    let telemetry =
+        PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,

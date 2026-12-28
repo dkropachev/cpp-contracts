@@ -108,6 +108,23 @@ enum Action {
         #[arg(long)]
         work_dir: PathBuf,
     },
+    /// Run unified full ScyllaDB Rust driver verification (39 AnTT models, live 2-profile rustc_driver coverage, #185 feature audit, #186 two-phase replay, and #189 complete-coverage gate) (#347).
+    Verify {
+        #[arg(long)]
+        verifier: PathBuf,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        driver_bin: Option<PathBuf>,
+        #[arg(long)]
+        coverage_json: Option<PathBuf>,
+        #[arg(long)]
+        source_revision: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     #[command(hide = true)]
     Projects { scope: Scope },
     #[command(hide = true)]
@@ -277,6 +294,27 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         }
         Action::Matrix { work_dir } => {
             let report = crate::matrix::run_scylla_executable_matrix(&driver, &work_dir)?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())?
+        }
+        Action::Verify {
+            verifier,
+            work_dir,
+            driver_bin,
+            coverage_json,
+            source_revision,
+            workers,
+            allow_dirty,
+        } => {
+            let opts = crate::verify::ScyllaVerifyOptions {
+                work_dir,
+                max_workers: workers,
+                driver_binary: driver_bin.as_deref().map(absolute).transpose()?,
+                coverage_json: coverage_json.as_deref().map(absolute).transpose()?,
+                source_revision,
+                allow_dirty,
+            };
+            let report =
+                crate::verify::run_scylla_full_verification(&driver, &absolute(&verifier)?, &opts)?;
             serde_json::to_value(&report).map_err(|e| e.to_string())?
         }
         Action::Projects { scope } => selection::required_projects(scope.full()),

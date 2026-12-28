@@ -23,4 +23,5 @@ pub mod replay;
 pub mod runner;
 pub mod runtime;
 pub mod selection;
+pub mod verify;
 pub mod workspace_audit;
