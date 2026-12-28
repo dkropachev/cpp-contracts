@@ -88,6 +88,11 @@ driver output, including `input-ir.json`, `input-contracts.json`, `report.json`,
 generated projects and checker receipts. CLI/report consumers should retain
 and expose that directory rather than replace it with the suite summary.
 
+Case and summary audits share one definition index per audited profile during
+selection. Each audit traverses dependencies independently. Supporting bodies
+can resolve dependencies, but only profile functions qualify as case targets.
+Each new selection builds its indexes from the fresh retained IR.
+
 A case can pass only with:
 
 - a fresh full `checked-verification` result whose `inputs_fingerprint` matches

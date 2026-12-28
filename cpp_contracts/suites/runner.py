@@ -211,13 +211,18 @@ def assert_no_stale_reuse(previous_report, current_report, *, case_name=None):
     )
 
 
-def _transitive_dependency_audit(ir_profile, function_id):
-    """Audit direct and transitive dependencies for completeness, support, and absence of axioms."""
+def _dependency_index(ir_profile):
+    """Include support bodies for traversal while keeping case eligibility functions-only."""
     by_id = {}
     for collection_name in ("functions", "supporting_definitions", "native_supporting_definitions"):
         for item in ir_profile.get(collection_name, []):
             if isinstance(item, dict) and isinstance(item.get("id"), str):
                 by_id[item["id"]] = item
+    return by_id
+
+
+def _transitive_dependency_audit(by_id, function_id):
+    """Audit direct and transitive dependencies for completeness, support, and absence of axioms."""
     root = by_id.get(function_id)
     if root is None:
         return {
@@ -633,6 +638,13 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
 
     full = verification.get("kind") == "checked-verification" and verification.get("proof_scope") == "full"
 
+    dependency_indexes = {}
+
+    def audit_dependencies(profile_id, function_id):
+        if profile_id not in dependency_indexes:
+            dependency_indexes[profile_id] = _dependency_index(ir_profiles[profile_id])
+        return _transitive_dependency_audit(dependency_indexes[profile_id], function_id)
+
     cases = []
     for case in suite.cases:
         key = (case.profile_id, case.target_id)
@@ -646,7 +658,7 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
             result["reason"] = "canonical target/profile was not freshly examined"
             continue
 
-        dep_audit = _transitive_dependency_audit(i_profile, case.target_id)
+        dep_audit = audit_dependencies(case.profile_id, case.target_id)
         result.update(
             verification=function,
             source_location=function.get("source"),
@@ -820,7 +832,6 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
 
     for profile in verification["profiles"]:
         profile_id = profile["id"]
-        i_profile = ir_profiles.get(profile_id, {"functions": []})
         for function in profile["functions"]:
             total_functions += 1
             annotation_status = function.get("annotation_status")
@@ -860,7 +871,7 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
                 })
                 continue
 
-            dep_audit = _transitive_dependency_audit(i_profile, function["target_id"])
+            dep_audit = audit_dependencies(profile_id, function["target_id"])
             closure_status = definition.get("closure_status")
             extraction_status = definition.get("extraction_status", "extracted")
             axiom_dependency_count += len(dep_audit["axiom_targets"])

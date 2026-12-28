@@ -450,6 +450,62 @@ class SuitePolicyTests(unittest.TestCase):
         self.assertEqual(selected["backlog_summary"]["whole_library_status"], "incomplete")
         self.assertEqual(selected["backlog_summary"]["unexamined_profiles"], ["c++26-dev"])
 
+    def test_dependency_index_is_shared_across_interleaved_cases_and_summary(self):
+        class CountedDefinitions(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        helper = _cid("helper")
+        first = CountedDefinitions([{"id": helper, "closure_status": "extracted"}])
+        second = CountedDefinitions([{"id": helper, "closure_status": "unsupported"}])
+        unused = CountedDefinitions()
+        profile = self.ir["profiles"][0]
+        profile["supporting_definitions"] = first
+        profile["functions"][0]["dependencies"] = [{"target": helper}]
+        fn, definition, _ = _make_pair(self.pos_id, "other", "proved", dependencies=[{"target": helper}])
+        self.verification["profiles"].append({"id": "other", "status": "checked", "functions": [fn]})
+        self.ir["profiles"].extend([
+            {"id": "other", "status": "extracted", "functions": [definition], "native_supporting_definitions": second},
+            {"id": "unused", "functions": [], "supporting_definitions": unused},
+        ])
+        pos, neg = self.suite.cases
+        suite = replace(self.suite, cases=(pos, replace(pos, name="other-positive", profile_id="other"), neg))
+
+        # Omit contract fingerprinting so the counts measure only dependency indexing.
+        report = _select(suite, self.verification, self.ir)
+        self.assertEqual((first.scans, second.scans, unused.scans), (1, 1, 0))
+        self.assertEqual([case["status"] for case in report["cases"]], ["passed", "incomplete", "passed"])
+        audit = report["cases"][1]["dependency_audit"]
+        self.assertEqual(audit["unsupported"], [helper])
+        (row,) = report["incomplete_dependencies"]
+        self.assertEqual(row["profile_id"], "other")
+        self.assertEqual(row["unsupported_dependencies"], [helper])
+        self.assertIsNot(row["unsupported_dependencies"], audit["unsupported"])
+
+    def test_fresh_support_resolves_dependencies_but_cannot_replace_case_targets(self):
+        profile = self.ir["profiles"][0]
+        helper = _cid("helper")
+        profile["functions"][0]["dependencies"] = [{"target": helper}]
+        profile["supporting_definitions"] = [{"id": helper, "closure_status": "unsupported"}]
+        profile["native_supporting_definitions"] = [
+            None,
+            {"id": []},
+            {"id": helper, "closure_status": "extracted", "dependencies": [{"target": self.pos_id}]},
+        ]
+        self.verification["inputs_fingerprint"] = digest({"ir": self.ir, "contracts": self.contracts})
+        self.assertEqual(self.select()["status"], "passed")
+
+        profile["native_supporting_definitions"].clear()
+        profile["supporting_definitions"].append(profile["functions"].pop())
+        self.verification["inputs_fingerprint"] = digest({"ir": self.ir, "contracts": self.contracts})
+        report = self.select()
+        self.assertEqual(report["cases"][0]["dependency_audit"]["unsupported"], [helper])
+        self.assertEqual(report["cases"][1]["reason"], "canonical target/profile was not freshly examined")
+        self.assertEqual(report["incomplete_dependencies"][1]["incomplete_dependencies"], [self.neg_id])
+
     def test_negative_boundary_assumptions_are_explicit_exact_and_still_require_mir(self):
         boundary = ("declared-external-boundary",)
         negative = replace(self.suite.cases[1], external_assumptions=boundary)
