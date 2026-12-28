@@ -1,5 +1,7 @@
 //! Return-bit correspondence for the u64 specialization only. The reviewed
 //! instruction patterns are part of the trusted translation to arithmetic.
+mod linked;
+
 use crate::{run_seastar_pilot, verify_seastar_pilot_receipt, SeastarError, SeastarPilotKind};
 use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::target_x86_64::parse_elf64_object;
@@ -180,7 +182,22 @@ pub(crate) fn verify_replayed_run(
             json!({"symbol":shape.symbol,"instructions":shape.definition,"bytes":shape.code}),
         );
     }
-    let evidence = json!({"profile":profile, "pilot_receipt_sha256":receipt.receipt_sha256, "functions":symbols,
+    let linked_image = match (
+        run.pilot_config.link_pie_executable,
+        &receipt.stage3_x86_64.executable_inspection,
+    ) {
+        (true, Some(image)) => {
+            let bytes = contracts_schema::read_regular_bytes(Path::new(&image.file_path))?;
+            Some(linked::check(&bytes, &image.sha256, release)?)
+        }
+        (false, None) => None,
+        _ => {
+            return Err(SeastarError::Pilot(
+                "inconsistent alignment link request".into(),
+            ))
+        }
+    };
+    let evidence = json!({"profile":profile, "pilot_receipt_sha256":receipt.receipt_sha256, "functions":symbols, "linked_image":linked_image,
         "assumptions":["Reviewed translation of the two complete instruction sequences to unsigned arithmetic",
         "System V x86-64 register arguments, valid private stack and red zone, normal return",
         "Bitwise complement of a 64-bit word x is UINT64_MAX minus x"]});
@@ -274,6 +291,33 @@ mod tests {
                 cell.receipt_sha256
             );
             assert_eq!(report["evidence"]["functions"].as_array().unwrap().len(), 2);
+            let image = &report["pilot_receipt"]["stage3_x86_64"]["executable_inspection"];
+            let linked = &report["evidence"]["linked_image"];
+            assert_eq!(linked["sha256"], image["sha256"]);
+            assert_eq!(linked["locations"].as_array().unwrap().len(), 2);
+            let bytes = std::fs::read(image["file_path"].as_str().unwrap()).unwrap();
+            for location in linked["locations"].as_array().unwrap() {
+                let mut changed = bytes.clone();
+                changed[location["file_offset"].as_u64().unwrap() as usize] ^= 1;
+                // Recompute the digest to exercise the symbol check independently.
+                assert!(linked::check(
+                    &changed,
+                    &sha256_bytes(&changed),
+                    profile.ends_with("-release")
+                )
+                .is_err());
+            }
+            // Moving the file mapping must fail even when the symbol bytes still match.
+            let mut misplaced = bytes.clone();
+            let table = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+            let segment = linked["locations"][0]["segment"].as_u64().unwrap() as usize;
+            misplaced[table + 56 * segment + 8] ^= 1;
+            assert!(linked::check(
+                &misplaced,
+                &sha256_bytes(&misplaced),
+                profile.ends_with("-release")
+            )
+            .is_err());
             let count = if profile.ends_with("-release") { 4 } else { 2 };
             assert_eq!(
                 report["antt_receipt"]["dual_kernel"]["axioms_none_count"],

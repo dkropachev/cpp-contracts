@@ -365,7 +365,11 @@ done
 The checker matches the reviewed header and harness, complete LLVM definitions
 and relocation-free x86-64 object bodies for the two unsigned 64-bit helpers.
 In dev and debug it checks the template bodies. In release it checks the
-inlined wrappers. The trusted translation maps these instruction sequences
+inlined wrappers. When linking is enabled, `evidence.linked_image` records
+the digest and both symbol locations. Each body must also match the bytes
+at its file offset in a single executable, read-only segment. With
+`--no-link-pie` in the matrix this field is null. The file check leaves
+loading, symbol interposition and call routing open. The trusted translation maps these instruction sequences
 to unsigned arithmetic. Both AnTT kernels check the mask and wrapping-add
 identities for every return bit, including when alignment is zero. This is
 correspondence to the C++ expression. It does not establish alignment bounds,
