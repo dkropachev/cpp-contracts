@@ -1,0 +1,59 @@
+-- Logical representation of one attached future with no scheduled task.
+-- The transfer and fulfillment events come from the gate component.
+abbrev links : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+links m h t =
+    let attached = put (put (put (control m 0) 66 h) 67 h) 68 h in
+    put (put (put (put (put attached 69 0) 70 t) 71 1) 72 1) 73 (bit (eqb t 3))
+
+abbrev linked : (ℕ → ℕ) → (ℕ → ℕ)
+linked m = links m (m 65) (cond (truth (m 64)) 3 1)
+
+abbrev Taken : (ℕ → ℕ) → Type 0
+Taken m = (m 0 ≡ 1) × (m 66 ≡ 0) × (m 67 ≡ 0) × (m 68 ≡ 0) × (m 70 ≡ 2)
+
+abbrev Released : (ℕ → ℕ) → Type 0
+Released m = Taken m × (m 71 ≡ 0) × (m 72 ≡ 0) × (m 73 ≡ 0)
+
+pub take_linked : (m : ℕ → ℕ) →
+    Taken (exec consume_get (links m 1 3))
+take_linked m = (refl, refl, refl, refl, refl)
+
+pub pending_excluded : (m : ℕ → ℕ) →
+    exec consume_get (links m 1 1) 0 ≡ 7
+pending_excluded m = refl
+
+pub repeat_excluded : (m : ℕ → ℕ) →
+    exec consume_get (control (exec consume_get (links m 1 3)) 0) 0 ≡ 7
+repeat_excluded m = refl
+
+pub failed_excluded : (m : ℕ → ℕ) →
+    exec consume_get (links m 1 4) 0 ≡ 7
+failed_excluded m = refl
+
+abbrev drop_promise : Code
+drop_promise = cleanup (sequence consume_promise consume_get) consume_future
+
+abbrev drop_future : Code
+drop_future = cleanup consume_get (sequence consume_future consume_promise)
+
+pub promise_first : (m : ℕ → ℕ) →
+    Released (exec drop_promise (links m 1 3))
+promise_first m = ((refl, refl, refl, refl, refl), refl, refl, refl)
+
+pub future_first : (m : ℕ → ℕ) →
+    Released (exec drop_future (links m 1 3))
+future_first m = ((refl, refl, refl, refl, refl), refl, refl, refl)
+
+abbrev BothOrders : (ℕ → ℕ) → Type 0
+BothOrders m = Released (exec drop_promise m) × Released (exec drop_future m)
+
+pub consume_ready : (m : ℕ → ℕ) → Ready m → BothOrders (linked m)
+consume_ready m p =
+    let resolved : linked m ≡ links m 1 3 =
+          ap (λ h. links m h (cond (truth (m 64)) 3 1)) p.4
+          ∙ ap (λ r. links m 1 (cond (truth r) 3 1)) p.3
+    in subst BothOrders (sym resolved) (promise_first m, future_first m)
+
+pub consume_drained : (f : ℕ → ℕ) (n : ℕ) → n < W →
+    BothOrders (linked (drain n (exec cpp_close (state f n 0))))
+consume_drained f n lt = consume_ready (drain n (exec cpp_close (state f n 0))) (drain_all f n lt)

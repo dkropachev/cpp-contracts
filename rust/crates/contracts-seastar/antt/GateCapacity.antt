@@ -1,0 +1,72 @@
+-- The typed guard is closed || count < SIZE_MAX, with the count embedded in ℕ.
+abbrev Accounted : (ℕ → ℕ) → Type 0
+Accounted m = read_value (register m) ≡ expected_count m (register m 1)
+
+pub open_capacity : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n →
+    ((n + 1 < W) → Accounted m) × (Accounted m → n + 1 < W)
+open_capacity m s n p =
+    let next = register_open m s n p in
+    let expected : expected_count m (register m 1) ≡ n + 1 =
+          ap (expected_count m) next.1 ∙ ap (λ k. k + 1) p.0 in
+    ((λ space. next.2.0 ∙ mod-eq_of_lt space ∙ sym expected),
+     (λ exact. subst (λ k. k < W) (sym next.2.0 ∙ exact ∙ expected) (mod-lt (n + 1) omega)))
+
+pub closed_accounting : (m : ℕ → ℕ) → m 56 ≡ 1 →
+    (register m 0 ≡ 1) × (register m 1 ≡ 0) × (closed_value (register m) ≡ 1) × Accounted m
+closed_accounting m p =
+    let unchanged : register m ≡ put (ret (opened_store m 1) 0) 4 (m 4) =
+          ap (λ t. put (exec enter_cont (opened_store m t)) 4 (m 4)) p in
+    let rejected = ap (λ g. g 1) unchanged in
+    let zero_step : read_value m ≡ read_value m + 0 = omega in
+    (ap (λ g. g 0) unchanged, rejected, ap closed_value unchanged ∙ p,
+     ap read_value unchanged ∙ zero_step ∙ sym (ap (expected_count m) rejected))
+
+abbrev capacity : (ℕ → ℕ) → Bool
+capacity m = eqb (closed_value m) 1 || ltb (read_value m) max_count
+
+pub open_guard : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n →
+    capacity m ≡ ltb n max_count
+open_guard m s n p =
+    ap (λ t. eqb t 1 || ltb (read_value m) max_count) p.1 ∙ ap (λ k. ltb k max_count) p.0
+
+pub allowed_open : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n → capacity m ≡ true →
+    Accepted (register m) s (n + 1) × Accounted m
+allowed_open m s n p guard =
+    let space = (ltb-eq-true_iff n max_count).0 (sym (open_guard m s n p) ∙ guard) in
+    let fits : n + 1 < W = omega in
+    (subst (Accepted (register m) s) (mod-eq_of_lt fits) (register_open m s n p),
+     (open_capacity m s n p).0 fits)
+
+pub allowed_closed : (m : ℕ → ℕ) → m 56 ≡ 1 →
+    (capacity m ≡ true) × (register m 1 ≡ 0) × (read_value (register m) ≡ read_value m) × Accounted m
+allowed_closed m tag =
+    let check = closed_accounting m tag in
+    (ap (λ t. eqb t 1 || ltb (read_value m) max_count) tag, check.1,
+     ap (λ t. read_value (put (exec enter_cont (opened_store m t)) 4 (m 4))) tag, check.3)
+
+pub capacity_limits : (f : ℕ → ℕ) →
+    (capacity (state f 18446744073709551614 0) ≡ true) ×
+    (read_value (register (state f 18446744073709551614 0)) ≡ max_count) ×
+    (capacity (state f max_count 0) ≡ false) ×
+    (capacity (state f max_count 1) ≡ true) ×
+    (register (state f max_count 1) 1 ≡ 0) ×
+    (read_value (register (state f max_count 1)) ≡ max_count)
+capacity_limits f = (refl, refl, refl, refl, refl, refl)
+
+-- Require spare capacity at every call, never as a global invariant.
+-- The final valid call may itself reach the maximum.
+abbrev PermittedPrefix : ℕ → (ℕ → ℕ) → Type 0
+PermittedPrefix zero m = m 16 ≡ 0
+PermittedPrefix (suc n) m =
+    let before = repeated n m in
+    PermittedPrefix n m × (capacity before ≡ true) × Accounted before
+
+pub guarded_prefix : (f : ℕ → ℕ) (s n : ℕ) → n < W →
+    let m = before_read f s in OpenAt (repeated n m) s n × PermittedPrefix n m
+guarded_prefix f s zero lt = ((refl, refl, refl, refl, refl, refl, refl, refl), refl)
+guarded_prefix f s (suc n) lt =
+    let m = repeated n (before_read f s) in
+    let past = guarded_prefix f s n omega in
+    let guard = open_guard m s n past.0 ∙ (ltb-eq-true_iff n max_count).1 omega in
+    let step = allowed_open m s n past.0 guard in
+    (subst (OpenAt (register m) s) omega step.0.2, (past.1, guard, step.1))

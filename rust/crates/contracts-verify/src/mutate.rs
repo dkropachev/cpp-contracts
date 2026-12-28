@@ -8,6 +8,7 @@
 use contracts_antt::{
     parse_antt_core_output, parse_oantt_bytes, validate_no_forbidden_flags,
 };
+use contracts_frontend_rust::{SharedExpr, SharedVerificationUnit};
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, to_pretty_canonical_json_string, AnnotationStatus,
     ProgressRecord, ProofStatus,
@@ -39,6 +40,8 @@ pub enum MutationKind {
     PendingAnnotationPromotion,
     CorruptOanttArtifact,
     ForgedKernelOutput,
+    SourceContractMutate,
+    SourceBodyMutate,
 }
 
 impl MutationKind {
@@ -56,6 +59,8 @@ impl MutationKind {
             Self::PendingAnnotationPromotion => "pending-annotation-promotion",
             Self::CorruptOanttArtifact => "corrupt-oantt-artifact",
             Self::ForgedKernelOutput => "forged-kernel-output",
+            Self::SourceContractMutate => "source-contract-mutate",
+            Self::SourceBodyMutate => "source-body-mutate",
         }
     }
 }
@@ -271,6 +276,141 @@ impl Mutator {
             internal_dependencies: Vec::new(),
             async_progress: None,
         }
+    }
+
+    /// Invert the `ensures` postcondition on a real extracted `SharedVerificationUnit`
+    /// and re-seal its cryptographic fingerprint.
+    pub fn mutate_shared_unit_postcondition(
+        mut unit: SharedVerificationUnit,
+    ) -> Result<SharedVerificationUnit, VerifyError> {
+        if unit.contract.ensures.is_empty() {
+            unit.contract.ensures.push("false".to_string());
+        } else {
+            let first = unit.contract.ensures[0].clone();
+            unit.contract.ensures[0] = format!("!({first})");
+        }
+        Ok(unit.seal()?)
+    }
+
+    /// Mutate the extracted `SharedExpr` body of a real `SharedVerificationUnit`
+    /// (e.g. flipping `+` -> `-`, bumping a constant literal, or flipping `<` -> `>`)
+    /// and re-seal its cryptographic fingerprint.
+    pub fn mutate_shared_unit_body(
+        mut unit: SharedVerificationUnit,
+    ) -> Result<SharedVerificationUnit, VerifyError> {
+        fn corrupt_expr(expr: &mut SharedExpr) -> bool {
+            match expr {
+                SharedExpr::Binary {
+                    operator,
+                    left,
+                    right,
+                    ..
+                } => match operator.as_str() {
+                    "+" => {
+                        *operator = "-".to_string();
+                        true
+                    }
+                    "-" => {
+                        *operator = "+".to_string();
+                        true
+                    }
+                    "*" => {
+                        *operator = "+".to_string();
+                        true
+                    }
+                    "<" => {
+                        *operator = ">".to_string();
+                        true
+                    }
+                    "<=" => {
+                        *operator = ">".to_string();
+                        true
+                    }
+                    ">" => {
+                        *operator = "<".to_string();
+                        true
+                    }
+                    ">=" => {
+                        *operator = "<".to_string();
+                        true
+                    }
+                    "==" => {
+                        *operator = "!=".to_string();
+                        true
+                    }
+                    "!=" => {
+                        *operator = "==".to_string();
+                        true
+                    }
+                    _ => corrupt_expr(left) || corrupt_expr(right),
+                },
+                SharedExpr::Literal { value, ty } => {
+                    if let Some(n) = value.as_i64() {
+                        *value = serde_json::Value::from(n.wrapping_add(1));
+                        true
+                    } else if let Some(b) = value.as_bool() {
+                        *value = serde_json::Value::Bool(!b);
+                        true
+                    } else {
+                        let _ = ty;
+                        false
+                    }
+                }
+                SharedExpr::Conditional {
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    std::mem::swap(then_expr, else_expr);
+                    true
+                }
+                SharedExpr::Parameter { name, ty } => {
+                    // Replace bare `return x;` with `x + 1` (wrapping) so identity contracts break.
+                    let orig = SharedExpr::Parameter {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                    };
+                    let one = SharedExpr::Literal {
+                        value: serde_json::Value::from(1),
+                        ty: ty.clone(),
+                    };
+                    *expr = SharedExpr::Binary {
+                        operator: "+".to_string(),
+                        left: Box::new(orig),
+                        right: Box::new(one),
+                        ty: ty.clone(),
+                        domain: contracts_frontend_rust::ExprDomain {
+                            arithmetic: contracts_frontend_rust::ArithmeticDomain::Machine,
+                            ty: ty.clone(),
+                            overflow: contracts_frontend_rust::OverflowMode::Modulo2Bits,
+                        },
+                        requires: Vec::new(),
+                        outcomes: vec![contracts_frontend_rust::OutcomeKind::Normal],
+                    };
+                    true
+                }
+                SharedExpr::Unary { operand, .. } | SharedExpr::Convert { operand, .. } => {
+                    corrupt_expr(operand)
+                }
+                SharedExpr::Fits { value, .. } => corrupt_expr(value),
+                SharedExpr::Call { .. } => false,
+            }
+        }
+
+        if let Some(ref mut body) = unit.body {
+            if !corrupt_expr(body) {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "unable to mutate extracted body of `{}`",
+                    unit.qualified_name
+                )));
+            }
+        } else {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "cannot mutate unit `{}` without extracted body",
+                unit.qualified_name
+            )));
+        }
+        Ok(unit.seal()?)
     }
 }
 
@@ -882,6 +1022,128 @@ impl MutationSuite {
             schema_version: 1,
             kind: "contracts-mutation-report".to_string(),
             suite: self.name.clone(),
+            seed: self.seed,
+            total_count,
+            killed_count,
+            survived_count,
+            passed,
+            cases,
+            report_sha256: String::new(),
+        };
+        report.report_sha256 = report.compute_sha256()?;
+        report.verify_integrity()?;
+        Ok(report)
+    }
+
+    /// Execute source-level contract and body mutations directly on real extracted
+    /// `SharedVerificationUnit`s, asserting that every clean baseline passes and
+    /// every mutated contract/body is killed fail-closed as `ProofStatus::Violated`.
+    pub fn run_source_units<E: AnTTExecutor>(
+        &self,
+        engine: &VerificationEngine<E>,
+        units: &[SharedVerificationUnit],
+    ) -> Result<MutationReport, VerifyError> {
+        if units.is_empty() {
+            return Err(VerifyError::UnknownSuite(
+                "run_source_units requires at least one extracted SharedVerificationUnit"
+                    .to_string(),
+            ));
+        }
+
+        let mut cases = Vec::new();
+        for unit in units {
+            let baseline = engine.verify_shared_unit(unit, None)?;
+            if !matches!(
+                baseline.proof_status,
+                ProofStatus::Proved | ProofStatus::Conditional
+            ) {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "source mutation baseline `{}` did not pass (got `{}`: {}); refusing false-green mutation run",
+                    unit.qualified_name,
+                    baseline.proof_status,
+                    baseline.diagnostic.as_deref().unwrap_or("no diagnostic")
+                )));
+            }
+
+            // 1. Mutate contract postcondition.
+            let mutated_contract = Mutator::mutate_shared_unit_postcondition(unit.clone())?;
+            let cv = engine.verify_shared_unit(&mutated_contract, None)?;
+            let (c_outcome, c_reason) = match cv.proof_status {
+                ProofStatus::Violated => (
+                    MutationOutcome::Killed,
+                    format!(
+                        "mutated source postcondition killed as `violated` ({})",
+                        cv.diagnostic.as_deref().unwrap_or("refuted")
+                    ),
+                ),
+                ProofStatus::Proved | ProofStatus::Conditional => (
+                    MutationOutcome::Survived,
+                    format!(
+                        "mutated source postcondition unexpectedly passed as `{}`",
+                        cv.proof_status
+                    ),
+                ),
+                other => {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "source contract mutant for `{}` returned non-violation `{other}`",
+                        unit.qualified_name
+                    )));
+                }
+            };
+            cases.push(MutationCaseResult {
+                id: format!("source_mutant::contract::{}", unit.qualified_name),
+                kind: MutationKind::SourceContractMutate,
+                description: format!("Invert ensures contract of `{}`", unit.qualified_name),
+                outcome: c_outcome,
+                observed_reason: c_reason,
+            });
+
+            // 2. Mutate extracted source body.
+            let mutated_body = Mutator::mutate_shared_unit_body(unit.clone())?;
+            let bv = engine.verify_shared_unit(&mutated_body, None)?;
+            let (b_outcome, b_reason) = match bv.proof_status {
+                ProofStatus::Violated => (
+                    MutationOutcome::Killed,
+                    format!(
+                        "mutated source body killed as `violated` ({})",
+                        bv.diagnostic.as_deref().unwrap_or("refuted")
+                    ),
+                ),
+                ProofStatus::Proved | ProofStatus::Conditional => (
+                    MutationOutcome::Survived,
+                    format!(
+                        "mutated source body unexpectedly passed as `{}`",
+                        bv.proof_status
+                    ),
+                ),
+                other => {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "source body mutant for `{}` returned non-violation `{other}`",
+                        unit.qualified_name
+                    )));
+                }
+            };
+            cases.push(MutationCaseResult {
+                id: format!("source_mutant::body::{}", unit.qualified_name),
+                kind: MutationKind::SourceBodyMutate,
+                description: format!("Mutate extracted body expression of `{}`", unit.qualified_name),
+                outcome: b_outcome,
+                observed_reason: b_reason,
+            });
+        }
+
+        let total_count = cases.len();
+        let killed_count = cases
+            .iter()
+            .filter(|c| c.outcome == MutationOutcome::Killed)
+            .count();
+        let survived_count = total_count - killed_count;
+        let passed = total_count > 0 && survived_count == 0;
+
+        let mut report = MutationReport {
+            schema_version: 1,
+            kind: "contracts-mutation-report".to_string(),
+            suite: format!("{}:source", self.name),
             seed: self.seed,
             total_count,
             killed_count,

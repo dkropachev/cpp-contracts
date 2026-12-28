@@ -1,0 +1,148 @@
+-- Execute the operations in the two method bodies. Only the caller moves
+-- the returned future. Refuse an incomplete call or the wrong return object.
+abbrev move_returned : (ℕ → ℕ) → (ℕ → ℕ)
+move_returned m = cond (eqb (m 0) 1 && eqb (m 1) 3)
+    (exec transfer_move (control m 0)) (control m 7)
+
+abbrev vacant : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+vacant f n = put (state f n 0) 89 0
+
+pub prepare_close : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n → control m 0 ≡ vacant m n
+prepare_close m s n p =
+    expose (control m 0) 16 n p.0 ∙ expose (put (control m 0) 16 n) 56 0 p.1
+    ∙ expose (state m n 0) 89 0 p.7
+
+abbrev start_drain : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+start_drain f n = move_returned (exec direct_close (vacant f n))
+
+abbrev resume_release : (ℕ → ℕ) → (ℕ → ℕ)
+resume_release m = cond (eqb (m 0) 1) (control m 0) (control m 7)
+
+abbrev release_one : (ℕ → ℕ) → (ℕ → ℕ)
+release_one m = resume_release (exec direct_leave m)
+
+-- The fixture resets the gate either before or after get. In both cases
+-- the destination future dies first, followed by its moved-from source.
+abbrev leave_scope : Code
+leave_scope = sequence consume_future consume_detached
+
+abbrev reset_first : Code
+reset_first = cleanup (sequence closed_destroy consume_get) leave_scope
+
+abbrev get_first : Code
+get_first = cleanup consume_get (sequence closed_destroy leave_scope)
+
+abbrev ScopeReleased : (ℕ → ℕ) → Type 0
+ScopeReleased m = Released m × (m 4 ≡ 4) × (m 5 ≡ 0) × (m 7 ≡ 0) ×
+    (m 56 ≡ 0) × (m 77 ≡ 0) × (m 89 ≡ 0) × (m 90 ≡ 0)
+
+abbrev FixtureOrders : (ℕ → ℕ) → Type 0
+FixtureOrders m = ScopeReleased (exec reset_first m) × ScopeReleased (exec get_first m)
+
+abbrev Drained : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Drained f m = SameCaller f m × (m 16 ≡ 0) × (m 56 ≡ 1) × (m 77 ≡ 1) × (m 89 ≡ 1) × LinkedResult m × FixtureOrders m
+
+pub direct_empty : (f : ℕ → ℕ) → Drained f (start_drain f 0)
+direct_empty f =
+    ((refl, refl, refl, refl, refl), refl, refl, refl, refl,
+     (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+       (((refl, refl, refl, refl, refl), refl, refl, refl),
+        ((refl, refl, refl, refl, refl), refl, refl, refl))),
+      ((((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl),
+       (((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl)))
+
+pub direct_repeat : (f : ℕ → ℕ) (n : ℕ) →
+    exec direct_close (state f n 1) ≡ control (state f n 1) 5
+direct_repeat f n = refl
+
+abbrev notify : Code
+notify = sequence (require (cell (literal 56))) transfer_signal
+
+abbrev return_handle : Code
+return_handle = sequence (require (cell (literal 56)))
+    (sequence transfer_attach (finish 1 (cell (literal 67)) (literal 0)))
+
+abbrev at_close : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+at_close m b = move_returned (resume_call (cond b (exec notify m) m) return_handle)
+
+pub direct_busy : (f : ℕ → ℕ) (n : ℕ) → Suspended f (start_drain f (suc n)) (suc n)
+direct_busy f n =
+    let init = exec transfer_birth (vacant f (suc n)) in
+    let select = at_close (put init 56 (init 89)) in
+    let step : start_drain f (suc n) ≡ select false = ap select (busy_test n) in
+    subst (λ m. Suspended f m (suc n)) (sym step)
+      (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+       (refl, refl, refl, refl, refl))
+
+abbrev release_tail : Code
+release_tail = sequence
+    (branch (select (negate (nonzero (cell (literal 16)))) (cell (literal 56)) (literal 0)) notify skip)
+    (finish 1 (literal 0) (literal 0))
+
+abbrev at_release : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+at_release m b =
+    resume_release (finish_leave (cond (truth (cond b (m 56) 0)) (exec notify m) m))
+
+pub direct_partial : (f m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W → Suspended f m (suc (suc n)) →
+    Suspended f (release_one m) (suc n)
+direct_partial f m n lt p =
+    let next = released m (suc n) in
+    let step : release_one m ≡ control (ret next 0) 0 =
+          ap release_one (expose m 0 0 p.0)
+          ∙ ap (λ k. resume_release (exec release_tail (released m k)))
+               (ap (λ k. (k + W - 1) % W) p.1 ∙ decrement (suc n) lt)
+          ∙ ap (at_release next) (busy_test n)
+    in subst (λ g. Suspended f g (suc n)) (sym step)
+       (refl, refl, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, p.10, p.11, p.12, p.13, p.14, p.15,
+        (p.16.0, p.16.1, p.16.2, p.16.3, p.16.4))
+
+pub direct_final : (f m : ℕ → ℕ) → Suspended f m 1 → Drained f (release_one m)
+direct_final f m p =
+    subst (λ g. Drained f (release_one g)) (sym (view_equal f m 1 p))
+      ((p.16.0, p.16.1, p.16.2, p.16.3, p.16.4), refl, refl, refl, refl,
+       (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+         (((refl, refl, refl, refl, refl), refl, refl, refl),
+          ((refl, refl, refl, refl, refl), refl, refl, refl))),
+      ((((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl),
+       (((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl)))
+
+abbrev matching : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+matching zero m = m
+matching (suc n) m = matching n (release_one m)
+
+pub complete_releases : (f : ℕ → ℕ) (n : ℕ) (m : ℕ → ℕ) → suc n < W → Suspended f m (suc n) →
+    Drained f (matching (suc n) m)
+complete_releases f zero m lt p = direct_final f m p
+complete_releases f (suc n) m lt p =
+    complete_releases f n (release_one m) omega (direct_partial f m n lt p)
+
+pub direct_drain : (f : ℕ → ℕ) (n : ℕ) → n < W → Drained f (matching n (start_drain f n))
+direct_drain f zero lt = direct_empty f
+direct_drain f (suc n) lt = complete_releases f n (start_drain f (suc n)) lt (direct_busy f n)
+
+-- Feed the store returned by the entry sequence into close, resetting
+-- just the method's return status. No gate field is initialized here.
+abbrev close_current : (ℕ → ℕ) → (ℕ → ℕ)
+close_current m = move_returned (exec direct_close (control m 0))
+
+pub direct_open : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n → n < W →
+    Drained m (matching n (close_current m))
+direct_open m s n p lt =
+    let prepared = prepare_close m s n p
+    in subst (λ g. Drained m (matching n (move_returned (exec direct_close g))))
+       (sym prepared) (direct_drain m n lt)
+
+pub constructed_drain : (f : ℕ → ℕ) (s n : ℕ) → n < W →
+    let m = repeated n (before_read f s) in Drained m (matching n (close_current m))
+constructed_drain f s n lt =
+    direct_open (repeated n (before_read f s)) s n
+      (open_prefix (before_read f s) s n (refl, refl, refl, refl, refl, refl, refl, refl) lt) lt
+
+
+pub drained_owner : (f : ℕ → ℕ) (s n : ℕ) → n < W →
+    let g = matching n (close_current (repeated n (before_read f s))) in
+    (g 4 ≡ 2) × (g 5 ≡ 1) × (g 6 ≡ s) × (g 7 ≡ 1) × (g 90 ≡ 1) × FixtureOrders g
+drained_owner f s n lt =
+    let entered = open_prefix (before_read f s) s n (refl, refl, refl, refl, refl, refl, refl, refl) lt in
+    let d = constructed_drain f s n lt in
+    (d.0.0 ∙ entered.2, d.0.1 ∙ entered.3, d.0.2 ∙ entered.4, d.0.3 ∙ entered.5, d.0.4 ∙ entered.6, d.6)

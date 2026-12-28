@@ -1,0 +1,51 @@
+abbrev SameCaller : (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+SameCaller f m = (m 4 ≡ f 4) × (m 5 ≡ f 5) × (m 6 ≡ f 6) × (m 7 ≡ f 7) × (m 90 ≡ f 90)
+
+abbrev Suspended : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Suspended f m n = (m 0 ≡ 0) × (m 16 ≡ n) × (m 56 ≡ 1) ×
+    (m 66 ≡ 1) × (m 67 ≡ 1) × (m 68 ≡ 1) × (m 69 ≡ 0) ×
+    (m 70 ≡ 1) × (m 71 ≡ 1) × (m 72 ≡ 1) × (m 73 ≡ 0) ×
+    (m 74 ≡ 0) × (m 75 ≡ 0) × (m 76 ≡ 0) × (m 77 ≡ 1) × (m 89 ≡ 1) × SameCaller f m
+
+-- A known cell value can be exposed for computation without assuming
+-- anything about unmentioned locations in the same store.
+pub expose : (m : ℕ → ℕ) (k v : ℕ) → m k ≡ v → m ≡ put m k v
+expose m k v p = fun_ext (λ i. step i (eqb i k) refl)
+  where
+    step : (i : ℕ) (b : Bool) → eqb i k ≡ b → m i ≡ cond b v (m i)
+    step i false q = refl
+    step i true q = ap m ((eqb-eq-true_iff i k).0 q) ∙ p
+
+pub view_equal : (f m : ℕ → ℕ) → (n : ℕ) → Suspended f m n → m ≡ pending_view m n
+view_equal f m n p =
+    let m1 = put m 0 0 in
+    let m2 = put m1 16 n in
+    let m3 = put m2 56 1 in
+    let m4 = put m3 66 1 in
+    let m5 = put m4 67 1 in
+    let m6 = put m5 68 1 in
+    let m7 = put m6 69 0 in
+    let m8 = put m7 70 1 in
+    let m9 = put m8 71 1 in
+    let m10 = put m9 72 1 in
+    let m11 = put m10 73 0 in
+    let m12 = put m11 74 0 in
+    let m13 = put m12 75 0 in
+    let m14 = put m13 76 0 in
+    let m15 = put m14 77 1 in
+    expose m 0 0 p.0
+    ∙ expose m1 16 n p.1
+    ∙ expose m2 56 1 p.2
+    ∙ expose m3 66 1 p.3
+    ∙ expose m4 67 1 p.4
+    ∙ expose m5 68 1 p.5
+    ∙ expose m6 69 0 p.6
+    ∙ expose m7 70 1 p.7
+    ∙ expose m8 71 1 p.8
+    ∙ expose m9 72 1 p.9
+    ∙ expose m10 73 0 p.10
+    ∙ expose m11 74 0 p.11
+    ∙ expose m12 75 0 p.12
+    ∙ expose m13 76 0 p.13
+    ∙ expose m14 77 1 p.14
+    ∙ expose m15 89 1 p.15

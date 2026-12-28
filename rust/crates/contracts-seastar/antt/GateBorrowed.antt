@@ -1,0 +1,62 @@
+-- The generic lifetime store contains one four-cell block per object.
+-- The count value is imported at cell 12. The gate component uses cell 16.
+abbrev live_inputs : ℕ → (ℕ → ℕ)
+live_inputs n = put (put (λ _. 1) 0 2) 4 n
+
+abbrev imported : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+imported f n =
+    let gate = put (put (put (put (control f 0) 8 2) 9 1) 10 1) 11 1 in
+    put (put (put (put gate 12 n) 13 1) 14 1) 15 1
+
+abbrev restored : (ℕ → ℕ) → (ℕ → ℕ)
+restored m = restore m (control m 0)
+
+abbrev projected : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+projected f n = run lifetime_get_count (live_inputs n) (control f 0)
+
+-- Both cleanup scopes preserve the entire imported store and returned value.
+pub borrowed_frame : (f : ℕ → ℕ) (n : ℕ) →
+    projected f n ≡ restored (restored (put (put (control (imported f n) 1) 1 n) 3 0))
+borrowed_frame f n = refl
+
+-- Use the count of the very same gate that the component reads.
+pub borrowed_read : (f m : ℕ → ℕ) →
+    let actual = projected f (m 16) in
+    let component = run cpp_get_count (λ _. 0) m in
+    (actual 0 ≡ component 0) × (actual 1 ≡ component 1) ×
+    (actual 12 ≡ component 16) × (actual 3 ≡ component 3)
+borrowed_read f m = (refl, refl, refl, refl)
+
+abbrev damaged : (ℕ → ℕ) → ℕ → ℕ → ℕ
+damaged f n k = run lifetime_get_count (put (live_inputs n) k 0) (control f 0) 0
+
+-- Reject an absent gate or storage and a dead, uninitialized or unstored field.
+pub borrowed_invalid : (f : ℕ → ℕ) (n : ℕ) →
+    (damaged f n 0 ≡ 4) × (damaged f n 3 ≡ 4) ×
+    (damaged f n 5 ≡ 4) × (damaged f n 6 ≡ 4) × (damaged f n 7 ≡ 4)
+borrowed_invalid f n = (refl, refl, refl, refl, refl)
+
+-- Import the phase, storage, field value and initialization from the
+-- automatic caller. The synchronous caller passes its current shard s.
+abbrev from_gate : (ℕ → ℕ) → (ℕ → ℕ)
+from_gate m =
+    let complete = bit (eqb (m 4) 2) in
+    let owned = put (put (put (put (λ _. 0) 0 (m 4)) 1 complete) 2 complete) 3 (m 7) in
+    put (put (put (put owned 4 (m 16)) 5 complete) 6 (m 5)) 7 (m 7)
+
+abbrev at_gate : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+at_gate f m = run lifetime_get_count (from_gate m) (control f 0)
+
+pub borrowed_caller : (f g : ℕ → ℕ) (s : ℕ) →
+    let entered = run local_construct (λ _. s) (control g 0) in
+    let result = at_gate f entered in
+    let returned = run local_program (λ _. s) (control g 0) in
+    (entered 6 ≡ s) × (entered 4 ≡ 2) × (entered 7 ≡ 1) ×
+    (result 0 ≡ 1) × (result 1 ≡ 0) × (result 1 ≡ returned 1) ×
+    (returned 0 ≡ 1) × (returned 4 ≡ 4) × (returned 7 ≡ 0)
+borrowed_caller f g s = (refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub borrowed_ended : (f g : ℕ → ℕ) (s : ℕ) →
+    let returned = run local_program (λ _. s) (control g 0) in
+    at_gate f returned 0 ≡ 4
+borrowed_ended f g s = refl

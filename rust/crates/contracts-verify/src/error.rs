@@ -29,15 +29,42 @@ pub enum VerifyError {
     #[error("unknown verification suite or domain `{0}`")]
     UnknownSuite(String),
 
+    #[error("shared scalar verification error: {0}")]
+    SharedScalar(String),
+
+    #[error("temporal / finite verification error: {0}")]
+    Temporal(String),
+
+    #[error("suite validation or provenance error: {0}")]
+    Suite(String),
+
+    #[error("C++ engine verification error: {0}")]
+    CppEngine(String),
+
+    #[error("Rust MIR verification error: {0}")]
+    RustMir(String),
+
     #[error("AnTT error: {0}")]
     AnTT(#[from] contracts_antt::AnTTError),
 
     #[error("boundary registry error: {0}")]
     Boundary(#[from] contracts_boundaries::BoundaryError),
 
+    #[error("C++ frontend error: {0}")]
+    FrontendCpp(#[from] contracts_frontend_cpp::CppFrontendError),
+
+    #[error("Rust frontend error: {0}")]
+    FrontendRust(#[from] contracts_frontend_rust::RustFrontendError),
+
+    #[error("sidecar error: {0}")]
+    Sidecar(#[from] contracts_sidecar::SidecarError),
+
     #[error("schema/filesystem error: {0}")]
     Schema(#[from] contracts_schema::SchemaError),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }

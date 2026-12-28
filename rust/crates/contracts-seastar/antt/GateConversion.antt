@@ -1,0 +1,60 @@
+-- The raw entry has a gate and five subobjects before the Boolean.
+-- This numeric instance is conditional on all six records being complete,
+-- initialized and live, with storage for the selected field.
+abbrev path_inputs : ℕ → (ℕ → ℕ)
+path_inputs b =
+    let first = put (put (put (λ _. 1) 0 2) 4 2) 8 2 in
+    put (put (put (put first 12 2) 16 2) 20 2) 24 b
+
+abbrev path_block : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+path_block f i v = put (put (put (put f i v) (i + 1) 1) (i + 2) 1) (i + 3) 1
+
+abbrev path_store : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+path_store f b =
+    let first = path_block (path_block (path_block (control f 0) 8 2) 12 2) 16 2 in
+    path_block (path_block (path_block (path_block first 20 2) 24 2) 28 2) 32 b
+
+abbrev convert_at : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+convert_at f b = run lifetime_is_closed (path_inputs b) (control f 0)
+
+abbrev restore_path : (ℕ → ℕ) → (ℕ → ℕ)
+restore_path m = restore m (control m 0)
+
+pub conversion_frame : (f : ℕ → ℕ) (b : ℕ) →
+    convert_at f b ≡ restore_path (restore_path (ret (path_store f b) b))
+conversion_frame f b = refl
+
+abbrev bad_read : (f : ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+bad_read f b i v = run lifetime_is_closed (put (path_inputs b) i v) (control f 0) 0
+
+-- The argument to the generic read is the tag in the original component
+-- store. The postcondition refers independently to the placed promise.
+abbrev Converted : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Converted f m s b =
+    let output = convert_at f (m 56) in
+    (m 4 ≡ 2) × (m 6 ≡ s) × (m 7 ≡ 1) × (m 90 ≡ 1) ×
+    (output 0 ≡ 1) × (output 1 ≡ closed_value m) ×
+    (output 1 ≡ stopped_engaged m) × (output 32 ≡ b) × (output 3 ≡ 0)
+
+pub conversion_read : (f m : ℕ → ℕ) (s b : ℕ) → GetterAt m s b → Converted f m s b
+conversion_read f m s b p =
+    let result = ap (λ g. g 1) p.5 in
+    (p.0, p.1, p.2, p.3, refl, refl, result, result ∙ p.4, refl)
+
+abbrev ConvertedTrace : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → ℕ → Type 0
+ConvertedTrace f zero m s = Converted f m s 1 × FixtureOrders m
+ConvertedTrace f (suc n) m s = Converted f m s 1 × ConvertedTrace f n (release_one m) s
+
+pub conversion_releases : (f : ℕ → ℕ) (n : ℕ) (m : ℕ → ℕ) (s : ℕ) →
+    GetterTrace n m s → ConvertedTrace f n m s
+conversion_releases f zero m s p = (conversion_read f m s 1 p.0, p.2)
+conversion_releases f (suc n) m s p =
+    (conversion_read f m s 1 p.0.0, conversion_releases f n (release_one m) s p.1)
+
+pub conversion_caller : (f g : ℕ → ℕ) (s n : ℕ) → n < W →
+    let m = repeated n (before_read g s) in
+    Converted f m s 0 × ConvertedTrace f n (close_current m) s
+conversion_caller f g s n lt =
+    let checked = constructed_getters g s n lt in
+    let m = repeated n (before_read g s) in
+    (conversion_read f m s 0 checked.0, conversion_releases f n (close_current m) s checked.1)

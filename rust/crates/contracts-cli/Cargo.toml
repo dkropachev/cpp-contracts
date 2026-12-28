@@ -24,6 +24,7 @@ contracts-frontend-rust.workspace = true
 contracts-gate.workspace = true
 contracts-incremental.workspace = true
 contracts-schema.workspace = true
+contracts-seastar.workspace = true
 contracts-sidecar.workspace = true
 contracts-verify.workspace = true
 serde.workspace = true

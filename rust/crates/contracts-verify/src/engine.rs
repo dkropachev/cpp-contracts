@@ -4,6 +4,8 @@
 
 use contracts_antt::{AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
 use contracts_boundaries::BoundaryRegistry;
+use contracts_frontend_cpp::ir::IrFunction;
+use contracts_frontend_rust::SharedVerificationUnit;
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::path::PathBuf;
 
@@ -131,57 +133,83 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         let project = emit_antt_project(target)?;
         let theorem_names = project.shown_theorems.clone();
 
-        let (raw_status, receipt_opt, diagnostic) = match self.executor.execute(&project) {
-            Ok(receipt) => {
-                receipt.verify_integrity()?;
-                match receipt.verdict {
-                    DualKernelVerdict::Passed => (ProofStatus::Proved, Some(receipt), None),
-                    DualKernelVerdict::Rejected => (
-                        ProofStatus::Violated,
-                        Some(receipt),
-                        Some("AnTT dual-kernel receipt reported `rejected` verdict".to_string()),
-                    ),
-                    DualKernelVerdict::ToolError => (
-                        ProofStatus::ToolError,
-                        Some(receipt),
-                        Some("AnTT dual-kernel receipt reported `tool-error` verdict".to_string()),
-                    ),
-                }
+        // If this target carries a real extracted SharedVerificationUnit, also check for
+        // concrete counterexamples before/alongside dual-kernel AnTT execution so broken
+        // source contracts are always refuted with concrete witness diagnostics.
+        let shared_counterexample = match &target.obligation {
+            ObligationSpec::SharedScalarUnit { unit } => {
+                crate::shared_scalar::find_scalar_counterexample(unit, None)?
             }
-            Err(AnTTError::ElaborationFailed {
-                exit_code: Some(1),
-                reason,
-                ..
-            }) => (
+            _ => None,
+        };
+
+        let (raw_status, receipt_opt, diagnostic) = if let Some(ce) = shared_counterexample {
+            (
                 ProofStatus::Violated,
                 None,
-                Some(format!("contract obligation rejected by AnTT: {reason}")),
-            ),
-            Err(AnTTError::DualKernelFailed {
-                exit_code: Some(1),
-                reason,
-                ..
-            }) => (
-                ProofStatus::Violated,
-                None,
-                Some(format!("obligation rejected by AnTT dual kernel: {reason}")),
-            ),
-            Err(err @ AnTTError::ConstructiveAuditFailed { .. })
-            | Err(err @ AnTTError::ForbiddenFlag { .. })
-            | Err(err @ AnTTError::OanttHasAxioms { .. })
-            | Err(err @ AnTTError::OanttHasHoles { .. })
-            | Err(err @ AnTTError::OanttHasRefused { .. })
-            | Err(err @ AnTTError::InvalidOantt { .. })
-            | Err(err @ AnTTError::ReceiptIntegrity(_)) => (
-                ProofStatus::ToolError,
-                None,
-                Some(format!("fail-closed integrity rejection: {err}")),
-            ),
-            Err(err) => (
-                ProofStatus::ToolError,
-                None,
-                Some(format!("AnTT tool error: {err}")),
-            ),
+                Some(format!(
+                    "concrete counterexample refuted `{}` at args {:?} (observed={:?})",
+                    ce.failed_clause, ce.arguments, ce.observed_result
+                )),
+            )
+        } else {
+            match self.executor.execute(&project) {
+                Ok(receipt) => {
+                    receipt.verify_integrity()?;
+                    match receipt.verdict {
+                        DualKernelVerdict::Passed => (ProofStatus::Proved, Some(receipt), None),
+                        DualKernelVerdict::Rejected => (
+                            ProofStatus::Violated,
+                            Some(receipt),
+                            Some(
+                                "AnTT dual-kernel receipt reported `rejected` verdict".to_string(),
+                            ),
+                        ),
+                        DualKernelVerdict::ToolError => (
+                            ProofStatus::ToolError,
+                            Some(receipt),
+                            Some(
+                                "AnTT dual-kernel receipt reported `tool-error` verdict"
+                                    .to_string(),
+                            ),
+                        ),
+                    }
+                }
+                Err(AnTTError::ElaborationFailed {
+                    exit_code: Some(1),
+                    reason,
+                    ..
+                }) => (
+                    ProofStatus::Violated,
+                    None,
+                    Some(format!("contract obligation rejected by AnTT: {reason}")),
+                ),
+                Err(AnTTError::DualKernelFailed {
+                    exit_code: Some(1),
+                    reason,
+                    ..
+                }) => (
+                    ProofStatus::Violated,
+                    None,
+                    Some(format!("obligation rejected by AnTT dual kernel: {reason}")),
+                ),
+                Err(err @ AnTTError::ConstructiveAuditFailed { .. })
+                | Err(err @ AnTTError::ForbiddenFlag { .. })
+                | Err(err @ AnTTError::OanttHasAxioms { .. })
+                | Err(err @ AnTTError::OanttHasHoles { .. })
+                | Err(err @ AnTTError::OanttHasRefused { .. })
+                | Err(err @ AnTTError::InvalidOantt { .. })
+                | Err(err @ AnTTError::ReceiptIntegrity(_)) => (
+                    ProofStatus::ToolError,
+                    None,
+                    Some(format!("fail-closed integrity rejection: {err}")),
+                ),
+                Err(err) => (
+                    ProofStatus::ToolError,
+                    None,
+                    Some(format!("AnTT tool error: {err}")),
+                ),
+            }
         };
 
         // 6. Enforce `#219` boundary cap (max `Conditional` if any active boundary exists).
@@ -292,6 +320,41 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
             }
         }
         self.verify_targets(suite, profile, &targets)
+    }
+
+    /// Verify a real extracted C++ or Rust `SharedVerificationUnit` end-to-end
+    /// with fresh before/after extraction integrity checks, optional C++ IR
+    /// counterexample execution, and `#219` boundary enforcement.
+    pub fn verify_shared_unit_fresh<F>(
+        &self,
+        mut extract_fn: F,
+        ir_functions: Option<&[IrFunction]>,
+    ) -> Result<crate::shared_scalar::SharedVerificationVerdict, VerifyError>
+    where
+        F: FnMut() -> Result<SharedVerificationUnit, VerifyError>,
+    {
+        let preview = extract_fn()?;
+        let synthetic_target =
+            crate::shared_scalar::target_from_shared_unit(preview, Vec::new());
+        let boundaries = match &self.boundaries {
+            Some((reg, repo_root)) => attach_registry_boundaries(&synthetic_target, reg, repo_root),
+            None => Vec::new(),
+        };
+        crate::shared_scalar::verify_shared_unit_fresh(
+            extract_fn,
+            &self.executor,
+            boundaries,
+            ir_functions,
+        )
+    }
+
+    /// Verify a single already-extracted `SharedVerificationUnit` end-to-end.
+    pub fn verify_shared_unit(
+        &self,
+        unit: &SharedVerificationUnit,
+        ir_functions: Option<&[IrFunction]>,
+    ) -> Result<crate::shared_scalar::SharedVerificationVerdict, VerifyError> {
+        self.verify_shared_unit_fresh(|| Ok(unit.clone()), ir_functions)
     }
 }
 

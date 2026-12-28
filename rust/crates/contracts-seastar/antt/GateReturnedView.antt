@@ -1,0 +1,6 @@
+-- The original handle is still attached. A future move has not run.
+abbrev pub returned_view : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+returned_view m n tag =
+    let gate = put (put (control m 0) 16 n) 56 1 in
+    let pair = put (put (put (put gate 67 3) 68 3) 69 0) 71 1 in
+    put (put (put (put (put pair 74 0) 75 1) 76 tag) 77 1) 89 1

@@ -1,0 +1,22 @@
+-- A constructor may convert the member address only after construction.
+pub order_promise : (g : ℕ → ℕ) → exec bind_promise (control g 0) 0 ≡ 0
+order_promise g = refl
+
+pub order_return : (g : ℕ → ℕ) → exec bind_return (control g 0) 0 ≡ 0
+order_return g = refl
+
+pub order_move : (g : ℕ → ℕ) → exec bind_move (control g 0) 0 ≡ 0
+order_move g = refl
+
+-- The saved base identity still denotes the assigned destination.
+pub order_redirect : (g : ℕ → ℕ) →
+    let m = exec bind_redirect (control g 0) in
+    (m 0 ≡ 0) × (m 5 ≡ m 6)
+order_redirect g = (refl, refl)
+
+-- All seven pointer stores see their expected state tag. At the end only
+-- the consumed result retains a nonzero tag.
+pub order_links : (g : ℕ → ℕ) →
+    let m = exec bind_links (control g 0) in
+    (m 0 ≡ 0) × (m 10 ≡ 0) × (m 11 ≡ 0) × (m 12 ≡ 0) × (m 13 ≡ 0) × (m 14 ≡ 2)
+order_links g = (refl, refl, refl, refl, refl, refl)

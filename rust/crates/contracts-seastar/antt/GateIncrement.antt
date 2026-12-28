@@ -1,0 +1,110 @@
+-- The update imports the count between the complete gate and the path
+-- to the tag. All states in this instance describe live complete objects.
+abbrev increment_inputs : ℕ → ℕ → (ℕ → ℕ)
+increment_inputs n b =
+    let first = put (put (put (put (λ _. 1) 0 2) 4 n) 8 2) 12 2 in
+    put (put (put (put first 16 2) 20 2) 24 2) 28 b
+
+abbrev increment_store : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+increment_store f n b =
+    let first = path_block (path_block (path_block (control f 0) 8 2) 12 n) 16 2 in
+    let middle = path_block (path_block (path_block first 20 2) 24 2) 28 2 in
+    path_block (path_block middle 32 2) 36 b
+
+abbrev increment_at : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+increment_at f n b = run lifetime_try_enter (increment_inputs n b) (control f 0)
+
+-- Both getter programs are lowered with the update's receiver binding.
+abbrev observe_n : (ℕ → ℕ) → (ℕ → ℕ)
+observe_n m = exec bound_count (control m 0)
+
+abbrev observe_b : (ℕ → ℕ) → (ℕ → ℕ)
+observe_b m = exec bound_closed (control m 0)
+
+abbrev Observes : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Observes m n b = (observe_n m 0 ≡ 1) × (observe_n m 1 ≡ n) ×
+    (observe_b m 0 ≡ 1) × (observe_b m 1 ≡ b)
+
+abbrev Transition : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ → Type 0
+Transition f n b accepted next =
+    let m = increment_at f n b in
+    let gate = register (state f n b) in
+    Observes (increment_store f n b) n b × Observes m next b ×
+    (m 0 ≡ 1) × (m 1 ≡ accepted) × (m 3 ≡ 0) ×
+    (m 1 ≡ gate 1) × (m 12 ≡ gate 16) × (m 36 ≡ gate 56) ×
+    (m 41 ≡ 0) × (m 43 ≡ 0)
+
+pub increment_open : (f : ℕ → ℕ) (n : ℕ) → Transition f n 0 1 ((n + 1) % W)
+increment_open f n =
+    ((refl, refl, refl, refl), (refl, refl, refl, refl), refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub increment_closed : (f : ℕ → ℕ) (n : ℕ) → Transition f n 1 0 n
+increment_closed f n =
+    ((refl, refl, refl, refl), (refl, refl, refl, refl), refl, refl, refl, refl, refl, refl, refl, refl)
+
+abbrev entry_allowed : (ℕ → ℕ) → Bool
+entry_allowed m = eqb (observe_b m 1) 1 || ltb (observe_n m 1) max_count
+
+abbrev ExactIncrement : (ℕ → ℕ) → ℕ → ℕ → Type 0
+ExactIncrement f n b =
+    let before = increment_store f n b in
+    let after = increment_at f n b in
+    observe_n after 1 ≡ observe_n before 1 + bit (truth (after 1))
+
+pub increment_capacity : (f : ℕ → ℕ) (n : ℕ) →
+    let allowed = entry_allowed (increment_store f n 0) ≡ true in
+    (allowed → ExactIncrement f n 0) × (ExactIncrement f n 0 → allowed)
+increment_capacity f n =
+    let step = increment_open f n in
+    let space = ltb-eq-true_iff n max_count in
+    ((λ ok. let small = space.0 ok in step.1.1 ∙ mod-eq_of_lt omega),
+     (λ exact. let small = subst (λ k. k < W) (sym step.1.1 ∙ exact) (mod-lt (n + 1) omega) in
+               space.1 omega))
+
+pub increment_rejected : (f : ℕ → ℕ) (n : ℕ) →
+    (entry_allowed (increment_store f n 1) ≡ true) × ExactIncrement f n 1
+increment_rejected f n =
+    let unchanged : n ≡ n + 0 = omega in
+    (refl, (increment_closed f n).1.1 ∙ unchanged)
+
+pub increment_limit : (f : ℕ → ℕ) →
+    (entry_allowed (increment_store f 18446744073709551614 0) ≡ true) ×
+    (observe_n (increment_at f 18446744073709551614 0) 1 ≡ max_count) ×
+    (entry_allowed (increment_store f max_count 0) ≡ false) ×
+    (increment_at f max_count 0 1 ≡ 1) × (observe_n (increment_at f max_count 0) 1 ≡ 0) ×
+    (entry_allowed (increment_store f max_count 1) ≡ true) ×
+    (increment_at f max_count 1 1 ≡ 0) × (observe_n (increment_at f max_count 1) 1 ≡ max_count)
+increment_limit f = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+abbrev damaged_increment : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+damaged_increment f n b i = run lifetime_try_enter (put (increment_inputs n b) i 0) (control f 0) 0
+
+pub increment_invalid : (f : ℕ → ℕ) (n : ℕ) →
+    (damaged_increment f n 0 6 ≡ 4) × (damaged_increment f n 1 6 ≡ 1) ×
+    (damaged_increment f n 0 13 ≡ 4) × (damaged_increment f n 1 13 ≡ 4) ×
+    (damaged_increment f n 0 30 ≡ 4) × (damaged_increment f n 1 31 ≡ 4)
+increment_invalid f n = (refl, refl, refl, refl, refl, refl)
+
+-- Exact store equations include the automatic local, the assignment
+-- temporary and the cleanups. The only gate write is the count update.
+abbrev start_local : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+start_local m b =
+    let allocated = put (put (put (put m 40 0) 41 0) 42 0) 43 1 in
+    put (put (put allocated 40 b) 41 1) 42 1
+
+abbrev end_local : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+end_local m b =
+    let saved = ret m b in
+    let cleared = put (put (control (control saved 0) 0) 41 0) 43 0 in
+    restore_path (restore saved (restore (control saved 0) cleared))
+
+pub increment_frame_open : (f : ℕ → ℕ) (n : ℕ) →
+    let ready = start_local (increment_store f n 0) 1 in
+    let next = (n + 1) % W in
+    let updated = put (put (put ready 44 next) 12 next) 14 1 in
+    increment_at f n 0 ≡ end_local (restore_path updated) 1
+increment_frame_open f n = refl
+
+pub increment_frame_closed : (f : ℕ → ℕ) (n : ℕ) →
+    increment_at f n 1 ≡ end_local (start_local (increment_store f n 1) 0) 0
+increment_frame_closed f n = refl

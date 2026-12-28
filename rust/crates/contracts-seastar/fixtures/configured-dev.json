@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "os": "linux",
+  "architecture": "x86_64",
+  "target": "x86_64-unknown-linux-gnu",
+  "cpu": "x86-64-v3",
+  "dialects": [
+    "gnu++23"
+  ],
+  "modes": {
+    "dev": [
+      "-O2"
+    ]
+  },
+  "preserve_compilation_flags": true
+}

@@ -1,0 +1,62 @@
+-- The optional getter follows the Clang field path to cell 56. The
+-- independent lifetime of the placed promise starts and ends at cell 89.
+abbrev stopped_engaged : (ℕ → ℕ) → ℕ
+stopped_engaged m = m 89
+
+abbrev GetterAt : (ℕ → ℕ) → ℕ → ℕ → Type 0
+GetterAt m s b =
+    (m 4 ≡ 2) × (m 6 ≡ s) × (m 7 ≡ 1) × (m 90 ≡ 1) ×
+    (stopped_engaged m ≡ b) ×
+    (exec cpp_is_closed (control m 0) ≡ ret (control m 0) (stopped_engaged m))
+
+pub getter_open : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n → GetterAt m s 0
+getter_open m s n p =
+    (p.2, p.4, p.5, p.6, p.7, ap (ret (control m 0)) (p.1 ∙ sym p.7))
+
+-- A stale active destination must fail the placement check. Neither
+-- constructing the temporary nor entering close may clear it first.
+pub occupied_destination : (f : ℕ → ℕ) (n : ℕ) →
+    let m = put (state f n 0) 89 1 in
+    let attempted = exec direct_close m in
+    (attempted 0 ≡ 5) × (attempted 89 ≡ 1) × (attempted 56 ≡ 0)
+occupied_destination f n = (refl, refl, refl)
+
+pub getter_pending : (f m : ℕ → ℕ) (s k n : ℕ) →
+    OpenAt f s k → Suspended f m n → GetterAt m s 1 × (m 71 ≡ 1)
+getter_pending f m s k n p q =
+    ((q.16.0 ∙ p.2, q.16.2 ∙ p.4, q.16.3 ∙ p.5, q.16.4 ∙ p.6, q.15,
+      ap (ret (control m 0)) (q.2 ∙ sym q.15)), q.8)
+
+pub getter_ready : (f m : ℕ → ℕ) (s k : ℕ) →
+    OpenAt f s k → Drained f m → GetterAt m s 1 × (m 71 ≡ 1) × FixtureOrders m
+getter_ready f m s k p q =
+    ((q.0.0 ∙ p.2, q.0.2 ∙ p.4, q.0.3 ∙ p.5, q.0.4 ∙ p.6, q.4,
+      ap (ret (control m 0)) (q.2 ∙ sym q.4)), q.5.6, q.6)
+
+abbrev GetterTrace : ℕ → (ℕ → ℕ) → ℕ → Type 0
+GetterTrace zero m s = GetterAt m s 1 × (m 71 ≡ 1) × FixtureOrders m
+GetterTrace (suc n) m s = (GetterAt m s 1 × (m 71 ≡ 1)) × GetterTrace n (release_one m) s
+
+pub getter_releases : (f m : ℕ → ℕ) (s k n : ℕ) →
+    OpenAt f s k → suc n < W → Suspended f m (suc n) → GetterTrace (suc n) m s
+getter_releases f m s k zero p lt q =
+    (getter_pending f m s k 1 p q, getter_ready f (release_one m) s k p (direct_final f m q))
+getter_releases f m s k (suc n) p lt q =
+    (getter_pending f m s k (suc (suc n)) p q,
+     getter_releases f (release_one m) s k n p omega (direct_partial f m n lt q))
+
+pub getter_close : (m : ℕ → ℕ) (s n : ℕ) →
+    OpenAt m s n → n < W → GetterTrace n (close_current m) s
+getter_close m s zero p lt = getter_ready m (close_current m) s 0 p (direct_open m s 0 p lt)
+getter_close m s (suc n) p lt =
+    let pending = subst (λ g. Suspended m (move_returned (exec direct_close g)) (suc n))
+                    (sym (prepare_close m s (suc n) p)) (direct_busy m n) in
+    getter_releases m (close_current m) s (suc n) n p lt pending
+
+pub constructed_getters : (f : ℕ → ℕ) (s n : ℕ) → n < W →
+    let m = repeated n (before_read f s) in
+    GetterAt m s 0 × GetterTrace n (close_current m) s
+constructed_getters f s n lt =
+    let m = repeated n (before_read f s) in
+    let p = (guarded_prefix f s n lt).0 in
+    (getter_open m s n p, getter_close m s n p lt)

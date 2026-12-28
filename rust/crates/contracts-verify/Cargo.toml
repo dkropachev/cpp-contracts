@@ -8,7 +8,10 @@ description = "Source verification engines (verification, lifetime, asynchronous
 [dependencies]
 contracts-antt.workspace = true
 contracts-boundaries.workspace = true
+contracts-frontend-cpp.workspace = true
+contracts-frontend-rust.workspace = true
 contracts-schema.workspace = true
+contracts-sidecar.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

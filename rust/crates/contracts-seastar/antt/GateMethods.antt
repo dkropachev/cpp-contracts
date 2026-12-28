@@ -1,0 +1,336 @@
+-- Component equations for the reviewed projection of a live, exclusively
+-- borrowed gate. f is an arbitrary frame, including virtual dispatch state.
+abbrev W : ℕ
+W = 18446744073709551616
+
+abbrev state : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+state f n t = put (put (put f 0 0) 16 n) 56 t
+
+abbrev ret : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+ret m v = put (put (put m 0 1) 1 v) 3 0
+
+abbrev exec : Code → (ℕ → ℕ) → (ℕ → ℕ)
+exec c m = run c (λ _. 0) m
+
+pub read_count : (f : ℕ → ℕ) (n t : ℕ) →
+    exec cpp_get_count (state f n t) ≡ ret (state f n t) n
+read_count f n t = refl
+
+pub read_closed : (f : ℕ → ℕ) (n t : ℕ) →
+    exec cpp_is_closed (state f n t) ≡ ret (state f n t) t
+read_closed f n t = refl
+
+-- Available capacity is an explicit premise of this positive result.
+pub enter_open : (f : ℕ → ℕ) (n : ℕ) → n + 1 < W →
+    exec cpp_try_enter (state f n 0) ≡ ret (put (put (state f n 0) 4 1) 16 (n + 1)) 1
+enter_open f n lt = ap (λ v. ret (put (put (state f n 0) 4 1) 16 v) 1) (mod-eq_of_lt lt)
+
+pub enter_closed : (f : ℕ → ℕ) (n : ℕ) →
+    exec cpp_try_enter (state f n 1) ≡ ret (put (state f n 1) 4 0) 0
+enter_closed f n = refl
+
+abbrev installed : (ℕ → ℕ) → (ℕ → ℕ)
+installed m = put (put (put m 56 1) 64 0) 65 0
+
+pub close_empty : (f : ℕ → ℕ) →
+    exec cpp_close (state f 0 0) ≡ ret (put (put (installed (state f 0 0)) 64 1) 65 1) 1
+close_empty f = refl
+
+pub close_once : (f : ℕ → ℕ) (n : ℕ) →
+    exec cpp_close (state f n 1) ≡ control (state f n 1) 5
+close_once f n = refl
+
+-- Explicit continuations expose the branch test without treating a
+-- symbolic machine comparison as a literal.
+abbrev signal : Code
+signal = sequence (require (cell (literal 56)))
+    (sequence (require (negate (cell (literal 64)))) (write (literal 64) (literal 1)))
+
+abbrev transfer : Code
+transfer = sequence (require (cell (literal 56)))
+    (sequence (require (negate (cell (literal 65))))
+      (sequence (write (literal 65) (literal 1)) (finish 1 (cell (literal 65)) (literal 0))))
+
+abbrev resume_call : (ℕ → ℕ) → Code → (ℕ → ℕ)
+resume_call m tail = cond (eqb (m 0) 0) (exec tail m) m
+
+abbrev empty_test : ℕ → Bool
+empty_test n = truth (bit (not (truth (bit (truth n)))))
+
+pub succ_nonzero : (n : ℕ) → eqb (suc n) 0 ≡ false
+succ_nonzero n = grind
+
+pub busy_test : (n : ℕ) → empty_test (suc n) ≡ false
+busy_test n = ap (λ b. truth (bit (not (truth (bit (not b)))))) (succ_nonzero n)
+
+abbrev on_close : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+on_close m b = resume_call (cond b (exec signal m) m) transfer
+
+pub close_busy : (f : ℕ → ℕ) (n : ℕ) →
+    exec cpp_close (state f (suc n) 0) ≡ ret (put (installed (state f (suc n) 0)) 65 1) 1
+close_busy f n = ap (on_close (installed (state f (suc n) 0))) (busy_test n)
+
+abbrev waiting : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+waiting f n = put (put (state f n 1) 64 0) 65 1
+
+pub leave_last : (f : ℕ → ℕ) →
+    exec cpp_leave (waiting f 1) ≡ ret (put (put (waiting f 1) 16 0) 64 1) 0
+leave_last f = refl
+
+abbrev leave_tail : Code
+leave_tail = sequence
+    (branch (select (negate (nonzero (cell (literal 16)))) (cell (literal 56)) (literal 0)) signal skip)
+    (finish 1 (literal 0) (literal 0))
+
+pub decrement : (n : ℕ) → suc n < W → (suc n + W - 1) % W ≡ n
+decrement n lt = let step : suc n + W - 1 ≡ n + W = omega in
+    ap (λ x. x % W) step
+    ∙ add-mod_right n W ∙ mod-eq_of_lt omega
+
+abbrev on_leave : (ℕ → ℕ) → ℕ → Bool → (ℕ → ℕ)
+on_leave m t b = resume_call (cond (truth (cond b t 0)) (exec signal m) m)
+    (finish 1 (literal 0) (literal 0))
+
+pub open_branch : (m : ℕ → ℕ) (b : Bool) →
+    on_leave m 0 b ≡ resume_call m (finish 1 (literal 0) (literal 0))
+open_branch m true = refl
+open_branch m false = refl
+
+pub leave_open : (f : ℕ → ℕ) (n : ℕ) → suc n < W →
+    exec cpp_leave (state f (suc n) 0) ≡ ret (put (state f (suc n) 0) 16 n) 0
+leave_open f n lt =
+    ap (λ v. exec leave_tail (put (state f (suc n) 0) 16 v)) (decrement n lt)
+    ∙ open_branch (put (state f (suc n) 0) 16 n) (empty_test n)
+
+pub leave_waiting : (f : ℕ → ℕ) (n : ℕ) → suc (suc n) < W →
+    exec cpp_leave (waiting f (suc (suc n))) ≡ ret (put (waiting f (suc (suc n))) 16 (suc n)) 0
+leave_waiting f n lt =
+    ap (λ v. exec leave_tail (put (waiting f (suc (suc n))) 16 v)) (decrement (suc n) lt)
+    ∙ ap (on_leave (put (waiting f (suc (suc n))) 16 (suc n)) 1) (busy_test n)
+
+-- Compose actual output stores across any finite number of matching releases.
+-- Reset only the private return status before the next method call.
+abbrev advance : (ℕ → ℕ) → (ℕ → ℕ)
+advance m = exec cpp_leave (control m 0)
+
+abbrev drain : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+drain zero m = m
+drain (suc n) m = drain n (advance m)
+
+abbrev Pending : (ℕ → ℕ) → ℕ → Type 0
+Pending m n = (m 0 ≡ 1) × (m 16 ≡ n) × (m 56 ≡ 1) × (m 64 ≡ 0) × (m 65 ≡ 1)
+
+abbrev Ready : (ℕ → ℕ) → Type 0
+Ready m = (m 0 ≡ 1) × (m 16 ≡ 0) × (m 56 ≡ 1) × (m 64 ≡ 1) × (m 65 ≡ 1)
+
+abbrev released : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+released m n = put (control m 0) 16 n
+
+pub partial_release : (m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W → Pending m (suc (suc n)) →
+    Pending (advance m) (suc n)
+partial_release m n lt p =
+    let reduced : advance m ≡ ret (released m (suc n)) 0 =
+          ap (λ k. exec leave_tail (released m k))
+             (ap (λ k. (k + W - 1) % W) p.1 ∙ decrement (suc n) lt)
+          ∙ ap (on_leave (released m (suc n)) (m 56)) (busy_test n)
+    in subst (λ s. Pending s (suc n)) (sym reduced)
+         (refl, refl, p.2, p.3, p.4)
+
+abbrev require_bit : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+require_bit m b = cond (truth b) m (control m 4)
+
+abbrev finish_leave : (ℕ → ℕ) → (ℕ → ℕ)
+finish_leave m = resume_call m (finish 1 (literal 0) (literal 0))
+
+abbrev check_signal : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+check_signal m t = resume_call (require_bit m t)
+    (sequence (require (negate (cell (literal 64)))) (write (literal 64) (literal 1)))
+
+pub final_release : (m : ℕ → ℕ) → Pending m 1 → Ready (advance m)
+final_release m p =
+    let s = released m 0 in
+    let reduced : advance m ≡ ret (put s 64 1) 0 =
+          ap (λ k. exec leave_tail (released m ((k + W - 1) % W))) p.1
+          ∙ ap (λ t. on_leave s t true) p.2
+          ∙ ap (λ t. finish_leave (check_signal s t)) p.2
+          ∙ ap (λ r. finish_leave (resume_call (require_bit s (bit (not (truth r))))
+                   (write (literal 64) (literal 1)))) p.3
+    in subst Ready (sym reduced) (refl, refl, p.2, refl, p.4)
+
+pub pending_drain : (n : ℕ) (m : ℕ → ℕ) → suc n < W → Pending m (suc n) →
+    Ready (drain (suc n) m)
+pending_drain zero m lt p = final_release m p
+pending_drain (suc n) m lt p = pending_drain n (advance m) omega (partial_release m n lt p)
+
+pub drain_all : (f : ℕ → ℕ) (n : ℕ) → n < W →
+    Ready (drain n (exec cpp_close (state f n 0)))
+drain_all f zero lt = (refl, refl, refl, refl, refl)
+drain_all f (suc n) lt =
+    pending_drain n (exec cpp_close (state f (suc n) 0)) lt
+       (subst (λ m. Pending m (suc n)) (sym (close_busy f n)) (refl, refl, refl, refl, refl))
+
+-- The direct automatic caller has no intervening expression or escape.
+-- Input zero names the current shard throughout this synchronous scope.
+abbrev entry_store : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+entry_store f s =
+    let start = put (put (put (put (control f 0) 7 1) 4 1) 5 0) 6 s in
+    put (put (put (put (put (put start 16 0) 5 1) 90 1) 89 0) 56 0) 4 2
+
+abbrev before_read : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+before_read f s = run local_construct (λ _. s) (control f 0)
+
+pub local_entry : (f : ℕ → ℕ) (s : ℕ) →
+    before_read f s ≡ entry_store f s
+local_entry f s = refl
+
+-- This relation uses the actual entry store produced by construction.
+pub local_owner : (f : ℕ → ℕ) (s : ℕ) → before_read f s 6 ≡ s
+local_owner f s = refl
+
+pub local_read : (f : ℕ → ℕ) (s : ℕ) →
+    run cpp_get_count (λ _. s) (before_read f s) ≡ ret (entry_store f s) 0
+local_read f s = refl
+
+abbrev after_scope : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+after_scope f s = run local_program (λ _. s) (control f 0)
+
+pub local_return : (f : ℕ → ℕ) (s : ℕ) →
+    after_scope f s ≡
+      let saved = ret (entry_store f s) 0 in
+      let reset = put (put (put (control saved 0) 4 3) 56 0) 90 0 in
+      let ended = put (put (put reset 5 0) 4 4) 7 0 in
+      put (put (put (put ended 0 1) 1 0) 2 (saved 2)) 3 0
+local_return f s = refl
+
+-- Between calls the automatic caller owns slot 4. The member's local
+-- bool is private, so restore the caller's phase when leaving the call.
+abbrev register : (ℕ → ℕ) → (ℕ → ℕ)
+register m = put (exec cpp_try_enter (control m 0)) 4 (m 4)
+
+abbrev OpenAt : (ℕ → ℕ) → ℕ → ℕ → Type 0
+OpenAt m s n = (m 16 ≡ n) × (m 56 ≡ 0) × (m 4 ≡ 2) ×
+    (m 5 ≡ 1) × (m 6 ≡ s) × (m 7 ≡ 1) × (m 90 ≡ 1) × (m 89 ≡ 0)
+
+abbrev Accepted : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Accepted m s n = (m 0 ≡ 1) × (m 1 ≡ 1) × OpenAt m s n
+
+abbrev enter_cont : Code
+enter_cont = sequence
+    (branch (cell (literal 4))
+        (write (literal 16) (add W (cell (literal 16)) (literal 1))) skip)
+    (finish 1 (cell (literal 4)) (literal 0))
+
+abbrev opened_store : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+opened_store m t = put (control m 0) 4 (bit (not (truth t)))
+
+abbrev accepted_store : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+accepted_store m k = put (ret (put (opened_store m 0) 16 k) 1) 4 (m 4)
+
+pub register_open : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s n →
+    Accepted (register m) s ((n + 1) % W)
+register_open m s n p =
+    let step : register m ≡ accepted_store m ((n + 1) % W) =
+          ap (λ t. put (exec enter_cont (opened_store m t)) 4 (m 4)) p.1
+          ∙ ap (λ k. accepted_store m ((k + 1) % W)) p.0
+    in subst (λ g. Accepted g s ((n + 1) % W)) (sym step)
+        (refl, refl, (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7))
+
+abbrev repeated : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+repeated zero m = m
+repeated (suc n) m = register (repeated n m)
+
+pub open_prefix : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s 0 → n < W →
+    OpenAt (repeated n m) s n
+open_prefix m s zero p lt = p
+open_prefix m s (suc n) p lt =
+    let next = register_open (repeated n m) s n (open_prefix m s n p omega)
+    in subst (OpenAt (register (repeated n m)) s) (mod-eq_of_lt omega ∙ omega) next.2
+
+abbrev read_value : (ℕ → ℕ) → ℕ
+read_value m = exec cpp_get_count (control m 0) 1
+
+abbrev max_count : ℕ
+max_count = 18446744073709551615
+
+abbrev closed_value : (ℕ → ℕ) → ℕ
+closed_value m = exec cpp_is_closed (control m 0) 1
+
+abbrev expected_count : (ℕ → ℕ) → ℕ → ℕ
+expected_count m result = read_value m + bit (truth result)
+
+abbrev Boundary : (ℕ → ℕ) → ℕ → Type 0
+Boundary m s = OpenAt m s max_count × Accepted (register m) s 0 ×
+    (read_value m + 1 ≡ W) × (read_value (register m) ≡ 0) ×
+    (eqb (read_value (register m)) (expected_count m (register m 1)) ≡ false) ×
+    (closed_value m ≡ 0) × (closed_value (register m) ≡ 0)
+
+pub count_boundary : (m : ℕ → ℕ) (s : ℕ) → OpenAt m s max_count → Boundary m s
+count_boundary m s p =
+    let next = register_open m s max_count p in
+    let mathematical = ap (λ n. n + 1) p.0 in
+    let expected : expected_count m (register m 1) ≡ W =
+          ap (expected_count m) next.1 ∙ mathematical in
+    (p, next, mathematical, next.2.0,
+      ap (λ n. eqb n (expected_count m (register m 1))) next.2.0 ∙ ap (eqb 0) expected,
+      p.1, next.2.1)
+
+pub constructed_boundary : (f : ℕ → ℕ) (s : ℕ) →
+    Boundary (repeated max_count (before_read f s)) s
+constructed_boundary f s =
+    count_boundary (repeated max_count (before_read f s)) s
+      (open_prefix (before_read f s) s max_count (refl, refl, refl, refl, refl, refl, refl, refl) omega)
+
+-- Replay the selected complete-object destructor after the final call.
+-- The saved return lives in the caller. No field read follows destruction.
+abbrev clear_storage : Code
+clear_storage = sequence (write (literal 5) (literal 0))
+    (sequence (write (literal 4) (literal 4)) (write (literal 7) (literal 0)))
+
+abbrev clear_optional : Code
+clear_optional = sequence
+    (sequence (sequence (require (negate (cell (literal 56)))) (write (literal 56) (literal 0)))
+              (write (literal 90) (literal 0))) clear_storage
+
+abbrev cleanup_guard : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+cleanup_guard m n =
+    resume_call (cond (truth (bit (not (truth n)))) m (control m 4)) clear_optional
+
+abbrev empty_cleanup : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+empty_cleanup m t =
+    let checked = cond (truth (bit (not (truth t)))) m (control m 4) in
+    let reset = resume_call checked (write (literal 56) (literal 0)) in
+    resume_call (resume_call reset (write (literal 90) (literal 0))) clear_storage
+
+abbrev exited : (ℕ → ℕ) → (ℕ → ℕ)
+exited m = exec local_destroy (control m 0)
+
+abbrev Ended : (ℕ → ℕ) → Type 0
+Ended m = (m 0 ≡ 0) × (m 4 ≡ 4) × (m 5 ≡ 0) × (m 7 ≡ 0) × (m 90 ≡ 0)
+
+pub empty_end : (m : ℕ → ℕ) (s : ℕ) → OpenAt m s 0 → Ended (exited m)
+empty_end m s p =
+    let destroying = put (control m 0) 4 3 in
+    let clean : exited m ≡ exec clear_storage (put (put destroying 56 0) 90 0) =
+          ap (cleanup_guard destroying) p.0 ∙ ap (empty_cleanup destroying) p.1
+    in subst Ended (sym clean) (refl, refl, refl, refl, refl)
+
+pub boundary_cleanup : (f : ℕ → ℕ) (s : ℕ) →
+    Ended (exited (register (repeated max_count (before_read f s))))
+boundary_cleanup f s =
+    empty_end (register (repeated max_count (before_read f s))) s
+      (constructed_boundary f s).1.2
+
+-- A live count blocks both destructor paths before touching the optional.
+-- Status 4 means the failed check has no translation in this model.
+abbrev cleanup_step : Code → (ℕ → ℕ) → Bool → (ℕ → ℕ)
+cleanup_step tail m ok = resume_call (cond ok m (control m 4)) tail
+
+pub busy_cleanup : (m : ℕ → ℕ) (n : ℕ) → m 16 ≡ suc n →
+    let stopped = control (put (control m 0) 4 3) 4 in
+    (exited m ≡ stopped) × (exec closed_destroy (control m 0) ≡ stopped)
+busy_cleanup m n p =
+    let start = put (control m 0) 4 3 in
+    let blocked : truth (bit (not (truth (m 16)))) ≡ false =
+          ap (λ k. truth (bit (not (truth k)))) p
+          ∙ ap (λ b. truth (bit (not (not b)))) (succ_nonzero n) in
+    (ap (cleanup_step clear_optional start) blocked, ap (cleanup_step closed_tail start) blocked)
