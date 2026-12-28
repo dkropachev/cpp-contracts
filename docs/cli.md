@@ -324,8 +324,11 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 includes the six gate method reports. Unproved full-scope targets remain
 outside the proof cache. `seastar matrix --output <DIR>` reports the 12
 pilot builds and their missing preservation proofs. Both commands return
-exit 1 when coverage is incomplete. Schema 2 separates the matrix evaluation
-from a successful preservation theorem. Without an independent incremental
+exit 1 when coverage is incomplete. Matrix schema 3 includes an
+`align_return_bits` report on each alignment cell. Its profile and pilot
+receipt digest identify the exact IR and object checked in that cell.
+The gate cells omit this field. These arithmetic results leave the full
+executable verdict unproved. Without an independent incremental
 matrix, `clean_equals_incremental` is false and the incremental digest is
 empty. The generic `exec matrix` command without a spec uses sample inputs.
 
