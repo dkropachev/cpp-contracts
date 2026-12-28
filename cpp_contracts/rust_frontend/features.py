@@ -10,6 +10,21 @@ import subprocess
 from .extract import PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _file_sha256
 
 
+def _normalize_path(value, prefixes):
+    """Replace one directory prefix while preserving the entire relative name."""
+    for prefix, token in prefixes:
+        if value == prefix or value.startswith(prefix + "/"):
+            return token + value[len(prefix):]
+    return value
+
+
+def _normalize_package_id(package_id, root):
+    """Cargo path IDs have a source URI followed by a package fragment."""
+    source, separator, fragment = package_id.partition("#")
+    prefix = "path+" + root.as_uri()
+    return _normalize_path(source, [(prefix, "path+<workspace>")]) + separator + fragment
+
+
 def _implications(packages, axes):
     """Only use unconditional feature forwarding to selected normal dependencies.
 
@@ -92,7 +107,7 @@ def feature_space(manifest_path, *, packages, unstable):
         "target": "x86_64-unknown-linux-gnu", "extensions": "all other targets and unstable features",
         "inputs": {str(p.relative_to(root)): _file_sha256(p) for p in sorted(inputs)},
         "implications": implications, "external_axes": external, "default_switch": [False, True],
-        "package_ids": {p["id"].replace(root.as_uri(), "<workspace>"): name
+        "package_ids": {_normalize_package_id(p["id"], root): name
                         for name, p in selected.items()},
         "requests": 1 << (len(axes) + 1),
     }
@@ -150,9 +165,10 @@ def resolve_units(command, root, env):
         raise RustExtractionError("unsupported Cargo unit graph")
     home = Path(os.environ.get("CARGO_HOME", "~/.cargo")).expanduser()
     for unit in graph["units"]:
-        unit["pkg_id"] = unit["pkg_id"].replace(root.as_uri(), "<workspace>")
+        unit["pkg_id"] = _normalize_package_id(unit["pkg_id"], root)
         path = unit["target"]["src_path"]
-        unit["target"]["src_path"] = path.replace(str(root), "<workspace>").replace(str(home), "<cargo-home>")
+        unit["target"]["src_path"] = _normalize_path(path, ((str(root), "<workspace>"),
+                                                           (str(home), "<cargo-home>")))
     _validate_indices(graph)
     return graph
 

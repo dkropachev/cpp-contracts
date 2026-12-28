@@ -51,7 +51,11 @@ build. A concurrent invocation with the same selection therefore fails.
 `coverage.json` retains compiler arguments, source and imported artifact
 digests, toolchain identity, Cargo artifact features and profile settings.
 `<target>`, `<workspace>`, `<sysroot>` and `<cargo-home>` stand for their
-corresponding directories in the recorded inputs.
+corresponding directories in the recorded inputs. Only the leading directory
+is replaced. For example, a checkout at `/driver` records
+`/driver/src/driver_config.rs` as `<workspace>/src/driver_config.rs`.
+[Workspace replay](rust-replay.md) reopens that exact relative file and
+checks its digest after verifying the certificates.
 
 A fresh wrapper nonce and Cargo's compiler-artifact stream detect missing
 invocations and cached selections. A fingerprint and recomputed graph summary
