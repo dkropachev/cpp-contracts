@@ -90,13 +90,13 @@ pub enum Commands {
     /// Extract durable multi-profile C++/Rust function inventory (Wave 3, #294)
     Inventory(InventoryArgs),
 
-    /// Scaffold sidecar contract stubs for unannotated targets (Wave 2, #293)
+    /// Scaffold sidecar contract stubs non-destructively from an inventory JSON
     Scaffold(ScaffoldArgs),
 
-    /// Show annotation readiness backlog (pending vs ready, never proof verdicts) (Wave 2, #293)
+    /// Show annotation readiness backlog (pending vs ready, never proof verdicts)
     Backlog(BacklogArgs),
 
-    /// Lint sidecar contract syntax, hygiene, and bindings (Wave 2, #293)
+    /// Lint sidecar contract syntax, hygiene, and bindings
     Lint(LintArgs),
 
     /// Fast frontend contract & binding check without full proof dispatch (Wave 3, #294)
@@ -240,28 +240,61 @@ pub struct InventoryArgs {
 
 #[derive(Debug, Args)]
 pub struct ScaffoldArgs {
+    /// Path to schema-1 inventory/backlog JSON file
     #[arg(long)]
-    pub target: Option<String>,
+    pub from_inventory: PathBuf,
+
+    /// Dry-run fail-closed check: exit 1 if scaffolding is out of date
     #[arg(long)]
-    pub all: bool,
-    #[arg(long)]
-    pub dry_run: bool,
+    pub check: bool,
+
+    /// Output format override (human, table, json, markdown)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]
 pub struct BacklogArgs {
+    /// Optional paths (sidecar files, source files, or directories) to scan
+    pub paths: Vec<PathBuf>,
+
+    /// List individual pending targets with file:line and qualified name
     #[arg(long)]
-    pub profile: Option<String>,
+    pub pending: bool,
+
+    /// Show per-subsystem annotation readiness breakdown
     #[arg(long)]
-    pub status: Option<String>,
+    pub by_subsystem: bool,
+
+    /// Exit 1 when any pending target remains
+    #[arg(long)]
+    pub fail_on_pending: bool,
+
+    /// Output format override (human, table, json, markdown)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]
 pub struct LintArgs {
+    /// Optional paths (sidecar files, source files, or directories) to lint
+    pub paths: Vec<PathBuf>,
+
+    /// Enable strict hygiene checks (extended boilerplate denylist, boundary markers, warnings as errors)
     #[arg(long)]
-    pub strict: bool,
+    pub strict_hygiene: bool,
+
+    /// Fail with exit 1 if any target has `//@ status pending`
     #[arg(long)]
-    pub path: Option<PathBuf>,
+    pub fail_on_pending: bool,
+
+    /// Optional explicit boundary registry (.toml or .json) for boundary-target checks
+    #[arg(long)]
+    pub boundaries: Option<PathBuf>,
+
+    /// Output format override (human, table, json, markdown, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]

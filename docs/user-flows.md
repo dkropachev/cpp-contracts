@@ -22,7 +22,7 @@ The `contracts` binary and `cargo contracts` share the Rust CLI for C++ and Rust
 
 ## Container Delegation (`--container auto|always|never`)
 
-- **`auto` (default)**: Pure-Rust host commands (`init`, `boundaries`, `report`, `doctor`) run natively without containers. Toolchain-dependent commands run natively when already inside a container or when host `clang++`/`antt`/`antt-core` match, and otherwise delegate safely via `podman`/`docker` (`--rm --network none`, `--userns=keep-id` on Podman, never mounting `/`).
+- **`auto` (default)**: Pure-Rust host commands (`init`, `boundaries`, `report`, `doctor`, `backlog`, `lint`, `scaffold`) run natively without containers. Toolchain-dependent commands run natively when already inside a container or when host `clang++`/`antt`/`antt-core` match, and otherwise delegate safely via `podman`/`docker` (`--rm --network none`, `--userns=keep-id` on Podman, never mounting `/`).
 - **`always`**: Delegates to the pinned `[toolchain].image` (unless already inside a container); fails closed if no runtime/image is available.
 - **`never`**: Always executes natively on the host without invoking `podman` or `docker`.
 
@@ -93,13 +93,36 @@ contracts report --run build/contracts/runs/20261228T080000Z-a1b2c3d4 --format s
 
 `contracts report` verifies `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-closed: unsealed (`running`), `interrupted`, `tool-error`, symlinked, or tampered runs exit with code `2`.
 
-### 5. Planned Commands Across Epic `#291` Waves 2–6
+### 5. Native C++ Sidecar Backlog, Hygiene Linting & Scaffolding (Wave 2, `#293`)
 
-All planned commands are already wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
+All C++ sidecar operations run natively in Rust (`contracts-sidecar`, parallelized with `rayon`) without Python or containers:
+
+```bash
+# Annotation readiness backlog (strictly separated from proof status: proved=0, proof_status=unproved)
+contracts backlog --by-subsystem
+contracts backlog --pending --fail-on-pending --format json
+
+# Full sidecar parser, soundness, anti-boilerplate, and boundary hygiene linter
+contracts lint
+contracts lint include/seastar/core/gate.hh.contracts.hpp --strict-hygiene --fail-on-pending --format sarif
+
+# Non-destructive scaffolding from a schema-1 inventory JSON (preserves existing ready blocks byte-exact)
+contracts scaffold --from-inventory build/contracts/inventory.json --check
+contracts scaffold --from-inventory build/contracts/inventory.json
+```
+
+Fail-closed guarantees enforced by `contracts-sidecar`:
+- Rejects `//@ status proved` or any unknown annotation status (only `ready` and `pending` are valid).
+- Rejects orphan `//@ status` / `//@ bind` outside `//@ target` blocks (including on `//@ type` blocks), missing/malformed `//@ bind` JSON, non-normalized or mismatched `owner.file`, non-positive `owner.line`, and overlapping duplicate target IDs (while supporting `#229` disjoint profile-scoped blocks).
+- Rejects symlinked directories, symlinked sidecars, symlinked adjacent sources, and orphan sidecars lacking an adjacent regular source file (exit `2`).
+- Never modifies upstream `.hh`/`.cc` files during scaffolding.
+
+### 6. Planned Commands Across Epic `#291` Waves 3–6
+
+Planned commands for subsequent waves are wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
 
 | Command | Wave | Tracking Issue |
 | --- | --- | --- |
-| `scaffold`, `backlog`, `lint` | Wave 2 | `dkropachev/cpp-contracts#293` |
 | `inventory`, `check` | Wave 3 | `dkropachev/cpp-contracts#294` |
 | `verify`, `mutate` | Wave 4 | `dkropachev/cpp-contracts#295` |
 | `bundle`, `replay`, `ci`, `gate` | Wave 5 | `dkropachev/cpp-contracts#296` |

@@ -1,0 +1,628 @@
+//! Parallel (`rayon`) repository sidecar scanner and annotation backlog aggregator.
+//!
+//! Enforces fail-closed filesystem hygiene via `contracts_schema::fs_safe`:
+//! - Rejects symlinked `repo_root`, symlinked subdirectories, symlinked sidecars,
+//!   and symlinked adjacent source files.
+//! - Rejects orphan `*.contracts.hpp` sidecars lacking an adjacent regular source file.
+//! - Strictly separates annotation readiness (`ready` / `pending`) from proof status
+//!   (`proved: 0`, `proof_status: ProofStatus::Unproved`).
+
+use contracts_schema::{
+    canonical_json_sha256, is_normalized_relpath, read_regular_to_string,
+    reject_symlink_ancestors, strict_contained_path, AnnotationStatus, ProofStatus,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::SidecarError;
+use crate::parser::{parse_sidecar_str, SidecarFile};
+
+/// Default C++ source roots when no `contracts.toml` is present.
+pub const DEFAULT_SOURCE_ROOTS: &[&str] = &["include", "src"];
+
+/// Default excluded prefixes matching Seastar test exclusions.
+pub const DEFAULT_EXCLUDE_PREFIXES: &[&str] = &["include/seastar/testing", "src/testing"];
+
+/// Configuration for repository sidecar discovery and scanning.
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub source_roots: Vec<String>,
+    pub exclude_prefixes: Vec<String>,
+    /// Optional explicit paths (files or directories, relative to `repo_root` or absolute).
+    /// When non-empty, only sidecars matching these paths are scanned.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            source_roots: DEFAULT_SOURCE_ROOTS.iter().map(|s| (*s).to_string()).collect(),
+            exclude_prefixes: DEFAULT_EXCLUDE_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+/// Per-subsystem annotation readiness summary (never conflated with proof outcomes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubsystemBacklog {
+    pub sidecar_files: usize,
+    pub sidecars_with_targets: usize,
+    pub type_blocks: usize,
+    pub total_targets: usize,
+    pub ready: usize,
+    pub pending: usize,
+    /// Always `0` — sidecar scanning never discharges proofs.
+    pub proved: usize,
+}
+
+/// Per-file annotation readiness summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBacklog {
+    pub sidecar: String,
+    pub source_file: String,
+    pub subsystem: String,
+    pub type_blocks: usize,
+    pub total_targets: usize,
+    pub ready: usize,
+    pub pending: usize,
+    /// Always `0`.
+    pub proved: usize,
+}
+
+/// Exact record of a pending target in the annotation backlog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTarget {
+    pub sidecar: String,
+    pub source_file: String,
+    pub line: usize,
+    pub target_id: String,
+    pub qualified_name: String,
+    pub selector: String,
+    pub subsystem: String,
+    pub profiles: Vec<String>,
+}
+
+/// Complete repository sidecar backlog report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub source_root: String,
+    pub sidecar_files: usize,
+    pub sidecars_with_targets: usize,
+    pub type_blocks: usize,
+    pub total_targets: usize,
+    pub ready: usize,
+    pub pending: usize,
+    /// Always `0` — readiness is strictly disjoint from proof outcomes.
+    pub proved: usize,
+    /// Always `ProofStatus::Unproved`.
+    pub proof_status: ProofStatus,
+    pub bound_profiles: Vec<String>,
+    pub subsystems: BTreeMap<String, SubsystemBacklog>,
+    pub files: Vec<FileBacklog>,
+    pub pending_targets: Vec<PendingTarget>,
+    pub inventory_sha256: String,
+}
+
+/// Derive a subsystem bucket name from a normalized relative source path.
+///
+/// Mirrors `coverage_gate_integration.py::_subsystem_for_relpath`:
+/// - `include/seastar/<subsys>/...` -> `<subsys>`
+/// - `include/<pkg>/<subsys>/...` -> `<subsys>` if 3+ components and `parts[1] == "seastar"`,
+///   else `parts[1]` (or `parts[0]`)
+/// - `src/<subsys>/...` -> `<subsys>`
+pub fn subsystem_for_relpath(rel_posix: &str) -> String {
+    let parts: Vec<&str> = rel_posix.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3 && parts[0] == "include" && parts[1] == "seastar" {
+        return parts[2].to_string();
+    }
+    if parts.len() >= 2 && parts[0] == "src" {
+        return parts[1].to_string();
+    }
+    if parts.len() >= 2 && parts[0] == "include" {
+        return parts[1].to_string();
+    }
+    parts.first().copied().unwrap_or("unknown").to_string()
+}
+
+/// Returns `true` iff `rel_posix` matches any configured exclude prefix.
+pub fn is_excluded_relpath(rel_posix: &str, exclude_prefixes: &[String]) -> bool {
+    for prefix in exclude_prefixes {
+        let cleaned = prefix.trim_end_matches('/');
+        if cleaned.is_empty() {
+            continue;
+        }
+        if rel_posix == cleaned || rel_posix.starts_with(&format!("{cleaned}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_sidecar_and_adjacent_source(
+    repo_root: &Path,
+    sidecar_rel: &str,
+) -> Result<PathBuf, SidecarError> {
+    if !sidecar_rel.ends_with(".contracts.hpp") {
+        return Err(SidecarError::Integrity {
+            path: sidecar_rel.to_string(),
+            message: "expected `*.contracts.hpp` sidecar filename".to_string(),
+        });
+    }
+    let sidecar_path = strict_contained_path(repo_root, sidecar_rel)?;
+    let meta = fs::symlink_metadata(&sidecar_path).map_err(|e| SidecarError::Integrity {
+        path: sidecar_rel.to_string(),
+        message: format!("failed to stat sidecar: {e}"),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(SidecarError::Integrity {
+            path: sidecar_rel.to_string(),
+            message: "refusing symlinked sidecar file".to_string(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(SidecarError::Integrity {
+            path: sidecar_rel.to_string(),
+            message: "sidecar path is not a regular file".to_string(),
+        });
+    }
+
+    let orig_rel = &sidecar_rel[..sidecar_rel.len() - ".contracts.hpp".len()];
+    if !is_normalized_relpath(orig_rel) {
+        return Err(SidecarError::Integrity {
+            path: sidecar_rel.to_string(),
+            message: format!("derived adjacent source path `{orig_rel}` is invalid"),
+        });
+    }
+    let orig_path = strict_contained_path(repo_root, orig_rel)?;
+    let orig_meta = match fs::symlink_metadata(&orig_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SidecarError::Integrity {
+                path: sidecar_rel.to_string(),
+                message: format!("orphan sidecar lacks adjacent source file `{orig_rel}`"),
+            });
+        }
+        Err(e) => {
+            return Err(SidecarError::Integrity {
+                path: orig_rel.to_string(),
+                message: format!("failed to stat adjacent source file: {e}"),
+            });
+        }
+    };
+    if orig_meta.file_type().is_symlink() {
+        return Err(SidecarError::Integrity {
+            path: orig_rel.to_string(),
+            message: format!("refusing symlinked adjacent source file for `{sidecar_rel}`"),
+        });
+    }
+    if !orig_meta.file_type().is_file() {
+        return Err(SidecarError::Integrity {
+            path: orig_rel.to_string(),
+            message: format!("adjacent source for `{sidecar_rel}` is not a regular file"),
+        });
+    }
+
+    Ok(sidecar_path)
+}
+
+fn walk_dir_fail_closed(
+    repo_root: &Path,
+    rel_dir: &str,
+    exclude_prefixes: &[String],
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), SidecarError> {
+    if is_excluded_relpath(rel_dir, exclude_prefixes) {
+        return Ok(());
+    }
+    let dir_path = if rel_dir.is_empty() {
+        repo_root.to_path_buf()
+    } else {
+        strict_contained_path(repo_root, rel_dir)?
+    };
+    let meta = fs::symlink_metadata(&dir_path).map_err(|e| SidecarError::Integrity {
+        path: rel_dir.to_string(),
+        message: format!("failed to stat directory: {e}"),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(SidecarError::Integrity {
+            path: rel_dir.to_string(),
+            message: "refusing symlinked directory".to_string(),
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(SidecarError::Integrity {
+            path: rel_dir.to_string(),
+            message: "expected regular directory".to_string(),
+        });
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir_path).map_err(|e| SidecarError::Integrity {
+        path: rel_dir.to_string(),
+        message: format!("failed to read directory: {e}"),
+    })? {
+        let entry = entry.map_err(|e| SidecarError::Integrity {
+            path: rel_dir.to_string(),
+            message: format!("failed to read directory entry: {e}"),
+        })?;
+        entries.push(entry.file_name());
+    }
+    entries.sort();
+
+    for name_os in entries {
+        let name = name_os.to_string_lossy();
+        let child_rel = if rel_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        if is_excluded_relpath(&child_rel, exclude_prefixes) {
+            continue;
+        }
+        let child_path = dir_path.join(&name_os);
+        let child_meta = fs::symlink_metadata(&child_path).map_err(|e| SidecarError::Integrity {
+            path: child_rel.clone(),
+            message: format!("failed to stat entry: {e}"),
+        })?;
+        if child_meta.file_type().is_symlink() {
+            // Fail closed on symlinked sidecars, symlinked directories, and broken/looping symlinks!
+            if name.ends_with(".contracts.hpp") {
+                return Err(SidecarError::Integrity {
+                    path: child_rel,
+                    message: "refusing symlinked sidecar file".to_string(),
+                });
+            }
+            match fs::metadata(&child_path) {
+                Ok(target_meta) if target_meta.is_dir() => {
+                    return Err(SidecarError::Integrity {
+                        path: child_rel,
+                        message: "refusing symlinked directory".to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(SidecarError::Integrity {
+                        path: child_rel,
+                        message: format!(
+                            "refusing broken or unresolvable symlink under source root: {e}"
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
+        if child_meta.file_type().is_dir() {
+            walk_dir_fail_closed(repo_root, &child_rel, exclude_prefixes, out)?;
+        } else if name.ends_with(".contracts.hpp") {
+            let verified = verify_sidecar_and_adjacent_source(repo_root, &child_rel)?;
+            out.insert(child_rel, verified);
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_user_path_to_rel(repo_root: &Path, input: &Path) -> Result<String, SidecarError> {
+    let raw = if input.is_absolute() {
+        let rel = input.strip_prefix(repo_root).map_err(|_| SidecarError::Integrity {
+            path: input.display().to_string(),
+            message: format!(
+                "path escapes repository root `{}`",
+                repo_root.display()
+            ),
+        })?;
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        input.to_string_lossy().replace('\\', "/")
+    };
+    let trimmed = raw
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+    if trimmed == "." || trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !is_normalized_relpath(&trimmed) {
+        return Err(SidecarError::Integrity {
+            path: input.display().to_string(),
+            message: format!("path `{trimmed}` is not a normalized repository-relative path"),
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Discover all in-scope `*.contracts.hpp` sidecars under `repo_root`, rejecting
+/// symlinked roots, directories, sidecars, adjacent sources, and orphan sidecars.
+pub fn discover_sidecars(
+    repo_root: &Path,
+    opts: &ScanOptions,
+) -> Result<Vec<(String, PathBuf)>, SidecarError> {
+    reject_symlink_ancestors(repo_root, None)?;
+    let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
+        path: repo_root.display().to_string(),
+        message: format!("failed to stat repository root: {e}"),
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(SidecarError::Integrity {
+            path: repo_root.display().to_string(),
+            message: "refusing symlinked repository root".to_string(),
+        });
+    }
+    if !root_meta.file_type().is_dir() {
+        return Err(SidecarError::Integrity {
+            path: repo_root.display().to_string(),
+            message: "repository root is not a directory".to_string(),
+        });
+    }
+
+    let mut found = BTreeMap::new();
+
+    if !opts.paths.is_empty() {
+        for p in &opts.paths {
+            let rel = normalize_user_path_to_rel(repo_root, p)?;
+            if rel.is_empty() {
+                for root_rel in &opts.source_roots {
+                    if !is_normalized_relpath(root_rel) {
+                        return Err(SidecarError::Integrity {
+                            path: root_rel.clone(),
+                            message: "source root must be a normalized relative path".to_string(),
+                        });
+                    }
+                    let sub_path = strict_contained_path(repo_root, root_rel)?;
+                    if fs::symlink_metadata(&sub_path).is_ok() {
+                        walk_dir_fail_closed(repo_root, root_rel, &opts.exclude_prefixes, &mut found)?;
+                    }
+                }
+                continue;
+            }
+            let full = strict_contained_path(repo_root, &rel)?;
+            let meta = fs::symlink_metadata(&full).map_err(|e| SidecarError::Integrity {
+                path: rel.clone(),
+                message: format!("path not found or unreadable: {e}"),
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(SidecarError::Integrity {
+                    path: rel,
+                    message: "refusing symlinked target path".to_string(),
+                });
+            }
+            if meta.file_type().is_dir() {
+                walk_dir_fail_closed(repo_root, &rel, &opts.exclude_prefixes, &mut found)?;
+            } else if rel.ends_with(".contracts.hpp") {
+                let verified = verify_sidecar_and_adjacent_source(repo_root, &rel)?;
+                found.insert(rel, verified);
+            } else {
+                // Allow passing the original source file (e.g. `include/seastar/core/gate.hh`)
+                // and resolve its adjacent `.contracts.hpp` sidecar.
+                let sidecar_rel = format!("{rel}.contracts.hpp");
+                let verified = verify_sidecar_and_adjacent_source(repo_root, &sidecar_rel)?;
+                found.insert(sidecar_rel, verified);
+            }
+        }
+    } else {
+        for root_rel in &opts.source_roots {
+            if !is_normalized_relpath(root_rel) {
+                return Err(SidecarError::Integrity {
+                    path: root_rel.clone(),
+                    message: "source root must be a normalized relative path".to_string(),
+                });
+            }
+            let sub_path = strict_contained_path(repo_root, root_rel)?;
+            match fs::symlink_metadata(&sub_path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(SidecarError::Integrity {
+                        path: root_rel.clone(),
+                        message: "refusing symlinked source root".to_string(),
+                    });
+                }
+                Ok(_) => {
+                    walk_dir_fail_closed(repo_root, root_rel, &opts.exclude_prefixes, &mut found)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(SidecarError::Integrity {
+                        path: root_rel.clone(),
+                        message: format!("failed to stat source root: {e}"),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(found.into_iter().collect())
+}
+
+/// Result of parsing a single discovered sidecar file.
+pub enum ParsedSidecarOutcome {
+    Parsed(SidecarFile),
+    ParseError {
+        relpath: String,
+        line: usize,
+        message: String,
+    },
+}
+
+/// Discover and parse all sidecars in parallel using `rayon`, returning integrity
+/// errors immediately (`Err`) while collecting per-file parse errors as structured
+/// outcomes so `contracts lint` can report all syntax/binding diagnostics together.
+pub fn discover_and_parse_parallel(
+    repo_root: &Path,
+    opts: &ScanOptions,
+) -> Result<Vec<ParsedSidecarOutcome>, SidecarError> {
+    let discovered = discover_sidecars(repo_root, opts)?;
+
+    let results: Vec<Result<ParsedSidecarOutcome, SidecarError>> = discovered
+        .par_iter()
+        .map(|(rel, full_path)| {
+            let text = read_regular_to_string(full_path)?;
+            let expected_src = rel.strip_suffix(".contracts.hpp");
+            match parse_sidecar_str(rel, &text, expected_src) {
+                Ok(parsed) => Ok(ParsedSidecarOutcome::Parsed(parsed)),
+                Err(SidecarError::Parse {
+                    file,
+                    line,
+                    message,
+                }) => Ok(ParsedSidecarOutcome::ParseError {
+                    relpath: file,
+                    line,
+                    message,
+                }),
+                Err(other) => Err(other),
+            }
+        })
+        .collect();
+
+    let mut outcomes = Vec::with_capacity(results.len());
+    for res in results {
+        outcomes.push(res?);
+    }
+    Ok(outcomes)
+}
+
+/// Aggregate a slice of parsed `SidecarFile`s into a deterministic `BacklogReport`.
+pub fn aggregate_backlog(repo_root: &Path, sidecars: &[SidecarFile]) -> Result<BacklogReport, SidecarError> {
+    let mut ready = 0usize;
+    let mut pending = 0usize;
+    let mut type_blocks = 0usize;
+    let mut sidecars_with_targets = 0usize;
+    let mut bound_profiles = BTreeSet::new();
+    let mut subsystems: BTreeMap<String, SubsystemBacklog> = BTreeMap::new();
+    let mut files = Vec::with_capacity(sidecars.len());
+    let mut pending_targets = Vec::new();
+
+    for sc in sidecars {
+        let subsys = subsystem_for_relpath(&sc.source_relpath);
+        let sub_entry = subsystems.entry(subsys.clone()).or_default();
+        sub_entry.sidecar_files += 1;
+        sub_entry.type_blocks += sc.type_blocks.len();
+        type_blocks += sc.type_blocks.len();
+
+        let mut file_ready = 0usize;
+        let mut file_pending = 0usize;
+
+        for tgt in &sc.target_blocks {
+            for pid in &tgt.effective_profiles {
+                bound_profiles.insert(pid.clone());
+            }
+            match tgt.status {
+                AnnotationStatus::Ready => {
+                    file_ready += 1;
+                    ready += 1;
+                    sub_entry.ready += 1;
+                }
+                AnnotationStatus::Pending => {
+                    file_pending += 1;
+                    pending += 1;
+                    sub_entry.pending += 1;
+                    pending_targets.push(PendingTarget {
+                        sidecar: sc.relpath.clone(),
+                        source_file: sc.source_relpath.clone(),
+                        line: tgt.bind.owner.line,
+                        target_id: tgt.bind.id.clone(),
+                        qualified_name: tgt.qualified_name.clone(),
+                        selector: tgt.selector.clone(),
+                        subsystem: subsys.clone(),
+                        profiles: tgt.effective_profiles.clone(),
+                    });
+                }
+            }
+        }
+
+        let file_total = file_ready + file_pending;
+        sub_entry.total_targets += file_total;
+        if file_total > 0 {
+            sidecars_with_targets += 1;
+            sub_entry.sidecars_with_targets += 1;
+        }
+
+        files.push(FileBacklog {
+            sidecar: sc.relpath.clone(),
+            source_file: sc.source_relpath.clone(),
+            subsystem: subsys,
+            type_blocks: sc.type_blocks.len(),
+            total_targets: file_total,
+            ready: file_ready,
+            pending: file_pending,
+            proved: 0,
+        });
+    }
+
+    let bound_profiles_vec: Vec<String> = bound_profiles.into_iter().collect();
+    let summary_for_hash = json!({
+        "sidecar_files": sidecars.len(),
+        "sidecars_with_targets": sidecars_with_targets,
+        "type_blocks": type_blocks,
+        "total_targets": ready + pending,
+        "ready": ready,
+        "pending": pending,
+        "proved": 0,
+        "proof_status": ProofStatus::Unproved,
+        "bound_profiles": bound_profiles_vec,
+        "subsystems": subsystems,
+        "pending_targets": pending_targets,
+    });
+    let inventory_sha256 = canonical_json_sha256(&summary_for_hash)?;
+
+    Ok(BacklogReport {
+        schema_version: 1,
+        kind: "sidecar-backlog".to_string(),
+        source_root: repo_root.display().to_string(),
+        sidecar_files: sidecars.len(),
+        sidecars_with_targets,
+        type_blocks,
+        total_targets: ready + pending,
+        ready,
+        pending,
+        proved: 0,
+        proof_status: ProofStatus::Unproved,
+        bound_profiles: bound_profiles_vec,
+        subsystems,
+        files,
+        pending_targets,
+        inventory_sha256,
+    })
+}
+
+/// Scan and parse all sidecars in parallel, failing closed on ANY integrity or parse error,
+/// and return `(parsed_sidecars, backlog_report)`.
+pub fn scan_and_parse(
+    repo_root: &Path,
+    opts: &ScanOptions,
+) -> Result<(Vec<SidecarFile>, BacklogReport), SidecarError> {
+    let outcomes = discover_and_parse_parallel(repo_root, opts)?;
+    let mut sidecars = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            ParsedSidecarOutcome::Parsed(sc) => sidecars.push(sc),
+            ParsedSidecarOutcome::ParseError {
+                relpath,
+                line,
+                message,
+            } => {
+                return Err(SidecarError::Parse {
+                    file: relpath,
+                    line,
+                    message,
+                });
+            }
+        }
+    }
+    let report = aggregate_backlog(repo_root, &sidecars)?;
+    Ok((sidecars, report))
+}
+
+/// Scan repository sidecars in parallel and compute the `BacklogReport`.
+pub fn scan_repository(repo_root: &Path, opts: &ScanOptions) -> Result<BacklogReport, SidecarError> {
+    let (_, report) = scan_and_parse(repo_root, opts)?;
+    Ok(report)
+}
