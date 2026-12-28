@@ -65,35 +65,76 @@ fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
 }
 
 fn find_macro_lib() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
-        manifest_dir.join("target").to_string_lossy().into_owned()
-    }));
-    let debug_dir = target_dir.join("debug");
-    fn search(dir: &std::path::Path) -> Option<PathBuf> {
-        let entries = fs::read_dir(dir).ok()?;
-        let mut subdirs = Vec::new();
+    fn collect(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.is_dir() {
-                subdirs.push(path);
+                collect(&path, out);
             } else if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                 if fname.starts_with("libcpp_contracts_macros")
                     && (fname.ends_with(".so") || fname.ends_with(".dylib"))
                 {
-                    return Some(path);
+                    out.push(path);
                 }
             }
         }
-        for sub in subdirs {
-            if let Some(found) = search(&sub) {
-                return Some(found);
+    }
+
+    let mut search_roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(deps_dir) = exe.parent() {
+            search_roots.push(deps_dir.to_path_buf());
+            if let Some(profile_dir) = deps_dir.parent() {
+                search_roots.push(profile_dir.to_path_buf());
             }
         }
-        None
     }
-    search(&debug_dir).unwrap_or_else(|| {
-        panic!("proc-macro shared library not found under {}", debug_dir.display())
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        search_roots.push(PathBuf::from(target_dir).join("debug"));
+    }
+    if let Some(workspace_root) = manifest_dir.parent() {
+        search_roots.push(workspace_root.join("target/debug"));
+    }
+    search_roots.push(manifest_dir.join("target/debug"));
+
+    let mut candidates = Vec::new();
+    for root in &search_roots {
+        collect(root, &mut candidates);
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    if candidates.len() > 1 {
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        if let Ok(out) = Command::new(&rustc).arg("--version").output() {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let needle = ver.as_bytes();
+            if !needle.is_empty() {
+                let matching: Vec<PathBuf> = candidates
+                    .iter()
+                    .filter(|p| {
+                        fs::read(p)
+                            .map(|b| b.windows(needle.len()).any(|w| w == needle))
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    candidates = matching;
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+    candidates.pop().unwrap_or_else(|| {
+        panic!(
+            "proc-macro shared library not found under any of: {:?}",
+            search_roots
+        )
     })
 }
 

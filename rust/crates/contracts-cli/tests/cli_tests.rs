@@ -1,0 +1,513 @@
+use contracts_boundaries::{build_compliant_template, load_registry};
+use contracts_cli::container::{
+    build_container_argv, plan_container_execution, ContainerMode, ContainerPlan, ContainerRuntime,
+    HostProbeEnv,
+};
+use contracts_cli::{run_cargo_subcommand_with_io, run_with_io};
+use contracts_schema::{atomic_write_json, ExitCode, RunManager};
+use serde_json::{json, Value};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+fn run_args(args: &[&str]) -> (ExitCode, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_io(args, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn seastar_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("contracts-boundaries/tests/fixtures/seastar-impossible-and-trusted.json")
+}
+
+#[test]
+fn cli_help_exposes_complete_command_tree() {
+    let (code, stdout, _stderr) = run_args(&["contracts", "--help"]);
+    assert_eq!(code, ExitCode::Pass);
+    for cmd in [
+        "init",
+        "boundaries",
+        "report",
+        "doctor",
+        "inventory",
+        "scaffold",
+        "backlog",
+        "lint",
+        "check",
+        "verify",
+        "mutate",
+        "bundle",
+        "replay",
+        "ci",
+        "gate",
+        "exec",
+    ] {
+        assert!(stdout.contains(cmd), "help missing command `{cmd}`:\n{stdout}");
+    }
+}
+
+#[test]
+fn init_cpp_and_rust_generate_valid_configs_and_refuse_overwrite_and_symlinks() {
+    // 1. C++ init
+    let tmp_cpp = TempDir::new().unwrap();
+    let root_cpp = tmp_cpp.path().to_str().unwrap();
+    let (code, stdout, stderr) = run_args(&[
+        "contracts",
+        "--root",
+        root_cpp,
+        "init",
+        "--lang",
+        "cpp",
+        "--build",
+        "cmake",
+        "--name",
+        "demo_cpp",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "stderr={stderr}");
+    assert!(stdout.contains("demo_cpp"));
+    assert!(tmp_cpp.path().join("contracts.toml").is_file());
+    assert!(tmp_cpp.path().join("contracts/boundaries.toml").is_file());
+    assert!(tmp_cpp.path().join(".github/workflows/contracts.yml").is_file());
+
+    // Immediate boundaries validate passes with full path checking
+    let (vcode, vout, verr) = run_args(&["contracts", "--root", root_cpp, "boundaries", "validate"]);
+    assert_eq!(vcode, ExitCode::Pass, "out={vout}\nerr={verr}");
+    assert!(vout.contains("PASSED"));
+
+    // Re-running init without --force fails closed
+    let (code2, _, err2) = run_args(&[
+        "contracts",
+        "--root",
+        root_cpp,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "demo_cpp",
+    ]);
+    assert_eq!(code2, ExitCode::ToolOrIntegrityError);
+    assert!(err2.contains("--force"));
+
+    // Re-running init with --force succeeds
+    let (code3, _, err3) = run_args(&[
+        "contracts",
+        "--root",
+        root_cpp,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "demo_cpp",
+        "--force",
+    ]);
+    assert_eq!(code3, ExitCode::Pass, "err={err3}");
+
+    // 2. Rust init
+    let tmp_rs = TempDir::new().unwrap();
+    let root_rs = tmp_rs.path().to_str().unwrap();
+    let (code_rs, out_rs, err_rs) = run_args(&[
+        "contracts",
+        "--root",
+        root_rs,
+        "--format",
+        "json",
+        "init",
+        "--lang",
+        "rust",
+        "--build",
+        "cargo",
+        "--name",
+        "demo_rust",
+    ]);
+    assert_eq!(code_rs, ExitCode::Pass, "err={err_rs}");
+    let parsed: Value = serde_json::from_str(&out_rs).unwrap();
+    assert_eq!(parsed["language"], "rust");
+    assert_eq!(parsed["build"], "cargo");
+
+    // 3. Symlink target rejected even with --force
+    #[cfg(unix)]
+    {
+        let tmp_sym = TempDir::new().unwrap();
+        let target = tmp_sym.path().join("outside.toml");
+        fs::write(&target, "x").unwrap();
+        symlink(&target, tmp_sym.path().join("contracts.toml")).unwrap();
+        let (sc, _, serr) = run_args(&[
+            "contracts",
+            "--root",
+            tmp_sym.path().to_str().unwrap(),
+            "init",
+            "--lang",
+            "rust",
+            "--force",
+        ]);
+        assert_eq!(sc, ExitCode::ToolOrIntegrityError);
+        assert!(serr.contains("symlink"), "stderr={serr}");
+    }
+}
+
+#[test]
+fn boundaries_validate_convert_audit_and_diff_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let fixture = seastar_fixture_path();
+    let fixture_str = fixture.to_str().unwrap();
+
+    // Validate Seastar's 27-entry JSON registry
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "json",
+        "boundaries",
+        "validate",
+        "--registry",
+        fixture_str,
+        "--no-path-check",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "err={err}");
+    let summary: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(summary["entry_count"], 27);
+    assert_eq!(summary["category_count"], 5);
+
+    // Convert JSON -> TOML
+    let toml_out = tmp.path().join("boundaries.toml");
+    let toml_str = toml_out.to_str().unwrap();
+    let (ccode, _, cerr) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "boundaries",
+        "convert",
+        "--input",
+        fixture_str,
+        "--output",
+        toml_str,
+        "--no-path-check",
+    ]);
+    assert_eq!(ccode, ExitCode::Pass, "err={cerr}");
+
+    // Diff JSON base vs converted TOML head -> 0 regressions
+    let (dcode, dout, derr) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "json",
+        "boundaries",
+        "diff",
+        "--base",
+        fixture_str,
+        "--head",
+        toml_str,
+        "--no-path-check",
+    ]);
+    assert_eq!(dcode, ExitCode::Pass, "err={derr}");
+    let diff_val: Value = serde_json::from_str(&dout).unwrap();
+    assert_eq!(diff_val["regression_count"], 0);
+
+    // Drop an entry from TOML head -> diff exits 1 (GateFailed)
+    let (mut head_reg, _) = load_registry(&toml_out, tmp.path(), false).unwrap();
+    head_reg.entries.pop();
+    let weakened_path = tmp.path().join("weakened.toml");
+    fs::write(
+        &weakened_path,
+        contracts_boundaries::registry_to_toml_string(&head_reg).unwrap(),
+    )
+    .unwrap();
+    let (dcode2, dout2, _) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "json",
+        "boundaries",
+        "diff",
+        "--base",
+        toml_str,
+        "--head",
+        weakened_path.to_str().unwrap(),
+        "--no-path-check",
+    ]);
+    // Either validation (if missing required Seastar issue/category) or diff fails with GateFailed (1)
+    assert_eq!(dcode2, ExitCode::GateFailed, "out={dout2}");
+
+    // Audit compliant vs non-compliant report
+    let (reg, _) = load_registry(&fixture, tmp.path(), false).unwrap();
+    let good_report_path = tmp.path().join("good-report.json");
+    atomic_write_json(&good_report_path, &build_compliant_template(&reg, true)).unwrap();
+
+    let (acode, aout, aerr) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "json",
+        "boundaries",
+        "audit",
+        "--registry",
+        toml_str,
+        "--report",
+        good_report_path.to_str().unwrap(),
+        "--no-path-check",
+    ]);
+    assert_eq!(acode, ExitCode::Pass, "out={aout}\nerr={aerr}");
+
+    let mut bad_report = build_compliant_template(&reg, true);
+    bad_report["overall_verdict"] = json!("proved");
+    let bad_report_path = tmp.path().join("bad-report.json");
+    atomic_write_json(&bad_report_path, &bad_report).unwrap();
+    let (bcode, bout, _) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "sarif",
+        "boundaries",
+        "audit",
+        "--registry",
+        toml_str,
+        "--report",
+        bad_report_path.to_str().unwrap(),
+        "--no-path-check",
+    ]);
+    assert_eq!(bcode, ExitCode::GateFailed);
+    let sarif: Value = serde_json::from_str(&bout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert!(!sarif["runs"][0]["results"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn report_renders_all_formats_and_fails_closed_on_tampered_or_unsealed_runs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let mut run = RunManager::create_fresh(root, "boundaries audit").unwrap();
+    let run_dir = run.directory().to_path_buf();
+    let run_str = run_dir.to_str().unwrap();
+
+    // Unsealed running state exits 2
+    let (unsealed_code, _, unsealed_err) =
+        run_args(&["contracts", "report", "--run", run_str, "--format", "json"]);
+    assert_eq!(unsealed_code, ExitCode::ToolOrIntegrityError);
+    assert!(unsealed_err.contains("running"));
+
+    run.add_artifact(
+        "audit.json",
+        &json!({
+            "status": "passed",
+            "targets": [
+                {"target": "demo::add", "verdict": "proved"},
+                {"target": "demo::tls::handshake", "verdict": "conditional"}
+            ]
+        }),
+    )
+    .unwrap();
+    run.finish(ExitCode::Pass).unwrap();
+
+    // Table format
+    let (c_tbl, out_tbl, err_tbl) =
+        run_args(&["contracts", "report", "--run", run_str, "--format", "table"]);
+    assert_eq!(c_tbl, ExitCode::Pass, "err={err_tbl}");
+    assert!(out_tbl.contains("Terminal Seal"));
+    assert!(out_tbl.contains("demo::add"));
+
+    // Markdown format
+    let (c_md, out_md, err_md) = run_args(&[
+        "contracts",
+        "report",
+        "--run",
+        run_str,
+        "--format",
+        "markdown",
+    ]);
+    assert_eq!(c_md, ExitCode::Pass, "err={err_md}");
+    assert!(out_md.contains("# Contracts Verification Run Report"));
+    assert!(out_md.contains("| `audit.json` |"));
+
+    // JSON format
+    let (c_json, out_json, err_json) =
+        run_args(&["contracts", "report", "--run", run_str, "--format", "json"]);
+    assert_eq!(c_json, ExitCode::Pass, "err={err_json}");
+    let report_json: Value = serde_json::from_str(&out_json).unwrap();
+    assert_eq!(report_json["seal_verified"], true);
+    assert_eq!(report_json["artifact_count"], 1);
+
+    // SARIF v2.1.0 format
+    let (c_sarif, out_sarif, err_sarif) =
+        run_args(&["contracts", "report", "--run", run_str, "--format", "sarif"]);
+    assert_eq!(c_sarif, ExitCode::Pass, "err={err_sarif}");
+    let sarif: Value = serde_json::from_str(&out_sarif).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contracts");
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 2);
+
+    // Tamper artifact -> exits 2 (ToolOrIntegrityError)
+    atomic_write_json(&run_dir.join("audit.json"), &json!({"tampered": true})).unwrap();
+    let (t_code, _, t_err) =
+        run_args(&["contracts", "report", "--run", run_str, "--format", "json"]);
+    assert_eq!(t_code, ExitCode::ToolOrIntegrityError);
+    assert!(t_err.contains("digest mismatch"));
+}
+
+#[test]
+fn doctor_and_container_delegation_resolution() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_str = root.to_str().unwrap();
+
+    // Initialize a repo first
+    let (ic, _, ie) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "doc_demo",
+    ]);
+    assert_eq!(ic, ExitCode::Pass, "err={ie}");
+
+    // Doctor with --container never always succeeds on valid config
+    let (dc, dout, derr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "--format",
+        "json",
+        "doctor",
+    ]);
+    assert_eq!(dc, ExitCode::Pass, "err={derr}");
+    let doc_json: Value = serde_json::from_str(&dout).unwrap();
+    assert_eq!(doc_json["config_valid"], true);
+    assert_eq!(doc_json["container_mode"], "never");
+    assert_eq!(doc_json["container_plan"]["strategy"], "native-host");
+
+    // Unit tests for container delegation planner & argv builder
+    let cfg_path = root.join("contracts.toml");
+    let env_missing_tools = HostProbeEnv {
+        in_container: false,
+        runtime: Some(ContainerRuntime::Podman),
+        host_tools_match: false,
+        image: Some("ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:deadbeef".into()),
+        repo_root: root.to_path_buf(),
+        config_path: Some(cfg_path.clone()),
+    };
+
+    // Pure-Rust host command stays native under --container auto
+    assert!(matches!(
+        plan_container_execution(ContainerMode::Auto, false, &env_missing_tools, &[]),
+        ContainerPlan::NativeHost { .. }
+    ));
+
+    // Toolchain command delegates via Podman under --container auto
+    let plan = plan_container_execution(
+        ContainerMode::Auto,
+        true,
+        &env_missing_tools,
+        &["verify".into()],
+    );
+    match plan {
+        ContainerPlan::Delegate {
+            runtime,
+            argv,
+            ..
+        } => {
+            assert_eq!(runtime, ContainerRuntime::Podman);
+            assert!(argv.contains(&"--rm".to_string()));
+            assert!(argv.contains(&"--network".to_string()));
+            assert!(argv.contains(&"none".to_string()));
+            assert!(argv.contains(&"--userns=keep-id".to_string()));
+            assert!(argv.contains(&"/workspace".to_string()));
+        }
+        other => panic!("expected Delegate plan, got {other:?}"),
+    }
+
+    // Already inside container -> NativeInContainer even under --container always
+    let env_inside = HostProbeEnv {
+        in_container: true,
+        ..env_missing_tools.clone()
+    };
+    assert!(matches!(
+        plan_container_execution(ContainerMode::Always, true, &env_inside, &[]),
+        ContainerPlan::NativeInContainer { .. }
+    ));
+
+    // Docker runtime omits --userns=keep-id
+    let docker_argv = build_container_argv(
+        ContainerRuntime::Docker,
+        "example/img:latest",
+        root,
+        Some(&cfg_path),
+        &["verify".into()],
+    )
+    .unwrap();
+    assert_eq!(docker_argv[0], "docker");
+    assert!(!docker_argv.contains(&"--userns=keep-id".to_string()));
+    assert!(docker_argv.contains(&"--network".to_string()));
+    assert!(docker_argv.contains(&"none".to_string()));
+
+    // Refuses mounting `/`
+    assert!(build_container_argv(
+        ContainerRuntime::Podman,
+        "example/img:latest",
+        Path::new("/"),
+        None,
+        &[],
+    )
+    .is_err());
+
+    // Missing runtime under --container always -> Unavailable
+    let env_no_rt = HostProbeEnv {
+        runtime: None,
+        ..env_missing_tools
+    };
+    assert!(matches!(
+        plan_container_execution(ContainerMode::Always, true, &env_no_rt, &[]),
+        ContainerPlan::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn cargo_contracts_subcommand_and_wave_stubs() {
+    // Invoked via `cargo contracts --help` (Cargo injects "contracts" as argv[1])
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cargo_subcommand_with_io(
+        ["cargo-contracts", "contracts", "--help"],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::Pass);
+    let help = String::from_utf8(out).unwrap();
+    assert!(help.contains("boundaries"));
+    assert!(help.contains("doctor"));
+
+    // Invoked directly as `cargo-contracts verify` -> Wave 4 stub exits 2 with issue #295
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let code2 = run_cargo_subcommand_with_io(["cargo-contracts", "verify"], &mut out2, &mut err2);
+    assert_eq!(code2, ExitCode::ToolOrIntegrityError);
+    let stderr2 = String::from_utf8(err2).unwrap();
+    assert!(stderr2.contains("Wave 4"));
+    assert!(stderr2.contains("#295"));
+
+    // Check another Wave stub (`exec matrix` -> Wave 6 #297)
+    let (code3, _, err3) = run_args(&["contracts", "exec", "matrix"]);
+    assert_eq!(code3, ExitCode::ToolOrIntegrityError);
+    assert!(err3.contains("Wave 6"));
+    assert!(err3.contains("#297"));
+}

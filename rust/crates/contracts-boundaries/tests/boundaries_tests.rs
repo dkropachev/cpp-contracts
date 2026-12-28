@@ -1,0 +1,421 @@
+use contracts_boundaries::{
+    build_compliant_template, convert_json_to_toml, diff_registries, evaluate_report, fnmatchcase,
+    load_registry, parse_registry_json, parse_registry_toml, registry_digest,
+    registry_to_toml_string, strip_template_args, validate_registry, BoundaryError,
+};
+use serde_json::json;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+fn fixture_seastar_json_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/seastar-impossible-and-trusted.json")
+}
+
+const NATIVE_BOUNDARIES_TOML: &str = r#"
+schema_version = 1
+kind = "boundary-registry"
+repository = "example/demo"
+
+[scope]
+policy_statement = "Explicit trust and impossibility boundaries; never unconditional proved; safety never discharges progress."
+
+[[categories]]
+id = "impossibility"
+title = "Impossible unconditional guarantees"
+description = "Environment-dependent or undecidable properties."
+
+[[categories]]
+id = "ffi"
+title = "External FFI"
+description = "Third-party C libraries."
+
+[[categories]]
+id = "syscall_and_kernel"
+title = "Kernel and syscalls"
+description = "OS syscall boundaries."
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Compiler pipeline"
+description = "Unverified optimizing compiler passes."
+
+[[categories]]
+id = "callback_and_policy"
+title = "Caller callbacks"
+description = "Arbitrary caller-supplied callbacks."
+
+[[entries]]
+id = "ffi/openssl-tls"
+category = "ffi"
+title = "OpenSSL TLS transport"
+boundary_kind = "external-trusted-component"
+target_patterns = ["demo::tls::*", "re:^demo::ssl_.*"]
+rationale = "OpenSSL C library lies outside first-party source verification."
+strongest_achievable_guarantee = "Conditional on OpenSSL ABI and memory-safety contract."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/tls.cc"
+generated = false
+scope = "whole-file"
+
+[[entries.required_assumptions]]
+id = "openssl_abi_contract"
+category = "external_ffi_abi"
+description = "OpenSSL obeys documented buffer bounds and error codes."
+discharge_path = "Audit or formally verify OpenSSL TLS implementation."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "TLS handshake completion requires peer network liveness."
+"#;
+
+#[test]
+fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml() {
+    let fixture_path = fixture_seastar_json_path();
+    let tmp = TempDir::new().unwrap();
+    let (registry, summary) = load_registry(&fixture_path, tmp.path(), false).unwrap();
+
+    assert_eq!(summary.status, "passed");
+    assert_eq!(summary.category_count, 5);
+    assert_eq!(summary.entry_count, 27);
+    assert_eq!(registry.entries.len(), 27);
+
+    // JSON -> TOML conversion roundtrips with exact equality & identical digest
+    let toml_text = convert_json_to_toml(&fixture_path, tmp.path(), false).unwrap();
+    let from_toml = parse_registry_toml(&toml_text).unwrap();
+    assert_eq!(registry, from_toml);
+    assert_eq!(
+        registry_digest(&registry).unwrap(),
+        registry_digest(&from_toml).unwrap()
+    );
+
+    // Validate compliant templates (both conservative and conditional)
+    let conservative = build_compliant_template(&registry, false);
+    let eval1 = evaluate_report(&registry, &conservative, tmp.path(), false).unwrap();
+    assert!(eval1.passed(), "violations: {:?}", eval1.violations);
+
+    let conditional = build_compliant_template(&registry, true);
+    let eval2 = evaluate_report(&registry, &conditional, tmp.path(), false).unwrap();
+    assert!(eval2.passed(), "violations: {:?}", eval2.violations);
+}
+
+#[test]
+fn live_seastar_repo_paths_validate_when_present() {
+    let seastar_root = Path::new("/home/dkropachev/.local/state/cpp-contracts-split-P45hOPUE/gate");
+    let live_registry = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
+    if !live_registry.is_file() {
+        // CI outside this host tests all 27 entries via the embedded fixture above.
+        return;
+    }
+    let (registry, summary) = load_registry(&live_registry, seastar_root, true).unwrap();
+    assert_eq!(summary.entry_count, 27);
+    assert_eq!(summary.category_count, 5);
+    assert_eq!(registry.entries.len(), 27);
+}
+
+#[test]
+fn native_toml_registry_validates_with_real_source_paths_and_rejects_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/tls.cc"), "int tls_init() { return 0; }\n").unwrap();
+
+    let reg_path = root.join("boundaries.toml");
+    fs::write(&reg_path, NATIVE_BOUNDARIES_TOML).unwrap();
+
+    let (reg, summary) = load_registry(&reg_path, root, true).unwrap();
+    assert_eq!(summary.entry_count, 1);
+    assert_eq!(summary.category_count, 5);
+    assert_eq!(reg.entries[0].id, "ffi/openssl-tls");
+
+    // Missing source path fails when validate_paths=true
+    fs::remove_file(root.join("src/tls.cc")).unwrap();
+    let err = load_registry(&reg_path, root, true).unwrap_err();
+    assert!(err.violations().iter().any(|v| v.code == "missing_source_path"));
+
+    #[cfg(unix)]
+    {
+        // Symlinked source file rejected
+        let real_src = root.join("real_tls.cc");
+        fs::write(&real_src, "int x;\n").unwrap();
+        symlink(&real_src, root.join("src/tls.cc")).unwrap();
+        let err = load_registry(&reg_path, root, true).unwrap_err();
+        assert!(err
+            .violations()
+            .iter()
+            .any(|v| v.code == "symlink_source_path"));
+
+        // Symlinked registry file rejected
+        let link_reg = root.join("link_boundaries.toml");
+        symlink(&reg_path, &link_reg).unwrap();
+        assert!(matches!(
+            load_registry(&link_reg, root, false),
+            Err(BoundaryError::Schema(
+                contracts_schema::SchemaError::SymlinkRejected { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn adversarial_weakening_flags_and_promotions_fail_closed() {
+    // Unknown weakening flags fail at parse time due to deny_unknown_fields
+    for flag in [
+        "enforced = false",
+        "weakened = true",
+        "active = false",
+        "required = false",
+        "waived = true",
+        "unknown_key = 123",
+    ] {
+        let mutated = NATIVE_BOUNDARIES_TOML.replace(
+            "forbidden_verdicts = [\"proved\"]",
+            &format!("forbidden_verdicts = [\"proved\"]\n{flag}"),
+        );
+        assert!(
+            parse_registry_toml(&mutated).is_err(),
+            "expected parse failure for injected flag: {flag}"
+        );
+    }
+
+    // Promoting allowed_verdicts to include "proved" fails closed
+    let promoted = NATIVE_BOUNDARIES_TOML.replace(
+        "allowed_verdicts = [\"conditional\", \"unsupported\"]",
+        "allowed_verdicts = [\"proved\", \"conditional\"]",
+    );
+    let reg = parse_registry_toml(&promoted).unwrap();
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    assert!(err
+        .violations()
+        .iter()
+        .any(|v| v.code == "proved_in_allowed_verdicts"));
+
+    // Removing "proved" from forbidden_verdicts fails closed
+    let unforbidden = NATIVE_BOUNDARIES_TOML.replace(
+        "forbidden_verdicts = [\"proved\"]",
+        "forbidden_verdicts = [\"violated\"]",
+    );
+    let reg = parse_registry_toml(&unforbidden).unwrap();
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    assert!(err
+        .violations()
+        .iter()
+        .any(|v| v.code == "proved_not_forbidden"));
+
+    // progress_policy.discharged_by_safety = true fails closed
+    let bad_progress = NATIVE_BOUNDARIES_TOML.replace(
+        "discharged_by_safety = false",
+        "discharged_by_safety = true",
+    );
+    let reg = parse_registry_toml(&bad_progress).unwrap();
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    assert!(err
+        .violations()
+        .iter()
+        .any(|v| v.code == "progress_discharged_by_safety_in_registry"));
+
+    // Annotation readiness status in allowed_verdicts fails closed
+    let conflated = NATIVE_BOUNDARIES_TOML.replace(
+        "allowed_verdicts = [\"conditional\", \"unsupported\"]",
+        "allowed_verdicts = [\"ready\"]",
+    );
+    let reg = parse_registry_toml(&conflated).unwrap();
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    assert!(err
+        .violations()
+        .iter()
+        .any(|v| v.code == "annotation_status_in_allowed_verdicts"));
+
+    // Traversal path in source fails closed
+    let traversal = NATIVE_BOUNDARIES_TOML.replace("path = \"src/tls.cc\"", "path = \"../tls.cc\"");
+    let reg = parse_registry_toml(&traversal).unwrap();
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    assert!(err
+        .violations()
+        .iter()
+        .any(|v| v.code == "invalid_source_path"));
+}
+
+#[test]
+fn report_audit_rejects_unconditional_proved_missing_assumptions_weakening_and_progress_conflation()
+{
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/tls.cc"), "int tls_init() { return 0; }\n").unwrap();
+
+    let reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+
+    // 1. Overall verdict 'proved' rejected
+    let mut report = build_compliant_template(&reg, true);
+    report["overall_verdict"] = json!("proved");
+    let eval = evaluate_report(&reg, &report, root, true).unwrap();
+    assert!(!eval.passed());
+    assert!(eval
+        .violations
+        .iter()
+        .any(|v| v.code == "unconditional_overall_proved"));
+
+    // 2. Target matching whole-file source or regex claiming 'proved' rejected
+    let mut report = build_compliant_template(&reg, true);
+    report["targets"] = json!([
+        {
+            "target": "demo::tls::handshake<int, std::vector<char>>",
+            "file": "src/tls.cc",
+            "verdict": "proved"
+        },
+        {
+            "target": "demo::ssl_connect",
+            "verdict": "conditional",
+            "assumptions": [
+                {
+                    "id": "openssl_abi_contract",
+                    "category": "external_ffi_abi",
+                    "description": "weakened",
+                    "enforced": false
+                }
+            ],
+            "progress": {
+                "outcome": "unproved",
+                "discharged_by_safety": true
+            }
+        }
+    ]);
+    let eval = evaluate_report(&reg, &report, root, true).unwrap();
+    assert!(!eval.passed());
+    let codes: Vec<&str> = eval.violations.iter().map(|v| v.code.as_str()).collect();
+    assert!(codes.contains(&"forbidden_verdict"), "codes={codes:?}");
+    assert!(codes.contains(&"weakened_assumption"), "codes={codes:?}");
+    assert!(
+        codes.contains(&"progress_discharged_by_safety"),
+        "codes={codes:?}"
+    );
+
+    // 3. Dropped boundary rejected
+    let mut report = build_compliant_template(&reg, false);
+    report["boundaries"] = json!([]);
+    let eval = evaluate_report(&reg, &report, root, true).unwrap();
+    assert!(!eval.passed());
+    assert!(eval.violations.iter().any(|v| v.code == "dropped_boundary"));
+}
+
+#[test]
+fn diff_registries_detects_all_regressions_and_allows_tightening() {
+    let base = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+
+    // Identical passes
+    let diff = diff_registries(&base, &base);
+    assert!(diff.passed());
+
+    // Tightening (removing conditional from allowed_verdicts + adding a new source) passes
+    let mut tightened = base.clone();
+    tightened.entries[0].allowed_verdicts = vec!["unsupported".into()];
+    tightened.entries[0].forbidden_verdicts.push("conditional".into());
+    let diff = diff_registries(&base, &tightened);
+    assert!(diff.passed(), "unexpected regressions: {:?}", diff.regressions);
+
+    // Dropped boundary fails
+    let mut dropped = base.clone();
+    dropped.entries.clear();
+    let diff = diff_registries(&base, &dropped);
+    assert!(!diff.passed());
+    assert!(diff.regressions.iter().any(|r| r.code == "dropped_boundary"));
+
+    // Hollowed source / narrowed whole-file -> symbol-scoped fails
+    let mut narrowed = base.clone();
+    narrowed.entries[0].sources[0].scope = "symbol-scoped".into();
+    let diff = diff_registries(&base, &narrowed);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "narrowed_source_scope"));
+
+    // Hollowed target_patterns fails
+    let mut hollowed_pat = base.clone();
+    hollowed_pat.entries[0].target_patterns.pop();
+    let diff = diff_registries(&base, &hollowed_pat);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "hollowed_target_patterns"));
+
+    // Hollowed required_assumptions fails
+    let mut hollowed_a = base.clone();
+    hollowed_a.entries[0].required_assumptions.clear();
+    let diff = diff_registries(&base, &hollowed_a);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "hollowed_required_assumptions"));
+
+    // Loosened allowed_verdicts fails
+    let mut loosened = tightened.clone();
+    loosened.entries[0].allowed_verdicts.push("conditional".into());
+    let diff = diff_registries(&tightened, &loosened);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "loosened_allowed_verdicts"));
+
+    // Weakened progress_policy fails
+    let mut weak_prog = base.clone();
+    weak_prog.entries[0]
+        .progress_policy
+        .requires_separate_progress_premises = false;
+    let diff = diff_registries(&base, &weak_prog);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "weakened_progress_policy"));
+}
+
+#[test]
+fn template_stripping_and_fnmatch_preserve_cpp_operators_and_nested_templates() {
+    assert_eq!(
+        strip_template_args("seastar::future<int, std::vector<char>>::then"),
+        "seastar::future::then"
+    );
+    assert_eq!(
+        strip_template_args("seastar::operator<<"),
+        "seastar::operator<<"
+    );
+    assert_eq!(
+        strip_template_args("seastar::operator<=>"),
+        "seastar::operator<=>"
+    );
+    assert_eq!(
+        strip_template_args("ns::foo<(1 < 2), decltype([](int x) -> int { return x; })>::bar"),
+        "ns::foo::bar"
+    );
+    assert!(fnmatchcase("seastar::net::tls::wrap", "seastar::net::tls::*"));
+    assert!(!fnmatchcase("seastar::core::gate", "seastar::net::tls::*"));
+    assert!(fnmatchcase("abc1", "abc[0-9]"));
+    assert!(!fnmatchcase("abcz", "abc[0-9]"));
+    assert!(fnmatchcase("abcz", "abc[!0-9]"));
+}
+
+#[test]
+fn seastar_json_rejects_unknown_weakening_field() {
+    let raw = fs::read_to_string(fixture_seastar_json_path()).unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    parsed["entries"][0]["weakened"] = json!(true);
+    let mutated = serde_json::to_string(&parsed).unwrap();
+    assert!(parse_registry_json(&mutated).is_err());
+
+    // Roundtrip to TOML string works cleanly
+    let valid = parse_registry_json(&raw).unwrap();
+    let toml_out = registry_to_toml_string(&valid).unwrap();
+    assert!(toml_out.contains("seastar-boundary-registry"));
+}

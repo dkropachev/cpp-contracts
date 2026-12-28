@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 build/
+rust/target/
 rust/*/target/
 examples/*/target/
 tests/fixtures/*/target/

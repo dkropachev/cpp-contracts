@@ -1,0 +1,375 @@
+//! Complete `clap` derive CLI tree for `contracts` and `cargo contracts`.
+
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+use crate::container::ContainerMode;
+
+/// Output rendering format across CLI commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Human,
+    Table,
+    Json,
+    Markdown,
+    Sarif,
+}
+
+/// Target project language for `contracts init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitLang {
+    Cpp,
+    Rust,
+}
+
+/// Build system for `contracts init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitBuild {
+    Cmake,
+    Cargo,
+}
+
+/// Native Rust CLI for C++ and Rust formal contract verification.
+#[derive(Debug, Parser)]
+#[command(
+    name = "contracts",
+    version,
+    about = "Native Rust CLI for C++ and Rust formal contract verification"
+)]
+pub struct Cli {
+    /// Explicit path to contracts.toml (default: discover upward from root/CWD)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Repository root directory (default: current working directory)
+    #[arg(long, global = true)]
+    pub root: Option<PathBuf>,
+
+    /// Output directory for run artifacts or generated files
+    #[arg(long, global = true)]
+    pub output: Option<PathBuf>,
+
+    /// Output format (human, table, json, markdown, sarif)
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Human)]
+    pub format: OutputFormat,
+
+    /// Toolchain container delegation mode (auto, always, never)
+    #[arg(long, global = true, value_enum, default_value_t = ContainerMode::Auto)]
+    pub container: ContainerMode,
+
+    /// Increase diagnostic verbosity (-v, -vv)
+    #[arg(short = 'v', long, global = true, action = ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Suppress non-essential output
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Initialize contracts.toml, contracts/boundaries.toml, and CI workflow
+    Init(InitArgs),
+
+    /// Validate, audit, diff, or convert trust/impossibility boundary registries (#211-#219)
+    Boundaries(BoundariesArgs),
+
+    /// Validate a sealed run directory and render table/Markdown/JSON/SARIF reports
+    Report(ReportArgs),
+
+    /// Diagnose contracts.toml, host toolchain versions, and container delegation
+    Doctor(DoctorArgs),
+
+    /// Extract durable multi-profile C++/Rust function inventory (Wave 3, #294)
+    Inventory(InventoryArgs),
+
+    /// Scaffold sidecar contract stubs for unannotated targets (Wave 2, #293)
+    Scaffold(ScaffoldArgs),
+
+    /// Show annotation readiness backlog (pending vs ready, never proof verdicts) (Wave 2, #293)
+    Backlog(BacklogArgs),
+
+    /// Lint sidecar contract syntax, hygiene, and bindings (Wave 2, #293)
+    Lint(LintArgs),
+
+    /// Fast frontend contract & binding check without full proof dispatch (Wave 3, #294)
+    Check(CheckArgs),
+
+    /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
+    Verify(VerifyArgs),
+
+    /// Run adversarial contract mutation checks (Wave 4, #295)
+    Mutate(MutateArgs),
+
+    /// Export or inspect two-phase replay verification bundles (Wave 5, #296)
+    Bundle(BundleArgs),
+
+    /// Replay a sealed verification bundle fail-closed (Wave 5, #296)
+    Replay(ReplayArgs),
+
+    /// Run PR incremental verification CI lane (Wave 5, #296)
+    Ci(CiArgs),
+
+    /// Run whole-library complete-coverage gate and budget checks (Wave 5, #296)
+    Gate(GateArgs),
+
+    /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
+    Exec(ExecArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Project language (`cpp` or `rust`)
+    #[arg(long, value_enum)]
+    pub lang: InitLang,
+
+    /// Build system (`cmake` or `cargo`; defaults based on `--lang`)
+    #[arg(long, value_enum)]
+    pub build: Option<InitBuild>,
+
+    /// Project name (defaults to directory basename)
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Overwrite existing generated files (still refuses symlinks)
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BoundariesArgs {
+    #[command(subcommand)]
+    pub command: BoundariesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BoundariesCommand {
+    /// Validate a boundary registry (.toml or .json) fail-closed
+    Validate {
+        /// Path to boundaries.toml or impossible-and-trusted.json
+        #[arg(long)]
+        registry: Option<PathBuf>,
+
+        /// Skip on-disk source path existence verification
+        #[arg(long)]
+        no_path_check: bool,
+    },
+
+    /// Audit a verification report JSON against a boundary registry
+    Audit {
+        /// Path to boundaries.toml or impossible-and-trusted.json
+        #[arg(long)]
+        registry: Option<PathBuf>,
+
+        /// Path to verification report JSON
+        #[arg(long)]
+        report: PathBuf,
+
+        /// Skip on-disk source path existence verification on registry
+        #[arg(long)]
+        no_path_check: bool,
+    },
+
+    /// Diff base and head boundary registries and fail closed on any weakening/hollowing
+    Diff {
+        /// Path to base boundary registry (.toml or .json)
+        #[arg(long)]
+        base: PathBuf,
+
+        /// Path to head boundary registry (.toml or .json)
+        #[arg(long)]
+        head: PathBuf,
+
+        /// Skip on-disk source path existence verification
+        #[arg(long)]
+        no_path_check: bool,
+    },
+
+    /// Convert a legacy JSON boundary registry into canonical boundaries.toml
+    Convert {
+        /// Input JSON boundary registry
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Output TOML file path (writes atomically, refusing symlinks)
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Skip on-disk source path existence verification
+        #[arg(long)]
+        no_path_check: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// Path to a sealed contract run directory containing run.json
+    #[arg(long)]
+    pub run: PathBuf,
+
+    /// Output format override (human, table, markdown, json, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Evaluate container delegation plan and show container command preview
+    #[arg(long)]
+    pub check_container: bool,
+}
+
+// --- Wave 2–6 Stub Argument Definitions ---
+
+#[derive(Debug, Args)]
+pub struct InventoryArgs {
+    #[arg(long)]
+    pub all_profiles: bool,
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub compile_commands: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ScaffoldArgs {
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub all: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BacklogArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LintArgs {
+    #[arg(long)]
+    pub strict: bool,
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub manifest_path: Option<PathBuf>,
+    #[arg(long)]
+    pub package: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MutateArgs {
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub seed: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct BundleArgs {
+    #[command(subcommand)]
+    pub command: BundleCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BundleCommand {
+    /// Export a sealed two-phase replay bundle
+    Export {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+    /// Inspect an exported replay bundle
+    Inspect {
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    #[arg(long)]
+    pub bundle: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct CiArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long)]
+    pub head: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct GateArgs {
+    #[arg(long)]
+    pub all_profiles: bool,
+    #[arg(long)]
+    pub budget_check: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    #[command(subcommand)]
+    pub command: ExecCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExecCommand {
+    /// LLVM IR lowering correspondence
+    Ir {
+        #[arg(long)]
+        pilot: Option<String>,
+    },
+    /// x86-64 target lowering correspondence
+    X86 {
+        #[arg(long)]
+        pilot: Option<String>,
+    },
+    /// Concurrency lowering correspondence
+    Conc {
+        #[arg(long)]
+        pilot: Option<String>,
+    },
+    /// Run a named executable assurance pilot
+    Pilot {
+        #[arg(long)]
+        name: String,
+    },
+    /// Verify executable assurance models in both AnTT kernels
+    Verify {
+        #[arg(long)]
+        pilot: Option<String>,
+    },
+    /// Produce full M2 executable assurance matrix
+    Matrix {
+        #[arg(long)]
+        profile: Option<String>,
+    },
+}
