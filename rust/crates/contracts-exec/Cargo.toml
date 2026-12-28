@@ -1,0 +1,22 @@
+[package]
+name = "contracts-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust M2 executable assurance engine (LLVM IR correspondence, x86-64 ELF/decoder/refinement, concurrency/TSO/HALO lowering, 4-stage axiom-clean pilot + 10-axis invalidation, and 5-stage executable coverage matrix)"
+
+[dependencies]
+contracts-antt.workspace = true
+contracts-boundaries.workspace = true
+contracts-schema.workspace = true
+contracts-verify.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

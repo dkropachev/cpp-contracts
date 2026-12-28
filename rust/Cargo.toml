@@ -10,6 +10,7 @@ members = [
     "crates/contracts-verify",
     "crates/contracts-incremental",
     "crates/contracts-gate",
+    "crates/contracts-exec",
     "crates/contracts-cli",
     "crates/contracts-scylla",
     "cargo-contracts",
@@ -47,5 +48,6 @@ contracts-antt = { path = "crates/contracts-antt" }
 contracts-verify = { path = "crates/contracts-verify" }
 contracts-incremental = { path = "crates/contracts-incremental" }
 contracts-gate = { path = "crates/contracts-gate" }
+contracts-exec = { path = "crates/contracts-exec" }
 contracts-cli = { path = "crates/contracts-cli" }
 contracts-scylla = { path = "crates/contracts-scylla" }

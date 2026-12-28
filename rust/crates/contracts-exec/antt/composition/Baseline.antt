@@ -1,0 +1,160 @@
+from X86.Base.Address use Loc, Loc-place, Contents, Contents-write, Contents-read
+from X86.Base.Size use Size32Up
+from X86.Config.Choice use Choice
+from X86.Machine.Memory use Fence, StoreKind
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Regs.Gpr use rsp
+from X86.State.Segment use Selector-ofBits, flatCode64, flatData, ring3
+from X86.State.Control use SystemFlags-ofBits
+from X86.State.Translation use AccessKind, Privilege, Translation
+from X86User.Abi.ElfNumbers use USER_CS, USER_DS, X86_EFLAGS_IF
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Machine.UserConfig use UserConfig
+from X86.Config.Config use Vendor
+from X86.State.Regs use HiddenRegs-initial
+from X86.State.Mode use Regs-inUserMode
+from X86User.Machine.Entry use syscallContext
+from X86User.Abi.Limits use ELF_ET_DYN_BASE
+from X86User.Linux.Kernel use dispatch as linux_dispatch
+from X86User.Linux.Return use syscallReturn
+from X86User.Linux.Monad use toWord
+from X86User.Machine.KernelProg use bind as kernel_bind
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Decode.Encodable use decodeBytes
+from X86.Encode.Portable use baseline
+from X86.Insn.Instr use dispatch
+from X86User.Abi.Sysno use Sysno, decode
+from X86User.Linux.Exit use exitGroup
+from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Monad use callNumber
+from X86User.Linux.State use Scope
+from X86.Machine.Prog.Prog use ret
+from X86.State.Mode use Mode
+from X86.State.Regs use Regs, eqGpr
+from X86.State.Regs.Gpr use rax, rdi
+from X86.Syntax.Instr use Instr
+from X86.Init use ◌#◌
+from X86User.Abi.Elf use File, File-ofList, Elf, Kind, Segment, Segment-byte, Segment-contains, parse
+from X86User.Proofs.Unfold use all as x86_user_unfold
+from std.List use List, map, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use refl
+from X86User.Linux.Kernel use syscall as linux_syscall
+from X86User.Linux.State use State, KernelTask-new
+from X86User.Linux.Monad use M
+from X86User.Linux.Interface use interface
+from X86User.Machine.KernelProg use KernelProg, KernelReq, KernelExit, ThreadEnd
+from X86.State.Regs use UserRegs
+from X86.State.Regs.Gpr use rbp, r15
+from X86.Config.ChipResult use ChipResult
+from Prim.Native.Nat use zero, suc
+
+-- Generated declarations
+
+abbrev pub executable : File
+executable = File-ofList (map (ofNat 8) elf_bytes)
+
+pub parses : parse executable ≡ some expected
+unfolding x86_user_unfold
+parses = refl
+
+abbrev byte : ℕ → Byte
+byte a = Segment-byte segment_1 executable a
+
+abbrev status : ℕ
+status = source 41 % 256
+
+-- A single root thread with no other process or mapped files. The new
+-- task has no exit hooks and its seccomp filter permits every syscall.
+-- This is a hypothesis about the state at exit, not a reachability claim.
+abbrev isolated : State → State
+isolated x = record x {
+  isRoot = true; groupExit = none; threads = [ 0 ];
+  tasks = [ KernelTask-new 0 (1 # 64) (0 # 64) (0 # 64) ];
+  sharers = []; otherSpaces = []; mm = record x.mm { files = [] };
+}
+
+-- The only permitted requests are reads of the same state. A returned
+-- user context, a failure or an unmodelled call cannot finish this path.
+pub data Ends (x : State) : M UserRegs → Type 0 where
+  read_state : {k : State → M UserRegs} → Ends x (k x)
+       → Ends x (KernelProg.ask (KernelReq.getModify (λ y. y)) k)
+  finished : {last : State → ThreadEnd interface State}
+       → ((last x).status ≡ some (ExitStatus.exited (ofNat 8 status)))
+       → Ends x (KernelProg.exit (KernelExit.thread last))
+
+-- A path through the model's request tree, with the precise replies exposed.
+-- The replies do not establish page-table validity or a process schedule.
+abbrev Interaction : Type 0
+Interaction = (q : Req) × Req-Ans q
+
+pub data Trace : Prog (Unit × Regs) → List Interaction → Regs → Type 0 where
+  done : {r : Regs} → Trace (ret (tt, r)) [] r
+  step : {q : Req} {k : Req-Ans q → Prog (Unit × Regs)} {a : Req-Ans q}
+       {tail : List Interaction} {r : Regs}
+       → Trace (k a) tail r → Trace (Prog.ask q k) ((q, a) ∷ tail) r
+
+-- One representative relocation and an aligned, identity-mapped stack.
+-- Start with a null frame pointer and a stack limit below the four frames.
+abbrev initial : UserConfig → Regs → Regs
+initial h r = record r {
+  hidden = HiddenRegs-initial;
+  system = UserConfig-systemRegs (record h { la57 = false }) 0;
+  cs = flatCode64 (Selector-ofBits USER_CS) ring3;
+  ds = flatData (Selector-ofBits USER_DS) ring3;
+  ss = flatData (Selector-ofBits USER_DS) ring3;
+  systemFlags = SystemFlags-ofBits X86_EFLAGS_IF;
+  rip = ofNat 64 (ELF_ET_DYN_BASE + site_address);
+  gpr = set (set (set r.gpr rbp (0 # 64)) r15 (0x7fffffff0000 # 64)) rsp (ofNat 64 0x7fffffffe000);
+}
+
+abbrev slot : ℕ → Loc
+slot a = [ a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7 ]
+
+abbrev mapping : ℕ → AccessKind → Interaction
+mapping a kind = (Req.translate (ofNat 64 a)
+  (record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }), Translation.ok a)
+
+abbrev written : ℕ → ℕ → X86.Base.Address.Bytes
+written a v = Loc-place (slot a) (ofNat 64 v)
+
+abbrev update : Contents → ℕ → ℕ → Contents
+update m a v = Contents-write m (written a v)
+
+abbrev store : ℕ → ℕ → List Interaction
+store a v = [ mapping a AccessKind.write, (Req.store StoreKind.plain (written a v), tt) ]
+
+abbrev load : Contents → ℕ → List Interaction
+load m a = [ mapping a AccessKind.read, (Req.load (slot a), Contents-read m 64 (slot a)) ]
+
+abbrev push : ℕ → ℕ → List Interaction
+push a v = [ (Req.choice Choice.badCallPushes, false), mapping a AccessKind.write,
+           (Req.store StoreKind.plain (written a v), tt), (Req.fence Fence.discardRewritten, tt) ]
+
+abbrev pop : Contents → ℕ → List Interaction
+pop m a = [ mapping a AccessKind.read, (Req.load (slot a), Contents-read m 64 (slot a)),
+            (Req.fence Fence.discardRewritten, tt) ]
+
+abbrev div_flags : List Interaction
+div_flags = [ (Req.choice (Choice.free ChipResult.div), false) ]
+
+-- The candidate supplies the instruction boundaries. Fetch each byte
+-- from the parsed executable segment at the PC that dispatch reached.
+abbrev window : ℕ → ℕ → List Byte
+window pc zero = []
+window pc (suc n) = byte pc ∷ window (pc + 1) n
+
+abbrev Run : CpuModel → Regs → ℕ → ℕ → List Interaction → Regs → Type 0
+Run c r pc len requests out =
+    (toNat r.rip ≡ (ELF_ET_DYN_BASE + pc))
+    × (segment_1.executable ≡ true) × (segment_1.writable ≡ false)
+    × (Segment-contains segment_1 pc ≡ true)
+    × (Segment-contains segment_1 (pc + len) ≡ true)
+    × (ins : Instr)
+    × (decodeBytes (baseline Mode.long64 []) (window pc len) ≡ some ins)
+    × Trace (dispatch ins (record { cpu = c; start = r })
+              (record r { rip = ofNat 64 (toNat r.rip + len) })) requests out
