@@ -83,7 +83,11 @@ pub enum Commands {
     /// Diagnose contracts.toml, host toolchain versions, and container delegation
     Doctor(DoctorArgs),
 
-    /// Extract durable multi-profile C++/Rust function inventory (Wave 3, #294)
+    /// Run or gate the Scylla Rust driver contract suites.
+    #[cfg(target_os = "linux")]
+    Scylla(contracts_scylla::cli::Args),
+
+    /// Extract durable multi-profile C++/Rust function inventory
     Inventory(InventoryArgs),
 
     /// Scaffold sidecar contract stubs non-destructively from an inventory JSON
@@ -95,7 +99,7 @@ pub enum Commands {
     /// Lint sidecar contract syntax, hygiene, and bindings
     Lint(LintArgs),
 
-    /// Fast frontend contract & binding check without full proof dispatch (Wave 3, #294)
+    /// Fast frontend contract, hygiene, boundary, and parse check without full proof dispatch
     Check(CheckArgs),
 
     /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
@@ -226,12 +230,41 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct InventoryArgs {
-    #[arg(long)]
+    /// Inventory all declared profiles from contracts.toml
+    #[arg(long, conflicts_with = "profile")]
     pub all_profiles: bool,
+
+    /// Inventory a single named profile (unselected profiles remain explicitly unexamined)
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Explicit path to compile_commands.json (C++ projects)
+    #[arg(long = "compilation-database", alias = "compile-commands")]
+    pub compilation_database: Option<PathBuf>,
+
+    /// Write multi-profile compressed durable inventory store (chunks + manifest.json)
     #[arg(long)]
-    pub compile_commands: Option<PathBuf>,
+    pub durable: bool,
+
+    /// Number of parallel worker threads for TU extraction (0 = auto)
+    #[arg(long, default_value_t = 0)]
+    pub jobs: usize,
+
+    /// Explicit path to pinned libclang.so (overrides LIBCLANG_LIBRARY)
+    #[arg(long)]
+    pub libclang: Option<PathBuf>,
+
+    /// Explicit path to pinned cpp-contracts-rustc-driver binary (Rust projects)
+    #[arg(long)]
+    pub driver: Option<PathBuf>,
+
+    /// Expected SHA-256 hex digest of pinned rustc_driver binary
+    #[arg(long)]
+    pub driver_sha256: Option<String>,
+
+    /// Output format override (human, json)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]
@@ -295,10 +328,36 @@ pub struct LintArgs {
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
+    /// Optional source files, sidecar files, or directories to check
+    pub paths: Vec<PathBuf>,
+
+    /// Check only files changed since git ref (e.g. `origin/main` or `HEAD~1`)
+    #[arg(long)]
+    pub changed_since: Option<String>,
+
+    /// Profile identifier to use for optional live libclang parse verification
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Enable strict hygiene checks (extended boilerplate denylist, boundary markers, warnings as errors)
     #[arg(long)]
-    pub target: Option<String>,
+    pub strict_hygiene: bool,
+
+    /// Fail with exit 1 if any target has `//@ status pending`
+    #[arg(long)]
+    pub fail_on_pending: bool,
+
+    /// Optional explicit compilation database for live libclang parse checks
+    #[arg(long = "compilation-database", alias = "compile-commands")]
+    pub compilation_database: Option<PathBuf>,
+
+    /// Explicit path to libclang.so for live parse checks
+    #[arg(long)]
+    pub libclang: Option<PathBuf>,
+
+    /// Output format override (human, json, markdown, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]

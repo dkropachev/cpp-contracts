@@ -4,9 +4,12 @@ members = [
     "crates/contracts-schema",
     "crates/contracts-boundaries",
     "crates/contracts-sidecar",
+    "crates/contracts-frontend-rust",
+    "crates/contracts-frontend-cpp",
     "crates/contracts-antt",
     "crates/contracts-verify",
     "crates/contracts-cli",
+    "crates/contracts-scylla",
     "cargo-contracts",
     "contracts-macros",
 ]
@@ -22,6 +25,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 hex = "0.4"
 libc = "0.2"
 rayon = "1"
@@ -35,6 +39,9 @@ toml = "1"
 contracts-schema = { path = "crates/contracts-schema" }
 contracts-boundaries = { path = "crates/contracts-boundaries" }
 contracts-sidecar = { path = "crates/contracts-sidecar" }
+contracts-frontend-rust = { path = "crates/contracts-frontend-rust" }
+contracts-frontend-cpp = { path = "crates/contracts-frontend-cpp" }
 contracts-antt = { path = "crates/contracts-antt" }
 contracts-verify = { path = "crates/contracts-verify" }
 contracts-cli = { path = "crates/contracts-cli" }
+contracts-scylla = { path = "crates/contracts-scylla" }

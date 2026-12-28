@@ -1,6 +1,6 @@
 # Native Rust `contracts` CLI User Flows
 
-The `contracts` binary (and `cargo contracts`, linked directly to `contracts-cli` with zero Python dependency) provides a single uniform CLI for both C++ and Rust contract verification.
+The `contracts` binary and `cargo contracts` share the Rust CLI for C++ and Rust verification. The [Scylla driver jobs](rust-scylla.md) use native job selection and receipt validation. Their proof-generation stages still use the pinned verifier’s Python engines.
 
 ## Exit Codes
 
@@ -117,13 +117,50 @@ Fail-closed guarantees enforced by `contracts-sidecar`:
 - Rejects symlinked directories, symlinked sidecars, symlinked adjacent sources, and orphan sidecars lacking an adjacent regular source file (exit `2`).
 - Never modifies upstream `.hh`/`.cc` files during scaffolding.
 
-### 6. Planned Commands Across Epic `#291` Waves 3–6
+### 6. Native C++ & Rust Frontend Inventory & Fast Developer Check (Wave 3, `#294`)
+
+#### Multi-Profile Inventory (`contracts inventory`)
+
+Extract durable, cryptographically sealed C++ (`libclang.so` parallel `rayon` extraction) or Rust (`cpp-contracts-rustc-driver` + `#185` Cargo feature partitioning) inventories:
+
+```bash
+# C++ multi-profile durable inventory (writes sealed run.json, compressed per-TU chunks,
+# inventory.json, and scaffold-compatible initial-backlog.json)
+contracts inventory --all-profiles --durable --jobs 4 --format json
+
+# Single-profile inventory (explicitly reports unselected profiles as `unexamined`
+# and any unincluded in-scope headers under `unobserved_source_files`)
+contracts inventory --profile c++23-dev --compilation-database build/dev/compile_commands.json
+
+# Rust crate inventory (enumerates #185 feature space/partition and optionally invokes pinned rustc_driver)
+cargo contracts inventory --profile dev --format json
+```
+
+Verification integrity enforced by `contracts inventory`:
+- Unselected profiles remain explicitly `unexamined`; unincluded in-scope source/header files are explicitly reported in `unobserved_source_files`.
+- Clang error/fatal diagnostics fail closed (`status=unsupported`) and expose zero partial functions.
+- Multi-profile durable stores (`CombinedDurableInventory`) verify SHA-256 on every gzip-compressed TU chunk and support `#229` disjoint profile-scoped variants.
+- Sealed `AnnotationSession` (`bootstrap`, `check`, `seal`, `validate_session_receipt`) requires `0` diagnostics, `0` unobserved files, and `0` unexamined profiles, rejecting any mid-run source/sidecar/inventory mutation.
+- Extraction and feature partitioning NEVER forge proof verdicts (`proof_status=unproved`).
+
+#### Developer Fast Path (`contracts check`)
+
+Run fast frontend verification combining `contracts-sidecar` parsing + hygiene linting, transitive `#include` closure, `contracts-boundaries` validation, and (when a compilation database + `libclang.so` are available) live `libclang` parse checks:
+
+```bash
+# Check changed files since origin/main with strict hygiene & SARIF output
+contracts check --changed-since origin/main --strict-hygiene --fail-on-pending --format sarif
+
+# Check explicit paths with human compiler-style diagnostics
+contracts check include/seastar/core/gate.hh --strict-hygiene --format human
+```
+
+### 7. Planned Commands Across Epic `#291` Waves 4–6
 
 Planned commands for subsequent waves are wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
 
 | Command | Wave | Tracking Issue |
 | --- | --- | --- |
-| `inventory`, `check` | Wave 3 | `dkropachev/cpp-contracts#294` |
 | `verify`, `mutate` | Wave 4 | `dkropachev/cpp-contracts#295` |
 | `bundle`, `replay`, `ci`, `gate` | Wave 5 | `dkropachev/cpp-contracts#296` |
 | `exec` (`ir`, `x86`, `conc`, `pilot`, `verify`, `matrix`) | Wave 6 | `dkropachev/cpp-contracts#297` |

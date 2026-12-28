@@ -2,10 +2,12 @@
 //! and the `cargo-contracts` Cargo subcommand (zero Python dependency).
 
 pub mod boundaries_cmd;
+pub mod check_cmd;
 pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
 pub mod init;
+pub mod inventory_cmd;
 pub mod mutate_cmd;
 pub mod report_cmd;
 pub mod sidecar_cmd;
@@ -116,17 +118,38 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             report_cmd::run(cli, args, fmt, out, err)
         }
         Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
+        #[cfg(target_os = "linux")]
+        Commands::Scylla(args) => {
+            if cli.config.is_some() || cli.output.is_some() || cli.container == container::ContainerMode::Always {
+                let _ = writeln!(err, "Scylla jobs use contracts.toml and build/ under --root. Start proof jobs inside the pinned image.");
+                return ExitCode::ToolOrIntegrityError;
+            }
+            let result = resolve_root(cli)
+                .and_then(|root| contracts_scylla::cli::execute(&root, args, out));
+            match result {
+                Ok(true) => ExitCode::Pass,
+                Ok(false) => ExitCode::GateFailed,
+                Err(message) => {
+                    let _ = writeln!(err, "{message}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
 
         // Wave 2 live sidecar commands (#293)
         Commands::Scaffold(args) => sidecar_cmd::run_scaffold(cli, args, out, err),
         Commands::Backlog(args) => sidecar_cmd::run_backlog(cli, args, out, err),
         Commands::Lint(args) => sidecar_cmd::run_lint(cli, args, out, err),
 
-        // Wave 3–6 planned command stubs
-        Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
-        Commands::Check(_) => stub_command("check", 3, 294, err),
+        // Wave 3 live frontend commands (#294)
+        Commands::Inventory(args) => inventory_cmd::run(cli, args, out, err),
+        Commands::Check(args) => check_cmd::run(cli, args, out, err),
+
+        // Wave 4 live verification & mutation commands (#295)
         Commands::Verify(args) => verify_cmd::run(cli, args, out, err),
         Commands::Mutate(args) => mutate_cmd::run(cli, args, out, err),
+
+        // Wave 5–6 planned command stubs
         Commands::Bundle(_) => stub_command("bundle", 5, 296, err),
         Commands::Replay(_) => stub_command("replay", 5, 296, err),
         Commands::Ci(_) => stub_command("ci", 5, 296, err),
