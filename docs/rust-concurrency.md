@@ -2,7 +2,7 @@
 
 The [fixture](../tests/fixtures/concurrency/src/lib.rs) implements one bit,
 its protected slot and two publication locations. The compiler selects its
-operations. The [adapter](../cpp_contracts/rust_frontend/concurrent.py)
+operations. The native Rust adapter in `contracts-frontend-rust`
 interprets their MIR effects. Its output is a finite concrete system and a
 separately defined abstract ownership protocol for the
 [trace transfer checker](rust-async-refinement.md).
@@ -60,7 +60,7 @@ This fixture compares the supplied generation explicitly.
   With either fence weakened, two misses and a skipped lock are permitted
   absent further synchronization.
 
-[Memory.antt](../cpp_contracts/verification/Memory.antt) checks the bit
+[Memory.antt](../rust/crates/contracts-antt/antt/verification/Memory.antt) checks the bit
 projection for an arbitrary sequence of other-bit operations, the two fence
 orders, and both lock orders. It also constructs both weak-fence witnesses.
 These theorems are conditional on the stated Rust and library semantics.
@@ -102,7 +102,7 @@ progress, executable preservation or whole-program conclusion follows.
 Run these from the repository root.
 
 ```sh
-python3 -m unittest tests.test_rust_concurrent -v
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify
 cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
 cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
 ```

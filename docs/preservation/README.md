@@ -91,7 +91,7 @@ each top-level observation when computing two fingerprints. The aggregate
 Both use the reported format value. Regenerate reports from older versions.
 `input-ast.json` and generated projects still contain all inline buffer bytes.
 
-`cpp_contracts.preservation.operand.assess_scalar_operand` joins a fresh scalar
+The scalar operand preservation engine in `contracts-verify` joins a fresh scalar
 source assessment to an existing literal AnTT operand. Alongside the four source
 input paths, output directory and concrete `AnTTTools`, it requires
 `operand_directory` (actual `Lib.antt` and `Scalar.antt`), `operand_namespace`,
@@ -387,8 +387,8 @@ bases, virtual dispatch and temporaries still propagate as unsupported.
 
 ## Selected exceptional full-MIR regression
 
-The finite `preservation-exceptional` proof selection runs only
-`test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir`.
+The finite `preservation-exceptional` proof selection (`xtask ci proof --proof-selection preservation-exceptional`)
+runs the native exceptional full-MIR preservation check (`contracts verify --suite preservation`).
 It uses the ordinary lifetime fixture and the installed
 `LiteralStateSourceStrategy` with the shared `verify(..., checked_targets=...)`
 API. The selected function is the original `exceptional(unsigned)` body, including

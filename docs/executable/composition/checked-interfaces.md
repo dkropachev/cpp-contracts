@@ -1,25 +1,7 @@
-The public checked-interface consumer reads the original selected source, Program,
-Object and ABI evidence together with the separate eight-root interface check:
-
-```python
-from cpp_contracts.executable.composition.checked_interfaces import (
-    assess_checked_interface_composition,
-    revalidate_checked_interface_composition,
-)
-
-report = assess_checked_interface_composition(
-    directory=output,
-    bridge_plan=actual_bridge_plan,
-    bridge_run=actual_bridge_run,
-    **same_arguments_as_prepare_interface_composition,
-)
-current = revalidate_checked_interface_composition(
-    saved_json_report,
-    bridge_plan=actual_bridge_plan,
-    bridge_run=actual_bridge_run,
-    **same_arguments_as_prepare_interface_composition,
-)
-```
+The checked-interface consumer in `contracts-exec` reads the original selected
+source, Program, Object, and ABI evidence together with the separate eight-root
+interface check and revalidates saved JSON reports fail-closed via
+`contracts exec verify --receipt <PATH> --json`.
 
 Neither call runs a checker, compiler, linker, container or executable. The
 consumer checks the complete BOTH invocation, ordered 59-directory input set,

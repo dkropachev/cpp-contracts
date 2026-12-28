@@ -59,13 +59,12 @@ algebra that skips every cleanup is rejected. These are generic operational
 lemmas, not source-frame or progress theorems; no invalid native lifecycle is
 executed.
 
-Run `tests/test_async_endpoints.py` in the accepted image for four actual
-source tests and five transport tests. It retains the native JSON, raw query,
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-cpp -p contracts-verify`
+in the accepted image for the native source/transport tests and generic algebra/cleanup
+mutation checks. It retains the native JSON, raw query,
 exact receipts, typed prefixes and canonical joins. Rehashed substitutions of
-source, dependencies, backend and consumer identity are rejected. Run
-`tests/test_async_frame_code.py` for the actual generic algebra and cleanup
-mutation checks. Missing installed tools cause explicit skips, not proof
-receipts. Every checker invocation remains bounded at120seconds.
+source, dependencies, backend and consumer identity are rejected. Every checker
+invocation remains bounded at 120 seconds.
 
 Full source-frame correspondence requires the actual out-of-root standard
 library callees and their typed record/return-object semantics to enter the
@@ -241,19 +240,9 @@ initial/final sidecar transport is being coordinated with the verification owner
 this interface has not yet established a high-level source-frame assessment,
 frame execution theorem, independent MIR relation or progress result.
 
-An explicit standalone capture uses the same sink for both stages:
-
-```python
-from cpp_contracts.asynchronous.evidence import FrameEvidence
-from cpp_contracts.asynchronous.language import frame_extension
-
-evidence = FrameEvidence()
-extension = frame_extension(evidence=evidence)
-evidence.begin_stage("initial")
-ir = extract_ir(*source_inputs, extension=extension, **profile_options)
-packet = evidence.snapshot()  # Save this complete packet before validation.
-evidence.validate(packet, ir, stage="initial")
-```
+An explicit standalone capture uses the same `FrameEvidence` sink across
+`initial` and `final` stages in `contracts-frontend-cpp` / `contracts-verify`,
+validating the immutable snapshot against the extracted IR at each stage.
 
 For a second direct extraction, call `begin_stage("final")` on the same sink and use
 that same installed descriptor. The initial snapshot is immutable caller-owned

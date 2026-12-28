@@ -2,7 +2,7 @@
 
 This document describes the reusable Linux x86-64 LLVM-IR-to-ELF-object-code
 verification layer in
-[`cpp_contracts/executable/target_x86_64/`](../../cpp_contracts/executable/target_x86_64/).
+`contracts-exec` (`rust/crates/contracts-exec`, invoked via `contracts exec x86`).
 It connects verified LLVM IR ([`#201`](./llvm-ir.md)) to authentic Linux x86-64
 ELF64 relocatable object files (`.o`) produced by both `clang++ -std=c++23`
 (C++/Seastar) and `rustc` (Rust) across `dev` (`-O0`) and `release` (`-O2`)
@@ -70,7 +70,7 @@ tampered or cross-function/cross-profile replayed dual-kernel receipt.
 
 ## Reuse of `#16` (`codegen/`) and Rust-toolchain-specific gaps
 
-[`cpp_contracts/executable/codegen/`](../../cpp_contracts/executable/codegen/)
+The `codegen` layer in `contracts-exec` (`rust/crates/contracts-exec/antt/codegen/`)
 (`#16`) provides ELF64 parsing (`reify_elf`), W^X/NX checks, and Rattle x86-64
 static-PIE verification for closed-program binaries. `#203` explicitly bridges
 to `#16` via `bridge_codegen_static_pie(...)` while addressing the structural
@@ -163,10 +163,10 @@ Run the test suite both on host (invoking pinned `podman` `7702c5d1fda9`) and
 directly inside the pinned container:
 
 ```bash
-# Host execution
-python3 -m unittest tests/test_target_x86_64.py -v
+# Run M2 x86-64 refinement via native Rust CLI
+contracts exec x86 --lang cpp --profile release --function scalar_convert_add --json
+contracts exec x86 --lang rust --profile release --function scalar_convert_add --json
 
-# Direct execution inside pinned Clang 22.1.8 + rustc + AnTT container
-podman run --rm --userns=keep-id -v "$(pwd):$(pwd):rw" -w "$(pwd)" \
-  7702c5d1fda9 python3 -m unittest tests/test_target_x86_64.py -v
+# Run native Rust regression tests
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```

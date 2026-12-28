@@ -6,33 +6,14 @@ The selected MIR call/link composition has checked roots; the emitted-object
 ABI relation remains conditional. Reports remain `unproved` or `unsupported`.
 Issue 17 acceptance and an executable guarantee remain open.
 
-The public API is:
+The native Rust composition layer lives in `contracts-exec`
+(`rust/crates/contracts-exec`, models under
+`rust/crates/contracts-exec/antt/composition/`) and is invoked via
+`contracts exec pilot` / `contracts exec verify`:
 
-```python
-from cpp_contracts.executable.composition import (
-    LinkInput, capture_composition, revalidate,
-)
-
-report = capture_composition(
-    backend_assessment=backend_report_path,
-    rattle_root=pinned_checkout,
-    ordered_link_inputs=[
-        LinkInput(program_object, "rattle-object"),
-        LinkInput(runtime_object, "rattle-runtime"),
-    ],
-    abi_configuration={
-        "route": "closed-generated-rattle-x86_64-linux",
-        "target": "x86_64-linux",
-        "calling_convention": "rattle-internal",
-        "word_bits": 64,
-        "endianness": "little",
-        "processor": "x86-64-v3",
-    },
-    external_models={},
-    executable=generated_executable,
-    requested_boundaries=["allocation", "system-calls"],
-    directory=fresh_output_directory,
-)
+```sh
+contracts exec pilot --name <NAME> --profile c++23-dev --json
+contracts exec verify --receipt build/pilot-receipt.json --json
 ```
 
 The backend assessment is retained as an opaque input. Its JSON `outcome`
@@ -108,8 +89,8 @@ separate integration before this restriction can change. Allocation and system
 calls need the actual runtime/model composition; listing their names cannot
 prove them. Missing internal implementations cannot be external assumptions.
 
-[assumptions.json](../../../cpp_contracts/executable/composition/assumptions.json)
-summarizes the upstream trust, environment, resource and progress conditions.
+The upstream trust, environment, resource and progress conditions are recorded
+in `contracts-exec` (and repository `contracts/boundaries.toml`).
 The complete retained `refinement/DETAILS.md` remains the authoritative scope;
 the summary is not an additional checked theorem. In particular, the backend
 allows stack/table overflow, does not bound time, and models system-call
@@ -118,11 +99,10 @@ system-call responses and source-level progress need their own premises.
 
 ## Validation and remaining delivery
 
-`python3 -m unittest discover -s tests -p test_composition.py -v` checks input
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec` checks input
 freshness and refusal of unsupported claims, including changed model/runtime,
 link order, ABI, external models, backend inputs and executable bytes. Its
-synthetic input records and ELF envelopes are test stimuli. One test reads the
-actual Python ELF without executing it. These tests are not semantic proofs.
+synthetic input records and ELF envelopes are test stimuli. These tests are not semantic proofs.
 
 The separate Rattle call fixture at `tests/fixtures/composition` remains
 unexamined. The selected dev fixture has an actual positive verdict and a
@@ -179,7 +159,7 @@ observation is not a compiler or ABI theorem.
 `prepare_selected_composition` derives ordered MIR/proof inputs from the
 actual selected verdict action, checks the selected source headers, and binds
 the actual printed `IsVerified` context: main ID, quoted crates and limits.
-It prepares [model/Lib.antt](../../../cpp_contracts/executable/composition/model/Lib.antt)
+It prepares [Lib.antt](../../../rust/crates/contracts-exec/antt/composition/Lib.antt)
 against the pinned upstream ABI definitions. All eleven obligations have now checked with both kernels and `axioms: none`.
 The full producer closure contains 53 kernel inputs (120 actions, 2731 edges).
 Both phases completed without limited tasks. The whole command exited 1 on
@@ -404,7 +384,7 @@ seven library theorems, leaf and bridge typing files, main theorem, verdict,
 ELF and MIR replay. Neither the verdict nor the baseline ELF runs.
 
 Both kernels recheck all 23 producer caches using constructive `seplogic`
-isolation (`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`).
+isolation (`contracts_antt::constructive`).
 Upstream `checked_linux_logic` bundles all of `seplogic`, including three
 separation-logic modules that declare unused classical lemmas
 (`Ra/IProd.antt` `Prim.Axiom.ac` in `le_iff`/`LocalUpd-pointwise`,

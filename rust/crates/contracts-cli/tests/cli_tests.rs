@@ -39,6 +39,7 @@ fn cli_help_exposes_complete_command_tree() {
         "boundaries",
         "report",
         "doctor",
+        "seastar",
         "inventory",
         "scaffold",
         "backlog",
@@ -54,6 +55,20 @@ fn cli_help_exposes_complete_command_tree() {
     ] {
         assert!(stdout.contains(cmd), "help missing command `{cmd}`:\n{stdout}");
     }
+    // Verify `contracts seastar verify-assets` succeeds natively without Python
+    let (scode, sout, serr) = run_args(&[
+        "contracts",
+        "--container",
+        "never",
+        "seastar",
+        "verify-assets",
+        "--json",
+    ]);
+    assert_eq!(scode, ExitCode::Pass, "seastar verify-assets err={serr}");
+    let sv: Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sv["status"], "passed");
+    assert_eq!(sv["antt_count"], 28);
+    assert_eq!(sv["constructive_audit_passed"], true);
 }
 
 #[test]

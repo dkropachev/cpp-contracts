@@ -71,26 +71,14 @@ values. A monomorphized instance uses the emitting Cargo unit and a digest of
 its retained symbol, since multiple crates can emit the same symbol.
 `DependencyGraph.closure` follows cycles to a fixed point.
 
-```python
-import json
-from cpp_contracts.rust_frontend.coverage import DependencyGraph, validate_coverage
-
-with open("build/first/coverage.json") as stream:
-    report = json.load(stream)
-validate_coverage(report)
-for profile in report["profiles"]:
-    graph = DependencyGraph(profile)
-    for root in sorted(graph.roots):
-        if root not in profile["definitions"]:
-            print("re-export boundary", root, graph.boundaries[root])
-            continue
-        row = profile["definitions"][root]
-        if row["kind"] not in ("Fn", "AssocFn"):
-            continue
-        reached = graph.closure([root])
-        pending = sum(len(graph.boundaries.get(k, ())) for k in reached)
-        print(profile["id"], row["name"], root, len(reached), pending)
+```sh
+cargo contracts inventory --all-profiles --format json --output build/first
+cargo contracts report --run build/first --format table
 ```
+
+Each profile in `build/first/coverage.json` stores the dependency graph once
+(implemented in `contracts-frontend-rust`), allowing callers to inspect public
+roots, reachable definitions, and open boundary counts per profile.
 
 The root set conservatively includes every compiler-visible operation,
 including trait methods, constructors and bodies reachable through opaque
@@ -165,7 +153,7 @@ The second clean extraction including comparison took 27.36 seconds with
 peak RSS 783,032 KiB. Both coverage files were byte-identical. Times and
 memory describe these local runs. The verifier runs only during the build.
 
-Run `python3 -m unittest tests.test_rust_coverage` for the generated impl,
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla` for the generated impl,
 same-named methods, optional helper, external library, async and dispatch
 cases. The tests also remove a reachable edge, omit a compiler invocation,
 alter a selection and inject a false whole-driver verdict.
@@ -177,7 +165,7 @@ the dependency edges. A null value leaves the operation outside this
 fragment. In particular, a unit constructor can be visible as a declaration
 without a callable MIR body. The inventory alone gives no proof credit.
 
-`cpp_contracts.verification.structured.verify_structured` consumes one
+The structured transfer checker in `contracts-verify` consumes one
 compiler profile and a map from qualified definition names to transfer
 laws. It selects every callable tuple constructor, including private ones.
 It also requires exactly one definition per named law. The fragment covers
@@ -203,14 +191,14 @@ the following operations.
 The checker writes `spec.json`, an AnTT project, a report and independent
 new and proved kernel logs. Each `structured.transfer_*` theorem binds the
 profile, compiler invocation digest, definition identity, law and transfer.
-The certificate contains every selected theorem. Python checks the typed
+The certificate contains every selected theorem. The verifier checks the typed
 translation. The kernels check the resulting equations over abstract value
 identities. Source attribution requires an authentic compiler profile and
 independent clean compiler replay by the caller. The results assume valid
 Rust inputs and live borrows. They do not establish borrow validity, emitted
 instance correspondence or whole-program verification.
 
-Run `python3 -m unittest tests.test_rust_structured` with the pinned
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify` with the pinned
 compiler and proof tools. The tests include changed constant operands,
 an error returned as success and a false move equation.
 
@@ -226,18 +214,8 @@ order. A missing end marker means the path stops before an operation we
 cannot interpret.
 
 After clean inventory replay, select definition IDs separately for each
-profile. For example, to check a selection of ordinary synchronous functions
-in a project with the pinned proof tools, use the following Python calls.
-
-```python
-from cpp_contracts.verification.loans import verify_loans
-from cpp_contracts.verification.transfer import certificate_digest
-
-keys = [key for key, row in profile["definitions"].items()
-        if row["name"] in selected_names]
-report = verify_loans(profile, keys, lock, folder, tools)
-digest = certificate_digest(folder, report, "loans")
-```
+profile and verify via `cargo contracts verify --suite verification --json`
+(implemented in `contracts-verify` with `Loans.antt`).
 
 `spec.json` records the definition digest, checked accesses, stopping point
 and result origin when available. A selected body without a checked projection
@@ -268,21 +246,21 @@ matching nominal input and output. Join marker obligations by compiler unit
 and nominal ADT separately from the callable graph. Types with type or const
 substitutions need stronger evidence.
 
-Run `python3 -m unittest tests.test_rust_loans -v` in the pinned proof image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify` in the pinned proof image.
 The tests include nested field writes, disjoint mutable reborrows, a borrowed
 buffer and a rejected out-of-bounds kernel obligation.
 
 ## Macro providers and public names
 
-`cpp_contracts.verification.origins.verify_origins` checks one profile at
-a time. Pass a dictionary from each namespace-qualified public name to
+Origin verification in `contracts-frontend-rust` / `contracts-verify` checks one profile at
+a time. Pass a mapping from each namespace-qualified public name to
 the expected pair of defining path and kind. For example, the type and
-the constructor of `pub use model::Row as Entry` can require two promises.
+the constructor of `pub use model::Row as Entry` can require two promises:
 
-```python
-aliases = {
-    "TypeNS:api::Entry": ("api::model::Row", "Struct"),
-    "ValueNS:api::Entry": ("api::model::Row", "Ctor(Struct, Fn)"),
+```json
+{
+  "TypeNS:api::Entry": ["api::model::Row", "Struct"],
+  "ValueNS:api::Entry": ["api::model::Row", "Ctor(Struct, Fn)"]
 }
 ```
 
@@ -312,7 +290,7 @@ other generated behavior, the generator on arbitrary inputs, external
 providers and emitted machine code unproved. A span without an expansion
 context cannot identify a macro used only inside a function expression.
 
-Run `python3 -m unittest tests.test_rust_origins` with the proof tools for
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` with the proof tools for
 compiled provider substitutions, alias retargeting and proof controls.
 
 ## External function calls
@@ -363,7 +341,7 @@ leaves validity of the live arguments, provider implementation, other
 calls and binary correspondence open. Compare against an independent
 clean compiler capture before reusing evidence.
 
-Run `python3 -m unittest tests.test_rust_external` to exercise a
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify` to exercise a
 same-name replacement, separate address taking, transitive omissions,
 changed effects and an altered kernel equation.
 
@@ -377,7 +355,7 @@ the dependency graph combines equal uses. The optional capture includes
 the promoted and lowered frame graphs, the compiler's drop dispatch and
 the instance MIR for each emitted drop shim.
 
-Use `cpp_contracts.verification.cleanup.verify_cleanup(profile, lock, output, tools)`
+Run cleanup verification in `contracts-verify` (`Cleanup.antt`)
 with a fresh directory per profile. Retain the compiler inventory and
 validate it against an independent clean build. Both kernels check the
 certificate in each directory. Each application of a shared reduction
@@ -392,7 +370,7 @@ links to the profile, invocation digest and actual blocks in `spec.json`.
   saved variant. Rank every ordinary and panic successor, including both
   arms of any drop flag. Completed and poisoned states must return directly.
   This weaker routing law stays separate from exact resource accounting.
-* The [frame interpreter](../cpp_contracts/rust_frontend/frame.py)
+* The frame interpreter in `contracts-frontend-rust`
   checks saved values, temporary loans, move origins, drop flags and
   reachable poll, return and poison transitions. Replay every cancellation
   dispatch, including the unresumed state. Every recorded loan needs a

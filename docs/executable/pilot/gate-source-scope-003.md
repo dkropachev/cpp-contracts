@@ -43,7 +43,7 @@ producer wall time. Each of the 24 mandatory native subprocesses returned 0
 within its unchanged 120-second bound (maximum observed 2.686 seconds); all 56
 identity probes returned 0 within 15 seconds. No supplemental JSON capture was
 reached, and its 60-second default was unchanged. Transaction durations include
-CAPI/Python work; they are not individual native subprocess durations.
+CAPI/driver work; they are not individual native subprocess durations.
 
 The audit verified all 111 protected host file hashes. The preserved observer
 checked all 550 parsed dependencies plus 14 image compiler/runtime files before

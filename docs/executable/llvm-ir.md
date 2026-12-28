@@ -1,7 +1,7 @@
 # LLVM IR correspondence for verified Rust and C++ functions (#201)
 
 This document describes the reusable M2 LLVM IR correspondence layer in
-[`cpp_contracts/executable/llvm_ir/`](../../cpp_contracts/executable/llvm_ir/).
+`contracts-exec` (`rust/crates/contracts-exec`, invoked via `contracts exec ir`).
 It establishes a checked, fail-closed refinement relation between verified
 source/MIR semantics—serving both lowered Rust MIR (#197) and C++/Seastar
 verified functions (#15, #187)—and authentic textual LLVM IR (`.ll`) emitted by
@@ -53,8 +53,8 @@ lacking `dual_kernel_replay == "proved"`, `kernel_mode == "both"`, and
 | --- | --- |
 | `datalayout.py` | Parses LLVM `target datalayout` (endianness, mangling, address-space pointer sizes/alignments, integer/float/aggregate/stack alignments), resolves named/packed/standard structs, computes exact byte sizes/ABI alignments/field offsets, and computes typed constant & symbolic GEP byte offsets (preserving index width & signedness) so `-O0` struct GEPs and `-O2`/`-O3` byte GEPs resolve identically. |
 | `parser.py` | Parses real textual LLVM IR (`.ll`) from Clang 22.1.8 and `rustc` 1.99, preserving signatures, variadic markers (`...`), calling conventions, parameter/return attributes (`align`, `noundef`, `nopoison`, `nonnull`, `noalias`, `dereferenceable`, `dereferenceable_or_null`, `readonly`, `writable`, `captures`, `range`, `dead_on_return`, `dead_on_unwind`, `initializes`), instruction flags (`nuw`, `nsw`, `exact`, `inbounds`, `nusw`, `disjoint`, `samesign`, `nneg`, `volatile`, `atomic`), metadata (`!dbg`, `!tbaa`, `!noundef`, `!range`, `!nonnull`, `!align`, `!dereferenceable`, `!alias.scope`, `!noalias`), balanced-paren call arguments & operand bundles, `module asm`, globals/aliases, debug inlining (`!DISubprogram` / `!DILocation(inlinedAt: ...)`), and split fragments (`.cold`, `.part.*`, `.llvm.*`). Unrecognized instructions and unmodeled types are retained fail-closed. |
-| `symbolic.py` | Path-complete symbolic CFG explorer over the acyclic LLVM IR subset: rejects loops/cyclic control flow as `unsupported`, explores every reachable branch to `ret`/`unreachable`/panic helpers, simplifies `-O0` stack allocas and `-O2`/`-O3` SSA into canonical `SymExpr` trees, proves Rust `-O0` debug panic guards unreachable on admitted paths, lowers `cpp_contracts.shared.schema` v1 bodies, and serializes IR-bound `SExpr`/`CmpPred` terms for AnTT. |
-| `source_spec.py` | Unified cross-language specification (`BuildProfile`, `StructLayoutSpec`, `DiscriminantSpec`, `ParameterContract`, `ArithmeticRule`, `GepRule`, `SourceFunctionSpec`) plus `spec_from_shared_unit(...)` adapting validated `cpp_contracts.shared.schema` v1 units (both `cpp` and `rust`) and canonical M2 validation specs. |
+| `symbolic` | Path-complete symbolic CFG explorer over the acyclic LLVM IR subset: rejects loops/cyclic control flow as `unsupported`, explores every reachable branch to `ret`/`unreachable`/panic helpers, simplifies `-O0` stack allocas and `-O2`/`-O3` SSA into canonical `SymExpr` trees, proves Rust `-O0` debug panic guards unreachable on admitted paths, lowers shared schema v1 bodies, and serializes IR-bound `SExpr`/`CmpPred` terms for AnTT. |
+| `source_spec` | Unified cross-language specification (`BuildProfile`, `StructLayoutSpec`, `DiscriminantSpec`, `ParameterContract`, `ArithmeticRule`, `GepRule`, `SourceFunctionSpec`) adapting validated shared schema v1 units (both `cpp` and `rust`) and canonical M2 validation specs. |
 | `correspondence.py` | Checked refinement relation (`check_correspondence`), full static UB/attribute/metadata/provenance/alignment audit across all blocks (including untaken branches), path-complete symbolic CFG verification, extraction receipt compiler/flag verification, and strict allowlist + cryptographic-binding `validate_preservation_evidence`. |
 | `LlvmCorrespondence.antt` | Formal AnTT theory defining power-of-two `align_ok`, role-bound `field_offset_ok`, `ptr_width_ok`, `no_uwrap_add`, `inbounds_byte_ok`, IR-bound `SExpr`/`eval_sexpr`, predicate-parameterized `llvm_slice_from_ir` and 6-field `BufResult` `llvm_buf_from_ir`, and universal refinement & poison-discharge theorems. |
 | `proof.py` | Generates concrete per-function AnTT projects directly bound to actual extracted LLVM IR semantics (every observed alignment, role-bound struct offsets, extracted `SExpr`/`CmpPred`/increment op, forbidden-flag bits), replays via `antt check src` + `antt-core --kernel both` in a fresh private cache, and cryptographically binds `DualKernelReceipt` to `(function_name, spec_fingerprint, llvm_ir_sha256, correspondence_fingerprint)`. |
@@ -112,10 +112,10 @@ Rust (`rustc`), across `dev` (`-O0`), `release` (`-O2`), and `release-o3`
 Run the full test suite (host invoking the pinned toolchain container, or directly inside the pinned toolchain container):
 
 ```bash
-# Host execution (auto-uses pinned podman toolchain image 7702c5d1fda9)
-python3 -m unittest tests/test_llvm_ir_correspondence.py -v
+# Run M2 LLVM IR correspondence via native Rust CLI
+contracts exec ir --lang cpp --profile dev --function scalar_convert_add --json
+contracts exec ir --lang rust --profile release --function scalar_convert_add --json
 
-# Direct execution inside the pinned Clang 22.1.8 + rustc + AnTT container
-podman run --rm --userns=keep-id -v "$(pwd):$(pwd):rw" -w "$(pwd)" \
-  7702c5d1fda9 python3 -m unittest tests/test_llvm_ir_correspondence.py -v
+# Run native Rust regression tests
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```

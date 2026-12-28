@@ -6,26 +6,26 @@ reports and CLI paths cannot register or load arbitrary strategies. The shared
 verifier owns fresh source capture, canonical contract joins, all proof-tool
 invocations, receipts, input freshness and outcome classification.
 
-A strategy supplies these fields and methods:
+A strategy supplies these fields and operations (implemented in Rust in `contracts-verify`):
 
-```python
+```text
 protocol_version = 1
 semantics = "explicit.versioned.ir-dialect"
 schema_version = 1
-extension = None  # or the explicit opt-in descriptor from cpp_contracts.ir
+extension = None  # or an explicit opt-in descriptor in contracts-frontend-cpp
 external_assumptions = ()
 
-identity() -> dict  # actual installed code/model/configuration hashes plus fingerprint
+identity() -> IdentityRecord  # actual installed code/model/configuration hashes plus fingerprint
 
 generate(ir_report, profile_id, function_id, contract, contracts_report,
          directory, rattle_root, antt_root) -> GeneratedProject
 ```
 
-`source_inputs(..., extension=...)` forwards the descriptor only to IR extraction,
+`source_inputs` forwards the descriptor only to IR extraction,
 not to inventory. It compares the result with the exact public
-`cpp_contracts.ir.current_implementation(extension=...)` identity, which includes
+implementation identity in `contracts-frontend-cpp`, which includes
 both core and extension implementations. The selected strategy's schema and
-semantics must match that extracted report. The core additionally hashes the selected concrete Python strategy module.
+semantics must match that extracted report. The core additionally binds the selected concrete strategy implementation identity.
 A semantics label alone does not
 permit an unknown validator, older encoding or changed implementation.
 
@@ -41,16 +41,16 @@ return-value-only theorem cannot establish those properties.
 
 The immutable manifest has no proof-status field:
 
-```python
-GeneratedProject(
-    protocol_version=1,
-    semantics=semantics,
-    input_fingerprint=verification_input_fingerprint(
+```text
+GeneratedProject {
+    protocol_version: 1,
+    semantics,
+    input_fingerprint: verification_input_fingerprint(
         ir_report, profile_id, function_id, contract, contracts_report),
-    files=(...),  # every generated input, canonical project-relative paths
-    source_contracts=("obligations.source_contract", ...),
-    backend=BackendConfig(),  # core finalizes the caller's selected config
-)
+    files: [...],  // every generated input, canonical project-relative paths
+    source_contracts: ["obligations.source_contract", ...],
+    backend: BackendConfig::default(),  // core finalizes the caller's selected config
+}
 ```
 
 The common layout is `src/main.rt`, `specs/**`, `proofs/**`, `antt/src/**`,
@@ -69,14 +69,12 @@ ownership/contract theorem cannot replace universal IR-to-MIR correspondence.
 
 ## Proved backend configuration
 
-The concrete shared driver accepts an immutable, constrained configuration:
+The concrete shared driver accepts an immutable, constrained `BackendConfig`
+(in `contracts-antt` / `contracts-verify`) with `preset` (`dev` or `o3`),
+`whole_program`, and `fallback` flags:
 
-```python
-from cpp_contracts.verification import BackendConfig, ProofTools
-
-tools = ProofTools(rattle_root, antt, antt_core, bazel,
-                   backend=BackendConfig(preset="o3", whole_program=True,
-                                         fallback=False))
+```text
+BackendConfig { preset: "o3", whole_program: true, fallback: false }
 ```
 
 The default is `dev`, `whole_program=False`, `fallback=False`. Only `dev` and
@@ -123,9 +121,9 @@ inputs; it does not prove that an arbitrary adapter chose an adequate theorem.
 Actual semantic statements, source/encoding links and negative body/encoding/
 contract mutations remain required acceptance evidence.
 
-Optional concrete counterevidence uses this strategy method:
+Optional concrete counterevidence uses the strategy's counterexample generator:
 
-```python
+```text
 generate_counterexample(ir_report, profile_id, function_id, contract,
                         contracts_report, project, arguments, antt_root)
 ```

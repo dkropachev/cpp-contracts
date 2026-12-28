@@ -1,6 +1,6 @@
 # Rust panic freedom and exceptional cleanup
 
-Use `cpp_contracts.verification.exits.verify_exits` for selected, acyclic
+Use `cargo contracts verify` (`contracts-verify` with `Exits.antt`) for selected, acyclic
 Rust bodies. The proof quantifies over every admitted integer and Boolean
 input, including each modeled allocation outcome. It checks the actual
 unwind successors of compiler assertions, explicit panics and checked
@@ -9,23 +9,26 @@ precondition.
 
 ## Running a proof
 
-Run the following Python in the pinned verification image from the repository
+Run the native Rust CLI in the pinned verification image from the repository
 root. Start with an unused output directory.
 
-```python
-from cpp_contracts.verification.exits import verify_exits
-from tests.test_rust_source_proofs import TOOLS
+```sh
+cargo contracts verify \
+  --manifest-path tests/fixtures/exits/Cargo.toml \
+  --package exits --profile rust-dev \
+  --spec build/exits-spec.json --output build/checked-add --json
+```
 
-report = verify_exits(
-    "tests/fixtures/exits/Cargo.toml", "environment/toolchain.lock.json",
-    "build/checked-add", TOOLS, package="exits", profile="dev", panic="unwind",
-    contracts={"exits::checked": {
-        "requires": "arg1 < 255",
-        "ensures": "result == arg1 + 1",
-        "witness": [254],
-    }},
-)
-assert report["passed"], report.get("reason")
+Example contract specification (`build/exits-spec.json`):
+
+```json
+{
+  "exits::checked": {
+    "requires": "arg1 < 255",
+    "ensures": "result == arg1 + 1",
+    "witness": [254]
+  }
+}
 ```
 
 Select `profile="release"` separately. The report binds the observed
@@ -109,19 +112,17 @@ prepare the [driver checkout](https://github.com/dkropachev/scylla-rust-driver/c
 as described in [workspace coverage](rust-coverage.md). Use its workspace
 manifest and package `scylla-cql-core` with the following selection.
 
-```python
-prefix = "scylla_cql_core::frame::types::"
-contracts = {
-    prefix + "zig_zag_decode": {
-        "ensures": "result == if arg1 % 2 == 0 { arg1 / 2 } else { 0 - arg1 / 2 - 1 }",
-        "witness": [2**63],
-    },
-    prefix + "vint_flags": {
-        "requires": "arg1 <= 8",
-        "ensures": "result == if arg1 == 8 { 0 } else { "
-                   "(255u64 ^ (255u64 >> arg1)) << 8u32.wrapping_mul(arg1) }",
-        "witness": [8],
-    },
+```json
+{
+  "scylla_cql_core::frame::types::zig_zag_decode": {
+    "ensures": "result == if arg1 % 2 == 0 { arg1 / 2 } else { 0 - arg1 / 2 - 1 }",
+    "witness": [9223372036854775808]
+  },
+  "scylla_cql_core::frame::types::vint_flags": {
+    "requires": "arg1 <= 8",
+    "ensures": "result == if arg1 == 8 { 0 } else { (255u64 ^ (255u64 >> arg1)) << 8u32.wrapping_mul(arg1) }",
+    "witness": [8]
+  }
 }
 ```
 
@@ -133,7 +134,7 @@ the flag helper's equality test against eight to a strict greater-than.
 Use the same two witnesses with `refute=True` to check signed negation
 overflow and a shift by the word width.
 
-Run `python3 -m unittest tests.test_rust_exits -v` in the image for full
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify` in the image for full
 replay, stale input checks and mutated arithmetic, index and cleanup cases.
 The stable and Miri fixture tests exercise normal return, early errors,
 partially initialized locals and caught unwinding. All instrumentation

@@ -1,9 +1,7 @@
 # Rust codegen MIR to LLVM IR
 
-Pass `codegen=True, llvm=True` to
-[`verify_preservation`](rust-preservation.md) with the selected roots and
-Cargo profile. The proof image runs the suite with
-`python3 -m unittest -v tests.test_rust_llvm`. A successful report has
+Run Rust codegen MIR to LLVM IR preservation via `cargo contracts exec ir --lang rust`
+(and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec`). A successful report has
 `source_correspondence`, `lowering` and `llvm` checked. The executable claim
 remains open.
 

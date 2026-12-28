@@ -83,6 +83,9 @@ pub enum Commands {
     /// Diagnose contracts.toml, host toolchain versions, and container delegation
     Doctor(DoctorArgs),
 
+    /// Run Seastar C++ pilot, core-suite, coverage, and embedded asset checks.
+    Seastar(contracts_seastar::cli::Args),
+
     /// Run or gate the Scylla Rust driver contract suites.
     #[cfg(target_os = "linux")]
     Scylla(contracts_scylla::cli::Args),

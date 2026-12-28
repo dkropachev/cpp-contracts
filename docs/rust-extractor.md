@@ -1,4 +1,4 @@
-# Rust MIR and Contract Extraction (`cpp_contracts.rust_frontend` + `rust/driver`)
+# Rust MIR and Contract Extraction (`contracts-frontend-rust` + `rust/driver`)
 
 The Rust verification frontend extracts inline `#[contract(...)]` metadata and
 typed MIR for the exact Cargo-selected function definition without requiring
@@ -448,7 +448,7 @@ per-claim premises and the boundary of a conditional verdict.
 `verification.finite.check_invariant` computes the reachable closure of
 an explicit finite transition system. It returns the complete graph, a
 shortest violating trace, or an unsupported result on exhaustion of the
-state budget. This is a safety check of the supplied Python model. The
+state budget. This is a safety check of the supplied transition model. The
 caller must record its assumptions and any connection to compiler paths
 separately. It cannot discharge a progress obligation.
 

@@ -1,7 +1,7 @@
 # Executable memory ordering, coroutine lowering & destructor verification (#205)
 
 This document describes the reusable cross-language M2 executable preservation
-layer in [`cpp_contracts/executable/concurrency_lowering/`](../../cpp_contracts/executable/concurrency_lowering/).
+layer in `contracts-exec` (`rust/crates/contracts-exec`, invoked via `contracts exec conc`).
 It extends executable-level functional verification beyond sequential scalar
 correctness to cover:
 
@@ -121,7 +121,7 @@ stripping the `destroy`/`drop` body fails closed as `violated`.
 
 Progress is **NEVER** discharged by safety alone:
 
-- `progress.discharged_by_safety` is strictly `False` (both in Python and in
+- `progress.discharged_by_safety` is strictly `false` (both in Rust and in
   the AnTT theorem `progress_not_discharged_by_safety : progress_conditional_ok true true true false ≡ false`).
 - **No newly introduced infinite internal execution**: Every internal
   (non-suspending) state transition strictly decreases a well-founded `ℕ` rank
@@ -190,10 +190,10 @@ rejected by `validate_concurrency_lowering_evidence`) whenever:
 Run the full positive + adversarial negative test suite with **zero skips**:
 
 ```bash
-# On host (auto-invokes pinned podman toolchain image 7702c5d1fda9)
-python3 -m unittest tests/test_concurrency_lowering.py -v
+# Run M2 concurrency lowering checks via native Rust CLI
+contracts exec conc --lang cpp --profile release --json
+contracts exec conc --lang rust --profile release --json
 
-# Directly inside pinned podman toolchain image 7702c5d1fda9
-podman run --rm --userns=keep-id -v "$(pwd):$(pwd):rw" -w "$(pwd)" \
-  7702c5d1fda9 python3 -m unittest tests/test_concurrency_lowering.py -v
+# Run native Rust regression tests
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```

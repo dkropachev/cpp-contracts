@@ -126,7 +126,7 @@ strengthened. The retained receipt maps each original predicate to its observed
 control, result, exception-tag and allocation-storage cells; whole-store case
 lemmas also retain the source effects on all other cells.
 
-The installed strategy binds its Python generator, checked AnTT rules and shared
+The installed strategy binds its Rust generator (`contracts-verify`), checked AnTT rules (`rust/crates/contracts-antt/antt/asynchronous/`), and shared
 lifetime implementation. Generated projects retain the unchanged model bytes,
 original theorem scripts, full environmental coverage and intermediate states.
 A private proof-normalization refusal leaves the original claims for the real
@@ -137,9 +137,13 @@ summary attempt, remain retained as failures. The new Code-state equations do no
 discharge that independent summary, actual coroutine transitions, scheduler
 progress or source-to-AST/IR/MIR correspondence.
 
-Run `python3 -m unittest discover -s tests -p test_async_components.py -v` with
-actual `ANTT`, `ANTT_CORE` and `RATTLE_SOURCE` paths. Without those checker
-binaries the component tests explicitly skip; that run is not proof evidence.
+Run the native Rust async verification suite with actual `ANTT`, `ANTT_CORE`,
+and `RATTLE_SOURCE` paths:
+
+```sh
+contracts verify --suite async --json
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-antt
+```
 
 Safety obligations and eventual-completion obligations are separate. The
 `never_dispatched` fixture may leave a pending message without performing an
@@ -148,25 +152,21 @@ Eventual completion would additionally require explicit scheduler fairness,
 message delivery, producer completion and cancellation-policy assumptions,
 and a checked progress obligation. These assumptions cannot repair a safety
 violation or become silent facts about an unproved internal implementation.
-`cpp_contracts.asynchronous.progress` models typed progress obligations and
+The async progress checker in `contracts-verify` models typed progress obligations and
 the four scheduling premise categories (`fairness`, `message_delivery`,
-`producer_completion`, `cancellation_policy`), and `validate_safety_progress_separation`
-rejects reports that infer eventual completion from safety alone, omit
+`producer_completion`, `cancellation_policy`), and enforces safety/progress separation:
+it rejects reports that infer eventual completion from safety alone, omit
 scheduling assumptions, leak scheduling premises into safety assumptions, or
 treat any internal dependency as an axiom.
 
-`cpp_contracts.asynchronous.shards` provides an explicit shared-nothing shard
-ownership, message-slot, and cross-shard transfer policy model (`ShardModel`)
-together with `enforce_shard_transfer_soundness`, which rejects reports that
-assign `proved` or `conditional` outcomes to shard-ownership or cross-shard
-transfer violations. `cpp_contracts.asynchronous.dependencies` audits
-transitive propagation of `incomplete` and `unsupported` dependencies (and
-captured unsupported coroutines) to callers and is enforced inside
-`inspect_entry`. `cpp_contracts.asynchronous.traces` builds and validates
-fingerprinted compiled-trace differential supplements (`CompiledTraceObservation`,
-`supplemental_trace_evidence`) and `enforce_supplement_cannot_certify` ensures
-trace agreement never certifies MIR correspondence or upgrades an unproved
-target. None of these modules substitutes for actual Seastar runtime closures,
+The shard-transfer soundness checker in `contracts-verify` provides an explicit
+shared-nothing shard ownership, message-slot, and cross-shard transfer policy
+model (`ShardModel`), rejecting reports that assign `proved` or `conditional`
+outcomes to shard-ownership or cross-shard transfer violations. Dependency
+auditing checks transitive propagation of `incomplete` and `unsupported`
+dependencies (and captured unsupported coroutines) to callers, and compiled-trace
+differential supplements never certify MIR correspondence or upgrade an unproved
+target. None of these checks substitutes for actual Seastar runtime closures,
 checked IR-to-Rattle MIR correspondence, or both-kernel progress proofs.
 
 The source boundary trusts the declared Clang/extraction/lifetime semantics and
@@ -182,7 +182,7 @@ frame transition semantics, ready typed contracts, ownership and cleanup
 negatives, and root inspection of the first complete source-linked theorem.
 Source hashes and captured ASTs bind evidence; they are not that theorem.
 
-`tests/test_async_factoring.py` requires the three original continuation/transfer
+The native Rust tests in `contracts-verify` require the three original continuation/transfer
 claim groups to pass the shared high-level assessor. It verifies all original
 signatures and natural domains, byte-identical source models, complete decoder
 coverage, both-kernel receipts and the false-intermediate-store rejection. Proof

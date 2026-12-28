@@ -355,10 +355,9 @@ registry configuration and callback sources. No source JSON selects callbacks.
 `ComponentAdapter.current_implementation(selected_definitions=...)` and component
 generation bind the report's exact explicit supporting-definition selection.
 
-`generate_component(..., adapter=adapter)` and
-`LifetimeStrategy(adapter=adapter, expected_outcomes=...)` accept an explicit
-`cpp_contracts.lifetime.adapters.ComponentAdapter`. Source annotations and JSON
-reports cannot select or import a Python implementation. Omitting the adapter
+`generate_component` and `LifetimeStrategy` (in `contracts-verify` / `contracts-antt`)
+accept an explicit installed `ComponentAdapter`. Source annotations and JSON
+reports cannot select or load an arbitrary implementation. Omitting the adapter
 retains the strict lifetime validator and rejects unknown dialects and operations.
 The adapter fields are:
 
@@ -390,7 +389,7 @@ callbacks for this composition; both must be supplied together. The generator
 checks that source inputs, context and adapter identity stay unchanged and retains
 them in `specification/inputs`. The encoding receipt includes both the reifier's
 intermediate program and its exact emitted algebra term. It hashes the adapter helper, reifier and extraction
-callback Python sources, combined core/extension identity, protocol, configuration,
+callback sources, combined core/extension identity, protocol, configuration,
 operation names and every emitted algebra file. The strategy binds that identity.
 
 Adapters emit model terms, never verdicts. Additional claims cannot replace the
@@ -419,14 +418,15 @@ frames and matches scalar handlers as modeled; exception-storage failure termina
 These boundaries are explicit in shared reports and would make a successful full
 proof conditional. Internal unproved functions are never external assumptions.
 
-`tests/test_lifetime.py` compiles the actual C++ fixture in six declared profiles,
+The lifetime test suite (`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-cpp -p contracts-verify`)
+exercises the actual C++ fixture in six declared profiles,
 compares source results and compiler-instrumented destructor traces, injects
 reference allocation failures and runs sanitizers on valid lifecycle paths and
 leak cases. Undefined lifetime paths have checked model witnesses and are never
 executed as native dangling-pointer or duplicate-release experiments. Instrumentation is
-supplemental; it is not the verification semantics. `test_lifetime_components.py`
-uses the shared source assessor and real AnTT/both-kernel executables. Its source
-assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path
+supplemental; it is not the verification semantics. Component checks use the
+shared source assessor and real AnTT/both-kernel executables (`contracts verify --suite lifetime`).
+Their source assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path
 to retain source, contracts, encodings, projects and receipts.
 
 
@@ -517,24 +517,11 @@ boundary does not resolve the documented native return-unwind discrepancy or
 establish a source-preservation or MIR theorem by itself.
 ## Retained native producer evidence
 
-High-level native lifecycle extraction uses the installed collector, with the
-same explicit owner tuple and selected definitions at both source captures:
+High-level native lifecycle extraction uses the installed collector in
+`contracts-frontend-cpp` / `contracts-verify`, invoked via:
 
-```python
-from cpp_contracts.lifetime.evidence import LifetimeEvidence
-from cpp_contracts.lifetime.verification import LifetimeStrategy
-from cpp_contracts.verification import assess_source_contracts
-
-evidence = LifetimeEvidence(native_lifecycle_owners=owners,
-                            builtin_targets=builtin_targets)
-strategy = LifetimeStrategy(expected_outcomes=expected_outcomes,
-                            builtin_targets=builtin_targets,
-                            source_evidence=evidence)
-report = assess_source_contracts(
-    source, database, profiles, lock, output, tools,
-    strategy=strategy, selected_definitions=selected_definitions,
-    native_lifecycle_owners=owners, source_evidence=evidence,
-    selected_profiles=["c++23-dev"])
+```sh
+contracts verify --suite lifetime --profile c++23-dev --json
 ```
 
 The owners are genuine selected callable IDs observed by the shared producer;
@@ -873,7 +860,7 @@ virtual dispatch or other internal calls.
 
 ## Borrowed nonvirtual member components
 
-`cpp_contracts.lifetime.member.capture_members` reads a selected set of
+`contracts-frontend-cpp` (`capture_members`) reads a selected set of
 nullary, nonstatic, nonvirtual `noexcept` methods using a live `IRClang`
 translation unit. It records the enclosing source buffer, canonical identities,
 typed statement trees, complete object size and alignment, field offsets and

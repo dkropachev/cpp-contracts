@@ -5,16 +5,11 @@ frontend treats the call as a compiler builtin. The builtin adapter observes
 that fact independently of supporting definitions. It supplies no function
 body, CAPI cursor, library axiom, annotation readiness or execution rule.
 
-```python
-from cpp_contracts.ir import capture_builtin_calls
-
-observations = capture_builtin_calls(
-    clang, original_live_tu, source, verified_source_context,
-    selected_targets=(canonical_source_function_id,),
-    # Optional: the same original TU's guarded, cached native JSON capture.
-    native_capture=None,
-)
-```
+Native builtin call observation is implemented in `contracts-frontend-cpp`
+(`rust/crates/contracts-frontend-cpp`) as an opt-in capture over an active
+libclang translation unit and verified source context, keyed by explicit
+`selected_targets` canonical source IDs and an optional cached native JSON
+capture.
 
 Selection is explicit and opt-in. Empty tuples do not run a frontend. Targets
 are canonical source IDs; every actual occurrence still joins its concrete

@@ -1,7 +1,7 @@
 # Coroutine language integration in development
 
 Actual coroutine semantics and correspondence remain incomplete. The operation
-map in `cpp_contracts.asynchronous.frames` is a source map for the next lowering
+map in `contracts-frontend-cpp` is a source map for the next lowering
 step. It is not an executable interpretation or a checked frame theorem.
 
 The capture uses the same live translation unit, canonical identity helper,
@@ -122,7 +122,7 @@ compiler boundary; reading the current draft does not establish their conformanc
 The coordinated adapter proposal supplies a protocol version, the installed IR
 extension/validator, a Reify subclass, an algebra source, declared algebra module
 dependencies, operation names and JSON configuration. The shared helper binds
-actual Python and algebra bytes, combined extractor identity and configuration;
+actual Rust crate and algebra bytes, combined extractor identity and configuration;
 it preserves ordinary source contract, safety, ownership, expected outcome and
 checker requirements. Extra claims may add obligations and cannot replace the
 mandatory claims. No annotation-selected importer or returned proof verdict is

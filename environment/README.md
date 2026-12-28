@@ -1,10 +1,11 @@
 # Reproducible development environment
 
 The lock file pins the Linux x86-64 base image by digest, Clang 22.1.8,
-Python 3.14.8, Rattle and AnTT from the same source revision, Rust nightly,
+Rattle and AnTT from the same source revision, Rust nightly,
 and checksum-verified rustup and Bazel downloads. Rattle's revision also pins
 its Cargo and Bazel dependency lock files. No operating-system package update
-runs during image creation.
+runs during image creation. All repository tooling (`contracts`, `cargo contracts`,
+and `xtask`) is 100% native Rust with zero Python runtime dependency.
 
 Use Docker on an x86-64 Linux machine with AVX2, network access, at least
 32 GiB of available memory, and approximately 100 GiB of free disk for the
@@ -15,7 +16,7 @@ embedded AnTT image build clears that setting; it and later bootstrap
 stages can use more cores. Docker and the host kernel are
 prerequisites outside the image.
 
-From the repository root, use the native Rust `xtask` CLI (which replaced the retired `scripts/environment.py`):
+From the repository root, use the native Rust `xtask` CLI:
 
 ```sh
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain identity

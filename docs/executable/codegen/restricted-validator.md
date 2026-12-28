@@ -6,7 +6,7 @@ Its entry is `0x3010`. Its six-byte `checked::main` at `0x3000` is
 `b8 2a 00 00 00 c3`; the 1,334-byte `_start` calls that address before
 `exit_group`. All emitted parser goals include the entire executable.
 
-The Python reifier supplies candidate ELF metadata and symbol ranges. It has
+The reifier supplies candidate ELF metadata and symbol ranges. It has
 no authority to certify the candidate. The emitted `Elf.parses` goal compares
 `X86User.Abi.Elf.parse (file_of elf_bytes)` with the candidate ELF. The actual
 goal elaborated in 4.581 seconds. BOTH kernels checked its complete retained
@@ -90,7 +90,7 @@ This extractor is untrusted. The bounded goals contain the selected bytes,
 not the whole 9,381,708-byte MIR. The outer scanner supplies offsets and a
 candidate crate position; it does not prove full-file `read_file`, membership
 in the 14-crate `Program.theorem`, or the compiler's emitted object interface.
-The basic interface emitter leaves the body as an opaque literal `Raw` value. The Python API
+The basic interface emitter leaves the body as an opaque literal `Raw` value. The API
 always reports `unproved`; consumers must check emitted goals and retain
 these missing joins. Only zero-parameter primitive scalar headers with `Start`
 entry and primitive `Type` terms are supported. Larger than64KiB spans and

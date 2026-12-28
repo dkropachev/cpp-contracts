@@ -13,21 +13,12 @@ Use the [profile setup](rust-profiles.md#run-and-replay) with the pinned proof
 image and Rust toolchain. Keep the workspace path fixed. Choose fresh output
 directories outside versioned source or under an ignored `build/` directory.
 
-```python
-from cpp_contracts.verification.replay import verify_replay, workspace_coverage
-from tests.test_rust_source_proofs import TOOLS
-
-def run(output, prior=None):
-    return verify_replay(
-        manifest, "environment/toolchain.lock.json", output, TOOLS,
-        retained=prior, environment=["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_RELEASE_DEBUG"],
-        **selection,
-    )
-
-cold = run("build/cold")
-warm = run("build/warm", "build/cold")
-assert cold["passed"] and warm["passed"] and warm["equivalent"]
-inventory = workspace_coverage("build/warm")
+```sh
+cargo contracts verify --manifest-path /path/to/workspace/Cargo.toml \
+  --profile rust-dev --output build/cold --json
+cargo contracts bundle export --run build/cold --out build/cold-bundle
+cargo contracts replay build/cold-bundle --verify-against-source . --strict --format json
+cargo contracts gate --clean-reference build/cold-bundle --incremental build/warm-bundle
 ```
 
 The selection takes `packages`, `contracts`, optional `features` and
@@ -93,12 +84,12 @@ The gate still needs complete independent
 Use the [four-package checkout and selection](rust-profiles.md#four-package-exercise)
 with its ignored Cargo lock restored. The local offline run used one proof
 worker, two Cargo jobs, cached dependencies, and zero dev and release debug
-info. Run each case in a new Python process. For the no-op case touch
+info. Run each case in a fresh process. For the no-op case touch
 `scylla-cql-core/src/frame/types.rs`. For the edit in a disposable checkout,
 spell both `0xffu64` operands in the body of `vint_flags` as `255u64`.
 Compare both primed cases to the unchanged cold package.
 
-| Run | Wall seconds | Python peak KiB | Largest child KiB | Comparison |
+| Run | Wall seconds | Driver peak KiB | Largest child KiB | Comparison |
 | --- | ---: | ---: | ---: | --- |
 | Cold | 114.47 | 416,224 | 828,632 | Baseline |
 | Warm after touch | 141.37 | 419,540 | 822,040 | Identical |
@@ -110,7 +101,7 @@ edges while changing the manifests. The warm times include priming the
 compiler cache. Peak RSS is a process-lifetime high-water mark on Linux.
 Times vary with contention on the shared host.
 
-Run `python3 -m unittest tests.test_rust_replay -v` in the pinned image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-incremental -p contracts-scylla` in the pinned image.
 The Rust workflow retains fixture source and replay packages, excluding
 private proof caches. Tests include late source mutation, changed feature,
 contract and toolchain selection, helper and macro edits, failed checks,

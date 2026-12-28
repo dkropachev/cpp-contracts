@@ -1045,4 +1045,17 @@ fn publication_guard_selftest_runner_bom_and_zero_python_assets() {
             "{rel} still references python3 or retired publish_toolchain.py"
         );
     }
+
+    // Permanent zero-Python guard passes on the live repository and rejects tracked .py or python3.
+    xtask::ci::check_zero_python_repository(&root)
+        .expect("live repository must pass zero-Python guard");
+
+    let bad_repo = tempfile::tempdir().unwrap();
+    fs::create_dir_all(bad_repo.path().join("environment/publication")).unwrap();
+    fs::write(
+        bad_repo.path().join("environment/publication/guard.sh"),
+        "#!/bin/sh\npython3 /bad.py\n",
+    )
+    .unwrap();
+    assert!(xtask::ci::check_zero_python_repository(bad_repo.path()).is_err());
 }

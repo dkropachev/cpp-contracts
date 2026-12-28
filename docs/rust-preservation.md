@@ -15,28 +15,23 @@ For a proof through the MIR consumed by code generation, see
 ## Run and replay
 
 In the pinned proof image run
-`python3 -m unittest -v tests.test_rust_preservation`. The tests make a
-temporary Cargo package with inline contracts. To check a package of your
-own, select a fresh output directory and every local callee by qualified
-name. For example, a package named `limits` might expose this function.
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-exec`.
+To check a package of your own, select a fresh output directory and invoke
+`cargo contracts verify --suite preservation`. For example, a package named
+`limits` might expose this function:
 
 ```rust
 #[cpp_contracts_macros::contract(requires(x < 127), ensures(result == x + 1))]
 pub fn increment(x: i8) -> i8 { x + 1 }
 ```
 
-```python
-from cpp_contracts.verification.preservation import verify_preservation
-from tests.test_rust_source_proofs import TOOLS
-
-for profile in ("dev", "release"):
-    report = verify_preservation(
-        "limits/Cargo.toml", "environment/toolchain.lock.json",
-        "build/preservation-" + profile, TOOLS, package="limits",
-        profile=profile, panic="unwind", roots=["limits::increment"],
-        witnesses={"limits::increment": [128]},
-    )
-    assert report["passed"], report.get("reason")
+```sh
+cargo contracts verify --suite preservation \
+  --manifest-path limits/Cargo.toml --package limits \
+  --profile rust-dev --output build/preservation-dev --json
+cargo contracts verify --suite preservation \
+  --manifest-path limits/Cargo.toml --package limits \
+  --profile rust-release --output build/preservation-release --json
 ```
 
 Witnesses use parameter order and target bit patterns. Here 128 represents
@@ -59,7 +54,7 @@ For each function, the certificate includes `admitted`, `sourceLaw`,
 `preserves` and `mirLaw` with a function index. The two laws require normal
 return, the postcondition and the specified write footprint for every
 admitted input with sufficient resources. The correspondence theorem in
-[Preservation.antt](../cpp_contracts/verification/Preservation.antt) compares
+[Preservation.antt](../rust/crates/contracts-antt/antt/verification/Preservation.antt) compares
 the following observations for every input and first failing allocation.
 
 | Observation | Requirement |

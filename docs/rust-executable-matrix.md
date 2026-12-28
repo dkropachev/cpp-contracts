@@ -1,6 +1,7 @@
 # Checking a public Rust entry in a loaded program
 
-[The executable matrix](../cpp_contracts/verification/executable_matrix.py)
+The executable matrix (`contracts-exec` / `contracts-scylla`, invoked via
+`contracts exec matrix --repo rust-driver` and `contracts scylla loaded`)
 uses the same raw stable requests as [the coverage build](rust-coverage.md).
 Keep the default switch, requested flags, Cargo unit graph and actual compiler
 configuration for every dev and release build. Only a fresh linked capture
@@ -52,7 +53,7 @@ runtime, kernel and all other program behavior remain open. A versioned
 shared object must match the corresponding link input. Indirect compression
 libraries loaded by OpenSSL are recorded separately as runtime dependencies.
 
-Run `python3 -m unittest -v tests.test_rust_executable_matrix` in the
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-scylla` in the
 pinned proof environment. The tests alter the selected definition, copy,
 branch, source variant and both profile immediates. The last two mutations
 must fail the generated variant proofs.

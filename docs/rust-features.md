@@ -18,7 +18,7 @@ list. An obsolete exclusion causes an error.
 Use the [pinned build environment](rust-profiles.md#four-package-exercise)
 and the four-crate workspace from that example. Run the snippets in order
 from the verifier root. Use fresh output directories. To match the measured
-runs, set the environment before starting Python. For concurrent runs use
+runs, set the environment before starting `contracts`. For concurrent runs use
 separate workspaces and separate `CPP_CONTRACTS_DRIVER_TARGET_DIR`
 directories. The helper writes a toolchain stamp in its target directory.
 
@@ -27,30 +27,17 @@ export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_RELEASE_DEBUG=
 export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
 ```
 
-```python
-from pathlib import Path
-import subprocess
+Feature-space enumeration, Cargo feature-partition resolution, and matrix
+verification live natively in `contracts-frontend-rust` and `contracts-scylla`:
 
-from cpp_contracts.rust_frontend.features import (
-    feature_requests, feature_space, library_command, probe_features,
-)
-from cpp_contracts.verification.feature_partition import (
-    feature_aliases, projected_units, resolve_feature_partition, validate_feature_partition,
-)
-from cpp_contracts.verification.features import verify_feature_matrix, validate_feature_matrix
-
-manifest = Path("/path/to/driver/Cargo.toml").resolve()
-packages = ["scylla", "scylla-cql", "scylla-cql-core", "scylla-macros"]
-unstable = ["scylla-cql/unstable-python-rs", "scylla-cql-core/unstable-python-rs"] + [
-    "scylla/unstable-" + flag for flag in (
-        "client-routes", "cpp-rs", "csharp-rs", "host-listener", "nodejs-rs",
-        "python-rs", "reconnect-policy", "strong-consistency", "testing",
-    )
-]
-space = feature_space(manifest, packages=packages, unstable=unstable)
-requests = feature_requests(space)
-candidates = feature_requests(space, representatives=True)
+```sh
+# Inspect the Scylla Rust driver feature domain and matrix jobs
+contracts --root /path/to/driver scylla run matrix --verifier . --run-id local-001
 ```
+
+The unstable Cargo feature axes explicitly excluded from the stable domain are:
+`scylla-cql/unstable-python-rs`, `scylla-cql-core/unstable-python-rs`, and
+`scylla/unstable-{client-routes,cpp-rs,csharp-rs,host-listener,nodejs-rs,python-rs,reconnect-policy,strong-consistency,testing}`.
 
 Both iterators are lazy. Each yields a boolean indicating whether Cargo
 enables defaults, followed by a tuple of requested package features.
@@ -71,13 +58,8 @@ give no permission to reuse a proof.
 
 ## Check the resolution partition
 
-```python
-def resolve(folder):
-    return resolve_feature_partition(manifest, folder, packages=packages, unstable=unstable)
-
-partition = resolve("build/resolved")
-validate_feature_partition("build/resolved", replay=resolve("build/resolved-again"))
-```
+`contracts-frontend-rust` resolves and validates the Cargo feature partition
+across both profiles (`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla`).
 
 The second counter starts with the empty request. For each switch it
 adds the current count both to the existing set and to its union with
@@ -118,30 +100,9 @@ dependency edges. `projected_units` reconstructs a graph for any request.
 features, host and target copies, and build-script inputs to scheduling.
 It neither compiles the code nor decides whether a build will succeed.
 
-```python
-sample = [(False, []), (True, [])]
-sample += [(False, [axis]) for axis in space["axes"]]
-sample.append((False, space["axes"]))
-for flags in (
-    ["openssl-010", "rustls-023"],
-    ["full-serialization", "serde"],
-    ["openssl-010", "metrics"],
-    ["rustls-023", "metrics"],
-    ["openssl-010", "rustls-023", "metrics", "full-serialization", "serde"],
-):
-    sample.append((False, ["scylla/" + flag for flag in flags]))
-
-for profile in ("dev", "release"):
-    for index, (defaults, features) in enumerate(sample):
-        args = dict(profile=profile, features=features, defaults=defaults)
-        graph = probe_features(manifest, packages=space["packages"], **args)
-        assert projected_units("build/resolved", partition, **args) == graph
-        command = library_command(manifest, manifest.parent / "build/check",
-                                  space["packages"], profile, features, defaults)
-        command[2] = "check"
-        with open(f"build/sample-{profile}-{index}.jsonl", "w") as log:
-            subprocess.run(command, cwd=manifest.parent, stdout=log, check=True)
-```
+Sampled selections across `dev` and `release` (no defaults, defaults, each
+single axis, all stable axes, and TLS/metrics/serde combinations) are checked
+against the projected unit graphs and `cargo check --locked --lib`.
 
 Each `cargo check` uses its own feature request and the same cache of
 compiled dependencies. It only checks the selected configuration for
@@ -154,27 +115,9 @@ as `contracts` and the proof image's `TOOLS`. Use small slices of the
 iterators for large workspaces. The matrix retains the evidence for every
 member selected in the slice.
 
-```python
-from tests.test_rust_source_proofs import TOOLS
-
-aliases = list(feature_aliases(space, defaults=True, features=[]))
-assert len(aliases) == 3
-
-def run(output, selections):
-    return verify_feature_matrix(
-        manifest, "environment/toolchain.lock.json", output, TOOLS,
-        packages=packages, unstable=unstable, contracts=contracts,
-        requests=selections,
-    )
-
-# The two slices can be replayed independently.
-classes = []
-for index, selections in enumerate((aliases[:2], aliases[2:])):
-    path = f"build/matrix-{index}"
-    result = run(path, selections)
-    validate_feature_matrix(path, replay=run(path + "-replay", selections))
-    classes.extend(row["classes"] for row in result["members"].values())
-assert len(classes) == 3 and classes[0] == classes[1] == classes[2]
+```sh
+contracts --root /path/to/driver scylla run matrix --verifier . --run-id local-001
+contracts --root /path/to/driver scylla loaded build/matrix --verifier .
 ```
 
 The proof path resolves the unit graph with the build settings in effect
@@ -274,13 +217,13 @@ checks took another 148.33 seconds. Reconstructing and comparing every
 retained graph took 9.59 seconds. Comparing the 78 projected graphs took
 5.55 seconds. The 78 Cargo checks took 256.60 seconds and 523,524 KiB
 peak child RSS. The first four decoder proof runs took 220.27 seconds
-with 409,144 KiB peak Python RSS and 797,396 KiB peak child RSS. Their
+with 409,144 KiB peak driver RSS and 797,396 KiB peak child RSS. Their
 independent replay and validation took 231.27 seconds. Checking the third
 spelling in both profiles took 145.57 seconds with 786,144 KiB peak child
 RSS. Times include contention on a shared host. The application has no
 proof instrumentation.
 
-Run `python3 -m unittest tests.test_rust_features -v` in the pinned image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla` in the pinned image.
 The fixture checks an actual renamed dependency and macro expansion,
 missing roots and invalid dependency edges, transitive feature changes,
 a rejected feature pair, modified contracts and assumptions, and a

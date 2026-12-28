@@ -1,7 +1,7 @@
 # Checked scalar verification
 
-This backend connects the IR from `cpp_contracts.ir` to generated Rattle programs
-and standalone AnTT obligations. It is an implementation under development for
+This backend connects the IR from `contracts-frontend-cpp` (`rust/crates/contracts-frontend-cpp`) to generated Rattle programs
+and standalone AnTT obligations in `contracts-verify` and `contracts-antt`. It is an implementation under development for
 issue #9. Full acceptance requires the pinned Rattle bootstrap, source-linked
 positive proofs and checker-rejected negative mutations. Generation, fingerprint
 agreement and compiled differential samples alone are not proof results.
@@ -59,7 +59,7 @@ modes that stop extraction before a reparse use separate inventories.
 
 ## Declared semantics and supported subset
 
-`cpp_contracts/verification/Scalar.antt` defines a finite, deterministic fragment
+[`rust/crates/contracts-antt/antt/verification/Scalar.antt`](../../rust/crates/contracts-antt/antt/verification/Scalar.antt) defines a finite, deterministic fragment
 of the scalar semantics in `docs/ir/v1.md`: initialized by-value unsigned
 32/64-bit parameters; unsigned results; nonnegative literals; machine
 addition/subtraction/multiplication modulo the original width; unsigned
@@ -122,9 +122,8 @@ The explicit
 `assess_source_contracts` development API runs genuine source/kernel component
 checks while always leaving MIR and source-linked outcomes unproved.
 
-The Python API accepts scheduling limits through
-`dataclasses.replace(tools, build_resources=BuildResources(jobs=1, memory_mb=12000))`.
-`BuildResources` is exported by `cpp_contracts.verification`. Its defaults preserve
+The native Rust API (`contracts-antt` / `contracts-verify`) accepts scheduling
+limits through `BuildResources { jobs, memory_mb }`. Its defaults preserve
 the existing `--jobs=2 --local_resources=memory=12000` invocation and tool-identity
 fields. Nondefault settings appear in tool identity, target results and the actual
 Bazel command. Implementation hashes still change when checker code changes;
@@ -205,11 +204,8 @@ backend/semantics source hashes and explicit assumptions. Per-node source
 locations are retained in the input IR and sidecar predicate locations.
 
 The default scalar verifier loads the shared C++ adapter and scalar generator
-at the start of verification. Before generation, it compares the source
-hashes recorded when the five Python modules of the scalar strategy were
-imported with both the installed backend and strategy identities. If a
-module has changed since import, restart the process with a consistent
-installation. Each target gets its own copy of the identities, including
+at the start of verification. Before generation, it binds the crate/model
+identities into both the backend and strategy fingerprints. Each target gets its own copy of the identities, including
 unselected targets. The verifier checks the raw `Scalar.antt` bytes used for
 generation against both identities. AnTT requires LF line endings, so the
 verifier checks both generated copies against those same bytes with only
@@ -223,16 +219,10 @@ target.
 Run with the completed pinned environment:
 
 ```sh
-python3 -m cpp_contracts.verification \
-  --source-root /source \
-  --compilation-database /source/build/compile_commands.json \
-  --profiles environment/profiles.json \
-  --toolchain-lock environment/toolchain.lock.json \
-  --profile c++23-dev --include-prefix src \
-  --rattle-root /opt/rattle/rattle \
-  --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
-  --bazel /usr/local/bin/bazel \
-  --output-directory build/verification-new-run
+contracts --root /source verify \
+  --suite verification --profile c++23-dev \
+  --antt-bin /usr/local/bin/antt --antt-core-bin /usr/local/bin/antt-core \
+  --output build/verification-new-run --json
 ```
 
 Exit 0 means every in-scope function in an examined profile is proved; exit 1
@@ -240,10 +230,9 @@ means an inspectable incomplete report; exit 2 means a tool/input error.
 Unexamined profiles remain explicit. Passing an empty selection cannot establish
 an overall proved report. Failures do not narrow the scope to passing functions.
 
-The Python `verify` and `assess_source_contracts` APIs accept optional
-`checked_targets=[(profile_id, canonical_target_id), ...]`. This selects proof
-dispatch without changing source extraction, inventory or contract scope. The
-nonempty list or tuple is copied into immutable pairs. The complete selection
+`contracts verify` also accepts `--target <FILTER>` (and the Rust `contracts-verify`
+API accepts explicit target selections) to select proof dispatch without
+changing source extraction, inventory, or contract scope. The complete selection
 must name distinct inventoried targets in examined profiles with ready contracts
 and extracted dependency closures before any generator or proof tool runs.
 Malformed, duplicate, unknown, unexamined and unready selections are errors.
@@ -267,7 +256,8 @@ fixtures from identity through the incorrect increment. The caller,
 missing-dependency cases and loop are compiled and checked for unsupported
 propagation; their bodies are not invoked by the native driver.
 
-`tests/test_verification.py` checks real Clang generation and canonical joins,
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-antt`
+checks real generation and canonical joins,
 compiled C++/IR trace agreement, provenance invalidation, unsupported propagation,
 actual AnTT contract proofs with both kernels, rejected wrong contracts, checked
 concrete counterevidence, and real Rattle body/encoding mutations. Tests which

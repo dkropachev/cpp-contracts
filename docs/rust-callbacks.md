@@ -1,8 +1,7 @@
 # Callback evidence in Rust workspace inventories
 
-Use [workspace coverage](rust-coverage.md) to collect both profiles. Pass
-one profile at a time to `callback_obligations` in
-[`rust_frontend.callbacks`](../cpp_contracts/rust_frontend/callbacks.py).
+Use [workspace coverage](rust-coverage.md) to collect both profiles via
+`contracts-frontend-rust` (`rust/crates/contracts-frontend-rust`).
 The keys are definition IDs or triples of owner ID, use kind and compiler
 detail. Preserve the profile and its invocation digests with these keys.
 
@@ -33,7 +32,7 @@ detail. Preserve the profile and its invocation digests with these keys.
 
 ## Open calls
 
-[`Callback.transfer`](../cpp_contracts/verification/Callback.antt) quantifies
+[`Callback.antt`](../rust/crates/contracts-antt/antt/verification/Callback.antt) quantifies
 over target lists, actual implementations, external provider predicates,
 input including captures, and effects including panic, abort and stalls.
 A caller needs membership of the actual target and the same law for
@@ -44,7 +43,7 @@ and implementation law. A proof about one case never supplies the universal
 premise. A consumer can import the module into a fresh AnTT project and
 request its instantiated theorem from both kernels.
 
-Run `python3 -m unittest tests.test_rust_callbacks` with the pinned compiler.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` with the pinned compiler.
 These tests check observations independently of any model. Replay the
 inventory against a clean compiler invocation to detect changed source or
 missing sites that still share a coalesced edge.

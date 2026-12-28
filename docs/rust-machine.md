@@ -7,7 +7,8 @@ compare its machine execution with LLVM and check its contract directly.
 An inline-only selection also requires `inline_sites`. It gets one
 LLVM-to-machine theorem per selected SSA interval.
 
-Run `python3 -m unittest tests.test_rust_machine -v` in the pinned image
+Run `cargo contracts exec x86 --lang rust --profile release --json` and
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec` in the pinned image
 with the nightly toolchain and rustc-dev mounted as in Rust CI. CI gives
 the suite an independent 900-second deadline. Both AnTT kernels must
 accept the same certificate without axioms. A successful proof reports

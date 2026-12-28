@@ -7,16 +7,10 @@ profile loop, native replay, canonical identity, merge/conflict and finalization
 rules over the complete compilation database. It does not combine reduced-DB
 reports or infer coverage from partial checkpoints.
 
-```python
-from cpp_contracts.inventory.durable import inventory_durable, open_inventory
-
-manifest = inventory_durable(
-    '/output/new-inventory', source_root, compilation_database, profiles, lock,
-    selected_profiles=['c++23-dev'],
-    include_prefixes=('include', 'src'),
-    exclude_prefixes=('include/seastar/testing', 'src/testing'),
-    parse_excluded_translation_units=True,
-)
+```sh
+contracts inventory --profile c++23-dev --durable \
+  --compilation-database build/dev/compile_commands.json \
+  --output /output/new-inventory --format json
 ```
 
 The output directory must be new. There is no overwrite, recovery or resume API.
@@ -40,8 +34,8 @@ keys and ASCII escapes. Larger objects and nested values still stream in parts.
 After final validation, `manifest.json` is the atomic completion marker.
 A final archive without that marker is not a completed result.
 
-The manifest binds Python/SQLite versions, every inventory/contracts/coverage implementation module,
-exact configuration file bytes, database/archive bytes, complete logical report,
+The manifest binds the native Rust `contracts-frontend-cpp` crate version,
+exact configuration file bytes, chunk/archive bytes, complete logical report,
 profile inputs and journal counts. Readers reject symlinks, nonregular or aliased
 artifact files, unexpected journal paths, corruption, missing/reordered records,
 incomplete profiles, stale installed implementations and concurrent artifact
@@ -55,28 +49,20 @@ against the live filesystem, including paths for excluded translation units.
 
 ## Annotation and backlog access
 
-Use explicit durable consumers rather than loading a multi-GiB archive:
+Use the native Rust CLI durable consumers rather than loading a multi-GiB archive:
 
-```python
-from cpp_contracts.contracts.durable import scaffold_durable, lint_durable
-from cpp_contracts.coverage.durable import bootstrap_durable, check_durable
-
-created = scaffold_durable('/output/new-inventory')
-checked = lint_durable('/output/new-inventory')
-baseline, created = bootstrap_durable('/output/new-inventory', synchronization)
-coverage = check_durable('/output/new-inventory', baseline)
+```sh
+contracts inventory --all-profiles --durable --output /output/new-inventory --format json
+contracts scaffold --from-inventory /output/new-inventory/manifest.json
+contracts lint --strict-hygiene --format json
+contracts gate --all-profiles --format json
 ```
 
 For multi-profile configurations with separate per-profile compilation databases,
-pass a `{profile_id: inventory_directory}` mapping to `open_inventories()`,
-`open_durable()`, `scaffold_durable()`, `lint_durable()`, `bootstrap_durable()`
-or `check_durable()`. Each store must examine only its named profile and agree
-on source root, revision, toolchain, profile definitions and scope. The combined
-view (`CombinedDurableInventory`) keeps every profile's SQLite TU journal on
+`contracts inventory --all-profiles --durable` keeps per-TU compressed chunks on
 disk, computes `profile_visibility` and `configuration_reports` identically to
-`cpp_contracts.coverage.combine()`, and never loads full `inventory.json.gz`
-archives into memory. Unexamined profiles remain explicit and `proof_status`
-remains `unproved`.
+`contracts-gate`, and never loads full multi-GiB archives into memory.
+Unexamined profiles remain explicit and `proof_status` remains `unproved`.
 
 Each consumer first validates the complete unprojected database/archive and full
 profile fingerprints. Its explicit working index retains all function fields
@@ -104,13 +90,11 @@ reporting retain the ordinary policy. Ready annotations remain unproved.
 
 ## Evidence and limits
 
-Full report access is explicit:
+Full report access is explicit via the Rust `contracts_frontend_cpp::durable`
+reader or `contracts report`:
 
-```python
-with open_inventory('/output/new-inventory') as stored:
-    # stored.report is an explicit disk-backed logical report, not a generic
-    # replacement for json.load. The ordinary APIs continue to accept dicts.
-    pass
+```sh
+contracts report --run /output/new-inventory --format json
 ```
 
 The descriptor's integrity does not authorize changed source bytes or certify

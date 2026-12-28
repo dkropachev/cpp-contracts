@@ -9,26 +9,25 @@ builds. It gives no whole-crate, executable, temporal or Rattle verdict.
 ## Run a check
 
 Use the [pinned compiler](rust-extractor.md) and accepted proof image. Run
-this Python code from the verifier checkout with a writable Cargo workspace
-and lockfile. Here `demo::Choose::choose` takes `&self` and a `u8`, then
-returns a `u8`. The consuming workspace and derive fixture are in
-[`test_rust_dispatch.py`](../tests/test_rust_dispatch.py).
+`cargo contracts verify` from a writable Cargo workspace with its lockfile
+(here `demo::Choose::choose` takes `&self` and a `u8`, then returns a `u8`):
 
-```python
-from pathlib import Path
-from cpp_contracts.verification import ProofTools
-from cpp_contracts.verification.dispatch import verify_dispatch
+```sh
+cargo contracts verify \
+  --manifest-path /path/to/Cargo.toml --package demo \
+  --spec build/dispatch-spec.json --output build/dispatch --json
+```
 
-tools = ProofTools(Path("/opt/rattle/rattle"), Path("/usr/local/bin/antt"),
-                   Path("/usr/local/bin/antt-core"), Path("/usr/local/bin/bazel"))
-contracts = {"demo::Choose::choose": {
-    "requires": ["arg2 > 0"], "witness": [1], "ensures": ["result == arg2"],
-}}
-report = verify_dispatch(
-    "/path/to/Cargo.toml", "environment/toolchain.lock.json", "build/dispatch",
-    tools, packages=["demo"], contracts=contracts,
-)
-assert report["passed"], report.get("reason")
+Example specification (`build/dispatch-spec.json`):
+
+```json
+{
+  "demo::Choose::choose": {
+    "requires": ["arg2 > 0"],
+    "witness": [1],
+    "ensures": ["result == arg2"]
+  }
+}
 ```
 
 Use the same `packages`, `features` and `no_default_features` selection as
@@ -53,10 +52,8 @@ establishes the caller's own contract nor allows reuse for other calls.
 
 ## Source evidence and scope
 
-`derive_dispatch` in `cpp_contracts.rust_frontend.dispatch` runs the source
-step alone. Its output is also saved as `spec.json` by `verify_dispatch`.
-Use `inventory_workspace(..., dispatch=True)` to inspect all captured calls
-without selecting laws.
+The dispatch derivation pass in `contracts-frontend-rust` runs the source
+step alone. Its output is also saved as `spec.json` during verification.
 
 * The compiler snapshots available MIR before codegen partitioning. Starting
   with local item instances in rustc's codegen units and exported non-generic
@@ -127,7 +124,7 @@ an earlier run, pass `expected=json.loads(path.read_text())` with the earlier
 `spec.json` and use a fresh output directory. Keep paths and build settings
 stable as described in [workspace coverage](rust-coverage.md).
 
-Run `python3 -m unittest tests.test_rust_dispatch -v` in the proof image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` in the proof image.
 The tests run a stable Cargo consumer, then check both widths of a generic
 function, a default method, an override and an implementation generated
 by a separate derive crate. Controls include an incorrect implementation
@@ -158,9 +155,11 @@ retained the derive call span and the compiler identity of the macro.
 Replacing the field with an empty field list changed the generated body
 and failed the same postcondition in both profiles.
 
-```python
-contracts = {
-    "scylla_cql_core::serialize::row::SerializeRow::is_empty": {"ensures": ["!result"]},
+```json
+{
+  "scylla_cql_core::serialize::row::SerializeRow::is_empty": {
+    "ensures": ["!result"]
+  }
 }
 ```
 
@@ -177,16 +176,9 @@ workspace item copies and compiler-generated adapters, independently of
 selected scalar laws. Check a profile with the same proof tools and lock
 used above.
 
-```python
-from cpp_contracts.rust_frontend.coverage import validate_coverage
-from cpp_contracts.verification.specialization import verify_specializations
-
-validate_coverage(inventory, replay=clean_rebuild)
-for profile in inventory["profiles"]:
-    report = verify_specializations(
-        profile, "environment/toolchain.lock.json",
-        "build/copies-" + profile["id"], tools,
-    )
+```sh
+cargo contracts inventory --all-profiles --format json
+cargo contracts verify --suite verification --json
 ```
 
 Each certificate includes a `spec.json` with the ordered argument and result
@@ -223,6 +215,6 @@ its decoded JSON as `expected=` when checking a fresh profile. This requires
 trusted compiler inputs and independent clean replay. These results do not
 establish functional equivalence of arbitrary MIR or machine code.
 
-Run `python3 -m unittest tests.test_rust_specialization` for two distinct row
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` for two distinct row
 types, a changed trait bound, a replaced specialization, a swapped adapter
 target and rejected argument and double-unwind equations.
