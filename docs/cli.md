@@ -652,3 +652,51 @@ Measures cold and warm downstream C++ or Rust build/test wall-clock latency, per
 
 - [`contracts.toml` & `boundaries.toml` Manifest Reference](contracts-toml.md)
 - [End-to-End User Flows](user-flows.md)
+
+### Checking finite decision tables
+
+Use `contracts decisions --profile NAME` in a C++ project with headers
+under `include/`. The probe takes the dialect from `contracts.toml` and
+accepts repeated `--define NAME=VALUE` arguments. Run it in the proof image
+with Clang and both AnTT kernels available. For Seastar, use
+`contracts seastar decisions --profile c++23-dev` for the pinned compiler,
+kernel identities and build flags.
+
+Put an independently reviewed table in `contracts/decisions.json`. For
+example, replace the target ID below with the binding of a pure method
+whose three-bit tag must be odd.
+
+```json
+[
+  {
+    "authority": "Example wire format, section 1",
+    "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "field": "tag",
+    "bits": 3,
+    "accepted": [1, 3, 5, 7]
+  }
+]
+```
+
+Use sorted distinct values within the field width. A reviewer must check
+the table against the external specification. Deriving the table from
+the implementation would let a shared mistake escape detection.
+
+The current fragment accepts an inline Boolean method on a class in a
+named namespace. Its single return expression may read an unsigned byte
+or a one-to-eight-bit field of that type. Supported operations include
+comparisons, Boolean combinations, conditional expressions, small
+nonnegative integer and enum constants, and low-bit masks. The method
+must be pure, modify nothing and never throw.
+
+For every field value, both kernels check the result against the table,
+the precondition, acceptance of the required result and rejection of its
+opposite. Exit 1 reports disagreements in `check.counterexamples`, with
+the implementation and both admissible result flags. Invalid bindings,
+unsupported code and kernel errors exit 2. Exit 0 is conditional on the
+selected definition and live, stable storage.
+
+Seastar verification report version 6 includes `decision_reports` when
+the table is present. A disagreement stops verification. The warm pass
+rechecks table bytes and preprocessing. The finite decision and source
+contract counters overlap. Executable preservation remains separate.

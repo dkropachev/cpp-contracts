@@ -6,6 +6,7 @@ pub mod bundle_cmd;
 pub mod check_cmd;
 pub mod cli;
 pub mod container;
+mod decisions;
 pub mod doctor_cmd;
 pub mod exec_cmd;
 pub mod features_cmd;
@@ -150,6 +151,16 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Check(args) => check_cmd::run(cli, args, out, err),
 
         // Wave 4 live verification & mutation commands (#295)
+        Commands::Decisions { profile, define } => {
+            match decisions::run(cli, profile, define, out) {
+                Ok(true) => ExitCode::Pass,
+                Ok(false) => ExitCode::GateFailed,
+                Err(error) => {
+                    let _ = writeln!(err, "contracts decisions: {error}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
         Commands::Protocol { model, build } => {
             let result = resolve_root(cli).and_then(|root| {
                 let report = protocol_cmd::check(&root, model, *build)?;
