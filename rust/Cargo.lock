@@ -416,6 +416,7 @@ dependencies = [
  "contracts-frontend-rust",
  "contracts-schema",
  "contracts-sidecar",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

@@ -41,6 +41,15 @@ impl Checked {
                 Ok(())
             },
         )?;
+        // All workers have joined. Release the remaining compiler output
+        // before the next phase allocates its own ASTs and proof bundles.
+        drop(units);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if !requests.is_empty() {
+            // SAFETY: glibc takes no pointers and only returns unused pages.
+            // This is a best-effort hint. It cannot reset the RSS high-water mark.
+            unsafe { libc::malloc_trim(0) };
+        }
         Ok(proofs)
     }
 }
