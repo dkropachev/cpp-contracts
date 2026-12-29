@@ -1,6 +1,8 @@
 //! Source-level gate accounting and finite drain proof. This deliberately
 //! produces no whole-suite or executable verdict.
+mod finalizer;
 mod lower;
+mod owner;
 
 use crate::coverage::SEASTAR_DECLARED_PROFILES;
 use crate::error::SeastarError;
@@ -170,7 +172,7 @@ fn capture(
             "-Xclang",
             "-ast-dump=json",
             "-Xclang",
-            "-ast-dump-filter=seastar::gate",
+            "-ast-dump-filter=gate",
             "-fsyntax-only",
             "-MD",
             "-MT",
@@ -242,6 +244,8 @@ from native.Nat use mod-eq_of_lt, add-mod_right
         }
     }
     src.push_str(proofs);
+    owner::emit(programs, &mut project, &mut src)?;
+    finalizer::emit(programs, &mut project, &mut src)?;
     project.add_file("src/Lib.antt", src);
     Ok(project)
 }
@@ -279,6 +283,14 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
     }
     let anchors = verify_pilot_source_anchors(root, SeastarPilotKind::Gate)?;
     let (targets, copy) = contracts(root, profile)?;
+    if anchors.sidecar_sha256 != "6b2b320f1832c5726ce100fb20fa578e702f821615d37a58e37e4fcae93bb1f6"
+    {
+        return Err(fail("unreviewed gate ownership contracts"));
+    }
+    let spec = &GATE_PILOT_SPEC;
+    let text = read_regular_to_string(&strict_contained_path(root, spec.sidecar_relpath)?)?;
+    let sidecar = parse_sidecar_str(spec.sidecar_relpath, &text, Some(spec.header_relpath))?;
+    let ownership = owner::targets(&sidecar, profile)?;
     crate::library::verify_embedded_seastar_manifest()?;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256
@@ -286,7 +298,8 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
     {
         return Err(fail("gate extraction requires pinned Clang 22.1.8"));
     }
-    let (programs, dependency_sha256) = capture(root, &compiler, &args)?;
+    let (mut programs, dependency_sha256) = capture(root, &compiler, &args)?;
+    let finalizer = finalizer::verify(root, profile, &compiler, &args, &sidecar, &mut programs)?;
     // The sidecar identities and theorem interpretation are reviewed for this
     // header only. Reject drift even outside the five lowered method bodies.
     if anchors.header_sha256 != "7c8da1ba6985f2bcb97d38d6d1002d54df5285da9c8a70007a16ef6bda24c741" {
@@ -299,7 +312,13 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
         "verifier_pin_sha256":sha256_file(&strict_contained_path(root,&cfg.toolchain.lock_file)?)?,
         "anchors":anchors,"compiler":compiler,"flags":args,"dependencies_sha256":dependency_sha256,
         "targets":targets,"programs":programs,"conditional_drain":drain_model()?,
-        "deleted_copy":copy,
+        "deleted_copy":copy,"ownership":ownership,"finalizer":finalizer,
+        "ownership_premises":[
+            "Each nonempty holder owns one registration. Copy has spare capacity even while closing.",
+            "Intrusive debug hooks preserve the represented pointer and count.",
+            "Exchange clears its source. Enter rejects closed admission and reports the gate exception.",
+            "Optional construction and moves transfer the represented registration without loss."
+        ],
         "assumptions":[
             "Clang and the restricted gate AST translation preserve the selected source operations",
             "live, exclusively borrowed gate on its owner shard, with a 64-bit count and a valid optional tag",
@@ -327,6 +346,8 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
         )));
     }
     if verify_pilot_source_anchors(root, SeastarPilotKind::Gate)? != anchors
+        || evidence["finalizer"]["header_sha256"] != sha256_file(&strict_contained_path(root, finalizer::HEADER)?)?
+        || evidence["finalizer"]["sidecar_sha256"] != sha256_file(&strict_contained_path(root, finalizer::SIDECAR)?)?
         || evidence["config_sha256"] != sha256_file(&config_path)?
         || evidence["verifier_pin_sha256"]
             != sha256_file(&strict_contained_path(root, &cfg.toolchain.lock_file)?)?
@@ -400,7 +421,19 @@ mod tests {
                 true
             );
             let checked = &report["antt_receipt"]["dual_kernel"];
-            assert_eq!(checked["axioms_none_count"], 13);
+            assert_eq!(
+                report["evidence"]["ownership"].as_array().unwrap().len(),
+                14
+            );
+            assert_eq!(
+                report["evidence"]["finalizer"]["targets"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                7
+            );
+            assert_eq!(report["evidence"]["finalizer"]["report"]["passed"], true);
+            assert_eq!(checked["axioms_none_count"], 31);
             assert_eq!(checked["terminal_passed"], true);
             assert!(bindings.insert(report["evidence_sha256"].as_str().unwrap().to_owned()));
             if let Some(out) = std::env::var_os("SEASTAR_PROOF_OUTPUT") {
@@ -434,6 +467,30 @@ mod tests {
         // fail in the proof checker, independently of the source guards.
         let mut programs: BTreeMap<String, String> =
             serde_json::from_value(reports[0]["evidence"]["programs"].clone()).unwrap();
+        for (method, wrong) in [
+            ("owner_233", "write (literal 8) (cell (literal 9))"),
+            ("owner_248", "write (literal 8) (literal 0)"),
+            ("owner_274", "skip"),
+            ("async_finally", "finish 1 (cell (literal 4)) (literal 0)"),
+        ] {
+            let mut mutant = programs.clone();
+            assert!(mutant.insert(method.into(), wrong.into()).is_some());
+            let project = project(&mutant, "mutant").unwrap();
+            let error = AnTTRunner::discover()
+                .unwrap()
+                .verify_project(&project)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    contracts_antt::AnTTError::ElaborationFailed {
+                        exit_code: Some(_),
+                        ..
+                    }
+                ),
+                "{method}: {error:?}"
+            );
+        }
         let original = &programs["try_enter"];
         let mutant = original.replace("(literal 1)", "(literal 2)");
         assert_ne!(&mutant, original);
@@ -477,6 +534,19 @@ mod tests {
             let err = capture(dest, &compiler, &args).unwrap_err();
             assert!(
                 err.to_string().contains("unsupported gate statement"),
+                "{err}"
+            );
+        }
+        for (from, to) in [
+            ("_g->_count++;", "_g->_count--;"),
+            ("g->leave();", "(void)g;"),
+        ] {
+            let changed = body.replacen(from, to, 1);
+            assert_ne!(changed, body);
+            std::fs::write(&header, changed).unwrap();
+            let err = capture(dest, &compiler, &args).unwrap_err();
+            assert!(
+                err.to_string().contains("unexpected gate operation"),
                 "{err}"
             );
         }

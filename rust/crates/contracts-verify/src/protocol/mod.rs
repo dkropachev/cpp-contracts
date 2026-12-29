@@ -5,6 +5,7 @@ pub use dispatch::Dispatch;
 mod drain;
 pub use drain::{Job, Replacement};
 mod observation;
+mod resource;
 mod response;
 mod transitions;
 pub use transitions::TransitionDomain;
@@ -91,6 +92,14 @@ pub enum Claim {
         report: States,
         truth: States,
         hidden: Names,
+    },
+    Resource {
+        name: String,
+        acquire: Names,
+        release: Names,
+        held: States,
+        #[serde(default)]
+        empty: States,
     },
     Invariant {
         name: String,
@@ -466,6 +475,13 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
                 )?;
                 (name, sys.knowledge(report, truth, hidden))
             }
+            Claim::Resource {
+                name,
+                acquire,
+                release,
+                held,
+                empty,
+            } => (name, sys.resource(acquire, release, held, empty)?),
             Claim::Invariant { name, forbidden } => {
                 sys.check_forbidden(forbidden)?;
                 require(!forbidden.is_empty(), "empty invariant")?;

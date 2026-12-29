@@ -1,0 +1,9 @@
+
+-- A handle is null (0), the first resource (1) or a distinct resource (2).
+abbrev owner_case : Code → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+owner_case c d s same closed dst src saved debit credit thrown =
+    let before = put (put (put (put (λ _. 0) 8 d) 9 s) 10 same) 11 closed in
+    let after = run c (λ _. 0) before in
+    eqb (after 0) 0 && eqb (after 8) dst && eqb (after 9) src
+      && eqb (after 12) saved && eqb (after 13) debit
+      && eqb (after 14) credit && eqb (after 15) thrown

@@ -321,3 +321,34 @@ fn transition_binding_covers_hidden_choices_terminals_and_unreachable_states() {
     assert!(TransitionDomain::new(&spec, &["other".into()]).is_err());
     assert!(TransitionDomain::new(&spec, &vec!["reply".into(); 25_001]).is_err());
 }
+
+#[test]
+fn finalization_keeps_ownership_until_each_exit_and_needs_progress_premises() {
+    let spec: Value =
+        serde_json::from_str(include_str!("../../../../examples/protocol/finally.json")).unwrap();
+    let good = check(spec.clone());
+    assert!(good.passed);
+    assert!(good.claims["lifetime"].assumptions.is_empty());
+    assert_eq!(good.claims["cleanup"].assumptions.len(), 1);
+    assert_eq!(good.claims["completion"].assumptions.len(), 2);
+    for (from, event, to) in [
+        (2, "destroy", 3),
+        (2, "admit", 2),
+        (0, "destroy", 7),
+        (5, "leak", 6),
+    ] {
+        let mut bad = spec.clone();
+        bad["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"from":from, "event":event, "to":to}));
+        let report = check(bad);
+        assert_eq!(report.claims["lifetime"].outcome, ProofStatus::Violated);
+        assert!(!report.claims["lifetime"].traces.is_empty());
+    }
+    let mut stalled = spec;
+    stalled["claims"][2]["services"] = json!(["dispatch"]);
+    let report = check(stalled);
+    assert_eq!(report.claims["completion"].outcome, ProofStatus::Violated);
+    assert_eq!(report.claims["lifetime"].outcome, ProofStatus::Conditional);
+}

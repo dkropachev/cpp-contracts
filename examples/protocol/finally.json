@@ -1,0 +1,32 @@
+{
+  "name": "finalizer owns a registration until completion",
+  "initial": 0,
+  "states": ["start","invoke","pending","success","failure","cancelled","delivered","rejected"],
+  "terminal":[6,7],
+  "transitions":[
+    {"from":0,"event":"closed","to":7},
+    {"from":0,"event":"admit","to":1},
+    {"from":1,"event":"attach","to":2},
+    {"from":1,"event":"throw","to":4},
+    {"from":2,"event":"wait","to":2},
+    {"from":2,"event":"resolve","to":3},
+    {"from":2,"event":"reject","to":4},
+    {"from":2,"event":"cancel","to":5},
+    {"from":3,"event":"queued","to":3},
+    {"from":4,"event":"queued","to":4},
+    {"from":5,"event":"queued","to":5},
+    {"from":3,"event":"destroy","to":6},
+    {"from":4,"event":"destroy","to":6},
+    {"from":5,"event":"destroy","to":6}
+  ],
+  "services":[
+    {"name":"settlement","events":["resolve","reject","cancel"],"provider":{"kind":"environment","assumption":"A pending callback eventually completes or signals a failure, including cancellation."}},
+    {"name":"dispatch","events":["destroy"],"provider":{"kind":"environment","assumption":"A runnable finalizer is eventually dispatched and destroyed."}}
+  ],
+  "claims":[
+    {"name":"lifetime","kind":"resource","acquire":["admit"],"release":["destroy"],"held":[1,2,3,4,5],"empty":[0,6,7]},
+    {"name":"cleanup","kind":"response","trigger":[3,4,5],"target":[6],"services":["dispatch"]},
+    {"name":"completion","kind":"response","trigger":[1],"target":[6],"services":["settlement","dispatch"]},
+    {"name":"cancellation","kind":"fault","event":"cancel","at":[2],"recovery":"cleanup"}
+  ]
+}

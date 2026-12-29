@@ -66,44 +66,92 @@ pub fn checked(profile: &str, gate: &Value, deleted: &Value) -> Result<Vec<Evide
     }
     let shown: BTreeSet<String> =
         serde_json::from_value(gate["antt_receipt"]["dual_kernel"]["shown_theorems"].clone())?;
-    for target in e["targets"].as_array().ok_or_else(fail)? {
-        let claims: BTreeSet<String> = serde_json::from_value(target["theorems"].clone())?;
-        if !claims
-            .iter()
-            .all(|name| shown.contains(&format!("gate_methods.{name}")))
-        {
-            return Err(fail());
-        }
-        let safety = Fact {
-            receipt_sha256: gate_digest.clone(),
-            claims,
-            premises: serde_json::from_value(e["assumptions"].clone())?,
-        };
-        let mut facts = BTreeMap::new();
-        if target["name"] == "seastar::gate::close" {
-            if !safety.claims.contains("drain_all") {
+    let finalizer = &e["finalizer"];
+    if finalizer["report"]["passed"] != true {
+        return Err(fail());
+    }
+    for (targets, kind) in [
+        (&e["targets"], Kind::SourceSafety),
+        (&e["ownership"], Kind::Ownership),
+        (&finalizer["targets"], Kind::Exit),
+    ] {
+        for target in targets.as_array().ok_or_else(fail)? {
+            let binding = if target["owner"]["file"] == finalizer["header"] {
+                finalizer
+            } else {
+                a
+            };
+            let claims: BTreeSet<String> = serde_json::from_value(target["theorems"].clone())?;
+            if !claims
+                .iter()
+                .all(|name| shown.contains(&format!("gate_methods.{name}")))
+            {
                 return Err(fail());
             }
-            let mut progress = safety.clone();
-            progress.claims = BTreeSet::from(["drain_all".into(), "all-registrations".into()]);
-            progress
-                .premises
-                .extend(serde_json::from_value::<Vec<String>>(
-                    gate["progress"]["premises"].clone(),
-                )?);
-            facts.insert(Kind::Progress, progress);
+            let mut safety = Fact {
+                receipt_sha256: gate_digest.clone(),
+                claims,
+                premises: serde_json::from_value(e["assumptions"].clone())?,
+            };
+            let mut facts = BTreeMap::new();
+            if kind == Kind::Ownership || kind == Kind::Exit {
+                safety
+                    .premises
+                    .extend(serde_json::from_value::<Vec<String>>(
+                        e["ownership_premises"].clone(),
+                    )?);
+            }
+            if kind == Kind::Exit {
+                safety
+                    .premises
+                    .extend(serde_json::from_value::<Vec<String>>(
+                        finalizer["premises"].clone(),
+                    )?);
+                // Callback lifetime is a property of the gate wrappers, not
+                // arbitrary users of future::finally.
+                if binding == a {
+                    safety.claims.insert("lifetime".into());
+                    let mut progress = safety.clone();
+                    progress.claims = BTreeSet::from([
+                        "completion".into(),
+                        "cleanup".into(),
+                        "cancellation".into(),
+                    ]);
+                    for statement in finalizer["report"]["environment"]
+                        .as_object()
+                        .ok_or_else(fail)?
+                        .values()
+                    {
+                        progress.premises.insert(text(statement)?);
+                    }
+                    facts.insert(Kind::Progress, progress);
+                }
+            }
+            if target["name"] == "seastar::gate::close" {
+                if !safety.claims.contains("drain_all") {
+                    return Err(fail());
+                }
+                let mut progress = safety.clone();
+                progress.claims = BTreeSet::from(["drain_all".into(), "all-registrations".into()]);
+                progress
+                    .premises
+                    .extend(serde_json::from_value::<Vec<String>>(
+                        gate["progress"]["premises"].clone(),
+                    )?);
+                facts.insert(Kind::Progress, progress);
+            }
+            facts.insert(kind, safety);
+            rows.push(Evidence {
+                profile_id: profile.into(),
+                target_id: text(&target["target_id"])?,
+                qualified_name: text(&target["name"])?,
+                source_file: text(&binding["header"])?,
+                source_sha256: text(&binding["header_sha256"])?,
+                sidecar_sha256: text(&binding["sidecar_sha256"])?,
+                block_sha256: text(&target["contract_sha256"])?,
+                facts,
+            });
         }
-        facts.insert(Kind::SourceSafety, safety);
-        rows.push(Evidence {
-            profile_id: profile.into(),
-            target_id: text(&target["target_id"])?,
-            qualified_name: text(&target["name"])?,
-            source_file: text(&a["header"])?,
-            source_sha256: text(&a["header_sha256"])?,
-            sidecar_sha256: text(&a["sidecar_sha256"])?,
-            block_sha256: text(&target["contract_sha256"])?,
-            facts,
-        });
     }
     Ok(rows)
 }
