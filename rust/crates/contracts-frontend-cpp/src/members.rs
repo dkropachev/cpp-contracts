@@ -1202,6 +1202,13 @@ fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> 
                     if nr == ne || unnamed_record_matches(&nr, &ne) {
                         return true;
                     }
+                    // Function-local classes appear unqualified in Clang's `this` type
+                    // (e.g. `const posix_network_interface_impl *`) while the sidecar
+                    // qualifies them with the enclosing function name.
+                    if !nr.contains("::") && !nr.contains('(') && ne.ends_with(&format!("::{nr}"))
+                    {
+                        return true;
+                    }
                     allow_template_args
                         && strip_template_args(&nr).is_some_and(|stripped| {
                             stripped == ne || unnamed_record_matches(&stripped, &ne)
@@ -1616,7 +1623,22 @@ fn param_shift_left(n: &Value, param: &Value, result_ty: &str) -> Option<Read> {
     })
 }
 
+fn empty_void_noop(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
+    let (result_ty, _) = split_signature(&block.bind.canonical_signature)?;
+    if result_ty != "void" {
+        return None;
+    }
+    let (body, params) = nodes.split_last()?;
+    (body["kind"] == "CompoundStmt"
+        && children(body).is_empty()
+        && params.iter().all(inert_parameter))
+    .then_some(Member::NoOp)
+}
+
 fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
+    if let Some(noop) = empty_void_noop(block, nodes) {
+        return Some(noop);
+    }
     let (body, params) = nodes.split_last()?;
     let ret = single_return_stmt(body)?;
     let expression = one(ret)?;
@@ -5005,6 +5027,136 @@ bool c7(const void* self, const void* arg0);
             );
             assert!(!ext2.contains_key("clang:se_bad_shift"));
             assert!(!ext2.contains_key("clang:se_bad_const"));
+
+            // Real Clang 22 E2E test for stateless empty-body void NoOps
+            // (free function, static method, inert-param lambda) and function-local
+            // class receiver matching.
+            let src3 = dir.path().join("noop_and_local_e2e.cc");
+            let cpp3 = r#"
+namespace loc {
+struct err {};
+struct non_inert { ~non_inert() {} };
+inline void ntoh() {}
+inline void bad_noop(non_inert x) {}
+struct holder {
+    static void static_nop() {}
+};
+inline unsigned make_local() {
+    class local_iface final {
+        unsigned _index = 7;
+    public:
+        unsigned index() const { return _index; }
+    };
+    auto handler = [](const err&) {};
+    handler(err{});
+    local_iface iface;
+    return iface.index();
+}
+}
+"#;
+            std::fs::write(&src3, cpp3).unwrap();
+            let out3 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=loc::",
+                ])
+                .arg(&src3)
+                .output()
+                .unwrap();
+            assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+            let json3 = String::from_utf8(out3.stdout).unwrap();
+            let loc3 = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp3.find(needle).unwrap();
+                let prefix = &cpp3[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (l1, c1, o1) = loc3("ntoh()");
+            let (l2, c2, o2) = loc3("bad_noop(");
+            let (l3, c3, o3) = loc3("static_nop()");
+            let (l4, c4, o4) = loc3("index() const");
+            let (l5, c5, o5) = loc3("[](const err&)");
+            let sc3 = format!(
+                r#"
+//@ target loc::ntoh()
+//@ bind {{"canonical_signature":"void ()","id":"clang:nl_ntoh","owner":{{"column":{c1},"file":"noop_and_local_e2e.cc","line":{l1},"offset":{o1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies nothing
+void c1();
+
+//@ target loc::bad_noop(loc::non_inert)
+//@ bind {{"canonical_signature":"void (loc::non_inert)","id":"clang:nl_bad","owner":{{"column":{c2},"file":"noop_and_local_e2e.cc","line":{l2},"offset":{o2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies nothing
+void c2(int x);
+
+//@ target loc::holder::static_nop()
+//@ bind {{"canonical_signature":"void ()","id":"clang:nl_static","owner":{{"column":{c3},"file":"noop_and_local_e2e.cc","line":{l3},"offset":{o3}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":true}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies nothing
+void c3();
+
+//@ target loc::make_local::local_iface::index() const
+//@ bind {{"canonical_signature":"unsigned int () const","id":"clang:nl_local","owner":{{"column":{c4},"file":"noop_and_local_e2e.cc","line":{l4},"offset":{o4}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._index
+//@ throws false
+//@ modifies nothing
+unsigned int c4(const void* self);
+
+//@ target loc::make_local::(lambda at noop_and_local_e2e.cc:{l5}:{c5})::operator()(const loc::err &) const
+//@ bind {{"canonical_signature":"void (const loc::err &) const","id":"clang:nl_lam","owner":{{"column":{c5},"file":"noop_and_local_e2e.cc","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self == old(self)
+//@ throws false
+//@ modifies nothing
+void c5(const void* self, const void* arg0);
+"#
+            );
+            let parsed3 = contracts_sidecar::parse_sidecar_str(
+                "noop_and_local_e2e.cc.contracts.hpp",
+                &sc3,
+                Some("noop_and_local_e2e.cc"),
+            )
+            .unwrap();
+            let refs3: Vec<&TargetBlock> = parsed3.target_blocks.iter().collect();
+            let ext3 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json3.as_bytes()), &refs3)
+                    .unwrap();
+            assert_eq!(ext3.get("clang:nl_ntoh"), Some(&Member::NoOp));
+            assert_eq!(ext3.get("clang:nl_static"), Some(&Member::NoOp));
+            assert_eq!(ext3.get("clang:nl_lam"), Some(&Member::NoOp));
+            assert_eq!(
+                ext3.get("clang:nl_local"),
+                Some(&Member::Getter(Read::Field("_index".into())))
+            );
+            assert!(!ext3.contains_key("clang:nl_bad"));
+
+            // Negative controls for function-local receiver matching: wrong local name,
+            // lambda receiver, or foreign qualified receiver must be rejected.
+            let wrong_local = json!({"kind": "CXXThisExpr", "type": {"qualType": "const other_iface *"}});
+            assert!(!receiver_matches_mode(&wrong_local, "loc::make_local::local_iface", false));
+            let foreign_qual = json!({"kind": "CXXThisExpr", "type": {"qualType": "const other::local_iface *"}});
+            assert!(!receiver_matches_mode(&foreign_qual, "loc::make_local::local_iface", false));
+            let lambda_this = json!({"kind": "CXXThisExpr", "type": {"qualType": "const (lambda at a.cc:1:1) *"}});
+            assert!(!receiver_matches_mode(&lambda_this, "loc::make_local::(lambda at b.cc:2:2)", false));
         }
     }
 }
