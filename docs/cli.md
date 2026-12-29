@@ -581,6 +581,15 @@ location. This proves the returned pointer value for the selected body.
 It leaves the pointee lifetime and virtual dispatch to the caller.
 Dependent results and pointer conversions need separate proofs.
 
+A primary class template can return an lvalue reference to a direct
+field, including a field with an alias such as `using buffer = chunk<T>`.
+Clang must bind the returned expression to that field without a copy,
+temporary or conversion. The result must match the field spelling and
+receiver qualification. A matching libclang cursor confirms the canonical
+reference signature. The check excludes bitfields, mutable fields and
+references to a bare type parameter. The caller must satisfy every named
+requirement and keep the receiver and field alive while using the reference.
+
 For example, `size_t size() const { return count; }` can qualify when
 `count` is a `size_t` member independent of the template argument. A
 dependent conversion or an overloaded comparison cannot qualify. An

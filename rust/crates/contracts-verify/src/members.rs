@@ -1227,8 +1227,8 @@ pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suff
     t.bind.template_context.is_empty() && getter_clauses(t, post, guard, suffix)
 }
 
-/// The primary definition has a fixed scalar or pointer read independent of all
-/// template arguments. Specializations with different bodies are separate
+/// The primary definition returns a scalar, pointer or direct field reference
+/// without a dependent conversion. Specializations with different bodies are separate
 /// definitions and need their own evidence.
 pub fn primary_read_contract(
     t: &TargetBlock,
@@ -1239,10 +1239,13 @@ pub fn primary_read_contract(
     let Some((_, suffix)) = t.bind.canonical_signature.split_once("()") else {
         return false;
     };
-    let guard = t.antt_decls.first().map(|decl| decl.name.as_str());
+    let guards: Vec<_> = t.antt_decls.iter().map(|d| d.name.as_str()).collect();
     read.matches(t, member)
         && !t.bind.template_context.is_empty()
-        && getter_clauses(t, &eq.clause, guard, suffix)
+        && getter_requirements(t, &eq.clause, &guards, suffix)
+        && (!matches!(member, Member::Getter(Read::RefField(_)))
+            || matches!(t.stub.params.as_slice(), [p]
+                if p.name == "self" && p.is_ref && p.is_const == t.bind.qualifiers.is_const))
         && equation(member, &eq.clause).is_some_and(|actual| {
             actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields
         })
