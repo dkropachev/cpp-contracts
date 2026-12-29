@@ -172,12 +172,13 @@ fn split_params_and_suffix(rest: &str) -> Option<(&str, &str)> {
 
 fn move_transfer_clauses(clause: &str) -> Option<(String, std::collections::BTreeMap<String, String>)> {
     let parts: Vec<&str> = clause.split(" && ").map(str::trim).collect();
-    if parts.is_empty() || !parts.len().is_multiple_of(2) {
+    let (pairs, rem) = parts.as_chunks::<2>();
+    if pairs.is_empty() || !rem.is_empty() {
         return None;
     }
     let mut param_name: Option<String> = None;
     let mut out = std::collections::BTreeMap::new();
-    for pair in parts.chunks_exact(2) {
+    for pair in pairs {
         let (copy_lhs, copy_rhs) = pair[0].split_once(" == ")?;
         let field = copy_lhs.trim().strip_prefix("self.")?;
         if !ident(field) {
