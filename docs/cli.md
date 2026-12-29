@@ -407,7 +407,10 @@ full-contract cache hits and executable preservation.
 
 The optional `getter-backend` command builds a Rattle model and an
 isolated C++ probe for a direct unsigned-byte bitfield getter in a
-two-byte record. Use the pinned image, a fresh output directory and
+two-byte record. The supported builds are C++23 and C++26 development
+and release. Debug builds add sanitizer calls and shadow-memory checks
+outside this instruction model. They remain enabled for source checks
+and the main pilot matrix. Use the pinned image, a fresh output directory and
 a writable Bazel output root. Prime the Bazel repository downloads
 before an offline run. The lockfile ships with the verifier. This
 separate experiment can use several GiB of build storage.

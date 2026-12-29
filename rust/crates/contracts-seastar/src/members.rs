@@ -220,6 +220,10 @@ pub fn getter_backend(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, SeastarError> {
+    let flags = crate::gate::flags(profile)?;
+    if flags.iter().any(|arg| arg.starts_with("-fsanitize=")) {
+        return Err(fail("unsupported getter probe: sanitizer callbacks and shadow memory require additional instruction and runtime checks"));
+    }
     let root = root.canonicalize().map_err(fail)?;
     let (sidecars, _) = contracts_sidecar::scan_and_parse(
         &root,
@@ -262,7 +266,7 @@ pub fn getter_backend(
     let image = contracts_exec::bitfield::compile(
         work,
         &compiler,
-        &crate::gate::flags(profile)?,
+        &flags,
         &root.join("include"),
         header,
         &t.qualified_name,
@@ -331,5 +335,14 @@ fn real_member_batch() {
             proofs.iter().any(|p| !p["member"][kind].is_null()),
             "missing {kind}"
         );
+    }
+}
+
+#[test]
+fn instrumented_getters_do_not_start_a_standalone_backend() {
+    let absent = Path::new("unused");
+    for profile in ["c++23-debug", "c++26-debug"] {
+        let error = getter_backend(absent, profile, "getter", absent, absent).unwrap_err();
+        assert!(error.to_string().contains("sanitizer callbacks"));
     }
 }
