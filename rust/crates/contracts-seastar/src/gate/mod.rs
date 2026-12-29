@@ -125,6 +125,7 @@ fn contracts(root: &Path, profile: &str) -> Result<(Vec<Value>, Value)> {
         "target_id":copy.bind.id, "name":copy.qualified_name,
         "contract_sha256":copy.block_sha256, "owner":copy.bind.owner,
         "probe":GATE_PROBE, "explicitly_deleted":true,
+        "contract_excludes_call":contracts_frontend_cpp::deleted::contract_excludes_call(copy),
         "copy_constructible":false, "move_constructible":true,
         "scope":"declaration-only", "executable_outcome":"unproved"
     });

@@ -470,6 +470,21 @@ the database digest and checks the preprocessed inputs and resolved
 dependencies of each batch. The build here supplies parser headers. Use
 `contracts projection` for checks against a production translation unit.
 
+#### Deleted C++ declarations
+
+The verifier checks declarations in public headers, private headers and
+implementation files. Source text only selects candidates. Clang must
+identify an explicit deletion at the bound file, line, column and offset.
+Defaulted members and implicit deletions do not qualify.
+
+In `deleted_declaration_reports` and `source_tu_reports`, inspect
+`contract_excludes_call` alongside the compiler evidence. This flag requires
+exactly four clauses, with `requires false`, `ensures false`, `throws false`
+and `modifies nothing`. A false postcondition by itself still allows calls.
+Only the compiler observation establishes the C++ restriction. These rows
+stay in the full inventory with declaration evidence and no executable
+proof or full cache hit.
+
 #### Automatic member equations
 
 Each profile in `member_reports` records one batched header probe, its

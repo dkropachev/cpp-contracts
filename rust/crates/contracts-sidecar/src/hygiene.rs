@@ -188,7 +188,7 @@ fn throws_typed_re() -> &'static Regex {
 
 /// Extract the owner class prefix and final method/function name from `qualified_name`,
 /// handling nested templates, `operator()`, and lambdas accurately.
-fn split_owner_and_fn(qualified_name: &str) -> (String, String) {
+pub fn split_owner_and_fn(qualified_name: &str) -> (String, String) {
     let trimmed = qualified_name.trim();
     // Split on top-level `::` (outside `<...>` and `(...)`)
     let bytes = trimmed.as_bytes();
