@@ -86,19 +86,6 @@ fn check_bitfield_getters(
     let mut out = BTreeMap::new();
     for &profile in SEASTAR_DECLARED_PROFILES {
         let flags = crate::gate::flags(profile)?;
-        if flags.iter().any(|arg| arg.starts_with("-fsanitize=")) {
-            out.insert(
-                profile.to_string(),
-                serde_json::json!({
-                    "profile": profile,
-                    "status": "unsupported",
-                    "executable_outcome": "unproved",
-                    "whole_project_complete": false,
-                    "reason": "sanitizer callbacks and shadow memory require additional instruction and runtime checks",
-                }),
-            );
-            continue;
-        }
         let sub = work_dir.join(format!("bitfield-getters-{profile}"));
         if sub.exists() {
             fs::remove_dir_all(&sub).map_err(|source| SeastarError::Io {
@@ -493,4 +480,38 @@ fn matrix_spec(
             },
         ],
     })
+}
+
+#[test]
+fn sanitized_bitfields() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let compiler = contracts_exec::llvm_ir::probe_compiler_identity(
+        &contracts_exec::llvm_ir::discover_compiler("clang++").unwrap(),
+    )
+    .unwrap();
+    for profile in ["c++23-debug", "c++26-debug"] {
+        let report = contracts_exec::bitfield::compile_batch(
+            &work.path().join(profile),
+            &compiler,
+            &crate::gate::flags(profile).unwrap(),
+            &root.join("include"),
+            "seastar/websocket/parser.hh",
+            "seastar::experimental::websocket::frame_header",
+            FRAME_HEADER_GETTERS,
+        )
+        .unwrap();
+        assert_eq!(report["sanitizers"]["shadow_reads"], 2);
+        assert_eq!(
+            report["linked_image"]["locations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            14
+        );
+        assert_eq!(report["projections"].as_array().unwrap().len(), 7);
+    }
 }

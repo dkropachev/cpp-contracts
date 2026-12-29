@@ -655,7 +655,14 @@ pub fn parse_linked_elf_tables(data: &[u8]) -> Result<LinkedElfTables, ExecError
         let name_off = rd_u32(data, base)? as usize;
         let sh_addr = rd_u64(data, base + 16)?;
         let sh_offset = rd_u64(data, base + 24)? as usize;
-        let sh_size = rd_u64(data, base + 32)? as usize;
+        // SHT_NOBITS (e.g. the sanitizer runtime's large .bss) consumes
+        // memory but has no file payload. Never slice the file by its
+        // virtual size. Keep only the file-backed extent in this parser.
+        let sh_size = if rd_u32(data, base + 4)? == 8 {
+            0
+        } else {
+            rd_u64(data, base + 32)? as usize
+        };
         let sh_link = rd_u32(data, base + 40)? as usize;
         let sh_info = rd_u32(data, base + 44)? as usize;
         if sh_offset.checked_add(sh_size).is_none_or(|e| e > data.len()) {

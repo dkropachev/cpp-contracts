@@ -1,6 +1,7 @@
 //! Exhaustive return-bit correspondence for a two-byte little-endian
 //! record. Only the complete, side-effect-free instruction forms below are
 //! admitted. The caller supplies a fresh Clang record layout and IR module.
+mod sanitized;
 use crate::{
     linked::{check_pie, Body},
     target_x86_64::parse_elf64_object,
@@ -328,6 +329,15 @@ pub fn compile_batch(
             spec.symbol, spec.method
         ));
     }
+    let debug = flags.iter().any(|f| f.starts_with("-fsanitize="));
+    if debug {
+        for sanitizer in ["address", "undefined", "vptr"] {
+            if !flags.contains(&format!("-fsanitize={sanitizer}")) {
+                return Err(invalid());
+            }
+        }
+        source.push_str("int main() {return 0;}\n");
+    }
     std::fs::create_dir_all(work).map_err(|e| ExecError::Extraction(e.to_string()))?;
     contracts_schema::atomic_write_bytes(&work.join("getters.cc"), source.as_bytes())?;
     let invoke = |args: &[String], initial: bool| -> Result<String> {
@@ -347,6 +357,47 @@ pub fn compile_batch(
         }
         String::from_utf8(out.stdout).map_err(|_| invalid())
     };
+    if debug {
+        let dump = invoke(
+            &[
+                "-fPIE",
+                "-g0",
+                "-Xclang",
+                "-fdump-record-layouts",
+                "-S",
+                "-emit-llvm",
+                "getters.cc",
+                "-o",
+                "getters.ll",
+            ]
+            .map(String::from),
+            true,
+        )?;
+        invoke(
+            &["-fPIE", "-c", "-O2", "getters.ll", "-o", "getters.o"].map(String::from),
+            false,
+        )?;
+        invoke(
+            &[
+                "-pie",
+                "-fsanitize=address,undefined,vptr",
+                "getters.o",
+                "-o",
+                "getters.pie",
+            ]
+            .map(String::from),
+            false,
+        )?;
+        let mut result = sanitized::verify(work, &dump, record, specs)?;
+        if read_regular_to_string(&work.join("getters.cc"))? != source {
+            return Err(invalid());
+        }
+        result["header"] = json!(header);
+        result["probe"] = json!(source);
+        result["compiler"] = json!(compiler);
+        result["flags"] = json!(flags);
+        return Ok(result);
+    }
     let dump = invoke(
         &[
             "-g0",
@@ -476,8 +527,16 @@ define hidden zeroext range(i8 0, 2) i8 @read_value(ptr noundef nonnull readonly
         let p = Path::new("unused");
         assert!(compile_batch(p, &dummy, &[], p, "a.hh", "x::y", &[]).is_err());
         let dup = [
-            GetterSpec { symbol: "s", method: "m", field: "f" },
-            GetterSpec { symbol: "s", method: "m2", field: "f2" },
+            GetterSpec {
+                symbol: "s",
+                method: "m",
+                field: "f",
+            },
+            GetterSpec {
+                symbol: "s",
+                method: "m2",
+                field: "f2",
+            },
         ];
         assert!(compile_batch(p, &dummy, &[], p, "a.hh", "x::y", &dup).is_err());
         assert!(compile_batch(p, &dummy, &[], p, "../a.hh", "x::y", &dup[..1]).is_err());
