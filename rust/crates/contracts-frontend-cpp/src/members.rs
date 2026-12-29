@@ -188,11 +188,20 @@ fn strip_noop(mut n: &Value) -> &Value {
         ) && n["castKind"] == "NoOp"
         {
             if let Some(inner) = one(n) {
-                if ty(inner).map(|t| t.trim_start_matches("const "))
-                    == ty(n).map(|t| t.trim_start_matches("const "))
-                {
-                    n = inner;
-                    continue;
+                if let (Some(it), Some(ot)) = (ty(inner), ty(n)) {
+                    let it_nc = it.trim_start_matches("const ");
+                    let ot_nc = ot.trim_start_matches("const ");
+                    let same = it_nc == ot_nc
+                        || (!it.contains("volatile")
+                            && !ot.contains("volatile")
+                            && copyable_value_type(it_nc)
+                            && copyable_value_type(ot_nc)
+                            && (same_qualified_name(it_nc, ot_nc)
+                                || same_qualified_name(ot_nc, it_nc)));
+                    if same {
+                        n = inner;
+                        continue;
+                    }
                 }
             }
         }
@@ -633,6 +642,10 @@ fn read(n: &Value) -> Option<Read> {
 }
 
 fn assignable_type(ty: &str) -> bool {
+    value_type(ty) || copyable_value_type(ty)
+}
+
+fn direct_assignable_type(ty: &str) -> bool {
     value_type(ty) || enum_like_type(ty)
 }
 
@@ -662,7 +675,11 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
         }
         return None;
     }
-    if ty(value)? != expected_ty {
+    if ty(value)? != expected_ty
+        && !(copyable_value_type(expected_ty)
+            && (same_qualified_name(ty(value)?, expected_ty)
+                || same_qualified_name(expected_ty, ty(value)?)))
+    {
         return None;
     }
     let inner = strip_noop(value);
@@ -696,7 +713,7 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
             _ => {}
         }
     }
-    if enum_like_type(expected_ty)
+    if copyable_value_type(expected_ty)
         && inner["kind"] == "CXXConstructExpr"
         && inner["constructionKind"] == "complete"
     {
@@ -718,7 +735,7 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
             }
         }
     }
-    let reference = load_with(value, assignable_type)?;
+    let reference = load_with(value, direct_assignable_type)?;
     if reference["kind"] != "DeclRefExpr" {
         return None;
     }
@@ -849,7 +866,7 @@ fn parse_copy_assign_stmt(
         return None;
     }
     let lhs_ty = ty(lhs)?;
-    if !enum_like_type(lhs_ty) || lhs_ty.contains("volatile") {
+    if !copyable_value_type(lhs_ty) || lhs_ty.contains("volatile") {
         return None;
     }
     let op_ty = op_decl["type"]["desugaredQualType"]
@@ -929,7 +946,7 @@ fn setter(
             return None;
         }
         let lhs_ty = ty(lhs)?;
-        if !assignable_type(lhs_ty) || lhs_ty.contains("volatile") {
+        if !direct_assignable_type(lhs_ty) || lhs_ty.contains("volatile") {
             return None;
         }
         let initial = match parse_initial(rhs, lhs_ty, &ids) {
@@ -939,7 +956,7 @@ fn setter(
                 if assign_stmts.len() != 1 || ty(rhs) != Some(lhs_ty) {
                     return None;
                 }
-                let src = load_with(rhs, assignable_type)?;
+                let src = load_with(rhs, direct_assignable_type)?;
                 let src_name = member_path(src)?;
                 if !has_this(src) || !receiver_matches_mode(src, record, templated) {
                     return None;
@@ -1542,6 +1559,23 @@ pub fn lvalue_ref_type(ty: &str) -> bool {
     ty.ends_with(" &") && !ty.ends_with("&&") && !ty.contains("volatile")
 }
 
+fn balanced_angles(s: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 pub fn enum_like_type(ty: &str) -> bool {
     !ty.is_empty()
         && !value_type(ty)
@@ -1553,6 +1587,19 @@ pub fn enum_like_type(ty: &str) -> bool {
         && ty != "void"
 }
 
+pub fn copyable_value_type(ty: &str) -> bool {
+    !ty.is_empty()
+        && !value_type(ty)
+        && !ty.contains('*')
+        && !ty.contains('&')
+        && !ty.contains("volatile")
+        && !ty.contains('(')
+        && !ty.contains("type-parameter-")
+        && !ty.contains("<dependent")
+        && ty != "void"
+        && balanced_angles(ty)
+}
+
 fn strip_tag_prefix(s: &str) -> &str {
     let s = s.trim_start_matches("::");
     s.strip_prefix("struct ")
@@ -1562,10 +1609,59 @@ fn strip_tag_prefix(s: &str) -> &str {
         .trim_start_matches("::")
 }
 
+fn split_template_outer(s: &str) -> Option<(&str, Vec<&str>)> {
+    let open = s.find('<')?;
+    let inner = s[open + 1..].strip_suffix('>')?;
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                args.push(inner[start..i].trim());
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    args.push(inner[start..].trim());
+    Some((s[..open].trim(), args))
+}
+
+fn same_qualified_atom(a: &str, s: &str) -> bool {
+    a == s || s.ends_with(&format!("::{a}"))
+}
+
 fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
     let a = strip_tag_prefix(ast_name);
     let s = strip_tag_prefix(sig_name);
-    a == s || s.ends_with(&format!("::{a}"))
+    if same_qualified_atom(a, s) {
+        return true;
+    }
+    let (Some((a_head, a_args)), Some((s_head, s_args))) =
+        (split_template_outer(a), split_template_outer(s))
+    else {
+        return false;
+    };
+    same_qualified_atom(a_head, s_head)
+        && a_args.len() == s_args.len()
+        && a_args
+            .into_iter()
+            .zip(s_args)
+            .all(|(aa, sa)| same_qualified_name(aa, sa) || same_qualified_name(sa, aa))
 }
 
 // Compare the two Clang spellings directly. In a primary template, a
@@ -2056,7 +2152,7 @@ fn lower_with_assignments(
                     }
                 }
             }
-            if enum_like_type(result_ty) {
+            if copyable_value_type(result_ty) {
                 let expr_ty = ty(expression)?;
                 if !same_qualified_name(expr_ty, result_ty)
                     || !has_this(expression)
@@ -2064,8 +2160,10 @@ fn lower_with_assignments(
                 {
                     return None;
                 }
-                if let Some(field) = enum_field(expression) {
-                    return Some(Member::Getter(Read::EnumField(field)));
+                if enum_like_type(result_ty) {
+                    if let Some(field) = enum_field(expression) {
+                        return Some(Member::Getter(Read::EnumField(field)));
+                    }
                 }
                 return Some(Member::Getter(Read::CopyField(copy_field(
                     expression, result_ty,
@@ -4388,5 +4486,201 @@ void c11(void* self, int b);
             "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Box<T> *"}}]
         });
         assert!(dependent_pointer_compare(&non_ptr_member).is_none());
+
+        assert!(copyable_value_type(
+            "std::chrono::duration<long, std::ratio<1, 1000>>"
+        ));
+        assert!(copyable_value_type("demo::bool_class<demo::tag>"));
+        assert!(copyable_value_type("std::optional<unsigned int>"));
+        assert!(same_qualified_name(
+            "bool_class<tag>",
+            "demo::bool_class<demo::tag>"
+        ));
+        assert!(same_qualified_name(
+            "bool_class<demo::tag>",
+            "bool_class<tag>"
+        ));
+        assert!(same_qualified_name(
+            "duration<long, ratio<1, 1000>>",
+            "demo::duration<long, demo::ratio<1, 1000>>"
+        ));
+        assert!(!same_qualified_name(
+            "bool_class<other::tag>",
+            "demo::bool_class<demo::tag>"
+        ));
+        assert!(!same_qualified_name(
+            "duration<long, ratio<1, 100>>",
+            "demo::duration<long, demo::ratio<1, 1000>>"
+        ));
+        assert!(!copyable_value_type("type-parameter-0-0"));
+        assert!(!copyable_value_type("demo::box<type-parameter-0-0>"));
+        assert!(!copyable_value_type("<dependent type>"));
+        assert!(!copyable_value_type("demo::broken<int"));
+
+        if let Some(clang) = ["clang++", "clang++-22"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok())
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("templated_val_e2e.cc");
+            let cpp = r#"
+namespace demo {
+template <typename Tag>
+struct bool_class {
+    bool v;
+};
+struct tag {};
+template <long N, long D>
+struct ratio {};
+template <typename Rep, typename Period>
+struct duration {
+    Rep count;
+};
+template <typename T>
+struct throwing_box {
+    T v;
+    throwing_box(const throwing_box& o) : v(o.v) {}
+    throwing_box& operator=(const throwing_box& o) { v = o.v; return *this; }
+};
+struct holder {
+    bool_class<tag> _flag;
+    duration<long, ratio<1, 1000>> _dur;
+    throwing_box<int> _bad;
+    holder(bool_class<tag> flag, duration<long, ratio<1, 1000>> dur, throwing_box<int> bad) noexcept
+        : _flag(flag), _dur(dur), _bad(bad) {}
+    bool_class<tag> flag() const noexcept { return _flag; }
+    duration<long, ratio<1, 1000>> dur() const noexcept { return _dur; }
+    throwing_box<int> bad() const { return _bad; }
+    void set_dur(duration<long, ratio<1, 1000>> d) noexcept { _dur = d; }
+    void set_bad(throwing_box<int> b) { _bad = b; }
+};
+}
+"#;
+            std::fs::write(&src, cpp).unwrap();
+            let out = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=demo::",
+                ])
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let json_str = String::from_utf8(out.stdout).unwrap();
+            let loc_of = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp.find(needle).unwrap();
+                let prefix = &cpp[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (l1, c1, o1) = loc_of("holder(bool_class");
+            let (l2, c2, o2) = loc_of("flag() const");
+            let (l3, c3, o3) = loc_of("dur() const");
+            let (l4, c4, o4) = loc_of("bad() const");
+            let (l5, c5, o5) = loc_of("set_dur(");
+            let (l6, c6, o6) = loc_of("set_bad(");
+            let tv_sidecar = format!(
+                r#"
+//@ target demo::holder::holder(demo::bool_class<demo::tag>, demo::duration<long, demo::ratio<1, 1000>>, demo::throwing_box<int>) noexcept
+//@ bind {{"canonical_signature":"void (demo::bool_class<demo::tag>, demo::duration<long, demo::ratio<1, 1000>>, demo::throwing_box<int>) noexcept","id":"clang:tv_ctor","owner":{{"column":{c1},"file":"templated_val_e2e.cc","line":{l1},"offset":{o1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._flag == flag && self._dur == dur
+//@ throws false
+//@ modifies self
+void c1(void* self, int flag, int dur, int bad) noexcept;
+
+//@ target demo::holder::flag() const noexcept
+//@ bind {{"canonical_signature":"demo::bool_class<demo::tag> () const noexcept","id":"clang:tv_flag","owner":{{"column":{c2},"file":"templated_val_e2e.cc","line":{l2},"offset":{o2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._flag
+//@ throws false
+//@ modifies nothing
+void c2(const void* self) noexcept;
+
+//@ target demo::holder::dur() const noexcept
+//@ bind {{"canonical_signature":"demo::duration<long, demo::ratio<1, 1000>> () const noexcept","id":"clang:tv_dur","owner":{{"column":{c3},"file":"templated_val_e2e.cc","line":{l3},"offset":{o3}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._dur
+//@ throws false
+//@ modifies nothing
+void c3(const void* self) noexcept;
+
+//@ target demo::holder::bad() const
+//@ bind {{"canonical_signature":"demo::throwing_box<int> () const","id":"clang:tv_bad","owner":{{"column":{c4},"file":"templated_val_e2e.cc","line":{l4},"offset":{o4}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._bad
+//@ throws true
+//@ modifies nothing
+void c4(const void* self);
+
+//@ target demo::holder::set_dur(demo::duration<long, demo::ratio<1, 1000>>) noexcept
+//@ bind {{"canonical_signature":"void (demo::duration<long, demo::ratio<1, 1000>>) noexcept","id":"clang:tv_set_dur","owner":{{"column":{c5},"file":"templated_val_e2e.cc","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._dur == d
+//@ throws false
+//@ modifies self
+void c5(void* self, int d) noexcept;
+
+//@ target demo::holder::set_bad(demo::throwing_box<int>)
+//@ bind {{"canonical_signature":"void (demo::throwing_box<int>)","id":"clang:tv_set_bad","owner":{{"column":{c6},"file":"templated_val_e2e.cc","line":{l6},"offset":{o6}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._bad == b
+//@ throws true
+//@ modifies self
+void c6(void* self, int b);
+"#
+            );
+            let tv_parsed = contracts_sidecar::parse_sidecar_str(
+                "templated_val_e2e.cc.contracts.hpp",
+                &tv_sidecar,
+                Some("templated_val_e2e.cc"),
+            )
+            .unwrap();
+            let refs: Vec<&TargetBlock> = tv_parsed.target_blocks.iter().collect();
+            let extracted =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json_str.as_bytes()), &refs)
+                    .unwrap();
+            assert_eq!(
+                extracted.get("clang:tv_ctor"),
+                Some(&Member::Constructor {
+                    parameters: vec!["flag".into(), "dur".into(), "bad".into()],
+                    fields: BTreeMap::from([
+                        ("_flag".into(), Initial::Parameter(0)),
+                        ("_dur".into(), Initial::Parameter(1)),
+                    ]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:tv_flag"),
+                Some(&Member::Getter(Read::CopyField("_flag".into())))
+            );
+            assert_eq!(
+                extracted.get("clang:tv_dur"),
+                Some(&Member::Getter(Read::CopyField("_dur".into())))
+            );
+            assert_eq!(
+                extracted.get("clang:tv_set_dur"),
+                Some(&Member::Setter {
+                    parameters: vec!["d".into()],
+                    assignments: BTreeMap::from([("_dur".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert!(!extracted.contains_key("clang:tv_bad"));
+            assert!(!extracted.contains_key("clang:tv_set_bad"));
+        }
     }
 }

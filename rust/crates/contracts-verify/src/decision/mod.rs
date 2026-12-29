@@ -48,6 +48,22 @@ impl Expr {
         }
         Some(Self::Binary(op, Box::new(left), Box::new(right)))
     }
+    fn matches_field_path(mut n: &TypedExpr, path: &str) -> bool {
+        let mut parts = path.rsplit('.');
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        for part in std::iter::once(first).chain(parts) {
+            if part.is_empty() {
+                return false;
+            }
+            match &n.kind {
+                TypedExprKind::Field { base, name } if name == part => n = base,
+                _ => return false,
+            }
+        }
+        matches!(&n.kind, TypedExprKind::Symbol { name } if name == "self")
+    }
     fn contract(n: &TypedExpr, field: &str) -> Option<Self> {
         use TypedExprKind as K;
         let lower = |n| Self::contract(n, field);
@@ -56,11 +72,7 @@ impl Expr {
             K::LiteralBool { value } => Self::Value(*value as u16),
             K::LiteralInt { value } => Self::Value(u8::try_from(*value).ok()?.into()),
             K::Symbol { name } if name == "result" => Self::Result,
-            K::Field { base, name }
-                if name == field && matches!(&base.kind,K::Symbol{name} if name=="self") =>
-            {
-                Self::Field
-            }
+            K::Field { .. } if Self::matches_field_path(n, field) => Self::Field,
             K::Unary {
                 operator: UnaryOp::Not,
                 value,
@@ -231,22 +243,41 @@ pub fn check(rule: Rule, t: &TargetBlock, header: &Path, ast: &str) -> Result<Ch
     let implementation = clang::lower(header, ast, t, &rule)?
         .ok_or_else(|| bad("unsupported or ambiguous method, field or width"))?;
     let field = &rule.field;
+    let segments: Vec<&str> = field.split('.').collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return Err(bad("invalid field path"));
+    }
     let mut ctx = ExprContext::default();
-    let record = RecordSchema {
-        id: "receiver".into(),
-        usr: "receiver".into(),
-        cpp: "receiver".into(),
-        fields: BTreeMap::from([(field.clone(), ExprType::integer(8, false, None))]),
-        methods: BTreeMap::new(),
-    };
+    let mut current_id = "receiver".to_owned();
     ctx.symbols.insert(
         "self".into(),
         ExprType::Record {
-            id: record.id.clone(),
+            id: current_id.clone(),
             cpp: None,
         },
     );
-    ctx.records.insert(record.id.clone(), record);
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let next_ty = if is_last {
+            ExprType::integer(8, false, None)
+        } else {
+            ExprType::Record {
+                id: format!("{current_id}.{seg}"),
+                cpp: None,
+            }
+        };
+        let record = RecordSchema {
+            id: current_id.clone(),
+            usr: current_id.clone(),
+            cpp: current_id.clone(),
+            fields: BTreeMap::from([((*seg).to_owned(), next_ty)]),
+            methods: BTreeMap::new(),
+        };
+        ctx.records.insert(current_id.clone(), record);
+        if !is_last {
+            current_id = format!("{current_id}.{seg}");
+        }
+    }
     let parse = |text: &str, ctx: &ExprContext| -> Result<Expr, VerifyError> {
         let n = parse_contract_expression(text, ctx)?;
         if !n.ty.is_bool() {
