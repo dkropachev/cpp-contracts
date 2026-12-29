@@ -143,6 +143,31 @@ fn parser_valid_single_and_multiprofile_disjoint_blocks_and_preservation() {
     let edited = text.replace("//@ ensures result >= 0", "//@ ensures result >= 1");
     verify_structural_preservation(&text, &edited).expect("clause edit preserves structure");
 
+    let id = &parsed.target_blocks[0].bind.id;
+    let review = |body: &str, profile: &str| {
+        let sidecar = parse_sidecar_str(&parsed.relpath, body, Some(&parsed.source_relpath)).unwrap();
+        let (_, digest) = sidecar.target_review(id, profile).unwrap();
+        (digest, sidecar.sha256)
+    };
+    let dev = review(&text, "c++23-dev");
+    let release = review(&text, "c++26-release");
+    assert_ne!(dev.0, release.0);
+    assert_ne!(dev.0, review(&edited, "c++23-dev").0);
+    let other = review(&edited, "c++26-release");
+    assert_eq!(release.0, other.0);
+    assert_ne!(release.1, other.1);
+    for changed in [
+        text.replace("symbolic C++ type: demo::gate", "symbolic C++ type: demo::other"),
+        text.replace("invariant gate_valid(self)", "invariant true"),
+        text.replace("requires gate_valid(self)", "requires false"),
+    ] {
+        assert_ne!(dev.0, review(&changed, "c++23-dev").0);
+    }
+    assert!(parsed.target_review(id, "c++23-release").is_err());
+    let mut ambiguous = parsed.clone();
+    ambiguous.target_blocks.push(parsed.target_blocks[0].clone());
+    assert!(ambiguous.target_review(id, "c++23-dev").is_err());
+
     // Mutating //@ bind, //@ target, symbolic alias, or C++ stub fails closed!
     let bad_bind = text.replace("\"line\":42", "\"line\":43");
     assert!(verify_structural_preservation(&text, &bad_bind).is_err());

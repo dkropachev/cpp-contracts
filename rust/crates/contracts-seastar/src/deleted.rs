@@ -51,25 +51,19 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
     let header = strict_contained_path(root, HEADER)?;
     let sidecar = strict_contained_path(root, SIDECAR)?;
     let header_sha256 = sha256_file(&header)?;
-    let sidecar_sha256 = sha256_file(&sidecar)?;
-    if header_sha256 != "305ac1ffa2e1497e6b98bb2353eaf75e960ead99dcba5c15c3fea5c72dcfe891"
-        || sidecar_sha256 != "a87ba09c912f612257c49f89f108a685ab405d34acb30ea7ac802d271986381f"
-    {
-        return Err(fail("review the changed exception overload and sidecar"));
-    }
     let parsed = parse_sidecar_str(SIDECAR, &read_regular_to_string(&sidecar)?, Some(HEADER))?;
-    let block = parsed
-        .target_blocks
-        .iter()
-        .find(|b| {
-            b.bind.id == ID
-                && b.bind.owner.file == HEADER
-                && b.bind.owner.line == 127
-                && b.bind.owner.column == Some(11)
-                && b.effective_profiles.iter().any(|p| p == profile)
-                && b.status == AnnotationStatus::Ready
-        })
-        .ok_or_else(|| fail(format!("missing deleted exception overload in {profile}")))?;
+    let (block, review) = parsed.target_review(ID, profile)?;
+    if header_sha256 != "305ac1ffa2e1497e6b98bb2353eaf75e960ead99dcba5c15c3fea5c72dcfe891"
+        || review != "223239d5eebfb1aa1013eb4488e3ed13a0a064fa68a017228f524d8f1aff4430"
+        || block.bind.owner.file != HEADER
+        || block.bind.owner.line != 127
+        || block.bind.owner.column != Some(11)
+        || block.status != AnnotationStatus::Ready
+        || !contracts_frontend_cpp::deleted::contract_excludes_call(block)
+    {
+        return Err(fail("review the changed exception overload or contract"));
+    }
+    let sidecar_sha256 = &parsed.sha256;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("exception call probes require pinned Clang"));
