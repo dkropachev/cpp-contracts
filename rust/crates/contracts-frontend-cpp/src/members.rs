@@ -5124,7 +5124,7 @@ unsigned int c4(const void* self);
 //@ bind {{"canonical_signature":"void (const loc::err &) const","id":"clang:nl_lam","owner":{{"column":{c5},"file":"noop_and_local_e2e.cc","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
 //@ status ready
 //@ requires true
-//@ ensures true
+//@ ensures self == old(self)
 //@ throws false
 //@ modifies nothing
 void c5(const void* self, const void* arg0);

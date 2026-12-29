@@ -91,6 +91,28 @@ fn preserved_fields(clause: &str) -> Option<Vec<String>> {
     (!fields.is_empty()).then_some(fields)
 }
 
+fn preserved_values(clause: &str) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    for item in clause.split(" && ") {
+        let (lhs, rhs) = item.split_once(" == ")?;
+        if !ident(lhs) || rhs != format!("old({lhs})") || names.contains(&lhs) {
+            return None;
+        }
+        names.push(lhs);
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+fn preserved_values_for_target(t: &TargetBlock, clause: &str) -> bool {
+    let Some(names) = preserved_values(clause) else {
+        return false;
+    };
+    matches!(t.modifies().as_slice(), [m] if m.text == "nothing")
+        && names
+            .into_iter()
+            .all(|name| t.stub.params.iter().any(|p| p.name == name))
+}
+
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
     let idx = sig.find('(')?;
     Some((sig[..idx].trim_end(), &sig[idx + 1..]))
@@ -158,15 +180,15 @@ pub fn candidate(t: &TargetBlock) -> bool {
                     .all(|p| p == "..." || value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
             })
         };
-        // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)` or `true`.
+        // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)`
+        // or whole receiver/parameter preservation `x == old(x)` with `modifies nothing`.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void"
                 && rest
                     .split_once(')')
                     .is_some_and(|(list, _)| inert_params(list))
                 && (preserved_fields(&c.text).is_some()
-                    || (c.text == "true"
-                        && matches!(t.modifies().as_slice(), [m] if m.text == "nothing")))
+                    || preserved_values_for_target(t, &c.text))
             {
                 return true;
             }
@@ -975,10 +997,12 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             )
         }
         Member::NoOp => {
-            let fields = if clause == "true" {
+            let fields = if let Some(fields) = preserved_fields(clause) {
+                fields
+            } else if preserved_values(clause).is_some() {
                 vec![]
             } else {
-                preserved_fields(clause)?
+                return None;
             };
             ("skip".into(), "m".into(), fields)
         }
@@ -1119,9 +1143,10 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         let ensures = t.ensures();
         return !ensures.is_empty()
             && t.clauses.len() == 3 + ensures.len()
-            && ensures
-                .iter()
-                .all(|c| c.text == "true" || preserved_fields(&c.text).is_some())
+            && ensures.iter().all(|c| {
+                preserved_fields(&c.text).is_some()
+                    || preserved_values_for_target(t, &c.text)
+            })
             && split_signature(&t.bind.canonical_signature).is_some_and(|(ret, rest)| {
                 ret == "void"
                     && rest
@@ -1643,8 +1668,50 @@ void c3(const void* self) noexcept;
     });
     let p2_res = equation(&p2_m, "result == used").unwrap();
 
-    let noop_true_res = equation(&Member::NoOp, "true").unwrap();
+    let noop_self_res = equation(&Member::NoOp, "self == old(self)").unwrap();
+    let noop_param_res = equation(&Member::NoOp, "arg0 == old(arg0) && arg1 == old(arg1)").unwrap();
+    assert!(equation(&Member::NoOp, "true").is_none());
+    assert!(equation(&Member::NoOp, "arg0 == old(arg1)").is_none());
     assert!(equation(&Member::NoOp, "false").is_none());
+
+    // Whole receiver / parameter preservation candidates & negative controls.
+    let noop_sc = r#"
+//@ target demo::fn_nop(const demo::x *, const demo::x *)
+//@ bind {"canonical_signature": "void (const demo::x *, const demo::x *)", "id": "clang:noop_ok", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": true}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures arg0 == old(arg0) && arg1 == old(arg1)
+//@ throws false
+//@ modifies nothing
+void c1(const void* arg0, const void* arg1);
+
+//@ target demo::fn_bad(const demo::x *)
+//@ bind {"canonical_signature": "void (const demo::x *)", "id": "clang:noop_ghost", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": true}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures ghost == old(ghost)
+//@ throws false
+//@ modifies nothing
+void c2(const void* arg0);
+"#;
+    let parsed_noop = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        noop_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    assert!(candidate(&parsed_noop.target_blocks[0]));
+    assert!(pure_source_contract(
+        &parsed_noop.target_blocks[0],
+        &Member::NoOp,
+        &noop_param_res,
+    ));
+    assert!(!candidate(&parsed_noop.target_blocks[1]));
+    assert!(!pure_source_contract(
+        &parsed_noop.target_blocks[1],
+        &Member::NoOp,
+        &noop_self_res,
+    ));
 
     // Static variadic SFINAE probe (`static bool check(...)`) stays a valid candidate.
     let sfinae_sc = r#"
@@ -1691,7 +1758,8 @@ bool c1(...);
             &any_res,
             &pfield_res,
             &p2_res,
-            &noop_true_res,
+            &noop_self_res,
+            &noop_param_res,
         ]
         .into_iter()
         .enumerate()
@@ -1706,6 +1774,6 @@ bool c1(...);
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 22);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 23);
     }
 }
