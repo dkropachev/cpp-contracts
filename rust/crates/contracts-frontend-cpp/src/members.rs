@@ -1706,30 +1706,52 @@ fn dependent_raw_ptr_pair(
 ) -> Option<(String, String)> {
     let a = strip_noop(a);
     let b = strip_noop(b);
-    if a["kind"] != "MemberExpr" || b["kind"] != "MemberExpr" || b["isArrow"] != false {
+    if a["kind"] != "MemberExpr" || b["isArrow"] != false {
         return None;
     }
     let a_ty = ty(a)?;
-    let b_ty = ty(b)?;
-    if a_ty.contains("volatile") || b_ty.contains("volatile") {
+    if a_ty.contains("volatile") {
         return None;
     }
     let a_ptr = strip_top_const(a_ty);
-    let b_ptr = strip_top_const(b_ty);
-    if !value_type(a_ptr) || scalar(a_ptr) || a_ptr != b_ptr {
-        return None;
-    }
-    if b["referencedMemberDecl"].as_str()?.is_empty() {
-        return None;
-    }
-    let base = strip_noop(one(b)?);
-    if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"].as_str()? != param_id {
+    if !value_type(a_ptr) || scalar(a_ptr) {
         return None;
     }
     if !has_this(a) || !receiver_matches_mode(a, record, true) {
         return None;
     }
-    Some((member_path(a)?, b["name"].as_str()?.into()))
+    let lhs_path = member_path(a)?;
+    let base = strip_noop(one(b)?);
+    if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"].as_str()? != param_id {
+        return None;
+    }
+    if b["kind"] == "MemberExpr" {
+        let b_ty = ty(b)?;
+        if b_ty.contains("volatile") || strip_top_const(b_ty) != a_ptr {
+            return None;
+        }
+        if b["referencedMemberDecl"].as_str()?.is_empty() {
+            return None;
+        }
+        return Some((lhs_path, b["name"].as_str()?.into()));
+    }
+    // Clang 18 represents `o._ptr` on a same-class template parameter as
+    // `CXXDependentScopeMemberExpr` instead of `MemberExpr`. When `o` has the
+    // exact same current-instantiation type as `*this` and names the same
+    // direct field, `o.<f>` is guaranteed to be the same raw-pointer FieldDecl.
+    if b["kind"] == "CXXDependentScopeMemberExpr" {
+        let b_member = b["member"].as_str()?;
+        let this_base = one(a)
+            .map(strip_noop)
+            .filter(|t| t["kind"] == "CXXThisExpr")
+            .and_then(ty)
+            .and_then(|t| t.trim_start_matches("const ").strip_suffix(" *"))?;
+        let param_base = ty(base)?.trim_start_matches("const ");
+        if b_member == lhs_path && param_base == this_base {
+            return Some((lhs_path, b_member.into()));
+        }
+    }
+    None
 }
 
 fn collect_member_eq_param(
