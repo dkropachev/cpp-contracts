@@ -107,21 +107,8 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
     )
 }
 
-const EXCLUDED_BATCH_HEADERS: &[&str] = &[
-    "seastar/core/internal/io_desc.hh",
-    "seastar/core/internal/poll.hh",
-    "seastar/core/iostream-impl.hh",
-    "seastar/core/prometheus.hh",
-    "seastar/http/httpd.hh",
-    "seastar/http/internal/content_source.hh",
-    "seastar/rpc/rpc_impl.hh",
-    "seastar/util/integrated-length.hh",
-    "seastar/util/internal/iovec_utils.hh",
-    "seastar/websocket/server.hh",
-];
-
 /// Extract and bind all explicitly deleted C++ declarations (`= delete`) across
-/// standalone-compilable Seastar headers in `profile` using streaming Clang AST.
+/// Seastar headers in the batch in `profile` using streaming Clang AST.
 pub(crate) fn verify_batch(
     root: &Path,
     sidecars: &[SidecarFile],
@@ -139,12 +126,12 @@ pub(crate) fn verify_batch(
         let Some(header) = sc.source_relpath.strip_prefix("include/") else {
             continue;
         };
-        if !header.ends_with(".hh")
-            || header.contains(['>', '\n', '\r'])
-            || EXCLUDED_BATCH_HEADERS.contains(&header)
-        {
+        if !header.ends_with(".hh") || header.contains(['>', '\n', '\r']) {
             continue;
         }
+        let Some(header) = crate::probes::batch_header(header) else {
+            continue;
+        };
         let mut lines_cache: Option<Vec<String>> = None;
         for t in &sc.target_blocks {
             if t.status != AnnotationStatus::Ready

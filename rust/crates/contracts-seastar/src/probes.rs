@@ -7,6 +7,20 @@ use contracts_frontend_cpp::probe::{snapshot, ProbeInputs};
 use serde_json::Value;
 use std::path::Path;
 
+// Generated HTTP parser headers are absent in a source-only checkout.
+// Include the implementation fragment through its owning public header.
+// Other headers can depend on the surrounding batch for declarations.
+pub(crate) fn batch_header(header: &str) -> Option<&str> {
+    match header {
+        "seastar/core/prometheus.hh"
+        | "seastar/http/httpd.hh"
+        | "seastar/http/internal/content_source.hh"
+        | "seastar/websocket/server.hh" => None,
+        "seastar/core/iostream-impl.hh" => Some("seastar/core/iostream.hh"),
+        _ => Some(header),
+    }
+}
+
 pub(crate) fn inputs(
     root: &Path,
     compiler: &CompilerIdentity,

@@ -24,20 +24,6 @@ use std::{
     process::Stdio,
 };
 
-const EXCLUDED_MEMBER_HEADERS: &[&str] = &[
-    "seastar/core/internal/io_desc.hh",
-    "seastar/core/internal/poll.hh",
-    "seastar/core/iostream-impl.hh",
-    "seastar/core/prometheus.hh",
-    "seastar/http/httpd.hh",
-    "seastar/http/internal/content_source.hh",
-    "seastar/rpc/rpc_impl.hh",
-    "seastar/util/integrated-length.hh",
-    "seastar/util/internal/iovec_utils.hh",
-    "seastar/util/shared_token_bucket.hh",
-    "seastar/websocket/server.hh",
-];
-
 fn fail(s: impl ToString) -> SeastarError {
     SeastarError::FullVerify(s.to_string())
 }
@@ -59,12 +45,12 @@ pub fn verify(
         let Some(header) = sc.source_relpath.strip_prefix("include/") else {
             continue;
         };
-        if !header.ends_with(".hh")
-            || header.contains(['>', '\n', '\r'])
-            || EXCLUDED_MEMBER_HEADERS.contains(&header)
-        {
+        if !header.ends_with(".hh") || header.contains(['>', '\n', '\r']) {
             continue;
         }
+        let Some(header) = crate::probes::batch_header(header) else {
+            continue;
+        };
         let mut text = None;
         for t in &sc.target_blocks {
             if t.status == AnnotationStatus::Ready
@@ -342,6 +328,7 @@ fn real_member_batch() {
     let proofs = r["evidence"]["targets"].as_array().unwrap();
     assert!(entries.len() >= 50, "expected >=50 member equations, got {}", entries.len());
     for name in [
+        "seastar::internal::shard_aware_token_bucket::consumer::is_active",
         "seastar::http::client::connections_nr",
         "seastar::json::json_base_element::is_verify",
         "seastar::coroutine::experimental::internal::buffered::generator_promise_base::yield_awaiter::await_ready",
