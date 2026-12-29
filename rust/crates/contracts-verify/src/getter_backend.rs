@@ -113,6 +113,30 @@ pub fn binding(target: &TargetBlock, source_report: &Value) -> Result<String, Ve
     ))?)
 }
 
+pub(crate) fn nullable(
+    binding: String,
+    fallback: u8,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, BoundKind::Nullable(fallback), work, cache)
+}
+
+pub(crate) fn direct_scalar(
+    binding: String,
+    bits: u32,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, BoundKind::DirectScalar(bits), work, cache)
+}
+
+enum BoundKind {
+    ByteGetter,
+    Nullable(u8),
+    DirectScalar(u32),
+}
+
 /// Requires a fresh project and the accepted container. Cache directories
 /// may be primed with the ordinary Bazel repository downloads.
 pub fn build(
@@ -121,21 +145,17 @@ pub fn build(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
-    build_bound(binding(target, source_report)?, None, work, cache)
-}
-
-pub(crate) fn nullable(
-    binding: String,
-    fallback: u8,
-    work: &Path,
-    cache: &Path,
-) -> Result<Value, VerifyError> {
-    build_bound(binding, Some(fallback), work, cache)
+    build_bound(
+        binding(target, source_report)?,
+        BoundKind::ByteGetter,
+        work,
+        cache,
+    )
 }
 
 fn build_bound(
     binding: String,
-    fallback: Option<u8>,
+    kind: BoundKind,
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
@@ -150,11 +170,16 @@ fn build_bound(
     }
     let config = BackendConfig::default();
     let mut files = project(&binding, &config)?;
-    let scope = if let Some(value) = fallback {
-        files.extend(nullable_sources(&binding, value));
-        "generated-nullable-projection"
-    } else {
-        "generated-byte-getter"
+    let scope = match kind {
+        BoundKind::Nullable(value) => {
+            files.extend(nullable_sources(&binding, value));
+            "generated-nullable-projection"
+        }
+        BoundKind::DirectScalar(bits) => {
+            files.extend(direct_scalar_sources(&binding, bits)?);
+            "generated-direct-projection"
+        }
+        BoundKind::ByteGetter => "generated-byte-getter",
     };
     fs::create_dir_all(cache)?;
     fs::create_dir(work)?;
@@ -275,6 +300,51 @@ entry_status = source 1 1
     ]
 }
 
+pub(super) fn direct_scalar_sources(
+    binding: &str,
+    bits: u32,
+) -> Result<[(&'static str, String); 2], VerifyError> {
+    let ty = match bits {
+        8 => "u8",
+        16 => "u16",
+        32 => "u32",
+        64 => "u64",
+        _ => return Err(fail("unsupported direct scalar width")),
+    };
+    let main_body = if bits == 8 {
+        "    return verified(1u8);".to_string()
+    } else {
+        format!("    if verified(1{ty}) == 1{ty} {{ 1u8 }} else {{ 0u8 }}")
+    };
+    Ok([
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound direct scalar projection {binding}
+#[total]
+pub fn verified(p0: {ty}) -> {ty}
+    ensures {{ result ≡ specs.source p0 }}
+{{
+    return p0;
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+{main_body}
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            "from Prim.Native.Nat use ℕ\n\nabbrev pub source : ℕ → ℕ\nsource p0 = p0\n\nabbrev pub entry_status : ℕ\nentry_status = source 1\n".into(),
+        ),
+    ])
+}
+
 /// Validate the live tool identities and re-read the bound action without
 /// invoking Bazel or depending on the old server's mutable output tree.
 pub(super) fn replay_tools(project: &Path, evidence: &Value) -> Result<(), VerifyError> {
@@ -289,4 +359,23 @@ pub(super) fn replay_tools(project: &Path, evidence: &Value) -> Result<(), Verif
         return Err(fail("stale production tool or verdict action"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_scalar_sources_accepts_standard_widths_only() {
+        let binding = "a".repeat(64);
+        for (bits, ty) in [(8, "u8"), (16, "u16"), (32, "u32"), (64, "u64")] {
+            let [(_, main), (_, spec)] = direct_scalar_sources(&binding, bits).unwrap();
+            assert!(main.contains(&format!("pub fn verified(p0: {ty}) -> {ty}")));
+            assert!(main.contains(&binding));
+            assert!(spec.contains("source p0 = p0"));
+        }
+        for bad in [0, 1, 7, 24, 128] {
+            assert!(direct_scalar_sources(&binding, bad).is_err());
+        }
+    }
 }

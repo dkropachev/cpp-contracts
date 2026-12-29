@@ -16,6 +16,7 @@
 pub mod bitfield;
 pub mod concurrency_lowering;
 pub mod declaration;
+pub mod direct;
 pub mod error;
 pub mod library;
 pub mod linked;

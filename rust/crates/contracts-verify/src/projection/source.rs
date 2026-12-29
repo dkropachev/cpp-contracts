@@ -1,4 +1,4 @@
-use super::{Projection, Spec};
+use super::{DirectProjection, DirectSpec, NullableSpec, Projection};
 use contracts_sidecar::TargetBlock;
 use serde_json::Value;
 use std::path::Path;
@@ -23,7 +23,12 @@ fn ty(n: &Value) -> Option<&str> {
 /// The filter emits a stream of namespace definitions. Match the receiver
 /// declaration, definition, both references to the same pointer, the field
 /// declaration and the enumerator in this one AST.
-pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<Projection> {
+pub fn extract(
+    spec: &NullableSpec,
+    t: &TargetBlock,
+    path: &Path,
+    ast: &[u8],
+) -> Option<Projection> {
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
     let (ns, class) = receiver.rsplit_once("::")?;
     let (scope, record) = spec.pointee.rsplit_once("::")?;
@@ -191,5 +196,169 @@ pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<
         field: spec.field.clone(),
         width: spec.width,
         absent: spec.absent,
+    })
+}
+
+fn scalar_width_and_bool(ret_ty: &str) -> Option<(u32, bool)> {
+    match ret_ty {
+        "bool" => Some((8, true)),
+        "unsigned char" | "signed char" | "char" => Some((8, false)),
+        "unsigned short" | "short" => Some((16, false)),
+        "unsigned int" | "int" => Some((32, false)),
+        "unsigned long" | "long" | "unsigned long long" | "long long" => Some((64, false)),
+        _ => None,
+    }
+}
+
+pub fn extract_direct(
+    spec: &DirectSpec,
+    t: &TargetBlock,
+    path: &Path,
+    ast: &[u8],
+) -> Option<DirectProjection> {
+    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+    let (ns, class) = receiver.rsplit_once("::")?;
+    let (result_ty, suffix) = t.bind.canonical_signature.split_once(" ()")?;
+    let (bits, is_bool) = scalar_width_and_bool(result_ty)?;
+    if bits != spec.bits {
+        return None;
+    }
+    let q = &t.bind.qualifiers;
+    let sig_ok = matches!(
+        (q.is_const, q.exception_specification, suffix),
+        (false, 0, "")
+            | (true, 0, " const")
+            | (false, 4, " noexcept")
+            | (true, 4, " const noexcept")
+    );
+    let owner = &t.bind.owner;
+    if !sig_ok
+        || !t.is_pure
+        || t.clauses.len() != 4
+        || !t.antt_decls.is_empty()
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || t.bind.ownership.as_deref() != Some("definition")
+        || q.is_static
+        || q.ref_qualifier != "none"
+        || !t.bind.template_context.is_empty()
+        || !t.bind.template_parameters.is_empty()
+        || !matches!(t.requires().as_slice(), [c] if c.text == "true")
+        || !matches!(t.throws().as_slice(), [c] if c.text == "false")
+        || !matches!(t.modifies().as_slice(), [c] if c.text == "nothing")
+        || !matches!(t.ensures().as_slice(), [c] if c.text == format!("result == self.{}", spec.field))
+    {
+        return None;
+    }
+    let roots = serde_json::Deserializer::from_slice(ast)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let tail = ns.rsplit("::").next()?;
+    let namespaces = || {
+        roots
+            .iter()
+            .filter(|n| n["kind"] == "NamespaceDecl" && n["name"] == tail)
+    };
+    let items = || namespaces().flat_map(children);
+    let cls = unique(items().filter(|d| {
+        d["kind"] == "CXXRecordDecl"
+            && d["completeDefinition"] == true
+            && d["name"] == class
+            && d["tagUsed"] != "union"
+    }))?;
+    let field = unique(
+        children(cls)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == spec.field),
+    )?;
+    if field["isBitfield"] == true
+        || ty(field)?.contains("volatile")
+        || ty(field)?.trim_start_matches("const ") != result_ty
+    {
+        return None;
+    }
+    let path_str = path.to_str().unwrap_or_default();
+    let matches_loc = |n: &Value| {
+        n["kind"] == "CXXMethodDecl"
+            && n["name"] == method
+            && n["loc"]["offset"] == owner.offset.unwrap_or(u64::MAX)
+            && n["loc"]["line"] == owner.line
+            && n["loc"]["col"] == owner.column.unwrap_or(u64::MAX)
+    };
+    let out_of_line = unique(
+        namespaces()
+            .filter(|n| n["loc"]["file"] == path_str)
+            .flat_map(children)
+            .filter(|n| matches_loc(n) && n["parentDeclContextId"] == cls["id"]),
+    );
+    let definition = if let Some(def) = out_of_line {
+        let previous = unique(
+            children(cls)
+                .iter()
+                .filter(|n| n["id"] == def["previousDecl"] && n["kind"] == "CXXMethodDecl"),
+        )?;
+        if previous["mangledName"] != def["mangledName"]
+            || previous["virtual"] == true
+            || previous["storageClass"] == "static"
+            || children(previous)
+                .iter()
+                .any(|c| c["kind"] != "FullComment")
+        {
+            return None;
+        }
+        def
+    } else {
+        if cls["loc"]["file"].as_str() != Some(path_str) {
+            return None;
+        }
+        let inline_def = unique(children(cls).iter().filter(|n| matches_loc(n)))?;
+        if inline_def["virtual"] == true
+            || inline_def["isImplicit"] == true
+            || inline_def["storageClass"] == "static"
+        {
+            return None;
+        }
+        inline_def
+    };
+    let symbol = definition["mangledName"].as_str()?;
+    if symbol.is_empty() {
+        return None;
+    }
+    let body_nodes: Vec<_> = children(definition)
+        .iter()
+        .filter(|c| c["kind"] != "FullComment")
+        .collect();
+    let [body] = body_nodes.as_slice() else {
+        return None;
+    };
+    if body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let ret = only(body, "ReturnStmt")?;
+    let load = only(ret, "ImplicitCastExpr")?;
+    if load["castKind"] != "LValueToRValue" || ty(load)? != result_ty {
+        return None;
+    }
+    let member = only(load, "MemberExpr")?;
+    let this = only(member, "CXXThisExpr")?;
+    let expected_this = if q.is_const {
+        format!("const {receiver} *")
+    } else {
+        format!("{receiver} *")
+    };
+    if member["referencedMemberDecl"] != field["id"]
+        || member["isArrow"] != true
+        || ty(member)?.contains("volatile")
+        || ty(member)?.trim_start_matches("const ") != result_ty
+        || ty(this)? != expected_this
+    {
+        return None;
+    }
+    Some(DirectProjection {
+        symbol: symbol.into(),
+        receiver: receiver.into(),
+        field: spec.field.clone(),
+        bits,
+        is_bool,
     })
 }

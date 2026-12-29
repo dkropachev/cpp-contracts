@@ -140,6 +140,182 @@ int main() { return 0; }
     run(ExitCode::ToolOrIntegrityError);
 }
 
+#[test]
+fn direct_scalar_field_checks_real_build_and_rejects_drift() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    fs::write(
+        root.join("contracts.toml"),
+        r#"schema_version = 1
+[project]
+name = "direct-projection-test"
+language = "cpp"
+source_roots = ["include"]
+[toolchain]
+image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
+lock_file = "environment/toolchain.lock.json"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+require_canonical = true
+[profiles.demo]
+std = "c++23"
+mode = "dev"
+target_triple = "x86_64-unknown-linux-gnu"
+compile_commands = "build/compile_commands.json"
+"#,
+    )
+    .unwrap();
+    let id_u32 = format!("clang:{}", "1".repeat(64));
+    let id_u64 = format!("clang:{}", "2".repeat(64));
+    let id_bool = format!("clang:{}", "3".repeat(64));
+    let src = root.join("include/direct.cc");
+    let body = r#"#include <cstdint>
+namespace demo {
+class item {
+    uint32_t _tag;
+    uint64_t _capacity;
+    bool _ready;
+public:
+    uint32_t tag() const;
+    /// Returns the configured capacity.
+    uint64_t capacity() const;
+    bool ready() const;
+};
+uint32_t item::tag() const { return _tag; }
+uint64_t item::capacity() const { return _capacity; }
+bool item::ready() const { return _ready; }
+}
+int main() { return 0; }
+"#;
+    fs::write(&src, body).unwrap();
+    let bind_u32 = json!({"id":id_u32,"owner":{"file":"include/direct.cc","line":13,"column":16,"offset":body.rfind("tag()").unwrap()},
+        "ownership":"definition","canonical_signature":"unsigned int () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let bind_u64 = json!({"id":id_u64,"owner":{"file":"include/direct.cc","line":14,"column":16,"offset":body.rfind("capacity()").unwrap()},
+        "ownership":"definition","canonical_signature":"unsigned long () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let bind_bool = json!({"id":id_bool,"owner":{"file":"include/direct.cc","line":15,"column":12,"offset":body.rfind("ready()").unwrap()},
+        "ownership":"definition","canonical_signature":"bool () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar = format!(
+        "//@ target demo::item::tag() const\n//@ bind {bind_u32}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self._tag\n//@ throws false\n//@ modifies nothing\nuint32_t contract_11111111111111111111(const item& self);\n\
+//@ target demo::item::capacity() const\n//@ bind {bind_u64}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self._capacity\n//@ throws false\n//@ modifies nothing\nuint64_t contract_22222222222222222222(const item& self);\n\
+//@ target demo::item::ready() const\n//@ bind {bind_bool}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self._ready\n//@ throws false\n//@ modifies nothing\nbool contract_33333333333333333333(const item& self);\n"
+    );
+    fs::write(root.join("include/direct.cc.contracts.hpp"), sidecar).unwrap();
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let args = [
+        "-O2",
+        "-std=gnu++23",
+        "-fvisibility=hidden",
+        "-o",
+        "direct.o",
+        "-c",
+        src.to_str().unwrap(),
+    ];
+    let db = root.join("compile_commands.json");
+    let image = root.join("app");
+    let mut arguments = vec![compiler.to_str().unwrap()];
+    arguments.extend(args);
+    fs::write(
+        &db,
+        json!([{"directory":root,"file":src,"arguments":arguments}]).to_string(),
+    )
+    .unwrap();
+    for args in [args.as_slice(), &["direct.o", "-o", "app"]] {
+        assert!(std::process::Command::new(&compiler)
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let spec = root.join("spec.json");
+    let run = |expected| {
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "projection",
+                "--profile",
+                "demo",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--database",
+                db.to_str().unwrap(),
+                "--image",
+                image.to_str().unwrap(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        if expected == ExitCode::Pass {
+            serde_json::from_slice::<Value>(&out).unwrap()
+        } else {
+            Value::Null
+        }
+    };
+
+    for (id, field, bits, expected_offset) in [
+        (&id_u32, "_tag", 32u32, 0u64),
+        (&id_u64, "_capacity", 64u32, 8u64),
+        (&id_bool, "_ready", 8u32, 16u64),
+    ] {
+        let rule = json!({"kind":"direct-field","target_id":id,"field":field,"bits":bits});
+        fs::write(&spec, rule.to_string()).unwrap();
+        let report = run(ExitCode::Pass);
+        assert_eq!(report["kind"], "direct-field-projection");
+        assert_eq!(report["symbol_outcome"], "conditional");
+        assert_eq!(
+            report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
+            1
+        );
+        assert_eq!(
+            report["binding"]["backend"]["access"]["offset"],
+            expected_offset
+        );
+        assert_eq!(report["binding"]["backend"]["access"]["bits"], bits);
+    }
+
+    // Mutate the linked binary bytes for capacity() and ensure drift is rejected.
+    let mut rule = json!({"kind":"direct-field","target_id":id_u64,"field":"_capacity","bits":64});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let report = run(ExitCode::Pass);
+    let off = report["binding"]["backend"]["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    let mut data = fs::read(&image).unwrap();
+    data[off] ^= 1;
+    fs::write(&image, &data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    data[off] ^= 1;
+    fs::write(&image, data).unwrap();
+
+    // Wrong width must be rejected.
+    rule["bits"] = json!(32);
+    fs::write(&spec, rule.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+
+    // Wrong field name must be rejected.
+    rule["bits"] = json!(64);
+    rule["field"] = json!("_tag");
+    fs::write(&spec, rule.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}
+
 /// Opt in with an offline Bazel root in the pinned build environment.
 /// Every file mutated below lives in the temporary test project.
 #[test]

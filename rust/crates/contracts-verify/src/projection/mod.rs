@@ -2,6 +2,7 @@ pub mod snapshot;
 mod source;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
 use contracts_exec::{
+    direct::{self, DirectProjection},
     llvm_ir::{compiler_command, discover_compiler, probe_compiler_identity},
     optional::{check, Projection},
 };
@@ -17,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spec {
+pub(super) struct NullableSpec {
     target_id: String,
     relation: String,
     pointer: String,
@@ -25,6 +26,37 @@ struct Spec {
     field: String,
     width: u32,
     absent: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+enum DirectKind {
+    #[serde(rename = "direct-field")]
+    DirectField,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DirectSpec {
+    kind: DirectKind,
+    target_id: String,
+    field: String,
+    bits: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Spec {
+    Nullable(NullableSpec),
+    Direct(DirectSpec),
+}
+
+impl Spec {
+    fn target_id(&self) -> &str {
+        match self {
+            Self::Nullable(s) => &s.target_id,
+            Self::Direct(s) => &s.target_id,
+        }
+    }
 }
 
 // Reproduce the build without invoking a shell or executing arbitrary
@@ -100,6 +132,34 @@ read args frame = refl
     Ok(project)
 }
 
+fn prove_direct_project(binding: &Value) -> Result<AnTTProjectInput> {
+    let mut project = AnTTProjectInput::new("direct");
+    let code = "
+pub read : (args frame : ℕ → ℕ) →
+    let m = put frame 0 0 in
+    run (finish 1 (cell (literal 4)) (literal 0)) args m ≡
+    put (put (put m 0 1) 1 (m 4)) 3 0
+read args frame = refl
+";
+    project.add_file("src/Lib.antt", crate::members::source_text(binding, code)?);
+    project.show_theorem("direct.read".to_string());
+    Ok(project)
+}
+
+fn direct_bridge_project(source: &Value) -> Result<AnTTProjectInput> {
+    let mut project = AnTTProjectInput::new("projection_bridge");
+    let code = "
+pub direct : (args frame : ℕ → ℕ) →
+    let m = put frame 0 0 in
+    run (finish 1 (cell (literal 4)) (literal 0)) args m ≡
+    put (put (put m 0 1) 1 (m 4)) 3 0
+direct args frame = refl
+";
+    project.add_file("src/Lib.antt", crate::members::source_text(source, code)?);
+    project.show_theorem("projection_bridge.direct".to_string());
+    Ok(project)
+}
+
 /// Live evidence for one build. Both the translation unit and the linked
 /// image are supplied by the caller and never executed.
 pub fn verify(
@@ -128,7 +188,7 @@ pub fn verify(
         .iter()
         .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)))
         .filter(|(_, t)| {
-            t.bind.id == spec.target_id && t.effective_profiles.iter().any(|v| v == profile)
+            t.bind.id == spec.target_id() && t.effective_profiles.iter().any(|v| v == profile)
         })
         .collect::<Vec<_>>();
     let [(sc, t)] = targets.as_slice() else {
@@ -197,7 +257,16 @@ pub fn verify(
         }
         Ok((output.stdout, dependencies(&root, &source, &dep, "unit:")?))
     };
-    let ns = spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0;
+    let ns = match &spec {
+        Spec::Nullable(s) => s.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
+        Spec::Direct(_) => {
+            t.qualified_name
+                .rsplit_once("::")
+                .and_then(|(owner, _)| owner.rsplit_once("::"))
+                .ok_or("missing namespace")?
+                .0
+        }
+    };
     if ns.is_empty()
         || !ns
             .bytes()
@@ -216,8 +285,20 @@ pub fn verify(
         ],
         None,
     )?;
-    let projection =
-        source::extract(&spec, t, &source, &ast).ok_or("unsupported source or contract shape")?;
+    enum Extracted {
+        Nullable(Projection, u8),
+        Direct(DirectProjection),
+    }
+    let extracted = match &spec {
+        Spec::Nullable(s) => Extracted::Nullable(
+            source::extract(s, t, &source, &ast).ok_or("unsupported source or contract shape")?,
+            s.absent,
+        ),
+        Spec::Direct(s) => Extracted::Direct(
+            source::extract_direct(s, t, &source, &ast)
+                .ok_or("unsupported source or contract shape")?,
+        ),
+    };
     let (layout, llvm_deps) = compile(
         &["-S", "-emit-llvm", "-Xclang", "-fdump-record-layouts"],
         Some(&ll),
@@ -230,22 +311,38 @@ pub fn verify(
     {
         return Err("build object or dependency mismatch".into());
     }
-    let backend = check(
-        &projection,
-        std::str::from_utf8(&layout)?,
-        &contracts_schema::read_regular_to_string(&ll)?,
-        &rebuilt,
-        image,
-    )?;
+    let layout_str = std::str::from_utf8(&layout)?;
+    let ll_str = contracts_schema::read_regular_to_string(&ll)?;
+    let (backend, kind_name, premises) = match &extracted {
+        Extracted::Nullable(projection, _) => (
+            check(projection, layout_str, &ll_str, &rebuilt, image)?,
+            "nullable-field-projection",
+            vec![
+                "The supplied relation defines the contract predicate for this build.",
+                "Slot 4 is pointer presence. Slot 8 is the initialized unsigned field when present.",
+                "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
+                "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply.",
+            ],
+        ),
+        Extracted::Direct(projection) => (
+            direct::check(projection, layout_str, &ll_str, &rebuilt, image)?,
+            "direct-field-projection",
+            vec![
+                "Slot 4 is the initialized non-volatile scalar field of the live receiver.",
+                "Live, aligned object and no interfering writes.",
+                "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply.",
+            ],
+        ),
+    };
     let binding = json!({"specification":spec,"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
         "source_sha256":source_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
         "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":contracts_schema::sha256_bytes(&db),"arguments":args,
         "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,
-        "premises":["The supplied relation defines the contract predicate for this build.",
-         "Slot 4 is pointer presence. Slot 8 is the initialized unsigned field when present.",
-         "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
-         "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]});
-    let receipt = run(prove_project(&binding, spec.absent)?)?;
+        "premises":premises});
+    let receipt = match extracted {
+        Extracted::Nullable(_, absent) => run(prove_project(&binding, absent)?)?,
+        Extracted::Direct(_) => run(prove_direct_project(&binding)?)?,
+    };
     if config_sha != sha256_file(config)?
         || compiler != probe_compiler_identity(&discover_compiler("clang++")?)?
         || source_sha != sha256_file(&source)?
@@ -258,7 +355,7 @@ pub fn verify(
     {
         return Err("input changed during verification".into());
     }
-    Ok(json!({"kind":"nullable-field-projection","binding":binding,
+    Ok(json!({"kind":kind_name,"binding":binding,
         "antt_receipt":receipt,"symbol_outcome":"conditional","whole_project_complete":false}))
 }
 
@@ -316,15 +413,43 @@ impl Checked {
             &request.database,
             &request.image,
         )?;
-        let fallback =
-            serde_json::from_value(source["binding"]["specification"]["absent"].clone())?;
-        let bridge = run(bridge_project(&source, fallback)?)?;
-        let binding = canonical_json_sha256(&(&source, &bridge))?;
-        let backend = crate::getter_backend::nullable(binding, fallback, work, cache)?;
+        let (bridge, backend, assumptions) = match source["kind"].as_str() {
+            Some("nullable-field-projection") => {
+                let fallback =
+                    serde_json::from_value(source["binding"]["specification"]["absent"].clone())?;
+                let bridge = run(bridge_project(&source, fallback)?)?;
+                let binding = canonical_json_sha256(&(&source, &bridge))?;
+                let backend = crate::getter_backend::nullable(binding, fallback, work, cache)?;
+                (
+                    bridge,
+                    backend,
+                    vec![
+                        "The supplied build and linked image define the deployment being checked.",
+                        "The normalized inputs are pointer presence (0 or 1) and the extracted unsigned field.",
+                        "The Rattle theorem covers this normalized function. The C++ mapping uses checked Clang and System V instruction forms.",
+                    ],
+                )
+            }
+            Some("direct-field-projection") => {
+                let bits =
+                    serde_json::from_value(source["binding"]["specification"]["bits"].clone())?;
+                let bridge = run(direct_bridge_project(&source)?)?;
+                let binding = canonical_json_sha256(&(&source, &bridge))?;
+                let backend = crate::getter_backend::direct_scalar(binding, bits, work, cache)?;
+                (
+                    bridge,
+                    backend,
+                    vec![
+                        "The supplied build and linked image define the deployment being checked.",
+                        "The normalized input is the initialized non-volatile scalar field value.",
+                        "The Rattle theorem covers this normalized identity projection. The C++ mapping uses checked Clang and System V load instructions.",
+                    ],
+                )
+            }
+            _ => return Err("unsupported projection kind".into()),
+        };
         let report = json!({"source":source,"bridge":bridge,"backend":backend,
-            "assumptions":["The supplied build and linked image define the deployment being checked.",
-             "The normalized inputs are pointer presence (0 or 1) and the extracted unsigned field.",
-             "The Rattle theorem covers this normalized function. The C++ mapping uses checked Clang and System V instruction forms."]});
+            "assumptions":assumptions});
         // Keep the checked files in distinct directories while allowing
         // Bazel to reuse the same workspace path for subsequent targets.
         let parent = work.parent().ok_or("missing production workspace parent")?;
@@ -454,23 +579,46 @@ fn run(project: AnTTProjectInput) -> Result<Value> {
 pub fn check_record(report: &Value) -> Result<()> {
     let source = &report["source"];
     let b = &source["binding"];
-    let fallback = serde_json::from_value(b["specification"]["absent"].clone())?;
     let bridge = &report["bridge"];
-    validate(
-        &prove_project(b, fallback)?,
-        &serde_json::from_value(source["antt_receipt"].clone())?,
-    )?;
-    validate(
-        &bridge_project(source, fallback)?,
-        &serde_json::from_value(bridge.clone())?,
-    )?;
     let backend = &report["backend"];
     let data = &backend["evidence"];
     let binding = canonical_json_sha256(&(source, bridge))?;
     let artifacts = &data["artifacts"];
-    if source["kind"] != "nullable-field-projection"
-        || source["symbol_outcome"] != "conditional"
-        || backend["scope"] != "generated-nullable-projection"
+    let (expected_scope, expected_sources) = match source["kind"].as_str() {
+        Some("nullable-field-projection") => {
+            let fallback = serde_json::from_value(b["specification"]["absent"].clone())?;
+            validate(
+                &prove_project(b, fallback)?,
+                &serde_json::from_value(source["antt_receipt"].clone())?,
+            )?;
+            validate(
+                &bridge_project(source, fallback)?,
+                &serde_json::from_value(bridge.clone())?,
+            )?;
+            (
+                "generated-nullable-projection",
+                crate::getter_backend::nullable_sources(&binding, fallback),
+            )
+        }
+        Some("direct-field-projection") => {
+            let bits = serde_json::from_value(b["specification"]["bits"].clone())?;
+            validate(
+                &prove_direct_project(b)?,
+                &serde_json::from_value(source["antt_receipt"].clone())?,
+            )?;
+            validate(
+                &direct_bridge_project(source)?,
+                &serde_json::from_value(bridge.clone())?,
+            )?;
+            (
+                "generated-direct-projection",
+                crate::getter_backend::direct_scalar_sources(&binding, bits)?,
+            )
+        }
+        _ => return Err("unsupported projection kind".into()),
+    };
+    if source["symbol_outcome"] != "conditional"
+        || backend["scope"] != expected_scope
         || data["projection_binding"] != binding
         || backend["evidence_sha256"] != canonical_json_sha256(data)?
         || artifacts["checked"] != artifacts["checked.verdict"]
@@ -479,7 +627,7 @@ pub fn check_record(report: &Value) -> Result<()> {
                 .as_str()
                 .is_some_and(contracts_schema::is_valid_sha256_hex)
         })
-        || crate::getter_backend::nullable_sources(&binding, fallback)
+        || expected_sources
             .iter()
             .any(|(key, code)| data["inputs"][*key] != sha256_bytes(code.as_bytes()))
     {
@@ -510,5 +658,19 @@ mod tests {
         )
         .is_err());
         assert!(validate(&prove_project(&source, 31).unwrap(), &receipt).is_err());
+
+        let direct_proj = direct_bridge_project(&source).unwrap();
+        let direct_receipt = AnTTRunner::discover()
+            .unwrap()
+            .verify_project(&direct_proj)
+            .unwrap();
+        validate(&direct_proj, &direct_receipt).unwrap();
+        assert!(validate(
+            &direct_bridge_project(&json!({"field":"other"})).unwrap(),
+            &direct_receipt
+        )
+        .is_err());
+        assert!(validate(&prove_direct_project(&source).unwrap(), &direct_receipt).is_err());
+        assert!(validate(&bridge_project(&source, 31).unwrap(), &direct_receipt).is_err());
     }
 }
