@@ -32,14 +32,21 @@ fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>
             .strip_prefix("old(self.")
             .and_then(|s| s.strip_suffix(')'))
             .is_some_and(field_path);
+        let is_addr_of = value.strip_prefix('&').is_some_and(ident);
         if !field_path(field)
-            || !(ident(value) || uint_lit(value) || is_old_field)
+            || !(ident(value) || uint_lit(value) || is_old_field || is_addr_of)
             || expected.insert(field, value).is_some()
         {
             return None;
         }
     }
     Some(expected)
+}
+
+fn void_ptr_cast_param(param: &str, ret: &str) -> bool {
+    value_type(ret)
+        && !scalar(ret)
+        && (param == "void *" || (param == "const void *" && ret.starts_with("const ")))
 }
 
 fn update_clause(clause: &str) -> Option<(&str, char, &str)> {
@@ -347,12 +354,17 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
-        // 1-parameter value-field projection (`result == lk.hash`).
+        // 1-parameter value-field or reference-field projection (`result == lk.hash`, `result == req.content`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
-            if value_type(ret) {
+            if value_type(ret) || lvalue_ref_type(ret) {
                 if let Some((list, _)) = split_params_and_suffix(rest) {
                     if let Some(params) = split_top_level_params(list) {
-                        if params.len() == 1 && inert_params(list) {
+                        let param_ok = if lvalue_ref_type(ret) {
+                            params.len() == 1 && lvalue_ref_type(params[0])
+                        } else {
+                            params.len() == 1 && inert_params(list)
+                        };
+                        if param_ok {
                             if let Some((p, f)) = rhs.split_once('.') {
                                 if p != "self" && ident(p) && ident(f) {
                                     return true;
@@ -363,15 +375,19 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
-        // Scalar parameter projection with inert parameters (`ntoh(x)`, `visit_group_start(name, used)`).
+        // Scalar parameter projection or void* -> T* static_cast projection.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
-            if scalar(ret) && ident(rhs) {
+            if ident(rhs) {
                 if let Some((list, _)) = split_params_and_suffix(rest) {
                     if let Some(params) = split_top_level_params(list) {
-                        if !params.is_empty()
+                        if scalar(ret)
+                            && !params.is_empty()
                             && inert_params(list)
                             && params.contains(&ret)
                         {
+                            return true;
+                        }
+                        if params.len() == 1 && void_ptr_cast_param(params[0], ret) {
                             return true;
                         }
                     }
@@ -523,6 +539,11 @@ fn write_sequence(
         let (name, expr, term) = match value {
             Initial::Parameter(i) => (
                 parameters.get(*i)?.clone(),
+                format!("input {i}"),
+                format!("args {i}"),
+            ),
+            Initial::AddressOfParameter(i) => (
+                format!("&{}", parameters.get(*i)?),
                 format!("input {i}"),
                 format!("args {i}"),
             ),
@@ -979,7 +1000,9 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                     ),
                     Initial::Zero => ("0".to_owned(), "literal 0".into(), "0".into()),
                     Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
-                    Initial::Bool(_) | Initial::Field(_) => return None,
+                    Initial::Bool(_) | Initial::Field(_) | Initial::AddressOfParameter(_) => {
+                        return None;
+                    }
                 };
                 if let Some((op, want_delta)) = expected.remove(upd.field.as_str()) {
                     if upd.subtract != (op == '-') || want_delta != delta_name {
@@ -1211,10 +1234,12 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     }
     match member {
         Member::Getter(Read::Parameter { index, .. }) => {
-            scalar(result)
-                && split_top_level_params(params).is_some_and(|ps| {
-                    ps.get(*index) == Some(&result) && inert_params(params)
-                })
+            split_top_level_params(params).is_some_and(|ps| {
+                (scalar(result) && ps.get(*index) == Some(&result) && inert_params(params))
+                    || (*index == 0
+                        && ps.len() == 1
+                        && void_ptr_cast_param(ps[0], result))
+            })
         }
         Member::Getter(Read::ParamCompareConst { .. } | Read::ParamCompareAny { .. }) => {
             result == "bool" && !params.is_empty() && !params.contains(',') && scalar(params)
@@ -1227,9 +1252,11 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
                 && unsigned_scalar(params)
         }
         Member::Getter(Read::ParamField { .. }) => {
-            value_type(result)
-                && split_top_level_params(params)
-                    .is_some_and(|ps| ps.len() == 1 && inert_params(params))
+            split_top_level_params(params).is_some_and(|ps| {
+                ps.len() == 1
+                    && ((value_type(result) && inert_params(params))
+                        || (lvalue_ref_type(result) && lvalue_ref_type(ps[0])))
+            })
         }
         Member::Getter(Read::Constant { .. }) => scalar(result) && inert_params(params),
         Member::Getter(Read::FieldCompareParam { .. }) => {
@@ -1799,6 +1826,101 @@ const void* c1(const void* self);
     });
     let u16_shift_res = equation(&u16_shift_m, "result == self.frag * 8").unwrap();
 
+    // PR #429: AddressOfParameter ctor, ref-returning ParamField, and void* static_cast Parameter.
+    let addr_ctor_m = Member::Constructor {
+        parameters: vec!["server".into(), "entry".into()],
+        fields: std::collections::BTreeMap::from([
+            ("_entry".into(), Initial::AddressOfParameter(1)),
+            ("_server".into(), Initial::AddressOfParameter(0)),
+        ]),
+    };
+    let addr_ctor_res =
+        equation(&addr_ctor_m, "self._server == &server && self._entry == &entry").unwrap();
+    assert!(equation(&addr_ctor_m, "self._server == server && self._entry == &entry").is_none());
+
+    let pr429_sc = r#"
+//@ target demo::ref_content(demo::request &) noexcept
+//@ bind {"canonical_signature": "demo::sstring &(demo::request &) noexcept", "id": "clang:pr429_ref", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == req.content
+//@ throws false
+//@ modifies nothing
+void* c1(void* req) noexcept;
+
+//@ target demo::bad_val_ref(demo::request) noexcept
+//@ bind {"canonical_signature": "demo::sstring &(demo::request) noexcept", "id": "clang:pr429_bad_ref", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == req.content
+//@ throws false
+//@ modifies nothing
+void* c2(void* req) noexcept;
+
+//@ target demo::unwrap_ptr(void *)
+//@ bind {"canonical_signature": "demo::session *(void *)", "id": "clang:pr429_ptr", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": true}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == ptr
+//@ throws false
+//@ modifies nothing
+void* c3(void* ptr);
+
+//@ target demo::bad_const_drop(const void *)
+//@ bind {"canonical_signature": "demo::session *(const void *)", "id": "clang:pr429_bad_ptr", "owner": {"column": 1, "file": "include/a.hh", "line": 4, "offset": 30}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": true}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == ptr
+//@ throws false
+//@ modifies nothing
+void* c4(const void* ptr);
+"#;
+    let parsed_pr429 = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        pr429_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let ref_pf_m = Member::Getter(Read::ParamField {
+        param: "req".into(),
+        field: "content".into(),
+    });
+    let ref_pf_res = equation(&ref_pf_m, "result == req.content").unwrap();
+    assert!(candidate(&parsed_pr429.target_blocks[0]));
+    assert!(pure_source_contract(
+        &parsed_pr429.target_blocks[0],
+        &ref_pf_m,
+        &ref_pf_res,
+    ));
+    assert!(!candidate(&parsed_pr429.target_blocks[1]));
+    assert!(!pure_source_contract(
+        &parsed_pr429.target_blocks[1],
+        &ref_pf_m,
+        &ref_pf_res,
+    ));
+
+    let ptr_p_m = Member::Getter(Read::Parameter {
+        name: "ptr".into(),
+        index: 0,
+    });
+    let ptr_p_res = equation(&ptr_p_m, "result == ptr").unwrap();
+    assert!(candidate(&parsed_pr429.target_blocks[2]));
+    assert!(pure_source_contract(
+        &parsed_pr429.target_blocks[2],
+        &ptr_p_m,
+        &ptr_p_res,
+    ));
+    assert!(!candidate(&parsed_pr429.target_blocks[3]));
+    assert!(!pure_source_contract(
+        &parsed_pr429.target_blocks[3],
+        &ptr_p_m,
+        &ptr_p_res,
+    ));
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1827,6 +1949,9 @@ const void* c1(const void* self);
             &noop_self_res,
             &noop_param_res,
             &u16_shift_res,
+            &addr_ctor_res,
+            &ref_pf_res,
+            &ptr_p_res,
         ]
         .into_iter()
         .enumerate()
@@ -1841,6 +1966,6 @@ const void* c1(const void* self);
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 24);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 27);
     }
 }
