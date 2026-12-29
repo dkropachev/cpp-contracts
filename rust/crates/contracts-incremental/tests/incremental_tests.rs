@@ -376,6 +376,7 @@ fn cold_warm_cross_header_intra_header_and_transitive_invalidation() {
     .unwrap();
     assert!(r1.passed);
     assert!(r1.verified_against_source);
+    assert_eq!(r1.evidence_coverage.no_scoped_evidence, 7);
 
     let r2 = replay_bundle(
         &warm_bundle_dir,
@@ -387,6 +388,7 @@ fn cold_warm_cross_header_intra_header_and_transitive_invalidation() {
     )
     .unwrap();
     assert!(r2.passed);
+    assert_eq!(r1.evidence_coverage, r2.evidence_coverage);
 
     let eq = compare_clean_and_incremental(&cold_res.manifest, &warm_res.manifest).unwrap();
     assert!(eq.equivalent, "mismatches: {:?}", eq.mismatches);
@@ -1411,6 +1413,28 @@ fn scoped_results_reuse_only_the_checked_binding_and_preserve_full_gaps() {
     assert_eq!(cold.stored_entries, 0);
     let counts = catalog.reconcile(&cold.manifest.targets).unwrap();
     assert_eq!((counts.checked_targets, counts.reused_targets), (1, 0));
+    assert_eq!(counts.evidence_coverage.partial, 1);
+    assert_eq!(counts.evidence_coverage.no_scoped_evidence, counts.missing_targets);
+    let replay = replay_bundle(&cfg.bundle_out_dir, &ReplayOptions::default()).unwrap();
+    assert_eq!(counts.evidence_coverage, replay.evidence_coverage);
+    let mut cases = contracts_incremental::obligations::EvidenceCoverage::default();
+    for kinds in [
+        vec![Kind::Declaration],
+        vec![Kind::MemberEquation, Kind::SourceSafety],
+        vec![Kind::SourceContract, Kind::MemberEquation],
+        vec![Kind::Preservation, Kind::ReturnBits],
+        vec![Kind::SourceContract, Kind::Preservation, Kind::MemberEquation],
+    ] {
+        let mut entry = evidence.clone();
+        entry.facts = kinds.into_iter().map(|k| (k, fact.clone())).collect();
+        cases.record(Some(&entry));
+    }
+    cases.record(None);
+    assert_eq!(serde_json::to_value(cases).unwrap(), serde_json::json!({
+        "no_scoped_evidence":1, "partial":1, "declaration_only":1,
+        "source_only":1, "preservation_only":1, "source_and_preservation":1
+    }));
+
     cfg.bundle_out_dir = tmp.path().join("warm");
     let warm = run(&cfg).unwrap();
     assert_eq!(warm.cache_hits, 0);

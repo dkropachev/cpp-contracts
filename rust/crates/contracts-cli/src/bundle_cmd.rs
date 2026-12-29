@@ -173,6 +173,18 @@ pub fn run_replay<W1: Write, W2: Write>(
                     let _ = writeln!(out, "  Verified Files:    {}", report.verified_files);
                     let _ = writeln!(out, "  Verified Profiles: {}", report.verified_profiles);
                     let _ = writeln!(out, "  Verified Targets:  {}", report.verified_targets);
+                    let c = &report.evidence_coverage;
+                    let _ = writeln!(out, "  Scoped evidence by target");
+                    for (label, count) in [
+                        ("No scoped evidence", c.no_scoped_evidence),
+                        ("Declaration only", c.declaration_only),
+                        ("Partial checks", c.partial),
+                        ("Source contract only", c.source_only),
+                        ("Preservation only", c.preservation_only),
+                        ("Source contract and preservation", c.source_and_preservation),
+                    ] {
+                        let _ = writeln!(out, "    {label:<34} {count}");
+                    }
                     let _ = writeln!(
                         out,
                         "  Live Source Check: {}",

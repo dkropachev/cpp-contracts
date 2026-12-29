@@ -255,8 +255,40 @@ impl Evidence {
     }
 }
 
+/// A disjoint breakdown of the scoped facts carried by replay rows. These
+/// counts describe evidence only. Full verdicts also need independent checks.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceCoverage {
+    pub no_scoped_evidence: usize,
+    pub declaration_only: usize,
+    pub partial: usize,
+    pub source_only: usize,
+    pub preservation_only: usize,
+    pub source_and_preservation: usize,
+}
+
+impl EvidenceCoverage {
+    /// Count a row once after validating its evidence with Evidence::from_row.
+    pub fn record(&mut self, row: Option<&Evidence>) {
+        let Some(e) = row else {
+            self.no_scoped_evidence += 1;
+            return;
+        };
+        let has = |k| e.facts.contains_key(&k);
+        match (has(Kind::SourceContract), has(Kind::Preservation)) {
+            (true, true) => self.source_and_preservation += 1,
+            (true, false) => self.source_only += 1,
+            (false, true) => self.preservation_only += 1,
+            (false, false) if has(Kind::Declaration) => self.declaration_only += 1,
+            (false, false) => self.partial += 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Statistics {
+    pub evidence_coverage: EvidenceCoverage,
     pub by_kind: BTreeMap<Kind, usize>,
     pub checked_targets: usize,
     pub reused_targets: usize,
@@ -400,10 +432,11 @@ impl Catalog {
             if actual.as_ref() != self.get(&row.profile_id, &row.target_id) {
                 return Err(invalid("replayed obligations differ from live checks"));
             }
+            if !seen.insert((&row.profile_id, &row.target_id)) {
+                return Err(invalid("duplicate scoped result"));
+            }
+            stats.evidence_coverage.record(actual.as_ref());
             if let Some(e) = actual {
-                if !seen.insert((&row.profile_id, &row.target_id)) {
-                    return Err(invalid("duplicate scoped result"));
-                }
                 if let Some(proof) = self
                     .projections
                     .get(&(row.profile_id.clone(), row.target_id.clone()))

@@ -522,14 +522,22 @@ pub fn run_seastar_full_verification(
         expected_toolkit_digest: Some(toolchain.toolkit_digest.clone()),
         include_dirs: cfg.project.source_roots.clone(),
     };
-    replay_bundle(&clean_bundle_dir, &replay_opts)?;
-    replay_bundle(&incremental_bundle_dir, &replay_opts)?;
+    let clean = replay_bundle(&clean_bundle_dir, &replay_opts)?;
+    let warm = replay_bundle(&incremental_bundle_dir, &replay_opts)?;
 
     let (equivalence, subsystem_coverage, scoped_obligations) = {
         let (_, _, clean_manifest) = load_replay_bundle(&clean_bundle_dir)?;
         let (_, _, inc_manifest) = load_replay_bundle(&incremental_bundle_dir)?;
-        catalog.reconcile(&clean_manifest.targets)?;
+        let cold = catalog.reconcile(&clean_manifest.targets)?;
         let stats = catalog.reconcile(&inc_manifest.targets)?;
+        if cold.evidence_coverage != stats.evidence_coverage
+            || clean.evidence_coverage != cold.evidence_coverage
+            || warm.evidence_coverage != stats.evidence_coverage
+        {
+            return Err(SeastarError::FullVerify(
+                "scoped evidence coverage differs between replay and live checks".into(),
+            ));
+        }
         let coverage = crate::subsystems::reconcile(&sidecars, &clean_manifest.targets)?;
         if coverage != crate::subsystems::reconcile(&sidecars, &inc_manifest.targets)? {
             return Err(SeastarError::FullVerify(

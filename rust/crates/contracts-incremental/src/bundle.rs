@@ -374,6 +374,7 @@ pub struct ReplayReport {
     pub overall_verdict: ProofStatus,
     pub verified_files: usize,
     pub verified_targets: usize,
+    pub evidence_coverage: crate::obligations::EvidenceCoverage,
     pub verified_profiles: usize,
     pub verified_against_source: bool,
     pub progress_discharged_by_safety: bool,
@@ -1152,6 +1153,7 @@ pub fn replay_bundle(
     //    mandatory pinned source/sidecar files, stage separation, #219 boundary
     //    non-promotion, progress separation, and required check receipts).
     let mut seen_pt = BTreeSet::new();
+    let mut evidence_coverage = crate::obligations::EvidenceCoverage::default();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
 
     for t in &manifest.targets {
@@ -1285,7 +1287,8 @@ pub fn replay_bundle(
             )));
         }
 
-        crate::obligations::Evidence::from_row(t)?;
+        let evidence = crate::obligations::Evidence::from_row(t)?;
+        evidence_coverage.record(evidence.as_ref());
         // Required check receipts for Proved/Conditional outcomes!
         if matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
             validate_required_check_receipts(&t.checks, manifest.proof_scope, t.outcome)?;
@@ -1390,6 +1393,7 @@ pub fn replay_bundle(
         overall_verdict: manifest.overall_verdict,
         verified_files,
         verified_targets: manifest.targets.len(),
+        evidence_coverage,
         verified_profiles: manifest.profiles.len(),
         verified_against_source,
         progress_discharged_by_safety: manifest.progress.discharged_by_safety,
