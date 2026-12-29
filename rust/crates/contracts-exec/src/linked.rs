@@ -86,12 +86,26 @@ impl Body {
 }
 
 pub fn check_pie(data: &[u8], digest: &str, bodies: &[Body]) -> Result<Value, ExecError> {
+    check_image_type(data, digest, bodies, ET_DYN)
+}
+
+/// Production C++ targets may be linked as fixed-address executables.
+/// Keep the stricter PIE requirement for callers that request it.
+pub fn check_executable(data: &[u8], digest: &str, bodies: &[Body]) -> Result<Value, ExecError> {
+    let file_type = inspect_elf64_envelope(data)?.file_type;
+    if !matches!(file_type, ET_DYN | crate::target_x86_64::elf_obj::ET_EXEC) {
+        return Err(ExecError::Linkage("expected executable or PIE".into()));
+    }
+    check_image_type(data, digest, bodies, file_type)
+}
+
+fn check_image_type(data: &[u8], digest: &str, bodies: &[Body], file_type: u16) -> Result<Value, ExecError> {
     let envelope = inspect_elf64_envelope(data)?;
     let members: BTreeSet<_> = bodies.iter().map(|b| b.symbol.as_str()).collect();
     if bodies.is_empty()
         || members.len() != bodies.len()
         || envelope.sha256 != digest
-        || envelope.file_type != ET_DYN
+        || envelope.file_type != file_type
     {
         return Err(ExecError::Linkage(
             "missing or duplicate functions or changed PIE".into(),

@@ -1,0 +1,141 @@
+use contracts_schema::ExitCode;
+use serde_json::{json, Value};
+use std::fs;
+#[test]
+fn nullable_tag_checks_real_build_and_rejects_drift() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    fs::write(root.join("contracts.toml"),r#"schema_version = 1
+[project]
+name = "decision-test"
+language = "cpp"
+source_roots = ["include"]
+[toolchain]
+image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
+lock_file = "environment/toolchain.lock.json"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+require_canonical = true
+[profiles.demo]
+std = "c++23"
+mode = "dev"
+target_triple = "x86_64-unknown-linux-gnu"
+compile_commands = "build/compile_commands.json"
+"#).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let src = root.join("include/view.cc");
+    let body = r#"#include <memory>
+namespace demo {
+enum kind { first=0, missing=255 };
+struct payload {
+ unsigned char pad:3;
+ unsigned char tag:4;
+ unsigned char spare:1;
+ unsigned char trailing:8;
+};
+class view {
+ unsigned long stamp;
+ std::unique_ptr<payload> data;
+public:
+ kind read() const;
+};
+kind view::read() const {
+ if (data) { return kind(data->tag); }
+ else { return kind::missing; }
+}
+}
+int main() { return 0; }
+"#;
+    fs::write(&src, body).unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":16,"column":12,"offset":body.rfind("read()").unwrap()},
+            "ownership":"definition","canonical_signature":"demo::kind () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::view::read() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt tag_or_missing(self, result) -> bool\n//@ requires true\n//@ ensures tag_or_missing(self, result)\n//@ throws false\n//@ modifies nothing\nkind contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    fs::write(root.join("include/view.cc.contracts.hpp"), sidecar).unwrap();
+    let spec = root.join("spec.json");
+    let mut rule = json!({"target_id":id,"relation":"tag_or_missing","pointer":"data","pointee":"demo::payload","field":"tag","width":4,"absent":255});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let args = [
+        "-O2",
+        "-std=gnu++23",
+        "-fvisibility=hidden",
+        "-o",
+        "view.o",
+        "-c",
+        src.to_str().unwrap(),
+    ];
+    let db = root.join("compile_commands.json");
+    let image = root.join("app");
+    let driver = &compiler;
+    let mut arguments = vec![driver.to_str().unwrap()];
+    arguments.extend(args);
+    fs::write(
+        &db,
+        json!([{"directory":root,"file":src,"arguments":arguments}]).to_string(),
+    )
+    .unwrap();
+    for args in [args.as_slice(), &["view.o", "-o", "app"]] {
+        assert!(std::process::Command::new(&compiler)
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let run = |expected| {
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "projection",
+                "--profile",
+                "demo",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--database",
+                db.to_str().unwrap(),
+                "--image",
+                image.to_str().unwrap(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        if expected == ExitCode::Pass {
+            serde_json::from_slice::<Value>(&out).unwrap()
+        } else {
+            Value::Null
+        }
+    };
+    let report = run(ExitCode::Pass);
+    assert_eq!(
+        report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
+        1
+    );
+    assert_eq!(report["binding"]["backend"]["access"]["shift"], 3);
+    let off = report["binding"]["backend"]["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    let mut data = fs::read(&image).unwrap();
+    data[off + 8] ^= 1;
+    fs::write(&image, &data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    data[off + 8] ^= 1;
+    fs::write(&image, data).unwrap();
+    rule["absent"] = json!(254);
+    fs::write(&spec, rule.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}

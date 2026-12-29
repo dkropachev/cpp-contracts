@@ -108,6 +108,18 @@ pub enum Commands {
     /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
     Verify(VerifyArgs),
 
+    /// Verify a nullable bitfield getter in a CMake object and linked x86-64 executable.
+    Projection {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+    },
+
     /// Check a project's finite C++ decisions with a standalone header probe.
     Decisions {
         #[arg(long)]
