@@ -2,6 +2,7 @@
 //! produces no whole-suite or executable verdict.
 mod finalizer;
 mod lower;
+pub(crate) mod observer;
 mod owner;
 
 use crate::coverage::SEASTAR_DECLARED_PROFILES;
@@ -262,6 +263,10 @@ fn drain_model() -> Result<Value> {
 }
 
 pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
+    verify_source(root, profile, None)
+}
+
+fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result<Value> {
     contracts_schema::reject_symlink_ancestors(root, None)?;
     let root = root.canonicalize().map_err(|e| fail(e.to_string()))?;
     let root = root.as_path();
@@ -307,7 +312,7 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
             "gate header changed since the reviewed sidecar bindings",
         ));
     }
-    let evidence = json!({
+    let mut evidence = json!({
         "profile":profile, "config_sha256":sha256_file(&config_path)?,
         "verifier_pin_sha256":sha256_file(&strict_contained_path(root,&cfg.toolchain.lock_file)?)?,
         "anchors":anchors,"compiler":compiler,"flags":args,"dependencies_sha256":dependency_sha256,
@@ -328,8 +333,17 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
             "get_future transfers one linked handle preserving readiness"
         ]
     });
+    if let Some(observation) = observer {
+        evidence["observer"] = observation.clone();
+    }
     let binding = canonical_json_sha256(&evidence)?;
-    let input = project(&programs, &binding)?;
+    let mut input = project(&programs, &binding)?;
+    if observer.is_some() {
+        input.files.get_mut("src/Lib.antt").ok_or_else(|| fail("missing gate proof"))?
+            .push_str(include_str!("observer.antt"));
+        input.show_theorem("gate_methods.observe_open");
+        input.show_theorem("gate_methods.observe_closed");
+    }
     let receipt = AnTTRunner::discover()?.verify_project(&input)?;
     receipt.verify_integrity()?;
     if receipt.tools.antt_sha256 != crate::ANTT_SHA256
