@@ -57,6 +57,24 @@ pub struct PrimaryRead {
     field_type: String,
     result_type: String,
     comparison: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonicalization: Option<super::dispatch::Canonicalization>,
+}
+
+fn signature(sig: &str) -> Option<(&str, &str)> {
+    let (result, suffix) = sig.split_once("()")?;
+    Some((result.trim_end(), suffix))
+}
+
+// Accept a single pointer to a fixed type. The native cursor must also
+// confirm the canonical result. A dependent type such as T* has no fixed
+// canonical name and a sample instantiation cannot supply it.
+fn fixed_pointer(result: &str) -> bool {
+    result.strip_suffix(" *").is_some_and(|p| {
+        p.split("::").all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    })
 }
 
 impl PrimaryRead {
@@ -67,10 +85,7 @@ impl PrimaryRead {
                 .qualified_name
                 .rsplit_once("::")
                 .is_some_and(|(owner, _)| owner == self.receiver)
-            && block
-                .bind
-                .canonical_signature
-                .split_once(" ()")
+            && signature(&block.bind.canonical_signature)
                 .is_some_and(|(ret, _)| ret == self.result_type)
             && match (member, &self.comparison) {
                 (Member::Getter(Read::Field(field)), None) => field == &self.field,
@@ -94,18 +109,23 @@ impl PrimaryRead {
             return None;
         };
         let (receiver, name) = block.qualified_name.rsplit_once("::")?;
-        let (result_type, suffix) = block.bind.canonical_signature.split_once(" ()")?;
+        let (result_type, suffix) = signature(&block.bind.canonical_signature)?;
+        let pointer = fixed_pointer(result_type);
+        let is_const = block.bind.qualifiers.is_const;
         if context["kind"] != "ClassTemplate"
             || context["name"] != record["name"]
             || record["name"] != receiver.rsplit("::").next()?
             || !block.bind.template_parameters.is_empty()
-            || !block.bind.qualifiers.is_const
-            || !scalar(result_type)
-            || !matches!(suffix, " const" | " const noexcept")
+            || !(pointer || (is_const && scalar(result_type)))
+            || !matches!(
+                (is_const, suffix),
+                (true, " const" | " const noexcept") | (false, "" | " noexcept")
+            )
             || method["name"] != name
             || method["mangledName"].is_string()
             || method["storageClass"] == "static"
-            || method["virtual"] == true
+            || (!pointer && method["virtual"] == true)
+            || method["pure"] == true
             || !matches!(
                 method["kind"].as_str(),
                 Some("CXXMethodDecl" | "CXXConversionDecl")
@@ -115,7 +135,13 @@ impl PrimaryRead {
         }
         let mut parts = children(method)
             .iter()
-            .filter(|c| c["kind"] != "FullComment");
+            // This proves only the selected definition. Override and final
+            // annotations add no operations to that body.
+            .filter(|c| {
+                c["kind"] != "FullComment"
+                    && !(pointer
+                        && matches!(c["kind"].as_str(), Some("OverrideAttr" | "FinalAttr")))
+            });
         let body = parts.next()?;
         if parts.next().is_some() || body["kind"] != "CompoundStmt" {
             return None;
@@ -123,9 +149,11 @@ impl PrimaryRead {
         let ret = one(body)?;
         let expr = one(ret)?;
         if ret["kind"] != "ReturnStmt"
-            || ty(expr)? != result_type
-            || method["type"]["qualType"]
-                != format!("{} (){suffix}", expr["type"]["qualType"].as_str()?)
+            || (pointer && (!fixed_pointer(ty(expr)?) || method["kind"] != "CXXMethodDecl"))
+            || (!pointer
+                && (ty(expr)? != result_type
+                    || method["type"]["qualType"]
+                        != format!("{} (){suffix}", expr["type"]["qualType"].as_str()?)))
         {
             return None;
         }
@@ -167,6 +195,17 @@ impl PrimaryRead {
         let access = one(load)?;
         let this = one(access)?;
         let field_type = ty(load)?;
+        let access_type = match (is_const, pointer) {
+            (false, _) => field_type.to_owned(),
+            (true, true) => format!("{field_type}const"),
+            (true, false) => format!("const {field_type}"),
+        };
+        let receiver_type = ty(this)?.strip_suffix(" *")?;
+        let receiver_type = if is_const {
+            receiver_type.strip_prefix("const ")?
+        } else {
+            receiver_type
+        };
         let mut fields = children(record)
             .iter()
             .filter(|v| v["kind"] == "FieldDecl" && v["name"] == *field);
@@ -176,7 +215,7 @@ impl PrimaryRead {
             || access["referencedMemberDecl"] != declaration["id"]
             || declaration["isBitfield"] == true
             || declaration["mutable"] == true
-            || !scalar(field_type)
+            || (!pointer && !scalar(field_type))
             || ty(declaration)? != field_type
             || load["kind"] != "ImplicitCastExpr"
             || load["castKind"] != "LValueToRValue"
@@ -184,11 +223,10 @@ impl PrimaryRead {
             || access["name"] != *field
             || access["isArrow"] != true
             || access["valueCategory"] != "lvalue"
-            || ty(access)? != format!("const {field_type}")
+            || ty(access)? != access_type
             || this["kind"] != "CXXThisExpr"
             || !children(this).is_empty()
-            || strip_template_args(ty(this)?.strip_prefix("const ")?.strip_suffix(" *")?)?
-                != receiver
+            || strip_template_args(receiver_type)? != receiver
         {
             return None;
         }
@@ -200,11 +238,65 @@ impl PrimaryRead {
             field_type: field_type.into(),
             result_type: result_type.into(),
             comparison,
+            canonicalization: None,
         })
     }
 }
 
+pub(super) struct PointerCandidate {
+    read: PrimaryRead,
+    name: String,
+    spelling: String,
+    signature: String,
+    context_usr: String,
+    file: String,
+    line: usize,
+    column: u64,
+    offset: u64,
+}
+
+impl PointerCandidate {
+    pub(super) fn resolve(
+        mut self,
+        f: &crate::libclang::ExtractedFunction,
+        library: &str,
+    ) -> Option<PrimaryRead> {
+        let [context] = f.template_context.as_slice() else {
+            return None;
+        };
+        if context.kind != "ClassTemplate"
+            || context.usr.is_empty()
+            || context.usr != self.context_usr
+            || f.qualified_name != self.name
+            || f.usr.is_empty()
+            || f.ownership != "definition"
+            || f.qualifiers.is_pure_virtual
+            || f.qualifiers.is_static
+            || !f.parameters.is_empty()
+            || !f.template_parameters.is_empty()
+            || !f.template_args.is_empty()
+            || f.signature != self.spelling
+            || f.canonical_signature != self.signature
+            || f.canonical_result_type != self.read.result_type
+            || f.owner != f.spelling_location
+            || f.owner.file != self.file
+            || f.owner.line as usize != self.line
+            || u64::from(f.owner.column) != self.column
+            || u64::from(f.owner.offset) != self.offset
+        {
+            return None;
+        }
+        self.read.canonicalization = Some(super::dispatch::Canonicalization {
+            spelling: self.spelling,
+            usr: f.usr.clone(),
+            libclang_sha256: library.into(),
+        });
+        Some(self.read)
+    }
+}
+
 pub(super) enum Operation {
+    Pointer(Box<PointerCandidate>),
     Read(PrimaryRead),
     Empty(PrimaryEmpty),
 }
@@ -218,7 +310,24 @@ impl Operation {
     ) -> Option<Self> {
         match member {
             Member::NoOp => PrimaryEmpty::check(parent, block, method).map(Self::Empty),
-            _ => PrimaryRead::check(parent, block, method, member).map(Self::Read),
+            _ => {
+                let read = PrimaryRead::check(parent, block, method, member)?;
+                if !fixed_pointer(&read.result_type) {
+                    return Some(Self::Read(read));
+                }
+                let owner = &block.bind.owner;
+                Some(Self::Pointer(Box::new(PointerCandidate {
+                    read,
+                    name: block.qualified_name.clone(),
+                    spelling: method["type"]["qualType"].as_str()?.into(),
+                    signature: block.bind.canonical_signature.clone(),
+                    context_usr: block.bind.template_context[0]["usr"].as_str()?.into(),
+                    file: owner.file.clone(),
+                    line: owner.line,
+                    column: owner.column?,
+                    offset: owner.offset?,
+                })))
+            }
         }
     }
 }

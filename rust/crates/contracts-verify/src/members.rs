@@ -1227,7 +1227,7 @@ pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suff
     t.bind.template_context.is_empty() && getter_clauses(t, post, guard, suffix)
 }
 
-/// The primary definition has a fixed scalar read independent of all
+/// The primary definition has a fixed scalar or pointer read independent of all
 /// template arguments. Specializations with different bodies are separate
 /// definitions and need their own evidence.
 pub fn primary_read_contract(
@@ -1236,7 +1236,7 @@ pub fn primary_read_contract(
     eq: &Equation,
     read: &contracts_frontend_cpp::members::PrimaryRead,
 ) -> bool {
-    let Some((_, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
+    let Some((_, suffix)) = t.bind.canonical_signature.split_once("()") else {
         return false;
     };
     let guard = t.antt_decls.first().map(|decl| decl.name.as_str());

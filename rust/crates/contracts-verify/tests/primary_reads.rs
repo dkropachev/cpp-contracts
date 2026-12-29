@@ -352,7 +352,11 @@ fn out_of_line_nested_method_requires_both_clang_references() {
     assert!(stream(&outer, &child));
     let namespace = json!({"kind":"NamespaceDecl","name":"demo",
         "loc":{"file":"/repo/box.hh","line":1},"inner":[outer,child]});
-    assert!(complete_empty(Path::new("/repo"), &block, &serde_json::to_vec_pretty(&namespace).unwrap()));
+    assert!(complete_empty(
+        Path::new("/repo"),
+        &block,
+        &serde_json::to_vec_pretty(&namespace).unwrap()
+    ));
     for key in ["parentDeclContextId", "previousDecl", "name"] {
         let mut changed = child.clone();
         changed[key] = json!("other");
@@ -404,4 +408,122 @@ fn clang_joins_the_nested_definition_to_its_primary() {
     block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
     block.bind.owner.line = unit[..pos].lines().count();
     assert!(complete_empty(tmp.path(), &block, &out.stdout));
+}
+
+#[test]
+fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
+    use contracts_frontend_cpp::{
+        libclang::LibClang, CompileCommandEntry, ProfileSpec, ScopeFilter,
+    };
+    use std::collections::BTreeMap;
+
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let lib = LibClang::load(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("box.hh");
+    let probe = root.join("probe.cc");
+    std::fs::write(&probe, "#include \"box.hh\"\n").unwrap();
+    let entry = CompileCommandEntry {
+        directory: root.to_owned(),
+        file: probe.clone(),
+        rel_path: None,
+        cleaned_args: vec![],
+        is_header_probe: false,
+        exclusion_reason: None,
+        context_id: "test".into(),
+    };
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let profile = ProfileSpec::new("test", "c++23", "", vec![]);
+    for (field, ret, cv, expr, expect) in [
+        ("node *", "demo::node *", "", "count", true),
+        ("demo::node *", "node *", " const", "this->count", true),
+        ("node *", "node *", "", "other", false),
+        ("derived *", "node *", "", "count", false),
+        ("node *volatile", "node *", "", "count", false),
+        ("T *", "T *", "", "count", false),
+        ("T *", "node *", "", "count", false),
+    ] {
+        let (base, prefix, attr) = match (ret, cv, expect) {
+            ("demo::node *", _, true) => (": base", "virtual ", " override"),
+            ("node *", " const", true) => (": base", "", " final"),
+            _ => ("", "", ""),
+        };
+        let unit=format!("namespace demo {{\nstruct node {{}}; struct derived : node {{}};\nstruct base {{ virtual node *size(){cv} noexcept = 0; }};\ntemplate<class T> struct box {base} {{\n {field} count; node *other;\n {prefix}{ret}size(){cv} noexcept{attr} {{ return {expr}; }}\n}};\ntemplate struct box<node>;\n}}\n");
+        std::fs::write(&file, &unit).unwrap();
+        let ast = std::process::Command::new(&compiler)
+            .args([
+                "-std=c++23",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=demo::box",
+            ])
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            ast.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ast.stderr)
+        );
+        let inventory = lib
+            .extract_translation_unit(&entry, &profile, &scope)
+            .unwrap();
+        let f = inventory
+            .functions
+            .iter()
+            .find(|f| f.qualified_name == "demo::box::size" && f.template_context.len() == 1)
+            .unwrap();
+        let mut block = parse(
+            &target()
+                .replace(
+                    "unsigned long () const noexcept",
+                    &format!("demo::node *(){cv} noexcept"),
+                )
+                .replace("size() const noexcept", &format!("size(){cv} noexcept"))
+                .replace(
+                    "\"const\":true",
+                    if cv.is_empty() {
+                        "\"const\":false"
+                    } else {
+                        "\"const\":true"
+                    },
+                ),
+        );
+        block.bind.id = f.id.clone();
+        block.bind.owner.column = Some(u64::from(f.owner.column));
+        block.bind.owner.offset = Some(u64::from(f.owner.offset));
+        block.bind.owner.line = f.owner.line as usize;
+        let deps = BTreeMap::from([(
+            "box.hh".to_string(),
+            contracts_schema::sha256_file(&file).unwrap(),
+        )]);
+        let check = |b: &TargetBlock| {
+            let mut batch =
+                extract_with_primary_methods(root, ast.stdout.as_slice(), &[b]).unwrap();
+            assert!(batch.primary.is_empty());
+            batch
+                .resolve_canonical_types(&lib, &entry, &profile, &scope, &deps)
+                .unwrap();
+            batch.primary.get(&b.bind.id).is_some_and(|read| {
+                let m = &batch.members[&b.bind.id];
+                equation(m, "result == self.count")
+                    .is_some_and(|eq| primary_read_contract(b, m, &eq, read))
+            })
+        };
+        assert_eq!(check(&block), expect, "{unit} {f:#?}");
+        if expect {
+            let mut wrong = block.clone();
+            wrong.bind.canonical_signature = format!("other::node *(){cv} noexcept");
+            assert!(!check(&wrong));
+            wrong = block.clone();
+            wrong.bind.template_context[0]["usr"] = json!("another");
+            assert!(!check(&wrong));
+        }
+    }
 }

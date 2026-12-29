@@ -4050,6 +4050,7 @@ pub fn extract_from_reader<R: BufRead>(
 #[derive(Default)]
 pub struct MemberBatch {
     aliases: BTreeMap<String, dispatch::Candidate>,
+    pointer_reads: BTreeMap<String, primary::PointerCandidate>,
     pub constructors: BTreeMap<String, CompleteConstructor>,
     pub dispatch: BTreeMap<String, PureVirtual>,
     pub members: BTreeMap<String, Member>,
@@ -4103,12 +4104,16 @@ pub fn extract_with_primary_methods<R: BufRead>(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
     let mut primary = BTreeMap::new();
+    let mut pointer_reads = BTreeMap::new();
     let mut empty = BTreeMap::new();
     for (id, op) in state.primary {
         if !state.found.contains_key(&id) {
             continue;
         }
         match op {
+            Some(primary::Operation::Pointer(pending)) => {
+                pointer_reads.insert(id, *pending);
+            }
             Some(primary::Operation::Read(read)) => {
                 primary.insert(id, read);
             }
@@ -4133,6 +4138,7 @@ pub fn extract_with_primary_methods<R: BufRead>(
         constructors: state.constructors,
         dispatch,
         aliases,
+        pointer_reads,
         members: state.found,
         primary,
         empty,

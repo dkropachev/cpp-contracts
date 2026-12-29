@@ -20,10 +20,10 @@ pub struct PureVirtual {
 }
 
 #[derive(Debug, Serialize)]
-struct Canonicalization {
-    spelling: String,
-    usr: String,
-    libclang_sha256: String,
+pub(super) struct Canonicalization {
+    pub(super) spelling: String,
+    pub(super) usr: String,
+    pub(super) libclang_sha256: String,
 }
 
 pub(super) struct Candidate {
@@ -144,12 +144,12 @@ impl Candidate {
 
 impl super::MemberBatch {
     pub fn needs_canonical_types(&self) -> bool {
-        !self.aliases.is_empty()
+        !self.aliases.is_empty() || !self.pointer_reads.is_empty()
     }
 
     /// The spelling comes from the independent JSON AST. Only a matching
     /// native cursor can bind that spelling to the inventory signature.
-    pub fn resolve_virtuals(
+    pub fn resolve_canonical_types(
         &mut self,
         lib: &crate::libclang::LibClang,
         entry: &crate::CompileCommandEntry,
@@ -207,6 +207,13 @@ impl super::MemberBatch {
             if let Some(Some(f)) = by_id.get(&id) {
                 if let Some(proof) = candidate.resolve(f, library) {
                     self.dispatch.insert(id, proof);
+                }
+            }
+        }
+        for (id, candidate) in std::mem::take(&mut self.pointer_reads) {
+            if let Some(Some(f)) = by_id.get(&id) {
+                if let Some(proof) = candidate.resolve(f, library) {
+                    self.primary.insert(id, proof);
                 }
             }
         }

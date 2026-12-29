@@ -93,7 +93,7 @@ const LIBCLANG: &str = "/usr/local/lib64/libclang.so.22.1.8";
 const DIGEST: &str = "845410055bd559e18edf124165f60ca70c9a8d5bd33563ced2f26b4d3a9a7829";
 
 fn fail(e: impl std::fmt::Display) -> SeastarError {
-    SeastarError::FullVerify(format!("canonical virtual declarations: {e}"))
+    SeastarError::FullVerify(format!("canonical member types: {e}"))
 }
 
 fn check_library() -> Result<(), SeastarError> {
@@ -103,6 +103,12 @@ fn check_library() -> Result<(), SeastarError> {
     Ok(())
 }
 
+fn valid_binding(binding: &Value) -> bool {
+    binding["libclang_sha256"] == DIGEST
+        && binding["usr"].as_str().is_some_and(|s| !s.is_empty())
+        && binding["spelling"].as_str().is_some_and(|s| !s.is_empty())
+}
+
 pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
     let mut used = false;
     for row in evidence["pure_virtual_declarations"]
@@ -110,11 +116,29 @@ pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
         .ok_or_else(|| fail("missing declarations"))?
     {
         if let Some(binding) = row["declaration"].get("canonicalization") {
-            if binding["libclang_sha256"] != DIGEST
-                || binding["usr"].as_str().is_none_or(str::is_empty)
-                || binding["spelling"].as_str().is_none_or(str::is_empty)
-            {
+            if !valid_binding(binding) {
                 return Err(fail("missing canonical type evidence"));
+            }
+            used = true;
+        }
+    }
+    for row in evidence["targets"].as_array().into_iter().flatten() {
+        let Some(read) = row.get("primary_read") else {
+            continue;
+        };
+        let pointer = read["result_type"]
+            .as_str()
+            .is_some_and(|ty| ty.ends_with(" *"));
+        if pointer != read.get("canonicalization").is_some() {
+            return Err(fail("pointer type and canonical evidence disagree"));
+        }
+        if pointer {
+            if !valid_binding(&read["canonicalization"])
+                || read["target_id"] != row["target_id"]
+                || read["block_sha256"] != row["contract_sha256"]
+                || read["field"] != row["member"]["Getter"]["Field"]
+            {
+                return Err(fail("invalid canonical pointer read"));
             }
             used = true;
         }
@@ -176,6 +200,23 @@ pub(crate) fn resolve(
     let scope =
         ScopeFilter::new(root, vec!["include".into(), "src".into()], vec![]).map_err(fail)?;
     batch
-        .resolve_virtuals(&lib, &entry, &spec, &scope, deps)
+        .resolve_canonical_types(&lib, &entry, &spec, &scope, deps)
         .map_err(fail)
+}
+
+#[cfg(test)]
+#[test]
+fn reject_unbound_primary_pointer_before_loading_libclang() {
+    let mut report = json!({"pure_virtual_declarations":[], "targets":[{
+        "target_id":"t", "contract_sha256":"c", "member":{"Getter":{"Field":"ptr"}},
+        "primary_read":{"target_id":"t", "block_sha256":"c","field":"ptr", "result_type":"node *"}
+    }]});
+    assert!(replay(&report).is_err());
+    let read = &mut report["targets"][0]["primary_read"];
+    read["canonicalization"] = json!({"spelling":"node *()", "usr":"u", "libclang_sha256":DIGEST});
+    read["field"] = json!("wrong");
+    assert!(replay(&report)
+        .unwrap_err()
+        .to_string()
+        .contains("invalid canonical pointer read"));
 }
