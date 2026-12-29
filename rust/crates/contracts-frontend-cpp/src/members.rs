@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Predicate {
     Field(String),
+    Null(String),
+    NonNull(String),
+    Zero(String),
+    NonZero(String),
     Not(Box<Predicate>),
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
@@ -47,12 +51,18 @@ pub enum Read {
     CompareConst {
         field: String,
         value: u128,
-        negated: bool,
+        op: String,
     },
     CompareFields {
         left: String,
         right: String,
-        negated: bool,
+        op: String,
+    },
+    ParamCompareConst {
+        name: String,
+        index: usize,
+        value: u128,
+        op: String,
     },
     CompareNullPtr {
         field: String,
@@ -275,6 +285,20 @@ fn is_nullptr_literal(n: &Value) -> bool {
     cur["kind"] == "CXXNullPtrLiteralExpr"
 }
 
+fn portable_scalar_max(ty: &str) -> Option<u128> {
+    // Portable minimum widths until the selected ABI is bound.
+    match ty {
+        "char" | "signed char" => Some(i8::MAX as u128),
+        "unsigned char" => Some(u8::MAX as u128),
+        "short" | "int" => Some(i16::MAX as u128),
+        "unsigned short" | "unsigned int" => Some(u16::MAX as u128),
+        "long" => Some(i32::MAX as u128),
+        "unsigned long" => Some(u32::MAX as u128),
+        "unsigned long long" => Some(u64::MAX as u128),
+        _ => None,
+    }
+}
+
 fn integer_literal(n: &Value) -> Option<u128> {
     let n = strip_noop(n);
     match n["kind"].as_str()? {
@@ -283,17 +307,7 @@ fn integer_literal(n: &Value) -> Option<u128> {
         "ImplicitCastExpr" if n["castKind"] == "IntegralCast" => {
             // Clang records the pre-conversion value on the child. A
             // narrow return or initializer may truncate it or change sign.
-            // Use portable minimum widths until the selected ABI is bound.
-            let max = match ty(n)? {
-                "char" | "signed char" => i8::MAX as u128,
-                "unsigned char" => u8::MAX as u128,
-                "short" | "int" => i16::MAX as u128,
-                "unsigned short" | "unsigned int" => u16::MAX as u128,
-                "long" => i32::MAX as u128,
-                "unsigned long" => u32::MAX as u128,
-                "unsigned long long" => u64::MAX as u128,
-                _ => return None,
-            };
+            let max = portable_scalar_max(ty(n)?)?;
             let inner = strip_noop(one(n)?);
             if !matches!(inner["kind"].as_str(), Some("IntegerLiteral" | "ConstantExpr")) {
                 return None;
@@ -323,17 +337,38 @@ fn constant(n: &Value) -> Option<Read> {
     })
 }
 
-// Restrict both operands to total reads of initialized booleans. This
-// allows short-circuiting to be erased without hiding effects or traps.
+// Restrict both operands to total reads of initialized booleans, pointers, or
+// unsigned integers. This allows short-circuiting to be erased without hiding
+// effects or traps.
 fn predicate(n: &Value) -> Option<Predicate> {
+    let n = strip_noop(n);
     if ty(n)? != "bool" {
         return None;
     }
     match n["kind"].as_str()? {
-        "ImplicitCastExpr" => Some(Predicate::Field(scalar_field(n)?)),
-        "ParenExpr" => predicate(one(n)?),
+        "ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr" => {
+            match n["castKind"].as_str()? {
+                "LValueToRValue" => Some(Predicate::Field(scalar_field(n)?)),
+                "PointerToBoolean" => Some(Predicate::NonNull(pointer_field(one(n)?)?)),
+                "IntegralToBoolean" => Some(Predicate::NonZero(unsigned_field(one(n)?)?)),
+                _ => None,
+            }
+        }
         "UnaryOperator" if n["opcode"] == "!" => {
-            Some(Predicate::Not(Box::new(predicate(one(n)?)?)))
+            let inner = strip_noop(one(n)?);
+            if matches!(
+                inner["kind"].as_str(),
+                Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+            ) {
+                match inner["castKind"].as_str()? {
+                    "PointerToBoolean" => return Some(Predicate::Null(pointer_field(one(inner)?)?)),
+                    "IntegralToBoolean" => {
+                        return Some(Predicate::Zero(unsigned_field(one(inner)?)?));
+                    }
+                    _ => {}
+                }
+            }
+            Some(Predicate::Not(Box::new(predicate(inner)?)))
         }
         "BinaryOperator" => {
             let [a, b] = children(n) else {
@@ -346,6 +381,18 @@ fn predicate(n: &Value) -> Option<Predicate> {
                 _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+fn flip_cmp(op: &str) -> Option<&'static str> {
+    match op {
+        "==" => Some("=="),
+        "!=" => Some("!="),
+        "<" => Some(">"),
+        "<=" => Some(">="),
+        ">" => Some("<"),
+        ">=" => Some("<="),
         _ => None,
     }
 }
@@ -412,32 +459,27 @@ fn compare_zero(n: &Value) -> Option<Read> {
                     op: op.into(),
                 });
             }
-            if v > 0 && matches!(op, "==" | "!=") {
+            if v > 0 && matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
                 return Some(Read::CompareConst {
                     field: f,
                     value: v,
-                    negated: op == "!=",
+                    op: op.into(),
                 });
             }
         }
         if let (Some(v), Some(f)) = (integer_literal(a), unsigned_field(strip_promo_scalar(b))) {
-            if v == 0 {
-                let flipped = match op {
-                    "==" => "==",
-                    "!=" => "!=",
-                    "<" => ">",
-                    _ => return None,
-                };
+            let flipped = flip_cmp(op)?;
+            if v == 0 && matches!(flipped, "==" | "!=" | ">") {
                 return Some(Read::CompareZero {
                     field: f,
                     op: flipped.into(),
                 });
             }
-            if v > 0 && matches!(op, "==" | "!=") {
+            if v > 0 {
                 return Some(Read::CompareConst {
                     field: f,
                     value: v,
-                    negated: op == "!=",
+                    op: flipped.into(),
                 });
             }
         }
@@ -450,7 +492,22 @@ fn compare_zero(n: &Value) -> Option<Read> {
                         return Some(Read::CompareFields {
                             left,
                             right,
-                            negated: op == "!=",
+                            op: op.into(),
+                        });
+                    }
+                }
+            }
+        }
+        if matches!(op, "<" | "<=" | ">" | ">=") {
+            let la = strip_promo_scalar(a);
+            let rb = strip_promo_scalar(b);
+            if ty(la) == ty(rb) {
+                if let (Some(left), Some(right)) = (unsigned_field(la), unsigned_field(rb)) {
+                    if left != right {
+                        return Some(Read::CompareFields {
+                            left,
+                            right,
+                            op: op.into(),
                         });
                     }
                 }
@@ -462,10 +519,20 @@ fn compare_zero(n: &Value) -> Option<Read> {
 
 fn mask_pow2(n: &Value) -> Option<Read> {
     let n = strip_noop(n);
-    if n["kind"] != "BinaryOperator" || n["opcode"] != "&" || !unsigned_scalar(ty(n)?) {
+    let (op_node, cast_max) = if n["kind"] == "ImplicitCastExpr" && n["castKind"] == "IntegralCast" {
+        (strip_noop(one(n)?), Some(portable_scalar_max(ty(n)?)?))
+    } else {
+        (n, None)
+    };
+    if op_node["kind"] != "BinaryOperator"
+        || op_node["opcode"] != "&"
+        || !unsigned_scalar(ty(op_node)?)
+    {
         return None;
     }
-    let [a, b] = children(n) else { return None };
+    let [a, b] = children(op_node) else {
+        return None;
+    };
     let (f, mask) = match (unsigned_field(a), integer_literal(b)) {
         (Some(f), Some(m)) => (f, m),
         _ => match (integer_literal(a), unsigned_field(b)) {
@@ -473,6 +540,11 @@ fn mask_pow2(n: &Value) -> Option<Read> {
             _ => return None,
         },
     };
+    if let Some(max) = cast_max {
+        if mask > max {
+            return None;
+        }
+    }
     let modulus = mask.checked_add(1)?;
     if mask == 0 || !modulus.is_power_of_two() {
         return None;
@@ -997,6 +1069,40 @@ fn param_value_field(n: &Value, param_id: &str) -> Option<(String, String)> {
     Some((member["name"].as_str()?.into(), ty(n)?.to_string()))
 }
 
+fn dependent_raw_ptr_pair(
+    a: &Value,
+    b: &Value,
+    param_id: &str,
+    record: &str,
+) -> Option<(String, String)> {
+    let a = strip_noop(a);
+    let b = strip_noop(b);
+    if a["kind"] != "MemberExpr" || b["kind"] != "MemberExpr" || b["isArrow"] != false {
+        return None;
+    }
+    let a_ty = ty(a)?;
+    let b_ty = ty(b)?;
+    if a_ty.contains("volatile") || b_ty.contains("volatile") {
+        return None;
+    }
+    let a_ptr = strip_top_const(a_ty);
+    let b_ptr = strip_top_const(b_ty);
+    if !value_type(a_ptr) || scalar(a_ptr) || a_ptr != b_ptr {
+        return None;
+    }
+    if b["referencedMemberDecl"].as_str()?.is_empty() {
+        return None;
+    }
+    let base = strip_noop(one(b)?);
+    if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"].as_str()? != param_id {
+        return None;
+    }
+    if !has_this(a) || !receiver_matches_mode(a, record, true) {
+        return None;
+    }
+    Some((member_path(a)?, b["name"].as_str()?.into()))
+}
+
 fn collect_member_eq_param(
     n: &Value,
     param_id: &str,
@@ -1006,7 +1112,8 @@ fn collect_member_eq_param(
     out: &mut Vec<(String, String)>,
 ) -> Option<()> {
     let n = strip_noop(n);
-    if n["kind"] != "BinaryOperator" || ty(n)? != "bool" {
+    let ty_ok = ty(n) == Some("bool") || (templated && ty(n) == Some("<dependent type>"));
+    if n["kind"] != "BinaryOperator" || !ty_ok {
         return None;
     }
     match n["opcode"].as_str()? {
@@ -1018,14 +1125,23 @@ fn collect_member_eq_param(
         }
         "==" if !negated => {
             let [a, b] = children(n) else { return None };
-            let a = strip_promo_scalar(a);
-            let b = strip_promo_scalar(b);
-            let lhs_field = field_with(a, value_type)?;
-            if !receiver_matches_mode(a, record, templated) {
+            let (lhs_field, rhs_field) = if let Some(pair) = (|| {
+                let a = strip_promo_scalar(a);
+                let b = strip_promo_scalar(b);
+                let lhs_field = field_with(a, value_type)?;
+                if !receiver_matches_mode(a, record, templated) {
+                    return None;
+                }
+                let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
+                (ty(a)? == rhs_ty).then_some((lhs_field, rhs_field))
+            })() {
+                pair
+            } else if templated {
+                dependent_raw_ptr_pair(a, b, param_id, record)?
+            } else {
                 return None;
-            }
-            let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
-            if ty(a)? != rhs_ty || out.iter().any(|(l, _)| l == &lhs_field) {
+            };
+            if out.iter().any(|(l, _)| l == &lhs_field) {
                 return None;
             }
             out.push((lhs_field, rhs_field));
@@ -1033,14 +1149,23 @@ fn collect_member_eq_param(
         }
         "!=" if negated => {
             let [a, b] = children(n) else { return None };
-            let a = strip_promo_scalar(a);
-            let b = strip_promo_scalar(b);
-            let lhs_field = field_with(a, value_type)?;
-            if !receiver_matches_mode(a, record, templated) {
+            let (lhs_field, rhs_field) = if let Some(pair) = (|| {
+                let a = strip_promo_scalar(a);
+                let b = strip_promo_scalar(b);
+                let lhs_field = field_with(a, value_type)?;
+                if !receiver_matches_mode(a, record, templated) {
+                    return None;
+                }
+                let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
+                (ty(a)? == rhs_ty).then_some((lhs_field, rhs_field))
+            })() {
+                pair
+            } else if templated {
+                dependent_raw_ptr_pair(a, b, param_id, record)?
+            } else {
                 return None;
-            }
-            let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
-            if ty(a)? != rhs_ty || !out.is_empty() {
+            };
+            if !out.is_empty() {
                 return None;
             }
             out.push((lhs_field, rhs_field));
@@ -1048,6 +1173,51 @@ fn collect_member_eq_param(
         }
         _ => None,
     }
+}
+
+fn param_compare_const(n: &Value, param: &Value) -> Option<Read> {
+    let n = strip_noop(n);
+    if n["kind"] != "BinaryOperator" || ty(n)? != "bool" || param["kind"] != "ParmVarDecl" {
+        return None;
+    }
+    let param_ty = ty(param)?;
+    if !scalar(param_ty) || param_ty == "bool" {
+        return None;
+    }
+    let param_id = param["id"].as_str()?;
+    let param_name = param["name"].as_str()?;
+    let [a, b] = children(n) else { return None };
+    let op = n["opcode"].as_str()?;
+    let check_param_load = |node: &Value| -> bool {
+        let node = strip_promo_scalar(node);
+        let Some(reference) = load_with(node, scalar) else {
+            return false;
+        };
+        reference["kind"] == "DeclRefExpr"
+            && reference["referencedDecl"]["id"].as_str() == Some(param_id)
+            && ty(node) == Some(param_ty)
+    };
+    let (value, norm_op) = if check_param_load(a) {
+        (integer_literal(b)?, op)
+    } else if check_param_load(b) {
+        (integer_literal(a)?, flip_cmp(op)?)
+    } else {
+        return None;
+    };
+    let op_ok = match norm_op {
+        "==" | "!=" => true,
+        "<" | "<=" | ">" | ">=" => unsigned_scalar(param_ty),
+        _ => false,
+    };
+    if !op_ok {
+        return None;
+    }
+    Some(Read::ParamCompareConst {
+        name: param_name.to_owned(),
+        index: 0,
+        value,
+        op: norm_op.to_owned(),
+    })
 }
 
 fn member_eq_param(n: &Value, param: &Value, record: &str, templated: bool) -> Option<Read> {
@@ -1157,7 +1327,15 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
     }
     if params.len() == 1 {
         let p = &params[0];
-        if p["kind"] != "ParmVarDecl" || ty(p)? != result_ty {
+        if p["kind"] != "ParmVarDecl" {
+            return None;
+        }
+        if result_ty == "bool" && !has_this(expression) {
+            if let Some(cmp) = param_compare_const(expression, p) {
+                return Some(Member::Getter(cmp));
+            }
+        }
+        if ty(p)? != result_ty {
             return None;
         }
         let reference = load_with(expression, scalar)?;
@@ -1613,6 +1791,11 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                     {
                         return Some(Member::Getter(cmp));
                     }
+                    if !has_this(expression) {
+                        if let Some(cmp) = param_compare_const(expression, &executable[0]) {
+                            return Some(Member::Getter(cmp));
+                        }
+                    }
                 }
                 return None;
             }
@@ -2032,7 +2215,7 @@ mod tests {
                 op: "==".into()
             })
         );
-        // Non-zero constant equality lowers to CompareConst; ordering against non-zero is rejected.
+        // Non-zero constant equality and unsigned ordering lower to CompareConst.
         let mut eq1 = eq0.clone();
         eq1["inner"][1]["inner"][0]["value"] = json!("1");
         assert_eq!(
@@ -2040,17 +2223,28 @@ mod tests {
             Some(Read::CompareConst {
                 field: "_id".into(),
                 value: 1,
-                negated: false,
+                op: "==".into(),
             })
         );
         let mut gt1 = eq1.clone();
         gt1["opcode"] = json!(">");
-        assert!(read(&gt1).is_none());
-        // Signed field zero comparison is rejected so > 0 stays sound in Nat.
+        assert_eq!(
+            read(&gt1),
+            Some(Read::CompareConst {
+                field: "_id".into(),
+                value: 1,
+                op: ">".into(),
+            })
+        );
+        // Signed field comparison is rejected so ordering stays sound in Nat.
         let mut signed_eq0 = eq0.clone();
         signed_eq0["inner"][0]["type"]["desugaredQualType"] = json!("int");
         signed_eq0["inner"][0]["inner"][0]["type"]["desugaredQualType"] = json!("const int");
         assert!(read(&signed_eq0).is_none());
+        let mut signed_gt1 = gt1.clone();
+        signed_gt1["inner"][0]["type"]["desugaredQualType"] = json!("int");
+        signed_gt1["inner"][0]["inner"][0]["type"]["desugaredQualType"] = json!("const int");
+        assert!(read(&signed_gt1).is_none());
 
         let mask = json!({"kind":"BinaryOperator","opcode":"&","type":{"desugaredQualType":"unsigned long"},
             "inner":[u_field, {"kind":"ImplicitCastExpr","castKind":"IntegralCast","type":{"desugaredQualType":"unsigned long"},
@@ -2506,7 +2700,7 @@ unsigned long c2(const void* self) noexcept;
             Some(Read::CompareConst {
                 field: "_id".into(),
                 value: 1,
-                negated: false,
+                op: "==".into(),
             })
         );
         let ne_seven = json!({
@@ -2523,7 +2717,7 @@ unsigned long c2(const void* self) noexcept;
             Some(Read::CompareConst {
                 field: "_state".into(),
                 value: 7,
-                negated: true,
+                op: "!=".into(),
             })
         );
         let cmp_fields = json!({
@@ -2540,7 +2734,7 @@ unsigned long c2(const void* self) noexcept;
             Some(Read::CompareFields {
                 left: "_begin".into(),
                 right: "_end".into(),
-                negated: false,
+                op: "==".into(),
             })
         );
         let cmp_ptrs_ne = json!({
@@ -2557,9 +2751,47 @@ unsigned long c2(const void* self) noexcept;
             Some(Read::CompareFields {
                 left: "_head".into(),
                 right: "_tail".into(),
-                negated: true,
+                op: "!=".into(),
             })
         );
+        // Ordering on unsigned fields lowers; ordering on pointers or signed fields is rejected.
+        let cmp_u_ge = json!({
+            "kind": "BinaryOperator",
+            "opcode": ">=",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_available", "unsigned long"),
+                field_node("_burst_limit", "unsigned long")
+            ]
+        });
+        assert_eq!(
+            read(&cmp_u_ge),
+            Some(Read::CompareFields {
+                left: "_available".into(),
+                right: "_burst_limit".into(),
+                op: ">=".into(),
+            })
+        );
+        let cmp_ptr_lt = json!({
+            "kind": "BinaryOperator",
+            "opcode": "<",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_head", "char *"),
+                field_node("_tail", "char *")
+            ]
+        });
+        assert!(read(&cmp_ptr_lt).is_none());
+        let cmp_signed_lt = json!({
+            "kind": "BinaryOperator",
+            "opcode": "<",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_a", "int"),
+                field_node("_b", "int")
+            ]
+        });
+        assert!(read(&cmp_signed_lt).is_none());
         // Same field on both sides or mismatched types must be rejected.
         let same_field = json!({
             "kind": "BinaryOperator",
@@ -3176,6 +3408,437 @@ RETURN c1(void* self);
         assert!(same_pointer_return("const T *", "const T *"));
         assert!(!same_pointer_return("T *", "ns::T *"));
         assert!(!same_pointer_return("T *", "::T *"));
+
+        // Safe narrowing IntegralCast around MaskPowerOfTwo lowers when mask fits target portable max.
+        let rw_idx = json!({
+            "kind": "ImplicitCastExpr",
+            "castKind": "IntegralCast",
+            "type": {"qualType": "int"},
+            "inner": [{
+                "kind": "BinaryOperator",
+                "opcode": "&",
+                "type": {"desugaredQualType": "unsigned long"},
+                "inner": [
+                    {
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "LValueToRValue",
+                        "type": {"desugaredQualType": "unsigned long"},
+                        "inner": [{
+                            "kind": "MemberExpr",
+                            "name": "_directed_length",
+                            "referencedMemberDecl": "f_dl",
+                            "isArrow": true,
+                            "type": {"desugaredQualType": "const unsigned long"},
+                            "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const dir *"}}]
+                        }]
+                    },
+                    {
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "IntegralCast",
+                        "type": {"desugaredQualType": "unsigned long"},
+                        "inner": [{"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "1"}]
+                    }
+                ]
+            }]
+        });
+        assert_eq!(
+            read(&rw_idx),
+            Some(Read::MaskPowerOfTwo {
+                field: "_directed_length".into(),
+                modulus: 2,
+            })
+        );
+        // Overflowing cast mask (65535 -> int, portable max 32767) must be rejected.
+        let mut wide_cast_mask = rw_idx.clone();
+        wide_cast_mask["inner"][0]["inner"][1]["inner"][0]["value"] = json!("65535");
+        assert!(read(&wide_cast_mask).is_none());
+
+        // Compound pointer-null predicate (`!_name || !_info`) lowers to Predicate::Or(Null, Null).
+        let null_or = json!({
+            "kind": "BinaryOperator",
+            "opcode": "||",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {
+                    "kind": "UnaryOperator",
+                    "opcode": "!",
+                    "type": {"qualType": "bool"},
+                    "inner": [{
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "PointerToBoolean",
+                        "type": {"qualType": "bool"},
+                        "inner": [{
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "const char *"},
+                            "inner": [{
+                                "kind": "MemberExpr",
+                                "name": "_name",
+                                "referencedMemberDecl": "f1",
+                                "isArrow": true,
+                                "type": {"qualType": "const char *const"},
+                                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const fam *"}}]
+                            }]
+                        }]
+                    }]
+                },
+                {
+                    "kind": "UnaryOperator",
+                    "opcode": "!",
+                    "type": {"qualType": "bool"},
+                    "inner": [{
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "PointerToBoolean",
+                        "type": {"qualType": "bool"},
+                        "inner": [{
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "const void *"},
+                            "inner": [{
+                                "kind": "MemberExpr",
+                                "name": "_info",
+                                "referencedMemberDecl": "f2",
+                                "isArrow": true,
+                                "type": {"qualType": "const void *const"},
+                                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const fam *"}}]
+                            }]
+                        }]
+                    }]
+                }
+            ]
+        });
+        assert_eq!(
+            read(&null_or),
+            Some(Read::Predicate(Predicate::Or(
+                Box::new(Predicate::Null("_name".into())),
+                Box::new(Predicate::Null("_info".into())),
+            )))
+        );
+
+        // 1-parameter scalar comparison: equality allowed on signed int; ordering rejected on signed int, allowed on unsigned.
+        let int_param = json!({"kind": "ParmVarDecl", "id": "p_r", "name": "r", "type": {"qualType": "int"}});
+        let r_eq_1 = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "int"},
+                    "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "int"}, "referencedDecl": {"id": "p_r", "name": "r"}}]
+                },
+                {"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "1"}
+            ]
+        });
+        assert_eq!(
+            param_compare_const(&r_eq_1, &int_param),
+            Some(Read::ParamCompareConst {
+                name: "r".into(),
+                index: 0,
+                value: 1,
+                op: "==".into(),
+            })
+        );
+        let mut r_gt_0 = r_eq_1.clone();
+        r_gt_0["opcode"] = json!(">");
+        assert!(param_compare_const(&r_gt_0, &int_param).is_none());
+
+        let u8_param = json!({"kind": "ParmVarDecl", "id": "p_b", "name": "b", "type": {"qualType": "unsigned char"}});
+        let b_lt_4 = json!({
+            "kind": "BinaryOperator",
+            "opcode": "<",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "IntegralCast",
+                    "type": {"qualType": "int"},
+                    "inner": [{
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "LValueToRValue",
+                        "type": {"qualType": "unsigned char"},
+                        "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "unsigned char"}, "referencedDecl": {"id": "p_b", "name": "b"}}]
+                    }]
+                },
+                {"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "4"}
+            ]
+        });
+        assert_eq!(
+            param_compare_const(&b_lt_4, &u8_param),
+            Some(Read::ParamCompareConst {
+                name: "b".into(),
+                index: 0,
+                value: 4,
+                op: "<".into(),
+            })
+        );
+
+        // Templated raw-pointer equality matches primary template & rejects mismatched pointer types.
+        let tpl_param = json!({"kind": "ParmVarDecl", "id": "p_o", "name": "o", "type": {"qualType": "const weak_ptr<T> &"}});
+        let tpl_eq = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "<dependent type>"},
+            "inner": [
+                {
+                    "kind": "MemberExpr",
+                    "name": "_ptr",
+                    "referencedMemberDecl": "f_ptr",
+                    "isArrow": true,
+                    "type": {"qualType": "T *const"},
+                    "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const weak_ptr<T> *"}}]
+                },
+                {
+                    "kind": "MemberExpr",
+                    "name": "_ptr",
+                    "referencedMemberDecl": "f_ptr",
+                    "isArrow": false,
+                    "type": {"qualType": "T *const"},
+                    "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "const weak_ptr<T>"}, "referencedDecl": {"id": "p_o", "name": "o"}}]
+                }
+            ]
+        });
+        assert_eq!(
+            member_eq_param(&tpl_eq, &tpl_param, "weak_ptr", true),
+            Some(Read::FieldCompareParam {
+                param: "o".into(),
+                pairs: vec![("_ptr".into(), "_ptr".into())],
+                negated: false,
+            })
+        );
+        let mut bad_tpl_eq = tpl_eq.clone();
+        bad_tpl_eq["inner"][1]["type"]["qualType"] = json!("U *const");
+        assert!(member_eq_param(&bad_tpl_eq, &tpl_param, "weak_ptr", true).is_none());
+
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("ordering_and_eq.hh");
+            std::fs::write(
+                &file,
+                r#"
+#include <cstddef>
+template<class T> struct Weak {
+    T *_ptr;
+    bool operator==(const Weak& o) const noexcept { return _ptr == o._ptr; }
+    bool operator!=(const Weak& o) const noexcept { return _ptr != o._ptr; }
+};
+template struct Weak<int>;
+struct Dir {
+    size_t _directed_length;
+    int rw_idx() const noexcept { return _directed_length & 0x1; }
+};
+struct Fam {
+    const char *_name;
+    const void *_info;
+    bool end() const { return !_name || !_info; }
+};
+struct Meter {
+    unsigned long _avail;
+    unsigned long _limit;
+    int _sa;
+    int _sb;
+    bool full() const noexcept { return _avail >= _limit; }
+    bool signed_lt() const noexcept { return _sa < _sb; }
+};
+inline bool is_zero_byte(unsigned char b) noexcept { return b == 0; }
+inline bool is_one_int(int r) noexcept { return r == 1; }
+inline bool is_pos_int(int r) noexcept { return r > 0; }
+"#,
+            )
+            .unwrap();
+            let out = std::process::Command::new("clang++")
+                .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let root: Value = serde_json::from_slice(&out.stdout).unwrap();
+            fn find_all<'a>(n: &'a Value, kind: &str, name: &str, out: &mut Vec<&'a Value>) {
+                if n["kind"] == kind && n["name"] == name {
+                    out.push(n);
+                }
+                for c in children(n) {
+                    find_all(c, kind, name, out);
+                }
+            }
+            // Weak<T> primary template and Weak<int> specialization must agree on operator==.
+            let mut eqs = Vec::new();
+            find_all(&root, "CXXMethodDecl", "operator==", &mut eqs);
+            assert!(eqs.len() >= 2);
+            let weak_sidecar = r#"
+//@ target Weak::operator==(const Weak<T> &) const noexcept
+//@ bind {"canonical_signature":"bool (const Weak<T> &) const noexcept","id":"clang:weak_eq","owner":{"column":10,"file":"ordering_and_eq.hh","line":5,"offset":50},"ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},"template_context":[{"constraints":[],"display_name":"Weak<T>","kind":"ClassTemplate","name":"Weak","usr":"c:@ST>1#T@Weak"}],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._ptr == o._ptr)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self, const void* o) noexcept;
+"#;
+            let weak_block = &contracts_sidecar::parse_sidecar_str(
+                "ordering_and_eq.hh.contracts.hpp",
+                weak_sidecar,
+                Some("ordering_and_eq.hh"),
+            )
+            .unwrap()
+            .target_blocks[0];
+            let lowered_eqs: Vec<_> = eqs.iter().map(|m| lower(weak_block, m)).collect();
+            let want_eq = Some(Member::Getter(Read::FieldCompareParam {
+                param: "o".into(),
+                pairs: vec![("_ptr".into(), "_ptr".into())],
+                negated: false,
+            }));
+            assert!(lowered_eqs.iter().all(|got| got == &want_eq));
+
+            let mut rw = Vec::new();
+            find_all(&root, "CXXMethodDecl", "rw_idx", &mut rw);
+            let dir_sidecar = r#"
+//@ target Dir::rw_idx() const noexcept
+//@ bind {"canonical_signature":"int () const noexcept","id":"clang:rw_idx","owner":{"column":9,"file":"ordering_and_eq.hh","line":11,"offset":100},"ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._directed_length % 2)
+//@ throws false
+//@ modifies nothing
+int c1(const void* self) noexcept;
+"#;
+            let dir_block = &contracts_sidecar::parse_sidecar_str(
+                "ordering_and_eq.hh.contracts.hpp",
+                dir_sidecar,
+                Some("ordering_and_eq.hh"),
+            )
+            .unwrap()
+            .target_blocks[0];
+            assert_eq!(
+                lower(dir_block, rw[0]),
+                Some(Member::Getter(Read::MaskPowerOfTwo {
+                    field: "_directed_length".into(),
+                    modulus: 2,
+                }))
+            );
+
+            let mut fam_end = Vec::new();
+            find_all(&root, "CXXMethodDecl", "end", &mut fam_end);
+            let fam_sidecar = r#"
+//@ target Fam::end() const
+//@ bind {"canonical_signature":"bool () const","id":"clang:fam_end","owner":{"column":10,"file":"ordering_and_eq.hh","line":16,"offset":150},"ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._name == nullptr || self._info == nullptr)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self);
+"#;
+            let fam_block = &contracts_sidecar::parse_sidecar_str(
+                "ordering_and_eq.hh.contracts.hpp",
+                fam_sidecar,
+                Some("ordering_and_eq.hh"),
+            )
+            .unwrap()
+            .target_blocks[0];
+            assert_eq!(
+                lower(fam_block, fam_end[0]),
+                Some(Member::Getter(Read::Predicate(Predicate::Or(
+                    Box::new(Predicate::Null("_name".into())),
+                    Box::new(Predicate::Null("_info".into())),
+                ))))
+            );
+
+            let mut full = Vec::new();
+            find_all(&root, "CXXMethodDecl", "full", &mut full);
+            let full_sidecar = r#"
+//@ target Meter::full() const noexcept
+//@ bind {"canonical_signature":"bool () const noexcept","id":"clang:meter_full","owner":{"column":10,"file":"ordering_and_eq.hh","line":23,"offset":200},"ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._avail >= self._limit)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self) noexcept;
+"#;
+            let full_block = &contracts_sidecar::parse_sidecar_str(
+                "ordering_and_eq.hh.contracts.hpp",
+                full_sidecar,
+                Some("ordering_and_eq.hh"),
+            )
+            .unwrap()
+            .target_blocks[0];
+            assert_eq!(
+                lower(full_block, full[0]),
+                Some(Member::Getter(Read::CompareFields {
+                    left: "_avail".into(),
+                    right: "_limit".into(),
+                    op: ">=".into(),
+                }))
+            );
+
+            let mut signed_lt = Vec::new();
+            find_all(&root, "CXXMethodDecl", "signed_lt", &mut signed_lt);
+            let slt_sidecar = full_sidecar
+                .replace("full", "signed_lt")
+                .replace("_avail >= _limit", "_sa < _sb");
+            let slt_block = &contracts_sidecar::parse_sidecar_str(
+                "ordering_and_eq.hh.contracts.hpp",
+                &slt_sidecar,
+                Some("ordering_and_eq.hh"),
+            )
+            .unwrap()
+            .target_blocks[0];
+            assert!(lower(slt_block, signed_lt[0]).is_none());
+
+            for (fname, sig, expected) in [
+                (
+                    "is_zero_byte",
+                    "bool (unsigned char) noexcept",
+                    Some(Member::Getter(Read::ParamCompareConst {
+                        name: "b".into(),
+                        index: 0,
+                        value: 0,
+                        op: "==".into(),
+                    })),
+                ),
+                (
+                    "is_one_int",
+                    "bool (int) noexcept",
+                    Some(Member::Getter(Read::ParamCompareConst {
+                        name: "r".into(),
+                        index: 0,
+                        value: 1,
+                        op: "==".into(),
+                    })),
+                ),
+                ("is_pos_int", "bool (int) noexcept", None),
+            ] {
+                let mut fns = Vec::new();
+                find_all(&root, "FunctionDecl", fname, &mut fns);
+                let sc = format!(
+                    r#"
+//@ target {fname}({sig})
+//@ bind {{"canonical_signature":"{sig}","id":"clang:{fname}","owner":{{"column":13,"file":"ordering_and_eq.hh","line":26,"offset":250}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (b == 0)
+//@ throws false
+//@ modifies nothing
+bool c1(int x) noexcept;
+"#
+                );
+                let blk = &contracts_sidecar::parse_sidecar_str(
+                    "ordering_and_eq.hh.contracts.hpp",
+                    &sc,
+                    Some("ordering_and_eq.hh"),
+                )
+                .unwrap()
+                .target_blocks[0];
+                assert_eq!(lower(blk, fns[0]), expected, "{fname}");
+            }
+        }
 
         let ptr_member = json!({
             "kind": "MemberExpr",
