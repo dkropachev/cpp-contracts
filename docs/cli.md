@@ -422,12 +422,17 @@ outside this instruction model. They remain enabled for source checks
 and the main pilot matrix. Use the pinned image, a fresh output directory and
 a writable Bazel output root. Prime the Bazel repository downloads
 before an offline run. The lockfile ships with the verifier. This
-separate experiment can use several GiB of build storage.
+separate experiment can use several GiB of build storage. Use the report
+from `seastar verify --output /out/verify` on the same checkout.
 
 ```sh
+target=$(jq -er '[.member_reports["c++23-dev"].evidence.targets[]
+  | select(.name == "seastar::experimental::websocket::frame_header::get_fin")
+  | .target_id] | if length == 1 then .[0] else error("expected one getter") end' \
+  /out/verify/seastar-full-verification-report.json)
 contracts --root /source --container never seastar getter-backend \
   --profile c++23-dev \
-  --target clang:2ee4f18d0e715763c9cee32ff14020147ef8d793f9d5e4e27ed687732464a281 \
+  --target "$target" \
   --output /out/getter --bazel-root /out/bazel
 ```
 

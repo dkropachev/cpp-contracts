@@ -83,6 +83,35 @@ fn synthetic_function(
 }
 
 #[test]
+fn definition_owns_fingerprints_in_either_observation_order() {
+    let mut body = synthetic_function("f", "f", "src/f.cc", 12, "int (int)", 0, false);
+    body.references = vec!["callee".into()];
+    let mut decl = body.clone();
+    decl.ownership = "declaration".into();
+    decl.classification = "declaration".into();
+    decl.owner.file = "include/f.hh".into();
+    decl.spelling_location = decl.owner.clone();
+    decl.parameters[0].name = "declared".into();
+    decl.translation_units = vec!["src/consumer.cc#0123456789abcdef".into()];
+    decl.source_fingerprint = sha256_bytes(b"header");
+    decl.dependency_fingerprint = sha256_bytes(b"consumer includes");
+    decl.references = vec!["default_arg".into()];
+
+    let mut expected = body.clone();
+    expected
+        .translation_units
+        .insert(0, decl.translation_units[0].clone());
+    expected.references.push("default_arg".into());
+    for observations in [[&decl, &body], [&body, &decl]] {
+        let mut table = BTreeMap::new();
+        for item in observations {
+            contracts_frontend_cpp::merge_extracted_function(&mut table, item).unwrap();
+        }
+        assert_eq!(table[&body.id], expected);
+    }
+}
+
+#[test]
 fn compile_commands_loader_scope_probes_unobserved_and_negative_controls() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -849,6 +878,9 @@ int use_box() {
             })
     }
 
+    let f_none = find_fn(&inv_debug, "demo::est_none");
+    assert_eq!(f_none.owner.file, "src/core.cc");
+    assert_eq!(f_none.source_fingerprint, sha256_bytes(demo_cc.as_bytes()));
     assert_eq!(find_fn(&inv_debug, "demo::est_none").qualifiers.exception_specification, 0);
     let f_throw_empty = find_fn(&inv_debug, "demo::est_throw_empty");
     assert_eq!(f_throw_empty.qualifiers.exception_specification, 1);

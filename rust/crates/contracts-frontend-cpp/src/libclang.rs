@@ -2130,6 +2130,15 @@ pub fn merge_extracted_function(
                 incoming.id, incoming.usr
             )));
         }
+        // Switch the complete cursor record before combining observations.
+        // Copying just the owner can bind a .cc definition to the header hash.
+        let declaration;
+        let incoming = if existing.ownership != "definition" && incoming.ownership == "definition" {
+            declaration = std::mem::replace(existing, incoming.clone());
+            &declaration
+        } else {
+            incoming
+        };
         for tu in &incoming.translation_units {
             if !existing.translation_units.contains(tu) {
                 existing.translation_units.push(tu.clone());
@@ -2150,15 +2159,6 @@ pub fn merge_extracted_function(
         existing.references.sort();
         if existing.constraints.is_empty() && !incoming.constraints.is_empty() {
             existing.constraints = incoming.constraints.clone();
-        }
-        if existing.ownership != "definition" && incoming.ownership == "definition" {
-            existing.owner = incoming.owner.clone();
-            existing.spelling_location = incoming.spelling_location.clone();
-            existing.ownership = incoming.ownership.clone();
-            existing.classification = incoming.classification.clone();
-            existing.parameters = incoming.parameters.clone();
-            existing.signature = incoming.signature.clone();
-            existing.result_type = incoming.result_type.clone();
         }
         Ok(())
     } else {
