@@ -971,13 +971,24 @@ name the direct subobject and the translation unit that emits the method.
 }
 ```
 
-The pure definition must have no parameters, require `true`, ensure
-`result == self.second`, throw `false` and modify `nothing`. Here equality
+The pure definition must have no parameters, ensure
+`result == self.second`, throw `false` and modify `nothing`. It must
+require `true` or carry the exact named predicate supplied through
+`"guard": "ready"` for a requirement such as `ready(self)`. The caller
+must establish that predicate. Here equality
 means the returned reference identifies the same subobject. The verifier
 does not invoke a user-defined equality operator. It checks the field
 declaration, its size and alignment, and the byte displacement within
 the receiver. It rejects conversions, reference members, temporaries and
 loads of the field value.
+
+A const reference getter defined on a class inside a zero-argument
+function can use `"function_local": true` in the reference rule. The
+same symbol and file requirements as for local scalar getters apply.
+The method must return a direct subobject at a positive displacement.
+The verifier checks the internal linkage, exact address calculation and
+identity of the linked file. The guard and local class options apply
+only to method receivers.
 
 For a namespace function such as
 `const info& select(const view& item) noexcept { return item.second; }`,

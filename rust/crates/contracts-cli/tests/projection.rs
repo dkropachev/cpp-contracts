@@ -2251,3 +2251,75 @@ unsigned short contract_aaaaaaaaaaaaaaaaaaaa();
         build_mode(root, true)(ExitCode::ToolOrIntegrityError);
     }
 }
+#[test]
+fn local_reference_checks_guard_owner_and_linked_address() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstdint>
+namespace demo {
+struct item { uint64_t id; };
+struct api { virtual const item& selected() const = 0; };
+api* make() {
+ struct view final : api {
+  item a, b;
+  const item& selected() const override { return b; }
+ };
+ static view example;
+ return &example;
+}
+}
+int main(){return 0;}
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "b".repeat(64));
+    let offset = body.rfind("selected()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":8,
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"const demo::item &() const",
+        "qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract = format!("//@ target demo::make::view::selected() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt ready(self) -> bool\n//@ requires ready(self)\n//@ ensures result == self.b\n//@ throws false\n//@ modifies nothing\nconst item& contract_bbbbbbbbbbbbbbbbbbbb(const view& self);\n");
+    let side = root.join("include/view.cc.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let rule = json!({"target_id":id,"function_local":true,"reference":"b","guard":"ready"});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    let b = &proof["binding"];
+    assert!(b["premises"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p.as_str().unwrap().contains("ready(self)")));
+    let backend = &b["backend"];
+    assert_eq!(backend["address"], json!({"offset":16,"size":8,"align":8}));
+    let loc = &backend["linked_image"]["locations"][0];
+    assert_eq!(loc["local_file"], "view.cc");
+    for (key, value) in [
+        ("guard", json!("other")),
+        ("reference", json!("a")),
+        ("function_local", json!(false)),
+        ("parameter", json!("p")),
+    ] {
+        let mut wrong = rule.clone();
+        wrong[key] = value;
+        fs::write(&spec, wrong.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&spec, rule.to_string()).unwrap();
+    fs::write(&side, contract.replace("demo::make", "demo::other")).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&side, &contract).unwrap();
+    let image = root.join("app");
+    let mut data = fs::read(&image).unwrap();
+    data[loc["file_offset"].as_u64().unwrap() as usize + 3] = 8;
+    fs::write(image, data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}

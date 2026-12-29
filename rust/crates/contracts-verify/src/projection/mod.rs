@@ -863,6 +863,12 @@ pub fn verify(
         Ok((output.stdout, dependencies(&root, &unit, &dep, "unit:")?))
     };
     let ns = match &selection {
+        Selection::Reference(spec) if spec.function_local => {
+            if unit != source {
+                return Err("a local reference must be defined in its producing file".into());
+            }
+            receiver.rsplit("::").next().ok_or("missing local record")?
+        }
         Selection::Reference(spec) if spec.parameter.is_some() => &first.qualified_name,
         Selection::Arguments(_) if !first.bind.qualifiers.is_static => &first.qualified_name,
         Selection::Arguments(_) => receiver,
@@ -1148,12 +1154,12 @@ pub fn verify(
             Selection::Scalar { methods, .. } => json!(methods[index]),
         };
         let mut premises = premises.clone();
-        if let Selection::Scalar { methods, .. } = &selection {
-            if backend["projection"]["local_file"].is_string() {
-                premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
+        if backend["projection"]["local_file"].is_string() {
+            premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
                     "The linked symbol table and its unique local file marker identify the producing translation unit."
                 ));
-            }
+        }
+        if let Selection::Scalar { methods, .. } = &selection {
             if let Some(ty) = &methods[index].value_type {
                 let premise = if ty.ends_with(" *") {
                     "The initialized pointer is represented by its 64-bit address. Provenance, lifetime and dereferences remain caller obligations."
@@ -1191,6 +1197,7 @@ pub fn verify(
         let guard = match &selection {
             Selection::Scalar { methods, .. } => &methods[index].guard,
             Selection::Constant(spec) => &spec.guard,
+            Selection::Reference(spec) => &spec.guard,
             _ => &None,
         };
         if let Some(guard) = guard {

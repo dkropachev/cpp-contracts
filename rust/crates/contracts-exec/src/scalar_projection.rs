@@ -8,11 +8,7 @@ pub mod pointer;
 pub mod receiver;
 pub mod reference;
 pub mod unsigned;
-use crate::{
-    linked::{check_executable, Body},
-    target_x86_64::parse_elf64_object_bytes,
-    ExecError,
-};
+use crate::{linked::Body, target_x86_64::parse_elf64_object_bytes, ExecError};
 use contracts_schema::{read_regular_bytes, sha256_bytes};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -641,10 +637,35 @@ fn check_leaf(
     object: &Path,
     image: &Path,
 ) -> Result<Value> {
+    check_bound_leaf(f, record, (body, None), layout, ir, object, image)
+}
+
+fn check_bound_leaf(
+    f: Value,
+    record: impl Serialize,
+    (body, owner): (Body, Option<&str>),
+    layout: &str,
+    ir: &str,
+    object: &Path,
+    image: &Path,
+) -> Result<Value> {
     let raw = read_regular_bytes(object)?;
-    body.check_object(&parse_elf64_object_bytes(&raw, &object.to_string_lossy())?)?;
+    let obj = parse_elf64_object_bytes(&raw, &object.to_string_lossy())?;
+    body.check_object(&obj)?;
+    let mut owners = std::collections::BTreeMap::new();
+    if let Some(file) = owner {
+        if file.is_empty() || obj.get_function(&body.symbol)?.binding != "LOCAL" {
+            return Err(bad());
+        }
+        owners.insert(body.symbol.as_str(), file);
+    }
     let data = read_regular_bytes(image)?;
-    let linked = check_executable(&data, &sha256_bytes(&data), std::slice::from_ref(&body))?;
+    let linked = crate::linked::check_owned_executable(
+        &data,
+        &sha256_bytes(&data),
+        std::slice::from_ref(&body),
+        &owners,
+    )?;
     Ok(json!({
         "projection":f,"record":record,"body":body,"linked_image":linked,
         "layout_sha256":sha256_bytes(layout.as_bytes()),"llvm_sha256":sha256_bytes(ir.as_bytes()),"object_sha256":sha256_bytes(&raw)

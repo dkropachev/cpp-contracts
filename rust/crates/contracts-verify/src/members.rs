@@ -1214,8 +1214,13 @@ pub(crate) fn getter_contract(t: &TargetBlock, post: &str, guard: Option<&str>) 
     scalar(result) && pure_getter(t, post, guard, suffix)
 }
 
-pub(crate) fn reference_contract(t: &TargetBlock, field: &str, suffix: &str) -> bool {
-    ident(field) && pure_getter(t, &format!("result == self.{field}"), None, suffix)
+pub(crate) fn reference_contract(
+    t: &TargetBlock,
+    field: &str,
+    suffix: &str,
+    guard: Option<&str>,
+) -> bool {
+    ident(field) && pure_getter(t, &format!("result == self.{field}"), guard, suffix)
 }
 
 pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
