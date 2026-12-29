@@ -153,9 +153,23 @@ pub(super) fn prove_stack(
     offsets: &[i32],
     module: &str,
 ) {
+    let stores: Vec<_> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, offset)| ((-offset / 8) as usize, i))
+        .collect();
+    stack_stores(project, text, &stores, module);
+}
+
+pub(super) fn stack_stores(
+    project: &mut AnTTProjectInput,
+    text: &mut String,
+    stores: &[(usize, usize)],
+    module: &str,
+) {
     let mut stack = "put memory 1 base".to_owned();
-    for (i, offset) in offsets.iter().enumerate() {
-        stack = format!("put ({stack}) {} (args {i})", -offset / 8);
+    for (slot, i) in stores {
+        stack = format!("put ({stack}) {slot} (args {i})");
     }
     for (name, slot, value) in [
         ("restore_base", 1, "base"),

@@ -160,6 +160,29 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["binding"]["backend"]["receiver_guard"].is_object() {
+        for (path, value) in [
+            ("/source/binding/backend/receiver_guard/handler", json!(1)),
+            (
+                "/source/binding/backend/receiver_guard/continuation",
+                json!(0),
+            ),
+            (
+                "/source/binding/backend/receiver_guard/stack_bytes",
+                json!(0),
+            ),
+            ("/source/binding/backend/body/calls", json!({})),
+            ("/source/binding/premises", json!([])),
+            ("/bridge/dual_kernel/shown_theorems", json!([])),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "unsigned-constant-projection" {
         for (path, value) in [
             (
@@ -792,6 +815,37 @@ struct flags : base {
         bytes[offset + 1] ^= 1;
         fs::write(&image, &bytes).unwrap();
     }
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let debug = build_mode(root, true);
+    for rule in &specs[..2] {
+        fs::write(&spec, rule.to_string()).unwrap();
+        let proof = debug(ExitCode::Pass);
+        let b = &proof["binding"]["backend"];
+        let guard = &b["receiver_guard"];
+        assert_eq!(guard["continuation"], 63);
+        assert_eq!(guard["stack_bytes"], 24);
+        assert_eq!(b["body"]["calls"]["59"], "__ubsan_handle_type_mismatch_v1");
+        let offset = b["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let path = root.join("app");
+        let mut image = fs::read(&path).unwrap();
+        // Null test, alignment mask, conditional branch, handler address,
+        // call displacement, result code and epilogue.
+        for at in [23, 30, 43, 57, 59, 63, 70, 72] {
+            image[offset + at] ^= 1;
+            fs::write(&path, &image).unwrap();
+            debug(ExitCode::ToolOrIntegrityError);
+            image[offset + at] ^= 1;
+        }
+        fs::write(&path, &image).unwrap();
+    }
+    fs::write(&spec, specs[2].to_string()).unwrap();
+    debug(ExitCode::ToolOrIntegrityError);
+    fs::write(&config, dev).unwrap();
+    let run = build(root);
     let mut guarded = specs[0].clone();
     fs::write(
         &side,

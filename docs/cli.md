@@ -1092,6 +1092,23 @@ establish valid arguments, lifetimes and entry into this implementation.
 The check excludes argument evaluation, other definitions selected by
 different flags and inlined copies.
 
+#### Checking a sanitized receiver in Debug
+
+For a Boolean literal, an inline null pointer return or an empty method
+with entry conditions, the checker recognizes one Clang UBSan receiver
+check. The empty method may take one record reference. The exact LLVM
+and x86-64 sequences test for a nonzero address with three zero low bits.
+The checker verifies the conditional jump, both object relocations, the
+linked writable descriptor mapping and the direct call target
+`__ubsan_handle_type_mismatch_v1`. The report records the offsets and
+resolved addresses under `backend.receiver_guard`.
+
+The caller supplies a live receiver aligned to eight bytes and 40 bytes
+of private writable stack below a valid return address. The bridge checks
+the branch decision and preservation of the saved base and return address.
+The result applies only on the path that skips the call. It makes no claim
+about invalid receivers, descriptor contents or sanitizer runtime behavior.
+
 #### Checking a two-field Boolean predicate
 
 Use a truth table to check an in-class method that reads two direct Boolean
