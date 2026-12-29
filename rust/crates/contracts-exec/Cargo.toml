@@ -9,6 +9,7 @@ description = "Native Rust M2 executable assurance engine (LLVM IR correspondenc
 contracts-antt.workspace = true
 contracts-boundaries.workspace = true
 contracts-schema.workspace = true
+flate2.workspace = true
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true

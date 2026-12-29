@@ -203,6 +203,31 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["binding"]["backend"]["spill_frame"].is_object() {
+        for (path, value) in [
+            (
+                "/source/binding/backend/spill_frame/argument_offsets/0",
+                json!(-8),
+            ),
+            (
+                "/source/binding/backend/spill_frame/return_address",
+                json!(8),
+            ),
+            ("/source/binding/backend/body/code", json!("c3")),
+            ("/source/binding/premises", json!([])),
+            (
+                "/bridge/dual_kernel/shown_theorems",
+                json!(["empty_bridge.slot"]),
+            ),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "empty-function-projection" {
         for (path, value) in [
             ("/source/binding/backend/body/code", json!("90")),
@@ -502,29 +527,46 @@ int main(){return 0;}
 }
 
 fn build(root: &std::path::Path) -> impl Fn(ExitCode) -> Value + '_ {
+    build_mode(root, false)
+}
+
+fn build_mode(root: &std::path::Path, debug: bool) -> impl Fn(ExitCode) -> Value + '_ {
     let src = root.join("include/view.cc");
     let spec = root.join("spec.json");
     let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
-    let args = [
-        "-O2",
+    let sanitizers = [
+        "-fsanitize=address",
+        "-fsanitize=undefined",
+        "-fsanitize=vptr",
+    ];
+    let mut link = vec!["-no-pie", "view.o", "-o", "app"];
+    let mut args = if debug {
+        link.extend(sanitizers);
+        let mut flags = vec!["-g", "-gz"];
+        flags.extend(sanitizers);
+        flags
+    } else {
+        vec!["-O2"]
+    };
+    args.extend([
         "-std=gnu++23",
         "-fvisibility=hidden",
         "-o",
         "view.o",
         "-c",
         src.to_str().unwrap(),
-    ];
+    ]);
     let db = root.join("compile_commands.json");
     let image = root.join("app");
     let driver = &compiler;
     let mut arguments = vec![driver.to_str().unwrap()];
-    arguments.extend(args);
+    arguments.extend_from_slice(&args);
     fs::write(
         &db,
         json!([{"directory":root,"file":src,"arguments":arguments}]).to_string(),
     )
     .unwrap();
-    for args in [args.as_slice(), &["-no-pie", "view.o", "-o", "app"]] {
+    for args in [args.as_slice(), link.as_slice()] {
         assert!(std::process::Command::new(&compiler)
             .current_dir(root)
             .args(args)
@@ -1851,4 +1893,74 @@ void contract_aaaaaaaaaaaaaaaaaaaa(queue& self, request& req);
     )
     .unwrap();
     build(root)(ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn debug_argument_spills_are_private_and_bound_to_the_image() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let file = root.join("include/view.cc");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct item {
+    int x;
+    static void move(item*, item*) {}
+};
+}
+auto keep = demo::item::move;
+int main() { return 0; }
+"#;
+    fs::write(&file, body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":5,"column":17,"offset":body.find("move(").unwrap()},
+        "ownership":"definition","canonical_signature":"void (demo::item *, demo::item *)",
+        "qualifiers":{"const":false,"static":true,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    fs::write(
+        root.join("include/view.cc.contracts.hpp"),
+        format!(
+            r#"//@ target demo::item::move(demo::item *, demo::item *)
+//@ bind {bind}
+//@ status ready
+//@ requires true
+//@ ensures arg0 == old(arg0) && arg1 == old(arg1)
+//@ throws false
+//@ modifies nothing
+void contract_aaaaaaaaaaaaaaaaaaaa(ptr arg0, ptr arg1);
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec.json"),
+        json!({"target_id":id,"preserves_arguments":["arg0","arg1"]}).to_string(),
+    )
+    .unwrap();
+    let run = build_mode(root, true);
+    let report = run(ExitCode::Pass);
+    let backend = &report["binding"]["backend"];
+    assert_eq!(
+        backend["spill_frame"]["argument_offsets"],
+        json!([-16, -24])
+    );
+    assert_eq!(backend["body"]["code"], "554889e548897df8488975f05dc3");
+    let image = root.join("app");
+    let mut bytes = fs::read(&image).unwrap();
+    let start = backend["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    bytes[start + 11] = 0;
+    fs::write(&image, bytes).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&config, dev).unwrap();
+    build_mode(root, true)(ExitCode::ToolOrIntegrityError);
 }

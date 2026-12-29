@@ -1,5 +1,6 @@
 //! Empty free functions and static methods. No implicit receiver is passed.
 //! The accepted x86-64 instruction touches neither an argument nor its referent.
+pub mod spill;
 use super::{bad, check_leaf, record_layout, target, Body, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

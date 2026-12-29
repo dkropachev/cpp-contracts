@@ -215,9 +215,14 @@ fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<An
     let locations = backend["linked_image"]["locations"]
         .as_array()
         .ok_or("missing empty symbol")?;
+    let mut expected = contracts_exec::linked::Body::leaf(symbol, &[0xc3]);
+    let mut stack = None;
     let source_module = match preserved {
         Preserved::Arguments => {
-            arguments::validate(b)?;
+            stack = arguments::validate(b)?;
+            if let Some(frame) = &stack {
+                expected = frame.body(symbol);
+            }
             "empty_function"
         }
         Preserved::Fields => {
@@ -242,11 +247,11 @@ fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<An
             "empty_method"
         }
     };
-    if backend["body"] != json!(contracts_exec::linked::Body::leaf(symbol, &[0xc3]))
+    if backend["body"] != json!(expected)
         || locations.len() != 1
         || locations[0]["calls"] != json!({})
         || locations[0]["symbol"] != symbol
-        || locations[0]["size"] != 1
+        || locations[0]["size"] != expected.code.len() / 2
     {
         return Err("empty implementation mismatch".into());
     }
@@ -274,6 +279,9 @@ preserve args frame = refl
     let mut project = AnTTProjectInput::new(module);
     project.show_theorem(format!("{module}.{name}"));
     let mut text = code.to_owned();
+    if let (true, Some(frame)) = (bridge, stack) {
+        arguments::prove_stack(&mut project, &mut text, &frame);
+    }
     if matches!(preserved, Preserved::Fields)
         && b["specification"].get("entry_conditions").is_some()
     {
@@ -561,6 +569,7 @@ read args frame = refl
 fn flags(args: &[String], dialect: &str, mode: &str) -> Result<()> {
     let mut includes = false;
     let mut optimization = None;
+    let mut sanitizers = Vec::new();
     let mut standard = None;
     for a in args {
         if includes {
@@ -589,6 +598,8 @@ fn flags(args: &[String], dialect: &str, mode: &str) -> Result<()> {
             )
         {
             continue;
+        } else if let Some(sanitizer) = a.strip_prefix("-fsanitize=") {
+            sanitizers.push(sanitizer);
         } else if matches!(a.as_str(), "-O2" | "-O3") {
             optimization = Some(a)
         } else if let Some(s) = a.strip_prefix("-std=") {
@@ -597,11 +608,22 @@ fn flags(args: &[String], dialect: &str, mode: &str) -> Result<()> {
             return Err(format!("unsupported build argument {a}").into());
         }
     }
+    let modes_match = match mode {
+        "debug" => {
+            optimization.is_none()
+                && args.iter().any(|a| a == "-g")
+                && sanitizers == ["address", "undefined", "vptr"]
+        }
+        "dev" | "release" => {
+            optimization.is_some()
+                && sanitizers.is_empty()
+                && args.iter().filter(|a| a.starts_with("-O")).count() == 1
+        }
+        _ => false,
+    };
     if includes
-        || optimization.is_none()
+        || !modes_match
         || args.iter().filter(|a| a.starts_with("-std=")).count() != 1
-        || args.iter().filter(|a| a.starts_with("-O")).count() != 1
-        || !matches!(mode, "dev" | "release")
         || args.iter().any(|a| a == "-DNDEBUG") != (mode == "release")
         || standard != Some(dialect.replace("c++", "gnu++").as_str())
     {
@@ -726,6 +748,10 @@ pub fn verify(
         || p.target_triple.as_deref() != Some("x86_64-unknown-linux-gnu")
     {
         return Err("compiler, target or source mismatch".into());
+    }
+    let debug = p.mode.as_deref() == Some("debug");
+    if debug && !matches!(selection, Selection::Arguments(_)) {
+        return Err("unsupported Debug projection".into());
     }
     flags(
         options,
@@ -896,9 +922,9 @@ pub fn verify(
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let f = source::arguments(spec, first, &source, &roots)
                 .ok_or("unsupported empty function or argument contract")?;
-            let backend = contracts_exec::scalar_projection::arguments::check(
-                &f, layout, &ir, &rebuilt, image,
-            )?;
+            use contracts_exec::scalar_projection::arguments as abi;
+            let check = if debug { abi::spill::check } else { abi::check };
+            let backend = check(&f, layout, &ir, &rebuilt, image)?;
             (vec![backend], json!([
                 "Each slot represents an initialized parameter value or a live, stable referent. Equality is reflexive and there is no interference.",
                 "The caller enters the selected implementation with valid System V call and return state. Argument evaluation and dispatch are caller obligations."
@@ -1032,6 +1058,12 @@ pub fn verify(
                     .ok_or("missing projection premises")?
                     .push(json!(premise));
             }
+        }
+        if debug {
+            premises
+                .as_array_mut()
+                .ok_or("missing stack premises")?
+                .push(json!(arguments::STACK));
         }
         if let Selection::Empty(spec) = &selection {
             premises
@@ -1232,7 +1264,7 @@ impl Checked {
             let backend = crate::getter_backend::scalar(binding, work, cache)?;
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
                 "assumptions":["The selected symbol is entered in the supplied immutable image. Dispatch selection remains external.",
-                "Rattle checks identity on an arbitrary normalized word of the frame. The function has no argument or receiver loads or stores."]})]
+                "Rattle checks identity on an arbitrary normalized word of the frame. The function never accesses an argument referent or receiver. Any private stack writes are outside the observable frame."]})]
         } else if source["kind"] == "boolean-pair-projection" {
             let table =
                 serde_json::from_value(source["binding"]["specification"]["truth_table"].clone())?;
