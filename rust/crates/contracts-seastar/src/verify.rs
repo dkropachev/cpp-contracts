@@ -481,7 +481,7 @@ pub fn run_seastar_full_verification(
     for proof in projections {
         scoped_only -= usize::from(catalog.add_projection(proof)?);
     }
-    catalog.recheck_projections()?;
+    catalog.recheck_projections(opts.max_workers)?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
          inputs: &contracts_incremental::CacheKeyInputs| catalog.check(closure, inputs);
@@ -503,7 +503,7 @@ pub fn run_seastar_full_verification(
             opts.max_workers,
             || {
                 scoped.replay(&root, builds)?;
-                catalog.recheck_projections()
+                catalog.recheck_projections(opts.max_workers)
             },
             check_target,
         )?;
@@ -558,7 +558,7 @@ pub fn run_seastar_full_verification(
             }
         }
     }
-    catalog.recheck_projections()?;
+    catalog.recheck_projections(opts.max_workers)?;
     if before != context()? {
         return Err(SeastarError::FullVerify("scoped inputs changed during replay".into()));
     }

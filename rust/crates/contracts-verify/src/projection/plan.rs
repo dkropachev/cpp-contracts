@@ -45,7 +45,7 @@ impl Checked {
 
 // Reserve one worker for the ordered stage. Keep only a bounded window
 // in flight. On failure, join outstanding tasks before returning.
-fn ordered<T: Sync, V: Send>(
+pub(super) fn ordered<T: Sync, V: Send>(
     items: &[T],
     workers: usize,
     prepare: impl Fn(&T) -> Result<V> + Sync,

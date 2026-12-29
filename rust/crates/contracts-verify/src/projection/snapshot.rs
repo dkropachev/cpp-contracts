@@ -27,8 +27,8 @@ fn identity(root: &Path, requests: &[Request], context: &Value) -> Result<String
 }
 
 /// Only verified results are eligible for a new snapshot.
-pub fn save(path: &Path, proofs: &[Checked], context: &Value) -> Result<String> {
-    super::recheck_all(proofs)?;
+pub fn save(path: &Path, proofs: &[Checked], context: &Value, workers: usize) -> Result<String> {
+    super::recheck_all(proofs, workers)?;
     let first = proofs.first().ok_or("empty projection snapshot")?;
     let mut requests = vec![];
     let mut reports = vec![];
@@ -57,6 +57,7 @@ pub fn restore(
     context: &Value,
     path: &Path,
     trusted_sha256: &str,
+    workers: usize,
 ) -> Result<Vec<Checked>> {
     contracts_schema::reject_symlink_ancestors(path, None)?;
     let bytes = read_regular_bytes(path)?;
@@ -107,6 +108,6 @@ pub fn restore(
         };
         checked.push(proof);
     }
-    super::recheck_all(&checked)?;
+    super::recheck_all(&checked, workers)?;
     Ok(checked)
 }

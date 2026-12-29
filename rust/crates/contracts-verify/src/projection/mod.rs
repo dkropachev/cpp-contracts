@@ -1449,7 +1449,7 @@ impl Checked {
                 }
             })
             .collect::<Vec<_>>();
-        recheck_all(&proofs)?;
+        recheck_all(&proofs, 1)?;
         Ok(proofs)
     }
 
@@ -1460,7 +1460,7 @@ impl Checked {
     /// Re-resolve includes even on a warm proof hit, then re-pin the live
     /// binary, generated inputs, action graph and retained theorem.
     pub fn recheck(&self) -> Result<()> {
-        recheck_all([self])
+        recheck_all([self], 1)
     }
 
     fn recheck_inputs(&self, pass: &mut live::Pass) -> Result<()> {
@@ -1495,7 +1495,10 @@ impl Checked {
                 json!(methods.get(index).ok_or("missing scalar method")?)
             }
         };
-        if expected != b["specification"] || sha256_bytes(&raw) != b["spec_sha256"] {
+        if expected != b["specification"]
+            || sha256_bytes(&raw) != b["spec_sha256"]
+            || pass.digest(&rule)? != b["spec_sha256"]
+        {
             return Err("changed projection rule".into());
         }
         let args: Vec<String> = serde_json::from_value(b["arguments"].clone())?;
@@ -1526,20 +1529,23 @@ impl Checked {
         for (k, prefix) in [("inputs", ""), ("artifacts", "checked-artifacts/")] {
             for (rel, hash) in data[k].as_object().ok_or("missing backend files")? {
                 let file = strict_contained_path(&self.project, &format!("{prefix}{rel}"))?;
-                if sha256_file(&file)? != *hash {
+                if pass.digest(&file)? != *hash {
                     return Err(format!("changed projection artifact {rel}").into());
                 }
             }
         }
         crate::getter_backend::replay_tools(&self.project, data, &pass.tools.backend)?;
-        if sha256_file(&self.project.join("build.log"))? != data["build_log_sha256"] {
+        if pass.digest(&self.project.join("build.log"))? != data["build_log_sha256"] {
             return Err("changed build evidence".into());
         }
         Ok(())
     }
 }
 
-pub fn recheck_all<'a>(proofs: impl IntoIterator<Item = &'a Checked>) -> Result<()> {
+pub fn recheck_all<'a>(
+    proofs: impl IntoIterator<Item = &'a Checked>,
+    workers: usize,
+) -> Result<()> {
     let proofs: Vec<_> = proofs.into_iter().collect();
     if proofs.is_empty() {
         return Ok(());
@@ -1550,10 +1556,7 @@ pub fn recheck_all<'a>(proofs: impl IntoIterator<Item = &'a Checked>) -> Result<
     }
     // Re-pin shared inputs before releasing the measurements. No state
     // survives this call, including on snapshot restore or a warm hit.
-    if proofs.len() > 1 {
-        pass.finish()?;
-    }
-    Ok(())
+    pass.finish(workers, proofs.len() > 1)
 }
 
 fn validate(project: &AnTTProjectInput, receipt: &AnTTReceipt) -> Result<()> {
