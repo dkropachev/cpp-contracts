@@ -39,6 +39,9 @@ pub struct SeastarMatrixPilotSummary {
     /// Only the two reviewed u64 functions, with their own assumptions and kernel receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_return_bits: Option<serde_json::Value>,
+    /// Only the observed flag, count and admission transition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_observation: Option<serde_json::Value>,
 }
 
 /// Complete sealed result of running Seastar's 6-profile 5-stage M2 executable coverage matrix.
@@ -268,6 +271,10 @@ pub fn run_seastar_executable_matrix(
             pilot_summaries.push(SeastarMatrixPilotSummary {
                 pilot: kind,
                 align_return_bits,
+                gate_observation: match kind {
+                    SeastarPilotKind::Gate => Some(crate::gate::observer::verify(seastar_root, &run)?),
+                    SeastarPilotKind::Align => None,
+                },
                 profile_id: prof.to_string(),
                 root_id: pilot_root_id(kind).to_string(),
                 executable_outcome: run.receipt.executable_outcome,

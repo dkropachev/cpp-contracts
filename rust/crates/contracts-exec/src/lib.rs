@@ -17,6 +17,7 @@ pub mod concurrency_lowering;
 pub mod declaration;
 pub mod error;
 pub mod library;
+pub mod linked;
 pub mod llvm_ir;
 pub mod matrix;
 pub mod pilot;

@@ -364,8 +364,15 @@ pilot builds and their missing preservation proofs. Both commands return
 exit 1 when coverage is incomplete. Matrix schema 3 includes an
 `align_return_bits` report on each alignment cell. Its profile and pilot
 receipt digest identify the exact IR and object checked in that cell.
-The gate cells omit this field. These arithmetic results leave the full
-executable verdict unproved. Without an independent incremental
+Each gate cell instead includes `gate_observation`. Its proof binds the
+source methods to the five observer fields and the final count and flag.
+The accepted LLVM and x86-64 patterns cover the inlined release body and
+the out-of-line development and debug bodies. In the latter case the
+checker verifies each direct call against the intended helper, including
+the two optional accessors. Both pilots use the same checker for the
+linked executable mappings. Instruction interpretation, normal entry
+and loader behavior remain assumptions. Whole-program preservation is
+still unproved. Without an independent incremental
 matrix, `clean_equals_incremental` is false and the incremental digest is
 empty. The generic `exec matrix` command without a spec uses sample inputs.
 

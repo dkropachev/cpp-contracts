@@ -281,6 +281,11 @@ mod tests {
             );
             if cell.pilot == SeastarPilotKind::Gate {
                 assert!(cell.align_return_bits.is_none());
+                let observation = cell.gate_observation.as_ref().unwrap();
+                let evidence = &observation["proof"]["evidence"]["observer"];
+                assert_eq!(evidence["pilot_receipt_sha256"], cell.receipt_sha256);
+                let path = work.join(format!("gate_{}.bin", cell.profile_id));
+                crate::gate::observer::test_link(observation, &path, cell.profile_id.ends_with("-release"));
                 continue;
             }
             let profile = &cell.profile_id;
