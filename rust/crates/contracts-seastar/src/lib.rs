@@ -19,6 +19,7 @@ pub mod gate;
 pub mod harnesses;
 pub mod library;
 pub mod matrix;
+mod members;
 mod obligations;
 pub mod pilot;
 mod subsystems;

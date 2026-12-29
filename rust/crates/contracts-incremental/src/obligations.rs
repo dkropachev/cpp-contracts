@@ -21,6 +21,7 @@ fn invalid(reason: &str) -> IncrementalError {
 pub enum Kind {
     Declaration,
     SourceSafety,
+    MemberEquation,
     Ownership,
     Exit,
     Progress,

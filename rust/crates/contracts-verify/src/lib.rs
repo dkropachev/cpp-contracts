@@ -11,6 +11,7 @@ pub mod emitter;
 pub mod engine;
 pub mod error;
 pub mod evidence;
+pub mod members;
 pub mod model;
 pub mod mutate;
 pub mod ownership;
