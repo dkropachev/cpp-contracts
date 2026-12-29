@@ -69,6 +69,18 @@ pub enum Command {
         json: bool,
     },
 
+    /// Build the checked Rattle projection of a byte getter at a live target.
+    GetterBackend {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        bazel_root: PathBuf,
+    },
+
     /// Check gate accounting, holder transfers and finalizers in an isolated header profile.
     GateMethods {
         #[arg(long)]
@@ -251,6 +263,13 @@ pub fn execute(seastar_root: &Path, args: &Args, out: &mut impl Write) -> Result
                 writeln!(out, "{profile} align u64 return-bit correspondence is conditional. Executable behavior remains unproved.")
                     .map_err(|e| e.to_string())?;
             }
+            Ok(true)
+        }
+        Command::GetterBackend { profile, target, output, bazel_root } => {
+            let report = crate::members::getter_backend(seastar_root, profile, target, output, bazel_root)
+                .map_err(|e| e.to_string())?;
+            let text = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+            writeln!(out, "{text}").map_err(|e| e.to_string())?;
             Ok(true)
         }
         Command::GateMethods {

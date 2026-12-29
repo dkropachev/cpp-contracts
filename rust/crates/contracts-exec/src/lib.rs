@@ -13,6 +13,7 @@
 //!   5. `matrix` (`#210`) — complete 5-stage executable coverage matrix evaluator across
 //!      C++ and Rust profiles with clean-vs-incremental equivalence and `ExecutableMatrix.antt` replay.
 
+pub mod bitfield;
 pub mod concurrency_lowering;
 pub mod declaration;
 pub mod error;

@@ -164,15 +164,9 @@ pub fn verify(
     }
     let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"dependencies_sha256":canonical_json_sha256(&deps)?,
         "candidates":targets.len(),"targets":proofs,"premises":premises});
-    let digest = canonical_json_sha256(&evidence)?;
-    let library = contracts_antt::find_library("lifetime/Lifetime")
-        .ok_or_else(|| fail("missing lifetime library"))?;
     project.add_file(
         "src/Lib.antt",
-        format!(
-            "-- {digest}\nfrom std.Path use ◌≡◌, refl\n{}\n{code}",
-            library.content
-        ),
+        contracts_verify::members::source_text(&evidence, &code)?,
     );
     let receipt = AnTTRunner::discover()?.verify_project(&project)?;
     receipt.verify_integrity()?;
@@ -218,6 +212,78 @@ pub fn verify(
     Ok(report)
 }
 
+pub fn getter_backend(
+    root: &Path,
+    profile: &str,
+    id: &str,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, SeastarError> {
+    let root = root.canonicalize().map_err(fail)?;
+    let (sidecars, _) = contracts_sidecar::scan_and_parse(
+        &root,
+        &contracts_sidecar::ScanOptions {
+            source_roots: vec!["include".into()],
+            exclude_prefixes: vec![],
+            paths: vec![],
+        },
+    )?;
+    let mut found = sidecars
+        .iter()
+        .flat_map(|sc| sc.target_blocks.iter())
+        .filter(|t| t.bind.id == id && t.effective_profiles.iter().any(|p| p == profile));
+    let t = found
+        .next()
+        .ok_or_else(|| fail("unknown profile or target"))?;
+    if found.next().is_some() {
+        return Err(fail("ambiguous target"));
+    }
+    let mut entries = Vec::new();
+    let source = verify(&root, &sidecars, profile, &mut entries)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.target_id == id)
+        .ok_or_else(|| fail("no live member equation for this target"))?;
+    let backend = contracts_verify::getter_backend::build(t, &source, work, cache)?;
+    let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
+    if compiler.binary_sha256 != crate::CLANG_SHA256 {
+        return Err(fail("getter compiler changed"));
+    }
+    let field = source["evidence"]["targets"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|v| v["target_id"] == id))
+        .and_then(|t| t["member"]["Getter"]["Field"].as_str())
+        .ok_or_else(|| fail("missing field identity"))?;
+    let header = entry
+        .source_file
+        .strip_prefix("include/")
+        .ok_or_else(|| fail("invalid getter header"))?;
+    let image = contracts_exec::bitfield::compile(
+        work,
+        &compiler,
+        &crate::gate::flags(profile)?,
+        &root.join("include"),
+        header,
+        &t.qualified_name,
+        field,
+    )?;
+    for (path, digest) in [
+        (&entry.source_file, &entry.source_sha256),
+        (
+            &format!("{}.contracts.hpp", entry.source_file),
+            &entry.sidecar_sha256,
+        ),
+    ] {
+        if sha256_file(&strict_contained_path(&root, path)?)? != *digest {
+            return Err(fail("getter input changed during build"));
+        }
+    }
+    let result = json!({"profile":profile,"target_id":id,"source":source,"backend":backend,
+        "bitfield":image,"scope":"isolated-bitfield-getter","executable_outcome":"unproved","whole_project_complete":false});
+    contracts_schema::atomic_write_json(&work.join("getter.json"), &result)?;
+    Ok(result)
+}
+
 #[test]
 fn real_member_batch() {
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
@@ -242,6 +308,16 @@ fn real_member_batch() {
     );
     let proofs = r["evidence"]["targets"].as_array().unwrap();
     assert!(entries.len() >= 10);
+    let target = sidecars
+        .iter()
+        .flat_map(|sc| sc.target_blocks.iter())
+        .find(|t| t.qualified_name.ends_with("::frame_header::get_fin"))
+        .unwrap();
+    let binding = contracts_verify::getter_backend::binding(target, &r).unwrap();
+    let mut changed = r.clone();
+    changed["evidence"]["profile"] = json!("another");
+    assert!(contracts_verify::getter_backend::binding(target, &changed).is_err());
+    assert_eq!(binding.len(), 64);
     for kind in ["Getter", "Constructor", "Cleanup"] {
         assert!(
             proofs.iter().any(|p| !p["member"][kind].is_null()),
