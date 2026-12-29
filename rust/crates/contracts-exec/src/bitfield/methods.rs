@@ -39,6 +39,7 @@ struct RestLenModel {
     case_a: (u16, u64),
     case_b: (u16, u64),
     require_disjoint: bool,
+    return_limit: Option<u64>,
 }
 
 impl RestLenModel {
@@ -55,7 +56,11 @@ impl RestLenModel {
         if self.require_disjoint && (base & extra) != 0 {
             return Err(invalid());
         }
-        Ok(base | extra)
+        let value = base | extra;
+        if self.return_limit.is_some_and(|upper| value >= upper) {
+            return Err(invalid());
+        }
+        Ok(value)
     }
 }
 
@@ -108,12 +113,27 @@ fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
     if lines.len() < 16 {
         return Err(invalid());
     }
-    if !lines[0].contains(" i64 @")
-        || !lines[0]
-            .contains("ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0)")
-    {
-        return Err(invalid());
-    }
+    // A result outside an LLVM range attribute is poison. Only accept
+    // the ABI and the optional zero-based interval that we model.
+    let signature = format!(
+        "i64 @{symbol}(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {{"
+    );
+    let attrs = lines[0]
+        .strip_prefix("define hidden ")
+        .and_then(|line| line.strip_suffix(&signature))
+        .ok_or_else(invalid)?;
+    let return_limit = if attrs.is_empty() {
+        None
+    } else {
+        Some(
+            attrs
+                .strip_prefix("range(i64 0, ")
+                .and_then(|s| s.strip_suffix(") "))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(invalid)?,
+        )
+    };
     if lines[1] != "  %2 = load i16, ptr %0, align 1" {
         return Err(invalid());
     }
@@ -232,6 +252,7 @@ fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
         case_a: (cases[0].0, val0),
         case_b: (cases[1].0, val1),
         require_disjoint: d0 || d1,
+        return_limit,
     })
 }
 
@@ -271,6 +292,7 @@ fn parse_rest_len_x86(code: &[u8]) -> Result<RestLenModel> {
                 case_a: (u16::from(*c_a), u64::from(*val_a)),
                 case_b: (u16::from(*c_b), u64::from(*val_b)),
                 require_disjoint: false,
+                return_limit: None,
             })
         }
         _ => Err(invalid()),
@@ -539,6 +561,22 @@ define hidden range(i64 0, 16) i64 @check_length(ptr noundef nonnull readonly al
         let ir_rest = parse_rest_len_ir(SAMPLE_IR, "check_length").unwrap();
         let x86_rest = parse_rest_len_x86(REST_X86).unwrap();
         compare_rest_len(policy, (8, 1), (9, 7), ir_rest, x86_rest).unwrap();
+
+        for upper in [1, 8, 12, 13, 16] {
+            let module = SAMPLE_IR.replace("range(i64 0, 16)", &format!("range(i64 0, {upper})"));
+            let model = parse_rest_len_ir(&module, "check_length").unwrap();
+            assert_eq!(
+                compare_rest_len(policy, (8, 1), (9, 7), model, x86_rest).is_ok(),
+                upper > 12
+            );
+        }
+        for attr in ["range(i64 1, 16) ", "range(i64 0, 0) ", "fastcc "] {
+            let module = SAMPLE_IR.replace("range(i64 0, 16) ", attr);
+            assert!(parse_rest_len_ir(&module, "check_length").is_err());
+        }
+        let module = SAMPLE_IR.replace("range(i64 0, 16) ", "");
+        let model = parse_rest_len_ir(&module, "check_length").unwrap();
+        compare_rest_len(policy, (8, 1), (9, 7), model, x86_rest).unwrap();
 
         let other = LengthPolicy {
             flag_cost: 2,
