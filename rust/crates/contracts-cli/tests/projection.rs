@@ -357,13 +357,17 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
         }
     }
     if proof.report()["source"]["kind"] == "constant-return-projection" {
-        for key in ["constant", "code", "translation_unit"] {
+        for key in ["constant", "code", "translation_unit", "guards", "premises"] {
             let mut changed = proof.report().clone();
             let binding = &mut changed["source"]["binding"];
             match key {
                 "constant" => {
                     binding["specification"]["constant"] =
                         json!(!binding["specification"]["constant"].as_bool().unwrap())
+                }
+                "guards" => binding["specification"]["guards"] = json!(["invented"]),
+                "premises" => {
+                    binding["premises"].as_array_mut().unwrap().pop();
                 }
                 "code" => binding["backend"]["body"]["code"] = json!("c3"),
                 _ => binding["translation_unit"] = json!("stub.cc"),
@@ -893,11 +897,43 @@ struct flags : base {
     .unwrap();
     fs::write(&spec, guarded.to_string()).unwrap();
     run(ExitCode::ToolOrIntegrityError);
-    guarded["guard"] = json!("allowed");
+    guarded["guards"] = json!(["allowed"]);
     fs::write(&spec, guarded.to_string()).unwrap();
     assert!(run(ExitCode::Pass)["binding"]["premises"]
         .to_string()
         .contains("allowed(self)"));
+    let both = contracts.replacen(
+        "requires true",
+        "antt allowed(self) -> bool\n//@ antt ready(self) -> bool\n//@ requires allowed(self)\n//@ requires ready(self)",
+        1,
+    );
+    fs::write(&side, &both).unwrap();
+    for guards in [
+        json!(["allowed"]),
+        json!(["ready"]),
+        json!(["ready", "allowed"]),
+        json!(["allowed", "allowed"]),
+        json!(["allowed", "other"]),
+    ] {
+        guarded["guards"] = guards;
+        fs::write(&spec, guarded.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    guarded["guards"] = json!(["allowed", "ready"]);
+    fs::write(&spec, guarded.to_string()).unwrap();
+    let proof = run(ExitCode::Pass);
+    let premises = proof["binding"]["premises"].as_array().unwrap();
+    assert_eq!(premises.len(), 4);
+    assert!(premises[2].as_str().unwrap().contains("allowed(self)"));
+    assert!(premises[3].as_str().unwrap().contains("ready(self)"));
+    for changed in [
+        both.replace("requires ready(self)", "requires other(self)"),
+        both.replace("antt ready(self) -> bool", "antt ready(self) -> nat"),
+        both.replace("requires ready(self)", "requires true"),
+    ] {
+        fs::write(&side, changed).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
     fs::write(&side, &contracts).unwrap();
     run(ExitCode::ToolOrIntegrityError);
     let mut wrong = specs[0].clone();

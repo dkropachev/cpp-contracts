@@ -958,11 +958,14 @@ with the JSON rule below. Replace the example ID with the ID in the sidecar.
 ```
 
 The method must take no arguments. The body must consist of a single
-`return true;` or `return false;` matching the rule. The four clauses must
-require `true`, ensure `result == true` or `result == false` as selected,
-throw `false` and modify `nothing`. For a named receiver precondition,
-replace `requires true` with the predicate and supply `guard` as for a field
-read. The predicate remains a caller obligation.
+`return true;` or `return false;` matching the rule. The contract must ensure
+`result == true` or `result == false` as selected, throw `false` and modify
+`nothing`. Use `requires true` for an unrestricted method. For one or more
+receiver preconditions, supply their names in order, for example
+`"guards": ["owned", "ready"]`. Declare each as a Boolean predicate on
+`self` and write a separate `requires` clause for each in the same order.
+The verifier records every condition as a caller obligation. Repeating
+a condition or omitting one from the rule fails the check.
 A return that becomes constant only
 after optimization fails the source check. The checker binds the receiver
 and method to the full Itanium symbol and checks the LLVM Boolean return,
