@@ -343,6 +343,7 @@ fn real_member_batch() {
         "seastar::http::reply::skip_body",
         "seastar::net::packet::pseudo_vector::begin",
         "seastar::rpc::connection_id::operator==",
+        "seastar::shared_mutex::try_lock",
     ] {
         assert!(entries.iter().any(|e| e.qualified_name == name), "missing {name}");
     }
@@ -358,6 +359,10 @@ fn real_member_batch() {
     assert!(entries
         .iter()
         .any(|e| e.target_id == target.bind.id && e.facts.contains_key(&Kind::SourceContract)));
+    assert!(entries.iter().any(|e| {
+        e.qualified_name == "seastar::shared_mutex::try_lock"
+            && e.facts.contains_key(&Kind::SourceContract)
+    }));
     eprintln!(
         "{} pure projections",
         entries
