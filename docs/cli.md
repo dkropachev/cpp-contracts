@@ -1000,6 +1000,31 @@ Rattle checks identity on a normalized word of that frame. The proof assumes
 a valid call and return to this implementation. It does not establish which
 override a caller selects or whether a scheduler runs the callback.
 
+For an empty method that preserves a required state predicate, list the
+exact caller conditions in sidecar order.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "preserves": ["count"],
+  "entry_conditions": ["valid(self)", "external()"]
+}
+```
+
+Declare each condition as a Boolean predicate in the target block. The
+first takes `self` and must also be the first postcondition. Any additional
+conditions take no arguments and remain caller obligations. The second
+postcondition must preserve the listed fields. The method may permit
+writes to `self` and an optional reference parameter. The checker requires
+an empty body and verifies that the selected implementation writes neither.
+
+The executable check covers in-class parameterless methods and supported
+out-of-line methods with zero parameters or one mutable record reference.
+It checks the complete mangled symbol and the LLVM argument attributes
+against the record layouts. Both kernels check that any observation of the
+modeled frame is unchanged. The invariant must depend only on that stable
+state. Its truth at entry, argument lifetimes and dispatch remain assumptions.
+
 For a namespace function or an in-class static method with an empty
 body, use `preserves_arguments`. List every parameter in declaration
 order. An unnamed parameter at position zero is `arg0`.

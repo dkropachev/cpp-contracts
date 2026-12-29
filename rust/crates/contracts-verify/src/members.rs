@@ -1,6 +1,7 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
 mod direct;
+mod empty;
 use contracts_frontend_cpp::members::{
     copyable_value_type, enum_like_type, lvalue_ref_type, scalar, unsigned_scalar, value_type,
     Initial, Member, Predicate, Read,
@@ -1276,6 +1277,9 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         || !singleton(t.throws(), "false")
     {
         return false;
+    }
+    if matches!(member, Member::NoOp) && !t.antt_decls.is_empty() {
+        return empty::guarded(t, eq);
     }
     if matches!(member, Member::Setter { .. }) || !t.antt_decls.is_empty() {
         return direct::complete(t, member, eq);

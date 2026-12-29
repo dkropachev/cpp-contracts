@@ -176,6 +176,8 @@ pub {name} : (args frame : ℕ → ℕ) →
 struct EmptySpec {
     target_id: String,
     preserves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entry_conditions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     translation_unit: Option<String>,
 }
@@ -194,6 +196,16 @@ fn preserved_slots(source: &Value) -> Preserved {
     }
 }
 
+fn empty_conditions(conditions: &[String]) -> Vec<String> {
+    if conditions.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        format!("The caller must establish {} at entry.", conditions.join(" && ")),
+        "The receiver invariant observes only the stable modeled state. Referents remain live, aligned and free of interference. Argument evaluation is a caller obligation.".into(),
+    ]
+}
+
 fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<AnTTProjectInput> {
     let b = if bridge { &input["binding"] } else { input };
     let backend = &b["backend"];
@@ -210,8 +222,20 @@ fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<An
         }
         Preserved::Fields => {
             let spec: EmptySpec = serde_json::from_value(b["specification"].clone())?;
+            let f: contracts_exec::scalar_projection::Empty =
+                serde_json::from_value(backend["projection"].clone())?;
+            let premises = b["premises"]
+                .as_array()
+                .ok_or("missing empty method premises")?;
             if spec.preserves.is_empty()
-                || backend["projection"]["preserves"] != json!(spec.preserves)
+                || f.preserves != spec.preserves
+                || f.entry_conditions != spec.entry_conditions
+                || !premises.ends_with(
+                    &empty_conditions(&spec.entry_conditions)
+                        .into_iter()
+                        .map(Value::String)
+                        .collect::<Vec<_>>(),
+                )
             {
                 return Err("empty method field mismatch".into());
             }
@@ -248,8 +272,22 @@ preserve args frame = refl
         )
     };
     let mut project = AnTTProjectInput::new(module);
-    project.add_file("src/Lib.antt", crate::members::source_text(input, code)?);
     project.show_theorem(format!("{module}.{name}"));
+    let mut text = code.to_owned();
+    if matches!(preserved, Preserved::Fields)
+        && b["specification"].get("entry_conditions").is_some()
+    {
+        // Quantify over observations, without importing any predicate as an axiom.
+        text.push_str(
+            "
+pub invariant : (args frame : ℕ → ℕ) (observe : (ℕ → ℕ) → ℕ) →
+    observe (run skip args frame) ≡ observe frame
+invariant args frame observe = refl
+",
+        );
+        project.show_theorem(format!("{module}.invariant"));
+    }
+    project.add_file("src/Lib.antt", crate::members::source_text(input, &text)?);
     Ok(project)
 }
 
@@ -868,7 +906,7 @@ pub fn verify(
         }
         Selection::Empty(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let empty = source::empty(&spec.preserves, first, &source, &roots)
+            let empty = source::empty(spec, first, &source, &roots)
                 .ok_or("unsupported empty method or contract")?;
             (vec![contracts_exec::scalar_projection::check_empty(&empty,layout,&ir,&rebuilt,image)?],json!([
                 "The receiver is live and aligned. Its selected fields have stable initialized model values and no interfering writer.",
@@ -994,6 +1032,16 @@ pub fn verify(
                     .ok_or("missing projection premises")?
                     .push(json!(premise));
             }
+        }
+        if let Selection::Empty(spec) = &selection {
+            premises
+                .as_array_mut()
+                .ok_or("missing empty method premises")?
+                .extend(
+                    empty_conditions(&spec.entry_conditions)
+                        .into_iter()
+                        .map(Value::String),
+                );
         }
         let guard = match &selection {
             Selection::Scalar { methods, .. } => &methods[index].guard,

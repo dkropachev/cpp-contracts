@@ -419,9 +419,18 @@ fn instrumented_getters_do_not_start_a_standalone_backend() {
     }
 }
 
-pub(crate) fn caller_precondition(t: &contracts_sidecar::TargetBlock, complete: bool) -> Option<&str> {
+pub(crate) fn caller_precondition(
+    t: &contracts_sidecar::TargetBlock,
+    complete: bool,
+) -> Option<String> {
     if !complete || t.antt_decls.is_empty() {
         return None;
     }
-    Some(t.requires().first()?.text.as_str())
+    Some(
+        t.requires()
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" && "),
+    )
 }

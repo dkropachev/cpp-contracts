@@ -175,6 +175,34 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["kind"] == "empty-method-projection"
+        && proof.report()["source"]["binding"]["specification"]["entry_conditions"].is_array()
+    {
+        for (path, value) in [
+            ("/source/binding/backend/body/code", json!("90")),
+            (
+                "/source/binding/backend/projection/entry_conditions",
+                json!([]),
+            ),
+            (
+                "/source/binding/specification/entry_conditions/0",
+                json!("other(self)"),
+            ),
+            ("/source/binding/premises", json!([])),
+            ("/source/binding/backend/projection/inline", Value::Null),
+            (
+                "/bridge/dual_kernel/shown_theorems",
+                json!(["empty_bridge.slot"]),
+            ),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "empty-function-projection" {
         for (path, value) in [
             ("/source/binding/backend/body/code", json!("90")),
@@ -1727,4 +1755,100 @@ int main() { return 0; }
         .unwrap();
         run(ExitCode::ToolOrIntegrityError);
     }
+}
+
+#[test]
+fn empty_method_preserves_entry_invariant_and_reference() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let file = root.join("include/view.cc");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct request { unsigned payload; };
+struct queue {
+  int count;
+  void cancel(request&) noexcept;
+};
+void queue::cancel(request& req) noexcept {}
+}
+int main() { return 0; }
+"#;
+    fs::write(&file, body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":8,"column":13,"offset":body.rfind("cancel(").unwrap()},
+        "ownership":"definition","canonical_signature":"void (demo::request &) noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract = format!(
+        r#"//@ target demo::queue::cancel(demo::request &) noexcept
+//@ bind {bind}
+//@ status ready
+//@ antt valid(self) -> bool
+//@ antt external() -> bool
+//@ requires valid(self)
+//@ requires external()
+//@ ensures valid(self)
+//@ ensures self.count == old(self.count)
+//@ throws false
+//@ modifies self
+//@ modifies req
+void contract_aaaaaaaaaaaaaaaaaaaa(queue& self, request& req);
+"#
+    );
+    let side = root.join("include/view.cc.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let spec = root.join("spec.json");
+    let rule = json!({"target_id":id,"preserves":["count"],"entry_conditions":["valid(self)","external()"]});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(
+        proof["antt_receipt"]["dual_kernel"]["shown_theorems"],
+        json!(["empty_method.preserve", "empty_method.invariant"])
+    );
+    let binding = &proof["binding"];
+    assert_eq!(binding["backend"]["body"]["code"], "c3");
+    assert_eq!(
+        binding["backend"]["projection"]["parameter"],
+        json!({"name":"req","ty":"demo::request &"})
+    );
+    assert!(binding["premises"].as_array().unwrap().contains(&json!(
+        "The caller must establish valid(self) && external() at entry."
+    )));
+    for conditions in [
+        json!([]),
+        json!(["valid(self)"]),
+        json!(["external()", "valid(self)"]),
+    ] {
+        let mut wrong = rule.clone();
+        wrong["entry_conditions"] = conditions;
+        fs::write(&spec, wrong.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&spec, rule.to_string()).unwrap();
+    for (from, to) in [
+        ("ensures valid(self)", "ensures external()"),
+        ("valid(self) -> bool", "valid(self) -> integer"),
+        ("throws false", "ensures external()\n//@ throws false"),
+        ("modifies req", "modifies other"),
+        ("self.count == old(self.count)", "self.count == 0"),
+        ("demo::request &", "demo::other &"),
+    ] {
+        fs::write(&side, contract.replace(from, to)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&side, contract).unwrap();
+    // Optimizing away an expression must not turn it into an empty source body.
+    fs::write(
+        &file,
+        body.replace("noexcept {}", "noexcept { (void)req; }"),
+    )
+    .unwrap();
+    build(root)(ExitCode::ToolOrIntegrityError);
 }
