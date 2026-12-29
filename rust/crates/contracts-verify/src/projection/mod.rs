@@ -498,6 +498,14 @@ pub fn verify(
     };
     let ns = match &selection {
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
+        Selection::Scalar { .. } if receiver.split("::").any(|s| s == "(anonymous)") => {
+            if unit != source {
+                return Err("a local method must be defined in its producing file".into());
+            }
+            // The dump filter is only a preselection. The AST receiver,
+            // location and complete local symbol must all agree below.
+            receiver.rsplit("::").next().ok_or("missing local record")?
+        }
         Selection::Scalar { .. }
         | Selection::Constant(_)
         | Selection::Reference(_)
@@ -628,6 +636,11 @@ pub fn verify(
         };
         let mut premises = premises.clone();
         if let Selection::Scalar { methods, .. } = &selection {
+            if backend["projection"]["local_file"].is_string() {
+                premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
+                    "The linked symbol table and its unique local file marker identify the producing translation unit."
+                ));
+            }
             if let Some(guard) = &methods[index].guard {
                 premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
                     format!("The caller must establish {guard}(self). This check does not establish the predicate or its satisfiability.")

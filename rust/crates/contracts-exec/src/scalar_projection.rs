@@ -23,6 +23,8 @@ pub struct Field {
     pub bits: u32,
     pub signed: bool,
     pub inline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_file: Option<String>,
     pub write: bool,
 }
 
@@ -237,9 +239,18 @@ fn read_header<'a>(
     symbol: &str,
     result: &str,
     inline: bool,
+    local: bool,
     record: &Record,
 ) -> Result<std::str::Lines<'a>> {
-    let (linkage, read, attrs, separator, end) = if inline {
+    let (linkage, read, attrs, separator, end) = if local {
+        (
+            "internal",
+            "readonly ",
+            "captures(none) ",
+            ") %0) unnamed_addr #",
+            " align 2 {",
+        )
+    } else if inline {
         (
             "linkonce_odr hidden",
             "",
@@ -297,7 +308,14 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         dsize: a.dsize,
         record_align: a.record_align,
     };
-    let mut lines = read_header(ir, &f.symbol, &result, f.inline, &record)?;
+    let mut lines = read_header(
+        ir,
+        &f.symbol,
+        &result,
+        f.inline,
+        f.local_file.is_some(),
+        &record,
+    )?;
     let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
     let (dest, ptr) = if a.offset == 0 {
         (2, 0)
@@ -366,7 +384,7 @@ impl Constant {
 }
 
 fn literal_body(f: &Constant, record: &Record, ir: &str) -> Result<Body> {
-    let mut lines = read_header(ir, &f.symbol, "zeroext i1", true, record)?;
+    let mut lines = read_header(ir, &f.symbol, "zeroext i1", true, false, record)?;
     if lines.next() != Some(&format!("  ret i1 {}", f.value)) || lines.next() != Some("}") {
         return Err(bad());
     }
@@ -402,7 +420,7 @@ pub fn check_empty(
 ) -> Result<Value> {
     target(ir)?;
     let (record, _) = record_layout(layout, &f.receiver, None)?;
-    let mut lines = read_header(ir, &f.symbol, "void", true, &record)?;
+    let mut lines = read_header(ir, &f.symbol, "void", true, false, &record)?;
     if lines.next() != Some("  ret void") || lines.next() != Some("}") {
         return Err(bad());
     }
@@ -451,7 +469,18 @@ pub fn check(
     let obj = parse_elf64_object_bytes(&raw, &object.to_string_lossy())?;
     let mut accesses = Vec::new();
     let mut bodies = Vec::new();
+    let mut owners = std::collections::BTreeMap::new();
     for f in fields {
+        if let Some(file) = &f.local_file {
+            if file.is_empty()
+                || f.write
+                || !f.inline
+                || obj.get_function(&f.symbol)?.binding != "LOCAL"
+            {
+                return Err(bad());
+            }
+            owners.insert(f.symbol.as_str(), file.as_str());
+        }
         let a = access(layout, f)?;
         llvm(ir, f, &a)?;
         let body = Body::leaf(&f.symbol, &bytes(&a, f.write)?);
@@ -460,7 +489,8 @@ pub fn check(
         accesses.push(a);
     }
     let data = read_regular_bytes(image)?;
-    let linked = check_executable(&data, &sha256_bytes(&data), &bodies)?;
+    let linked =
+        crate::linked::check_owned_executable(&data, &sha256_bytes(&data), &bodies, &owners)?;
     let layout_sha = sha256_bytes(layout.as_bytes());
     let ir_sha = sha256_bytes(ir.as_bytes());
     let obj_sha = sha256_bytes(&raw);
@@ -537,6 +567,7 @@ mod tests {
             bits: 8,
             signed: false,
             inline: false,
+            local_file: None,
             write: false,
         };
         let layout =
@@ -577,6 +608,7 @@ mod tests {
             bits: 16,
             signed: true,
             inline: false,
+            local_file: None,
             write: false,
         };
         let layout="0 | class demo::packet\n2 |   short value\n4 |     short value\n  | [sizeof=8, dsize=6, align=4,";
@@ -608,6 +640,7 @@ mod tests {
             bits: 8,
             signed: false,
             inline: false,
+            local_file: None,
             write: true,
         };
         let a = access(

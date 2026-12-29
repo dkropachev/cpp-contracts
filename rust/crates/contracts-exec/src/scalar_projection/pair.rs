@@ -29,6 +29,7 @@ impl Pair {
                 bits: 8,
                 signed: false,
                 inline: true,
+                local_file: None,
                 write: false,
             },
         )
@@ -178,7 +179,7 @@ pub fn check(pair: &Pair, layout: &str, ir: &str, object: &Path, image: &Path) -
         dsize: a.dsize,
         record_align: a.record_align,
     };
-    let mut lines = read_header(ir, &pair.symbol, "zeroext i1", true, &record)?;
+    let mut lines = read_header(ir, &pair.symbol, "zeroext i1", true, false, &record)?;
     load(ir, &mut lines, &a, 2)?;
     load(ir, &mut lines, &b, 5)?;
     let truth = logic(lines)?;
