@@ -49,10 +49,8 @@ fn update_clause(clause: &str) -> Option<(&str, char, &str)> {
     let rest = rhs.strip_prefix(&format!("old(self.{lhs}) "))?;
     let (op, delta) = if let Some(d) = rest.strip_prefix("+ ") {
         ('+', d)
-    } else if let Some(d) = rest.strip_prefix("- ") {
-        ('-', d)
     } else {
-        return None;
+        ('-', rest.strip_prefix("- ")?)
     };
     if ident(delta) || uint_lit(delta) {
         Some((lhs, op, delta))
