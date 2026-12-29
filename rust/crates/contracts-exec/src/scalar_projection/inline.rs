@@ -1,5 +1,6 @@
-//! Per-instruction evidence for a direct Boolean getter in a named caller.
-//! No conclusion about other copies, control flow, or entry registers.
+//! Evidence for a direct Boolean getter at a named caller position.
+//! Claims are local to the selected load or conditional call.
+pub mod branch;
 use super::{access, bad, target, Field};
 use crate::{
     linked::mapped_function,
@@ -7,6 +8,7 @@ use crate::{
     rust_m2::linkage::{inspect_elf64_envelope, parse_linked_with_owners},
     target_x86_64::{elf_obj::ElfFunctionSymbol, parse_elf64_object_bytes},
 };
+use branch::Instructions;
 use contracts_schema::{read_regular_bytes, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,6 +22,8 @@ pub struct Site {
     pub line: u64,
     pub column: u64,
     pub callers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallthrough_call: Option<branch::Call>,
 }
 
 /// Positions derived from the bound Clang definition, never from the rule.
@@ -43,14 +47,25 @@ pub struct Artifacts<'a> {
 // One unsigned byte load to EAX. Only register + displacement addressing.
 // Reconstruct the ModRM and REX.B forms, including their exact length.
 fn decode(code: &[u8], offset: i32) -> Option<u8> {
-    let (high, bytes) = match code.strip_prefix(&[0x41]) {
-        Some(b) => (8, b),
-        None => (0, code),
-    };
+    let (high, bytes) = rex_b(code);
     let [0x0f, 0xb6, mode, disp @ ..] = bytes else {
         return None;
     };
-    if mode & 0x38 != 0 || mode & 7 == 4 {
+    if mode & 0x38 != 0 {
+        return None;
+    }
+    register(high, *mode, disp, offset)
+}
+
+fn rex_b(code: &[u8]) -> (u8, &[u8]) {
+    match code.strip_prefix(&[0x41]) {
+        Some(b) => (8, b),
+        None => (0, code),
+    }
+}
+
+fn register(high: u8, mode: u8, disp: &[u8], offset: i32) -> Option<u8> {
+    if mode & 7 == 4 {
         return None;
     }
     let displacement = match (mode >> 6, disp) {
@@ -68,12 +83,7 @@ fn tools(name: &str) -> Result<CompilerIdentity> {
 
 // Use disassembly only for instruction boundaries. Decode the bytes ourselves
 // and compare them to both ELF files, even when the tool prints a mnemonic.
-fn loads(
-    tool: &CompilerIdentity,
-    file: &Path,
-    name: &str,
-    offset: i32,
-) -> Result<BTreeMap<u64, (Vec<u8>, u8)>> {
+fn instructions(tool: &CompilerIdentity, file: &Path, name: &str) -> Result<Instructions> {
     let out = compiler_command(tool)
         .arg("-d")
         .arg(format!("--disassemble-symbols={name}"))
@@ -98,14 +108,9 @@ fn loads(
                     .flatten()
             })
             .collect();
-        if let Some(reg) = decode(&bytes, offset) {
-            if found.insert(pc, (bytes, reg)).is_some() {
-                return Err("repeated instruction address".into());
-            }
+        if !bytes.is_empty() && found.insert(pc, bytes).is_some() {
+            return Err("repeated instruction address".into());
         }
-    }
-    if found.is_empty() || found.len() > 256 {
-        return Err(format!("no bounded set of Boolean loads in {name}").into());
     }
     Ok(found)
 }
@@ -114,14 +119,10 @@ fn hex(v: &Value) -> Option<u64> {
     u64::from_str_radix(v.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-fn select(
-    tool: &CompilerIdentity,
-    annotated: &Path,
-    symbol: &ElfFunctionSymbol,
-    pcs: Vec<u64>,
-    read: &Read<'_>,
-    site: &Site,
-) -> Result<u64> {
+fn frames(tool: &CompilerIdentity, annotated: &Path, pcs: &[u64]) -> Result<Vec<Value>> {
+    if pcs.is_empty() || pcs.len() > 256 {
+        return Err("expected a bounded nonempty set of instruction addresses".into());
+    }
     let output = compiler_command(tool)
         .env_remove("LLVM_SYMBOLIZER_OPTS")
         .env_remove("DEBUGINFOD_URLS")
@@ -133,19 +134,39 @@ fn select(
     if !output.status.success() || rows.len() != pcs.len() {
         return Err("incomplete inline locations".into());
     }
+    Ok(rows)
+}
+
+fn select(
+    tool: &CompilerIdentity,
+    annotated: &Path,
+    symbol: &ElfFunctionSymbol,
+    pcs: Vec<u64>,
+    read: &Read<'_>,
+    site: &Site,
+) -> Result<u64> {
+    let rows = frames(tool, annotated, &pcs)?;
     let mut matches = vec![];
     for (pc, row) in pcs.into_iter().zip(rows) {
         if hex(&row["Address"]) != Some(pc) || row["ModuleName"] != json!(annotated) {
             return Err("wrong symbolizer input".into());
         }
-        let [inside, caller] = row["Symbol"].as_array().ok_or("missing frames")?.as_slice() else {
-            continue;
+        let caller = match (
+            site.fallthrough_call.is_some(),
+            row["Symbol"].as_array().ok_or("missing frames")?.as_slice(),
+        ) {
+            (true, [caller]) => caller,
+            (false, [inside, caller])
+                if inside["FunctionName"] == read.method
+                    && inside["FileName"] == json!(read.source)
+                    && inside["Line"] == read.line
+                    && inside["Column"] == read.column =>
+            {
+                caller
+            }
+            _ => continue,
         };
-        if inside["FunctionName"] == read.method
-            && inside["FileName"] == json!(read.source)
-            && inside["Line"] == read.line
-            && inside["Column"] == read.column
-            && caller["FunctionName"] == symbol.name
+        if caller["FunctionName"] == symbol.name
             && caller["FileName"] == json!(read.unit)
             && hex(&caller["StartAddress"]) == Some(symbol.offset_in_section as u64)
             && caller["Line"] == site.line
@@ -256,7 +277,13 @@ fn inline_position(
 
 // Match the optimized SSA read at the same nested source position. The
 // pointer operand must be the result of the matching byte displacement.
-fn llvm(ir: &str, name: &str, read: &Read<'_>, site: &Site, offset: i32) -> Result<String> {
+fn llvm(
+    ir: &str,
+    name: &str,
+    read: &Read<'_>,
+    site: &Site,
+    offset: i32,
+) -> Result<(String, Option<u8>)> {
     let meta: BTreeMap<_, _> = ir
         .lines()
         .filter(|l| l.starts_with('!'))
@@ -290,10 +317,27 @@ fn llvm(ir: &str, name: &str, read: &Read<'_>, site: &Site, offset: i32) -> Resu
             .strip_prefix(&prefix)
             .ok_or("missing inline address calculation")?;
         let tail = gep.strip_prefix("nuw ").unwrap_or(gep);
-        if !tail.starts_with("i8, ptr %") || !tail.contains(&format!(", i64 {offset}, !dbg !")) {
-            return Err("wrong inline field displacement".into());
+        // Clang can omit !dbg on the address calculation of a folded
+        // comparison. Its load, conversion and branch still need locations.
+        let address = match tail.split_once(", !dbg !") {
+            Some((v, _)) => v,
+            None if site.fallthrough_call.is_some() => tail,
+            None => return Err("missing inline address location".into()),
+        };
+        let base = address
+            .strip_prefix("i8, ptr ")
+            .and_then(|s| s.strip_suffix(&format!(", i64 {offset}")))
+            .filter(|s| s.starts_with('%'))
+            .ok_or("wrong inline field displacement")?;
+        let mut code = format!("{previous}\n{line}");
+        let mut argument = None;
+        if let Some(call) = &site.fallthrough_call {
+            let (successor, reg) = branch::llvm(body, line, &meta, read, site, call, base)?;
+            code.push('\n');
+            code.push_str(&successor);
+            argument = Some(reg);
         }
-        reads.push(format!("{previous}\n{line}"));
+        reads.push((code, argument));
     }
     if reads.len() != 1 {
         return Err(format!("expected one LLVM byte read at the inline site in {name}").into());
@@ -360,22 +404,26 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
     let mut locations = vec![];
     for name in &site.callers {
         let symbol = object.get_function(name)?;
-        let ir = llvm(files.ir, name, read, site, access.offset)?;
+        let (ir, argument) = llvm(files.ir, name, read, site, access.offset)?;
         let (start, segment, bytes) = mapped_function(&data, &envelope, &tables, name)?;
         let base = tables.text_symbols[name].0;
         if bytes.len() != symbol.size {
             return Err("caller changed size at link".into());
         }
-        let candidates = loads(&dump, files.object, name, access.offset)?;
-        let pc = select(
-            &lines,
-            files.annotated,
-            symbol,
-            candidates.keys().copied().collect(),
-            read,
-            site,
-        )?;
-        let (code, reg) = &candidates[&pc];
+        let original = instructions(&dump, files.object, name)?;
+        let linked = instructions(&dump, &image, name)?;
+        let candidates = original
+            .iter()
+            .filter_map(|(&pc, bytes)| {
+                if site.fallthrough_call.is_some() {
+                    branch::compare(bytes, access.offset).map(|_| pc)
+                } else {
+                    decode(bytes, access.offset).map(|_| pc)
+                }
+            })
+            .collect();
+        let pc = select(&lines, files.annotated, symbol, candidates, read, site)?;
+        let code = &original[&pc];
         let off = usize::try_from(pc)?
             .checked_sub(symbol.offset_in_section)
             .ok_or_else(bad)?;
@@ -384,15 +432,49 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
         if symbol.raw_bytes.get(off..end) != Some(code)
             || bytes.get(off..end) != Some(code)
             || !caller_matches(symbol, bytes, off..end)
-            || loads(&dump, &image, name, access.offset)?.get(&address)
-                != Some(&(code.clone(), *reg))
+            || linked.get(&address) != Some(code)
         {
             return Err("inline instruction changed in linked caller".into());
         }
-        locations.push(json!({"symbol":name,"address":address,"segment":segment,"file_offset":start+off,
+        let (reg, decision) = if let Some(call) = &site.fallthrough_call {
+            let (reg, imm) = branch::compare(code, access.offset).ok_or_else(bad)?;
+            select(
+                &lines,
+                files.annotated,
+                symbol,
+                vec![pc + code.len() as u64],
+                read,
+                site,
+            )?;
+            let target = object.get_function(&call.symbol)?;
+            let (_, _, body) = mapped_function(&data, &envelope, &tables, &call.symbol)?;
+            if target.binding != "GLOBAL" || target.size != body.len() || call.symbol == *name {
+                return Err("expected distinct direct callee in this object".into());
+            }
+            let edge = branch::Edge {
+                symbol,
+                object: &original,
+                image: &linked,
+                base,
+                linked: bytes,
+                callee: tables.text_symbols[&call.symbol].0,
+                argument: argument.ok_or_else(bad)?,
+                receiver: reg,
+            };
+            (reg, Some(edge.check(pc, imm, call)?))
+        } else {
+            (decode(code, access.offset).ok_or_else(bad)?, None)
+        };
+        let mut location = json!({"symbol":name,"address":address,"segment":segment,"file_offset":start+off,
             "caller_offset":off,"caller_size":bytes.len(),"object_address":pc,"code":hex::encode(code),
-            "receiver_register":reg,"destination":"eax","llvm_read":ir,
-            "linked_caller_sha256":sha256_bytes(bytes),"object_caller_sha256":symbol.bytes_sha256}));
+            "receiver_register":reg,"llvm_read":ir,
+            "linked_caller_sha256":sha256_bytes(bytes),"object_caller_sha256":symbol.bytes_sha256});
+        if let Some(branch) = decision {
+            location["branch"] = branch;
+        } else {
+            location["destination"] = json!("eax");
+        }
+        locations.push(location);
     }
     if dump != tools("llvm-objdump")?
         || lines != tools("llvm-symbolizer")?

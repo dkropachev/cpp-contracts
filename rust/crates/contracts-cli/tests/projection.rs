@@ -941,3 +941,100 @@ int main() { return 0; }
     fs::write(&image, data).unwrap();
     run(ExitCode::ToolOrIntegrityError);
 }
+
+#[test]
+fn inline_branch_checks_the_boolean_edge_and_call_target() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct view {
+  int pad;
+  bool flag;
+  bool active() const noexcept { return flag; }
+};
+}
+extern "C" __attribute__((noinline)) int selected(demo::view* p) {
+  return p->pad;
+}
+extern "C" int choose(demo::view* p) {
+  if (p->active()) {
+    return selected(p) + 1;
+  }
+  return 0;
+}
+int main() { return 0; }
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("active()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":6,"column":8,"offset":offset},
+        "ownership":"definition","canonical_signature":"bool () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::view::active() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.flag\n//@ throws false\n//@ modifies nothing\nbool contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let rule = json!({"target_id":id,"field":"flag","translation_unit":"include/view.cc",
+        "inline_site":{"line":13,"column":10,"callers":["choose"],
+        "fallthrough_call":{"when":true,"symbol":"selected"}}});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(proof["kind"], "inline-field-branch");
+    assert_eq!(proof["site_outcome"], "conditional");
+    assert_eq!(proof["symbol_outcome"], "unproved");
+    assert_eq!(proof["whole_project_complete"], false);
+    assert_eq!(
+        proof["bridge"]["dual_kernel"]["shown_theorems"],
+        json!([
+            "inline_bridge.load7",
+            "inline_bridge.edge_0_0",
+            "inline_bridge.edge_0_1"
+        ])
+    );
+    assert!(contracts_verify::projection::check_record(&json!({"source":proof})).is_err());
+    let loc = &proof["binding"]["backend"]["linked_image"]["locations"][0];
+    assert!(loc.get("destination").is_none());
+    let edge = &loc["branch"];
+    assert_eq!(edge["calls_for_zero_one"], json!([false, true]));
+    assert_eq!(edge["callee"], "selected");
+    assert_eq!(edge["jump_if_equal"], false);
+    assert_eq!(edge["immediate"], 1);
+    for (key, bad) in [("when", json!(false)), ("symbol", json!("other"))] {
+        let mut altered = rule.clone();
+        altered["inline_site"]["fallthrough_call"][key] = bad;
+        fs::write(&spec, altered.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    let mut altered = rule.clone();
+    altered["inline_site"]["column"] = json!(11);
+    fs::write(&spec, altered.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let data = fs::read(&image).unwrap();
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    let index = |name: &str| {
+        off + (edge[name].as_u64().unwrap() - loc["address"].as_u64().unwrap()) as usize
+    };
+    let jump = index("jump_address");
+    let call = index("call_address");
+    assert_eq!(data[jump], 0x75);
+    assert_eq!(data[call], 0xe8);
+    // Change the immediate, invert the branch, move the skip destination,
+    // or redirect only the relocated call operand.
+    for pos in [jump - 1, jump, jump + 1, call + 1] {
+        let mut changed = data.clone();
+        changed[pos] ^= 1;
+        fs::write(&image, changed).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+}
