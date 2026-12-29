@@ -587,6 +587,49 @@ optimized LLVM load or store, Boolean conversion when applicable, object
 instructions and linked symbol bytes. A mismatch rejects the group. Each element of
 `projections` has its own source proof and conditional symbol result.
 
+#### Checking a Boolean getter after inlining
+
+Use the same `contracts projection` command with an `inline_site` rule.
+Supply the line and column of the call in the translation unit and the
+exact linker names of the callers you want checked. A coroutine can
+produce several callers for one source position.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "translation_unit": "src/feature.cc",
+  "field": "enabled",
+  "inline_site": {"line": 42, "column": 18, "callers": ["inspect"]}
+}
+```
+
+This rule accepts a direct, pure Boolean field getter defined in its class.
+The getter can disappear as a standalone symbol. Clang must emit a byte
+load from a positive field offset in each named caller. The optimized LLVM
+load and the x86-64 instruction must both identify the bound field read
+and the selected call. The instruction must zero-extend to EAX using a
+base register and displacement. The verifier rejects ambiguous matches.
+
+The original object must match a fresh build. The verifier also builds
+with `-gline-tables-only` and rejects differences in caller bytes or
+relocations before using `llvm-symbolizer`. It checks instruction boundaries
+with `llvm-objdump` in the object and image. It compares the entire caller
+outside supported relocation operands, allowing a register-preserving TLS
+load relaxation. The selected instruction must be relocation-free and
+identical in the executable mapping. The report records both tool identities.
+
+Each address theorem instantiates the field slot from the decoded register
+and offset. The caller must reach the instruction with that register pointing
+at the live receiver and the field holding a stable canonical Boolean byte.
+This check assumes the compiler locations and the interpretation of the
+instructions. It leaves control flow, relocation values, dispatch, other
+copies and subsequent uses of the result open.
+
+The result has `kind: inline-field-read`, `site_outcome: conditional` and
+`symbol_outcome: unproved`. Keep these reports separate from the production
+projection plan. The verifier rejects site results as whole-symbol evidence
+in both fresh and restored builds.
+
 #### Checking a Boolean return or a method defined in a header
 
 For a pure method defined inside a class, select a single Boolean literal

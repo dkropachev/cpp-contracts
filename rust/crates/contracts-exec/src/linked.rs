@@ -108,6 +108,56 @@ pub(crate) fn check_owned_executable(
     check_image_type(data, digest, bodies, file_type, owners)
 }
 
+/// Locate one complete, unambiguously mapped function. Callers must
+/// separately validate the bytes for the behavior they claim.
+pub(crate) fn mapped_function<'a>(
+    data: &'a [u8],
+    envelope: &crate::rust_m2::linkage::Elf64Envelope,
+    tables: &crate::rust_m2::linkage::LinkedElfTables,
+    symbol: &str,
+) -> Result<(usize, usize, &'a [u8]), ExecError> {
+    let bad = || mismatch(symbol);
+    let &(address, size) = tables.text_symbols.get(symbol).ok_or_else(bad)?;
+    let end = address.checked_add(size).ok_or_else(bad)?;
+    let relative = address.checked_sub(tables.text_addr).ok_or_else(bad)?;
+    if size == 0
+        || relative
+            .checked_add(size)
+            .is_none_or(|n| n > tables.text_size as u64)
+        || tables.text_relocs.range(address..end).next().is_some()
+    {
+        return Err(bad());
+    }
+    let offset = tables
+        .text_offset
+        .checked_add(relative as usize)
+        .ok_or_else(bad)?;
+    let mut mappings = envelope.segments.iter().filter(|s| {
+        s.p_type == PT_LOAD
+            && s.virtual_address < end
+            && s.virtual_address.saturating_add(s.memory_size) > address
+    });
+    let segment = mappings.next().ok_or_else(bad)?;
+    let delta = address
+        .checked_sub(segment.virtual_address)
+        .ok_or_else(bad)?;
+    if mappings.next().is_some()
+        || segment.flags != (4 | PF_X)
+        || delta
+            .checked_add(size)
+            .is_none_or(|n| n > segment.file_size.min(segment.memory_size))
+        || segment.offset.checked_add(delta) != Some(offset as u64)
+    {
+        return Err(bad());
+    }
+
+    let bytes = data
+        .get(offset..)
+        .and_then(|s| s.get(..size as usize))
+        .ok_or_else(bad)?;
+    Ok((offset, segment.index, bytes))
+}
+
 fn check_image_type(
     data: &[u8],
     digest: &str,
@@ -132,39 +182,13 @@ fn check_image_type(
         let bad = || mismatch(&body.symbol);
         let &(address, size) = tables.text_symbols.get(&body.symbol).ok_or_else(bad)?;
         let code = body.relocated(address, &tables.text_symbols, &members)?;
-        let end = address.checked_add(size).ok_or_else(bad)?;
-        let relative = address.checked_sub(tables.text_addr).ok_or_else(bad)?;
-        if size == 0
-            || size != code.len() as u64
-            || relative + size > tables.text_size as u64
-            || tables.text_relocs.range(address..end).next().is_some()
-        {
-            return Err(bad());
-        }
-        let offset = tables
-            .text_offset
-            .checked_add(relative as usize)
-            .ok_or_else(bad)?;
-        let mut mappings = envelope.segments.iter().filter(|s| {
-            s.p_type == PT_LOAD
-                && s.virtual_address < end
-                && s.virtual_address.saturating_add(s.memory_size) > address
-        });
-        let segment = mappings.next().ok_or_else(bad)?;
-        let delta = address
-            .checked_sub(segment.virtual_address)
-            .ok_or_else(bad)?;
-        if mappings.next().is_some()
-            || segment.flags != (4 | PF_X)
-            || delta + size > segment.file_size.min(segment.memory_size)
-            || segment.offset.checked_add(delta) != Some(offset as u64)
-            || data.get(offset..).and_then(|s| s.get(..code.len())) != Some(code.as_slice())
-        {
+        let (offset, segment, bytes) = mapped_function(data, &envelope, &tables, &body.symbol)?;
+        if code != bytes {
             return Err(bad());
         }
         let mut location = json!({
             "symbol":body.symbol,"address":address,"file_offset":offset,"size":size,
-            "segment":segment.index,"calls":body.calls,
+            "segment":segment,"calls":body.calls,
         });
         if let Some(file) = owners.get(body.symbol.as_str()) {
             location["local_file"] = json!(file);
