@@ -81,6 +81,7 @@ pub struct SeastarFullVerificationReport {
     pub deleted_declaration_reports: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
+    pub source_tu_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
@@ -568,7 +569,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 7,
+        schema_version: 8,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -588,6 +589,7 @@ pub fn run_seastar_full_verification(
         domain_controls: verified_domains,
         gate_method_reports: scoped.gate_method_reports,
         member_reports: scoped.member_reports,
+        source_tu_reports: scoped.source_tu_reports,
         decision_reports: scoped.decision_reports,
         deleted_overload_checks: scoped.deleted_overload_checks,
         deleted_declaration_reports: scoped.deleted_declaration_reports,

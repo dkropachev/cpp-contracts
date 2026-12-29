@@ -17,6 +17,7 @@ pub(crate) struct Scoped {
     pub deleted_overload_checks: BTreeMap<String, Value>,
     pub deleted_declaration_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
+    pub source_tu_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
 }
 
@@ -73,6 +74,12 @@ impl Scoped {
                 self.decision_reports.get(profile),
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
+            crate::sources::replay(
+                root,
+                &batch,
+                self.source_tu_reports.get(profile).ok_or_else(missing)?,
+            )
+            .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
         }
         Ok(())
     }
@@ -111,6 +118,13 @@ impl Scoped {
                 crate::members::verify(root, sidecars, profile, &mut entries, builds)?,
             );
         }
+        let mut source_tu_reports = BTreeMap::new();
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            source_tu_reports.insert(
+                profile.to_owned(),
+                crate::sources::verify(root, sidecars, profile, &mut entries, builds)?,
+            );
+        }
         let mut decision_reports = BTreeMap::new();
         if root
             .join("contracts/decisions.json")
@@ -128,6 +142,7 @@ impl Scoped {
             deleted_overload_checks,
             deleted_declaration_reports,
             member_reports,
+            source_tu_reports,
             decision_reports,
         })
     }

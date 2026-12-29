@@ -25,6 +25,7 @@ mod obligations;
 pub mod pilot;
 mod probes;
 mod scoped;
+mod sources;
 mod subsystems;
 pub use subsystems::{CoverageBySubsystem, SubsystemCoverage};
 pub mod suite;
