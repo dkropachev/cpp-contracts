@@ -1,20 +1,17 @@
 //! Pointer selection between two immutable, nul-terminated strings.
 //! Check contents in the producing object and the final mapped image.
 //! Pointer identities and subsequent uses are outside the claim.
+#[cfg(test)]
+use super::super::pointer::string_at;
+use super::super::pointer::{literal, LiteralMap};
 use super::{bad, branch::Instructions, ElfFunctionSymbol, Read, Result, Site};
 use crate::{
     rust_m2::linkage::Elf64Envelope,
-    target_x86_64::elf_obj::{
-        ElfObjectArtifact, ET_EXEC, PT_LOAD, SHF_ALLOC, SHT_PROGBITS, SHT_SYMTAB,
-    },
+    target_x86_64::elf_obj::{ElfObjectArtifact, ET_EXEC},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-
-const SHF_MERGE: u64 = 0x10;
-const SHF_STRINGS: u64 = 0x20;
-const PF_R: u32 = 4;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -23,39 +20,6 @@ pub struct Strings {
     pub when_false: String,
     // A member expression can start before the method name in p->get().
     pub expression_column: u64,
-}
-
-fn literal(ir: &str, global: &str, text: &str) -> Result<()> {
-    if text.contains('\0')
-        || text.len() > 4096
-        || !global.starts_with('@')
-        || !global[1..]
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_'))
-    {
-        return Err("unsupported literal or symbol".into());
-    }
-    let mut init = String::new();
-    for b in text.bytes() {
-        if (32..=126).contains(&b) && !matches!(b, b'"' | b'\\') {
-            init.push(char::from(b));
-        } else {
-            init.push_str(&format!("\\{b:02X}"));
-        }
-    }
-    let value = if text.is_empty() {
-        "zeroinitializer".to_string()
-    } else {
-        format!("c\"{init}\\00\"")
-    };
-    let expected = format!(
-        "{global} = private unnamed_addr constant [{} x i8] {value}, align 1",
-        text.len() + 1
-    );
-    if ir.lines().filter(|l| *l == expected).count() != 1 {
-        return Err("selected LLVM string differs from rule".into());
-    }
-    Ok(())
 }
 
 pub(super) fn llvm(
@@ -116,12 +80,6 @@ fn cmov(code: &[u8]) -> Option<(u8, u8, bool)> {
     (mode & 0xc0 == 0xc0 && dst != src && dst != 4 && src != 4).then_some((dst, src, *op == 0x44))
 }
 
-fn string_at(data: &[u8], offset: usize, text: &str) -> bool {
-    data.get(offset..)
-        .and_then(|s| s.strip_prefix(text.as_bytes()))
-        .is_some_and(|tail| tail.first() == Some(&0))
-}
-
 pub(super) struct Context<'a> {
     pub symbol: &'a ElfFunctionSymbol,
     pub object: &'a ElfObjectArtifact,
@@ -164,74 +122,18 @@ impl Context<'_> {
             return Err("unsupported literal pointer move".into());
         }
         let patch = self.offset(pc)? + src.len() - 4;
-        let r = self
-            .symbol
-            .relocations
-            .iter()
-            .find(|r| r.offset_in_function == patch)
-            .ok_or("missing literal relocation")?;
-        if r.r_type != 10
-            || r.patch_width != 4
-            || r.is_undefined
-            || r.symbol_type != "SECTION"
-            || r.symbol_bind != "LOCAL"
-            || r.symbol_section.as_ref() != Some(&r.symbol_name)
-        {
-            return Err("expected R_X86_64_32 against a local string section".into());
-        }
-        let mut sections = self
-            .object
-            .sections
-            .iter()
-            .filter(|s| s.name == r.symbol_name);
-        let section = sections.next().ok_or("missing string section")?;
-        // The object parser already checked the relocation's symbol index.
-        // Use the addend alone only for a zero-valued section symbol.
-        let symbols = self
-            .object
-            .sections
-            .iter()
-            .find(|s| s.sh_type == SHT_SYMTAB)
-            .ok_or("missing symbol table")?;
-        let value = symbols.sh_offset + r.symbol_index * 24 + 8;
-        if self.raw.get(value..value + 8) != Some(&[0; 8]) {
-            return Err("nonzero base on literal section relocation".into());
-        }
-        let off = usize::try_from(r.addend)?;
-        if sections.next().is_some()
-            || section.sh_type != SHT_PROGBITS
-            || section.sh_flags != (SHF_ALLOC | SHF_MERGE | SHF_STRINGS)
-            || section.sh_entsize != 1
-            || !string_at(
-                &self.raw[section.sh_offset..section.sh_offset + section.sh_size],
-                off,
-                text,
-            )
-        {
-            return Err("object relocation does not name the expected string".into());
-        }
-        let address = u64::from(address);
-        let end = address + text.len() as u64 + 1;
-        let mut mappings = self.envelope.segments.iter().filter(|s| {
-            s.p_type == PT_LOAD
-                && s.virtual_address < end
-                && s.virtual_address.saturating_add(s.memory_size) > address
-        });
-        let seg = mappings.next().ok_or("unmapped literal pointer")?;
-        let delta = address.checked_sub(seg.virtual_address).ok_or_else(bad)?;
-        let file_offset = usize::try_from(seg.offset.checked_add(delta).ok_or_else(bad)?)?;
-        if mappings.next().is_some()
-            || seg.flags != PF_R
-            || end - seg.virtual_address > seg.file_size.min(seg.memory_size)
-            || !string_at(self.image, file_offset, text)
-        {
-            return Err("linked literal does not match a unique read-only mapping".into());
-        }
-        Ok(
-            json!({"text":text,"address":address,"file_offset":file_offset,"segment":seg.index,
-            "register":reg,"move_code":hex::encode(dst),"move_address":self.base+self.offset(pc)? as u64,
-            "section":section.name,"addend":off}),
-        )
+        let map = LiteralMap {
+            symbol: self.symbol,
+            object: self.object,
+            raw: self.raw,
+            image: self.image,
+            envelope: self.envelope,
+        };
+        let mut result = map.check(patch, address, text)?;
+        result["register"] = json!(reg);
+        result["move_code"] = json!(hex::encode(dst));
+        result["move_address"] = json!(self.base + self.offset(pc)? as u64);
+        Ok(result)
     }
 
     pub fn check(&self, pc: u64, receiver: u8, immediate: u8, rule: &Strings) -> Result<Value> {
