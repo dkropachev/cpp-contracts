@@ -161,7 +161,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                 }
             }
         }
-        Commands::Decisions { profile, define } | Commands::Callbacks {profile,define} => {
+        Commands::Decisions { profile, define, .. } | Commands::Callbacks { profile, define } => {
             match decisions::run(cli, profile, define, out) {
                 Ok(true) => ExitCode::Pass,
                 Ok(false) => ExitCode::GateFailed,

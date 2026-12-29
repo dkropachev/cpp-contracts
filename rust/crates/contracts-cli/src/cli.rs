@@ -122,6 +122,9 @@ pub enum Commands {
 
     /// Check a project's finite C++ decisions with a standalone header probe.
     Decisions {
+        /// Check an optimized two-byte record predicate in LLVM, x86-64 and a linked PIE.
+        #[arg(long)]
+        check_lowering: bool,
         #[arg(long)]
         profile: String,
         /// Define a preprocessor macro for this probe. May be repeated.

@@ -3,6 +3,10 @@
 use super::{bad, check, Rule};
 use crate::VerifyError;
 use contracts_antt::{AnTTRunner, DualKernelVerdict};
+use contracts_exec::{
+    bitfield::{compile_decision, Decision},
+    llvm_ir::CompilerIdentity,
+};
 use contracts_frontend_cpp::probe::{dependencies, snapshot};
 use contracts_schema::{
     canonical_json_sha256, read_regular_to_string, sha256_file, strict_contained_path,
@@ -20,7 +24,11 @@ pub struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    pub fn verify_file(&self, command: impl Fn() -> Command) -> Result<Value, VerifyError> {
+    pub fn verify_file(
+        &self,
+        command: impl Fn() -> Command,
+        lowering: Option<&CompilerIdentity>,
+    ) -> Result<Value, VerifyError> {
         let spec = strict_contained_path(self.root, "contracts/decisions.json")?;
         let text = read_regular_to_string(&spec)?;
         let rules: Vec<Rule> = serde_json::from_str(&text)?;
@@ -50,7 +58,7 @@ impl Probe<'_> {
             if targets.next().is_some() || reports.contains_key(&rule.target_id) {
                 return Err(bad("ambiguous or duplicate decision target"));
             }
-            let report = self.run(&command, sc, t, rule)?;
+            let report = self.run(&command, sc, t, rule, lowering)?;
             reports.insert(t.bind.id.clone(), report);
         }
         if read_regular_to_string(&spec)? != text {
@@ -67,16 +75,32 @@ impl Probe<'_> {
         sidecar: &SidecarFile,
         t: &TargetBlock,
         rule: Rule,
+        lowering: Option<&CompilerIdentity>,
     ) -> Result<Value, VerifyError> {
         let (scope, _) = t
             .qualified_name
             .rsplit_once("::")
             .and_then(|(owner, _)| owner.rsplit_once("::"))
             .ok_or_else(|| bad("missing namespace"))?;
-        self.inspect(command,sidecar,t,scope, |header,ast,mut binding|{
+        self.inspect(command, sidecar, t, scope, |header, ast, binding| {
+            self.prove(header, ast, binding, t, rule, lowering)
+        })
+    }
+
+    fn prove(
+        &self,
+        header: &Path,
+        ast: &str,
+        mut binding: Value,
+        t: &TargetBlock,
+        rule: Rule,
+        lowering: Option<&CompilerIdentity>,
+    ) -> Result<Value, VerifyError> {
         let proof = check(rule, t, header, ast)?;
-        binding["premises"]=json!(["The selected Clang definition and field layout apply to this call.",
-                        "The receiver is live with initialized storage and no interfering writes."]);
+        binding["premises"] = json!([
+            "The selected Clang definition and field layout apply to this call.",
+            "The receiver is live with initialized storage and no interfering writes."
+        ]);
         let mut report = json!({"binding":binding,"check":proof,"status":"violated","executable_outcome":"unproved"});
         if proof.counterexamples.is_empty() {
             let project = proof.project(&binding)?;
@@ -94,10 +118,37 @@ impl Probe<'_> {
                 )));
             }
             report["antt_receipt"] = json!(receipt);
+            if let Some(compiler) = lowering {
+                if json!(compiler) != *self.compiler {
+                    return Err(bad("different lowering compiler"));
+                }
+                let name = header
+                    .strip_prefix(self.include)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or_else(|| bad("invalid decision header"))?;
+                let dir = tempfile::tempdir()?;
+                let policy = Decision {
+                    field: &proof.rule.field,
+                    width: proof.rule.bits.into(),
+                    accepted: &proof.rule.accepted,
+                };
+                let mut compiled = compile_decision(
+                    dir.path(),
+                    compiler,
+                    self.flags,
+                    self.include,
+                    name,
+                    &t.qualified_name,
+                    policy,
+                )
+                .map_err(|e| bad(&e.to_string()))?;
+                compiled["source_receipt_sha256"] = json!(canonical_json_sha256(&receipt)?);
+                report["linked_probe"] = compiled;
+            }
             report["status"] = json!("conditional");
         }
         Ok(report)
-        })
     }
 
     pub(crate) fn inspect(

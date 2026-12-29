@@ -19,7 +19,7 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         flags: &flags,
         profile,
     };
-    let result = probe.verify_file(|| compiler_command(&compiler))?;
+    let result = probe.verify_file(|| compiler_command(&compiler), None)?;
     for report in result["checks"]
         .as_object()
         .ok_or_else(|| fail("missing checks"))?
