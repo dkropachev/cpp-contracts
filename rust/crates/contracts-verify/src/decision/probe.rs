@@ -68,6 +68,46 @@ impl Probe<'_> {
         t: &TargetBlock,
         rule: Rule,
     ) -> Result<Value, VerifyError> {
+        let (scope, _) = t
+            .qualified_name
+            .rsplit_once("::")
+            .and_then(|(owner, _)| owner.rsplit_once("::"))
+            .ok_or_else(|| bad("missing namespace"))?;
+        self.inspect(command,sidecar,t,scope, |header,ast,mut binding|{
+        let proof = check(rule, t, header, ast)?;
+        binding["premises"]=json!(["The selected Clang definition and field layout apply to this call.",
+                        "The receiver is live with initialized storage and no interfering writes."]);
+        let mut report = json!({"binding":binding,"check":proof,"status":"violated","executable_outcome":"unproved"});
+        if proof.counterexamples.is_empty() {
+            let project = proof.project(&binding)?;
+            let receipt = AnTTRunner::discover()?.verify_project(&project)?;
+            receipt.verify_integrity()?;
+            if receipt.verdict != DualKernelVerdict::Passed
+                || receipt.allow_axioms_used
+                || receipt.allow_holes_used
+                || receipt.dual_kernel.shown_theorems != project.shown_theorems
+                || receipt.dual_kernel.axioms_none_count != proof.cases * 4
+            {
+                return Err(bad(&format!(
+                    "kernel rejected finite proof: {:?}",
+                    receipt.elaboration
+                )));
+            }
+            report["antt_receipt"] = json!(receipt);
+            report["status"] = json!("conditional");
+        }
+        Ok(report)
+        })
+    }
+
+    pub(crate) fn inspect(
+        &self,
+        command: impl Fn() -> Command,
+        sidecar: &SidecarFile,
+        t: &TargetBlock,
+        scope: &str,
+        check: impl FnOnce(&Path, &str, Value) -> Result<Value, VerifyError>,
+    ) -> Result<Value, VerifyError> {
         if sidecar.source_relpath != t.bind.owner.file
             || !t.effective_profiles.iter().any(|p| p == self.profile)
         {
@@ -87,11 +127,6 @@ impl Probe<'_> {
         {
             return Err(bad("unsupported include spelling"));
         }
-        let (scope, _) = t
-            .qualified_name
-            .rsplit_once("::")
-            .and_then(|(owner, _)| owner.rsplit_once("::"))
-            .ok_or_else(|| bad("missing namespace"))?;
         if scope.is_empty() {
             return Err(bad("empty namespace"));
         }
@@ -123,31 +158,11 @@ impl Probe<'_> {
             return Err(bad("unexpected compiler dependencies"));
         }
         let ast = std::str::from_utf8(&output.stdout).map_err(|_| bad("malformed Clang output"))?;
-        let proof = check(rule, t, &header, ast)?;
         let binding = json!({"profile":self.profile,"target_id":t.bind.id,"name":t.qualified_name,
             "owner":t.bind.owner,"block_sha256":t.block_sha256,"sidecar_sha256":sidecar.sha256,
-            "source_sha256":digest,"compiler":self.compiler,"flags":self.flags,"probe":source,"probe_inputs":before,
-            "premises":["The selected Clang definition and field layout apply to this call.",
-                        "The receiver is live with initialized storage and no interfering writes."]});
-        let mut report = json!({"binding":binding,"check":proof,"status":"violated","executable_outcome":"unproved"});
-        if proof.counterexamples.is_empty() {
-            let project = proof.project(&binding)?;
-            let receipt = AnTTRunner::discover()?.verify_project(&project)?;
-            receipt.verify_integrity()?;
-            if receipt.verdict != DualKernelVerdict::Passed
-                || receipt.allow_axioms_used
-                || receipt.allow_holes_used
-                || receipt.dual_kernel.shown_theorems != project.shown_theorems
-                || receipt.dual_kernel.axioms_none_count != proof.cases * 4
-            {
-                return Err(bad(&format!(
-                    "kernel rejected finite proof: {:?}",
-                    receipt.elaboration
-                )));
-            }
-            report["antt_receipt"] = json!(receipt);
-            report["status"] = json!("conditional");
-        }
+            "source_sha256":digest,"compiler":self.compiler,"flags":self.flags,"probe":source,"probe_inputs":before});
+
+        let report = check(&header, ast, binding)?;
         if sha256_file(&input)? != sidecar.sha256
             || sha256_file(&header)? != digest
             || before != snapshot(self.root, &mut new_command(), &source)?
