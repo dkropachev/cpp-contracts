@@ -280,18 +280,17 @@ mod tests {
             assert_eq!(entry["profile"], prof);
             assert_eq!(entry["executable_outcome"], "unproved");
             assert_eq!(entry["whole_project_complete"], false);
+            assert_eq!(entry["status"], "conditional");
+            let batch = &entry["batch"];
+            assert_eq!(batch["projections"].as_array().unwrap().len(), 7);
+            let locations = batch["linked_image"]["locations"].as_array().unwrap();
             if prof.ends_with("-debug") {
-                assert_eq!(entry["status"], "unsupported");
+                assert_eq!(locations.len(), 14);
+                assert_eq!(batch["sanitizers"]["shadow_reads"], 2);
+                assert_eq!(batch["sanitizers"]["shadow_values"], 256);
             } else {
-                assert_eq!(entry["status"], "conditional");
-                assert_eq!(entry["batch"]["projections"].as_array().unwrap().len(), 7);
-                assert_eq!(
-                    entry["batch"]["linked_image"]["locations"]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    7
-                );
+                assert_eq!(locations.len(), 7);
+                assert!(batch.get("sanitizers").is_none());
             }
         }
         assert!(matrix.matrix_report.clean_equals_incremental);
