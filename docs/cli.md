@@ -621,6 +621,15 @@ For virtual functions this check covers entry to the named implementation.
 The caller still needs to establish which override runs. Adjustment thunks,
 devirtualized calls and copies inlined into callers require separate checks.
 
+A scalar read can also select an in-class implementation in an anonymous
+namespace. Its definition must be in the producing translation unit.
+The verifier matches the complete local method name and checks internal
+LLVM linkage. It requires a local function in both the object and linked
+image, with a unique matching file marker in the linked symbol table.
+Duplicate local names, missing file markers and duplicate file basenames
+leave the implementation unproved. The result relies on the file marker
+accurately identifying the translation unit.
+
 #### Checking a reference to a direct field
 
 For a method such as `const info& selected() const { return second; }`,

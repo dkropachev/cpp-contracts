@@ -1,7 +1,7 @@
 //! Check a closed set of reviewed object functions against a file-backed
 //! executable mapping in a PIE. The only permitted patches are direct calls
 //! to another checked member. Loading and external entry remain premises.
-use crate::rust_m2::{inspect_elf64_envelope, parse_linked_elf_tables};
+use crate::rust_m2::{inspect_elf64_envelope, linkage::parse_linked_with_owners};
 use crate::target_x86_64::elf_obj::{ElfObjectArtifact, ET_DYN, PF_X, PT_LOAD};
 use crate::ExecError;
 use serde::{Deserialize, Serialize};
@@ -86,20 +86,35 @@ impl Body {
 }
 
 pub fn check_pie(data: &[u8], digest: &str, bodies: &[Body]) -> Result<Value, ExecError> {
-    check_image_type(data, digest, bodies, ET_DYN)
+    check_image_type(data, digest, bodies, ET_DYN, &BTreeMap::new())
 }
 
 /// Production C++ targets may be linked as fixed-address executables.
 /// Keep the stricter PIE requirement for callers that request it.
 pub fn check_executable(data: &[u8], digest: &str, bodies: &[Body]) -> Result<Value, ExecError> {
+    check_owned_executable(data, digest, bodies, &BTreeMap::new())
+}
+
+pub(crate) fn check_owned_executable(
+    data: &[u8],
+    digest: &str,
+    bodies: &[Body],
+    owners: &BTreeMap<&str, &str>,
+) -> Result<Value, ExecError> {
     let file_type = inspect_elf64_envelope(data)?.file_type;
     if !matches!(file_type, ET_DYN | crate::target_x86_64::elf_obj::ET_EXEC) {
         return Err(ExecError::Linkage("expected executable or PIE".into()));
     }
-    check_image_type(data, digest, bodies, file_type)
+    check_image_type(data, digest, bodies, file_type, owners)
 }
 
-fn check_image_type(data: &[u8], digest: &str, bodies: &[Body], file_type: u16) -> Result<Value, ExecError> {
+fn check_image_type(
+    data: &[u8],
+    digest: &str,
+    bodies: &[Body],
+    file_type: u16,
+    owners: &BTreeMap<&str, &str>,
+) -> Result<Value, ExecError> {
     let envelope = inspect_elf64_envelope(data)?;
     let members: BTreeSet<_> = bodies.iter().map(|b| b.symbol.as_str()).collect();
     if bodies.is_empty()
@@ -111,7 +126,7 @@ fn check_image_type(data: &[u8], digest: &str, bodies: &[Body], file_type: u16) 
             "missing or duplicate functions or changed PIE".into(),
         ));
     }
-    let tables = parse_linked_elf_tables(data)?;
+    let tables = parse_linked_with_owners(data, owners)?;
     let mut locations = Vec::new();
     for body in bodies {
         let bad = || mismatch(&body.symbol);
@@ -147,10 +162,14 @@ fn check_image_type(data: &[u8], digest: &str, bodies: &[Body], file_type: u16) 
         {
             return Err(bad());
         }
-        locations.push(
-            json!({"symbol":body.symbol,"address":address,"file_offset":offset,"size":size,
-            "segment":segment.index,"calls":body.calls}),
-        );
+        let mut location = json!({
+            "symbol":body.symbol,"address":address,"file_offset":offset,"size":size,
+            "segment":segment.index,"calls":body.calls,
+        });
+        if let Some(file) = owners.get(body.symbol.as_str()) {
+            location["local_file"] = json!(file);
+        }
+        locations.push(location);
     }
     Ok(json!({"sha256":digest,"locations":locations}))
 }

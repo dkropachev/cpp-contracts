@@ -779,3 +779,83 @@ int main(){return 0;}
     let zero = build(root)(ExitCode::Pass);
     assert_eq!(zero["binding"]["backend"]["body"]["code"], "4889f8c3");
 }
+
+#[test]
+fn anonymous_getter_requires_one_local_symbol_from_the_producing_file() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct api { virtual std::size_t count() const noexcept = 0; };
+namespace {
+struct view : api {
+ const std::size_t n = 1;
+ std::size_t count() const noexcept override { return n; }
+};
+}
+api* make() { static view item; return &item; }
+}
+int main(){return 0;}
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.rfind("count()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":7,
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned long () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar = format!("//@ target demo::(anonymous)::view::count() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.n\n//@ throws false\n//@ modifies nothing\nsize_t contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let rule = json!({"methods":[{"target_id":id,"field":"n"}]});
+    fs::write(root.join("spec.json"), rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    let backend = &proof["projections"][0]["binding"]["backend"];
+    assert_eq!(backend["projection"]["local_file"], "view.cc");
+    assert_eq!(
+        backend["linked_image"]["locations"][0]["local_file"],
+        "view.cc"
+    );
+    assert_eq!(backend["access"]["offset"], 8);
+    fs::write(
+        &src,
+        sidecar.replace("demo::(anonymous)", "other::(anonymous)"),
+    )
+    .unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&src, &sidecar).unwrap();
+
+    // Link the same method bytes from another file, then retain both copies.
+    // Neither image should be credited to the selected source definition.
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    for both in [false, true] {
+        let other = if both {
+            body.replace("make()", "second()")
+                .replace("int main(){return 0;}", "")
+        } else {
+            body.to_owned()
+        };
+        fs::write(root.join("other.cc"), other).unwrap();
+        let mut cmd = std::process::Command::new(&compiler);
+        cmd.current_dir(root).args([
+            "-std=gnu++23",
+            "-O2",
+            "-fvisibility=hidden",
+            "-no-pie",
+            "other.cc",
+        ]);
+        if both {
+            cmd.arg("view.o");
+        }
+        assert!(cmd.args(["-o", "app"]).status().unwrap().success());
+        run(ExitCode::ToolOrIntegrityError);
+    }
+}

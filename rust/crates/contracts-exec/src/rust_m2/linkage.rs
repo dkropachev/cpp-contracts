@@ -626,6 +626,15 @@ pub struct LinkedElfTables {
 
 /// Extract `.text` symbols, `.rela.text`, `.rela.dyn` relative slots, and `.plt` stubs from a linked ELF64 image.
 pub fn parse_linked_elf_tables(data: &[u8]) -> Result<LinkedElfTables, ExecError> {
+    parse_linked_with_owners(data, &BTreeMap::new())
+}
+
+/// Internal linkage has no process-wide name uniqueness. Require the
+/// selected STB_LOCAL function to follow the matching STT_FILE marker.
+pub(crate) fn parse_linked_with_owners(
+    data: &[u8],
+    owners: &BTreeMap<&str, &str>,
+) -> Result<LinkedElfTables, ExecError> {
     if data.len() < 64 || &data[..4] != ELF_MAGIC {
         return Err(ExecError::Linkage("not an ELF64 binary".to_string()));
     }
@@ -705,18 +714,56 @@ pub fn parse_linked_elf_tables(data: &[u8]) -> Result<LinkedElfTables, ExecError
 
     let mut syms = Vec::new();
     let mut text_symbols = BTreeMap::new();
+    const STT_FILE: u8 = 4;
+    const SHN_ABS: u16 = 0xfff1;
+    const STT_FUNC: u8 = 2;
+    let mut ambiguous = BTreeSet::new();
+    let mut file = String::new();
+    let mut files = BTreeMap::new();
+    let mut matched = BTreeSet::new();
+    if !sym_hdr.sh_size.is_multiple_of(24) {
+        return Err(ExecError::Linkage("partial symbol table entry".into()));
+    }
     for off in (sym_hdr.sh_offset..sym_hdr.sh_offset + sym_hdr.sh_size).step_by(24) {
         let n_off = rd_u32(data, off)? as usize;
         let shndx = rd_u16(data, off + 6)?;
         let value = rd_u64(data, off + 8)?;
         let size = rd_u64(data, off + 16)?;
         let name = rd_cstr(strtab, n_off)?;
-        if shndx as usize == text_idx && !name.is_empty() {
-            text_symbols.insert(name.clone(), (value, size));
+        let info = data[off + 4];
+        if !owners.is_empty() && info & 15 == STT_FILE {
+            file.clear();
+            if info == STT_FILE && shndx == SHN_ABS {
+                file.clone_from(&name);
+                *files.entry(name.clone()).or_insert(0usize) += 1;
+            }
+        }
+        if let Some(&expected) = owners.get(name.as_str()) {
+            // A zero high nibble in st_info denotes STB_LOCAL.
+            if info != STT_FUNC
+                || shndx as usize != text_idx
+                || file != expected
+                || !matched.insert(name.clone())
+            {
+                return Err(ExecError::Linkage(format!("wrong or ambiguous file for local function {name}")));
+            }
+        }
+        if shndx as usize == text_idx && !name.is_empty()
+            && text_symbols.insert(name.clone(), (value, size)).is_some()
+        {
+            ambiguous.insert(name.clone());
         }
         syms.push((name, shndx, value, size));
     }
 
+    if matched.len() != owners.len() || owners.values().any(|f| files.get(*f) != Some(&1)) {
+        return Err(ExecError::Linkage("missing or ambiguous local function owner".into()));
+    }
+    // Other input files may legitimately reuse local names. A checked
+    // function or relocation must never silently pick the last occurrence.
+    for name in ambiguous {
+        text_symbols.remove(&name);
+    }
     let mut text_relocs = BTreeMap::new();
     if let Some(&rela_idx) = by_name.get(".rela.text") {
         let rel_hdr = hdrs[rela_idx];

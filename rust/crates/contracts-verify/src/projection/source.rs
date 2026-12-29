@@ -432,6 +432,11 @@ fn method_symbol(t: &TargetBlock, definition: &Value) -> Option<String> {
     }
     .to_owned();
     for name in t.qualified_name.split("::") {
+        let name = if name == "(anonymous)" {
+            "_GLOBAL__N_1"
+        } else {
+            name
+        };
         if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
             return None;
         }
@@ -588,6 +593,16 @@ pub(super) fn scalar(
         decl,
         inline,
     } = resolve(t, path, roots)?;
+    let local_file = if receiver.split("::").any(|s| s == "(anonymous)") {
+        if !inline || write {
+            return None;
+        }
+        method_symbol(t, definition)?;
+        Some(path.file_name()?.to_str()?.to_owned())
+    } else {
+        None
+    };
+    let receiver = receiver.replace("(anonymous)::", "(anonymous namespace)::");
     let field = unique(
         children(record)
             .iter()
@@ -643,7 +658,8 @@ pub(super) fn scalar(
     }
     Some(contracts_exec::scalar_projection::Field {
         symbol: symbol.into(),
-        receiver: receiver.into(),
+        receiver,
+        local_file,
         name: spec.field.clone(),
         spelling: spelling.into(),
         boolean,
