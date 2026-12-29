@@ -35,7 +35,11 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
     let align = record["record_align"]
         .as_u64()
         .ok_or("missing receiver alignment")?;
-    let body = json!(a.body(&f.symbol)?);
+    let guarded = super::receiver::guarded(binding)?;
+    if guarded && !spec.union_address {
+        return Err("unsupported guarded reference".into());
+    }
+    let body = &backend["body"];
     let name = binding["name"].as_str().ok_or("missing function name")?;
     let owner_matches = match (&spec.parameter, &f.parameter) {
         (None, None) if spec.function_local => {
@@ -86,7 +90,7 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
             .checked_add(a.size as u64)
             .is_none_or(|end| end > span)
         || span > record["size"].as_u64().ok_or("missing receiver extent")?
-        || backend["body"] != body
+        || (!guarded && *body != json!(a.body(&f.symbol)?))
         || locations.len() != 1
         || locations[0]["symbol"] != f.symbol
         || locations[0]["size"] != body["code"].as_str().ok_or("missing instructions")?.len() / 2
@@ -98,7 +102,7 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
 
 pub(super) fn project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let displacement = offset(if bridge { &input["binding"] } else { input })?;
-    let (module, name, code) = if bridge {
+    let (module, name, mut code) = if bridge {
         (
             "reference_bridge",
             "address",
@@ -127,7 +131,10 @@ field args frame = refl
         )
     };
     let mut p = AnTTProjectInput::new(module);
-    p.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
     p.show_theorem(format!("{module}.{name}"));
+    if bridge {
+        super::receiver::bridge(&input["binding"], &mut p, &mut code, module);
+    }
+    p.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
     Ok(p)
 }

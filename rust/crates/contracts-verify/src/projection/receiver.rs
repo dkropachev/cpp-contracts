@@ -16,9 +16,14 @@ pub(super) fn guarded(binding: &Value) -> Result<bool> {
         return Err("missing or unexpected receiver guard".into());
     }
     if debug {
+        let premise = if binding["specification"]["union_address"] == true {
+            receiver::STORAGE_PREMISE
+        } else {
+            receiver::PREMISE
+        };
         if !binding["premises"]
             .as_array()
-            .is_some_and(|p| p.iter().any(|s| s == receiver::PREMISE))
+            .is_some_and(|p| p.iter().any(|s| s == premise))
         {
             return Err("missing receiver premise".into());
         }
