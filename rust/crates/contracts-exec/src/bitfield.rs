@@ -1,7 +1,9 @@
 //! Exhaustive return-bit correspondence for a two-byte little-endian
 //! record. Only the complete, side-effect-free instruction forms below are
 //! admitted. The caller supplies a fresh Clang record layout and IR module.
+mod methods;
 mod sanitized;
+pub use methods::compile_frame_header_methods;
 use crate::{
     linked::{check_pie, Body},
     target_x86_64::parse_elf64_object,
