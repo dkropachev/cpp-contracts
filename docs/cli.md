@@ -376,6 +376,23 @@ still unproved. Without an independent incremental
 matrix, `clean_equals_incremental` is false and the incremental digest is
 empty. The generic `exec matrix` command without a spec uses sample inputs.
 
+#### Automatic member equations
+
+Each profile in `member_reports` records one batched header probe, its
+dependency digest, the selected Clang definitions, and a dual-kernel
+receipt. The generic extractor handles direct scalar reads, Boolean
+negation, same-width unsigned arithmetic, scalar constructor initializers
+and simple destructor calls. It requires an unambiguous source location
+and a matching sidecar equation. Unknown expressions produce no evidence.
+
+The proof covers the selected equation in this include context. For
+destructors it checks when the cleanup call occurs. The report names the
+callee and assumes it releases the resource. Fields must be live and
+initialized for reads. Constructor writes require distinct fields with
+enough storage. Unsigned arithmetic wraps at its declared width. The
+`member-equation` counter records these partial results separately from
+full-contract cache hits and executable preservation.
+
 #### Source coverage by subsystem
 
 Source report schema 4 groups the full verdicts in `subsystem_coverage`

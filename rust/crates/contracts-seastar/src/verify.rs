@@ -76,6 +76,7 @@ pub struct SeastarFullVerificationReport {
     pub domain_controls: Vec<VerifiedDomainReceiptSummary>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
+    pub member_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
     pub clean_cache_misses: u64,
@@ -457,6 +458,13 @@ pub fn run_seastar_full_verification(
             &deleted_overload_checks[profile],
         )?);
     }
+    let mut member_reports = BTreeMap::new();
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        member_reports.insert(
+            profile.to_owned(),
+            crate::members::verify(&root, &sidecars, profile, &mut entries)?,
+        );
+    }
     let catalog = contracts_incremental::obligations::Catalog::new(entries)?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
@@ -556,6 +564,7 @@ pub fn run_seastar_full_verification(
         core_suite_report,
         domain_controls: verified_domains,
         gate_method_reports,
+        member_reports,
         deleted_overload_checks,
         clean_bundle_dir,
         incremental_bundle_dir,
