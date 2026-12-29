@@ -72,6 +72,7 @@ pub fn restore(
             super::Selection::Nullable(_)
             | super::Selection::Pointer(_)
             | super::Selection::Constant(_)
+            | super::Selection::Arguments(_)
             | super::Selection::Empty(_)
             | super::Selection::Reference(_)
             | super::Selection::Pair(_) => 1,

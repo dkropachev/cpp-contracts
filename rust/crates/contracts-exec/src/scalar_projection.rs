@@ -1,6 +1,7 @@
 //! Exact x86-64 SysV leaf projections. A single compilation can supply many
 //! methods. Each is empty, returns a Boolean literal or accesses one field at its
 //! Clang layout offset, with no other instructions or relocations.
+pub mod arguments;
 pub mod inline;
 pub mod pair;
 pub mod pointer;
@@ -439,7 +440,7 @@ pub fn check_empty(
 
 fn check_leaf(
     f: Value,
-    record: Record,
+    record: impl Serialize,
     body: Body,
     layout: &str,
     ir: &str,

@@ -454,6 +454,121 @@ fn method_symbol(t: &TargetBlock, definition: &Value) -> Option<String> {
     Some(symbol)
 }
 
+pub(super) fn arguments(
+    spec: &super::arguments::Spec,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::arguments::Function> {
+    use contracts_exec::scalar_projection::arguments::{Function, Parameter};
+    use contracts_frontend_cpp::members::Member;
+    let q = &t.bind.qualifiers;
+    let owner = &t.bind.owner;
+    let (_, name) = t.qualified_name.rsplit_once("::")?;
+    let definition = if q.is_static {
+        let d = resolve(t, path, roots)?;
+        if !d.inline || d.definition["storageClass"] != "static" {
+            return None;
+        }
+        d.definition
+    } else {
+        let file = path.to_str()?;
+        let decl = unique(roots.iter().filter(|n| {
+            n["kind"] == "FunctionDecl"
+                && n["name"] == name
+                && n["loc"]["file"] == file
+                && n["loc"]["line"] == owner.line
+                && n["loc"]["col"].as_u64() == owner.column
+                && n["loc"]["offset"].as_u64() == owner.offset
+        }))?;
+        if decl.get("storageClass").is_some() || decl["inline"] == true {
+            return None;
+        }
+        decl
+    };
+    let suffix = match q.exception_specification {
+        0 => "",
+        4 => " noexcept",
+        _ => return None,
+    };
+    if t.status != contracts_schema::AnnotationStatus::Ready
+        || owner.column.is_none()
+        || owner.offset.is_none()
+        || q.is_const
+        || definition["isImplicit"] == true
+        || definition["variadic"] == true
+        || t.stub.return_type != "void"
+        || !t.antt_decls.is_empty()
+        || t.stub.params.len() != spec.preserves_arguments.len()
+    {
+        return None;
+    }
+    let params: Vec<_> = t
+        .bind
+        .canonical_signature
+        .strip_suffix(suffix)?
+        .strip_prefix("void (")?
+        .strip_suffix(')')?
+        .split(", ")
+        .collect();
+    let parts: Vec<_> = children(definition)
+        .iter()
+        .filter(|v| v["kind"] != "FullComment")
+        .collect();
+    let (body, nodes) = parts.split_last()?;
+    if body["kind"] != "CompoundStmt"
+        || !children(body).is_empty()
+        || nodes.len() != params.len()
+        || nodes.len() != t.stub.params.len()
+    {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    let mut types = Vec::new();
+    for (i, (n, canonical)) in nodes.iter().zip(params).enumerate() {
+        let arg = &spec.preserves_arguments[i];
+        let spelling = n["type"]["qualType"].as_str()?;
+        let raw = spelling.strip_prefix("const ").unwrap_or(spelling);
+        let qualified = canonical.strip_prefix("const ").unwrap_or(canonical);
+        let inferred = format!("arg{i}");
+        if n["kind"] != "ParmVarDecl"
+            || !children(n).is_empty()
+            || n.get("init").is_some()
+            || n["name"].as_str().unwrap_or(&inferred) != arg
+            || matches!(arg.as_str(), "self" | "result" | "exception")
+            || t.stub.params[i].name != *arg
+            || canonical.starts_with("const ") != spelling.starts_with("const ")
+            || !(qualified == raw || qualified.ends_with(&format!("::{raw}")))
+        {
+            return None;
+        }
+        parameters.push(Parameter {
+            name: arg.clone(),
+            ty: canonical.to_owned(),
+        });
+        types.push(spelling);
+    }
+    let symbol = super::arguments::symbol(&t.qualified_name, &parameters)?;
+    let post = parameters
+        .iter()
+        .map(|p| format!("{} == old({})", p.name, p.name))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let eq = crate::members::equation(&Member::NoOp, &post)?;
+    if definition["mangledName"] != symbol
+        || definition["type"]["qualType"] != format!("void ({}){suffix}", types.join(", "))
+        || !matches!(t.ensures().as_slice(), [c] if c.text == post)
+        || !crate::members::pure_source_contract(t, &Member::NoOp, &eq)
+    {
+        return None;
+    }
+    Some(Function {
+        symbol,
+        static_method: q.is_static,
+        parameters,
+    })
+}
+
 pub(super) fn empty(
     preserves: &[String],
     t: &TargetBlock,

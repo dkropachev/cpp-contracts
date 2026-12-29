@@ -1,3 +1,4 @@
+mod arguments;
 mod pointer;
 mod reference;
 pub mod snapshot;
@@ -64,6 +65,7 @@ enum Selection {
     Constant(ConstantSpec),
     Pointer(pointer::Spec),
     Empty(EmptySpec),
+    Arguments(arguments::Spec),
     Reference(reference::Spec),
     Pair(PairSpec),
     Scalar {
@@ -78,6 +80,7 @@ impl Selection {
             Self::Nullable(_) => owner,
             Self::Inline(spec) => &spec.translation_unit,
             Self::Reference(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
+            Self::Arguments(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
@@ -172,9 +175,22 @@ struct EmptySpec {
     translation_unit: Option<String>,
 }
 
-fn empty_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+#[derive(Clone, Copy)]
+enum Preserved {
+    Fields,
+    Arguments,
+}
+
+fn preserved_slots(source: &Value) -> Preserved {
+    if source["kind"] == "empty-function-projection" {
+        Preserved::Arguments
+    } else {
+        Preserved::Fields
+    }
+}
+
+fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<AnTTProjectInput> {
     let b = if bridge { &input["binding"] } else { input };
-    let spec: EmptySpec = serde_json::from_value(b["specification"].clone())?;
     let backend = &b["backend"];
     let symbol = backend["projection"]["symbol"]
         .as_str()
@@ -182,10 +198,24 @@ fn empty_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let locations = backend["linked_image"]["locations"]
         .as_array()
         .ok_or("missing empty symbol")?;
-    if spec.preserves.is_empty()
-        || backend["projection"]["preserves"] != json!(spec.preserves)
-        || backend["body"] != json!(contracts_exec::linked::Body::leaf(symbol, &[0xc3]))
+    let source_module = match preserved {
+        Preserved::Arguments => {
+            arguments::validate(b)?;
+            "empty_function"
+        }
+        Preserved::Fields => {
+            let spec: EmptySpec = serde_json::from_value(b["specification"].clone())?;
+            if spec.preserves.is_empty()
+                || backend["projection"]["preserves"] != json!(spec.preserves)
+            {
+                return Err("empty method field mismatch".into());
+            }
+            "empty_method"
+        }
+    };
+    if backend["body"] != json!(contracts_exec::linked::Body::leaf(symbol, &[0xc3]))
         || locations.len() != 1
+        || locations[0]["calls"] != json!({})
         || locations[0]["symbol"] != symbol
         || locations[0]["size"] != 1
     {
@@ -203,7 +233,7 @@ slot args frame i = refl
         )
     } else {
         (
-            "empty_method",
+            source_module,
             "preserve",
             "
 pub preserve : (args frame : ℕ → ℕ) →
@@ -573,6 +603,7 @@ pub fn verify(
         Selection::Constant(s) => vec![&s.target_id],
         Selection::Pointer(s) => vec![&s.target_id],
         Selection::Reference(s) => vec![&s.target_id],
+        Selection::Arguments(s) => vec![&s.target_id],
         Selection::Empty(s) => vec![&s.target_id],
         Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
@@ -668,6 +699,8 @@ pub fn verify(
         Ok((output.stdout, dependencies(&root, &unit, &dep, "unit:")?))
     };
     let ns = match &selection {
+        Selection::Arguments(_) if !first.bind.qualifiers.is_static => &first.qualified_name,
+        Selection::Arguments(_) => receiver,
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
         Selection::Scalar { .. } if receiver.split("::").any(|s| s == "(anonymous)") => {
             if unit != source {
@@ -801,6 +834,18 @@ pub fn verify(
                 "The caller establishes the dispatch target. Clang layout, System V entry and unchanged loaded code apply."
             ]))
         }
+        Selection::Arguments(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let f = source::arguments(spec, first, &source, &roots)
+                .ok_or("unsupported empty function or argument contract")?;
+            let backend = contracts_exec::scalar_projection::arguments::check(
+                &f, layout, &ir, &rebuilt, image,
+            )?;
+            (vec![backend], json!([
+                "Each slot represents an initialized parameter value or a live, stable referent. Equality is reflexive and there is no interference.",
+                "The caller enters the selected implementation with valid System V call and return state. Argument evaluation and dispatch are caller obligations."
+            ]))
+        }
         Selection::Empty(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let empty = source::empty(&spec.preserves, first, &source, &roots)
@@ -875,6 +920,7 @@ pub fn verify(
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
+            Selection::Arguments(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => json!(methods[index]),
         };
@@ -920,7 +966,14 @@ pub fn verify(
             Selection::Reference(_) => {
                 ("reference-projection", reference::project(&binding, false)?)
             }
-            Selection::Empty(_) => ("empty-method-projection", empty_project(&binding, false)?),
+            Selection::Arguments(_) => (
+                "empty-function-projection",
+                empty_project(&binding, false, Preserved::Arguments)?,
+            ),
+            Selection::Empty(_) => (
+                "empty-method-projection",
+                empty_project(&binding, false, Preserved::Fields)?,
+            ),
             Selection::Pair(_) => ("boolean-pair-projection", pair_project(&binding, false)?),
             Selection::Pointer(_) => (
                 "pointer-return-projection",
@@ -959,6 +1012,7 @@ pub fn verify(
         | Selection::Pointer(_)
         | Selection::Reference(_)
         | Selection::Empty(_)
+        | Selection::Arguments(_)
         | Selection::Pair(_) => Ok(reports.remove(0)),
         Selection::Scalar { .. } => Ok(
             json!({"kind":"scalar-projections","projections":reports,"whole_project_complete":false}),
@@ -1053,13 +1107,16 @@ impl Checked {
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
                 "assumptions":["The supplied image enters this exact implementation with the receiver address in RDI.",
                     "Rattle checks the 64-bit address calculation. Pointer provenance, lifetime and caller dispatch remain external."]})]
-        } else if source["kind"] == "empty-method-projection" {
-            let bridge = run(empty_project(&source, true)?)?;
+        } else if matches!(
+            source["kind"].as_str(),
+            Some("empty-method-projection" | "empty-function-projection")
+        ) {
+            let bridge = run(empty_project(&source, true, preserved_slots(&source))?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
             let backend = crate::getter_backend::scalar(binding, work, cache)?;
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
                 "assumptions":["The selected symbol is entered in the supplied immutable image. Dispatch selection remains external.",
-                "Rattle checks identity on an arbitrary normalized word of the frame. The function has no receiver loads or stores."]})]
+                "Rattle checks identity on an arbitrary normalized word of the frame. The function has no argument or receiver loads or stores."]})]
         } else if source["kind"] == "boolean-pair-projection" {
             let table =
                 serde_json::from_value(source["binding"]["specification"]["truth_table"].clone())?;
@@ -1167,6 +1224,7 @@ impl Checked {
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
+            Selection::Arguments(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
@@ -1341,13 +1399,14 @@ pub fn check_record(report: &Value) -> Result<()> {
                 files,
             )
         }
-        Some("empty-method-projection") => {
+        Some("empty-method-projection" | "empty-function-projection") => {
+            let slots = preserved_slots(source);
             let files = crate::getter_backend::scalar_sources(&pair);
             (
                 pair,
                 "generated-scalar-projection",
-                empty_project(b, false)?,
-                empty_project(source, true)?,
+                empty_project(b, false, slots)?,
+                empty_project(source, true, slots)?,
                 files,
             )
         }
