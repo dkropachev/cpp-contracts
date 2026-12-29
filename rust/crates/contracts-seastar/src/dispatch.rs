@@ -126,19 +126,25 @@ pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
         let Some(read) = row.get("primary_read") else {
             continue;
         };
-        let pointer = read["result_type"]
+        let result = read["result_type"]
             .as_str()
-            .is_some_and(|ty| ty.ends_with(" *"));
-        if pointer != read.get("canonicalization").is_some() {
-            return Err(fail("pointer type and canonical evidence disagree"));
+            .ok_or_else(|| fail("missing primary result type"))?;
+        let reference = result.ends_with(" &");
+        let canonical = result.ends_with(" *") || reference;
+        if canonical != read.get("canonicalization").is_some()
+            || reference != row["member"]["Getter"]["RefField"].is_string()
+        {
+            return Err(fail("result type and canonical evidence disagree"));
         }
-        if pointer {
+        if canonical {
+            let key = if reference { "RefField" } else { "Field" };
             if !valid_binding(&read["canonicalization"])
                 || read["target_id"] != row["target_id"]
                 || read["block_sha256"] != row["contract_sha256"]
-                || read["field"] != row["member"]["Getter"]["Field"]
+                || !read["field"].is_string()
+                || read["field"] != row["member"]["Getter"][key]
             {
-                return Err(fail("invalid canonical pointer read"));
+                return Err(fail("invalid canonical field read"));
             }
             used = true;
         }
@@ -218,5 +224,19 @@ fn reject_unbound_primary_pointer_before_loading_libclang() {
     assert!(replay(&report)
         .unwrap_err()
         .to_string()
-        .contains("invalid canonical pointer read"));
+        .contains("invalid canonical field read"));
+}
+
+#[cfg(test)]
+#[test]
+fn reject_reference_without_its_canonical_field_binding() {
+    let mut evidence = json!({"pure_virtual_declarations":[],"targets":[{
+        "target_id":"t","contract_sha256":"c","member":{"Getter":{"RefField":"field"}},
+        "primary_read":{"target_id":"t","block_sha256":"c","field":"field","result_type":"node &"}
+    }]});
+    assert!(replay(&evidence).is_err());
+    evidence["targets"][0]["primary_read"]["canonicalization"] =
+        json!({"spelling":"node &()","usr":"u","libclang_sha256":DIGEST});
+    evidence["targets"][0]["member"]["Getter"] = json!({"Field":"field"});
+    assert!(replay(&evidence).is_err());
 }

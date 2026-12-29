@@ -147,7 +147,7 @@ impl Candidate {
 
 impl super::MemberBatch {
     pub fn needs_canonical_types(&self) -> bool {
-        !self.aliases.is_empty() || !self.pointer_reads.is_empty()
+        !self.aliases.is_empty() || !self.canonical_reads.is_empty()
     }
 
     /// The spelling comes from the independent JSON AST. Only a matching
@@ -175,7 +175,7 @@ impl super::MemberBatch {
             .aliases
             .values()
             .map(|c| c.declaration.owner_file.as_str())
-            .chain(self.pointer_reads.values().map(|c| c.file.as_str()))
+            .chain(self.canonical_reads.values().map(|c| c.file.as_str()))
             .collect();
         let inventory = lib.extract_with_selected_headers(entry, profile, scope, &owners)?;
         if inventory.status != "parsed" {
@@ -219,7 +219,7 @@ impl super::MemberBatch {
                 }
             }
         }
-        for (id, candidate) in std::mem::take(&mut self.pointer_reads) {
+        for (id, candidate) in std::mem::take(&mut self.canonical_reads) {
             if let Some(Some(f)) = by_id.get(&id) {
                 if let Some(proof) = candidate.resolve(f, library) {
                     self.primary.insert(id, proof);

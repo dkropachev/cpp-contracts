@@ -422,7 +422,7 @@ fn clang_joins_the_nested_definition_to_its_primary() {
 }
 
 #[test]
-fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
+fn pointer_and_reference_reads_require_a_matching_canonical_result_and_primary() {
     use contracts_frontend_cpp::{
         libclang::LibClang, CompileCommandEntry, ProfileSpec, ScopeFilter,
     };
@@ -457,13 +457,20 @@ fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
         ("node *volatile", "node *", "", "count", false),
         ("T *", "T *", "", "count", false),
         ("T *", "node *", "", "count", false),
+        ("node", "node &", "", "count", true),
+        ("alias", "const alias &", " const", "count", true),
+        ("alias", "const alias &", " const", "other", false),
+        ("derived", "const node &", " const", "count", false),
+        ("mutable node", "const node &", " const", "count", false),
+        ("T", "T &", "", "count", false),
     ] {
         let (base, prefix, attr) = match (ret, cv, expect) {
             ("demo::node *", _, true) => (": base", "virtual ", " override"),
             ("node *", " const", true) => (": base", "", " final"),
             _ => ("", "", ""),
         };
-        let unit=format!("namespace demo {{\nstruct node {{}}; struct derived : node {{}};\nstruct base {{ virtual node *size(){cv} noexcept = 0; }};\ntemplate<class T> struct box {base} {{\n {field} count; node *other;\n {prefix}{ret}size(){cv} noexcept{attr} {{ return {expr}; }}\n}};\ntemplate struct box<node>;\n}}\n");
+        let other = if ret.ends_with('&') { "node" } else { "node *" };
+        let unit=format!("namespace demo {{\nstruct node {{}}; struct derived : node {{}};\nstruct base {{ virtual node *size(){cv} noexcept = 0; }};\ntemplate<class T> struct box {base} {{\n using alias = node; {field} count; {other} other;\n {prefix}{ret}size(){cv} noexcept{attr} {{ return {expr}; }}\n}};\ntemplate struct box<node>;\n}}\n");
         std::fs::write(&file, &unit).unwrap();
         let ast = std::process::Command::new(&compiler)
             .args([
@@ -492,9 +499,14 @@ fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
             .unwrap();
         let mut block = parse(
             &target()
+                .replace("unsigned long () const noexcept", &f.canonical_signature)
                 .replace(
-                    "unsigned long () const noexcept",
-                    &format!("demo::node *(){cv} noexcept"),
+                    "const void* self",
+                    if cv.is_empty() {
+                        "box& self"
+                    } else {
+                        "const box& self"
+                    },
                 )
                 .replace("size() const noexcept", &format!("size(){cv} noexcept"))
                 .replace(
@@ -530,7 +542,8 @@ fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
         assert_eq!(check(&block), expect, "{unit} {f:#?}");
         if expect {
             let mut wrong = block.clone();
-            wrong.bind.canonical_signature = format!("other::node *(){cv} noexcept");
+            let kind = if ret.ends_with('&') { "&" } else { "*" };
+            wrong.bind.canonical_signature = format!("other::node {kind}(){cv} noexcept");
             assert!(!check(&wrong));
             wrong = block.clone();
             wrong.bind.template_context[0]["constraints"] = json!([{

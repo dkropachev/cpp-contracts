@@ -90,7 +90,14 @@ impl PrimaryRead {
             && signature(&block.bind.canonical_signature)
                 .is_some_and(|(ret, _)| ret == self.result_type)
             && match (member, &self.comparison) {
-                (Member::Getter(Read::Field(field)), None) => field == &self.field,
+                (Member::Getter(Read::Field(field)), None) => {
+                    !self.result_type.ends_with(" &") && field == &self.field
+                }
+                (Member::Getter(Read::RefField(field)), None) => {
+                    self.result_type.ends_with(" &")
+                        && self.canonicalization.is_some()
+                        && field == &self.field
+                }
                 (Member::Getter(Read::CompareZero { field, op }), Some(expected)) => {
                     field == &self.field && op == expected
                 }
@@ -113,16 +120,18 @@ impl PrimaryRead {
         let (receiver, name) = block.qualified_name.rsplit_once("::")?;
         let (result_type, suffix) = signature(&block.bind.canonical_signature)?;
         let pointer = fixed_pointer(result_type);
+        let reference = result_type.ends_with(" &");
         let is_const = block.bind.qualifiers.is_const;
         if context["kind"] != "ClassTemplate"
             || context["name"] != record["name"]
             || record["name"] != receiver.rsplit("::").next()?
             || !block.bind.template_parameters.is_empty()
-            || !(pointer || (is_const && scalar(result_type)))
+            || !(pointer || reference || (is_const && scalar(result_type)))
             || !matches!(
                 (is_const, suffix),
                 (true, " const" | " const noexcept") | (false, "" | " noexcept")
             )
+            || method["isImplicit"] == true
             || method["name"] != name
             || method["mangledName"].is_string()
             || method["storageClass"] == "static"
@@ -153,6 +162,7 @@ impl PrimaryRead {
         if ret["kind"] != "ReturnStmt"
             || (pointer && (!fixed_pointer(ty(expr)?) || method["kind"] != "CXXMethodDecl"))
             || (!pointer
+                && !reference
                 && (ty(expr)? != result_type
                     || method["type"]["qualType"]
                         != format!("{} (){suffix}", expr["type"]["qualType"].as_str()?)))
@@ -160,9 +170,10 @@ impl PrimaryRead {
             return None;
         }
         let (field, load, comparison) = match member {
-            Member::Getter(Read::Field(field)) => (field, expr, None),
+            Member::Getter(Read::Field(field)) if !reference => (field, expr, None),
+            Member::Getter(Read::RefField(field)) if reference => (field, expr, None),
             Member::Getter(Read::CompareZero { field, op })
-                if matches!(op.as_str(), "==" | "!=") =>
+                if !reference && matches!(op.as_str(), "==" | "!=") =>
             {
                 let [left, right] = children(expr) else {
                     return None;
@@ -194,9 +205,40 @@ impl PrimaryRead {
             }
             _ => return None,
         };
-        let access = one(load)?;
+        let access = if reference { expr } else { one(load)? };
         let this = one(access)?;
-        let field_type = ty(load)?;
+        let mut fields = children(record)
+            .iter()
+            .filter(|v| v["kind"] == "FieldDecl" && v["name"] == *field);
+        let declaration = fields.next()?;
+        let field_type = ty(declaration)?;
+        if reference {
+            // The primary AST must return the lvalue itself. A conversion
+            // or temporary may depend on a specialization. Also require a
+            // native cursor to confirm this exact reference signature.
+            let spelling = declaration["type"]["qualType"].as_str()?;
+            let cv = if is_const { "const " } else { "" };
+            if method["kind"] != "CXXMethodDecl"
+                || method["type"]["qualType"] != format!("{cv}{spelling} &(){suffix}")
+                || result_type.starts_with("const ") != is_const
+                || result_type
+                    .trim_start_matches("const ")
+                    .starts_with("type-parameter-")
+                || result_type.contains("volatile")
+                || result_type.contains('*')
+                || field_type.contains(['&', '*'])
+                || field_type.contains("volatile")
+                || expr["type"]["qualType"] != format!("{cv}{spelling}")
+            {
+                return None;
+            }
+        } else if (!pointer && !scalar(field_type))
+            || ty(load)? != field_type
+            || load["kind"] != "ImplicitCastExpr"
+            || load["castKind"] != "LValueToRValue"
+        {
+            return None;
+        }
         let access_type = match (is_const, pointer) {
             (false, _) => field_type.to_owned(),
             (true, true) => format!("{field_type}const"),
@@ -208,19 +250,11 @@ impl PrimaryRead {
         } else {
             receiver_type
         };
-        let mut fields = children(record)
-            .iter()
-            .filter(|v| v["kind"] == "FieldDecl" && v["name"] == *field);
-        let declaration = fields.next()?;
         if fields.next().is_some()
             || declaration["id"].as_str()?.is_empty()
             || access["referencedMemberDecl"] != declaration["id"]
             || declaration["isBitfield"] == true
             || declaration["mutable"] == true
-            || (!pointer && !scalar(field_type))
-            || ty(declaration)? != field_type
-            || load["kind"] != "ImplicitCastExpr"
-            || load["castKind"] != "LValueToRValue"
             || access["kind"] != "MemberExpr"
             || access["name"] != *field
             || access["isArrow"] != true
@@ -246,7 +280,7 @@ impl PrimaryRead {
     }
 }
 
-pub(super) struct PointerCandidate {
+pub(super) struct CanonicalReadCandidate {
     read: PrimaryRead,
     name: String,
     spelling: String,
@@ -258,7 +292,7 @@ pub(super) struct PointerCandidate {
     offset: u64,
 }
 
-impl PointerCandidate {
+impl CanonicalReadCandidate {
     pub(super) fn resolve(
         mut self,
         f: &crate::libclang::ExtractedFunction,
@@ -300,7 +334,7 @@ impl PointerCandidate {
 }
 
 pub(super) enum Operation {
-    Pointer(Box<PointerCandidate>),
+    Canonical(Box<CanonicalReadCandidate>),
     Read(PrimaryRead),
     Empty(PrimaryEmpty),
     Boolean(PrimaryBoolean),
@@ -320,14 +354,14 @@ impl Operation {
             }
             _ => {
                 let mut read = PrimaryRead::check(parent, block, method, member)?;
-                if !fixed_pointer(&read.result_type) {
+                if !fixed_pointer(&read.result_type) && !read.result_type.ends_with(" &") {
                     return Some(Self::Read(read));
                 }
                 read.template_constraints =
                     serde_json::from_value(block.bind.template_context[0]["constraints"].clone())
                         .ok()?;
                 let owner = &block.bind.owner;
-                Some(Self::Pointer(Box::new(PointerCandidate {
+                Some(Self::Canonical(Box::new(CanonicalReadCandidate {
                     read,
                     name: block.qualified_name.clone(),
                     spelling: method["type"]["qualType"].as_str()?.into(),
