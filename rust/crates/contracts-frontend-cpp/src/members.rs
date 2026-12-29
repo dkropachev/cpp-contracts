@@ -813,7 +813,35 @@ fn is_return_deref_this(stmt: &Value, record: &str, templated: bool) -> bool {
             .is_some_and(|c| c["kind"] == "CXXThisExpr" && receiver_matches_mode(c, record, templated))
 }
 
+// The type of operator= alone cannot establish a field copy. In particular,
+// noexcept permits arbitrary writes. Use only the exact defaulted declaration
+// of a trivial copy assignment from the same Clang invocation.
+fn index_trivial_assignments(node: &Value, ids: &mut BTreeSet<String>) {
+    if matches!(
+        node["kind"].as_str(),
+        Some("CXXRecordDecl" | "ClassTemplateSpecializationDecl")
+    ) && node["completeDefinition"] == true
+        && node["definitionData"]["copyAssign"]["trivial"] == true
+        && node["definitionData"]["dtor"]["trivial"] == true
+    {
+        for method in children(node) {
+            if method["kind"] == "CXXMethodDecl"
+                && method["name"] == "operator="
+                && method["explicitlyDefaulted"] == "default"
+            {
+                if let Some(id) = method["id"].as_str().filter(|id| !id.is_empty()) {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    for child in children(node) {
+        index_trivial_assignments(child, ids);
+    }
+}
+
 fn parse_copy_assign_stmt(
+    trivial: &BTreeSet<String>,
     stmt: &Value,
     record: &str,
     templated: bool,
@@ -833,6 +861,7 @@ fn parse_copy_assign_stmt(
     if decl_ref["kind"] != "DeclRefExpr"
         || op_decl["kind"] != "CXXMethodDecl"
         || op_decl["name"] != "operator="
+        || !trivial.contains(op_decl["id"].as_str()?)
     {
         return None;
     }
@@ -866,7 +895,13 @@ fn parse_copy_assign_stmt(
     Some((lhs_name, Initial::Parameter(idx)))
 }
 
-fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Option<Member> {
+fn setter(
+    nodes: &[Value],
+    record: &str,
+    fluent: bool,
+    templated: bool,
+    trivial: &BTreeSet<String>,
+) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || children(body).is_empty() {
         return None;
@@ -892,7 +927,9 @@ fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Optio
     };
     let mut assignments = BTreeMap::new();
     for stmt in assign_stmts {
-        if let Some((lhs_name, initial)) = parse_copy_assign_stmt(stmt, record, templated, &ids) {
+        if let Some((lhs_name, initial)) =
+            parse_copy_assign_stmt(trivial, stmt, record, templated, &ids)
+        {
             if assignments.insert(lhs_name, initial).is_some() {
                 return None;
             }
@@ -1946,6 +1983,14 @@ fn conditional_set(body: &Value, record: &str) -> Option<Member> {
 }
 
 pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
+    lower_with_assignments(block, node, &BTreeSet::new())
+}
+
+fn lower_with_assignments(
+    block: &TargetBlock,
+    node: &Value,
+    trivial: &BTreeSet<String>,
+) -> Option<Member> {
     let kind = node["kind"].as_str()?;
     let node_name = node["name"].as_str()?;
     let block_name = block.qualified_name.rsplit("::").next()?;
@@ -1988,13 +2033,13 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                         return Some(Member::NoOp);
                     }
                 }
-                return setter(&executable, record, false, templated)
+                return setter(&executable, record, false, templated, trivial)
                     .or_else(|| update_fields(&executable, record, templated));
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if same_ref_target_type(record, result_ty) {
-                    if let Some(fluent) = setter(&executable, record, true, templated) {
+                    if let Some(fluent) = setter(&executable, record, true, templated, trivial) {
                         return Some(fluent);
                     }
                 }
@@ -2168,7 +2213,14 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct Extraction {
+    found: BTreeMap<String, Member>,
+    seen: BTreeSet<String>,
+    poisoned: BTreeSet<String>,
+    trivial: BTreeSet<String>,
+}
+
 fn walk_decl(
     n: &Value,
     root: &Path,
@@ -2176,9 +2228,7 @@ fn walk_decl(
     cur_file: &mut String,
     cur_line: &mut Option<u64>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
-    found: &mut BTreeMap<String, Member>,
-    seen: &mut BTreeSet<String>,
-    poisoned: &mut BTreeSet<String>,
+    state: &mut Extraction,
 ) {
     let loc = &n["loc"];
     update_loc(loc, cur_file, cur_line);
@@ -2203,27 +2253,27 @@ fn walk_decl(
             ) {
                 if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
                     let id = &block.bind.id;
-                    if !poisoned.contains(id) {
+                    if !state.poisoned.contains(id) {
                         let has_body = children(n).iter().any(|c| c["kind"] == "CompoundStmt");
                         if !(in_specialization
                             && !block.bind.template_context.is_empty()
                             && !has_body)
                         {
-                            let lowered = lower(block, n);
-                            if seen.insert(id.clone()) {
+                            let lowered = lower_with_assignments(block, n, &state.trivial);
+                            if state.seen.insert(id.clone()) {
                                 match lowered {
                                     Some(member) => {
-                                        found.insert(id.clone(), member);
+                                        state.found.insert(id.clone(), member);
                                     }
                                     None => {
-                                        poisoned.insert(id.clone());
+                                        state.poisoned.insert(id.clone());
                                     }
                                 }
                             } else if block.bind.template_context.is_empty()
-                                || lowered.as_ref() != found.get(id)
+                                || lowered.as_ref() != state.found.get(id)
                             {
-                                poisoned.insert(id.clone());
-                                found.remove(id);
+                                state.poisoned.insert(id.clone());
+                                state.found.remove(id);
                             }
                         }
                     }
@@ -2239,9 +2289,7 @@ fn walk_decl(
             Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
         );
     for child in children(n) {
-        walk_decl(
-            child, root, child_spec, cur_file, cur_line, wanted, found, seen, poisoned,
-        );
+        walk_decl(child, root, child_spec, cur_file, cur_line, wanted, state);
     }
 }
 
@@ -2250,9 +2298,7 @@ fn inspect_chunk(
     part: &str,
     files: &BTreeMap<PathBuf, Vec<String>>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
-    found: &mut BTreeMap<String, Member>,
-    seen: &mut BTreeSet<String>,
-    poisoned: &mut BTreeSet<String>,
+    state: &mut Extraction,
 ) -> Result<(), serde_json::Error> {
     let Some((_, rest)) = part.split_once("\"file\": \"") else {
         return Ok(());
@@ -2260,13 +2306,29 @@ fn inspect_chunk(
     let Some((f, _)) = rest.split_once('"') else {
         return Ok(());
     };
-    let Some(offsets) = files.get(Path::new(f)) else {
-        return Ok(());
-    };
-    if !offsets.iter().any(|s| part.contains(s)) {
+    let path = Path::new(f);
+    let selected = files
+        .get(path)
+        .is_some_and(|offsets| offsets.iter().any(|s| part.contains(s)));
+    // The copied record may live in another header with no target of its own.
+    // Ignore unsupported unrelated declarations and leave their IDs unknown.
+    let has_default = path.starts_with(root)
+        && part.contains(r#""copyAssign": {"#)
+        && part.contains(r#""name": "operator=""#)
+        && part.contains(r#""explicitlyDefaulted": "default""#);
+    if !selected && !has_default {
         return Ok(());
     }
-    let decl: Value = crate::ast_json::declaration(part)?;
+    let decl = match crate::ast_json::declaration(part) {
+        Err(_) if !selected => return Ok(()),
+        result => result?,
+    };
+    if has_default {
+        index_trivial_assignments(&decl, &mut state.trivial);
+    }
+    if !selected {
+        return Ok(());
+    }
     let Some(file) = decl["loc"]["file"].as_str() else {
         return Ok(());
     };
@@ -2282,9 +2344,7 @@ fn inspect_chunk(
         &mut cur_file,
         &mut cur_line,
         wanted,
-        found,
-        seen,
-        poisoned,
+        state,
     );
     Ok(())
 }
@@ -2315,9 +2375,7 @@ pub fn extract_from_reader<R: BufRead>(
                 .push(format!("\"offset\": {offset}"));
         }
     }
-    let mut found = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut poisoned = BTreeSet::new();
+    let mut state = Extraction::default();
     let mut chunk = String::new();
     let mut line = String::new();
     loop {
@@ -2327,32 +2385,16 @@ pub fn extract_from_reader<R: BufRead>(
         }
         chunk.push_str(&line);
         if line == "}\n" || line == "}" {
-            inspect_chunk(
-                root,
-                &chunk,
-                &files,
-                &wanted,
-                &mut found,
-                &mut seen,
-                &mut poisoned,
-            )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            inspect_chunk(root, &chunk, &files, &wanted, &mut state)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             chunk.clear();
         }
     }
     if !chunk.trim().is_empty() {
-        inspect_chunk(
-            root,
-            &chunk,
-            &files,
-            &wanted,
-            &mut found,
-            &mut seen,
-            &mut poisoned,
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        inspect_chunk(root, &chunk, &files, &wanted, &mut state)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
-    Ok(found)
+    Ok(state.found)
 }
 
 /// The namespace filter produces a stream of separate JSON objects. Decode
@@ -2381,21 +2423,11 @@ pub fn extract(
                 .push(format!("\"offset\": {offset}"));
         }
     }
-    let mut found = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut poisoned = BTreeSet::new();
+    let mut state = Extraction::default();
     for part in ast.split_inclusive("\n}\n") {
-        inspect_chunk(
-            root,
-            part,
-            &files,
-            &wanted,
-            &mut found,
-            &mut seen,
-            &mut poisoned,
-        )?;
+        inspect_chunk(root, part, &files, &wanted, &mut state)?;
     }
-    Ok(found)
+    Ok(state.found)
 }
 
 #[cfg(test)]
@@ -2546,8 +2578,8 @@ mod tests {
                 ]}
             ]}),
         ];
-        assert!(matches!(setter(&set_nodes, "box", false, false), Some(Member::Setter { .. })));
-        assert!(setter(&set_nodes, "other", false, false).is_none());
+        assert!(matches!(setter(&set_nodes, "box", false, false, &BTreeSet::new()), Some(Member::Setter { .. })));
+        assert!(setter(&set_nodes, "other", false, false, &BTreeSet::new()).is_none());
 
         let mut fluent_nodes = set_nodes.clone();
         fluent_nodes[1]["inner"].as_array_mut().unwrap().push(json!({
@@ -2555,9 +2587,9 @@ mod tests {
             "inner":[{"kind":"UnaryOperator","opcode":"*","type":{"qualType":"box"},
                 "inner":[{"kind":"CXXThisExpr","type":{"qualType":"box *"}}]}]
         }));
-        assert!(matches!(setter(&fluent_nodes, "box", true, false), Some(Member::Setter { .. })));
-        assert!(setter(&fluent_nodes, "box", false, false).is_none());
-        assert!(setter(&fluent_nodes, "other", true, false).is_none());
+        assert!(matches!(setter(&fluent_nodes, "box", true, false, &BTreeSet::new()), Some(Member::Setter { .. })));
+        assert!(setter(&fluent_nodes, "box", false, false, &BTreeSet::new()).is_none());
+        assert!(setter(&fluent_nodes, "other", true, false, &BTreeSet::new()).is_none());
     }
 
     #[test]
@@ -3233,7 +3265,7 @@ unsigned long c2(const void* self) noexcept;
             }),
         ];
         assert_eq!(
-            setter(&enum_setter, "demo::S", false, false),
+            setter(&enum_setter, "demo::S", false, false, &BTreeSet::new()),
             Some(Member::Setter {
                 parameters: vec!["v".into()],
                 assignments: BTreeMap::from([("_min_tls_version".into(), Initial::Parameter(0))]),
@@ -3291,7 +3323,7 @@ unsigned long c2(const void* self) noexcept;
             }]
         })];
         assert_eq!(
-            setter(&copy_setter_nodes, "demo::S", false, false),
+            setter(&copy_setter_nodes, "demo::S", false, false, &BTreeSet::new()),
             Some(Member::Setter {
                 parameters: vec![],
                 assignments: BTreeMap::from([("_tail".into(), Initial::Field("_head".into()))]),
@@ -3400,13 +3432,13 @@ unsigned long c2(const void* self) noexcept;
             }]
         })];
         assert_eq!(
-            setter(&tpl_cancel, "demo::deferred_close", false, true),
+            setter(&tpl_cancel, "demo::deferred_close", false, true, &BTreeSet::new()),
             Some(Member::Setter {
                 parameters: vec![],
                 assignments: BTreeMap::from([("_closed".into(), Initial::Bool(true))]),
             })
         );
-        assert!(setter(&tpl_cancel, "demo::deferred_close", false, false).is_none());
+        assert!(setter(&tpl_cancel, "demo::deferred_close", false, false, &BTreeSet::new()).is_none());
 
         let subfield_set = vec![
             json!({"kind": "ParmVarDecl", "id": "pv", "name": "v", "type": {"qualType": "bool"}}),
@@ -3443,7 +3475,7 @@ unsigned long c2(const void* self) noexcept;
             }),
         ];
         assert_eq!(
-            setter(&subfield_set, "demo::reactor", false, false),
+            setter(&subfield_set, "demo::reactor", false, false, &BTreeSet::new()),
             Some(Member::Setter {
                 parameters: vec!["v".into()],
                 assignments: BTreeMap::from([("_cfg.strict".into(), Initial::Parameter(0))]),
@@ -3483,20 +3515,20 @@ unsigned long c2(const void* self) noexcept;
             })]
         };
         assert_eq!(
-            setter(&inherited_setter(false), "demo::Derived", false, false),
+            setter(&inherited_setter(false), "demo::Derived", false, false, &BTreeSet::new()),
             Some(Member::Setter {
                 parameters: vec![],
                 assignments: BTreeMap::from([("_set".into(), Initial::Bool(true))]),
             })
         );
-        assert!(setter(&inherited_setter(true), "demo::Derived", false, false).is_none());
+        assert!(setter(&inherited_setter(true), "demo::Derived", false, false, &BTreeSet::new()).is_none());
 
         let mut hidden = inherited_setter(false);
         hidden[0]["inner"][0]["inner"][0]["range"]["end"]["offset"] = json!(16);
-        assert!(setter(&hidden, "demo::Derived", false, false).is_none());
+        assert!(setter(&hidden, "demo::Derived", false, false, &BTreeSet::new()).is_none());
         let mut bad_path = inherited_setter(false);
         bad_path[0]["inner"][0]["inner"][0]["inner"][0]["path"] = json!([]);
-        assert!(setter(&bad_path, "demo::Derived", false, false).is_none());
+        assert!(setter(&bad_path, "demo::Derived", false, false, &BTreeSet::new()).is_none());
 
         // Unsigned field-constant arithmetic (`self._id - 1`).
         let sub_const = json!({
@@ -4149,6 +4181,10 @@ struct task {
     explicit task(tag sg) noexcept : _sg(sg) {}
     void set_sg(tag sg) noexcept { _sg = sg; }
 };
+struct biased_tag {
+    unsigned _id;
+    biased_tag& operator=(const biased_tag& o) noexcept { _id = o._id + 1; return *this; }
+};
 struct throwing_tag {
     unsigned _id;
     throwing_tag& operator=(const throwing_tag& o) { _id = o._id; return *this; }
@@ -4156,9 +4192,11 @@ struct throwing_tag {
 struct brace_buf {
     bool _immediate;
     unsigned _front;
+    biased_tag _biased;
     throwing_tag _bad;
     explicit brace_buf(bool immediate) noexcept : _immediate{immediate}, _front{0} {}
     bool empty() const noexcept { return !_front; }
+    void set_biased(biased_tag b) { _biased = b; }
     void set_bad(throwing_tag b) { _bad = b; }
 };
 template<class T> struct buf {
@@ -4206,6 +4244,7 @@ inline bool check_zero() { return apply([](unsigned char b) { return b == 0; });
             let (l8, c8, o8) = loc_of("brace_buf(bool");
             let (l9, c9, o9) = loc_of("empty() const");
             let (l10, c10, o10) = loc_of("set_bad");
+            let (l11, c11, o11) = loc_of("set_biased");
             let e2e_sidecar = format!(
                 r#"
 //@ target demo::ticket::is_non_zero() const noexcept
@@ -4300,6 +4339,15 @@ bool c9(const void* self) noexcept;
 //@ throws true
 //@ modifies self
 void c10(void* self, int b);
+
+//@ target demo::brace_buf::set_biased(demo::biased_tag)
+//@ bind {{"canonical_signature":"void (demo::biased_tag)","id":"clang:e2e_biased","owner":{{"column":{c11},"file":"e2e_features.hh","line":{l11},"offset":{o11}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._biased == b
+//@ throws true
+//@ modifies self
+void c11(void* self, int b);
 "#
             );
             let e2e_parsed = contracts_sidecar::parse_sidecar_str(
@@ -4384,6 +4432,17 @@ void c10(void* self, int b);
                 }))
             );
             assert!(!extracted.contains_key("clang:e2e_bad"));
+            assert!(!extracted.contains_key("clang:e2e_biased"));
+            assert_eq!(extract(dir.path(), &e2e_json, &refs).unwrap(), extracted);
+            // Even a matching signature needs an observed trivial definition.
+            for invalid in [
+                e2e_json.replace(r#""trivial": true"#, r#""trivial": false"#),
+                e2e_json.replace(r#""explicitlyDefaulted": "default""#, r#""explicitlyDefaulted": "deleted""#),
+            ] {
+                let rejected = extract(dir.path(), &invalid, &refs).unwrap();
+                assert!(!rejected.contains_key("clang:e2e_set_sg"));
+                assert!(rejected.contains_key("clang:e2e_empty"));
+            }
         }
 
         let ptr_member = json!({
