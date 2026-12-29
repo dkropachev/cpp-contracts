@@ -1207,24 +1207,49 @@ fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
     a_const == s_const && same_qualified_name(a_name, s_name)
 }
 
-fn is_this_receiver(n: &Value) -> bool {
+fn is_this_receiver(n: &Value, member: &Value) -> bool {
     let mut cur = strip_noop(n);
+    if cur["kind"] == "CXXThisExpr" {
+        return true;
+    }
     while cur["kind"] == "ImplicitCastExpr"
         && matches!(
             cur["castKind"].as_str(),
             Some("UncheckedDerivedToBase" | "DerivedToBase")
         )
     {
-        if cur["path"]
-            .as_array()
-            .is_none_or(|p| p.iter().any(|e| e["isVirtual"] == true))
+        let Some(path) = cur["path"].as_array() else {
+            return false;
+        };
+        if path.is_empty()
+            || path.iter().any(|e| {
+                e["name"].as_str().is_none_or(str::is_empty)
+                    || !matches!(e.get("isVirtual"), None | Some(Value::Bool(false)))
+            })
         {
             return false;
         }
         let Some(inner) = one(cur) else { return false };
         cur = strip_noop(inner);
     }
-    cur["kind"] == "CXXThisExpr"
+    // A qualified Base::x may select a different member than self.x.
+    // Only an unqualified name or the exact this->name token spacing
+    // establishes lookup on this receiver. Macro ranges lack direct offsets.
+    if cur["kind"] != "CXXThisExpr" {
+        return false;
+    }
+    let begin = &member["range"]["begin"];
+    let end = &member["range"]["end"];
+    let (Some(start), Some(last)) = (begin["offset"].as_u64(), end["offset"].as_u64()) else {
+        return false;
+    };
+    if cur["implicit"] == true {
+        start == last
+    } else {
+        begin["tokLen"] == 4
+            && start.checked_add(6) == Some(last)
+            && cur["range"]["begin"]["offset"] == start
+    }
 }
 
 fn member_path(n: &Value) -> Option<String> {
@@ -1238,7 +1263,7 @@ fn member_path(n: &Value) -> Option<String> {
     let name = n["name"].as_str()?;
     let base = strip_noop(one(n)?);
     if n["isArrow"] == true {
-        if is_this_receiver(base) {
+        if is_this_receiver(base, n) {
             return Some(name.to_string());
         }
         return None;
@@ -2785,7 +2810,7 @@ unsigned long c2(const void* self) noexcept;
                 "castKind": "UncheckedDerivedToBase",
                 "type": {"qualType": "demo::Base *"},
                 "path": [if is_virtual { json!({"name": "Base", "isVirtual": true}) } else { json!({"name": "Base"}) }],
-                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::Derived *"}}]
+                "inner": [{"kind": "CXXThisExpr", "implicit": true, "type": {"qualType": "demo::Derived *"}}]
             })
         };
         let inherited_setter = |is_virtual: bool| {
@@ -2802,6 +2827,7 @@ unsigned long c2(const void* self) noexcept;
                             "isArrow": true,
                             "referencedMemberDecl": "f_set",
                             "type": {"qualType": "bool"},
+                            "range": {"begin":{"offset":10}, "end":{"offset":10}},
                             "inner": [derived_this(is_virtual)]
                         },
                         {"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": true}
@@ -2817,6 +2843,13 @@ unsigned long c2(const void* self) noexcept;
             })
         );
         assert!(setter(&inherited_setter(true), "demo::Derived", false, false).is_none());
+
+        let mut hidden = inherited_setter(false);
+        hidden[0]["inner"][0]["inner"][0]["range"]["end"]["offset"] = json!(16);
+        assert!(setter(&hidden, "demo::Derived", false, false).is_none());
+        let mut bad_path = inherited_setter(false);
+        bad_path[0]["inner"][0]["inner"][0]["inner"][0]["path"] = json!([]);
+        assert!(setter(&bad_path, "demo::Derived", false, false).is_none());
 
         // Unsigned field-constant arithmetic (`self._id - 1`).
         let sub_const = json!({
@@ -2854,5 +2887,51 @@ unsigned long c2(const void* self) noexcept;
                 width: 32,
             })
         );
+    }
+
+    #[test]
+    fn inherited_field_lookup_rejects_explicitly_selected_hidden_bases() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lookup.cc");
+        std::fs::write(
+            &file,
+            r#"
+    struct B { unsigned x; };
+    struct Derived : B {
+        unsigned x;
+        unsigned plain() const { return x; }
+        unsigned hidden() const { return B::x; }
+        unsigned qualified() const { return this->B::x; }
+    };
+    struct Inherited : B {
+        unsigned plain() const { return x; }
+        unsigned explicit_this() const { return this->x; }
+    };
+    struct Virtual : virtual B { unsigned get() const { return x; } };
+    "#,
+        )
+        .unwrap();
+        let out = std::process::Command::new("clang++")
+            .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let root: Value = serde_json::from_slice(&out.stdout).unwrap();
+        fn collect(n: &Value, result: &mut Vec<Option<String>>) {
+            if n["kind"] == "MemberExpr" {
+                result.push(member_path(n));
+            }
+            for child in children(n) {
+                collect(child, result);
+            }
+        }
+        let mut got = Vec::new();
+        collect(&root, &mut got);
+        let field = Some("x".to_owned());
+        assert_eq!(got, [field.clone(), None, None, field.clone(), field, None]);
     }
 }
