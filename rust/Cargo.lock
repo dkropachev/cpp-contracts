@@ -410,6 +410,7 @@ version = "0.1.0"
 dependencies = [
  "contracts-antt",
  "contracts-boundaries",
+ "contracts-exec",
  "contracts-frontend-cpp",
  "contracts-frontend-rust",
  "contracts-schema",

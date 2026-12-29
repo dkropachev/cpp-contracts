@@ -196,6 +196,9 @@ pub struct VerifyAssetsArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct VerifyArgs {
+    /// Bind checked production images and Rattle correspondence builds from this local JSON plan.
+    #[arg(long)]
+    pub projection_plan: Option<PathBuf>,
     /// Restore scoped-evidence.json using a digest retained from a trusted prior run.
     #[arg(long)]
     pub reuse_scoped_sha256: Option<String>,
@@ -334,6 +337,7 @@ fn run_full_verify(
     let toolchain = AnTTToolchain::discover().map_err(|e| e.to_string())?;
     let runner = AnTTRunner::new(toolchain);
     let opts = SeastarVerifyOptions {
+        projection_plan: args.projection_plan.clone(),
         reuse_scoped_sha256: args.reuse_scoped_sha256.clone(),
         work_dir: args.output.clone(),
         max_workers: args.workers.max(1),

@@ -217,3 +217,12 @@ runs three parallel jobs with Cargo/target caching and PR concurrency cancellati
   container-backed dual-kernel proof tests and `contracts-cli` verification,
   mutation, IR/x86/concurrency, and executable matrix suites in a single
   hardened network-isolated container invocation.
+
+### Production C++ method checks
+
+Use the [projection plan](cli.md#including-a-linked-method-in-the-six-profile-gate)
+with actual optimized CMake builds and the offline Bazel downloads in the
+pinned image. Retain the plan, source revision, build inputs and checked
+projects with the replay bundles. The conditional claim covers a particular
+symbol under the recorded premises. Keep checking coverage, unresolved
+targets, equivalence and cache budgets independently.

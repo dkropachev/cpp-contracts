@@ -1431,6 +1431,14 @@ fn scoped_results_reuse_only_the_checked_binding_and_preserve_full_gaps() {
         .iter_mut()
         .find(|r| r.target_id == t.target_id)
         .unwrap();
+    let original = row.clone();
+    row.generated_inputs.insert("production_projection".into(),serde_json::json!({}));
+    assert!(Evidence::from_row(row).is_err());
+    row.checks.get_mut("target_obligations").unwrap().retained_artifacts = Some(
+        BTreeMap::from([("production_projection".into(),sha256_bytes(b"other"))]));
+    row.generated_inputs.remove("production_projection");
+    assert!(Evidence::from_row(row).is_err());
+    *row = original;
     row.outcome = ProofStatus::Conditional;
     assert!(Evidence::from_row(row).is_err());
     row.outcome = ProofStatus::Unproved;
