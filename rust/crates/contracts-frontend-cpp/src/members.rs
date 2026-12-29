@@ -1638,8 +1638,13 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
                 let type_ok = if templated {
-                    ast_result_ty.and_then(|r| r.strip_suffix(" &")) == Some(expr_ty)
-                        && !expr_ty.contains("volatile")
+                    // A typedef can be spelled on the method and expanded
+                    // on its field. Compare both spellings at the same level.
+                    let referent = ast_result_ty?.strip_suffix(" &")?;
+                    !expr_ty.contains("volatile")
+                        && (referent == expr_ty
+                            || (expression["type"]["qualType"] == referent
+                                && result_ty.strip_suffix(" &") == Some(expr_ty)))
                 } else {
                     same_ref_target_type(expr_ty, result_ty)
                 };
@@ -1668,7 +1673,15 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                     load_with(expr, |t| value_type(t) && !scalar(t))
                         .filter(|_| {
                             ty(expr).is_some_and(|t| {
-                                ast_result_ty.is_some_and(|art| same_pointer_return(t, art))
+                                ast_result_ty.is_some_and(|art| {
+                                    // Clang emitted an actual pointer load. One spelling
+                                    // can omit the namespace if the other exactly matches
+                                    // the canonical result. Never do this on a dependent
+                                    // MemberExpr with a deferred conversion.
+                                    same_pointer_return(t, art)
+                                        || (t == result_ty && same_value_type(art, result_ty))
+                                        || (art == result_ty && same_value_type(t, result_ty))
+                                })
                             })
                         })
                         .and_then(member_path)
@@ -1678,6 +1691,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                         return Some(Member::Getter(Read::Field(field)));
                     }
                 }
+                return None;
             }
             if templated && result_ty == "bool" {
                 if let Some(cmp) = dependent_pointer_compare(expression) {
@@ -1700,11 +1714,6 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 return Some(Member::Getter(Read::CopyField(copy_field(
                     expression, result_ty,
                 )?)));
-            }
-            // A dependent pointer must pass the AST comparison above.
-            // Do not retry with the looser sidecar name matching below.
-            if templated && value_type(result_ty) && !scalar(result_ty) {
-                return None;
             }
             if !same_value_type(ty(expression)?, result_ty) {
                 return None;
@@ -3088,12 +3097,20 @@ unsigned long c2(const void* self) noexcept;
         std::fs::write(
             &file,
             r#"
-namespace ns { struct T { int x; }; }
+namespace ns { struct T { int x; }; struct Task {}; }
+using ns::Task;
+using Alias = ns::Task;
 struct Other { int y; };
 struct Both : Other, ns::T {};
 template<class T> struct Box {
     T *p;
     T object;
+    Task *short_name;
+    ns::Task *full_name;
+    Alias aliased;
+    ns::Task *qualified_ptr() const { return short_name; }
+    Task *unqualified_ptr() const { return full_name; }
+    Alias &alias_ref() { return aliased; }
     ns::T *adjust_ptr() const { return p; }
     ns::T &adjust_ref() { return object; }
     T *ptr() const { return p; }
@@ -3118,11 +3135,14 @@ template struct Box<Both>;
             .iter()
             .find(|n| n["kind"] == "CXXRecordDecl")
             .unwrap();
-        for (name, result, accepted) in [
-            ("ptr", "T *", true),
-            ("ref", "T &", true),
-            ("adjust_ptr", "ns::T *", false),
-            ("adjust_ref", "ns::T &", false),
+        for (name, result, field, accepted) in [
+            ("ptr", "T *", "p", true),
+            ("ref", "T &", "object", true),
+            ("adjust_ptr", "ns::T *", "p", false),
+            ("adjust_ref", "ns::T &", "object", false),
+            ("qualified_ptr", "ns::Task *", "short_name", true),
+            ("unqualified_ptr", "ns::Task *", "full_name", true),
+            ("alias_ref", "ns::Task &", "aliased", true),
         ] {
             let method = children(record).iter().find(|n| n["name"] == name).unwrap();
             let is_const = name.ends_with("ptr");
@@ -3139,7 +3159,7 @@ template struct Box<Both>;
 RETURN c1(void* self);
 "#.replace("NAME", name).replace("RETURN", result).replace("SUFFIX", suffix)
                 .replace("CONST", &is_const.to_string())
-                .replace("FIELD", if is_const { "p" } else { "object" });
+                .replace("FIELD", field);
             let parsed = contracts_sidecar::parse_sidecar_str(
                 "box.hh.contracts.hpp",
                 &source,
