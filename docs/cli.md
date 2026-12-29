@@ -1302,6 +1302,24 @@ establish valid arguments, lifetimes and entry into this implementation.
 The check excludes argument evaluation, other definitions selected by
 different flags and inlined copies.
 
+#### Checking a sanitized field load in Debug
+
+A `methods` array can select inline getters that return unsigned
+64-bit fields from an eight-byte-aligned record of 64-bit words.
+Choose a translation unit that emits each getter. Each method needs
+a separate source contract. The checker compares the declared layout,
+LLVM field index and byte offset, including the special case at offset
+zero. Nonzero offsets must fit a positive signed byte.
+
+The caller provides a live aligned receiver, initialized field, valid
+return address and 40 bytes of private writable stack. The field address
+must fit without wrapping. The AddressSanitizer shadow byte at
+`(address >> 3) + 0x7fff8000` must be readable and remain zero.
+Inspect `backend.shadow_guard` for the diagnostic descriptor and both
+handler addresses. The verifier checks both branches, the saved field
+address, load and return. The proof covers the path that skips both
+handlers. It assumes the shadow mapping and excludes invalid accesses.
+
 #### Checking a sanitized receiver in Debug
 
 For a Boolean literal, an inline null pointer return, a short string

@@ -3,6 +3,7 @@
 //! two relocations in Clang's conditional sanitizer call.
 pub mod arguments;
 pub mod inline;
+pub mod load;
 pub mod pair;
 pub mod pointer;
 pub mod receiver;

@@ -9,7 +9,7 @@ pub mod snapshot;
 mod source;
 mod zeros;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
-use contracts_exec::scalar_projection::{receiver as sanitized, unsigned};
+use contracts_exec::scalar_projection::{load, receiver as sanitized, unsigned};
 use contracts_exec::{
     llvm_ir::{compiler_command, discover_compiler, probe_compiler_identity},
     optional::{check, Projection},
@@ -628,12 +628,37 @@ pub {name} : (args frame : ℕ → ℕ) →
     Ok(project)
 }
 
+fn load_premises() -> Value {
+    json!([
+        "Only this exact implementation is checked. Callers must establish the dispatch target.",
+        "Slot 4 models the initialized unsigned 64-bit field. Clang layout, System V entry, no interference and unchanged loaded code apply.",
+        load::PREMISE,
+    ])
+}
+
 fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let module = if bridge { "scalar_bridge" } else { "scalar" };
     let mut project = AnTTProjectInput::new(module);
     let source = if bridge { &binding["binding"] } else { binding };
     let backend = &source["backend"];
     let spec = &source["specification"];
+    let debug = receiver::sanitized(source)?;
+    if debug != backend.get("shadow_guard").is_some() {
+        return Err("missing or unexpected shadow guard".into());
+    }
+    let offset = if debug {
+        let field = spec["field"].as_str().ok_or("missing read field")?;
+        let mut expected = load_premises();
+        if let Some(guard) = spec["guard"].as_str() {
+            expected.as_array_mut().unwrap().push(guard_premise(guard));
+        }
+        if source["premises"] != expected || spec.get("value_type").is_some() {
+            return Err("inconsistent sanitized load".into());
+        }
+        Some(load::validate(backend, field)?)
+    } else {
+        None
+    };
     if spec["field"].as_str().is_some_and(|s| s.contains('.'))
         || backend["projection"].get("nested_record").is_some()
     {
@@ -698,8 +723,12 @@ read args frame = refl
         );
         ("read", code)
     };
-    project.add_file("src/Lib.antt", crate::members::source_text(binding, &code)?);
     project.show_theorem(format!("{module}.{theorem}"));
+    let mut code = code;
+    if let (true, Some(offset)) = (bridge, offset) {
+        receiver::shadow_bridge(&mut project, &mut code, offset);
+    }
+    project.add_file("src/Lib.antt", crate::members::source_text(binding, &code)?);
     Ok(project)
 }
 
@@ -907,6 +936,7 @@ fn verify_in_plan(
         && !matches!(
             selection,
             Selection::Arguments(_)
+                | Selection::Scalar { .. }
                 | Selection::Unsigned(_)
                 | Selection::Zeros(_)
                 | Selection::Empty(_)
@@ -1272,11 +1302,22 @@ fn verify_in_plan(
                     .into());
                 }
             }
-            (contracts_exec::scalar_projection::check(&fields,layout,ir,&rebuilt,image)?,json!([
-                "Only this exact implementation is checked. Callers must establish the dispatch target.",
-                "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
-                "The value is the zero-extended integer bit pattern or a canonical Boolean byte (0 or 1).",
-                "A live aligned receiver, no interference, Clang layout, System V entry and unchanged loaded code apply."]))
+            if debug {
+                (
+                    load::check(&fields, layout, ir, &rebuilt, image)?,
+                    load_premises(),
+                )
+            } else {
+                (
+                    contracts_exec::scalar_projection::check(&fields, layout, ir, &rebuilt, image)?,
+                    json!([
+                        "Only this exact implementation is checked. Callers must establish the dispatch target.",
+                        "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
+                        "The value is the zero-extended integer bit pattern or a canonical Boolean byte (0 or 1).",
+                        "A live aligned receiver, no interference, Clang layout, System V entry and unchanged loaded code apply."
+                    ]),
+                )
+            }
         }
     };
     let image_sha = sha256_file(image)?;
