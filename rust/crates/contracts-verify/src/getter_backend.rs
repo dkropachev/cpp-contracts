@@ -153,7 +153,57 @@ pub(crate) fn scalar(binding: String, work: &Path, cache: &Path) -> Result<Value
     build_bound(binding, Model::Scalar, work, cache)
 }
 
+pub(crate) fn constant(
+    binding: String,
+    value: bool,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Constant(value), work, cache)
+}
+
+pub(super) fn constant_sources(binding: &str, value: bool) -> [(&'static str, String); 2] {
+    let bit = u8::from(value);
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound constant implementation {binding}
+#[total]
+pub fn verified() -> u8
+    ensures {{ result ≡ specs.source }}
+{{
+    return {bit}u8;
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return verified();
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ
+
+abbrev pub source : ℕ
+source = {bit}
+
+abbrev pub entry_status : ℕ
+entry_status = source
+"
+            ),
+        ),
+    ]
+}
+
 enum Model {
+    Constant(bool),
     Byte,
     Nullable(u8),
     Scalar,
@@ -211,6 +261,10 @@ fn build_bound(
         Model::Scalar => {
             files.extend(scalar_sources(&binding));
             "generated-scalar-projection"
+        }
+        Model::Constant(value) => {
+            files.extend(constant_sources(&binding, value));
+            "generated-constant-projection"
         }
         Model::Byte => "generated-byte-getter",
     };

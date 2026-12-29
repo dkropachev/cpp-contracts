@@ -124,6 +124,24 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let mut changed = proof.report().clone();
     changed["bridge"] = changed["source"]["antt_receipt"].clone();
     assert!(contracts_verify::projection::check_record(&changed).is_err());
+    if proof.report()["source"]["kind"] == "constant-return-projection" {
+        for key in ["constant", "code", "translation_unit"] {
+            let mut changed = proof.report().clone();
+            let binding = &mut changed["source"]["binding"];
+            match key {
+                "constant" => {
+                    binding["specification"]["constant"] =
+                        json!(!binding["specification"]["constant"].as_bool().unwrap())
+                }
+                "code" => binding["backend"]["body"]["code"] = json!("c3"),
+                _ => binding["translation_unit"] = json!("stub.cc"),
+            }
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{key}"
+            );
+        }
+    }
     let path = std::path::Path::new(proof.report()["retained_project"].as_str().unwrap());
     assert!(path.starts_with(root));
     let theorem = path.join("checked-artifacts/checked.theorem");
@@ -415,5 +433,106 @@ fn build(root: &std::path::Path) -> impl Fn(ExitCode) -> Value + '_ {
         } else {
             Value::Null
         }
+    }
+}
+#[test]
+fn virtual_bool_implementations_bind_the_header_unit_and_literal() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let header = root.join("include/flags.hh");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct base {
+ virtual bool yes() const noexcept = 0;
+ virtual bool no() const noexcept = 0;
+ virtual bool read() = 0;
+};
+struct flags : base {
+ const bool ready = true;
+ bool yes() const noexcept override { return true; }
+ bool no() const noexcept override { return false; }
+ bool read() override { return ready; }
+};
+}
+"#;
+    fs::write(&header, body).unwrap();
+    fs::write(
+        root.join("include/view.cc"),
+        "#include \"flags.hh\"\ndemo::flags instance;\nint main(){return 0;}\n",
+    )
+    .unwrap();
+    let spec = root.join("spec.json");
+    let side = root.join("include/flags.hh.contracts.hpp");
+    let mut contracts = String::new();
+    let mut specs = vec![];
+    for (prefix, name, result) in [
+        ("a", "yes", "true"),
+        ("b", "no", "false"),
+        ("c", "read", "self.ready"),
+    ] {
+        let literal = name != "read";
+        let suffix = if literal { " const noexcept" } else { "" };
+        let id = format!("clang:{}", prefix.repeat(64));
+        let offset = body.rfind(&format!("{name}()")).unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/flags.hh","line":body[..offset].lines().count(),
+            "column":offset - body[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":format!("bool (){suffix}"),
+            "qualifiers":{"const":literal,"static":false,"exception_specification":if literal {4} else {0},"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        contracts.push_str(&format!("//@ target demo::flags::{name}(){suffix}\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == {result}\n//@ throws false\n//@ modifies nothing\nbool contract_{}(flags& self);\n\n",prefix.repeat(20)));
+        let mut rule = if literal {
+            json!({"target_id":id,"constant":name=="yes"})
+        } else {
+            json!({"methods":[{"target_id":id,"field":"ready"}]})
+        };
+        rule["translation_unit"] = json!("include/view.cc");
+        specs.push(rule);
+    }
+    fs::write(&side, &contracts).unwrap();
+    let run = build(root);
+    for (rule, code) in specs.iter().zip(["b001c3", "31c0c3", "0fb64708c3"]) {
+        fs::write(&spec, rule.to_string()).unwrap();
+        let report = run(ExitCode::Pass);
+        let item = report["projections"].get(0).unwrap_or(&report);
+        let b = &item["binding"];
+        assert_eq!(b["source"], "include/flags.hh");
+        assert_eq!(b["translation_unit"], "include/view.cc");
+        assert_eq!(b["backend"]["body"]["code"], code);
+        let offset = b["backend"]["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let image = root.join("app");
+        let mut bytes = fs::read(&image).unwrap();
+        bytes[offset + 1] ^= 1;
+        fs::write(&image, &bytes).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+        bytes[offset + 1] ^= 1;
+        fs::write(&image, &bytes).unwrap();
+    }
+    let mut wrong = specs[0].clone();
+    wrong["translation_unit"] = json!("include/flags.hh");
+    fs::write(&spec, wrong.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, specs[0].to_string()).unwrap();
+    for (from, to) in [
+        ("result == true", "result == false"),
+        ("requires true", "requires false"),
+        ("demo::flags::yes", "other::demo::flags::yes"),
+    ] {
+        fs::write(&side, contracts.replacen(from, to, 1)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&side, &contracts).unwrap();
+    // Rebuild so that even a source change optimized to identical bytes
+    // must fail the literal-only check.
+    for replacement in ["return false;", "if (ready) return true; return true;"] {
+        fs::write(&header, body.replacen("return true;", replacement, 1)).unwrap();
+        build(root)(ExitCode::ToolOrIntegrityError);
     }
 }

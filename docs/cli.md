@@ -574,12 +574,46 @@ Both forms require an exact type match with the field, an 8-, 16-, 32-
 or 64-bit integer or a Boolean stored as 0 or 1. The field must be
 naturally aligned. Its offset can be zero. The normalized input holds
 the low bits of the field or argument, including for signed values. An inline method
-must be defined in the selected translation unit and retained as a symbol.
+must be visible in the selected translation unit and retained as a symbol.
 The verdict covers this symbol only. Each inlined copy in a caller needs
 separate evidence. The verifier checks the exact
 optimized LLVM load or store, Boolean conversion when applicable, object
 instructions and linked symbol bytes. A mismatch rejects the group. Each element of
 `projections` has its own source proof and conditional symbol result.
+
+#### Checking a Boolean return or a method defined in a header
+
+For a pure method defined inside a class, select a single Boolean literal
+with the JSON rule below. Replace the example ID with the ID in the sidecar.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "constant": true,
+  "translation_unit": "src/feature.cc"
+}
+```
+
+The method must take no arguments. The body must consist of a single
+`return true;` or `return false;` matching the rule. The four clauses must
+require `true`, ensure `result == true` or `result == false` as selected,
+throw `false` and modify `nothing`. A return that becomes constant only
+after optimization fails the source check. The checker binds the receiver
+and method to the full Itanium symbol and checks the LLVM Boolean return,
+the System V return in AL and the complete object and linked bodies.
+The two kernels check the resulting frame for arbitrary inputs. Rattle
+checks a separate function that returns the selected byte.
+
+For either a literal rule or a `methods` group, set `translation_unit` to
+the repository-relative source file whose compile command emitted the
+symbol. Omit it when the method is defined in that source file. If the
+definition is in a header, the compile command must include that header
+in its dependency list. The verifier binds both file digests and checks
+the include closure again on replay. Direct reads can use a const field.
+
+For virtual functions this check covers entry to the named implementation.
+The caller still needs to establish which override runs. Adjustment thunks,
+devirtualized calls and copies inlined into callers require separate checks.
 
 #### Including a linked method in the six-profile gate
 

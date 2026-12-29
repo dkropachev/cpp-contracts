@@ -1,5 +1,5 @@
 //! Exact x86-64 SysV leaf projections. A single compilation can supply many
-//! methods. Each must read or write one field at the independently read
+//! methods. Each returns a Boolean literal or accesses one field at its
 //! Clang layout offset, with no other instructions or relocations.
 use crate::{
     linked::{check_executable, Body},
@@ -38,15 +38,28 @@ fn bad() -> ExecError {
     ExecError::Extraction("unsupported scalar projection".into())
 }
 
-fn access(layout: &str, f: &Field) -> Result<Access> {
-    if !matches!(f.bits, 8 | 16 | 32 | 64) || (f.boolean && (f.bits != 8 || f.signed)) {
-        return Err(bad());
-    }
-    let byte_width = (f.bits / 8) as usize;
-    let class = format!("0 | class {}", f.receiver);
-    let record = format!("0 | struct {}", f.receiver);
-    let ty = if f.boolean { "_Bool" } else { &f.spelling };
-    let field = format!("  {ty} {}", f.name);
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Constant {
+    pub symbol: String,
+    pub receiver: String,
+    pub value: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Record {
+    size: usize,
+    dsize: usize,
+    record_align: usize,
+}
+
+fn record_layout(
+    layout: &str,
+    receiver: &str,
+    field: Option<&str>,
+) -> Result<(Record, Option<i32>)> {
+    let class = format!("0 | class {receiver}");
+    let record = format!("0 | struct {receiver}");
     let mut lines = layout.lines();
     let mut found = None;
     while let Some(line) = lines.next() {
@@ -59,7 +72,7 @@ fn access(layout: &str, f: &Field) -> Result<Access> {
         let mut pos = None;
         for row in lines.by_ref() {
             let (offset, member) = row.split_once(" | ").ok_or_else(bad)?;
-            if member == field {
+            if Some(member) == field {
                 if pos.is_some() {
                     return Err(bad());
                 }
@@ -72,28 +85,58 @@ fn access(layout: &str, f: &Field) -> Result<Access> {
                 let size = parse(size)?;
                 let dsize = parse(dsize)?;
                 let record_align = parse(align.strip_suffix(',').ok_or_else(bad)?)?;
-                let offset = pos.ok_or_else(bad)?;
-                if offset < 0
-                    || !record_align.is_power_of_two()
-                    || record_align < byte_width
-                    || !(offset as usize).is_multiple_of(byte_width)
-                    || dsize > size
-                    || offset as usize + byte_width > dsize
-                {
+                if !record_align.is_power_of_two() || dsize == 0 || dsize > size {
                     return Err(bad());
                 }
-                found = Some(Access {
-                    size,
-                    dsize,
-                    record_align,
-                    offset,
-                    bits: f.bits,
-                });
+                found = Some((
+                    Record {
+                        size,
+                        dsize,
+                        record_align,
+                    },
+                    pos,
+                ));
                 break;
             }
         }
     }
     found.ok_or_else(bad)
+}
+
+fn access(layout: &str, f: &Field) -> Result<Access> {
+    if !matches!(f.bits, 8 | 16 | 32 | 64) || (f.boolean && (f.bits != 8 || f.signed)) {
+        return Err(bad());
+    }
+    let byte_width = (f.bits / 8) as usize;
+    let ty = match (f.boolean, f.spelling.as_str()) {
+        (true, "const bool") if !f.write => "const _Bool",
+        (true, _) => "_Bool",
+        (false, name) => name,
+    };
+    let field = format!("  {ty} {}", f.name);
+    let (
+        Record {
+            size,
+            dsize,
+            record_align,
+        },
+        offset,
+    ) = record_layout(layout, &f.receiver, Some(&field))?;
+    let offset = offset.ok_or_else(bad)?;
+    if offset < 0
+        || record_align < byte_width
+        || !(offset as usize).is_multiple_of(byte_width)
+        || offset as usize + byte_width > dsize
+    {
+        return Err(bad());
+    }
+    Ok(Access {
+        size,
+        dsize,
+        record_align,
+        offset,
+        bits: f.bits,
+    })
 }
 
 fn bytes(a: &Access, write: bool) -> Result<Vec<u8>> {
@@ -187,6 +230,51 @@ fn store(ir: &str, f: &Field, a: &Access, align: usize) -> Result<()> {
     Ok(())
 }
 
+fn read_header<'a>(
+    ir: &'a str,
+    symbol: &str,
+    result: &str,
+    inline: bool,
+    record: &Record,
+) -> Result<std::str::Lines<'a>> {
+    let (linkage, read, attrs, separator, end) = if inline {
+        (
+            "linkonce_odr hidden",
+            "",
+            "",
+            ") %0) unnamed_addr #",
+            " comdat align 2 {",
+        )
+    } else {
+        (
+            "hidden",
+            "readonly ",
+            "captures(none) ",
+            ") %0) local_unnamed_addr #",
+            " align 2 {",
+        )
+    };
+    let head=format!("define {linkage} noundef {result} @{}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",symbol,record.record_align);
+    let mut lines = ir.lines();
+    let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
+    let header = lines
+        .find(|line| line.starts_with(&head))
+        .and_then(|s| s.strip_prefix(&head))
+        .and_then(|s| s.strip_suffix(end))
+        .ok_or_else(bad)?;
+    // Clang can omit local_unnamed_addr when a method address is
+    // significant. The ABI, instruction sequence and symbol still match.
+    let (span, attrs) = header
+        .split_once(separator)
+        .or_else(|| header.split_once(") %0) #"))
+        .ok_or_else(bad)?;
+    number(attrs)?;
+    if ![record.size, record.dsize].contains(&number(span)?) {
+        return Err(bad());
+    }
+    Ok(lines)
+}
+
 fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
     let align = 1usize
         << a.record_align
@@ -201,41 +289,13 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         (_, false, 8 | 16) => format!("zeroext i{}", a.bits),
         _ => format!("i{}", a.bits),
     };
-    let (linkage, read, attrs, separator, end) = if f.inline {
-        (
-            "linkonce_odr hidden",
-            "",
-            "",
-            ") %0) #",
-            " comdat align 2 {",
-        )
-    } else {
-        (
-            "hidden",
-            "readonly ",
-            "captures(none) ",
-            ") %0) local_unnamed_addr #",
-            " align 2 {",
-        )
+    let record = Record {
+        size: a.size,
+        dsize: a.dsize,
+        record_align: a.record_align,
     };
-    let head=format!("define {linkage} noundef {result} @{}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",f.symbol,a.record_align);
-    let mut lines = ir.lines().skip_while(|s| !s.starts_with(&head));
+    let mut lines = read_header(ir, &f.symbol, &result, f.inline, &record)?;
     let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
-    let header = lines
-        .next()
-        .and_then(|s| s.strip_prefix(&head))
-        .and_then(|s| s.strip_suffix(end))
-        .ok_or_else(bad)?;
-    // Clang can omit local_unnamed_addr when a method address is
-    // significant. The ABI, instruction sequence and symbol still match.
-    let (span, attrs) = header
-        .split_once(separator)
-        .or_else(|| header.split_once(") %0) #"))
-        .ok_or_else(bad)?;
-    number(attrs)?;
-    if ![a.size, a.dsize].contains(&number(span)?) {
-        return Err(bad());
-    }
     let (dest, ptr) = if a.offset == 0 {
         (2, 0)
     } else {
@@ -281,6 +341,55 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
     Ok(())
 }
 
+fn target(ir: &str) -> Result<()> {
+    if !ir.lines().any(|s|s==r#"target triple = "x86_64-unknown-linux-gnu""#)
+        || !ir.lines().any(|s|s==r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128""#) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+// In the SysV ABI a bool result occupies AL. Returning true via MOV
+// need not initialize the upper bits. XOR EAX,EAX returns false.
+impl Constant {
+    pub fn body(&self) -> Body {
+        let bytes = if self.value {
+            [0xb0, 1, 0xc3]
+        } else {
+            [0x31, 0xc0, 0xc3]
+        };
+        Body::leaf(&self.symbol, &bytes)
+    }
+}
+
+fn literal_body(f: &Constant, record: &Record, ir: &str) -> Result<Body> {
+    let mut lines = read_header(ir, &f.symbol, "zeroext i1", true, record)?;
+    if lines.next() != Some(&format!("  ret i1 {}", f.value)) || lines.next() != Some("}") {
+        return Err(bad());
+    }
+    Ok(f.body())
+}
+
+pub fn check_constant(
+    f: &Constant,
+    layout: &str,
+    ir: &str,
+    object: &Path,
+    image: &Path,
+) -> Result<Value> {
+    target(ir)?;
+    let (record, _) = record_layout(layout, &f.receiver, None)?;
+    let body = literal_body(f, &record, ir)?;
+    let raw = read_regular_bytes(object)?;
+    body.check_object(&parse_elf64_object_bytes(&raw, &object.to_string_lossy())?)?;
+    let data = read_regular_bytes(image)?;
+    let linked = check_executable(&data, &sha256_bytes(&data), std::slice::from_ref(&body))?;
+    Ok(json!({
+        "projection":f,"record":record,"body":body,"linked_image":linked,
+        "layout_sha256":sha256_bytes(layout.as_bytes()),"llvm_sha256":sha256_bytes(ir.as_bytes()),"object_sha256":sha256_bytes(&raw)
+    }))
+}
+
 pub fn check(
     fields: &[Field],
     layout: &str,
@@ -288,10 +397,10 @@ pub fn check(
     object: &Path,
     image: &Path,
 ) -> Result<Vec<Value>> {
-    if fields.is_empty() || !ir.lines().any(|s|s==r#"target triple = "x86_64-unknown-linux-gnu""#)
-        || !ir.lines().any(|s|s==r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128""#) {
+    if fields.is_empty() {
         return Err(bad());
     }
+    target(ir)?;
     let raw = read_regular_bytes(object)?;
     let obj = parse_elf64_object_bytes(&raw, &object.to_string_lossy())?;
     let mut accesses = Vec::new();
@@ -325,6 +434,51 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_requires_the_exact_abi_and_return() {
+        let layout = "0 | struct demo::flags
+ | [sizeof=16, dsize=9, align=8,";
+        let (record, _) = record_layout(layout, "demo::flags", None).unwrap();
+        let ir = "define linkonce_odr hidden noundef zeroext i1 @yes(ptr noundef nonnull align 8 dereferenceable(9) %0) unnamed_addr #1 comdat align 2 {
+  ret i1 true
+}";
+        let mut f = Constant {
+            symbol: "yes".into(),
+            receiver: "demo::flags".into(),
+            value: true,
+        };
+        assert_eq!(literal_body(&f, &record, ir).unwrap().code, "b001c3");
+        for (from, to) in [
+            ("@yes", "@other"),
+            ("true", "false"),
+            (
+                "i1 true",
+                "i1 true
+  unreachable",
+            ),
+            ("zeroext i1", "i8"),
+            ("align 8", "align 4"),
+            ("dereferenceable(9)", "dereferenceable(8)"),
+            (
+                "ret i1 true",
+                "store i8 0, ptr %0
+  ret i1 true",
+            ),
+        ] {
+            assert!(
+                literal_body(&f, &record, &ir.replace(from, to)).is_err(),
+                "{to}"
+            );
+        }
+        f.value = false;
+        assert_eq!(
+            literal_body(&f, &record, &ir.replace("true", "false"))
+                .unwrap()
+                .code,
+            "31c0c3"
+        );
+    }
 
     #[test]
     fn boolean_is_a_canonical_byte_at_the_exact_field_offset() {

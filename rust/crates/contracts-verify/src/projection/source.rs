@@ -261,15 +261,140 @@ fn setter<'a>(
     Some(member)
 }
 
-/// Bind a single field read or write to its declaration in the same record.
+/// Bind a method to its declaration in the same record.
+struct Definition<'a> {
+    record: &'a Value,
+    definition: &'a Value,
+    decl: &'a Value,
+    inline: bool,
+}
+
+fn resolve<'a>(t: &TargetBlock, path: &Path, roots: &'a [Value]) -> Option<Definition<'a>> {
+    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+    let class = receiver.rsplit("::").next()?;
+    let owner = &t.bind.owner;
+    let record = unique(roots.iter().filter(|n| {
+        n["kind"] == "CXXRecordDecl" && n["name"] == class && n["completeDefinition"] == true
+    }))?;
+    if owner.column.is_none() || owner.offset.is_none() || record["tagUsed"] == "union" {
+        return None;
+    }
+    let path = path.to_str()?;
+    let matches = |n: &Value| {
+        n["kind"] == "CXXMethodDecl"
+            && n["name"] == method
+            && n["loc"]["line"] == owner.line
+            && n["loc"]["col"].as_u64() == owner.column
+            && n["loc"]["offset"].as_u64() == owner.offset
+    };
+    // The class filter emits out-of-line methods as independent AST roots.
+    // In-class methods must be in their bound source file, including a header.
+    let outside = roots.iter().filter(|n| {
+        matches(n) && n["loc"]["file"] == path && n["parentDeclContextId"] == record["id"]
+    });
+    let inside = children(record).iter().filter(|n| {
+        matches(n)
+            && record["loc"]["file"] == path
+            && n["loc"]["file"].as_str().is_none_or(|file| file == path)
+    });
+    let definition = unique(outside.chain(inside))?;
+    let inline = definition.get("parentDeclContextId").is_none();
+    let decl = if !inline {
+        let prev = unique(children(record).iter().filter(|d| {
+            d["kind"] == "CXXMethodDecl"
+                && d["id"] == definition["previousDecl"]
+                && d["name"] == method
+        }))?;
+        if !t.bind.canonical_signature.starts_with("void (")
+            && children(prev).iter().any(|n| n["kind"] != "FullComment")
+        {
+            return None;
+        }
+        prev
+    } else {
+        definition
+    };
+    Some(Definition {
+        record,
+        definition,
+        decl,
+        inline,
+    })
+}
+
+// Only the selected implementation is proved. Virtual dispatch and thunks
+// require separate call-site evidence. Attributes that can affect evaluation
+// or code generation are not ignored.
+fn read_body(definition: &Value) -> Option<&Value> {
+    let body = unique(children(definition).iter().filter(|n| {
+        !matches!(
+            n["kind"].as_str(),
+            Some("FullComment" | "OverrideAttr" | "FinalAttr")
+        )
+    }))?;
+    (body["kind"] == "CompoundStmt").then_some(body)
+}
+
+pub(super) fn constant(
+    expected: bool,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::Constant> {
+    let Definition {
+        definition, inline, ..
+    } = resolve(t, path, roots)?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let signature = &t.bind.canonical_signature;
+    if !inline
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || !signature.starts_with("bool ()")
+        || ty(definition)? != signature
+        || definition["storageClass"] == "static"
+        || definition["isImplicit"] == true
+        || !crate::members::getter_contract(t, &format!("result == {expected}"), None)
+    {
+        return None;
+    }
+    let literal = only(
+        only(read_body(definition)?, "ReturnStmt")?,
+        "CXXBoolLiteralExpr",
+    )?;
+    if literal["value"] != expected || ty(literal)? != "bool" || !children(literal).is_empty() {
+        return None;
+    }
+    // A literal has no CXXThisExpr to identify its receiver. Match the entire
+    // Itanium name, since Clang's AST dump filter also matches substrings.
+    let mut symbol = if t.bind.qualifiers.is_const {
+        "_ZNK"
+    } else {
+        "_ZN"
+    }
+    .to_owned();
+    for name in t.qualified_name.split("::") {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return None;
+        }
+        symbol.push_str(&format!("{}{name}", name.len()));
+    }
+    symbol.push_str("Ev");
+    if definition["mangledName"] != symbol {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::Constant {
+        symbol,
+        receiver: receiver.to_owned(),
+        value: expected,
+    })
+}
+
 pub(super) fn scalar(
     spec: &super::Method,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::Field> {
-    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
-    let class = receiver.rsplit("::").next()?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
     if t.status != contracts_schema::AnnotationStatus::Ready {
         return None;
     }
@@ -302,46 +427,12 @@ pub(super) fn scalar(
         _ => return None,
     };
     let boolean = ret == "bool";
-    let owner = &t.bind.owner;
-    let record = unique(roots.iter().filter(|n| {
-        n["kind"] == "CXXRecordDecl" && n["name"] == class && n["completeDefinition"] == true
-    }))?;
-    if owner.column.is_none() || owner.offset.is_none() || record["tagUsed"] == "union" {
-        return None;
-    }
-    let path = path.to_str()?;
-    let matches = |n: &Value| {
-        n["kind"] == "CXXMethodDecl"
-            && n["name"] == method
-            && n["loc"]["line"] == owner.line
-            && n["loc"]["col"].as_u64() == owner.column
-            && n["loc"]["offset"].as_u64() == owner.offset
-    };
-    // The class filter emits out-of-line methods as independent AST roots.
-    // In-class methods must be in the translation unit itself.
-    let outside = roots.iter().filter(|n| {
-        matches(n) && n["loc"]["file"] == path && n["parentDeclContextId"] == record["id"]
-    });
-    let inside = children(record).iter().filter(|n| {
-        matches(n)
-            && record["loc"]["file"] == path
-            && n["loc"]["file"].as_str().is_none_or(|file| file == path)
-    });
-    let definition = unique(outside.chain(inside))?;
-    let inline = definition.get("parentDeclContextId").is_none();
-    let decl = if !inline {
-        let prev = unique(children(record).iter().filter(|d| {
-            d["kind"] == "CXXMethodDecl"
-                && d["id"] == definition["previousDecl"]
-                && d["name"] == method
-        }))?;
-        if !write && children(prev).iter().any(|n| n["kind"] != "FullComment") {
-            return None;
-        }
-        prev
-    } else {
-        definition
-    };
+    let Definition {
+        record,
+        definition,
+        decl,
+        inline,
+    } = resolve(t, path, roots)?;
     let field = unique(
         children(record)
             .iter()
@@ -356,16 +447,12 @@ pub(super) fn scalar(
         }
         setter(t, &spec.field, definition, decl, ret)?
     } else {
-        let body = unique(
-            children(definition)
-                .iter()
-                .filter(|n| n["kind"] != "FullComment"),
-        )?;
+        let body = read_body(definition)?;
         let read = only(only(body, "ReturnStmt")?, "ImplicitCastExpr")?;
-        if body["kind"] != "CompoundStmt"
-            || ty(definition)? != format!("{spelling} (){suffix}")
+        let result_spelling = spelling.strip_prefix("const ").unwrap_or(spelling);
+        if ty(definition)? != format!("{result_spelling} (){suffix}")
             || read["castKind"] != "LValueToRValue"
-            || ty(read)? != ty(field)?
+            || ty(read)? != ret
         {
             return None;
         }
@@ -377,18 +464,24 @@ pub(super) fn scalar(
     } else {
         ""
     };
+    let field_cv = if !write && ty(field)? == format!("const {ret}") {
+        "const "
+    } else {
+        ""
+    };
+    let member_cv = if cv.is_empty() { field_cv } else { cv };
     if decl["mangledName"] != symbol
-        || decl["virtual"] == true
+        || (decl["virtual"] == true && (write || !inline))
         || decl["storageClass"] == "static"
         || decl["isImplicit"] == true
         || decl["type"] != definition["type"]
         || field["isBitfield"] == true
         || field["mutable"] == true
-        || ty(field)? != ret
+        || ty(field)? != format!("{field_cv}{ret}")
         || member["referencedMemberDecl"] != field["id"]
         || member["isArrow"] != true
         || member["name"] != spec.field
-        || ty(member)? != format!("{cv}{}", ty(field)?)
+        || ty(member)? != format!("{member_cv}{ret}")
         || ty(this)? != format!("{cv}{receiver} *")
     {
         return None;

@@ -52,7 +52,10 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
             ),
         ]),
     };
-    if p["source"]["kind"] == "scalar-field-projection" {
+    if matches!(
+        p["source"]["kind"].as_str(),
+        Some("scalar-field-projection" | "constant-return-projection")
+    ) {
         evidence.facts.insert(
             Kind::MemberEquation,
             evidence.facts[&Kind::SourceContract].clone(),

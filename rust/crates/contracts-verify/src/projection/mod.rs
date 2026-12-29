@@ -36,11 +36,80 @@ struct Method {
     guard: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConstantSpec {
+    target_id: String,
+    constant: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_unit: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Selection {
     Nullable(Spec),
-    Scalar { methods: Vec<Method> },
+    Constant(ConstantSpec),
+    Scalar {
+        methods: Vec<Method>,
+        translation_unit: Option<String>,
+    },
+}
+
+impl Selection {
+    fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
+        match self {
+            Self::Nullable(_) => owner,
+            Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
+            Self::Scalar {
+                translation_unit, ..
+            } => translation_unit.as_deref().unwrap_or(owner),
+        }
+    }
+}
+
+fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+    let module = if bridge {
+        "constant_bridge"
+    } else {
+        "constant_return"
+    };
+    let b = if bridge { &binding["binding"] } else { binding };
+    let expected = b["specification"]["constant"]
+        .as_bool()
+        .ok_or("missing Boolean result")?;
+    let backend = &b["backend"];
+    let projection: contracts_exec::scalar_projection::Constant =
+        serde_json::from_value(backend["projection"].clone())?;
+    let locations = backend["linked_image"]["locations"]
+        .as_array()
+        .ok_or("missing symbol locations")?;
+    if projection.value != expected
+        || backend["body"] != json!(projection.body())
+        || locations.len() != 1
+        || locations[0]["symbol"] != projection.symbol
+        || locations[0]["size"] != 3
+    {
+        return Err("constant does not match the implementation".into());
+    }
+    let value = u8::from(projection.value);
+    let want = u8::from(expected);
+    let theorem = format!(
+        "
+pub literal_result : (args frame : ℕ → ℕ) →
+    let m = put frame 0 0 in
+    run (finish 1 (literal {value}) (literal 0)) args m ≡
+    put (put (put m 0 1) 1 {want}) 3 0
+literal_result args frame = refl
+"
+    );
+    let mut project = AnTTProjectInput::new(module);
+    project.add_file(
+        "src/Lib.antt",
+        crate::members::source_text(binding, &theorem)?,
+    );
+    project.show_theorem(format!("{module}.literal_result"));
+    Ok(project)
 }
 
 fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
@@ -195,7 +264,8 @@ pub fn verify(
     )?;
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
-        Selection::Scalar { methods } => methods.iter().map(|g| g.target_id.as_str()).collect(),
+        Selection::Constant(s) => vec![&s.target_id],
+        Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
     if ids.is_empty()
         || ids.len() > 128
@@ -229,11 +299,14 @@ pub fn verify(
     }
     let source = strict_contained_path(&root, &sc.source_relpath)?;
     let source_sha = sha256_file(&source)?;
+    let unit_rel = selection.unit(&sc.source_relpath);
+    let unit = strict_contained_path(&root, unit_rel)?;
+    let unit_sha = sha256_file(&unit)?;
     let db = read_regular_bytes(database)?;
     let rows: Vec<RawCompileCommand> = serde_json::from_slice(&db)?;
     let selected = rows
         .iter()
-        .filter(|e| Path::new(&e.file) == source)
+        .filter(|e| Path::new(&e.file) == unit)
         .collect::<Vec<_>>();
     let [row] = selected.as_slice() else {
         return Err("expected one exact compile command".into());
@@ -278,15 +351,15 @@ pub fn verify(
         if let Some(dest) = dest {
             cmd.arg("-o").arg(dest);
         }
-        let output = cmd.arg(&source).output()?;
+        let output = cmd.arg(&unit).output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
-        Ok((output.stdout, dependencies(&root, &source, &dep, "unit:")?))
+        Ok((output.stdout, dependencies(&root, &unit, &dep, "unit:")?))
     };
     let ns = match &selection {
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
-        Selection::Scalar { .. } => receiver,
+        Selection::Scalar { .. } | Selection::Constant(_) => receiver,
     };
     if ns.is_empty()
         || !ns
@@ -311,7 +384,8 @@ pub fn verify(
         Some(&ll),
     )?;
     let (_, obj_deps) = compile(&["-c"], Some(&rebuilt))?;
-    if initial_deps != deps
+    if (unit != source && deps.get(&sc.source_relpath) != Some(&source_sha))
+        || initial_deps != deps
         || llvm_deps != deps
         || obj_deps != deps
         || sha256_file(&rebuilt)? != sha256_file(&object)?
@@ -330,7 +404,16 @@ pub fn verify(
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
         }
-        Selection::Scalar { methods } => {
+        Selection::Constant(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let literal = source::constant(spec.constant, first, &source, &roots)
+                .ok_or("unsupported Boolean return or contract")?;
+            (vec![contracts_exec::scalar_projection::check_constant(&literal, layout, &ir, &rebuilt, image)?], json!([
+                "A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply.",
+                "Only this exact implementation is checked. Callers must establish the dispatch target."
+            ]))
+        }
+        Selection::Scalar { methods, .. } => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let fields = methods
                 .iter()
@@ -341,6 +424,7 @@ pub fn verify(
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             (contracts_exec::scalar_projection::check(&fields,layout,&ir,&rebuilt,image)?,json!([
+                "Only this exact implementation is checked. Callers must establish the dispatch target.",
                 "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
                 "The value is the zero-extended integer bit pattern or a canonical Boolean byte (0 or 1).",
                 "A live aligned receiver, no interference, Clang layout, System V entry and unchanged loaded code apply."]))
@@ -356,10 +440,11 @@ pub fn verify(
         }
         let specification = match &selection {
             Selection::Nullable(spec) => json!(spec),
-            Selection::Scalar { methods } => json!(methods[index]),
+            Selection::Constant(spec) => json!(spec),
+            Selection::Scalar { methods, .. } => json!(methods[index]),
         };
         let mut premises = premises.clone();
-        if let Selection::Scalar { methods } = &selection {
+        if let Selection::Scalar { methods, .. } = &selection {
             if let Some(guard) = &methods[index].guard {
                 premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
                     format!("The caller must establish {guard}(self). This check does not establish the predicate or its satisfiability.")
@@ -367,13 +452,17 @@ pub fn verify(
             }
         }
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
-            "source_sha256":source_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
+            "source_sha256":source_sha,"translation_unit":unit_rel,"translation_unit_sha256":unit_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
             "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":sha256_bytes(&db),"arguments":args,
             "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
             Selection::Nullable(spec) => (
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
+            ),
+            Selection::Constant(_) => (
+                "constant-return-projection",
+                constant_project(&binding, false)?,
             ),
             Selection::Scalar { .. } => {
                 ("scalar-field-projection", scalar_project(&binding, false)?)
@@ -387,6 +476,7 @@ pub fn verify(
     if config_sha != sha256_file(config)?
         || compiler != probe_compiler_identity(&discover_compiler("clang++")?)?
         || source_sha != sha256_file(&source)?
+        || unit_sha != sha256_file(&unit)?
         || sha256_file(&strict_contained_path(&root, &sc.relpath)?)? != sc.sha256
         || sha256_file(&object)? != object_sha
         || sha256_file(image)? != image_sha
@@ -397,7 +487,7 @@ pub fn verify(
         return Err("input changed during verification".into());
     }
     match selection {
-        Selection::Nullable(_) => Ok(reports.remove(0)),
+        Selection::Nullable(_) | Selection::Constant(_) => Ok(reports.remove(0)),
         Selection::Scalar { .. } => Ok(
             json!({"kind":"scalar-projections","projections":reports,"whole_project_complete":false}),
         ),
@@ -480,6 +570,16 @@ impl Checked {
                 "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
+        } else if source["kind"] == "constant-return-projection" {
+            let value =
+                serde_json::from_value(source["binding"]["specification"]["constant"].clone())?;
+            let bridge = run(constant_project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::constant(binding, value, work, cache)?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":["The supplied build and linked image define the deployment being checked.",
+                "The exact symbol is entered directly. Virtual dispatch and inlined callers are outside this proof.",
+                "The Rattle theorem checks the constant byte. The mapping uses the checked Clang and System V Boolean return forms."]})]
         } else {
             let fallback =
                 serde_json::from_value(source["binding"]["specification"]["absent"].clone())?;
@@ -544,9 +644,15 @@ impl Checked {
         let side = strict_contained_path(&self.root, get("sidecar")?)?;
         let rule = strict_contained_path(&self.root, &r.spec)?;
         let raw = read_regular_bytes(&rule)?;
-        let expected = match serde_json::from_slice::<Selection>(&raw)? {
+        let selection = serde_json::from_slice::<Selection>(&raw)?;
+        if selection.unit(get("source")?) != get("translation_unit")? {
+            return Err("changed projection translation unit".into());
+        }
+        let unit = strict_contained_path(&self.root, get("translation_unit")?)?;
+        let expected = match selection {
             Selection::Nullable(spec) => json!(spec),
-            Selection::Scalar { methods } => {
+            Selection::Constant(spec) => json!(spec),
+            Selection::Scalar { methods, .. } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
                 if self.report["scalar_bindings"].as_array().map(Vec::len) != Some(methods.len()) {
                     return Err("changed scalar group".into());
@@ -566,6 +672,8 @@ impl Checked {
             b["directory"],
             b["source"],
             b["source_sha256"],
+            b["translation_unit"],
+            b["translation_unit_sha256"],
             b["sidecar"],
             b["sidecar_sha256"],
             b["profile"],
@@ -597,6 +705,8 @@ impl Checked {
             || r.profile != b["profile"]
             || json!(compiler) != b["compiler"]
             || sha256_file(&src)? != b["source_sha256"]
+            || sha256_file(&unit)? != b["translation_unit_sha256"]
+            || args.last().map(Path::new) != Some(unit.as_path())
             || sha256_file(&side)? != b["sidecar_sha256"]
             || sha256_file(&self.root.join("contracts.toml"))? != b["config_sha256"]
             || sha256_file(&r.database)? != b["database_sha256"]
@@ -613,11 +723,11 @@ impl Checked {
             .args(opts)
             .args(["-E", "-MT", "unit", "-MD", "-MF"])
             .arg(&dep)
-            .arg(&src)
+            .arg(&unit)
             .output()?;
         if !result.status.success()
             || sha256_bytes(&result.stdout) != b["preprocessed_sha256"]
-            || canonical_json_sha256(&dependencies(&self.root, &src, &dep, "unit:")?)?
+            || canonical_json_sha256(&dependencies(&self.root, &unit, &dep, "unit:")?)?
                 != b["dependencies_sha256"]
         {
             return Err("projection include closure changed".into());
@@ -702,6 +812,17 @@ pub fn check_record(report: &Value) -> Result<()> {
                 "generated-scalar-projection",
                 scalar_project(b, false)?,
                 scalar_project(source, true)?,
+                files,
+            )
+        }
+        Some("constant-return-projection") => {
+            let value = serde_json::from_value(b["specification"]["constant"].clone())?;
+            let files = crate::getter_backend::constant_sources(&pair, value);
+            (
+                pair,
+                "generated-constant-projection",
+                constant_project(b, false)?,
+                constant_project(source, true)?,
                 files,
             )
         }
