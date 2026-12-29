@@ -880,6 +880,29 @@ fn normalize_anon(s: &str) -> String {
     s.replace("(anonymous namespace)", "(anonymous)")
 }
 
+fn unnamed_record_matches(ast_rec: &str, sig_rec: &str) -> bool {
+    let a_parts: Vec<&str> = ast_rec.split("::").collect();
+    let s_parts: Vec<&str> = sig_rec.split("::").collect();
+    if a_parts.len() != s_parts.len() {
+        return false;
+    }
+    a_parts.into_iter().zip(s_parts).all(|(a, s)| {
+        if a == s {
+            return true;
+        }
+        let Some((a_head, a_loc)) = a.strip_suffix(')').and_then(|x| x.split_once(" at ")) else {
+            return false;
+        };
+        let Some((s_head, s_loc)) = s.strip_suffix(')').and_then(|x| x.split_once(" at ")) else {
+            return false;
+        };
+        a_head.starts_with("(unnamed ")
+            && a_head == s_head
+            && a_loc.starts_with('/')
+            && a_loc.ends_with(&format!("/{s_loc}"))
+    })
+}
+
 fn strip_template_args(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut depth = 0usize;
@@ -907,17 +930,19 @@ fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> 
                     }
                     let nr = normalize_anon(r);
                     let ne = normalize_anon(record);
-                    if nr == ne {
+                    if nr == ne || unnamed_record_matches(&nr, &ne) {
                         return true;
                     }
                     allow_template_args
-                        && strip_template_args(&nr).is_some_and(|stripped| stripped == ne)
+                        && strip_template_args(&nr).is_some_and(|stripped| {
+                            stripped == ne || unnamed_record_matches(&stripped, &ne)
+                        })
                 })
         });
     }
     if matches!(
         n["kind"].as_str(),
-        Some("IntegerLiteral" | "CXXBoolLiteralExpr")
+        Some("IntegerLiteral" | "CXXBoolLiteralExpr" | "CXXNullPtrLiteralExpr")
     ) {
         return true;
     }
@@ -1185,8 +1210,89 @@ pub fn enum_like_type(ty: &str) -> bool {
         && ty != "void"
 }
 
+fn strip_tag_prefix(s: &str) -> &str {
+    let s = s.trim_start_matches("::");
+    s.strip_prefix("struct ")
+        .or_else(|| s.strip_prefix("class "))
+        .or_else(|| s.strip_prefix("union "))
+        .unwrap_or(s)
+        .trim_start_matches("::")
+}
+
 fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
-    ast_name == sig_name || sig_name.ends_with(&format!("::{ast_name}"))
+    let a = strip_tag_prefix(ast_name);
+    let s = strip_tag_prefix(sig_name);
+    a == s || s.ends_with(&format!("::{a}"))
+}
+
+fn same_pointer_return(expr_ty: &str, ret_ty: &str) -> bool {
+    let a = strip_top_const(expr_ty);
+    let r = strip_top_const(ret_ty);
+    if !value_type(a) || scalar(a) || !value_type(r) || scalar(r) {
+        return false;
+    }
+    let Some(a_base) = a.strip_suffix(" *") else {
+        return false;
+    };
+    let Some(r_base) = r.strip_suffix(" *") else {
+        return false;
+    };
+    let (a_const, a_name) = match a_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, a_base),
+    };
+    let (r_const, r_name) = match r_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, r_base),
+    };
+    (!a_const || r_const) && same_qualified_name(a_name, r_name)
+}
+
+fn raw_ptr_member(n: &Value) -> Option<String> {
+    let n = strip_noop(n);
+    if n["kind"] == "MemberExpr" {
+        let t = strip_top_const(ty(n)?);
+        if value_type(t) && !scalar(t) {
+            return member_path(n);
+        }
+        return None;
+    }
+    pointer_field(n)
+}
+
+fn dependent_pointer_compare(n: &Value) -> Option<Read> {
+    let n = strip_noop(n);
+    if n["kind"] == "MemberExpr" {
+        return raw_ptr_member(n).map(|field| Read::CompareNullPtr {
+            field,
+            is_not_null: true,
+        });
+    }
+    if n["kind"] == "UnaryOperator" && n["opcode"] == "!" {
+        return raw_ptr_member(one(n)?).map(|field| Read::CompareNullPtr {
+            field,
+            is_not_null: false,
+        });
+    }
+    if n["kind"] == "BinaryOperator" {
+        let [a, b] = children(n) else { return None };
+        let op = n["opcode"].as_str()?;
+        if matches!(op, "==" | "!=") {
+            if let Some(field) = raw_ptr_member(a).filter(|_| is_nullptr_literal(b)) {
+                return Some(Read::CompareNullPtr {
+                    field,
+                    is_not_null: op == "!=",
+                });
+            }
+            if let Some(field) = raw_ptr_member(b).filter(|_| is_nullptr_literal(a)) {
+                return Some(Read::CompareNullPtr {
+                    field,
+                    is_not_null: op == "!=",
+                });
+            }
+        }
+    }
+    None
 }
 
 fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
@@ -1540,15 +1646,41 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             }
             let ret = single_return_stmt(body)?;
             let expression = one(ret)?;
+            let ast_result_ty = ty(node).and_then(|t| split_signature(t).map(|(r, _)| r));
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
-                if !same_ref_target_type(expr_ty, result_ty)
+                let type_ok = same_ref_target_type(expr_ty, result_ty)
+                    || (templated
+                        && ast_result_ty.is_some_and(|art| {
+                            lvalue_ref_type(art) && same_ref_target_type(expr_ty, art)
+                        }));
+                if !type_ok
                     || !has_this(expression)
                     || !receiver_matches_mode(expression, record, templated)
                 {
                     return None;
                 }
                 return Some(Member::Getter(Read::RefField(member_path(expression)?)));
+            }
+            if templated
+                && value_type(result_ty)
+                && !scalar(result_ty)
+                && strip_noop(expression)["kind"] == "MemberExpr"
+            {
+                let expr_ty = ty(strip_noop(expression))?;
+                if ast_result_ty.is_some_and(|art| same_pointer_return(expr_ty, art))
+                    && has_this(expression)
+                    && receiver_matches_mode(expression, record, true)
+                {
+                    return Some(Member::Getter(Read::Field(member_path(expression)?)));
+                }
+            }
+            if templated && result_ty == "bool" {
+                if let Some(cmp) = dependent_pointer_compare(expression) {
+                    if has_this(expression) && receiver_matches_mode(expression, record, true) {
+                        return Some(Member::Getter(cmp));
+                    }
+                }
             }
             if enum_like_type(result_ty) {
                 let expr_ty = ty(expression)?;
@@ -2933,5 +3065,67 @@ unsigned long c2(const void* self) noexcept;
         collect(&root, &mut got);
         let field = Some("x".to_owned());
         assert_eq!(got, [field.clone(), None, None, field.clone(), field, None]);
+    }
+
+    #[test]
+    fn unnamed_struct_paths_tag_prefixes_and_dependent_template_pointer_getters() {
+        assert!(unnamed_record_matches(
+            "seastar::net::qp_stats::(unnamed struct at /seastar/include/seastar/net/net.hh:193:5)::(unnamed struct at /seastar/include/seastar/net/net.hh:196:9)",
+            "seastar::net::qp_stats::(unnamed struct at include/seastar/net/net.hh:193:5)::(unnamed struct at include/seastar/net/net.hh:196:9)",
+        ));
+        assert!(!unnamed_record_matches(
+            "seastar::net::qp_stats::(unnamed struct at /seastar/include/seastar/net/other.hh:193:5)",
+            "seastar::net::qp_stats::(unnamed struct at include/seastar/net/net.hh:193:5)",
+        ));
+        assert!(!unnamed_record_matches(
+            "seastar::net::qp_stats::(unnamed union at /seastar/include/seastar/net/net.hh:193:5)",
+            "seastar::net::qp_stats::(unnamed struct at include/seastar/net/net.hh:193:5)",
+        ));
+        assert!(same_ref_target_type("const struct sockaddr_in", "const sockaddr_in &"));
+        assert!(same_pointer_return("T *const", "T *"));
+        assert!(same_pointer_return("T *const", "const T *"));
+        assert!(!same_pointer_return("const T *const", "T *"));
+
+        let ptr_member = json!({
+            "kind": "MemberExpr",
+            "name": "_p",
+            "isArrow": true,
+            "referencedMemberDecl": "f_p",
+            "type": {"qualType": "T *const"},
+            "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Box<T> *"}}]
+        });
+        assert_eq!(
+            dependent_pointer_compare(&ptr_member),
+            Some(Read::CompareNullPtr {
+                field: "_p".into(),
+                is_not_null: true,
+            })
+        );
+        let eq_null = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                ptr_member,
+                {"kind": "CXXNullPtrLiteralExpr", "type": {"qualType": "std::nullptr_t"}}
+            ]
+        });
+        assert_eq!(
+            dependent_pointer_compare(&eq_null),
+            Some(Read::CompareNullPtr {
+                field: "_p".into(),
+                is_not_null: false,
+            })
+        );
+        assert!(receiver_matches_mode(&eq_null, "demo::Box", true));
+        let non_ptr_member = json!({
+            "kind": "MemberExpr",
+            "name": "_obj",
+            "isArrow": true,
+            "referencedMemberDecl": "f_obj",
+            "type": {"qualType": "demo::SmartPtr<T>"},
+            "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Box<T> *"}}]
+        });
+        assert!(dependent_pointer_compare(&non_ptr_member).is_none());
     }
 }
