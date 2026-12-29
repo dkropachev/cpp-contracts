@@ -408,6 +408,38 @@ rechecks the probes independently.
 `scoped_preparation_ms` measures extraction or restoration before the two
 target passes. Neither measure contributes to the full proof hit rate.
 
+#### Checking one-shot callback dispatch
+
+Use `contracts --root /source --container never callbacks --profile demo`
+for a standalone header check. Use repeated `--define NAME=VALUE` arguments
+when the header needs configuration. The project supplies one pair of
+active sidecar IDs in `contracts/callbacks.json`.
+
+```json
+{
+  "caller": "replace with the loop method ID",
+  "callee": "replace with the nested registration method ID",
+  "detach": "remove",
+  "guard": "delivered",
+  "callback": "listener"
+}
+```
+
+The checker follows the direct member call on the front element of the
+same list tested for emptiness. It verifies argument forwarding and checks
+the entire callee. The callee must detach, exchange a Boolean guard with
+true, and invoke its callable only on the first delivery. There may be no
+further receiver access. Both kernels check the two guard values, their
+transfer through the call and a reentrant delivery.
+
+The model stops at transfer to the callback. It assumes standard exchange,
+list and detach semantics, a live registration, and no replacement or
+interfering mutation. Reentry requires a still-live registration. A callback
+may destroy that registration. The caller claim starts at the loop guard.
+No claim covers loop termination, arbitrary callback effects, or the full
+function contracts. The six-profile adapter records these scoped results
+in `callback_reports` and rechecks the rule and header inputs on reuse.
+
 #### Using generated parser headers
 
 For a checkout with six configured CMake builds, pass

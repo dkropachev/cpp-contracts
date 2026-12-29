@@ -146,6 +146,7 @@ pub fn verify(
         "Initialized scalar or pointer fields of a live object, or distinct writable fields during construction or setter execution, with no interference.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
         "For constructors and setters, written fields are distinct non-bitfields and all stored values fit; pointer values preserve identity without dereference.".to_string(),
+        "For by-value copy getters, the selected copy constructor preserves value equality without modifying receiver state; for constructors with additional base or member initializers, those initializers neither throw nor interfere with the tracked fields.".to_string(),
         "Arithmetic, zero-comparisons and power-of-two bitmasks use the unsigned LP64 word width. Mathematical interpretations require no wraparound.".to_string()
     ]);
     for (id, member) in found {
