@@ -1341,3 +1341,123 @@ fn review_cycle1_findings_1_2_3_4_9_11_12_regressions() {
     assert!(!eq_rev.equivalent);
     assert!(eq_rev.mismatches.iter().any(|m| m.field == "source_revision"));
 }
+
+#[test]
+fn scoped_results_reuse_only_the_checked_binding_and_preserve_full_gaps() {
+    use contracts_incremental::obligations::{Catalog, Evidence, Fact, Kind};
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_demo_repo(&repo);
+    let profile = "c++23-dev".to_string();
+    let mut cfg = IncrementalPassConfig {
+        repo_root: repo,
+        cache_dir: tmp.path().join("cache"),
+        bundle_out_dir: tmp.path().join("cold"),
+        selected_sources: vec!["include/demo/base.hh".into()],
+        include_dirs: vec!["include".into()],
+        profiles: BTreeMap::from([(profile.clone(), json!({"profile_id":profile}))]),
+        boundary_registry_relpath: "contracts/boundaries.toml".into(),
+        validate_boundary_paths: true,
+        strategy: "modular".into(),
+        proof_scope: ProofScope::Full,
+        toolchain: demo_toolchain(),
+        source_revision: Some("0".repeat(40)),
+        source_dirty: false,
+        progress_premises: vec!["fair scheduler".into()],
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+    let graphs = compute_profile_dependencies(
+        &cfg.repo_root,
+        &cfg.selected_sources,
+        std::slice::from_ref(&profile),
+        &cfg.include_dirs,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let t = graphs[&profile].targets.values().next().unwrap();
+    let fact = Fact {
+        claims: BTreeSet::from(["count".into()]),
+        receipt_sha256: sha256_bytes(b"receipt"),
+        premises: BTreeSet::from(["exclusive access".into()]),
+    };
+    let evidence = Evidence {
+        profile_id: profile,
+        target_id: t.target_id.clone(),
+        qualified_name: t.qualified_name.clone(),
+        source_file: t.source_relpath.clone(),
+        source_sha256: t.source_sha256.clone(),
+        sidecar_sha256: t.sidecar_sha256.clone(),
+        block_sha256: t.block_sha256.clone(),
+        facts: BTreeMap::from([(Kind::SourceSafety, fact.clone())]),
+    };
+    assert!(Catalog::new([evidence.clone(), evidence.clone()]).is_err());
+    let mut mixed = evidence.clone();
+    mixed.facts.insert(Kind::Declaration, fact.clone());
+    assert!(Catalog::new([mixed]).is_err());
+    let catalog = Catalog::new([evidence.clone()]).unwrap();
+    let run = |cfg: &IncrementalPassConfig| run_incremental_pass(cfg, |c, k| catalog.check(c, k));
+    let cold = run(&cfg).unwrap();
+    assert_eq!(cold.stored_entries, 0);
+    let counts = catalog.reconcile(&cold.manifest.targets).unwrap();
+    assert_eq!((counts.checked_targets, counts.reused_targets), (1, 0));
+    cfg.bundle_out_dir = tmp.path().join("warm");
+    let warm = run(&cfg).unwrap();
+    assert_eq!(warm.cache_hits, 0);
+    assert_eq!(
+        catalog
+            .reconcile(&warm.manifest.targets)
+            .unwrap()
+            .reused_targets,
+        1
+    );
+    assert!(
+        compare_clean_and_incremental(&cold.manifest, &warm.manifest)
+            .unwrap()
+            .equivalent
+    );
+    let mut rows = warm.manifest.targets;
+    let row = rows
+        .iter_mut()
+        .find(|r| r.target_id == t.target_id)
+        .unwrap();
+    row.outcome = ProofStatus::Conditional;
+    assert!(Evidence::from_row(row).is_err());
+    row.outcome = ProofStatus::Unproved;
+    row.checks.clear();
+    row.generated_inputs.clear();
+    assert!(catalog.reconcile(&rows).is_err());
+    cfg.bundle_out_dir = tmp.path().join("changed");
+    cfg.toolchain.toolkit_digest = sha256_bytes(b"other");
+    assert!(run(&cfg).is_err());
+
+    let mut complete = evidence;
+    complete.facts.insert(Kind::SourceContract, fact.clone());
+    complete.facts.insert(Kind::Preservation, fact.clone());
+    let run_full = |cfg: &IncrementalPassConfig| {
+        run_incremental_pass(cfg, |c, k| {
+            if c.target_id != complete.target_id {
+                return full_scope_passing_checker(c, k);
+            }
+            let mut checks = full_scope_passing_checker(c, k)?.checks;
+            assert!(complete.compose(c, k, checks.clone()).is_err());
+            checks.get_mut("source_contract_kernel").unwrap().log_sha256 =
+                Some(fact.receipt_sha256.clone());
+            checks.get_mut("backend_action_graph").unwrap().log_sha256 =
+                Some(fact.receipt_sha256.clone());
+            checks
+                .get_mut("ir_to_rattle_mir")
+                .unwrap()
+                .retained_artifacts
+                .as_mut()
+                .unwrap()
+                .insert("target_obligations".into(), complete.binding_digest(k)?);
+            complete.compose(c, k, checks)
+        })
+    };
+    cfg.bundle_out_dir = tmp.path().join("complete");
+    let full = run_full(&cfg).unwrap();
+    assert_eq!(full.manifest.overall_verdict, ProofStatus::Conditional);
+    cfg.bundle_out_dir = tmp.path().join("complete-warm");
+    assert_eq!(run_full(&cfg).unwrap().cache_hits, full.stored_entries);
+}

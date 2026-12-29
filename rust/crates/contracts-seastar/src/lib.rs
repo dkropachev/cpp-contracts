@@ -19,6 +19,7 @@ pub mod gate;
 pub mod harnesses;
 pub mod library;
 pub mod matrix;
+mod obligations;
 pub mod pilot;
 mod subsystems;
 pub use subsystems::{CoverageBySubsystem, SubsystemCoverage};

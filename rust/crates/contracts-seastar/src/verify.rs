@@ -7,9 +7,8 @@ use contracts_boundaries::load_registry;
 use contracts_gate::{evaluate_coverage_gate, CoverageGateReport, CoverageGateRequest};
 use contracts_incremental::{
     compare_clean_and_incremental, load_replay_bundle, replay_bundle,
-    run_incremental_pass_parallel, TargetCheckOutput, BudgetThresholds,
-    EquivalenceReport, IncrementalPassConfig, ProofScope, ReplayOptions, ToolchainIdentity,
-    DEFAULT_PROGRESS_PREMISES,
+    run_incremental_pass_parallel, BudgetThresholds, EquivalenceReport, IncrementalPassConfig,
+    ProofScope, ReplayOptions, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, load_config, reject_symlink_ancestors, sha256_file,
@@ -71,6 +70,7 @@ pub struct SeastarFullVerificationReport {
     pub lint_files_checked: usize,
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
+    pub scoped_obligations: contracts_incremental::obligations::Statistics,
     pub subsystem_coverage: crate::CoverageBySubsystem,
     pub core_suite_report: SuiteRunReport,
     pub domain_controls: Vec<VerifiedDomainReceiptSummary>,
@@ -449,62 +449,18 @@ pub fn run_seastar_full_verification(
         deleted_overload_checks.insert(profile.to_owned(), check);
         gate_method_reports.insert(profile.to_owned(), report);
     }
-    let check_target = |closure: &contracts_incremental::TargetDependencyClosure,
-                        _: &contracts_incremental::CacheKeyInputs| {
-        let mut generated_inputs = BTreeMap::new();
-        if closure.target_id == crate::deleted::ID {
-            let check = &deleted_overload_checks[&closure.profile_id];
-            if check["header_sha256"] != closure.source_sha256
-                || check["sidecar_sha256"] != closure.sidecar_sha256
-                || check["contract_sha256"] != closure.block_sha256
-            {
-                return Err(contracts_incremental::IncrementalError::Integrity(
-                    "deleted overload binding changed".into(),
-                ));
-            }
-            generated_inputs.insert(
-                "deleted_call_sha256".into(),
-                canonical_json_sha256(check)?.into(),
-            );
-        }
-        let report = &gate_method_reports[&closure.profile_id];
-        let evidence = &report["evidence"];
-        let copy = &evidence["deleted_copy"];
-        if copy["target_id"] == closure.target_id {
-            if evidence["anchors"]["header_sha256"] != closure.source_sha256
-                || evidence["anchors"]["sidecar_sha256"] != closure.sidecar_sha256
-                || copy["contract_sha256"] != closure.block_sha256
-                || copy["name"] != closure.qualified_name
-            {
-                return Err(contracts_incremental::IncrementalError::Integrity(
-                    "deleted gate constructor binding changed".into(),
-                ));
-            }
-            generated_inputs.insert(
-                "deleted_call_sha256".into(),
-                canonical_json_sha256(report)?.into(),
-            );
-        }
-        if evidence["anchors"]["header"] == closure.source_relpath
-            && evidence["anchors"]["header_sha256"] == closure.source_sha256
-            && evidence["anchors"]["sidecar_sha256"] == closure.sidecar_sha256
-            && evidence["targets"].as_array().is_some_and(|targets| {
-                targets.iter().any(|t| {
-                    t["target_id"] == closure.target_id
-                        && t["name"] == closure.qualified_name
-                        && t["contract_sha256"] == closure.block_sha256
-                })
-            })
-        {
-            generated_inputs.insert("gate_methods_sha256".into(), canonical_json_sha256(report)?.into());
-        }
-        Ok(TargetCheckOutput {
-            outcome: ProofStatus::Unproved,
-            checks: BTreeMap::new(),
-            obligations: BTreeMap::new(),
-            generated_inputs,
-        })
-    };
+    let mut entries = Vec::new();
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        entries.extend(crate::obligations::checked(
+            profile,
+            &gate_method_reports[profile],
+            &deleted_overload_checks[profile],
+        )?);
+    }
+    let catalog = contracts_incremental::obligations::Catalog::new(entries)?;
+    let check_target =
+        |closure: &contracts_incremental::TargetDependencyClosure,
+         inputs: &contracts_incremental::CacheKeyInputs| catalog.check(closure, inputs);
 
     // Cold / Clean pass across all 6 profiles × 310 sidecar-backed sources (53,736 entries).
     // Drop each large 53k-target BundleManifest immediately after recording its scalar telemetry
@@ -537,9 +493,11 @@ pub fn run_seastar_full_verification(
     replay_bundle(&clean_bundle_dir, &replay_opts)?;
     replay_bundle(&incremental_bundle_dir, &replay_opts)?;
 
-    let (equivalence, subsystem_coverage) = {
+    let (equivalence, subsystem_coverage, scoped_obligations) = {
         let (_, _, clean_manifest) = load_replay_bundle(&clean_bundle_dir)?;
         let (_, _, inc_manifest) = load_replay_bundle(&incremental_bundle_dir)?;
+        catalog.reconcile(&clean_manifest.targets)?;
+        let stats = catalog.reconcile(&inc_manifest.targets)?;
         let coverage = crate::subsystems::reconcile(&sidecars, &clean_manifest.targets)?;
         if coverage != crate::subsystems::reconcile(&sidecars, &inc_manifest.targets)? {
             return Err(SeastarError::FullVerify(
@@ -549,6 +507,7 @@ pub fn run_seastar_full_verification(
         (
             compare_clean_and_incremental(&clean_manifest, &inc_manifest)?,
             coverage,
+            stats,
         )
     };
     drop(sidecars);
@@ -592,6 +551,7 @@ pub fn run_seastar_full_verification(
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,
+        scoped_obligations,
         subsystem_coverage,
         core_suite_report,
         domain_controls: verified_domains,
