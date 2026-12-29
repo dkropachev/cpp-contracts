@@ -3,7 +3,9 @@
 //! admitted. The caller supplies a fresh Clang record layout and IR module.
 mod decision;
 pub use decision::Decision;
+mod methods;
 mod sanitized;
+pub use methods::compile_frame_header_methods;
 use crate::{
     linked::{check_pie, Body},
     target_x86_64::parse_elf64_object,

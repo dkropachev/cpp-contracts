@@ -55,6 +55,7 @@ pub struct SeastarExecutableMatrixResult {
     pub declared_profiles: Vec<String>,
     pub pilot_runs: Vec<SeastarMatrixPilotSummary>,
     pub bitfield_getter_checks: BTreeMap<String, serde_json::Value>,
+    pub frame_header_method_checks: BTreeMap<String, serde_json::Value>,
     pub replayed_receipts: Vec<String>,
     pub matrix_report: MatrixEvaluationReport,
     pub progress: ProgressRecord,
@@ -105,6 +106,57 @@ fn check_bitfield_getters(
         if contracts_schema::sha256_file(&header_path)? != header_sha {
             return Err(SeastarError::Matrix(
                 "websocket parser header changed during bitfield getter check".into(),
+            ));
+        }
+        out.insert(
+            profile.to_string(),
+            serde_json::json!({
+                "profile": profile,
+                "status": "conditional",
+                "executable_outcome": "unproved",
+                "whole_project_complete": false,
+                "header_sha256": header_sha,
+                "batch": batch,
+            }),
+        );
+    }
+    Ok(out)
+}
+
+fn check_frame_header_methods(
+    seastar_root: &Path,
+    work_dir: &Path,
+    clang_bin: Option<&Path>,
+) -> Result<BTreeMap<String, serde_json::Value>, SeastarError> {
+    let compiler_path = match clang_bin {
+        Some(p) => p.to_path_buf(),
+        None => contracts_exec::llvm_ir::discover_compiler("clang++")?,
+    };
+    let compiler = contracts_exec::llvm_ir::probe_compiler_identity(&compiler_path)?;
+    let header_path = strict_contained_path(seastar_root, "include/seastar/websocket/parser.hh")?;
+    let header_sha = contracts_schema::sha256_file(&header_path)?;
+    let mut out = BTreeMap::new();
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        let flags = crate::gate::flags(profile)?;
+        if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
+            continue;
+        }
+        let sub = work_dir.join(format!("frame-header-methods-{profile}"));
+        if sub.exists() {
+            fs::remove_dir_all(&sub).map_err(|source| SeastarError::Io {
+                path: sub.clone(),
+                source,
+            })?;
+        }
+        let batch = contracts_exec::bitfield::compile_frame_header_methods(
+            &sub,
+            &compiler,
+            &flags,
+            &seastar_root.join("include"),
+        )?;
+        if contracts_schema::sha256_file(&header_path)? != header_sha {
+            return Err(SeastarError::Matrix(
+                "websocket parser header changed during frame_header method check".into(),
             ));
         }
         out.insert(
@@ -393,9 +445,11 @@ pub fn run_seastar_executable_matrix(
 
     let bitfield_getter_checks =
         check_bitfield_getters(seastar_root, work_dir, clang_bin.as_deref())?;
+    let frame_header_method_checks =
+        check_frame_header_methods(seastar_root, work_dir, clang_bin.as_deref())?;
 
     let mut result = SeastarExecutableMatrixResult {
-        schema_version: 4,
+        schema_version: 5,
         kind: "seastar-executable-matrix-report".to_string(),
         overall_verdict: matrix_report.overall_verdict,
         unconditional_proved: false,
@@ -405,6 +459,7 @@ pub fn run_seastar_executable_matrix(
             .collect(),
         pilot_runs: pilot_summaries,
         bitfield_getter_checks,
+        frame_header_method_checks,
         replayed_receipts,
         progress: matrix_report.progress.clone(),
         matrix_report,
@@ -513,5 +568,30 @@ fn sanitized_bitfields() {
             14
         );
         assert_eq!(report["projections"].as_array().unwrap().len(), 7);
+    }
+}
+
+#[test]
+fn real_frame_header_methods() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let checks = check_frame_header_methods(&root, work.path(), None).unwrap();
+    assert_eq!(checks.len(), 4);
+    for profile in ["c++23-dev", "c++23-release", "c++26-dev", "c++26-release"] {
+        let entry = &checks[profile];
+        assert_eq!(entry["status"], "conditional");
+        assert_eq!(entry["executable_outcome"], "unproved");
+        assert_eq!(entry["whole_project_complete"], false);
+        assert_eq!(entry["batch"]["methods"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            entry["batch"]["linked_image"]["locations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
