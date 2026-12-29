@@ -1046,10 +1046,13 @@ addition on 64-bit words. The receiver and subobject must be live,
 aligned and contained in a non-wrapping address range. Callers remain
 responsible for dispatch and the lifetime of the returned reference.
 
-#### Checking a static unsigned constant in Debug
+#### Checking an unsigned constant return
 
-For a parameterless in-class static `constexpr` method that returns an
-integer literal, specify the value and the translation unit that emitted it.
+For a parameterless namespace function or in-class static `constexpr`
+method that returns an integer literal, specify the value and the
+translation unit that emitted it. Static methods and namespace
+`constexpr` functions require a Debug build. Ordinary namespace
+functions can also use an optimized build.
 
 ```json
 {
@@ -1068,10 +1071,14 @@ of the selected object and linked function. A write to AX determines the
 16-bit result. A write to EAX also clears the high 32 bits of RAX.
 
 Rattle checks the byte value shared by the source and the machine result.
-Both kernels check that the stack operations restore the saved frame
-pointer and preserve the return address. The call must supply a valid
-return address and eight bytes of private stack below it. Inlined copies
-and other instruction sequences need separate checks.
+In Debug both kernels check that stack operations restore the saved
+frame pointer and preserve the return address. This requires eight
+bytes of private stack below the entry stack pointer. An optimized
+namespace function has no frame. For example, `xor eax, eax` followed
+by `ret` returns zero with all 64 bits of RAX cleared. The verifier
+checks the exact instructions for the selected entry and requires a
+stable return address in both cases. Inlined copies and other instruction
+sequences need separate checks.
 
 #### Checking an empty implementation
 
