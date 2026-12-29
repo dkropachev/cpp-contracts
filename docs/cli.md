@@ -497,6 +497,15 @@ of effects. For a virtual call or template this covers only the selected
 definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
+A class template can expose a concrete unsigned field from a nested
+record. For a read such as `state.count` or a comparison such as
+`state.begin == state.end`, the extractor binds `state` to its field
+declaration and looks up each unsigned member in that nested record.
+A dependent base can hide a different field. Clang omits explicit base
+qualifiers in some JSON dumps, so the extractor requires adjacent tokens
+around the dot. Macros, spacing around the dot and unresolved types
+can leave these accesses unproved.
+
 For a setter that assigns a record parameter to a field, Clang must
 identify the exact defaulted copy assignment in the same AST stream.
 The assignment and destructor must be trivial. A user-defined

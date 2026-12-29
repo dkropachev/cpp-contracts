@@ -3293,57 +3293,70 @@ fn split_qualified_member(q: &str) -> Option<(&str, &str)> {
     q.rsplit_once("::")
 }
 
-fn index_nested_template_fields(
-    node: &Value,
-    scope: &mut Vec<String>,
-    in_template: bool,
-    out: &mut BTreeMap<(String, String), String>,
-) {
+// Clang's filtered dump omits enclosing namespaces. Bind each nested
+// record to an actual field of its enclosing primary template, keyed by
+// the FieldDecl ID used by MemberExpr in this translation unit. Matching
+// unqualified type names across declarations would also admit a template
+// parameter that happens to have the same spelling.
+fn index_nested_template_fields(node: &Value, out: &mut BTreeMap<(String, String), String>) {
     if matches!(
         node["kind"].as_str(),
         Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
     ) {
         return;
     }
-    let next_in_template = in_template || node["kind"] == "ClassTemplateDecl";
-    let pushed = match node["kind"].as_str() {
-        Some("NamespaceDecl") => {
-            let name = node["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("(anonymous)");
-            scope.push(name.to_owned());
-            true
-        }
-        Some("CXXRecordDecl") if node["isImplicit"] != true => {
-            if let Some(name) = node["name"].as_str().filter(|s| !s.is_empty()) {
-                scope.push(name.to_owned());
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
-    };
-    if in_template && node["kind"] == "CXXRecordDecl" && node["completeDefinition"] == true {
-        let full = scope.join("::");
-        for child in children(node) {
-            if child["kind"] == "FieldDecl" {
-                if let (Some(fname), Some(raw_ty)) = (child["name"].as_str(), ty(child)) {
-                    let base_ty = strip_top_const(raw_ty);
-                    if !fname.is_empty() && !raw_ty.contains("volatile") && unsigned_scalar(base_ty)
-                    {
-                        out.insert((full.clone(), fname.to_owned()), base_ty.to_owned());
+    if node["kind"] == "ClassTemplateDecl" {
+        for record in children(node)
+            .iter()
+            .filter(|r| r["kind"] == "CXXRecordDecl" && r["completeDefinition"] == true)
+        {
+            let Some(owner) = record["name"].as_str() else {
+                continue;
+            };
+            // Clang 22 can omit desugaredQualType. An unqualified name
+            // must already denote a nested type at the field declaration.
+            let mut records = BTreeMap::new();
+            for outer in children(record) {
+                if outer["kind"] == "CXXRecordDecl"
+                    && outer["completeDefinition"] == true
+                    && outer["tagUsed"] != "union"
+                {
+                    if let Some(name) = outer["name"].as_str().filter(|s| !s.is_empty()) {
+                        records.insert(name, outer);
+                    }
+                }
+                if outer["kind"] != "FieldDecl" {
+                    continue;
+                }
+                let (Some(id), Some(spelling)) = (
+                    outer["id"].as_str(),
+                    outer["type"]["qualType"].as_str(),
+                ) else {
+                    continue;
+                };
+                let name = strip_top_const(spelling);
+                let Some(nested) = records.get(name) else {
+                    continue;
+                };
+                if let Some(canonical) = outer["type"]["desugaredQualType"].as_str() {
+                    if !same_qualified_atom(&format!("{owner}::{name}"), strip_top_const(canonical)) {
+                        continue;
+                    }
+                }
+                for field in children(nested).iter().filter(|f| f["kind"] == "FieldDecl") {
+                    let (Some(member), Some(raw)) = (field["name"].as_str(), ty(field)) else {
+                        continue;
+                    };
+                    let scalar = strip_top_const(raw);
+                    if !member.is_empty() && !raw.contains("volatile") && unsigned_scalar(scalar) {
+                        out.insert((id.to_owned(), member.to_owned()), scalar.to_owned());
                     }
                 }
             }
         }
     }
     for child in children(node) {
-        index_nested_template_fields(child, scope, next_in_template, out);
-    }
-    if pushed {
-        scope.pop();
+        index_nested_template_fields(child, out);
     }
 }
 
@@ -3356,25 +3369,23 @@ fn dependent_nested_unsigned_field(
         return None;
     }
     let member = cur["member"].as_str().filter(|s| !s.is_empty())?;
-    let base = strip_noop(one(cur)?);
-    let base_raw = ty(base)?;
-    if base_raw.contains("volatile") {
+    let base = one(cur)?;
+    // Clang JSON omits the qualifier in obj.Base::field. Only accept a
+    // single dot between the two names. Macro locations fail closed.
+    let end = &base["range"]["end"];
+    let dot = end["offset"]
+        .as_u64()?
+        .checked_add(end["tokLen"].as_u64()?)?;
+    if dot.checked_add(1)? != cur["range"]["end"]["offset"].as_u64()?
+        || base["kind"] != "MemberExpr"
+        || base["isArrow"] != true
+        || one(base)?["kind"] != "CXXThisExpr"
+    {
         return None;
     }
-    let base_ty = strip_top_const(base_raw);
     let outer_path = member_path(base)?;
-    let field_ty = if let Some(exact) = nested_fields.get(&(base_ty.to_owned(), member.to_owned())) {
-        exact
-    } else {
-        let mut matches = nested_fields.iter().filter(|((rec, f), _)| {
-            f == member && (same_qualified_name(base_ty, rec) || same_qualified_name(rec, base_ty))
-        });
-        let (_, first) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        first
-    };
+    let id = base["referencedMemberDecl"].as_str()?;
+    let field_ty = nested_fields.get(&(id.to_owned(), member.to_owned()))?;
     Some((format!("{outer_path}.{member}"), field_ty.clone()))
 }
 
@@ -3950,8 +3961,7 @@ fn inspect_chunk(
         index_enum_constants(&decl, &mut scope, &mut state.enums, &mut state.enum_types);
     }
     if has_template || selected {
-        let mut scope = Vec::new();
-        index_nested_template_fields(&decl, &mut scope, false, &mut state.nested_fields);
+        index_nested_template_fields(&decl, &mut state.nested_fields);
     }
     if !selected {
         return Ok(());
@@ -8223,6 +8233,8 @@ public:
     bool empty() const noexcept;
     unsigned long capacity() const noexcept;
     unsigned long bad_inherited() const noexcept;
+    unsigned long via_base() const noexcept { return _impl.Alloc::capacity; }
+    bool via_base_eq() const noexcept { return _impl.Alloc::begin == _impl.end; }
 };
 
 template <typename T, typename Alloc>
@@ -8239,6 +8251,13 @@ template <typename T, typename Alloc>
 inline unsigned long ring_buf<T, Alloc>::bad_inherited() const noexcept {
     return _impl.from_alloc;
 }
+
+// A type parameter may share the nested record's unqualified name.
+template <typename impl>
+struct unrelated_owner {
+    impl _impl;
+    unsigned long via_parameter() const noexcept { return _impl.capacity; }
+};
 
 inline void inst10() {
     ring_buf<int, dummy_alloc> rb;
@@ -8281,6 +8300,10 @@ inline void inst10() {
             let (l_cp, c_cp, o_cp) = locate10("capacity() const noexcept {");
             let (l_bi, c_bi, o_bi) = locate10("bad_inherited() const noexcept {");
             let tc_rb = r#"[{"constraints":[],"display_name":"ring_buf<T, Alloc>","kind":"ClassTemplate","name":"ring_buf","usr":"c:@N@pr439@ST>2#T#T@ring_buf"}]"#;
+            let (l_qb, c_qb, o_qb) = locate10("via_base() const noexcept {");
+            let (l_qe, c_qe, o_qe) = locate10("via_base_eq() const noexcept {");
+            let (l_tp, c_tp, o_tp) = locate10("via_parameter() const noexcept {");
+            let tc_other = r#"[{"constraints":[],"display_name":"unrelated_owner<impl>","kind":"ClassTemplate","name":"unrelated_owner","usr":"c:@N@pr439@ST>1#T@unrelated_owner"}]"#;
             let sc10 = format!(
                 r#"// Adjacent source contract declarations.
 #pragma once
@@ -8337,6 +8360,34 @@ unsigned long v5(const void* self) noexcept;
 //@ throws false
 //@ modifies nothing
 unsigned long v6(const void* self) noexcept;
+
+//@ target pr439::ring_buf::via_base() const noexcept
+//@ bind {{"canonical_signature":"unsigned long () const noexcept","id":"clang:p439_qb","owner":{{"column":{c_qb},"file":"pr439_e2e.cc","line":{l_qb},"offset":{o_qb}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._impl.capacity
+//@ throws false
+//@ modifies nothing
+unsigned long v7(const void* self) noexcept;
+
+//@ target pr439::ring_buf::via_base_eq() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p439_qe","owner":{{"column":{c_qe},"file":"pr439_e2e.cc","line":{l_qe},"offset":{o_qe}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._impl.begin == self._impl.end)
+//@ throws false
+//@ modifies nothing
+bool v8(const void* self) noexcept;
+
+//@ target pr439::unrelated_owner::via_parameter() const noexcept
+//@ bind {{"canonical_signature":"unsigned long () const noexcept","id":"clang:p439_tp","owner":{{"column":{c_tp},"file":"pr439_e2e.cc","line":{l_tp},"offset":{o_tp}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_other},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._impl.capacity
+//@ throws false
+//@ modifies nothing
+unsigned long v9(const void* self) noexcept;
+
 "#
             );
             let parsed10 = contracts_sidecar::parse_sidecar_str(
@@ -8380,6 +8431,9 @@ unsigned long v6(const void* self) noexcept;
                 Some(&Member::Getter(Read::Field("_impl.capacity".into())))
             );
             assert!(!ext10.contains_key("clang:p439_bi"));
+            for id in ["clang:p439_qb", "clang:p439_qe", "clang:p439_tp"] {
+                assert!(!ext10.contains_key(id), "unexpected {id} in {ext10:?}");
+            }
         }
     }
 }
