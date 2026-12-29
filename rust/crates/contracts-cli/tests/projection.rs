@@ -1340,6 +1340,71 @@ int main(){return 0;}
 }
 
 #[test]
+fn function_local_getter_binds_the_enclosing_function_and_linked_body() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstdint>
+namespace demo {
+struct api { virtual uint32_t count() const = 0; };
+api* make() {
+ struct view final : api {
+  uint32_t n = 1;
+  uint32_t count() const override { return n; }
+ };
+ static view item;
+ return &item;
+}
+}
+int main(){return 0;}
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.rfind("count()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":7,
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned int () const",
+        "qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar = format!("//@ target demo::make::view::count() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt ready(self) -> bool\n//@ requires ready(self)\n//@ ensures result == self.n\n//@ throws false\n//@ modifies nothing\nunsigned contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let spec = root.join("spec.json");
+    let mut rule =
+        json!({"function_local":true,"methods":[{"target_id":id,"field":"n","guard":"ready"}]});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    let backend = &proof["projections"][0]["binding"]["backend"];
+    assert_eq!(
+        backend["projection"]["symbol"],
+        "_ZZN4demo4makeEvENK4view5countEv"
+    );
+    let location = &backend["linked_image"]["locations"][0];
+    assert_eq!(location["local_file"], "view.cc");
+    for bad in ["demo::other", "other::make", "make"] {
+        fs::write(&src, sidecar.replace("demo::make", bad)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&src, &sidecar).unwrap();
+    rule["function_local"] = json!(false);
+    fs::write(&spec, rule.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    rule["function_local"] = json!(true);
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let mut data = fs::read(&image).unwrap();
+    data[location["file_offset"].as_u64().unwrap() as usize] ^= 1;
+    fs::write(image, data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
 fn anonymous_getter_requires_one_local_symbol_from_the_producing_file() {
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
         return;
