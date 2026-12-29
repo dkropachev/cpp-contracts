@@ -225,9 +225,13 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }
         let inert_params = |list: &str| {
             split_top_level_params(list).is_some_and(|params| {
-                params
-                    .into_iter()
-                    .all(|p| p == "..." || value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+                params.into_iter().all(|p| {
+                    p == "..."
+                        || value_type(p)
+                        || enum_like_type(p)
+                        || p.ends_with(" &")
+                        || p.ends_with(" &&")
+                })
             })
         };
         // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)`
@@ -1102,6 +1106,12 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 vec![zero_field.clone(), bool_field.clone()],
             )
         }
+        Member::EmptyDestructor => {
+            if clause != "resources_released(self)" {
+                return None;
+            }
+            ("skip".into(), "m".into(), vec![])
+        }
         Member::NoOp => {
             let fields = if let Some(fields) = preserved_fields(clause) {
                 fields
@@ -1248,8 +1258,9 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     }
     let inert_params = |list: &str| {
         split_top_level_params(list).is_some_and(|ps| {
-            ps.into_iter()
-                .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+            ps.into_iter().all(|p| {
+                value_type(p) || enum_like_type(p) || p.ends_with(" &") || p.ends_with(" &&")
+            })
         })
     };
     if matches!(member, Member::NoOp) {
@@ -2080,6 +2091,9 @@ int c5(int x) noexcept;
     assert!(candidate(&parsed_pr430.target_blocks[4]));
     assert!(pure_source_contract(&parsed_pr430.target_blocks[4], &enum_m, &enum_res));
 
+    let empty_dtor_res = equation(&Member::EmptyDestructor, "resources_released(self)").unwrap();
+    assert!(equation(&Member::EmptyDestructor, "self == old(self)").is_none());
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -2116,6 +2130,7 @@ int c5(int x) noexcept;
             &self_res,
             &addr_res,
             &enum_res,
+            &empty_dtor_res,
         ]
         .into_iter()
         .enumerate()
@@ -2130,6 +2145,6 @@ int c5(int x) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 32);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 33);
     }
 }
