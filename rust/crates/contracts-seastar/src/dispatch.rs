@@ -131,13 +131,38 @@ pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
             .ok_or_else(|| fail("missing primary result type"))?;
         let reference = result.ends_with(" &");
         let canonical = result.ends_with(" *") || reference;
+        let indirect = read.get("pointee_type").is_some();
+        let key = if indirect {
+            let field = read["field"]
+                .as_str()
+                .ok_or_else(|| fail("missing pointer field"))?;
+            let pointee = read["pointee_type"]
+                .as_str()
+                .ok_or_else(|| fail("missing pointee"))?;
+            let guard = format!("self.{field} != nullptr");
+            if !reference
+                || read["field_type"] != format!("{pointee} *")
+                || row["equation"]["clause"] != format!("result == *self.{field}")
+                || row["caller_precondition"]
+                    .as_str()
+                    .and_then(|s| s.rsplit(" && ").next())
+                    != Some(guard.as_str())
+            {
+                return Err(fail("invalid reference through pointer"));
+            }
+            "DerefField"
+        } else if reference {
+            "RefField"
+        } else {
+            "Field"
+        };
         if canonical != read.get("canonicalization").is_some()
-            || reference != row["member"]["Getter"]["RefField"].is_string()
+            || indirect != row["member"]["Getter"]["DerefField"].is_string()
+            || (reference && !indirect) != row["member"]["Getter"]["RefField"].is_string()
         {
             return Err(fail("result type and canonical evidence disagree"));
         }
         if canonical {
-            let key = if reference { "RefField" } else { "Field" };
             if !valid_binding(&read["canonicalization"])
                 || read["target_id"] != row["target_id"]
                 || read["block_sha256"] != row["contract_sha256"]
@@ -239,4 +264,35 @@ fn reject_reference_without_its_canonical_field_binding() {
         json!({"spelling":"node &()","usr":"u","libclang_sha256":DIGEST});
     evidence["targets"][0]["member"]["Getter"] = json!({"Field":"field"});
     assert!(replay(&evidence).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn replay_rejects_wrong_pointer_and_missing_nonnull_condition() {
+    let row = json!({
+        "target_id":"t","contract_sha256":"c","member":{"Getter":{"DerefField":"ptr"}},
+        "primary_read":{"target_id":"t","block_sha256":"c","field":"ptr","field_type":"T *",
+            "result_type":"type-parameter-0-0 &","pointee_type":"T",
+            "canonicalization":{"spelling":"T &()","usr":"u","libclang_sha256":DIGEST}},
+        "equation":{"clause":"result == *self.ptr"},
+        "caller_precondition":"live(self) && self.ptr != nullptr"
+    });
+    for (path, value) in [
+        ("/primary_read/pointee_type", "other"),
+        ("/caller_precondition", "live(self)"),
+        ("/caller_precondition", "self.other != nullptr"),
+        ("/equation/clause", "result == self.ptr"),
+        ("/member/Getter/DerefField", "other"),
+    ] {
+        let mut bad = row.clone();
+        *bad.pointer_mut(path).unwrap() = json!(value);
+        let err = replay(&json!({"pure_virtual_declarations":[],"targets":[bad]}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid reference through pointer")
+                || err.contains("invalid canonical field read"),
+            "{err}"
+        );
+    }
 }

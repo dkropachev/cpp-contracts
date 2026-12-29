@@ -590,6 +590,16 @@ reference signature. The check excludes bitfields, mutable fields and
 references to a bare type parameter. The caller must satisfy every named
 requirement and keep the receiver and field alive while using the reference.
 
+For `return *ptr;`, the primary definition must use built-in dereference
+on a direct raw pointer member. A matching method cursor must confirm the
+canonical reference type. The contract must end its entry requirements
+with `self.ptr != nullptr` and specify `result == *self.ptr`. The caller
+must also establish that the pointer designates a live, initialized,
+nonvolatile object, prevent interference and maintain its lifetime
+throughout use. These obligations also apply when the pointee depends on
+a template argument. Overloaded dereference and pointer arithmetic need
+separate proofs.
+
 For example, `size_t size() const { return count; }` can qualify when
 `count` is a `size_t` member independent of the template argument. A
 dependent conversion or an overloaded comparison cannot qualify. An

@@ -58,6 +58,8 @@ pub struct PrimaryRead {
     result_type: String,
     comparison: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pointee_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     canonicalization: Option<super::dispatch::Canonicalization>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     template_constraints: Vec<crate::libclang::Constraint>,
@@ -93,8 +95,10 @@ impl PrimaryRead {
                 (Member::Getter(Read::Field(field)), None) => {
                     !self.result_type.ends_with(" &") && field == &self.field
                 }
-                (Member::Getter(Read::RefField(field)), None) => {
-                    self.result_type.ends_with(" &")
+                (Member::Getter(Read::RefField(field) | Read::DerefField(field)), None) => {
+                    self.pointee_type.is_some()
+                        == matches!(member, Member::Getter(Read::DerefField(_)))
+                        && self.result_type.ends_with(" &")
                         && self.canonicalization.is_some()
                         && field == &self.field
                 }
@@ -169,7 +173,17 @@ impl PrimaryRead {
         {
             return None;
         }
+        let indirect = matches!(member, Member::Getter(Read::DerefField(_)));
         let (field, load, comparison) = match member {
+            Member::Getter(Read::DerefField(field)) if reference => {
+                if expr["kind"] != "UnaryOperator"
+                    || expr["opcode"] != "*"
+                    || expr["valueCategory"] != "lvalue"
+                {
+                    return None;
+                }
+                (field, one(expr)?, None)
+            }
             Member::Getter(Read::Field(field)) if !reference => (field, expr, None),
             Member::Getter(Read::RefField(field)) if reference => (field, expr, None),
             Member::Getter(Read::CompareZero { field, op })
@@ -205,14 +219,39 @@ impl PrimaryRead {
             }
             _ => return None,
         };
-        let access = if reference { expr } else { one(load)? };
+        let access = if reference && !indirect {
+            expr
+        } else {
+            one(load)?
+        };
         let this = one(access)?;
         let mut fields = children(record)
             .iter()
             .filter(|v| v["kind"] == "FieldDecl" && v["name"] == *field);
         let declaration = fields.next()?;
         let field_type = ty(declaration)?;
-        if reference {
+        let mut pointee_type = None;
+        if indirect {
+            // The pointer must come from the same declared field. Only a
+            // qualification conversion on the reference result is harmless.
+            let pointee = field_type.strip_suffix(" *")?;
+            let method_type = method["type"]["qualType"].as_str()?;
+            if pointee.contains(['*', '&'])
+                || pointee.contains("volatile")
+                || pointee == "void"
+                || result_type.contains("volatile")
+                || ty(expr)? != pointee
+                || ty(load)? != field_type
+                || load["kind"] != "ImplicitCastExpr"
+                || load["castKind"] != "LValueToRValue"
+                || load["valueCategory"] != "prvalue"
+                || !(method_type == format!("{pointee} &(){suffix}")
+                    || method_type == format!("const {pointee} &(){suffix}"))
+            {
+                return None;
+            }
+            pointee_type = Some(pointee.to_owned());
+        } else if reference {
             // The primary AST must return the lvalue itself. A conversion
             // or temporary may depend on a specialization. Also require a
             // native cursor to confirm this exact reference signature.
@@ -239,7 +278,8 @@ impl PrimaryRead {
         {
             return None;
         }
-        let access_type = match (is_const, pointer) {
+        let mutable = declaration["mutable"] == true;
+        let access_type = match (is_const && !mutable, pointer || indirect) {
             (false, _) => field_type.to_owned(),
             (true, true) => format!("{field_type}const"),
             (true, false) => format!("const {field_type}"),
@@ -254,7 +294,7 @@ impl PrimaryRead {
             || declaration["id"].as_str()?.is_empty()
             || access["referencedMemberDecl"] != declaration["id"]
             || declaration["isBitfield"] == true
-            || declaration["mutable"] == true
+            || (mutable && !indirect)
             || access["kind"] != "MemberExpr"
             || access["name"] != *field
             || access["isArrow"] != true
@@ -274,6 +314,7 @@ impl PrimaryRead {
             field_type: field_type.into(),
             result_type: result_type.into(),
             comparison,
+            pointee_type,
             canonicalization: None,
             template_constraints: Vec::new(),
         })
