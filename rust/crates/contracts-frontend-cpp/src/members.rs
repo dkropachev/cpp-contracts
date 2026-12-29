@@ -603,7 +603,7 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
     (!fields.is_empty()).then_some(Member::Constructor { parameters, fields })
 }
 
-fn is_return_deref_this(stmt: &Value, record: &str) -> bool {
+fn is_return_deref_this(stmt: &Value, record: &str, templated: bool) -> bool {
     if stmt["kind"] != "ReturnStmt" {
         return false;
     }
@@ -612,10 +612,11 @@ fn is_return_deref_this(stmt: &Value, record: &str) -> bool {
     };
     expr["kind"] == "UnaryOperator"
         && expr["opcode"] == "*"
-        && one(expr).is_some_and(|c| c["kind"] == "CXXThisExpr" && receiver_matches(c, record))
+        && one(expr)
+            .is_some_and(|c| c["kind"] == "CXXThisExpr" && receiver_matches_mode(c, record, templated))
 }
 
-fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
+fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || children(body).is_empty() {
         return None;
@@ -632,7 +633,7 @@ fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
     let stmts = children(body);
     let assign_stmts = if fluent {
         let (last, rest) = stmts.split_last()?;
-        if !is_return_deref_this(last, record) {
+        if !is_return_deref_this(last, record, templated) {
             return None;
         }
         rest
@@ -647,19 +648,14 @@ fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
         let [lhs, rhs] = children(stmt) else {
             return None;
         };
-        if lhs["kind"] != "MemberExpr"
-            || lhs["isArrow"] != true
-            || one(lhs)?["kind"] != "CXXThisExpr"
-            || !receiver_matches(lhs, record)
-            || lhs["referencedMemberDecl"].as_str()?.is_empty()
-        {
+        let lhs_name = member_path(lhs)?;
+        if !has_this(lhs) || !receiver_matches_mode(lhs, record, templated) {
             return None;
         }
         let lhs_ty = ty(lhs)?;
         if !value_type(lhs_ty) || lhs_ty.contains("volatile") {
             return None;
         }
-        let lhs_name = lhs["name"].as_str()?;
         let initial = match parse_initial(rhs, lhs_ty, &ids) {
             Some(init) => init,
             None => {
@@ -668,22 +664,17 @@ fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
                     return None;
                 }
                 let src = load_with(rhs, value_type)?;
-                if src["kind"] != "MemberExpr"
-                    || src["isArrow"] != true
-                    || one(src)?["kind"] != "CXXThisExpr"
-                    || !receiver_matches(src, record)
-                    || src["referencedMemberDecl"].as_str()?.is_empty()
-                {
+                let src_name = member_path(src)?;
+                if !has_this(src) || !receiver_matches_mode(src, record, templated) {
                     return None;
                 }
-                let src_name = src["name"].as_str()?;
                 if src_name == lhs_name {
                     return None;
                 }
-                Initial::Field(src_name.into())
+                Initial::Field(src_name)
             }
         };
-        if assignments.insert(lhs_name.into(), initial).is_some() {
+        if assignments.insert(lhs_name, initial).is_some() {
             return None;
         }
     }
@@ -701,7 +692,7 @@ fn unsigned_width(t: &str) -> Option<u32> {
     }
 }
 
-fn update_field(nodes: &[Value], record: &str) -> Option<Member> {
+fn update_field(nodes: &[Value], record: &str, templated: bool) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" {
         return None;
@@ -723,12 +714,8 @@ fn update_field(nodes: &[Value], record: &str) -> Option<Member> {
         }
     }
     let check_lhs = |lhs: &Value| -> Option<(String, String, u32)> {
-        if lhs["kind"] != "MemberExpr"
-            || lhs["isArrow"] != true
-            || one(lhs)?["kind"] != "CXXThisExpr"
-            || !receiver_matches(lhs, record)
-            || lhs["referencedMemberDecl"].as_str()?.is_empty()
-        {
+        let path = member_path(lhs)?;
+        if !has_this(lhs) || !receiver_matches_mode(lhs, record, templated) {
             return None;
         }
         let lhs_ty = ty(lhs)?;
@@ -736,7 +723,7 @@ fn update_field(nodes: &[Value], record: &str) -> Option<Member> {
             return None;
         }
         let width = unsigned_width(lhs_ty)?;
-        Some((lhs["name"].as_str()?.into(), lhs_ty.to_owned(), width))
+        Some((path, lhs_ty.to_owned(), width))
     };
     if stmt["kind"] == "UnaryOperator" {
         let subtract = match stmt["opcode"].as_str()? {
@@ -1405,6 +1392,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 return lower_stateless_return(block, &executable);
             }
             let (result_ty, signature) = split_signature(&block.bind.canonical_signature)?;
+            let templated = !block.bind.template_context.is_empty();
             if kind == "CXXMethodDecl" && result_ty == "void" {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if let Some((body, params)) = executable.split_last() {
@@ -1415,13 +1403,13 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                         return Some(Member::NoOp);
                     }
                 }
-                return setter(&executable, record, false)
-                    .or_else(|| update_field(&executable, record));
+                return setter(&executable, record, false, templated)
+                    .or_else(|| update_field(&executable, record, templated));
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if same_ref_target_type(record, result_ty) {
-                    if let Some(fluent) = setter(&executable, record, true) {
+                    if let Some(fluent) = setter(&executable, record, true, templated) {
                         return Some(fluent);
                     }
                 }
@@ -1860,8 +1848,8 @@ mod tests {
                 ]}
             ]}),
         ];
-        assert!(matches!(setter(&set_nodes, "box", false), Some(Member::Setter { .. })));
-        assert!(setter(&set_nodes, "other", false).is_none());
+        assert!(matches!(setter(&set_nodes, "box", false, false), Some(Member::Setter { .. })));
+        assert!(setter(&set_nodes, "other", false, false).is_none());
 
         let mut fluent_nodes = set_nodes.clone();
         fluent_nodes[1]["inner"].as_array_mut().unwrap().push(json!({
@@ -1869,9 +1857,9 @@ mod tests {
             "inner":[{"kind":"UnaryOperator","opcode":"*","type":{"qualType":"box"},
                 "inner":[{"kind":"CXXThisExpr","type":{"qualType":"box *"}}]}]
         }));
-        assert!(matches!(setter(&fluent_nodes, "box", true), Some(Member::Setter { .. })));
-        assert!(setter(&fluent_nodes, "box", false).is_none());
-        assert!(setter(&fluent_nodes, "other", true).is_none());
+        assert!(matches!(setter(&fluent_nodes, "box", true, false), Some(Member::Setter { .. })));
+        assert!(setter(&fluent_nodes, "box", false, false).is_none());
+        assert!(setter(&fluent_nodes, "other", true, false).is_none());
     }
 
     #[test]
@@ -2387,7 +2375,7 @@ unsigned long c2(const void* self) noexcept;
             }]
         })];
         assert_eq!(
-            update_field(&inc_nodes, "demo::S"),
+            update_field(&inc_nodes, "demo::S", false),
             Some(Member::UpdateField {
                 field: "_pending".into(),
                 parameters: vec![],
@@ -2418,7 +2406,7 @@ unsigned long c2(const void* self) noexcept;
             }),
         ];
         assert_eq!(
-            update_field(&add_nodes, "demo::S"),
+            update_field(&add_nodes, "demo::S", false),
             Some(Member::UpdateField {
                 field: "_size".into(),
                 parameters: vec!["data".into(), "size".into()],
@@ -2445,7 +2433,7 @@ unsigned long c2(const void* self) noexcept;
             }]
         })];
         assert_eq!(
-            setter(&copy_setter_nodes, "demo::S", false),
+            setter(&copy_setter_nodes, "demo::S", false, false),
             Some(Member::Setter {
                 parameters: vec![],
                 assignments: BTreeMap::from([("_tail".into(), Initial::Field("_head".into()))]),
@@ -2532,5 +2520,76 @@ unsigned long c2(const void* self) noexcept;
             })
         );
         assert!(member_eq_param(&both, &param, "demo::Iter", false).is_none());
+
+        // Templated setter (`deferred_close<T>::cancel`) and dotted subfield setter (`_cfg.strict = v`).
+        let tpl_cancel = vec![json!({
+            "kind": "CompoundStmt",
+            "inner": [{
+                "kind": "BinaryOperator",
+                "opcode": "=",
+                "type": {"qualType": "bool"},
+                "inner": [
+                    {
+                        "kind": "MemberExpr",
+                        "name": "_closed",
+                        "isArrow": true,
+                        "referencedMemberDecl": "f_closed",
+                        "type": {"qualType": "bool"},
+                        "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::deferred_close<T> *"}}]
+                    },
+                    {"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": true}
+                ]
+            }]
+        })];
+        assert_eq!(
+            setter(&tpl_cancel, "demo::deferred_close", false, true),
+            Some(Member::Setter {
+                parameters: vec![],
+                assignments: BTreeMap::from([("_closed".into(), Initial::Bool(true))]),
+            })
+        );
+        assert!(setter(&tpl_cancel, "demo::deferred_close", false, false).is_none());
+
+        let subfield_set = vec![
+            json!({"kind": "ParmVarDecl", "id": "pv", "name": "v", "type": {"qualType": "bool"}}),
+            json!({
+                "kind": "CompoundStmt",
+                "inner": [{
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": {"qualType": "bool"},
+                    "inner": [
+                        {
+                            "kind": "MemberExpr",
+                            "name": "strict",
+                            "isArrow": false,
+                            "referencedMemberDecl": "f_strict",
+                            "type": {"qualType": "bool"},
+                            "inner": [{
+                                "kind": "MemberExpr",
+                                "name": "_cfg",
+                                "isArrow": true,
+                                "referencedMemberDecl": "f_cfg",
+                                "type": {"qualType": "demo::cfg"},
+                                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::reactor *"}}]
+                            }]
+                        },
+                        {
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "bool"},
+                            "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "bool"}, "referencedDecl": {"id": "pv", "name": "v"}}]
+                        }
+                    ]
+                }]
+            }),
+        ];
+        assert_eq!(
+            setter(&subfield_set, "demo::reactor", false, false),
+            Some(Member::Setter {
+                parameters: vec!["v".into()],
+                assignments: BTreeMap::from([("_cfg.strict".into(), Initial::Parameter(0))]),
+            })
+        );
     }
 }

@@ -30,8 +30,8 @@ fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>
         let is_old_field = value
             .strip_prefix("old(self.")
             .and_then(|s| s.strip_suffix(')'))
-            .is_some_and(ident);
-        if !ident(field)
+            .is_some_and(field_path);
+        if !field_path(field)
             || !(ident(value) || uint_lit(value) || is_old_field)
             || expected.insert(field, value).is_some()
         {
@@ -43,7 +43,7 @@ fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>
 
 fn update_clause(clause: &str) -> Option<(&str, char, &str)> {
     let (lhs, rhs) = clause.strip_prefix("self.")?.split_once(" == ")?;
-    if !ident(lhs) {
+    if !field_path(lhs) {
         return None;
     }
     let rest = rhs.strip_prefix(&format!("old(self.{lhs}) "))?;
@@ -1015,6 +1015,16 @@ bool c_sm(void* self) noexcept;
     };
     let copy_set_res = equation(&copy_set, "self._tail == old(self._head)").unwrap();
     assert!(equation(&copy_set, "self._tail == old(self._tail)").is_none());
+
+    let subfield_set = Member::Setter {
+        parameters: vec!["value".into()],
+        assignments: std::collections::BTreeMap::from([(
+            "_cfg.strict_o_direct".into(),
+            Initial::Parameter(0),
+        )]),
+    };
+    assert!(equation(&subfield_set, "self._cfg.strict_o_direct == value").is_some());
+    assert!(equation(&subfield_set, "self._cfg.other == value").is_none());
 
     let multi_cmp = Member::Getter(Read::FieldCompareParam {
         param: "o".into(),
