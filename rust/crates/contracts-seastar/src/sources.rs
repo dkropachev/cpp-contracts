@@ -38,9 +38,8 @@ fn fail(s: impl ToString) -> SeastarError {
     SeastarError::FullVerify(s.to_string())
 }
 
-const ALWAYS_EXCLUDED_SOURCE_TUS: &[&str] = &["src/core/prometheus.cc"];
-
 const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
+    "src/core/prometheus.cc",
     "src/http/client.cc",
     "src/http/httpd.cc",
     "src/http/reply.cc",
@@ -48,7 +47,14 @@ const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
     "src/websocket/server.cc",
 ];
 
-fn likely_member_candidate(t: &TargetBlock, lines: &[String], start: usize) -> bool {
+fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
+    line.checked_sub(1)
+        .and_then(|i| lines.get(i..))
+        .filter(|tail| !tail.is_empty())
+        .ok_or_else(|| fail(format!("source owner line {line} outside translation unit")))
+}
+
+fn likely_member_candidate(t: &TargetBlock, lines: &[String]) -> bool {
     if !candidate(t) {
         return false;
     }
@@ -57,9 +63,9 @@ fn likely_member_candidate(t: &TargetBlock, lines: &[String], start: usize) -> b
         .iter()
         .all(|c| c.text.trim() == "resources_released(self)");
     if only_cleanup {
-        let end = (start + 10).min(lines.len());
-        return lines[start..end]
+        return lines
             .iter()
+            .take(10)
             .any(|l| l.contains("close(") || l.contains("destroy("));
     }
     true
@@ -146,8 +152,9 @@ fn run_tu(
             .stdout
             .take()
             .ok_or_else(|| fail("failed to capture source TU Clang AST stdout"))?;
-        consume(stdout)?;
+        let extraction = consume(stdout);
         let status = child.wait().map_err(fail)?;
+        extraction?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             return Err(fail(format!(
@@ -217,7 +224,6 @@ pub(crate) fn verify(
         if !rel.starts_with("src/")
             || !rel.ends_with(".cc")
             || rel.contains(['"', '\n', '\r'])
-            || ALWAYS_EXCLUDED_SOURCE_TUS.contains(&rel.as_str())
             || (!batch.generated && GENERATED_DEPENDENT_SOURCE_TUS.contains(&rel.as_str()))
         {
             continue;
@@ -237,13 +243,12 @@ pub(crate) fn verify(
                 let raw = read_regular_to_string(&strict_contained_path(root, rel)?)?;
                 lines_cache = Some(raw.lines().map(ToString::to_string).collect());
             }
-            let lines = lines_cache.as_deref().unwrap_or_default();
-            let start = t.bind.owner.line.saturating_sub(1);
-            let end = (start + 4).min(lines.len());
-            if lines[start..end].iter().any(|l| l.contains("= delete")) {
+            let lines =
+                definition_lines(lines_cache.as_deref().unwrap_or_default(), t.bind.owner.line)?;
+            if lines.iter().take(4).any(|l| l.contains("= delete")) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if likely_member_candidate(t, lines, start) {
+            } else if likely_member_candidate(t, lines) {
                 mem_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
             }
@@ -554,6 +559,45 @@ pub(crate) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_stale_or_invalid_owner_lines() {
+        let lines = ["one".to_string(), "two".to_string()];
+        assert_eq!(definition_lines(&lines, 2).unwrap(), &lines[1..]);
+        for n in [0, 3, usize::MAX] {
+            assert!(definition_lines(&lines, n).is_err());
+        }
+    }
+
+    #[test]
+    fn replay_detects_regenerated_protobuf_header() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let generated = root.join("c++23-dev/gen");
+        let http = generated.join("include/seastar/http");
+        std::fs::create_dir_all(&http).unwrap();
+        for name in ["chunk_parsers", "request_parser", "response_parser"] {
+            std::fs::write(http.join(format!("{name}.hh")), "").unwrap();
+        }
+        let proto = generated.join("src/proto");
+        std::fs::create_dir_all(&proto).unwrap();
+        let header = proto.join("metrics2.pb.h");
+        std::fs::write(&header, "struct Example {};").unwrap();
+        let batch = crate::probes::Batch::new("c++23-dev", Some(&root)).unwrap();
+        let compiler = probe_compiler_identity(&discover_compiler("clang++").unwrap()).unwrap();
+        let src = "#include <proto/metrics2.pb.h>\n";
+        let inputs = source_probe_inputs(&root, &compiler, &batch.flags, src).unwrap();
+        let report = json!({"evidence":{"flags":batch.flags,"probes":{
+            "test.cc":{"probe":src,"probe_inputs":inputs}
+        }}});
+        replay(&root, &batch, &report).unwrap();
+        // Even an edit that vanishes from the expanded source changes the closure.
+        std::fs::write(&header, "struct Example {}; // regenerated").unwrap();
+        assert!(replay(&root, &batch, &report).is_err());
+    }
 
     #[test]
     fn real_source_tu_verification_and_replay() {
