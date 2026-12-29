@@ -583,10 +583,13 @@ frame after the write. Extra writes, extra clauses, a broader frame
 or a method returning a reference leave this check partial.
 
 For these setters and for pure zero-argument getters of a field, a copied
-value or a scalar constant, a single `requires ready(self)` may replace
-`requires true`. The name can vary. The contract must declare that exact
-predicate with `//@ antt ready(self) -> bool`. The equation holds for
-all input frames under the recorded premises. The report records
+value, an lvalue reference to a direct field or a scalar constant, a single
+`requires ready(self)` may replace `requires true`. A reference getter
+must return the named field itself. The equation covers the field in
+the live receiver's frame. It gives no guarantee about later uses of
+the reference. The predicate name can vary. The contract must declare
+that exact predicate with `//@ antt ready(self) -> bool`. The equation
+holds for all input frames under the recorded premises. The report records
 `caller_precondition` and the evidence retains the caller's obligation
 to establish it. This check grants no proof of the predicate and no
 credit for callers or executable preservation.

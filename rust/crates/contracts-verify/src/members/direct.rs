@@ -1,8 +1,9 @@
 //! Complete contracts for a single field assignment or a read whose
 //! only extra condition is a named caller obligation.
 use super::{
-    copyable_value_type, equation, ident, pure_getter, scalar, singleton, split_params_and_suffix,
-    split_signature, value_type, Equation, Initial, Member, Read, TargetBlock,
+    copyable_value_type, equation, ident, lvalue_ref_type, pure_getter, scalar, singleton,
+    split_params_and_suffix, split_signature, value_type, Equation, Initial, Member, Read,
+    TargetBlock,
 };
 
 pub(super) fn precondition(t: &TargetBlock, guard: Option<&str>) -> bool {
@@ -48,6 +49,7 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
                 && pure_getter(t, &eq.clause, guard, suffix)
                 && match read {
                     Read::Field(name) => ident(name) && value_type(result),
+                    Read::RefField(name) => ident(name) && lvalue_ref_type(result),
                     Read::CopyField(name) => ident(name) && copyable_value_type(result),
                     Read::Constant { .. } => scalar(result),
                     _ => false,
@@ -178,6 +180,48 @@ void c_item(void* self);
         ));
         block.is_pure = true;
         assert!(!pure_source_contract(&block, &m, &eq));
+    }
+
+    #[test]
+    fn guarded_reference_requires_the_exact_direct_field_and_lvalue_result() {
+        let member = Member::Getter(Read::RefField("limit".into()));
+        let eq = equation(&member, "result == self.limit").unwrap();
+        for sig in [
+            "const ns::value &()",
+            "ns::value &()",
+            "const ns::box<int> &()",
+        ] {
+            assert!(pure_source_contract(&contract(GET, sig), &member, &eq));
+        }
+        for sig in [
+            "ns::value ()",
+            "ns::value &&()",
+            "volatile int &()",
+            "int &(int)",
+        ] {
+            assert!(!pure_source_contract(&contract(GET, sig), &member, &eq));
+        }
+        for spec in [
+            GET.replace("//@ pure\n", ""),
+            GET.replace("self.limit", "self.other"),
+            GET.replace("requires ready", "requires other"),
+            GET.replace("modifies nothing", "modifies self"),
+            format!("{GET}\n//@ ensures ready(self)"),
+        ] {
+            assert!(!pure_source_contract(
+                &contract(&spec, "int &()"),
+                &member,
+                &eq
+            ));
+        }
+        let nested = Member::Getter(Read::RefField("node.limit".into()));
+        let nested_eq = equation(&nested, "result == self.node.limit").unwrap();
+        let spec = GET.replace("self.limit", "self.node.limit");
+        assert!(!pure_source_contract(
+            &contract(&spec, "int &()"),
+            &nested,
+            &nested_eq
+        ));
     }
 
     #[test]
