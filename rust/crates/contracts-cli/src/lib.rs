@@ -8,6 +8,7 @@ pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
 pub mod exec_cmd;
+pub mod features_cmd;
 pub mod gate_cmd;
 pub mod init;
 pub mod inventory_cmd;
@@ -158,5 +159,8 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
 
         // Wave 6 live native Rust M2 executable assurance engine (#297)
         Commands::Exec(args) => exec_cmd::run(cli, args, out, err),
+
+        // #185 / #339 Feature Interference Matrix & user-specific shrinking
+        Commands::Features(args) => features_cmd::run(cli, args, out, err),
     }
 }

@@ -125,6 +125,107 @@ pub enum Commands {
 
     /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
     Exec(ExecArgs),
+
+    /// Analyze feature interference matrices, plan sound minimal builds, and shrink to user-specific usage (#185, #339)
+    Features(FeaturesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FeaturesArgs {
+    #[command(subcommand)]
+    pub command: FeaturesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FeaturesCommand {
+    /// Compute the 5-edge Feature Interference Matrix (AST cfg-support + Cargo unification)
+    Analyze {
+        /// Cargo profile to probe (`dev` or `release`)
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        /// Override workspace packages to analyze
+        #[arg(long = "package")]
+        packages: Vec<String>,
+
+        /// Override excluded unstable features
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+
+        /// Skip live Cargo --unit-graph unification probing (AST-only mode)
+        #[arg(long)]
+        no_cargo_probe: bool,
+    },
+
+    /// Derive the minimal sound build plan and coverage accounting from contracts.toml + FIM
+    Plan {
+        /// Cargo profile to plan (`dev` or `release`)
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        /// Override workspace packages
+        #[arg(long = "package")]
+        packages: Vec<String>,
+
+        /// Override excluded unstable features
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+
+        /// Skip live Cargo --unit-graph unification probing
+        #[arg(long)]
+        no_cargo_probe: bool,
+
+        /// Override strategy (exhaustive, interference-components, per-crate-exhaustive, user-pinned, t-wise, explicit)
+        #[arg(long)]
+        strategy: Option<String>,
+    },
+
+    /// Shrink feature space, call graph, and boundary obligations to a user-specific slice
+    Shrink {
+        /// Cargo profile (`dev` or `release`)
+        #[arg(long, default_value = "dev")]
+        profile: String,
+
+        /// Path to WorkspaceCoverageReport JSON, ProfileCoverage JSON, or rustc_driver receipt directory
+        #[arg(long)]
+        coverage: PathBuf,
+
+        /// Consumer profile label
+        #[arg(long)]
+        consumer_name: Option<String>,
+
+        /// Path to a downstream consumer Cargo.toml to extract features from
+        #[arg(long)]
+        consumer_manifest: Option<PathBuf>,
+
+        /// Concrete features enabled by the consumer (e.g. `scylla/rustls-023`)
+        #[arg(long = "feature")]
+        features: Vec<String>,
+
+        /// Consumer disables default features
+        #[arg(long)]
+        no_default_features: bool,
+
+        /// Keep feature space open and prune only features unreachable from entrypoints
+        #[arg(long)]
+        unpinned: bool,
+
+        /// Public API entrypoints (exact symbol or prefix wildcard with trailing `*`)
+        #[arg(long = "entrypoint")]
+        entrypoints: Vec<String>,
+
+        /// Workspace crates directly used by the consumer
+        #[arg(long = "crate")]
+        crates: Vec<String>,
+
+        /// Override excluded unstable features
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+
+        /// Skip live Cargo --unit-graph unification probing
+        #[arg(long)]
+        no_cargo_probe: bool,
+    },
 }
 
 #[derive(Debug, Args)]

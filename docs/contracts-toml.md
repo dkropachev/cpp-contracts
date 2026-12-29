@@ -28,6 +28,8 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `toolchain` | table | Yes | Pinned container image, lockfile, and dual-kernel integrity settings. |
 | `boundaries` | table | Yes | Boundary registry location and canonical enforcement policy. |
 | `profiles` | map of tables | Yes | Non-empty map of `[profiles.<id>]` build/verification configurations. |
+| `features` | table | No | Optional compile-time feature-space strategy, exclusions, and FIM caps (`#185`, `#339`). |
+| `usage` | table | No | Optional downstream/user-specific feature & API entrypoint shrinking slice. |
 | `budgets` | table | No | Optional incremental latency, hit-rate, and RSS budgets. |
 | `exec` | table | No | Optional M2 executable assurance pilot declarations (`[exec.pilots.<name>]`). |
 
@@ -68,6 +70,33 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `target_triple` | `string` | No | Target triple (e.g. `"x86_64-unknown-linux-gnu"`). |
 | `features` | `string[]` | No | Cargo feature list (entries must be non-empty). |
 | `cargo_profile` | `string` | No | Cargo profile name (e.g. `"dev"`, `"release"`). |
+
+#### `[features]` (Optional — `#185` / `#339` Feature-Space Policy)
+
+| Field | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `packages` | `string[]` | `[]` | Workspace packages in scope (empty = infer from `source_roots`). |
+| `exclude` | `string[]` | `[]` | Explicitly excluded unstable/experimental features (fail-closed if stale or unknown). |
+| `strategy` | `"exhaustive" \| "interference-components" \| "per-crate-exhaustive" \| "user-pinned" \| "t-wise" \| "explicit"` | `"interference-components"` | Coverage strategy over the active feature space. Soundness is always computed by static AST + Cargo FIM analysis, never blindly trusted from TOML. |
+| `t_wise_strength` | `usize` | None | Required in `2..=6` when `strategy = "t-wise"`; rejected for other strategies. |
+| `selected` | `string[]` | `[]` | Pinned feature set when `strategy = "user-pinned"`. |
+| `no_default_features` | `bool` | `false` | Whether `--no-default-features` applies in `"user-pinned"` mode. |
+| `mutually_exclusive` | `string[][]` | `[]` | Groups of `>= 2` features expected to fail compilation together. |
+| `max_component_size` | `usize` | `6` | Fail-closed cap in `1..=16` on coupled FIM component size. |
+| `max_builds_per_profile` | `usize` | `64` | Fail-closed cap (`>= 1`) on planned builds per profile. |
+| `equivalence_mode` | `"mir-and-normalized-elf" \| "strict-byte-hash"` | `"mir-and-normalized-elf"` | Artifact equivalence criterion across orthogonal / dead-`cfg` builds. |
+
+#### `[usage]` (Optional — User-Specific Verification Shrinking)
+
+| Field | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `consumer_name` | `string` | None | Non-empty label for the downstream consumer slice. |
+| `features` | `string[]` | `[]` | Concrete features enabled by the consumer. |
+| `no_default_features` | `bool` | `false` | Whether `--no-default-features` is used by the consumer. |
+| `pin_features` | `bool` | `true` | If `true`, collapses the feature space to 1 pinned config/profile; if `false`, prunes only features unreachable from `entrypoints`. |
+| `consumer_manifest` | `string` | None | Normalized relative POSIX path to a consumer `Cargo.toml`. |
+| `entrypoints` | `string[]` | `[]` | Public API symbols or prefixes invoked by the consumer; call-graph closure shrinks definitions, instances, boundaries, and AnTT obligations to this reachable slice. |
+| `crates` | `string[]` | `[]` | Optional subset of workspace crates directly imported by the consumer. |
 
 #### `[budgets]` (Optional)
 
