@@ -1066,11 +1066,11 @@ responsible for dispatch and the lifetime of the returned reference.
 
 #### Checking an unsigned constant return
 
-For a parameterless namespace function or in-class static `constexpr`
-method that returns an integer literal, specify the value and the
+For a parameterless namespace function, in-class static `constexpr`
+method or in-class instance method, specify the literal and the
 translation unit that emitted it. Static methods and namespace
 `constexpr` functions require a Debug build. Ordinary namespace
-functions can also use an optimized build.
+functions and instance methods can also use an optimized build.
 
 ```json
 {
@@ -1088,11 +1088,24 @@ checks the cast and result type, the LLVM integer width, and every byte
 of the selected object and linked function. A write to AX determines the
 16-bit result. A write to EAX also clears the high 32 bits of RAX.
 
+For an instance method, add the fully qualified `receiver` to the
+specification. When the method has named preconditions, replace
+`requires true` with their declarations and requirements and list the
+names in order in `guards`. For example, a method of `wire::channel`
+with `requires ready(self)` uses `"receiver": "wire::channel"` and
+`"guards": ["ready"]`. Each requirement stays a caller obligation.
+The proof covers entry to that exact implementation. The caller
+must establish the dispatch target and a live aligned receiver.
+
 Rattle checks the byte value shared by the source and the machine result.
 In Debug both kernels check that stack operations restore the saved
-frame pointer and preserve the return address. This requires eight
-bytes of private stack below the entry stack pointer. An optimized
-namespace function has no frame. For example, `xor eax, eax` followed
+frame pointer and preserve the return address. Static and namespace
+functions require eight bytes of private stack below the entry stack
+pointer. For a Debug instance method, the verifier checks the receiver
+spills and the sanitizer branch. The receiver premise requires 40 bytes
+of private stack and eight-byte alignment of the receiver. The proof
+covers the path that skips the sanitizer handler. The supported
+optimized functions have no frame. For example, `xor eax, eax` followed
 by `ret` returns zero with all 64 bits of RAX cleared. The verifier
 checks the exact instructions for the selected entry and requires a
 stable return address in both cases. Inlined copies and other instruction

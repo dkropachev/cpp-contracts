@@ -4,10 +4,14 @@ use super::{arguments, AnTTProjectInput, Result};
 use contracts_exec::scalar_projection::receiver;
 use serde_json::Value;
 
+pub(super) fn sanitized(binding: &Value) -> Result<bool> {
+    let args: Vec<String> = serde_json::from_value(binding["arguments"].clone())?;
+    Ok(args.iter().any(|s| s.starts_with("-fsanitize=")))
+}
+
 pub(super) fn guarded(binding: &Value) -> Result<bool> {
     let b = &binding["backend"];
-    let args: Vec<String> = serde_json::from_value(binding["arguments"].clone())?;
-    let debug = args.iter().any(|s| s.starts_with("-fsanitize="));
+    let debug = sanitized(binding)?;
     if debug != b.get("receiver_guard").is_some() {
         return Err("missing or unexpected receiver guard".into());
     }
