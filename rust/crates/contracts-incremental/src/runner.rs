@@ -998,6 +998,21 @@ where
     F: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
+    run_incremental_pass_parallel_with_preflight(cfg, max_workers, || Ok(()), checker)
+}
+
+/// Recheck adapter-specific dependencies before any cache access. Include
+/// this work in the measured pass even if every target is a cache hit.
+pub fn run_incremental_pass_parallel_with_preflight<F>(
+    cfg: &IncrementalPassConfig,
+    max_workers: usize,
+    preflight: impl FnOnce() -> Result<(), IncrementalError>,
+    checker: F,
+) -> Result<IncrementalPassResult, IncrementalError>
+where
+    F: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>
+        + Sync,
+{
     if max_workers == 0 {
         return Err(IncrementalError::Validation(
             "max_workers must be >= 1".to_string(),
@@ -1005,6 +1020,7 @@ where
     }
 
     let t0 = Instant::now();
+    preflight()?;
     validate_strategy(&cfg.strategy)?;
     cfg.toolchain.validate()?;
 

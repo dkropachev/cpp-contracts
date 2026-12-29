@@ -14,7 +14,7 @@ use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
 };
-use contracts_frontend_cpp::native_replay::parse_make_depfile;
+use contracts_frontend_cpp::probe::dependencies;
 use contracts_schema::{
     canonical_json_sha256, load_config, read_regular_to_string, sha256_file, strict_contained_path,
 };
@@ -191,22 +191,7 @@ fn capture(
         )));
     }
     let programs = lower::lower(&output.stdout, &header)?;
-    let mut dependencies = BTreeMap::new();
-    for file in parse_make_depfile(&read_regular_to_string(&depfile)?, "gate:")? {
-        let path = Path::new(&file);
-        if path == probe {
-            continue;
-        }
-        let resolved = path
-            .canonicalize()
-            .map_err(|e| fail(format!("{file}: {e}")))?;
-        let key = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
-        dependencies.insert(key, sha256_file(&resolved)?);
-    }
+    let dependencies = dependencies(root, &probe, &depfile, "gate:")?;
     if !dependencies.contains_key(GATE_PILOT_SPEC.header_relpath) {
         return Err(fail("gate header missing from dependency closure"));
     }
@@ -303,7 +288,11 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
     {
         return Err(fail("gate extraction requires pinned Clang 22.1.8"));
     }
+    let probe_inputs = crate::probes::inputs(root, &compiler, &args, GATE_PROBE)?;
     let (mut programs, dependency_sha256) = capture(root, &compiler, &args)?;
+    if probe_inputs.dependencies_sha256 != dependency_sha256 {
+        return Err(fail("gate probe dependencies changed during extraction"));
+    }
     let finalizer = finalizer::verify(root, profile, &compiler, &args, &sidecar, &mut programs)?;
     // The sidecar identities and theorem interpretation are reviewed for this
     // header only. Reject drift even outside the five lowered method bodies.
@@ -315,7 +304,7 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
     let mut evidence = json!({
         "profile":profile, "config_sha256":sha256_file(&config_path)?,
         "verifier_pin_sha256":sha256_file(&strict_contained_path(root,&cfg.toolchain.lock_file)?)?,
-        "anchors":anchors,"compiler":compiler,"flags":args,"dependencies_sha256":dependency_sha256,
+        "anchors":anchors,"compiler":compiler,"flags":args,"probe_inputs":probe_inputs,
         "targets":targets,"programs":programs,"conditional_drain":drain_model()?,
         "deleted_copy":copy,"ownership":ownership,"finalizer":finalizer,
         "ownership_premises":[

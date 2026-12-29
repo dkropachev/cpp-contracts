@@ -67,6 +67,8 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         return Err(fail("exception call probes require pinned Clang"));
     }
     let positive = PROBE.replace("return_exception(", "return_exception_ptr(");
+    let positive_inputs = crate::probes::inputs(root, &compiler, &args, &positive)?;
+    let negative_inputs = crate::probes::inputs(root, &compiler, &args, PROBE)?;
     let diagnostics = check_restrictions(
         &compiler,
         &args,
@@ -91,6 +93,7 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         json!({"profile":profile,"target_id":ID,"name":block.qualified_name,"owner":block.bind.owner,
         "header_sha256":header_sha256,"sidecar_sha256":sidecar_sha256,"contract_sha256":block.block_sha256,
         "compiler_sha256":compiler.binary_sha256,"flags":args,"positive_probe":positive,"negative_probe":PROBE,
+        "positive_inputs":positive_inputs,"negative_inputs":negative_inputs,
         "positive_control":"accepted","deleted_call":"rejected","diagnostics":diagnostics,
         "executable_outcome":"unproved"}),
     )

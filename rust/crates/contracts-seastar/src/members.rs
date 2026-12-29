@@ -5,7 +5,7 @@ use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity,
 };
-use contracts_frontend_cpp::{members::extract, native_replay::parse_make_depfile};
+use contracts_frontend_cpp::{members::extract, probe::dependencies};
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
 use contracts_schema::{
     canonical_json_sha256, read_regular_to_string, sha256_file, strict_contained_path,
@@ -83,6 +83,7 @@ pub fn verify(
         return Err(fail("member compiler changed"));
     }
     let flags = crate::gate::flags(profile)?;
+    let probe_inputs = crate::probes::inputs(root, &compiler, &flags, &source)?;
     let output = compiler_command(&compiler)
         .args(&flags)
         .arg("-I")
@@ -112,18 +113,9 @@ pub fn verify(
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
     )?;
     drop(ast);
-    let mut deps = BTreeMap::new();
-    for file in parse_make_depfile(&read_regular_to_string(&dep)?, "members:")? {
-        let path = Path::new(&file);
-        if path != probe {
-            deps.insert(
-                path.strip_prefix(root)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string(),
-                sha256_file(&path.canonicalize().map_err(fail)?)?,
-            );
-        }
+    let deps = dependencies(root, &probe, &dep, "members:")?;
+    if probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
+        return Err(fail("member probe dependencies changed during extraction"));
     }
     let mut proofs = Vec::new();
     let mut rows = Vec::new();
@@ -163,7 +155,7 @@ pub fn verify(
             targets.len()
         )));
     }
-    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"dependencies_sha256":canonical_json_sha256(&deps)?,
+    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"probe_inputs":probe_inputs,
         "candidates":targets.len(),"targets":proofs,"premises":premises});
     project.add_file(
         "src/Lib.antt",

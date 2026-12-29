@@ -348,6 +348,14 @@ fn cold_warm_cross_header_intra_header_and_transitive_invalidation() {
     // 2. Warm run: 100% cache hits, identical generated_inputs, Phase 1 & Phase 2 pass!
     let mut warm_cfg = cold_cfg.clone();
     warm_cfg.bundle_out_dir = warm_bundle_dir.clone();
+    let rejected = contracts_incremental::run_incremental_pass_parallel_with_preflight(
+        &warm_cfg,
+        2,
+        || Err(IncrementalError::Integrity("stale probe".into())),
+        |_, _| panic!("preflight must precede verification"),
+    );
+    assert!(matches!(rejected, Err(IncrementalError::Integrity(msg)) if msg == "stale probe"));
+    assert!(!warm_bundle_dir.exists());
     let warm_res = run_incremental_pass(&warm_cfg, |_, _| {
         panic!("checker must not run on warm cache hits!");
     })

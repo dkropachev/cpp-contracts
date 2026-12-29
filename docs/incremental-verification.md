@@ -219,6 +219,20 @@ require rebuilding the catalog. Independent replay checks the binding and
 the producer reconciles both bundles with its live results. Standalone
 bundle inspection cannot establish the truth of an adapter's claims.
 
+For C++ include probes, `contracts_frontend_cpp::probe::snapshot` records
+the translation unit, preprocessed output and compiler-discovered dependencies,
+including system headers. Use the same compiler, build flags and absolute
+include paths as extraction. The caller must hold those inputs stable during
+the run. The parallel runner's preflight callback runs before cache lookup
+and its time is included in the pass budget.
+
+Seastar report version 5 records these digests in `probe_inputs` for gate
+and member checks and in `positive_inputs` and `negative_inputs` for the
+declaration controls. The warm pass repeats all four preprocessing steps
+in each profile. A changed expansion, include resolution or file digest
+requires fresh verification. The probe scope still excludes other translation
+units and instantiations.
+
 `scoped_obligations` in the Seastar verification report counts distinct
 targets with evidence, targets with none, and reused bindings. Counts by
 kind can overlap. These figures do not enter the full cache hit rate. An
