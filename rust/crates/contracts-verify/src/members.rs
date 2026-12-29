@@ -225,6 +225,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
             [x] => field(x.trim_start_matches('!')) || field_path(x),
+            [x, "+" | "-" | "*", k] if uint_lit(k) => field_path(x),
             [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
             [x, "==" | "!=" | ">", "0"] => field_path(x),
             [x, "==" | "!=", "nullptr"] => field_path(x),
@@ -580,6 +581,25 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         format!("{name} {modulus} (cell (literal 4)) (cell (literal 8))"),
                         format!("({calc}) % {modulus}"),
                         vec![left.clone(), right.clone()],
+                    )
+                }
+                Read::ArithmeticConst {
+                    field,
+                    op,
+                    value,
+                    width,
+                } if clause == format!("result == self.{field} {op} {value}") => {
+                    let modulus = 1u128.checked_shl(*width)?;
+                    let (name, calc) = match op.as_str() {
+                        "+" => ("add", format!("m 4 + {value}")),
+                        "-" => ("subtract", format!("m 4 + {modulus} - {value}")),
+                        "*" => ("multiply", format!("m 4 * {value}")),
+                        _ => return None,
+                    };
+                    (
+                        format!("{name} {modulus} (cell (literal 4)) (literal {value})"),
+                        format!("({calc}) % {modulus}"),
+                        vec![field.clone()],
                     )
                 }
                 _ => return None,
@@ -1119,6 +1139,16 @@ bool c_sm(void* self) noexcept;
     .unwrap();
     assert!(equation(&multi_cmp, "result == (self._chunk == o._chunk)").is_none());
 
+    let arith_const = Member::Getter(Read::ArithmeticConst {
+        field: "_id".into(),
+        op: "-".into(),
+        value: 1,
+        width: 32,
+    });
+    let arith_const_res = equation(&arith_const, "result == self._id - 1").unwrap();
+    assert!(equation(&arith_const, "result == self._id + 1").is_none());
+    assert!(equation(&arith_const, "result == self._id - 2").is_none());
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1132,6 +1162,7 @@ bool c_sm(void* self) noexcept;
             &upd_multi_res,
             &copy_set_res,
             &multi_cmp_res,
+            &arith_const_res,
         ]
         .into_iter()
         .enumerate()
@@ -1146,6 +1177,6 @@ bool c_sm(void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 9);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 10);
     }
 }
