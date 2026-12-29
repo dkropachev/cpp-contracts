@@ -747,7 +747,7 @@ pub fn scan_rust_file_cfgs(
                                         Some(lbl) if lbl.starts_with("field:") => {
                                             parent_scope.to_string()
                                         }
-                                        Some(lbl) if parent_scope.contains("::struct:") || parent_scope.contains("::enum:") => {
+                                        Some(_) if parent_scope.contains("::struct:") || parent_scope.contains("::enum:") => {
                                             parent_scope.to_string()
                                         }
                                         Some(lbl) => format!("{parent_scope}::{lbl}"),
