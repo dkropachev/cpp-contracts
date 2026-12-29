@@ -517,12 +517,15 @@ pub fn parse_and_pin_selected_sources(
     Ok(out)
 }
 
-/// Zero-cost witness that every [`ParsedSourceUnit`] in a pinned source map
-/// passed structural and `transitive_headers_sha256` integrity validation.
-pub(crate) struct VerifiedPinnedSources<'a>(&'a BTreeMap<String, ParsedSourceUnit>);
+/// Crate-private builder borrowing one verified immutable pinned-source map
+/// and lazily caching per-file class inheritance across profiles within a pass.
+pub(crate) struct ProfileDependencyBuilder<'a> {
+    pinned_sources: &'a BTreeMap<String, ParsedSourceUnit>,
+    inheritance_cache: Vec<Option<BTreeMap<String, BTreeSet<String>>>>,
+}
 
-impl<'a> VerifiedPinnedSources<'a> {
-    pub(crate) fn verify(
+impl<'a> ProfileDependencyBuilder<'a> {
+    pub(crate) fn new(
         pinned_sources: &'a BTreeMap<String, ParsedSourceUnit>,
     ) -> Result<Self, IncrementalError> {
         for (rel, unit) in pinned_sources {
@@ -594,307 +597,321 @@ impl<'a> VerifiedPinnedSources<'a> {
             }
         }
 
-        Ok(Self(pinned_sources))
-    }
-}
-
-/// Compute a single profile's dependency graph from already-verified pinned sources.
-pub(crate) fn compute_single_profile_dependency_graph(
-    verified: &VerifiedPinnedSources<'_>,
-    pid: &str,
-    incomplete_closure_targets: &BTreeSet<String>,
-) -> Result<ProfileDependencyGraph, IncrementalError> {
-    if pid.trim().is_empty() {
-        return Err(IncrementalError::Validation(
-            "profile_id must be non-empty".to_string(),
-        ));
+        let inheritance_cache = vec![None; pinned_sources.len()];
+        Ok(Self {
+            pinned_sources,
+            inheritance_cache,
+        })
     }
 
-    let pinned_sources = verified.0;
-
-    // Filter active targets per file for THIS profile ONLY (preserving #229 disjoint variants!).
-    let mut active_by_file: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
-    let mut anchor_by_file: BTreeMap<String, &TargetBlock> = BTreeMap::new();
-
-    for (rel, unit) in pinned_sources {
-        let active: Vec<&TargetBlock> = unit
-            .sidecar
-            .target_blocks
-            .iter()
-            .filter(|t| {
-                t.effective_profiles.is_empty() || t.effective_profiles.iter().any(|p| p == pid)
-            })
-            .collect();
-        if let Some(anchor) = active
-            .iter()
-            .copied()
-            .min_by(|a, b| (&a.qualified_name, &a.bind.id).cmp(&(&b.qualified_name, &b.bind.id)))
-        {
-            anchor_by_file.insert(rel.clone(), anchor);
-        }
-        active_by_file.insert(rel.clone(), active);
-    }
-
-    let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut closures: BTreeMap<String, TargetDependencyClosure> = BTreeMap::new();
-
-    for (rel, active_targets) in &active_by_file {
-        let unit = &pinned_sources[rel];
-        let inheritance = extract_class_inheritance(&unit.source_text);
-
-        // Build intra-header indices over THIS profile's active targets ONLY.
-        let mut by_class_method: BTreeMap<(String, String), Vec<&TargetBlock>> = BTreeMap::new();
-        let mut by_short_name: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
-        let mut methods_by_class: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
-        let mut short_to_full_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-        let mut sorted_active = active_targets.clone();
-        sorted_active.sort_by(|a, b| a.bind.id.cmp(&b.bind.id));
-
-        for t in &sorted_active {
-            let owner_cls = owner_class_prefix(&t.qualified_name);
-            let short_m = method_short_name(&t.qualified_name);
-            by_class_method
-                .entry((owner_cls.to_string(), short_m.to_string()))
-                .or_default()
-                .push(t);
-            if !short_m.is_empty() && !short_m.starts_with("operator") && !short_m.starts_with('~')
-            {
-                by_short_name
-                    .entry(short_m.to_string())
-                    .or_default()
-                    .push(t);
-            }
-            if !is_namespace_only_prefix(owner_cls)
-                && !owner_cls.contains("(lambda at ")
-                && !owner_cls.ends_with("_exception")
-            {
-                methods_by_class
-                    .entry(owner_cls.to_string())
-                    .or_default()
-                    .push(t);
-                let cls_short = owner_cls
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("");
-                if !cls_short.is_empty() {
-                    short_to_full_classes
-                        .entry(cls_short.to_string())
-                        .or_default()
-                        .insert(owner_cls.to_string());
-                }
-            }
+    /// Compute a single profile's dependency graph while lazily reusing
+    /// per-file class inheritance maps across profiles of this snapshot.
+    pub(crate) fn build_profile(
+        &mut self,
+        pid: &str,
+        incomplete_closure_targets: &BTreeSet<String>,
+    ) -> Result<ProfileDependencyGraph, IncrementalError> {
+        if pid.trim().is_empty() {
+            return Err(IncrementalError::Validation(
+                "profile_id must be non-empty".to_string(),
+            ));
         }
 
-        for t in active_targets {
-            let tid = &t.bind.id;
-            let qname = &t.qualified_name;
-            let owner_cls = owner_class_prefix(qname);
-            let mut deps_map: BTreeMap<String, DependencyEdge> = BTreeMap::new();
+        // Filter active targets per file in exact BTreeMap order of `pinned_sources`
+        // so positional `file_idx` aligns 1:1 with `self.inheritance_cache`.
+        let mut active_by_file: Vec<(&'a str, &'a ParsedSourceUnit, Vec<&'a TargetBlock>)> =
+            Vec::with_capacity(self.pinned_sources.len());
+        let mut anchor_by_file: BTreeMap<&'a str, &'a TargetBlock> = BTreeMap::new();
 
-            let add_dep = |map: &mut BTreeMap<String, DependencyEdge>, callee: &TargetBlock| {
-                if callee.bind.id == *tid {
-                    return;
-                }
-                map.insert(
-                    callee.bind.id.clone(),
-                    DependencyEdge {
-                        target_id: callee.bind.id.clone(),
-                        qualified_name: callee.qualified_name.clone(),
-                        kind: "internal".to_string(),
-                        status: "extracted".to_string(),
-                        used_as_axiom: false,
-                    },
-                );
-            };
-
-            // 1. Cross-header anchor edge for every transitively included selected header.
-            for inc_rel in &unit.transitive_selected_includes {
-                if let Some(anchor) = anchor_by_file.get(inc_rel) {
-                    add_dep(&mut deps_map, anchor);
-                }
-            }
-
-            // 2a. Intra-header contract clause method references (self.m(), g.m(), etc.).
-            let clause_text: String = t
-                .clauses
+        for (rel, unit) in self.pinned_sources {
+            let active: Vec<&TargetBlock> = unit
+                .sidecar
+                .target_blocks
                 .iter()
-                .map(|c| c.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut clause_methods = BTreeSet::new();
-            for cap in dot_method_call_re().captures_iter(&clause_text) {
-                clause_methods.insert(cap[1].to_string());
+                .filter(|t| {
+                    t.effective_profiles.is_empty() || t.effective_profiles.iter().any(|p| p == pid)
+                })
+                .collect();
+            if let Some(anchor) = active.iter().copied().min_by(|a, b| {
+                (&a.qualified_name, &a.bind.id).cmp(&(&b.qualified_name, &b.bind.id))
+            }) {
+                anchor_by_file.insert(rel.as_str(), anchor);
             }
-            for mname in clause_methods {
-                let matched = by_class_method
-                    .get(&(owner_cls.to_string(), mname.clone()))
-                    .or_else(|| by_short_name.get(&mname));
-                if let Some(callees) = matched {
-                    for callee in callees {
-                        add_dep(&mut deps_map, callee);
+            active_by_file.push((rel.as_str(), unit, active));
+        }
+
+        let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut closures: BTreeMap<String, TargetDependencyClosure> = BTreeMap::new();
+
+        for (file_idx, (rel, unit, active_targets)) in active_by_file.into_iter().enumerate() {
+            if active_targets.is_empty() {
+                continue;
+            }
+
+            // Build intra-header indices over THIS profile's active targets ONLY.
+            let mut by_class_method: BTreeMap<(String, String), Vec<&TargetBlock>> =
+                BTreeMap::new();
+            let mut by_short_name: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+            let mut methods_by_class: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+            let mut short_to_full_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+            let mut sorted_active = active_targets.clone();
+            sorted_active.sort_by(|a, b| a.bind.id.cmp(&b.bind.id));
+
+            for t in &sorted_active {
+                let owner_cls = owner_class_prefix(&t.qualified_name);
+                let short_m = method_short_name(&t.qualified_name);
+                by_class_method
+                    .entry((owner_cls.to_string(), short_m.to_string()))
+                    .or_default()
+                    .push(t);
+                if !short_m.is_empty()
+                    && !short_m.starts_with("operator")
+                    && !short_m.starts_with('~')
+                {
+                    by_short_name
+                        .entry(short_m.to_string())
+                        .or_default()
+                        .push(t);
+                }
+                if !is_namespace_only_prefix(owner_cls)
+                    && !owner_cls.contains("(lambda at ")
+                    && !owner_cls.ends_with("_exception")
+                {
+                    methods_by_class
+                        .entry(owner_cls.to_string())
+                        .or_default()
+                        .push(t);
+                    let cls_short = owner_cls
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("")
+                        .split('<')
+                        .next()
+                        .unwrap_or("");
+                    if !cls_short.is_empty() {
+                        short_to_full_classes
+                            .entry(cls_short.to_string())
+                            .or_default()
+                            .insert(owner_cls.to_string());
                     }
                 }
             }
 
-            // 2b. Intra-header C++ source body call scanning (only when owner.offset is present).
-            if let Some(raw_offset) = t.bind.owner.offset {
-                let body_slice = extract_cpp_body_slice(&unit.source_text, raw_offset as usize);
-                if !body_slice.is_empty() {
-                    let mut idents = BTreeSet::new();
-                    for cap in ident_call_re().captures_iter(body_slice) {
-                        let ident = &cap[1];
-                        if !matches!(
-                            ident,
-                            "if" | "for"
-                                | "while"
-                                | "switch"
-                                | "return"
-                                | "sizeof"
-                                | "alignof"
-                                | "decltype"
-                                | "static_assert"
-                        ) {
-                            idents.insert(ident.to_string());
+            for t in active_targets {
+                let tid = &t.bind.id;
+                let qname = &t.qualified_name;
+                let owner_cls = owner_class_prefix(qname);
+                let mut deps_map: BTreeMap<String, DependencyEdge> = BTreeMap::new();
+
+                let add_dep = |map: &mut BTreeMap<String, DependencyEdge>, callee: &TargetBlock| {
+                    if callee.bind.id == *tid {
+                        return;
+                    }
+                    map.insert(
+                        callee.bind.id.clone(),
+                        DependencyEdge {
+                            target_id: callee.bind.id.clone(),
+                            qualified_name: callee.qualified_name.clone(),
+                            kind: "internal".to_string(),
+                            status: "extracted".to_string(),
+                            used_as_axiom: false,
+                        },
+                    );
+                };
+
+                // 1. Cross-header anchor edge for every transitively included selected header.
+                for inc_rel in &unit.transitive_selected_includes {
+                    if let Some(anchor) = anchor_by_file.get(inc_rel.as_str()) {
+                        add_dep(&mut deps_map, anchor);
+                    }
+                }
+
+                // 2a. Intra-header contract clause method references (self.m(), g.m(), etc.).
+                let clause_text: String = t
+                    .clauses
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut clause_methods = BTreeSet::new();
+                for cap in dot_method_call_re().captures_iter(&clause_text) {
+                    clause_methods.insert(cap[1].to_string());
+                }
+                for mname in clause_methods {
+                    let matched = by_class_method
+                        .get(&(owner_cls.to_string(), mname.clone()))
+                        .or_else(|| by_short_name.get(&mname));
+                    if let Some(callees) = matched {
+                        for callee in callees {
+                            add_dep(&mut deps_map, callee);
                         }
                     }
-                    for ident in idents {
-                        let same_cls = by_class_method.get(&(owner_cls.to_string(), ident.clone()));
-                        let matched = same_cls.or_else(|| by_short_name.get(&ident));
-                        if let Some(callees) = matched {
-                            for callee in callees {
-                                add_dep(&mut deps_map, callee);
+                }
+
+                // 2b. Intra-header C++ source body call scanning (only when owner.offset is present).
+                if let Some(raw_offset) = t.bind.owner.offset {
+                    let body_slice = extract_cpp_body_slice(&unit.source_text, raw_offset as usize);
+                    if !body_slice.is_empty() {
+                        let mut idents = BTreeSet::new();
+                        for cap in ident_call_re().captures_iter(body_slice) {
+                            let ident = &cap[1];
+                            if !matches!(
+                                ident,
+                                "if" | "for"
+                                    | "while"
+                                    | "switch"
+                                    | "return"
+                                    | "sizeof"
+                                    | "alignof"
+                                    | "decltype"
+                                    | "static_assert"
+                            ) {
+                                idents.insert(ident.to_string());
+                            }
+                        }
+                        for ident in idents {
+                            let same_cls =
+                                by_class_method.get(&(owner_cls.to_string(), ident.clone()));
+                            let matched = same_cls.or_else(|| by_short_name.get(&ident));
+                            if let Some(callees) = matched {
+                                for callee in callees {
+                                    add_dep(&mut deps_map, callee);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // 2c. Conservative intra-header domain-class widening for free functions,
-            // combinators (e.g. with_gate), lambdas, nested classes, and derived classes.
-            let is_free_or_lambda =
-                is_namespace_only_prefix(owner_cls) || qname.contains("(lambda at ");
-            let mut referenced_classes = BTreeSet::new();
-            if is_free_or_lambda {
-                let searchable = format!("{qname} {} {clause_text}", t.bind.canonical_signature);
-                for (cls_short, full_classes) in &short_to_full_classes {
-                    if contains_class_reference(&searchable, cls_short) {
-                        referenced_classes.extend(full_classes.iter().cloned());
-                    }
-                }
-            } else {
-                // Nested class (e.g. seastar::gate::holder -> seastar::gate)
-                let parts: Vec<&str> = owner_cls.split("::").collect();
-                for depth in 2..parts.len() {
-                    let parent_cls = parts[..depth].join("::");
-                    if methods_by_class.contains_key(&parent_cls) {
-                        referenced_classes.insert(parent_cls);
-                    }
-                }
-                // Derived class (e.g. seastar::named_gate : public gate -> seastar::gate)
-                let own_short = owner_cls
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or("")
-                    .split('<')
-                    .next()
-                    .unwrap_or("");
-                if let Some(bases) = inheritance.get(own_short) {
-                    for base_short in bases {
-                        if let Some(full_classes) = short_to_full_classes.get(base_short) {
+                // 2c. Conservative intra-header domain-class widening for free functions,
+                // combinators (e.g. with_gate), lambdas, nested classes, and derived classes.
+                let is_free_or_lambda =
+                    is_namespace_only_prefix(owner_cls) || qname.contains("(lambda at ");
+                let mut referenced_classes = BTreeSet::new();
+                if is_free_or_lambda {
+                    let searchable =
+                        format!("{qname} {} {clause_text}", t.bind.canonical_signature);
+                    for (cls_short, full_classes) in &short_to_full_classes {
+                        if contains_class_reference(&searchable, cls_short) {
                             referenced_classes.extend(full_classes.iter().cloned());
                         }
                     }
-                }
-            }
-
-            for ref_cls in referenced_classes {
-                if let Some(callees) = methods_by_class.get(&ref_cls) {
-                    for callee in callees {
-                        add_dep(&mut deps_map, callee);
+                } else {
+                    // Nested class (e.g. seastar::gate::holder -> seastar::gate)
+                    let parts: Vec<&str> = owner_cls.split("::").collect();
+                    for depth in 2..parts.len() {
+                        let parent_cls = parts[..depth].join("::");
+                        if methods_by_class.contains_key(&parent_cls) {
+                            referenced_classes.insert(parent_cls);
+                        }
+                    }
+                    // Derived class (e.g. seastar::named_gate : public gate -> seastar::gate)
+                    let own_short = owner_cls
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("")
+                        .split('<')
+                        .next()
+                        .unwrap_or("");
+                    if !own_short.is_empty() && !short_to_full_classes.is_empty() {
+                        let inheritance = self.inheritance_cache[file_idx]
+                            .get_or_insert_with(|| extract_class_inheritance(&unit.source_text));
+                        if let Some(bases) = inheritance.get(own_short) {
+                            for base_short in bases {
+                                if let Some(full_classes) = short_to_full_classes.get(base_short) {
+                                    referenced_classes.extend(full_classes.iter().cloned());
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            let closure_complete = !incomplete_closure_targets.contains(tid);
-            let mut deps_list: Vec<DependencyEdge> = deps_map.into_values().collect();
-            if !closure_complete {
-                deps_list.push(DependencyEdge {
-                    target_id: String::new(),
-                    qualified_name: "unresolved::external_callee".to_string(),
-                    kind: "unresolved".to_string(),
-                    status: "incomplete".to_string(),
-                    used_as_axiom: false,
-                });
-            }
+                for ref_cls in referenced_classes {
+                    if let Some(callees) = methods_by_class.get(&ref_cls) {
+                        for callee in callees {
+                            add_dep(&mut deps_map, callee);
+                        }
+                    }
+                }
 
-            // Fold the verified transitive_headers_sha256 (covering selected
-            // transitive (source, sidecar) digests + ALL repo transitive header
-            // digests) + internal dependency edges into dependency_fingerprint!
-            let dependency_fingerprint = canonical_json_sha256(&DependencyFingerprintPayload {
-                dependencies: &deps_list,
-                profile_id: pid,
-                source_relpath: rel.as_str(),
-                transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
-            })?;
+                let closure_complete = !incomplete_closure_targets.contains(tid);
+                let mut deps_list: Vec<DependencyEdge> = deps_map.into_values().collect();
+                if !closure_complete {
+                    deps_list.push(DependencyEdge {
+                        target_id: String::new(),
+                        qualified_name: "unresolved::external_callee".to_string(),
+                        kind: "unresolved".to_string(),
+                        status: "incomplete".to_string(),
+                        used_as_axiom: false,
+                    });
+                }
 
-            let fwd_ids: Vec<String> = deps_list
-                .iter()
-                .filter(|e| !e.target_id.is_empty())
-                .map(|e| e.target_id.clone())
-                .collect();
-            for callee_id in &fwd_ids {
-                reverse
-                    .entry(callee_id.clone())
-                    .or_default()
-                    .insert(tid.clone());
-            }
-            reverse.entry(tid.clone()).or_default();
+                // Fold the verified transitive_headers_sha256 (covering selected
+                // transitive (source, sidecar) digests + ALL repo transitive header
+                // digests) + internal dependency edges into dependency_fingerprint!
+                let dependency_fingerprint =
+                    canonical_json_sha256(&DependencyFingerprintPayload {
+                        dependencies: &deps_list,
+                        profile_id: pid,
+                        source_relpath: rel,
+                        transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
+                    })?;
 
-            if closures.contains_key(tid) {
-                return Err(IncrementalError::Integrity(format!(
-                    "duplicate active target_id `{tid}` in profile `{pid}`"
-                )));
+                let fwd_ids: Vec<String> = deps_list
+                    .iter()
+                    .filter(|e| !e.target_id.is_empty())
+                    .map(|e| e.target_id.clone())
+                    .collect();
+                for callee_id in &fwd_ids {
+                    reverse
+                        .entry(callee_id.clone())
+                        .or_default()
+                        .insert(tid.clone());
+                }
+                reverse.entry(tid.clone()).or_default();
+
+                if closures.contains_key(tid) {
+                    return Err(IncrementalError::Integrity(format!(
+                        "duplicate active target_id `{tid}` in profile `{pid}`"
+                    )));
+                }
+                forward.insert(tid.clone(), fwd_ids);
+                closures.insert(
+                    tid.clone(),
+                    TargetDependencyClosure {
+                        profile_id: pid.to_string(),
+                        target_id: tid.clone(),
+                        qualified_name: qname.clone(),
+                        source_relpath: rel.to_string(),
+                        sidecar_relpath: unit.sidecar_relpath.clone(),
+                        source_sha256: unit.source_sha256.clone(),
+                        sidecar_sha256: unit.sidecar_sha256.clone(),
+                        preamble_sha256: unit.sidecar.preamble.preamble_sha256.clone(),
+                        block_sha256: t.block_sha256.clone(),
+                        transitive_headers_sha256: unit.transitive_headers_sha256.clone(),
+                        dependency_fingerprint,
+                        transitive_selected_includes: unit.transitive_selected_includes.clone(),
+                        transitive_all_headers: unit.transitive_all_headers.clone(),
+                        dependencies: deps_list,
+                        closure_complete,
+                    },
+                );
             }
-            forward.insert(tid.clone(), fwd_ids);
-            closures.insert(
-                tid.clone(),
-                TargetDependencyClosure {
-                    profile_id: pid.to_string(),
-                    target_id: tid.clone(),
-                    qualified_name: qname.clone(),
-                    source_relpath: rel.clone(),
-                    sidecar_relpath: unit.sidecar_relpath.clone(),
-                    source_sha256: unit.source_sha256.clone(),
-                    sidecar_sha256: unit.sidecar_sha256.clone(),
-                    preamble_sha256: unit.sidecar.preamble.preamble_sha256.clone(),
-                    block_sha256: t.block_sha256.clone(),
-                    transitive_headers_sha256: unit.transitive_headers_sha256.clone(),
-                    dependency_fingerprint,
-                    transitive_selected_includes: unit.transitive_selected_includes.clone(),
-                    transitive_all_headers: unit.transitive_all_headers.clone(),
-                    dependencies: deps_list,
-                    closure_complete,
-                },
-            );
         }
+
+        let reverse_vec: BTreeMap<String, Vec<String>> = reverse
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        Ok(ProfileDependencyGraph {
+            profile_id: pid.to_string(),
+            forward,
+            reverse: reverse_vec,
+            targets: closures,
+        })
     }
-
-    let reverse_vec: BTreeMap<String, Vec<String>> = reverse
-        .into_iter()
-        .map(|(k, v)| (k, v.into_iter().collect()))
-        .collect();
-
-    Ok(ProfileDependencyGraph {
-        profile_id: pid.to_string(),
-        forward,
-        reverse: reverse_vec,
-        targets: closures,
-    })
 }
 
 /// Compute per-profile dependency graphs and conservative cross-header +
@@ -923,11 +940,10 @@ pub fn compute_profile_dependencies_from_pinned(
         }
     }
 
-    let verified = VerifiedPinnedSources::verify(pinned_sources)?;
+    let mut builder = ProfileDependencyBuilder::new(pinned_sources)?;
     let mut graphs = BTreeMap::new();
     for pid in profile_ids {
-        let graph =
-            compute_single_profile_dependency_graph(&verified, pid, incomplete_closure_targets)?;
+        let graph = builder.build_profile(pid, incomplete_closure_targets)?;
         graphs.insert(pid.clone(), graph);
     }
 
@@ -1042,4 +1058,225 @@ pub fn select_affected_by_changed_files(
     }
 
     Ok(affected_sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_test_target(
+        tid: &str,
+        qname: &str,
+        file: &str,
+        line: usize,
+        profiles: Option<&[&str]>,
+        stub: &str,
+    ) -> String {
+        let profiles_json = match profiles {
+            Some(ps) => {
+                let entries: Vec<String> = ps
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "\"{p}\": {{\"source_fingerprint\": \"{}\"}}",
+                            "a".repeat(64)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", entries.join(", "))
+            }
+            None => "{}".to_string(),
+        };
+        let bind = format!(
+            "{{\"id\":\"{tid}\",\"canonical_signature\":\"void ()\",\"owner\":{{\"file\":\"{file}\",\"line\":{line},\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{profiles_json}}}"
+        );
+        let mut lines = vec![
+            format!("//@ target {qname}"),
+            "//@ status ready".to_string(),
+            format!("//@ bind {bind}"),
+        ];
+        if let Some(ps) = profiles {
+            lines.push(format!("//@ profiles {}", ps.join(" ")));
+        }
+        lines.push("//@ ensures true".to_string());
+        lines.push(stub.to_string());
+        lines.join("\n")
+    }
+
+    #[test]
+    fn lazy_inheritance_snapshot_caches_demanded_files_across_profiles_and_skips_unused() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        fs::create_dir_all(repo.join("include/demo")).unwrap();
+
+        // File 0 (alphabetical): derived.hh — active in all 6 profiles, has derived class D : public Base.
+        let derived_src = "#pragma once\nnamespace demo {\nclass Base { public: void base_m() {} };\nclass Derived : public Base { public: void derived_m() {} };\n}\n";
+        fs::write(repo.join("include/demo/a_derived.hh"), derived_src).unwrap();
+        let base_tid = "clang:b000000000000000000000000000000000000000000000000000000000000001";
+        let derived_tid = "clang:b000000000000000000000000000000000000000000000000000000000000002";
+        fs::write(
+            repo.join("include/demo/a_derived.hh.contracts.hpp"),
+            format!(
+                "#pragma once\n\n{}\n\n{}\n",
+                make_test_target(
+                    base_tid,
+                    "demo::Base::base_m",
+                    "include/demo/a_derived.hh",
+                    3,
+                    None,
+                    "void base_m();",
+                ),
+                make_test_target(
+                    derived_tid,
+                    "demo::Derived::derived_m",
+                    "include/demo/a_derived.hh",
+                    4,
+                    None,
+                    "void derived_m();",
+                ),
+            ),
+        )
+        .unwrap();
+
+        // File 1: free_only.hh — has inheritance syntax in source, but only free/lambda targets.
+        let free_src = "#pragma once\nnamespace seastar {\nclass Ignored : public Other {};\ninline void free_fn() {}\n}\n";
+        fs::write(repo.join("include/demo/b_free_only.hh"), free_src).unwrap();
+        let free_tid = "clang:b000000000000000000000000000000000000000000000000000000000000003";
+        let lambda_tid = "clang:b000000000000000000000000000000000000000000000000000000000000007";
+        fs::write(
+            repo.join("include/demo/b_free_only.hh.contracts.hpp"),
+            format!(
+                "#pragma once\n\n{}\n\n{}\n",
+                make_test_target(
+                    free_tid,
+                    "seastar::free_fn",
+                    "include/demo/b_free_only.hh",
+                    4,
+                    None,
+                    "void free_fn();",
+                ),
+                make_test_target(
+                    lambda_tid,
+                    "demo::Outer::(lambda at include/demo/b_free_only.hh:4:1)::operator()",
+                    "include/demo/b_free_only.hh",
+                    4,
+                    None,
+                    "void lambda_op();",
+                ),
+            ),
+        )
+        .unwrap();
+
+        // File 2: gated.hh — class method active ONLY in p2 and p3 (inactive in p0, p1).
+        let gated_src = "#pragma once\nnamespace demo {\nclass GatedBase { public: void gbase() {} };\nclass GatedSub : public GatedBase { public: void gsub() {} };\n}\n";
+        fs::write(repo.join("include/demo/c_gated.hh"), gated_src).unwrap();
+        let gbase_tid = "clang:b000000000000000000000000000000000000000000000000000000000000004";
+        let gsub_tid = "clang:b000000000000000000000000000000000000000000000000000000000000005";
+        fs::write(
+            repo.join("include/demo/c_gated.hh.contracts.hpp"),
+            format!(
+                "#pragma once\n\n{}\n\n{}\n",
+                make_test_target(
+                    gbase_tid,
+                    "demo::GatedBase::gbase",
+                    "include/demo/c_gated.hh",
+                    3,
+                    Some(&["p2", "p3"]),
+                    "void gbase();",
+                ),
+                make_test_target(
+                    gsub_tid,
+                    "demo::GatedSub::gsub",
+                    "include/demo/c_gated.hh",
+                    4,
+                    Some(&["p2", "p3"]),
+                    "void gsub();",
+                ),
+            ),
+        )
+        .unwrap();
+
+        // File 3: plain.hh — class with NO inheritance; empty map must still be cached as Some({}).
+        let plain_src = "#pragma once\nnamespace demo {\nclass Plain { public: void m() {} };\n}\n";
+        fs::write(repo.join("include/demo/d_plain.hh"), plain_src).unwrap();
+        let plain_tid = "clang:b000000000000000000000000000000000000000000000000000000000000006";
+        fs::write(
+            repo.join("include/demo/d_plain.hh.contracts.hpp"),
+            format!(
+                "#pragma once\n\n{}\n",
+                make_test_target(
+                    plain_tid,
+                    "demo::Plain::m",
+                    "include/demo/d_plain.hh",
+                    3,
+                    None,
+                    "void m();",
+                ),
+            ),
+        )
+        .unwrap();
+
+        let selected = vec![
+            "include/demo/a_derived.hh".to_string(),
+            "include/demo/b_free_only.hh".to_string(),
+            "include/demo/c_gated.hh".to_string(),
+            "include/demo/d_plain.hh".to_string(),
+        ];
+        let pinned =
+            parse_and_pin_selected_sources(repo, &selected, &["include".to_string()]).unwrap();
+        let mut builder = ProfileDependencyBuilder::new(&pinned).unwrap();
+        assert_eq!(builder.inheritance_cache.len(), 4);
+        assert!(builder.inheritance_cache.iter().all(Option::is_none));
+
+        let empty = BTreeSet::new();
+
+        // Profile p0: a_derived & d_plain populate; b_free_only & c_gated stay None.
+        let g0 = builder.build_profile("p0", &empty).unwrap();
+        assert!(g0.forward[derived_tid].contains(&base_tid.to_string()));
+        assert!(builder.inheritance_cache[0].is_some());
+        assert!(builder.inheritance_cache[1].is_none());
+        assert!(builder.inheritance_cache[2].is_none());
+        assert_eq!(builder.inheritance_cache[3], Some(BTreeMap::new()));
+
+        let derived_bases_ptr = builder.inheritance_cache[0]
+            .as_ref()
+            .unwrap()
+            .get("Derived")
+            .unwrap() as *const BTreeSet<String>;
+
+        // Profile p1: reuses cached slot 0 & slot 3; slots 1 & 2 remain None.
+        let g1 = builder.build_profile("p1", &empty).unwrap();
+        assert!(g1.forward[derived_tid].contains(&base_tid.to_string()));
+        assert!(builder.inheritance_cache[1].is_none());
+        assert!(builder.inheritance_cache[2].is_none());
+        let derived_bases_ptr_p1 = builder.inheritance_cache[0]
+            .as_ref()
+            .unwrap()
+            .get("Derived")
+            .unwrap() as *const BTreeSet<String>;
+        assert_eq!(derived_bases_ptr, derived_bases_ptr_p1);
+
+        // Profile p2: activates c_gated, populating slot 2 and widening GatedSub -> GatedBase.
+        let g2 = builder.build_profile("p2", &empty).unwrap();
+        assert!(g2.forward[gsub_tid].contains(&gbase_tid.to_string()));
+        assert!(builder.inheritance_cache[1].is_none());
+        assert!(builder.inheritance_cache[2].is_some());
+        let gated_bases_ptr = builder.inheritance_cache[2]
+            .as_ref()
+            .unwrap()
+            .get("GatedSub")
+            .unwrap() as *const BTreeSet<String>;
+
+        // Profile p3: reuses slot 2 without re-extracting; b_free_only still never scanned.
+        let g3 = builder.build_profile("p3", &empty).unwrap();
+        assert!(g3.forward[gsub_tid].contains(&gbase_tid.to_string()));
+        assert!(builder.inheritance_cache[1].is_none());
+        let gated_bases_ptr_p3 = builder.inheritance_cache[2]
+            .as_ref()
+            .unwrap()
+            .get("GatedSub")
+            .unwrap() as *const BTreeSet<String>;
+        assert_eq!(gated_bases_ptr, gated_bases_ptr_p3);
+    }
 }

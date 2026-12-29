@@ -32,8 +32,7 @@ use crate::cache::{
 };
 use crate::error::IncrementalError;
 use crate::widening::{
-    compute_single_profile_dependency_graph, parse_and_pin_selected_sources,
-    TargetDependencyClosure, VerifiedPinnedSources,
+    parse_and_pin_selected_sources, ProfileDependencyBuilder, TargetDependencyClosure,
 };
 
 /// Default explicit `#216` progress premises (safety NEVER discharges progress).
@@ -468,14 +467,10 @@ where
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
 
-    let verified_pinned = VerifiedPinnedSources::verify(&pinned_sources)?;
+    let mut dep_builder = ProfileDependencyBuilder::new(&pinned_sources)?;
 
     for pid in &profile_ids {
-        let graph = compute_single_profile_dependency_graph(
-            &verified_pinned,
-            pid,
-            &cfg.incomplete_closure_targets,
-        )?;
+        let graph = dep_builder.build_profile(pid, &cfg.incomplete_closure_targets)?;
         let pcfg_val = &cfg.profiles[pid];
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut profile_checked_count = 0usize;
@@ -730,6 +725,8 @@ where
             },
         );
     }
+
+    drop(dep_builder);
 
     // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
     let fresh_sources =
@@ -1096,15 +1093,11 @@ where
             ))
         })?;
 
-    let verified_pinned = VerifiedPinnedSources::verify(&pinned_sources)?;
+    let mut dep_builder = ProfileDependencyBuilder::new(&pinned_sources)?;
 
     for pid in &profile_ids {
         checked_by_profile.insert(pid.clone(), 0);
-        let graph = compute_single_profile_dependency_graph(
-            &verified_pinned,
-            pid,
-            &cfg.incomplete_closure_targets,
-        )?;
+        let graph = dep_builder.build_profile(pid, &cfg.incomplete_closure_targets)?;
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut miss_items: Vec<MissWorkItem> = Vec::new();
 
@@ -1359,6 +1352,8 @@ where
             });
         }
     }
+
+    drop(dep_builder);
 
     // Deterministically sort output targets by (profile_id, target_id) independent of worker scheduling.
     bundled_targets.sort_by(|a, b| {
