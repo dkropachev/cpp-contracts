@@ -675,7 +675,11 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
         }
         return None;
     }
-    if ty(value)? != expected_ty {
+    if ty(value)? != expected_ty
+        && !(copyable_value_type(expected_ty)
+            && (same_qualified_name(ty(value)?, expected_ty)
+                || same_qualified_name(expected_ty, ty(value)?)))
+    {
         return None;
     }
     let inner = strip_noop(value);
@@ -1568,10 +1572,59 @@ fn strip_tag_prefix(s: &str) -> &str {
         .trim_start_matches("::")
 }
 
+fn split_template_outer(s: &str) -> Option<(&str, Vec<&str>)> {
+    let open = s.find('<')?;
+    let inner = s[open + 1..].strip_suffix('>')?;
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                args.push(inner[start..i].trim());
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    args.push(inner[start..].trim());
+    Some((s[..open].trim(), args))
+}
+
+fn same_qualified_atom(a: &str, s: &str) -> bool {
+    a == s || s.ends_with(&format!("::{a}"))
+}
+
 fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
     let a = strip_tag_prefix(ast_name);
     let s = strip_tag_prefix(sig_name);
-    a == s || s.ends_with(&format!("::{a}"))
+    if same_qualified_atom(a, s) {
+        return true;
+    }
+    let (Some((a_head, a_args)), Some((s_head, s_args))) =
+        (split_template_outer(a), split_template_outer(s))
+    else {
+        return false;
+    };
+    same_qualified_atom(a_head, s_head)
+        && a_args.len() == s_args.len()
+        && a_args
+            .into_iter()
+            .zip(s_args)
+            .all(|(aa, sa)| same_qualified_name(aa, sa) || same_qualified_name(sa, aa))
 }
 
 // Compare the two Clang spellings directly. In a primary template, a
@@ -4380,6 +4433,26 @@ void c10(void* self, int b);
         ));
         assert!(copyable_value_type("demo::bool_class<demo::tag>"));
         assert!(copyable_value_type("std::optional<unsigned int>"));
+        assert!(same_qualified_name(
+            "bool_class<tag>",
+            "demo::bool_class<demo::tag>"
+        ));
+        assert!(same_qualified_name(
+            "bool_class<demo::tag>",
+            "bool_class<tag>"
+        ));
+        assert!(same_qualified_name(
+            "duration<long, ratio<1, 1000>>",
+            "demo::duration<long, demo::ratio<1, 1000>>"
+        ));
+        assert!(!same_qualified_name(
+            "bool_class<other::tag>",
+            "demo::bool_class<demo::tag>"
+        ));
+        assert!(!same_qualified_name(
+            "duration<long, ratio<1, 100>>",
+            "demo::duration<long, demo::ratio<1, 1000>>"
+        ));
         assert!(!copyable_value_type("type-parameter-0-0"));
         assert!(!copyable_value_type("demo::box<type-parameter-0-0>"));
         assert!(!copyable_value_type("<dependent type>"));
