@@ -159,3 +159,77 @@ fn independent_three_bit_rule_survives_optimized_lowering() {
     );
     assert_eq!(check["executable_outcome"], "unproved");
 }
+
+#[test]
+fn scoped_uint8_enum_decision_proves_all_256_states_and_catches_mismatch() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none()
+        && std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    configure(root);
+    let id = format!("clang:{}", "c".repeat(64));
+    let spec = json!([{
+        "authority": "Parser connection state enum (valid=0, closed=1, error=2)",
+        "target_id": id,
+        "field": "_cstate",
+        "bits": 8,
+        "accepted": [1]
+    }]);
+    fs::write(root.join("contracts/decisions.json"), spec.to_string()).unwrap();
+    let run = |enumerator: &str, post: &str, expected: ExitCode| {
+        let source = format!(
+            "namespace demo {{\nclass parser {{\nenum class state : unsigned char {{ valid, closed, error }};\nstate _cstate;\npublic:\nbool eof() const {{ return _cstate == state::{enumerator}; }}\n}};\n}}\n"
+        );
+        let bind = json!({
+            "id": id,
+            "owner": {"file": "include/parser.hh", "line": 6, "column": 6, "offset": source.find("eof").unwrap()},
+            "ownership": "definition",
+            "canonical_signature": "bool () const",
+            "qualifiers": {"const": true, "static": false, "exception_specification": 0, "ref": "none"},
+            "profiles": {"demo": {}},
+            "template_parameters": [],
+            "template_context": []
+        });
+        let sidecar = format!(
+            "//@ target demo::parser::eof() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures {post}\n//@ throws false\n//@ modifies nothing\nbool contract_cccccccccccccccccccc(const parser& self);\n"
+        );
+        fs::write(root.join("include/parser.hh"), source).unwrap();
+        fs::write(root.join("include/parser.hh.contracts.hpp"), sidecar).unwrap();
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "decisions",
+                "--profile",
+                "demo",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        serde_json::from_slice::<Value>(&out).unwrap()["checks"][&id].clone()
+    };
+
+    let bad = run("error", "result == (self._cstate == 1)", ExitCode::GateFailed);
+    assert_eq!(bad["check"]["counterexamples"].as_array().unwrap().len(), 2);
+    assert!(bad.get("antt_receipt").is_none());
+
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+        let proof = run("closed", "result == (self._cstate == 1)", ExitCode::Pass);
+        assert_eq!(proof["status"], "conditional");
+        assert_eq!(
+            proof["antt_receipt"]["dual_kernel"]["axioms_none_count"],
+            1024
+        );
+    }
+}
