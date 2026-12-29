@@ -1225,27 +1225,15 @@ fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
     a == s || s.ends_with(&format!("::{a}"))
 }
 
+// Compare the two Clang spellings directly. In a primary template, a
+// conversion from T* to ns::T* can adjust the address at instantiation
+// even though Clang has not inserted a DerivedToBase cast yet.
 fn same_pointer_return(expr_ty: &str, ret_ty: &str) -> bool {
-    let a = strip_top_const(expr_ty);
-    let r = strip_top_const(ret_ty);
-    if !value_type(a) || scalar(a) || !value_type(r) || scalar(r) {
-        return false;
-    }
-    let Some(a_base) = a.strip_suffix(" *") else {
-        return false;
-    };
-    let Some(r_base) = r.strip_suffix(" *") else {
-        return false;
-    };
-    let (a_const, a_name) = match a_base.strip_prefix("const ") {
-        Some(rest) => (true, rest),
-        None => (false, a_base),
-    };
-    let (r_const, r_name) = match r_base.strip_prefix("const ") {
-        Some(rest) => (true, rest),
-        None => (false, r_base),
-    };
-    (!a_const || r_const) && same_qualified_name(a_name, r_name)
+    // Drop const on the pointer itself. Keep const on the pointee.
+    let pointer = expr_ty.strip_suffix("const").unwrap_or(expr_ty).trim_end();
+    value_type(pointer)
+        && pointer.ends_with(" *")
+        && (ret_ty == pointer || ret_ty.strip_prefix("const ") == Some(pointer))
 }
 
 fn raw_ptr_member(n: &Value) -> Option<String> {
@@ -1649,11 +1637,12 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             let ast_result_ty = ty(node).and_then(|t| split_signature(t).map(|(r, _)| r));
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
-                let type_ok = same_ref_target_type(expr_ty, result_ty)
-                    || (templated
-                        && ast_result_ty.is_some_and(|art| {
-                            lvalue_ref_type(art) && same_ref_target_type(expr_ty, art)
-                        }));
+                let type_ok = if templated {
+                    ast_result_ty.and_then(|r| r.strip_suffix(" &")) == Some(expr_ty)
+                        && !expr_ty.contains("volatile")
+                } else {
+                    same_ref_target_type(expr_ty, result_ty)
+                };
                 if !type_ok
                     || !has_this(expression)
                     || !receiver_matches_mode(expression, record, templated)
@@ -1696,6 +1685,11 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 return Some(Member::Getter(Read::CopyField(copy_field(
                     expression, result_ty,
                 )?)));
+            }
+            // A dependent pointer must pass the AST comparison above.
+            // Do not retry with the looser sidecar name matching below.
+            if templated && value_type(result_ty) && !scalar(result_ty) {
+                return None;
             }
             if !same_value_type(ty(expression)?, result_ty) {
                 return None;
@@ -3068,6 +3062,84 @@ unsigned long c2(const void* self) noexcept;
     }
 
     #[test]
+    fn dependent_returns_must_not_adjust_the_field_address() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        // With T = Both, the two conversions select a nonzero-offset base.
+        // The primary template AST has no DerivedToBase cast yet.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("box.hh");
+        std::fs::write(
+            &file,
+            r#"
+namespace ns { struct T { int x; }; }
+struct Other { int y; };
+struct Both : Other, ns::T {};
+template<class T> struct Box {
+    T *p;
+    T object;
+    ns::T *adjust_ptr() const { return p; }
+    ns::T &adjust_ref() { return object; }
+    T *ptr() const { return p; }
+    T &ref() { return object; }
+};
+template struct Box<Both>;
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new("clang++")
+            .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let root: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let template = children(&root)
+            .iter()
+            .find(|n| n["kind"] == "ClassTemplateDecl")
+            .unwrap();
+        let record = children(template)
+            .iter()
+            .find(|n| n["kind"] == "CXXRecordDecl")
+            .unwrap();
+        for (name, result, accepted) in [
+            ("ptr", "T *", true),
+            ("ref", "T &", true),
+            ("adjust_ptr", "ns::T *", false),
+            ("adjust_ref", "ns::T &", false),
+        ] {
+            let method = children(record).iter().find(|n| n["name"] == name).unwrap();
+            let is_const = name.ends_with("ptr");
+            let suffix = if is_const { " const" } else { "" };
+            let source = r#"
+//@ target Box::NAME()SUFFIX
+//@ bind {"canonical_signature":"RETURN ()SUFFIX","id":"clang:NAME","owner":{"column":5,"file":"box.hh","line":7,"offset":100},"ownership":"definition","profiles":{},"qualifiers":{"const":CONST,"exception_specification":0,"ref":"none","static":false},"template_context":[{"constraints":[],"display_name":"Box<T>","kind":"ClassTemplate","name":"Box","usr":"c:@ST>1#T@Box"}],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self.FIELD
+//@ throws false
+//@ modifies nothing
+RETURN c1(void* self);
+"#.replace("NAME", name).replace("RETURN", result).replace("SUFFIX", suffix)
+                .replace("CONST", &is_const.to_string())
+                .replace("FIELD", if is_const { "p" } else { "object" });
+            let parsed = contracts_sidecar::parse_sidecar_str(
+                "box.hh.contracts.hpp",
+                &source,
+                Some("box.hh"),
+            )
+            .unwrap();
+            assert_eq!(
+                lower(&parsed.target_blocks[0], method).is_some(),
+                accepted,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn unnamed_struct_paths_tag_prefixes_and_dependent_template_pointer_getters() {
         assert!(unnamed_record_matches(
             "seastar::net::qp_stats::(unnamed struct at /seastar/include/seastar/net/net.hh:193:5)::(unnamed struct at /seastar/include/seastar/net/net.hh:196:9)",
@@ -3085,6 +3157,10 @@ unsigned long c2(const void* self) noexcept;
         assert!(same_pointer_return("T *const", "T *"));
         assert!(same_pointer_return("T *const", "const T *"));
         assert!(!same_pointer_return("const T *const", "T *"));
+        assert!(!same_pointer_return("const T *", "T *"));
+        assert!(same_pointer_return("const T *", "const T *"));
+        assert!(!same_pointer_return("T *", "ns::T *"));
+        assert!(!same_pointer_return("T *", "::T *"));
 
         let ptr_member = json!({
             "kind": "MemberExpr",
