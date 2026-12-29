@@ -50,11 +50,19 @@ const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
 ];
 
 // Private headers that rely on prior includes from their owning `.cc` file and
-// cannot be probed standalone via `#include "<rel>"`.
-const NON_STANDALONE_PRIVATE_HEADERS: &[&str] = &[
-    "src/core/syscall_result.hh",
-    "src/net/native-stack-impl.hh",
+// cannot be probed standalone via `#include "<rel>"`; probe them via their
+// owning translation unit while still pinning the private header's digest.
+const PRIVATE_HEADER_OWNERS: &[(&str, &str)] = &[
+    ("src/core/syscall_result.hh", "src/core/file.cc"),
+    ("src/net/native-stack-impl.hh", "src/net/native-stack.cc"),
 ];
+
+fn probe_relpath(rel: &str) -> &str {
+    PRIVATE_HEADER_OWNERS
+        .iter()
+        .find_map(|(hdr, owner)| (*hdr == rel).then_some(*owner))
+        .unwrap_or(rel)
+}
 
 pub(crate) fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
     line.checked_sub(1)
@@ -120,7 +128,8 @@ fn run_tu(
     task: TuTask<'_>,
 ) -> Result<TuOutput, SeastarError> {
     let rel = &task.sc.source_relpath;
-    let probe_source = format!("#include \"{rel}\"\n");
+    let probe_rel = probe_relpath(rel);
+    let probe_source = format!("#include \"{probe_rel}\"\n");
     let probe_inputs = source_probe_inputs(root, compiler, flags, &probe_source)?;
 
     let run_ast = |tag: &str,
@@ -257,9 +266,7 @@ pub(crate) fn verify(
             if contracts_frontend_cpp::deleted::candidate(lines) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if (rel.ends_with(".cc")
-                || (rel.ends_with(".hh")
-                    && !NON_STANDALONE_PRIVATE_HEADERS.contains(&rel.as_str())))
+            } else if (rel.ends_with(".cc") || rel.ends_with(".hh"))
                 && likely_member_candidate(t, lines)
             {
                 mem_targets.push(t);

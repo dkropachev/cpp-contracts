@@ -996,10 +996,15 @@ fn parse_initial_with_enums(
         }
         return None;
     }
-    if ty(value)? != expected_ty
+    let val_raw = ty(value)?;
+    if val_raw.contains("volatile") {
+        return None;
+    }
+    let val_ty = strip_top_const(val_raw);
+    if val_ty != expected_ty
         && !((copyable_value_type(expected_ty) || enum_like_type(expected_ty))
-            && (same_qualified_name(ty(value)?, expected_ty)
-                || same_qualified_name(expected_ty, ty(value)?)))
+            && (same_qualified_name(val_ty, expected_ty)
+                || same_qualified_name(expected_ty, val_ty)))
     {
         return None;
     }
@@ -2910,6 +2915,16 @@ fn deref_raw_ptr_field(
         || same_qualified_name(p_name, r_name)
         || same_qualified_name(r_name, p_name)
         || (!templated
+            && ast_result_ty
+                .and_then(|art| art.strip_suffix(" &"))
+                .is_some_and(|ast_ref| {
+                    !ast_ref.contains("volatile")
+                        && match ast_ref.strip_prefix("const ") {
+                            Some(ast_name) => r_const && p_name == ast_name,
+                            None => !p_const && !r_const && p_name == ast_ref,
+                        }
+                }))
+        || (!templated
             && ty(cur).is_some_and(|dt| {
                 !dt.contains("volatile")
                     && (same_ref_target_type(dt, result_ty)
@@ -3266,6 +3281,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
         &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeSet::new(),
+        &BTreeMap::new(),
         false,
     )
 }
@@ -3277,12 +3293,140 @@ fn split_qualified_member(q: &str) -> Option<(&str, &str)> {
     q.rsplit_once("::")
 }
 
+fn index_nested_template_fields(
+    node: &Value,
+    scope: &mut Vec<String>,
+    in_template: bool,
+    out: &mut BTreeMap<(String, String), String>,
+) {
+    if matches!(
+        node["kind"].as_str(),
+        Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
+    ) {
+        return;
+    }
+    let next_in_template = in_template || node["kind"] == "ClassTemplateDecl";
+    let pushed = match node["kind"].as_str() {
+        Some("NamespaceDecl") => {
+            let name = node["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(anonymous)");
+            scope.push(name.to_owned());
+            true
+        }
+        Some("CXXRecordDecl") if node["isImplicit"] != true => {
+            if let Some(name) = node["name"].as_str().filter(|s| !s.is_empty()) {
+                scope.push(name.to_owned());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if in_template && node["kind"] == "CXXRecordDecl" && node["completeDefinition"] == true {
+        let full = scope.join("::");
+        for child in children(node) {
+            if child["kind"] == "FieldDecl" {
+                if let (Some(fname), Some(raw_ty)) = (child["name"].as_str(), ty(child)) {
+                    let base_ty = strip_top_const(raw_ty);
+                    if !fname.is_empty() && !raw_ty.contains("volatile") && unsigned_scalar(base_ty)
+                    {
+                        out.insert((full.clone(), fname.to_owned()), base_ty.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for child in children(node) {
+        index_nested_template_fields(child, scope, next_in_template, out);
+    }
+    if pushed {
+        scope.pop();
+    }
+}
+
+fn dependent_nested_unsigned_field(
+    n: &Value,
+    nested_fields: &BTreeMap<(String, String), String>,
+) -> Option<(String, String)> {
+    let cur = strip_noop(n);
+    if cur["kind"] != "CXXDependentScopeMemberExpr" || cur["isArrow"] != false {
+        return None;
+    }
+    let member = cur["member"].as_str().filter(|s| !s.is_empty())?;
+    let base = strip_noop(one(cur)?);
+    let base_raw = ty(base)?;
+    if base_raw.contains("volatile") {
+        return None;
+    }
+    let base_ty = strip_top_const(base_raw);
+    let outer_path = member_path(base)?;
+    let field_ty = if let Some(exact) = nested_fields.get(&(base_ty.to_owned(), member.to_owned())) {
+        exact
+    } else {
+        let mut matches = nested_fields.iter().filter(|((rec, f), _)| {
+            f == member && (same_qualified_name(base_ty, rec) || same_qualified_name(rec, base_ty))
+        });
+        let (_, first) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        first
+    };
+    Some((format!("{outer_path}.{member}"), field_ty.clone()))
+}
+
+fn dependent_nested_compare(
+    n: &Value,
+    nested_fields: &BTreeMap<(String, String), String>,
+) -> Option<Read> {
+    let cur = strip_noop(n);
+    let (op, a, b) = if cur["kind"] == "BinaryOperator" {
+        let op = cur["opcode"].as_str()?;
+        let [a, b] = children(cur) else {
+            return None;
+        };
+        (op, a, b)
+    } else if cur["kind"] == "CXXOperatorCallExpr" {
+        let [callee, a, b] = children(cur) else {
+            return None;
+        };
+        if callee["kind"] != "UnresolvedLookupExpr" {
+            return None;
+        }
+        let op = match callee["name"].as_str()? {
+            "operator==" => "==",
+            "operator!=" => "!=",
+            _ => return None,
+        };
+        (op, a, b)
+    } else {
+        return None;
+    };
+    if !matches!(op, "==" | "!=") {
+        return None;
+    }
+    let (left, lt) = dependent_nested_unsigned_field(a, nested_fields)?;
+    let (right, rt) = dependent_nested_unsigned_field(b, nested_fields)?;
+    if lt != rt || left == right {
+        return None;
+    }
+    Some(Read::CompareFields {
+        left,
+        right,
+        op: op.into(),
+    })
+}
+
 fn lower_with_assignments(
     block: &TargetBlock,
     node: &Value,
     trivial: &BTreeSet<String>,
     enums: &BTreeMap<String, u128>,
     enum_types: &BTreeSet<String>,
+    nested_fields: &BTreeMap<(String, String), String>,
     empty_teardown: bool,
 ) -> Option<Member> {
     let kind = node["kind"].as_str()?;
@@ -3424,6 +3568,26 @@ fn lower_with_assignments(
                             || ref_nc.is_some_and(|r| expr_ty == r || qual == Some(r)))
                 } else {
                     same_ref_target_type(expr_ty, result_ty)
+                        || ast_result_ty
+                            .and_then(|art| art.strip_suffix(" &"))
+                            .is_some_and(|ast_ref| {
+                                let qual = expression["type"]["qualType"].as_str();
+                                !expr_ty.contains("volatile")
+                                    && !ast_ref.contains("volatile")
+                                    && match ast_ref.strip_prefix("const ") {
+                                        Some(ast_name) => {
+                                            result_ty.starts_with("const ")
+                                                && (expr_ty == ast_ref
+                                                    || qual == Some(ast_ref)
+                                                    || expr_ty == ast_name
+                                                    || qual == Some(ast_name))
+                                        }
+                                        None => {
+                                            !result_ty.starts_with("const ")
+                                                && (expr_ty == ast_ref || qual == Some(ast_ref))
+                                        }
+                                    }
+                            })
                 };
                 if !type_ok {
                     return None;
@@ -3539,6 +3703,25 @@ fn lower_with_assignments(
                         return Some(Member::Getter(Read::Field(path)));
                     }
                 }
+                if unsigned_scalar(result_ty) {
+                    if let Some((path, field_ty)) =
+                        dependent_nested_unsigned_field(expression, nested_fields)
+                    {
+                        if field_ty == result_ty
+                            && has_this(expression)
+                            && receiver_matches_mode(expression, record, true)
+                        {
+                            return Some(Member::Getter(Read::Field(path)));
+                        }
+                    }
+                }
+                if result_ty == "bool" {
+                    if let Some(cmp) = dependent_nested_compare(expression, nested_fields) {
+                        if has_this(expression) && receiver_matches_mode(expression, record, true) {
+                            return Some(Member::Getter(cmp));
+                        }
+                    }
+                }
             }
             if unsigned_scalar(result_ty)
                 && has_this(expression)
@@ -3622,6 +3805,7 @@ struct Extraction {
     trivial: BTreeSet<String>,
     enums: BTreeMap<String, u128>,
     enum_types: BTreeSet<String>,
+    nested_fields: BTreeMap<(String, String), String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3672,6 +3856,7 @@ fn walk_decl(
                                 &state.trivial,
                                 &state.enums,
                                 &state.enum_types,
+                                &state.nested_fields,
                                 empty_teardown,
                             );
                             if state.seen.insert(id.clone()) {
@@ -3748,7 +3933,9 @@ fn inspect_chunk(
         && part.contains(r#""name": "operator=""#)
         && part.contains(r#""explicitlyDefaulted": "default""#);
     let has_enum = path.starts_with(root) && part.contains(r#""kind": "EnumDecl""#);
-    if !selected && !has_default && !has_enum {
+    let has_template =
+        files.contains_key(path) && part.contains(r#""kind": "ClassTemplateDecl""#);
+    if !selected && !has_default && !has_enum && !has_template {
         return Ok(());
     }
     let decl = match crate::ast_json::declaration(part) {
@@ -3761,6 +3948,10 @@ fn inspect_chunk(
     if has_enum || selected {
         let mut scope = Vec::new();
         index_enum_constants(&decl, &mut scope, &mut state.enums, &mut state.enum_types);
+    }
+    if has_template || selected {
+        let mut scope = Vec::new();
+        index_nested_template_fields(&decl, &mut scope, false, &mut state.nested_fields);
     }
     if !selected {
         return Ok(());
@@ -7986,6 +8177,209 @@ bool u8(const void* self);
                 }))
             );
             assert!(!ext9.contains_key("clang:p438_an"));
+
+            // Real Clang E2E test for PR #439: namespace-aliased DerefField & RefField,
+            // const copyable-value ctor initializers, and templated nested dependent struct
+            // concrete scalar fields (with negative control for dependent-base fields).
+            let src10 = dir.path().join("pr439_e2e.cc");
+            let code10 = r#"namespace pr439 {
+namespace deep {
+struct info { int v; };
+}
+namespace mi = deep;
+
+struct alias_holder {
+    const mi::info* _info = nullptr;
+    mi::info& _ref;
+    const mi::info& metadata() const { return *_info; }
+    const mi::info& ref_meta() const { return _ref; }
+};
+
+template <typename Tag>
+struct flag_box {
+    bool _v;
+    constexpr explicit flag_box(bool v) noexcept : _v(v) {}
+};
+struct bio_tag {};
+struct const_ctor_demo {
+    const flag_box<bio_tag> _bio;
+    const_ctor_demo(flag_box<bio_tag> b) : _bio(b) {}
+};
+
+struct unrelated {};
+bool operator==(unrelated, unrelated);
+
+struct dummy_alloc { unsigned long from_alloc = 7; };
+
+template <typename T, typename Alloc>
+class ring_buf {
+    struct impl : Alloc {
+        unsigned long begin = 0;
+        unsigned long end = 0;
+        unsigned long capacity = 0;
+    };
+    impl _impl;
+public:
+    bool empty() const noexcept;
+    unsigned long capacity() const noexcept;
+    unsigned long bad_inherited() const noexcept;
+};
+
+template <typename T, typename Alloc>
+inline bool ring_buf<T, Alloc>::empty() const noexcept {
+    return _impl.begin == _impl.end;
+}
+
+template <typename T, typename Alloc>
+inline unsigned long ring_buf<T, Alloc>::capacity() const noexcept {
+    return _impl.capacity;
+}
+
+template <typename T, typename Alloc>
+inline unsigned long ring_buf<T, Alloc>::bad_inherited() const noexcept {
+    return _impl.from_alloc;
+}
+
+inline void inst10() {
+    ring_buf<int, dummy_alloc> rb;
+    (void)rb.empty();
+    (void)rb.capacity();
+    (void)rb.bad_inherited();
+}
+}
+"#;
+            std::fs::write(&src10, code10).unwrap();
+            let out10 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr439::",
+                ])
+                .arg(&src10)
+                .output()
+                .unwrap();
+            assert!(
+                out10.status.success(),
+                "clang failed: {}",
+                String::from_utf8_lossy(&out10.stderr)
+            );
+            let json10 = String::from_utf8(out10.stdout).unwrap();
+            let locate10 = |needle: &str| {
+                let off = code10.find(needle).unwrap();
+                let before = &code10[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, col, off)
+            };
+            let (l_md, c_md, o_md) = locate10("metadata() const");
+            let (l_rm, c_rm, o_rm) = locate10("ref_meta() const");
+            let (l_cc, c_cc, o_cc) = locate10("const_ctor_demo(flag_box<bio_tag> b)");
+            let (l_em, c_em, o_em) = locate10("empty() const noexcept {");
+            let (l_cp, c_cp, o_cp) = locate10("capacity() const noexcept {");
+            let (l_bi, c_bi, o_bi) = locate10("bad_inherited() const noexcept {");
+            let tc_rb = r#"[{"constraints":[],"display_name":"ring_buf<T, Alloc>","kind":"ClassTemplate","name":"ring_buf","usr":"c:@N@pr439@ST>2#T#T@ring_buf"}]"#;
+            let sc10 = format!(
+                r#"// Adjacent source contract declarations.
+#pragma once
+//@ target pr439::alias_holder::metadata() const
+//@ bind {{"canonical_signature":"const pr439::deep::info &() const","id":"clang:p439_md","owner":{{"column":{c_md},"file":"pr439_e2e.cc","line":{l_md},"offset":{o_md}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._info != nullptr
+//@ ensures result == *self._info
+//@ throws false
+//@ modifies nothing
+const void* v1(const void* self);
+
+//@ target pr439::alias_holder::ref_meta() const
+//@ bind {{"canonical_signature":"const pr439::deep::info &() const","id":"clang:p439_rm","owner":{{"column":{c_rm},"file":"pr439_e2e.cc","line":{l_rm},"offset":{o_rm}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._ref
+//@ throws false
+//@ modifies nothing
+const void* v2(const void* self);
+
+//@ target pr439::const_ctor_demo::const_ctor_demo(pr439::flag_box<pr439::bio_tag>)
+//@ bind {{"canonical_signature":"void (pr439::flag_box<pr439::bio_tag>)","id":"clang:p439_cc","owner":{{"column":{c_cc},"file":"pr439_e2e.cc","line":{l_cc},"offset":{o_cc}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._bio == b
+//@ throws false
+//@ modifies self
+void v3(void* self, int b);
+
+//@ target pr439::ring_buf::empty() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p439_em","owner":{{"column":{c_em},"file":"pr439_e2e.cc","line":{l_em},"offset":{o_em}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._impl.begin == self._impl.end)
+//@ throws false
+//@ modifies nothing
+bool v4(const void* self) noexcept;
+
+//@ target pr439::ring_buf::capacity() const noexcept
+//@ bind {{"canonical_signature":"unsigned long () const noexcept","id":"clang:p439_cp","owner":{{"column":{c_cp},"file":"pr439_e2e.cc","line":{l_cp},"offset":{o_cp}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._impl.capacity
+//@ throws false
+//@ modifies nothing
+unsigned long v5(const void* self) noexcept;
+
+//@ target pr439::ring_buf::bad_inherited() const noexcept
+//@ bind {{"canonical_signature":"unsigned long () const noexcept","id":"clang:p439_bi","owner":{{"column":{c_bi},"file":"pr439_e2e.cc","line":{l_bi},"offset":{o_bi}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._impl.from_alloc
+//@ throws false
+//@ modifies nothing
+unsigned long v6(const void* self) noexcept;
+"#
+            );
+            let parsed10 = contracts_sidecar::parse_sidecar_str(
+                "pr439_e2e.cc.contracts.hpp",
+                &sc10,
+                Some("pr439_e2e.cc"),
+            )
+            .unwrap();
+            let refs10: Vec<&TargetBlock> = parsed10.target_blocks.iter().collect();
+            let ext10 = extract_from_reader(
+                dir.path(),
+                std::io::Cursor::new(json10.as_bytes()),
+                &refs10,
+            )
+            .unwrap();
+            assert_eq!(
+                ext10.get("clang:p439_md"),
+                Some(&Member::Getter(Read::DerefField("_info".into())))
+            );
+            assert_eq!(
+                ext10.get("clang:p439_rm"),
+                Some(&Member::Getter(Read::RefField("_ref".into())))
+            );
+            assert_eq!(
+                ext10.get("clang:p439_cc"),
+                Some(&Member::Constructor {
+                    parameters: vec!["b".into()],
+                    fields: BTreeMap::from([("_bio".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                ext10.get("clang:p439_em"),
+                Some(&Member::Getter(Read::CompareFields {
+                    left: "_impl.begin".into(),
+                    right: "_impl.end".into(),
+                    op: "==".into(),
+                }))
+            );
+            assert_eq!(
+                ext10.get("clang:p439_cp"),
+                Some(&Member::Getter(Read::Field("_impl.capacity".into())))
+            );
+            assert!(!ext10.contains_key("clang:p439_bi"));
         }
     }
 }
