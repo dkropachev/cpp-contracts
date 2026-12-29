@@ -1,7 +1,9 @@
 //! Reconstruct the inputs of an isolated C++ include probe. Dependency
 //! discovery is repeated to catch new files earlier in the include path.
 use crate::{native_replay::parse_make_depfile, CppFrontendError};
-use contracts_schema::{canonical_json_sha256, read_regular_to_string, sha256_bytes, sha256_file};
+use contracts_schema::{
+    canonical_json_sha256, read_regular_to_string, sha256_bytes, sha256_file, strict_contained_path,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, process::Command};
 
@@ -52,6 +54,47 @@ pub struct ProbeInputs {
     pub probe_sha256: String,
 }
 
+/// A file checked in a particular include context. A private header
+/// may need the declarations and macros of an owning translation unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncludeProbe {
+    pub probe: String,
+    pub probe_inputs: ProbeInputs,
+    pub source_sha256: String,
+}
+
+/// Select the include context from project data on both extraction and
+/// replay. The compiler must actually read both files from the project.
+/// For standalone files pass the same path for target and owner.
+pub fn snapshot_include(
+    root: &Path,
+    compiler: &mut Command,
+    target: &str,
+    owner: &str,
+) -> Result<IncludeProbe, CppFrontendError> {
+    if owner.contains(['"', '\r', '\n']) {
+        return Err(fail("invalid include name"));
+    }
+    let target_path = strict_contained_path(root, target)?;
+    let owner_path = strict_contained_path(root, owner)?;
+    let probe = format!("#include \"{owner}\"\n");
+    let (probe_inputs, deps) = snapshot_with_dependencies(root, compiler, &probe)?;
+    let source_sha256 = sha256_file(&target_path)?;
+    if deps.get(target) != Some(&source_sha256)
+        || deps.get(owner) != Some(&sha256_file(&owner_path)?)
+    {
+        return Err(fail(format!(
+            "missing or changed {target} in probe of {owner}"
+        )));
+    }
+    Ok(IncludeProbe {
+        probe,
+        probe_inputs,
+        source_sha256,
+    })
+}
+
 /// The adapter supplies its pinned compiler command with the same flags
 /// and absolute include paths as extraction. Use a stable filename for
 /// preprocessor line markers. A change requires a fresh extraction.
@@ -60,6 +103,14 @@ pub fn snapshot(
     compiler: &mut Command,
     source: &str,
 ) -> Result<ProbeInputs, CppFrontendError> {
+    Ok(snapshot_with_dependencies(root, compiler, source)?.0)
+}
+
+fn snapshot_with_dependencies(
+    root: &Path,
+    compiler: &mut Command,
+    source: &str,
+) -> Result<(ProbeInputs, BTreeMap<String, String>), CppFrontendError> {
     let work = tempfile::tempdir().map_err(fail)?;
     std::fs::write(work.path().join("probe.cc"), source).map_err(fail)?;
     let out = compiler
@@ -79,11 +130,12 @@ pub fn snapshot(
         &work.path().join("probe.d"),
         "probe:",
     )?;
-    Ok(ProbeInputs {
+    let inputs = ProbeInputs {
         dependencies_sha256: canonical_json_sha256(&deps)?,
         preprocessed_sha256: sha256_bytes(&out.stdout),
         probe_sha256: sha256_bytes(source.as_bytes()),
-    })
+    };
+    Ok((inputs, deps))
 }
 
 #[cfg(test)]
@@ -109,6 +161,39 @@ mod tests {
         }
         write(&dep, format!("probe: probe.cc {}", header.display())).unwrap();
         assert_eq!(read().unwrap()["h.hh"], sha256_bytes(b""));
+    }
+
+    #[test]
+    fn private_header_requires_the_selected_owner_and_actual_dependency() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none()
+            && Command::new("clang++").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let header = "using alias = VALUE;\n";
+        let context = "#define VALUE int\n#include \"detail.hh\"\n";
+        write(root.join("detail.hh"), header).unwrap();
+        write(root.join("one.cc"), context).unwrap();
+        write(root.join("two.cc"), context).unwrap();
+        let read = |owner| {
+            snapshot_include(
+                &root,
+                Command::new("clang++").arg("-I").arg(&root),
+                "detail.hh",
+                owner,
+            )
+        };
+        let initial = read("one.cc").unwrap();
+        assert_eq!(initial.source_sha256, sha256_bytes(header.as_bytes()));
+        assert_ne!(initial, read("two.cc").unwrap());
+        write(root.join("one.cc"), format!("{context}// changed")).unwrap();
+        assert_ne!(initial, read("one.cc").unwrap());
+        write(root.join("one.cc"), "// no include").unwrap();
+        assert!(read("one.cc").is_err());
+        assert!(read("../two.cc").is_err());
+        assert!(read("two.cc\"\n").is_err());
     }
 
     #[test]

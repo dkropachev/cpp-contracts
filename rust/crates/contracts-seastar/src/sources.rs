@@ -16,7 +16,7 @@ use contracts_exec::llvm_ir::extract::{
 use contracts_frontend_cpp::{
     deleted::{extract_from_reader as extract_deleted, DeletedDeclaration},
     members::{extract_from_reader as extract_members, Member, Read},
-    probe::{dependencies, snapshot, ProbeInputs},
+    probe::{dependencies, snapshot_include, IncludeProbe},
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
 use contracts_schema::{
@@ -50,11 +50,19 @@ const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
 ];
 
 // Private headers that rely on prior includes from their owning `.cc` file and
-// cannot be probed standalone via `#include "<rel>"`.
-const NON_STANDALONE_PRIVATE_HEADERS: &[&str] = &[
-    "src/core/syscall_result.hh",
-    "src/net/native-stack-impl.hh",
+// cannot be probed standalone via `#include "<rel>"`; probe them via their
+// owning translation unit while still pinning the private header's digest.
+const PRIVATE_HEADER_OWNERS: &[(&str, &str)] = &[
+    ("src/core/syscall_result.hh", "src/core/file.cc"),
+    ("src/net/native-stack-impl.hh", "src/net/native-stack.cc"),
 ];
+
+fn probe_relpath(rel: &str) -> &str {
+    PRIVATE_HEADER_OWNERS
+        .iter()
+        .find_map(|(hdr, owner)| (*hdr == rel).then_some(*owner))
+        .unwrap_or(rel)
+}
 
 pub(crate) fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
     line.checked_sub(1)
@@ -84,8 +92,8 @@ fn source_probe_inputs(
     root: &Path,
     compiler: &CompilerIdentity,
     flags: &[String],
-    source: &str,
-) -> Result<ProbeInputs, SeastarError> {
+    rel: &str,
+) -> Result<IncludeProbe, SeastarError> {
     let mut cmd = compiler_command(compiler);
     cmd.args(flags)
         .arg("-I")
@@ -94,7 +102,7 @@ fn source_probe_inputs(
         .arg(root.join("include"))
         .arg("-I")
         .arg(root.join("src"));
-    Ok(snapshot(root, &mut cmd, source)?)
+    Ok(snapshot_include(root, &mut cmd, rel, probe_relpath(rel))?)
 }
 
 struct TuTask<'a> {
@@ -105,9 +113,7 @@ struct TuTask<'a> {
 
 struct TuOutput {
     relpath: String,
-    probe: String,
-    probe_inputs: ProbeInputs,
-    source_sha256: String,
+    include: IncludeProbe,
     deleted: BTreeMap<String, DeletedDeclaration>,
     members: BTreeMap<String, Member>,
 }
@@ -120,17 +126,16 @@ fn run_tu(
     task: TuTask<'_>,
 ) -> Result<TuOutput, SeastarError> {
     let rel = &task.sc.source_relpath;
-    let probe_source = format!("#include \"{rel}\"\n");
-    let probe_inputs = source_probe_inputs(root, compiler, flags, &probe_source)?;
+    let include = source_probe_inputs(root, compiler, flags, rel)?;
 
     let run_ast = |tag: &str,
                    consume: &mut dyn FnMut(std::process::ChildStdout) -> Result<(), SeastarError>|
-     -> Result<BTreeMap<String, String>, SeastarError> {
+     -> Result<(), SeastarError> {
         let tmp = tempfile::tempdir().map_err(fail)?;
         let probe = tmp.path().join(format!("{tag}.cc"));
         let dep = tmp.path().join(format!("{tag}.d"));
         let stderr_path = tmp.path().join(format!("{tag}.stderr"));
-        std::fs::write(&probe, &probe_source).map_err(fail)?;
+        std::fs::write(&probe, &include.probe).map_err(fail)?;
         let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
         let mut child = compiler_command(compiler)
             .args(flags)
@@ -171,42 +176,34 @@ fn run_tu(
             )));
         }
         let deps = dependencies(root, &probe, &dep, &format!("{tag}:"))?;
-        if probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
+        if include.probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
             return Err(fail(format!(
                 "dependencies changed during extraction of {rel} in {profile}"
             )));
         }
-        Ok(deps)
+        Ok(())
     };
 
     let mut deleted = BTreeMap::new();
     let mut members = BTreeMap::new();
-    let mut source_sha256 = None;
 
     if !task.del_targets.is_empty() {
-        let deps = run_ast("src_del", &mut |stdout| {
+        run_ast("src_del", &mut |stdout| {
             deleted = extract_deleted(root, BufReader::new(stdout), &task.del_targets)?;
             Ok(())
         })?;
-        source_sha256 = deps.get(rel).cloned();
     }
     if !task.mem_targets.is_empty() {
-        let deps = run_ast("src_mem", &mut |stdout| {
+        run_ast("src_mem", &mut |stdout| {
             members = extract_members(root, BufReader::new(stdout), &task.mem_targets)
                 .map_err(fail)?;
             Ok(())
         })?;
-        source_sha256 = deps.get(rel).cloned();
     }
-
-    let source_sha256 = source_sha256
-        .ok_or_else(|| fail(format!("missing dependency digest for {rel} in {profile}")))?;
 
     Ok(TuOutput {
         relpath: rel.clone(),
-        probe: probe_source,
-        probe_inputs,
-        source_sha256,
+        include,
         deleted,
         members,
     })
@@ -257,11 +254,7 @@ pub(crate) fn verify(
             if contracts_frontend_cpp::deleted::candidate(lines) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if (rel.ends_with(".cc")
-                || (rel.ends_with(".hh")
-                    && !NON_STANDALONE_PRIVATE_HEADERS.contains(&rel.as_str())))
-                && likely_member_candidate(t, lines)
-            {
+            } else if likely_member_candidate(t, lines) {
                 mem_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
             }
@@ -329,9 +322,9 @@ pub(crate) fn verify(
                 "contract_excludes_call": excludes_call,
                 "contract_sha256": t.block_sha256,
                 "sidecar_sha256": sc.sha256,
-                "source_sha256": out.source_sha256,
+                "source_sha256": out.include.source_sha256,
             }));
-            del_rows.push((t, sc, out.source_sha256.clone(), excludes_call));
+            del_rows.push((t, sc, out.include.source_sha256.clone(), excludes_call));
         }
         for (id, member) in &out.members {
             let (t, sc) = target_index[id];
@@ -354,7 +347,7 @@ pub(crate) fn verify(
                 "owner": t.bind.owner,
                 "contract_sha256": t.block_sha256,
                 "sidecar_sha256": sc.sha256,
-                "source_sha256": out.source_sha256,
+                "source_sha256": out.include.source_sha256,
                 "member": member,
                 "pure_projection": pure_proj,
                 "pure_source_contract": full_source,
@@ -362,17 +355,10 @@ pub(crate) fn verify(
                 "equation": eq,
                 "theorem": theorem,
             }));
-            mem_rows.push((t, sc, out.source_sha256.clone(), theorem, full_source));
+            mem_rows.push((t, sc, out.include.source_sha256.clone(), theorem, full_source));
         }
         if del_verified.len() > before_del || mem_proofs.len() > before_mem {
-            probes_map.insert(
-                out.relpath.clone(),
-                json!({
-                    "probe": out.probe,
-                    "probe_inputs": out.probe_inputs,
-                    "source_sha256": out.source_sha256,
-                }),
-            );
+            probes_map.insert(out.relpath.clone(), &out.include);
         }
     }
 
@@ -510,6 +496,36 @@ pub(crate) fn verify(
     Ok(report)
 }
 
+// Replay exactly the files that supplied the selected declarations and
+// equations, even when the probe itself includes a different file.
+fn checked_probes(evidence: &Value) -> Result<&serde_json::Map<String, Value>, SeastarError> {
+    let probes = evidence["probes"]
+        .as_object()
+        .ok_or_else(|| fail("missing source TU probes"))?;
+    let mut files = BTreeSet::new();
+    for kind in ["deleted_targets", "member_targets"] {
+        for target in evidence[kind]
+            .as_array()
+            .ok_or_else(|| fail(format!("missing source TU {kind}")))?
+        {
+            let file = target["owner"]["file"]
+                .as_str()
+                .ok_or_else(|| fail("missing source TU owner"))?;
+            let digest = target["source_sha256"]
+                .as_str()
+                .ok_or_else(|| fail("missing source TU digest"))?;
+            if probes.get(file).is_none_or(|probe| probe["source_sha256"] != digest) {
+                return Err(fail(format!("missing or mismatched source TU probe for {file}")));
+            }
+            files.insert(file);
+        }
+    }
+    if files.is_empty() || files.len() != probes.len() {
+        return Err(fail("source TU probe set differs from verified files"));
+    }
+    Ok(probes)
+}
+
 pub(crate) fn replay(
     root: &Path,
     batch: &crate::probes::Batch<'_>,
@@ -526,9 +542,7 @@ pub(crate) fn replay(
         )));
     }
     let flags = &batch.flags;
-    let probes = report["evidence"]["probes"]
-        .as_object()
-        .ok_or_else(|| fail("missing source TU probes"))?;
+    let probes = checked_probes(&report["evidence"])?;
     let work: Vec<(&str, &Value)> = probes.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let queue = Mutex::new(VecDeque::from(work));
     let err: Mutex<Option<SeastarError>> = Mutex::new(None);
@@ -548,11 +562,8 @@ pub(crate) fn replay(
                     break;
                 };
                 let check = || -> Result<(), SeastarError> {
-                    let source = entry["probe"]
-                        .as_str()
-                        .ok_or_else(|| fail(format!("missing probe source for {rel}")))?;
-                    let fresh = source_probe_inputs(root, &compiler, flags, source)?;
-                    if serde_json::to_value(fresh)? != entry["probe_inputs"] {
+                    let fresh = source_probe_inputs(root, &compiler, flags, rel)?;
+                    if serde_json::to_value(fresh)? != *entry {
                         return Err(fail(format!(
                             "source TU inputs changed for {rel} in {profile}, repeat extraction"
                         )));
@@ -589,6 +600,25 @@ mod tests {
     }
 
     #[test]
+    fn probes_must_cover_each_target_file_and_match_its_digest() {
+        let report = json!({
+            "deleted_targets":[{"owner":{"file":"a.hh"},"source_sha256":"first"}],
+            "member_targets":[{"owner":{"file":"b.cc"},"source_sha256":"second"}],
+            "probes":{"a.hh":{"source_sha256":"first"}, "b.cc":{"source_sha256":"second"}}
+        });
+        checked_probes(&report).unwrap();
+        let mut bad = report.clone();
+        bad["probes"].as_object_mut().unwrap().remove("a.hh");
+        assert!(checked_probes(&bad).is_err());
+        bad = report.clone();
+        bad["probes"]["b.cc"]["source_sha256"] = json!("first");
+        assert!(checked_probes(&bad).is_err());
+        bad = report;
+        bad["deleted_targets"] = json!([]);
+        assert!(checked_probes(&bad).is_err());
+    }
+
+    #[test]
     fn replay_detects_regenerated_protobuf_header() {
         if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
             return;
@@ -608,11 +638,20 @@ mod tests {
         let batch = crate::probes::Batch::new("c++23-dev", Some(&root)).unwrap();
         let compiler = probe_compiler_identity(&discover_compiler("clang++").unwrap()).unwrap();
         let src = "#include <proto/metrics2.pb.h>\n";
-        let inputs = source_probe_inputs(&root, &compiler, &batch.flags, src).unwrap();
-        let report = json!({"evidence":{"flags":batch.flags,"probes":{
-            "test.cc":{"probe":src,"probe_inputs":inputs}
-        }}});
+        std::fs::write(root.join("test.cc"), src).unwrap();
+        std::fs::write(root.join("other.cc"), src).unwrap();
+        let inputs = source_probe_inputs(&root, &compiler, &batch.flags, "test.cc").unwrap();
+        let report = json!({"evidence":{
+            "flags":batch.flags, "probes":{"test.cc":inputs}, "deleted_targets":[],
+            "member_targets":[{"owner":{"file":"test.cc"},"source_sha256":inputs.source_sha256}]
+        }});
         replay(&root, &batch, &report).unwrap();
+        // A complete, internally consistent snapshot from another owner is still wrong.
+        let mut swapped = report.clone();
+        swapped["evidence"]["probes"]["test.cc"] = json!(
+            source_probe_inputs(&root, &compiler, &batch.flags, "other.cc").unwrap()
+        );
+        assert!(replay(&root, &batch, &swapped).is_err());
         // Even an edit that vanishes from the expanded source changes the closure.
         std::fs::write(&header, "struct Example {}; // regenerated").unwrap();
         assert!(replay(&root, &batch, &report).is_err());

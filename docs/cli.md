@@ -470,6 +470,14 @@ the database digest and checks the preprocessed inputs and resolved
 dependencies of each batch. The build here supplies parser headers. Use
 `contracts projection` for checks against a production translation unit.
 
+For private headers that require prior declarations, the C++ frontend
+can check a header through an owning translation unit. The Seastar adapter
+selects `src/core/file.cc` for `src/core/syscall_result.hh` and
+`src/net/native-stack.cc` for `src/net/native-stack-impl.hh`. Both files
+must appear in the compiler's dependencies. Replay reconstructs the
+include from the adapter, checks the exact set of target files, and
+recomputes each digest. This covers the selected include context only.
+
 #### Deleted C++ declarations
 
 The verifier checks declarations in public headers, private headers and
@@ -496,6 +504,15 @@ simple destructor calls. Short-circuit operands must be total and free
 of effects. For a virtual call or template this covers only the selected
 definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
+
+A class template can expose a concrete unsigned field from a nested
+record. For a read such as `state.count` or a comparison such as
+`state.begin == state.end`, the extractor binds `state` to its field
+declaration and looks up each unsigned member in that nested record.
+A dependent base can hide a different field. Clang omits explicit base
+qualifiers in some JSON dumps, so the extractor requires adjacent tokens
+around the dot. Macros, spacing around the dot and unresolved types
+can leave these accesses unproved.
 
 For a setter that assigns a record parameter to a field, Clang must
 identify the exact defaulted copy assignment in the same AST stream.
