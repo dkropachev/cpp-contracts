@@ -1272,7 +1272,14 @@ Use `--workers 1` to run both stages serially. The verifier waits for
 outstanding compiler checks on error and saves a snapshot only after
 every request passes.
 
-Each request repeats the source and linked checks above. For a nullable
+Within one plan, requests can share a rebuilt object, LLVM IR and record
+layouts. The compiler, build arguments, compilation database, profile,
+source, preprocessed output, dependencies and original object must match.
+The verifier retains up to 16 recent compilations within a 512 MiB budget.
+Active workers keep their inputs until they finish. No compiler output
+from this cache crosses builds.
+
+Each request repeats the preprocessing, AST and linked checks above. For a nullable
 getter the verifier proves both branches of the translation to a function
 of pointer presence and field value. For scalar methods it proves a
 separate translation per method to the identity function on unsigned
