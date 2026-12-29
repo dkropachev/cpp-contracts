@@ -709,7 +709,7 @@ pub(super) fn empty(
 
 pub(super) fn constant(
     expected: bool,
-    guard: Option<&str>,
+    guards: &[String],
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
@@ -725,7 +725,9 @@ pub(super) fn constant(
         || ty(definition)? != signature
         || definition["storageClass"] == "static"
         || definition["isImplicit"] == true
-        || !crate::members::getter_contract(t, &format!("result == {expected}"), guard)
+        || !crate::members::bool_constant_contract(
+            t, &format!("result == {expected}"), &guards.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     {
         return None;
     }

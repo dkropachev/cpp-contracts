@@ -7,18 +7,29 @@ use super::{
 };
 
 pub(super) fn precondition(t: &TargetBlock, guard: Option<&str>) -> bool {
-    match (guard, t.antt_decls.as_slice()) {
-        (None, []) => singleton(t.requires(), "true"),
-        (Some(name), [decl]) => {
-            ident(name)
-                && !matches!(name, "true" | "false" | "self" | "result" | "exception")
-                && decl.name == name
-                && decl.params == ["self"]
-                && decl.return_type == "bool"
-                && singleton(t.requires(), &format!("{name}(self)"))
-        }
-        _ => false,
+    preconditions(t, guard.as_slice())
+}
+
+pub(super) fn preconditions(t: &TargetBlock, guards: &[&str]) -> bool {
+    if guards.is_empty() {
+        return t.antt_decls.is_empty() && singleton(t.requires(), "true");
     }
+    let requirements = t.requires();
+    let mut seen = std::collections::BTreeSet::new();
+    guards.len() == requirements.len()
+        && guards.len() == t.antt_decls.len()
+        && guards
+            .iter()
+            .zip(&t.antt_decls)
+            .zip(requirements)
+            .all(|((&name, decl), clause)| {
+                super::guard_name(name)
+                    && seen.insert(name)
+                    && decl.name == name
+                    && decl.params == ["self"]
+                    && decl.return_type == "bool"
+                    && clause.text == format!("{name}(self)")
+            })
 }
 
 // An equation quantified over every frame needs no hypothesis about the
@@ -32,7 +43,10 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
         return false;
     };
     let guard = t.antt_decls.first().map(|decl| decl.name.as_str());
-    if t.clauses.len() != 4 || !precondition(t, guard) || !singleton(t.ensures(), &eq.clause) {
+    let constant = matches!(member, Member::Getter(Read::Constant { is_bool: true, .. }));
+    if (!constant && (t.clauses.len() != 4 || !precondition(t, guard)))
+        || !singleton(t.ensures(), &eq.clause)
+    {
         return false;
     }
     // Reject equations for another operation even if the postcondition
@@ -43,6 +57,10 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
         return false;
     }
     match member {
+        Member::Getter(_) if constant => {
+            let guards: Vec<_> = t.antt_decls.iter().map(|d| d.name.as_str()).collect();
+            super::bool_constant_contract(t, &eq.clause, &guards)
+        }
         Member::Getter(read) => {
             guard.is_some()
                 && params.is_empty()
@@ -118,6 +136,27 @@ void c_item(void* self);
 
     const SET: &str = "//@ requires true\n//@ ensures self.limit == n\n//@ modifies self.limit";
     const GET:&str = "//@ pure\n//@ antt ready(self) -> bool\n//@ requires ready(self)\n//@ ensures result == self.limit\n//@ modifies nothing";
+
+    #[test]
+    fn boolean_getter_requires_all_named_predicates() {
+        let m = Member::Getter(Read::Constant {
+            is_bool: true,
+            value: 0,
+        });
+        let eq = equation(&m, "result == false").unwrap();
+        let spec = "//@ pure\n//@ antt owned(self) -> bool\n//@ antt live(self) -> bool\n//@ requires owned(self)\n//@ requires live(self)\n//@ ensures result == false\n//@ modifies nothing";
+        let matches = |s: &str| pure_source_contract(&contract(s, "bool ()"), &m, &eq);
+        assert!(matches(spec));
+        for changed in [
+            spec.replace("//@ requires live(self)\n", ""),
+            spec.replace("requires live(self)", "requires other(self)"),
+            spec.replace("live(self)", "owned(self)"),
+            spec.replace("ensures result == false", "ensures result == true"),
+            spec.replace("modifies nothing", "modifies self"),
+        ] {
+            assert!(!matches(&changed));
+        }
+    }
 
     #[test]
     fn complete_setter_needs_exactly_one_named_write() {

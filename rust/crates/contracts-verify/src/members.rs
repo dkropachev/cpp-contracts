@@ -1279,7 +1279,21 @@ pub fn primary_empty_contract(
 }
 
 fn getter_clauses(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
-    let precondition = direct::precondition(t, guard);
+    getter_requirements(t, post, guard.as_slice(), suffix)
+}
+
+pub(crate) fn guard_name(name: &str) -> bool {
+    ident(name) && !name.as_bytes()[0].is_ascii_digit()
+        && !matches!(name, "true" | "false" | "self" | "result" | "exception")
+}
+
+pub(crate) fn bool_constant_contract(t: &TargetBlock, post: &str, guards: &[&str]) -> bool {
+    t.bind.template_context.is_empty()
+        && t.bind.canonical_signature.strip_prefix("bool ()")
+            .is_some_and(|suffix| getter_requirements(t, post, guards, suffix))
+}
+
+fn getter_requirements(t: &TargetBlock, post: &str, guards: &[&str], suffix: &str) -> bool {
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
     let signature_matches = matches!(
@@ -1295,8 +1309,8 @@ fn getter_clauses(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str
         && t.bind.ownership.as_deref() == Some("definition")
         && t.bind.template_parameters.is_empty()
         && t.is_pure
-        && precondition
-        && t.clauses.len() == 4
+        && direct::preconditions(t, guards)
+        && t.clauses.len() == 3 + guards.len().max(1)
         && singleton(t.ensures(), post)
         && singleton(t.throws(), "false")
         && singleton(t.modifies(), "nothing")

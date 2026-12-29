@@ -59,8 +59,8 @@ struct UnsignedSpec {
 struct ConstantSpec {
     target_id: String,
     constant: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guards: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     translation_unit: Option<String>,
 }
@@ -320,6 +320,28 @@ invariant args frame observe = refl
     Ok(project)
 }
 
+fn guard_premise(name: &str) -> Value {
+    json!(format!("The caller must establish {name}(self). This check does not establish the predicate or its satisfiability."))
+}
+
+fn constant_premises(spec: &ConstantSpec, debug: bool) -> Result<Value> {
+    let mut premises = vec![
+        json!("A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply."),
+        json!("Only this exact implementation is checked. Callers must establish the dispatch target."),
+    ];
+    if debug {
+        premises.push(json!(sanitized::PREMISE));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &spec.guards {
+        if !crate::members::guard_name(name) || !seen.insert(name) {
+            return Err("invalid Boolean precondition".into());
+        }
+        premises.push(guard_premise(name));
+    }
+    Ok(Value::Array(premises))
+}
+
 fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let module = if bridge {
         "constant_bridge"
@@ -327,9 +349,8 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
         "constant_return"
     };
     let b = if bridge { &binding["binding"] } else { binding };
-    let expected = b["specification"]["constant"]
-        .as_bool()
-        .ok_or("missing Boolean result")?;
+    let spec: ConstantSpec = serde_json::from_value(b["specification"].clone())?;
+    let expected = spec.constant;
     let backend = &b["backend"];
     let projection: contracts_exec::scalar_projection::Constant =
         serde_json::from_value(backend["projection"].clone())?;
@@ -338,6 +359,7 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
         .ok_or("missing symbol locations")?;
     let guarded = receiver::guarded(b)?;
     if projection.value != expected
+        || b["premises"] != constant_premises(&spec, guarded)?
         || (!guarded
             && (backend["body"] != json!(projection.body())
                 || locations.len() != 1
@@ -1118,14 +1140,11 @@ fn verify_in_plan(
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let literal =
-                source::constant(spec.constant, spec.guard.as_deref(), first, &source, &roots)
+                source::constant(spec.constant, &spec.guards, first, &source, &roots)
                     .ok_or("unsupported Boolean return or contract")?;
             (vec![if debug {
              sanitized::check(sanitized::Method::Boolean(literal),layout,ir,&rebuilt,image)?
-            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, ir, &rebuilt, image)? }], json!([
-                "A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply.",
-                "Only this exact implementation is checked. Callers must establish the dispatch target."
-            ]))
+            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, ir, &rebuilt, image)? }], constant_premises(spec, debug)?)
         }
         Selection::Scalar {
             methods,
@@ -1219,7 +1238,7 @@ fn verify_in_plan(
                     .push(json!(premise));
             }
         }
-        if backend.get("receiver_guard").is_some() {
+        if backend.get("receiver_guard").is_some() && !matches!(selection, Selection::Constant(_)) {
             premises
                 .as_array_mut()
                 .ok_or("missing receiver premises")?
@@ -1243,14 +1262,11 @@ fn verify_in_plan(
         }
         let guard = match &selection {
             Selection::Scalar { methods, .. } => &methods[index].guard,
-            Selection::Constant(spec) => &spec.guard,
             Selection::Reference(spec) => &spec.guard,
             _ => &None,
         };
         if let Some(guard) = guard {
-            premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
-                    format!("The caller must establish {guard}(self). This check does not establish the predicate or its satisfiability.")
-                ));
+            premises.as_array_mut().ok_or("missing projection premises")?.push(guard_premise(guard));
         }
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
             "source_sha256":source_sha,"translation_unit":unit_rel,"translation_unit_sha256":unit_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
