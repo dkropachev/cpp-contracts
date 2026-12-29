@@ -544,24 +544,33 @@ sanitizer paths, fail closed. The conditional result covers that symbol
 in that image under the reported assumptions. It gives no full proof
 cache credit. Other callers, other builds and startup remain separate.
 
-#### Checking scalar getters together
+#### Checking scalar field reads and writes together
 
-The same command accepts a JSON object with a `getters` array. Each entry
+The same command accepts a JSON object with a `methods` array. Each entry
 contains a `target_id` from the sidecar and a `field` such as `count`. Select
 1 to 128 distinct methods on one class in one translation unit.
-Each must be pure, take no arguments and return the named field directly.
+The verifier determines the operation from the signature and checks the body.
+
+A getter must be pure, take no arguments and return the named field directly.
 The four contract clauses must require `true`, ensure `result == self.count`
 for that field, throw `false` and modify `nothing`.
 
-The supported methods return an 8-, 16-, 32- or 64-bit integer of the
-same type as the field or a Boolean stored as 0 or 1. The field must be
+An out-of-line setter must return `void` and assign its only by-value
+parameter directly to the field. For `count = x`, the four clauses must
+require `true`, ensure `self.count == x`, throw `false` and modify only
+`self.count`. The proof covers the complete frame with slot 4 updated.
+The receiver must be live, writable and exclusively accessible. Extra
+statements fail even when the optimizer removes them.
+
+Both forms require an exact type match with the field, an 8-, 16-, 32-
+or 64-bit integer or a Boolean stored as 0 or 1. The field must be
 naturally aligned. Its offset can be zero. The normalized input holds
-the low bits of the field, including for signed values. An inline method
+the low bits of the field or argument, including for signed values. An inline method
 must be defined in the selected translation unit and retained as a symbol.
 The verdict covers this symbol only. Each inlined copy in a caller needs
 separate evidence. The verifier checks the exact
-optimized LLVM load, Boolean range when applicable, object instructions
-and linked symbol bytes. A mismatch rejects the group. Each element of
+optimized LLVM load or store, Boolean conversion when applicable, object
+instructions and linked symbol bytes. A mismatch rejects the group. Each element of
 `projections` has its own source proof and conditional symbol result.
 
 #### Including a linked method in the six-profile gate
@@ -591,9 +600,12 @@ contracts --root /source --container never seastar verify --workers 4 \
 
 Each request repeats the source and linked checks above. For a nullable
 getter the verifier proves both branches of the translation to a function
-of pointer presence and field value. For scalar getters it proves a
+of pointer presence and field value. For scalar methods it proves a
 separate translation per method to the identity function on unsigned
-64-bit inputs. One Rattle build checks that function for the whole group.
+64-bit inputs. A read returns that value. A write stores it at the checked
+offset and preserves the rest of the frame. The Rattle proof covers the
+value mapping. The frame claim relies on the source theorem and the exact
+single-store check. One Rattle build checks the mapping for the group.
 Its input includes the digest of the ordered source and translation proofs.
 Replay checks each method at its own position and rechecks the shared
 files and include closure once per identical set of inputs in each pass.

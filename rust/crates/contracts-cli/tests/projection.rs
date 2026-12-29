@@ -161,7 +161,7 @@ compile_commands = "build/compile_commands.json"
 }
 
 #[test]
-fn direct_getters_require_exact_equations_and_linked_bytes() {
+fn scalar_methods_require_exact_equations_and_linked_bytes() {
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
         return;
     }
@@ -185,9 +185,17 @@ struct view {
  /// Current counter.
  unsigned long size() const;
  bool enabled() const;
+ void assign(unsigned long);
+ void toggle(bool);
+ void reset(unsigned int);
+ void adjust(short);
 };
 unsigned long view::size() const {return count;}
 bool view::enabled() const {return flag;}
+void view::assign(unsigned long x) {count=x;}
+void view::toggle(bool x) {flag=x;}
+void view::reset(unsigned int x) {serial=x;}
+void view::adjust(short x) {delta=x;}
 auto retained = &view::number;
 unsigned char view::code() const {return tag;}
 short view::difference() const noexcept {return delta;}
@@ -197,7 +205,7 @@ int main(){return 0;}
     let src = root.join("include/view.cc");
     fs::write(&src, body).unwrap();
     let mut sidecar = String::new();
-    let mut getters = vec![];
+    let mut methods = vec![];
     for (prefix, name, ty, field) in [
         ("a", "size", "unsigned long", "count"),
         ("b", "enabled", "bool", "flag"),
@@ -218,27 +226,71 @@ int main(){return 0;}
             "ownership":"definition","canonical_signature":format!("{ty} () const{specifier}"),"qualifiers":{"const":true,"static":false,"exception_specification":ex,"ref":"none"},
             "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
         sidecar.push_str(&format!("//@ target demo::view::{name}() const{specifier}\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\n{ty} contract_{}(const view& self);\n\n",prefix.repeat(20)));
-        getters.push(json!({"target_id":id,"field":field}));
+        methods.push(json!({"target_id":id,"field":field}));
+    }
+    for (prefix, name, ty, field) in [
+        ("1", "assign", "unsigned long", "count"),
+        ("2", "toggle", "bool", "flag"),
+        ("3", "reset", "unsigned int", "serial"),
+        ("4", "adjust", "short", "delta"),
+    ] {
+        let id = format!("clang:{}", prefix.repeat(64));
+        let offset = body.rfind(&format!("{name}(")).unwrap();
+        let line = body[..offset].lines().count();
+        let column = offset - body[..offset].rfind('\n').unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":column,"offset":offset},
+           "ownership":"definition","canonical_signature":format!("void ({ty})"),"qualifiers":{"const":false,"static":false,"exception_specification":0,"ref":"none"},
+           "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        sidecar.push_str(&format!("//@ target demo::view::{name}({ty})\n//@ bind {bind}\n//@ status ready\n//@ requires true\n//@ ensures self.{field} == x\n//@ throws false\n//@ modifies self.{field}\nvoid contract_{}(view& self, {ty} x);\n\n",prefix.repeat(20)));
+        methods.push(json!({"target_id":id,"field":field}));
     }
     fs::write(root.join("include/view.cc.contracts.hpp"), &sidecar).unwrap();
     let spec = root.join("spec.json");
-    let rule = json!({"getters":getters});
+    let rule = json!({"methods":methods});
     fs::write(&spec, rule.to_string()).unwrap();
     let image = root.join("app");
     let run = build(root);
     let report = run(ExitCode::Pass);
 
     let reports = report["projections"].as_array().unwrap();
-    assert_eq!(reports.len(), 5);
-    for (r, (offset, bits)) in reports
-        .iter()
-        .zip([(8, 64), (16, 8), (0, 32), (17, 8), (18, 16)])
-    {
+    assert_eq!(reports.len(), 9);
+    for (r, (offset, bits)) in reports.iter().zip([
+        (8, 64),
+        (16, 8),
+        (0, 32),
+        (17, 8),
+        (18, 16),
+        (8, 64),
+        (16, 8),
+        (0, 32),
+        (18, 16),
+    ]) {
         assert_eq!(r["binding"]["backend"]["access"]["bits"], bits);
         assert_eq!(r["binding"]["backend"]["access"]["offset"], offset);
     }
     assert_eq!(reports[0]["binding"]["backend"]["access"]["offset"], 8);
     assert_eq!(reports[1]["binding"]["backend"]["access"]["offset"], 16);
+    for (i, r) in reports.iter().enumerate() {
+        assert_eq!(r["binding"]["backend"]["projection"]["write"], i >= 5);
+        let theorem = if i >= 5 {
+            "scalar.store"
+        } else {
+            "scalar.read"
+        };
+        assert_eq!(
+            r["antt_receipt"]["dual_kernel"]["shown_theorems"],
+            json!([theorem])
+        );
+    }
+    let store = reports[6]["binding"]["backend"]["linked_image"]["locations"][6]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    let mut data = fs::read(&image).unwrap();
+    data[store + 2] ^= 8; // different source register
+    fs::write(&image, &data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    data[store + 2] ^= 8;
+    fs::write(&image, &data).unwrap();
     let off = reports[1]["binding"]["backend"]["linked_image"]["locations"][1]["file_offset"]
         .as_u64()
         .unwrap() as usize;
@@ -248,6 +300,25 @@ int main(){return 0;}
     run(ExitCode::ToolOrIntegrityError);
     data[off + 3] ^= 8;
     fs::write(&image, &data).unwrap();
+    for (before, after) in [
+        ("modifies self.count", "modifies self"),
+        ("ensures self.count == x", "ensures self.pad == x"),
+        ("ensures self.count == x", "ensures self.count == 0"),
+    ] {
+        fs::write(
+            root.join("include/view.cc.contracts.hpp"),
+            sidecar.replace(before, after),
+        )
+        .unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    // Even a redundant assignment optimized out of the executable must
+    // fail the exact source check.
+    fs::write(root.join("include/view.cc.contracts.hpp"), &sidecar).unwrap();
+    fs::write(&src, body.replace("{count=x;}", "{count=0; count=x;}")).unwrap();
+    build(root)(ExitCode::ToolOrIntegrityError);
+    fs::write(&src, body).unwrap();
+    let run = build(root);
     fs::write(
         root.join("include/view.cc.contracts.hpp"),
         sidecar.replace("self.count", "self.pad"),

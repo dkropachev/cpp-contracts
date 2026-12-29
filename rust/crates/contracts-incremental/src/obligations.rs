@@ -309,7 +309,8 @@ impl Catalog {
         let e = crate::projection::evidence(proof.report())?;
         e.validate()?;
         let key = (e.profile_id.clone(), e.target_id.clone());
-        // A live scalar proof re-proves both facts of the same source getter.
+        // A scalar projection proves the equation and the entire contract.
+        // The source adapter may have established just the equation.
         // Never discard a different obligation or admit duplicate preservation.
         let existing = self.get(&key.0, &key.1);
         if let Some(old) = existing {
@@ -317,11 +318,11 @@ impl Catalog {
             same.facts.clone_from(&old.facts);
             if *old != same
                 || !e.facts.contains_key(&Kind::MemberEquation)
-                || !old
+                || !old.facts.contains_key(&Kind::MemberEquation)
+                || old
                     .facts
                     .keys()
-                    .copied()
-                    .eq([Kind::MemberEquation, Kind::SourceContract])
+                    .any(|k| !matches!(k, Kind::MemberEquation | Kind::SourceContract))
             {
                 return Err(invalid("ambiguous production projection"));
             }
