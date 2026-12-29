@@ -75,7 +75,7 @@ pub use ir::{
     NativeLifecycleDescriptor, ReferenceTrace, TraceEvent, IR_SCHEMA_VERSION, IR_SEMANTICS,
 };
 pub use libclang::{
-    merge_extracted_function, ContextEntry, ExtractedBase, ExtractedDiagnostic, ExtractedField,
+    merge_extracted_function, Constraint, ContextEntry, ExtractedBase, ExtractedDiagnostic, ExtractedField,
     ExtractedFunction, ExtractedRecord, FunctionParam, FunctionQualifiers, IncludedFile, LibClang,
     LibClangIdentity, MacroOwner, ProfileInventory, SourceLoc, TemplateArgInfo, TemplateParam,
     TuExtractionResult, COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST, DEFAULT_LIBCLANG_CANDIDATES,

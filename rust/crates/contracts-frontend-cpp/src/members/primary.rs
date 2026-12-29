@@ -59,6 +59,8 @@ pub struct PrimaryRead {
     comparison: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     canonicalization: Option<super::dispatch::Canonicalization>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    template_constraints: Vec<crate::libclang::Constraint>,
 }
 
 fn signature(sig: &str) -> Option<(&str, &str)> {
@@ -239,6 +241,7 @@ impl PrimaryRead {
             result_type: result_type.into(),
             comparison,
             canonicalization: None,
+            template_constraints: Vec::new(),
         })
     }
 }
@@ -267,6 +270,7 @@ impl PointerCandidate {
         if context.kind != "ClassTemplate"
             || context.usr.is_empty()
             || context.usr != self.context_usr
+            || context.constraints != self.read.template_constraints
             || f.qualified_name != self.name
             || f.usr.is_empty()
             || f.ownership != "definition"
@@ -311,10 +315,13 @@ impl Operation {
         match member {
             Member::NoOp => PrimaryEmpty::check(parent, block, method).map(Self::Empty),
             _ => {
-                let read = PrimaryRead::check(parent, block, method, member)?;
+                let mut read = PrimaryRead::check(parent, block, method, member)?;
                 if !fixed_pointer(&read.result_type) {
                     return Some(Self::Read(read));
                 }
+                read.template_constraints =
+                    serde_json::from_value(block.bind.template_context[0]["constraints"].clone())
+                        .ok()?;
                 let owner = &block.bind.owner;
                 Some(Self::Pointer(Box::new(PointerCandidate {
                     read,

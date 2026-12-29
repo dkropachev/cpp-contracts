@@ -197,7 +197,16 @@ different types for the same defaulted source declaration reject the profile.
 spellings to downstream AST consumers; native types retain their evaluated state.
 
 Identities combine canonical Clang USRs with canonical types and associated
-constraint records. Records retain native expression kinds, canonical types,
+constraint records. The Rust inventory stores a `type-constraint` record
+with canonical concept USRs and the tokens before the bound parameter
+name. Clang annotations identify references to parameters. Renaming the
+bound parameter or changing its default argument leaves this record
+unchanged. Changing a concept argument can change the ID. A
+`requires-clause` record stores normalized tokens from the compiler's
+declaration printer. Regenerate inventories and bindings for constrained
+declarations when updating from string constraint records.
+
+Records retain native expression kinds, canonical types,
 bound declaration roles, operators and literal tokens, plus concept identities
 and type-constraint arguments. When CINDEX flattens a requires-expression and
 omits dependent member names, its expanded semantic declaration supplies the

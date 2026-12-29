@@ -1336,3 +1336,69 @@ fn cross_language_real_ir_body_and_typed_contract_in_shared_verification_unit() 
         .unwrap();
     assert!(adapt_ir_body_to_shared(loop_fn.body.as_ref().unwrap(), &loop_fn.parameters).is_err());
 }
+
+#[test]
+fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
+    use contracts_frontend_cpp::CompileCommandEntry;
+    let Ok(clang) = LibClang::load(None) else {
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let file = root.join("check.cc");
+    let entry = CompileCommandEntry {
+        directory: root.to_owned(),
+        file: file.clone(),
+        rel_path: Some("check.cc".into()),
+        cleaned_args: vec![],
+        is_header_probe: false,
+        exclusion_reason: None,
+        context_id: "test".into(),
+    };
+    let profile = ProfileSpec::new("test", "c++23", "", vec![]);
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let capture = |param: &str, arg: &str, default: &str| {
+        let code = format!(
+            r#"
+            namespace demo {{
+                template<class T> concept Ready = sizeof(T) > 0;
+                template<class T,class U> concept Pair = Ready<T> && Ready<U>;
+                template<Ready {param} = {default}> struct Box {{
+                    int read() {{ return 1; }}
+                }};
+                template<typename {param}, Pair<{arg}> W> void connect(W) {{}}
+                template<class T, bool E = Ready<T>> void plain(T) {{}}
+            }}
+        "#
+        );
+        fs::write(&file, code).unwrap();
+        let inv = clang
+            .extract_translation_unit(&entry, &profile, &scope)
+            .unwrap();
+        assert_eq!(inv.status, "parsed", "{:?}", inv.diagnostics);
+        inv.functions
+            .into_iter()
+            .map(|f| (f.qualified_name.clone(), f))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let first = capture("T", "T", "int");
+    let renamed = capture("Other", "Other", "long");
+    let changed = capture("T", "long", "int");
+    let read = &first["demo::Box::read"];
+    let record =
+        json!({"kind":"type-constraint","concepts":["c:@N@demo@CT@Ready"],"tokens":["Ready"]});
+    assert_eq!(json!(read.template_context[0].constraints), json!([record]));
+    let key = json!({"usr":read.usr,"canonical_type":"int ()","constraints":[],
+        "template_constraints":[[record]],"anonymous_contexts":[]});
+    assert_eq!(
+        read.id,
+        format!(
+            "clang:{}",
+            contracts_schema::canonical_json_sha256(&key).unwrap()
+        )
+    );
+    assert_eq!(read.id, renamed["demo::Box::read"].id);
+    assert_eq!(first["demo::connect"].id, renamed["demo::connect"].id);
+    assert_ne!(first["demo::connect"].id, changed["demo::connect"].id);
+    assert!(first["demo::plain"].constraints.is_empty());
+}

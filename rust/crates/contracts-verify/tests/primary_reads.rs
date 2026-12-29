@@ -522,6 +522,11 @@ fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
             wrong.bind.canonical_signature = format!("other::node *(){cv} noexcept");
             assert!(!check(&wrong));
             wrong = block.clone();
+            wrong.bind.template_context[0]["constraints"] = json!([{
+                "kind":"type-constraint","concepts":["c:@CT@Other"],"tokens":["Other"]
+            }]);
+            assert!(!check(&wrong));
+            wrong = block.clone();
             wrong.bind.template_context[0]["usr"] = json!("another");
             assert!(!check(&wrong));
         }
