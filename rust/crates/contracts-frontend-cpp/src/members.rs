@@ -973,7 +973,7 @@ fn inspect_chunk(
     if !offsets.iter().any(|s| part.contains(s)) {
         return Ok(());
     }
-    let decl: Value = serde_json::from_str(part)?;
+    let decl: Value = crate::ast_json::declaration(part)?;
     let Some(file) = decl["loc"]["file"].as_str() else {
         return Ok(());
     };
