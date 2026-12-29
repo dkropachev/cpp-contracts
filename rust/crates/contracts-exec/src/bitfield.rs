@@ -5,13 +5,13 @@ mod decision;
 pub use decision::Decision;
 mod methods;
 mod sanitized;
-pub use methods::compile_frame_header_methods;
 use crate::{
     linked::{check_pie, Body},
     target_x86_64::parse_elf64_object,
     ExecError,
 };
 use contracts_schema::{read_regular_bytes, read_regular_to_string, sha256_bytes};
+pub use methods::{compile_record_methods, LengthPolicy, RecordMethods};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -211,7 +211,13 @@ fn verify_output(work: &Path, dump: &str, record: &str, kind: Output<'_>) -> Res
             compare(bits, &llvm(&ir, bits.1)?, &machine(&symbol.raw_bytes)?)?;
             None
         }
-        Output::Predicate(rule) => Some(decision::verify(&rule, bits, &ir, &symbol.raw_bytes)?),
+        Output::Predicate(rule) => Some(decision::verify(
+            "read_value",
+            &rule,
+            bits,
+            &ir,
+            &symbol.raw_bytes,
+        )?),
     };
     let data = read_regular_bytes(&work.join("getter.pie"))?;
     let image = check_pie(&data, &sha256_bytes(&data), &[body])?;

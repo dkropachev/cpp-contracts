@@ -27,8 +27,8 @@ impl Test {
     }
 }
 
-fn llvm(module: &str) -> Result<Test> {
-    let header="define hidden zeroext i1 @read_value(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {";
+fn llvm(module: &str, symbol: &str) -> Result<Test> {
+    let header=format!("define hidden zeroext i1 @{symbol}(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {{");
     if !module
         .lines()
         .any(|s| s == "target triple = \"x86_64-unknown-linux-gnu\"")
@@ -90,6 +90,7 @@ fn machine(code: &[u8]) -> Result<Test> {
 }
 
 pub(super) fn verify(
+    symbol: &str,
     spec: &Decision<'_>,
     bits: (u32, u32),
     module: &str,
@@ -98,7 +99,7 @@ pub(super) fn verify(
     if spec.width != bits.1 || !(1..=7).contains(&bits.1) || bits.0 > 16 - bits.1 {
         return Err(invalid());
     }
-    let ir = llvm(module)?;
+    let ir = llvm(module, symbol)?;
     let x86 = machine(code)?;
     let mut allowed = vec![false; 1 << bits.1];
     for value in spec.accepted {
@@ -138,7 +139,7 @@ define hidden zeroext i1 @read_value(ptr noundef nonnull readonly align 1 captur
         let code = [
             0x0f, 0xb7, 0x07, 0x83, 0xe0, 28, 0x66, 0x83, 0xf8, 8, 0x0f, 0x92, 0xc0, 0xc3,
         ];
-        let check = |ir: &str, bytes: &[u8]| verify(&spec, (2, 3), ir, bytes);
+        let check = |ir: &str, bytes: &[u8]| verify("read_value", &spec, (2, 3), ir, bytes);
         check(IR, &code).unwrap();
         let mut drift = code;
         drift[5] |= 32;
@@ -151,6 +152,6 @@ define hidden zeroext i1 @read_value(ptr noundef nonnull readonly align 1 captur
         assert!(check(&IR.replace("8\n  ret", "12\n  ret"), &code).is_err());
         let mut changed = spec;
         changed.accepted = &[0, 1, 1];
-        assert!(verify(&changed, (2, 3), IR, &code).is_err());
+        assert!(verify("read_value", &changed, (2, 3), IR, &code).is_err());
     }
 }
