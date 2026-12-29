@@ -923,6 +923,32 @@ Rattle checks identity on a normalized word of that frame. The proof assumes
 a valid call and return to this implementation. It does not establish which
 override a caller selects or whether a scheduler runs the callback.
 
+For a namespace function or an in-class static method with an empty
+body, use `preserves_arguments`. List every parameter in declaration
+order. An unnamed parameter at position zero is `arg0`.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "preserves_arguments": ["arg0", "to"],
+  "translation_unit": "src/queue.cc"
+}
+```
+
+For example, `static void move(item*, item* to) {}` must ensure
+`arg0 == old(arg0) && to == old(to)`, require `true`, throw `false`
+and modify `nothing`. The verifier accepts up to six pointers or lvalue
+references to named records with simple qualified names. It matches
+the full Itanium symbol, the selected Clang definition, LLVM parameters
+and the complete return instruction in both binaries. Pass-by-value
+objects, templates and unknown calling conventions stay unproved.
+
+The frame models the parameter values and live referents at entry.
+Preservation assumes stable values and reflexive equality. Callers must
+establish valid arguments, lifetimes and entry into this implementation.
+The check excludes argument evaluation, other definitions selected by
+different flags and inlined copies.
+
 #### Checking a two-field Boolean predicate
 
 Use a truth table to check an in-class method that reads two direct Boolean

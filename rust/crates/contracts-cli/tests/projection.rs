@@ -139,6 +139,36 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["kind"] == "empty-function-projection" {
+        for (path, value) in [
+            ("/source/binding/backend/body/code", json!("90")),
+            (
+                "/source/binding/backend/projection/parameters/0/name",
+                json!("ghost"),
+            ),
+            (
+                "/source/binding/backend/projection/parameters/0/ty",
+                json!("other::type *"),
+            ),
+            (
+                "/source/binding/specification/preserves_arguments/0",
+                json!("ghost"),
+            ),
+            (
+                "/source/binding/backend/linked_image/locations/0/size",
+                json!(2),
+            ),
+            ("/source/binding/backend/linked_image/locations", json!([])),
+            ("/source/kind", json!("empty-method-projection")),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "pointer-return-projection" {
         for (path, value) in [
             ("/source/binding/backend/returned_address", json!(1)),
@@ -636,6 +666,123 @@ struct flags {
     bytes[offset + 3] ^= 1;
     fs::write(&path, bytes).unwrap();
     run(ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn empty_functions_bind_each_argument_and_the_complete_return() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let file = root.join("include/view.cc");
+    let side = root.join("include/view.cc.contracts.hpp");
+    let spec = root.join("spec.json");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct item {
+    int v;
+    static void move(item*, item* to) {}
+};
+namespace log {
+void observe(const item& value) {}
+}
+}
+auto keep = demo::item::move;
+int main() { return 0; }
+"#;
+    let id = format!("clang:{}", "a".repeat(64));
+    for (name, sig, stub, args, post, is_static) in [
+        (
+            "demo::item::move",
+            "void (demo::item *, demo::item *)",
+            "ptr arg0, ptr to",
+            vec!["arg0", "to"],
+            "arg0 == old(arg0) && to == old(to)",
+            true,
+        ),
+        (
+            "demo::log::observe",
+            "void (const demo::item &)",
+            "ref value",
+            vec!["value"],
+            "value == old(value)",
+            false,
+        ),
+    ] {
+        fs::write(&file, body).unwrap();
+        let method = name.rsplit("::").next().unwrap();
+        let offset = body.find(&format!("{method}(")).unwrap();
+        let line = body[..offset].lines().count();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":sig,
+            "qualifiers":{"const":false,"static":is_static,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let signature = sig.strip_prefix("void ").unwrap();
+        let contract = format!("//@ target {name}{signature}\n//@ bind {bind}\n//@ status ready\n//@ requires true\n//@ ensures {post}\n//@ throws false\n//@ modifies nothing\nvoid contract_aaaaaaaaaaaaaaaaaaaa({stub});\n");
+        let rule = json!({"target_id":id,"preserves_arguments":args});
+        fs::write(&spec, rule.to_string()).unwrap();
+        fs::write(&side, &contract).unwrap();
+        let run = build(root);
+        let result = run(ExitCode::Pass);
+        assert_eq!(result["kind"], "empty-function-projection");
+        assert_eq!(
+            result["antt_receipt"]["dual_kernel"]["shown_theorems"],
+            json!(["empty_function.preserve"])
+        );
+        let b = &result["binding"]["backend"];
+        assert_eq!(b["body"]["code"], "c3");
+        assert_eq!(b["projection"]["parameters"][0]["name"], args[0]);
+        for bad in [
+            contract.replace("requires true", "requires false"),
+            contract.replace("throws false", "throws true"),
+            contract.replace("modifies nothing", "modifies self"),
+            contract.replace("old(", "other("),
+            contract.replace("demo::item ", "other::item "),
+            contract.replace(
+                &format!("\"static\":{is_static}"),
+                &format!("\"static\":{}", !is_static),
+            ),
+        ] {
+            assert_ne!(bad, contract);
+            fs::write(&side, bad).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        let first = args[0];
+        fs::write(&side, contract.replace(first, "ghost")).unwrap();
+        fs::write(&spec, rule.to_string().replace(first, "ghost")).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+        fs::write(&side, &contract).unwrap();
+        fs::write(&spec, rule.to_string()).unwrap();
+        if is_static {
+            fs::write(
+                &spec,
+                json!({"target_id":id,"preserves_arguments":["to","arg0"]}).to_string(),
+            )
+            .unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+            fs::write(&spec, rule.to_string()).unwrap();
+        }
+        let image = root.join("app");
+        let mut bytes = fs::read(&image).unwrap();
+        let off = b["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        bytes[off] = 0x90;
+        fs::write(&image, bytes).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+        // The body disappears under optimization. It still must fail the source check.
+        let changed = if is_static {
+            body.replace("to) {}", "to) { (void)to; }")
+        } else {
+            body.replace("value) {}", "value) { (void)value; }")
+        };
+        fs::write(&file, changed).unwrap();
+        build(root)(ExitCode::ToolOrIntegrityError);
+    }
 }
 
 #[test]
