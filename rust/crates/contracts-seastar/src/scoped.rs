@@ -15,6 +15,7 @@ pub(crate) struct Scoped {
     pub entries: Vec<Evidence>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
+    pub deleted_declaration_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
 }
@@ -64,6 +65,9 @@ impl Scoped {
                 self.deleted_overload_checks
                     .get(profile)
                     .ok_or_else(missing)?,
+                self.deleted_declaration_reports
+                    .get(profile)
+                    .ok_or_else(missing)?,
                 self.decision_reports.get(profile),
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
@@ -87,6 +91,13 @@ impl Scoped {
                 &deleted_overload_checks[profile],
             )?);
         }
+        let mut deleted_declaration_reports = BTreeMap::new();
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            deleted_declaration_reports.insert(
+                profile.to_owned(),
+                crate::deleted::verify_batch(root, sidecars, profile, &mut entries)?,
+            );
+        }
         let mut member_reports = BTreeMap::new();
         for &profile in SEASTAR_DECLARED_PROFILES {
             member_reports.insert(
@@ -109,6 +120,7 @@ impl Scoped {
             entries,
             gate_method_reports,
             deleted_overload_checks,
+            deleted_declaration_reports,
             member_reports,
             decision_reports,
         })

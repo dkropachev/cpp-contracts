@@ -6,7 +6,7 @@ use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity,
 };
 use contracts_frontend_cpp::{
-    members::{extract, Member, Read},
+    members::{extract_from_reader, Member, Read},
     probe::dependencies,
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
@@ -15,12 +15,28 @@ use contracts_schema::{
     AnnotationStatus,
 };
 use contracts_sidecar::SidecarFile;
-use contracts_verify::members::{candidate, equation};
+use contracts_verify::members::{candidate, equation, pure_source_contract};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::BufReader,
     path::Path,
+    process::Stdio,
 };
+
+const EXCLUDED_MEMBER_HEADERS: &[&str] = &[
+    "seastar/core/internal/io_desc.hh",
+    "seastar/core/internal/poll.hh",
+    "seastar/core/iostream-impl.hh",
+    "seastar/core/prometheus.hh",
+    "seastar/http/httpd.hh",
+    "seastar/http/internal/content_source.hh",
+    "seastar/rpc/rpc_impl.hh",
+    "seastar/util/integrated-length.hh",
+    "seastar/util/internal/iovec_utils.hh",
+    "seastar/util/shared_token_bucket.hh",
+    "seastar/websocket/server.hh",
+];
 
 fn fail(s: impl ToString) -> SeastarError {
     SeastarError::FullVerify(s.to_string())
@@ -43,7 +59,10 @@ pub fn verify(
         let Some(header) = sc.source_relpath.strip_prefix("include/") else {
             continue;
         };
-        if !header.ends_with(".hh") || header.contains(['>', '\n', '\r']) {
+        if !header.ends_with(".hh")
+            || header.contains(['>', '\n', '\r'])
+            || EXCLUDED_MEMBER_HEADERS.contains(&header)
+        {
             continue;
         }
         let mut text = None;
@@ -87,7 +106,9 @@ pub fn verify(
     }
     let flags = crate::gate::flags(profile)?;
     let probe_inputs = crate::probes::inputs(root, &compiler, &flags, &source)?;
-    let output = compiler_command(&compiler)
+    let stderr_path = tmp.path().join("members.stderr");
+    let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
+    let mut child = compiler_command(&compiler)
         .args(&flags)
         .arg("-I")
         .arg(root.join("include"))
@@ -104,18 +125,25 @@ pub fn verify(
         ])
         .arg(&dep)
         .arg(&probe)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
         .map_err(fail)?;
-    if !output.status.success() {
-        return Err(fail(String::from_utf8_lossy(&output.stderr)));
-    }
-    let ast = String::from_utf8(output.stdout).map_err(fail)?;
-    let found = extract(
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| fail("failed to capture Clang member AST stdout"))?;
+    let found = extract_from_reader(
         root,
-        &ast,
+        BufReader::new(stdout),
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
-    )?;
-    drop(ast);
+    )
+    .map_err(fail)?;
+    let status = child.wait().map_err(fail)?;
+    if !status.success() {
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        return Err(fail(stderr));
+    }
     let deps = dependencies(root, &probe, &dep, "members:")?;
     if probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
         return Err(fail("member probe dependencies changed during extraction"));
@@ -125,12 +153,12 @@ pub fn verify(
     let mut project = AnTTProjectInput::new("member_equations");
     let mut code = String::new();
     let premises = BTreeSet::from([
-        "The include probe, Clang field identities and selected scalar translations represent the bound definition in this profile.".to_string(),
+        "The include probe, Clang field identities and selected scalar/pointer translations represent the bound definition in this profile.".to_string(),
         "The selected definition applies. The equation covers neither an overriding body nor an unchecked template substitution.".to_string(),
-        "Initialized scalar fields of a live object, or distinct writable fields during construction, with no interference.".to_string(),
+        "Initialized scalar or pointer fields of a live object, or distinct writable fields during construction or setter execution, with no interference.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
-        "For constructors, initialized fields are distinct non-bitfields and all stored values fit.".to_string(),
-        "Arithmetic uses the unsigned LP64 word width. Mathematical interpretations require no wraparound.".to_string()
+        "For constructors and setters, written fields are distinct non-bitfields and all stored values fit; pointer values preserve identity without dereference.".to_string(),
+        "Arithmetic, zero-comparisons and power-of-two bitmasks use the unsigned LP64 word width. Mathematical interpretations require no wraparound.".to_string()
     ]);
     for (id, member) in found {
         let (t, sc) = targets[&id];
@@ -150,9 +178,10 @@ pub fn verify(
             .ok_or_else(|| fail("member dependency missing"))?;
         let pure = matches!(&member, Member::Getter(Read::Field(field))
             if contracts_verify::members::pure_projection(t, field));
+        let full_source = pure || pure_source_contract(t, &member, &eq);
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
-            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"equation":eq,"theorem":theorem}));
-        rows.push((t, sc, sha, theorem, pure));
+            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"equation":eq,"theorem":theorem}));
+        rows.push((t, sc, sha, theorem, full_source));
     }
     if proofs.is_empty() {
         return Err(fail(format!(
@@ -311,11 +340,17 @@ fn real_member_batch() {
         entries.len()
     );
     let proofs = r["evidence"]["targets"].as_array().unwrap();
-    assert!(entries.len() >= 10);
+    assert!(entries.len() >= 50, "expected >=50 member equations, got {}", entries.len());
     for name in [
         "seastar::http::client::connections_nr",
         "seastar::json::json_base_element::is_verify",
         "seastar::coroutine::experimental::internal::buffered::generator_promise_base::yield_awaiter::await_ready",
+        "seastar::net::ethernet_address::size",
+        "seastar::ipv4_addr::is_ip_unspecified",
+        "seastar::rpc::connection_id::shard",
+        "seastar::http::reply::skip_body",
+        "seastar::net::packet::pseudo_vector::begin",
+        "seastar::rpc::connection_id::operator==",
     ] {
         assert!(entries.iter().any(|e| e.qualified_name == name), "missing {name}");
     }
