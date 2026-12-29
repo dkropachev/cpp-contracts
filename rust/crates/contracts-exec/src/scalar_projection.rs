@@ -24,6 +24,9 @@ pub struct Field {
     /// Canonical C++ type for a record copy or an object pointer load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value_type: Option<String>,
+    /// An unsigned int subobject widened to a 64-bit unsigned result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nested_record: Option<String>,
     pub boolean: bool,
     pub bits: u32,
     pub signed: bool,
@@ -170,6 +173,7 @@ impl Field {
     fn check_value_type(&self, ty: &str) -> Result<()> {
         let base = ty.strip_suffix(" *").unwrap_or(ty);
         if self.write
+            || self.nested_record.is_some()
             || self.boolean
             || self.signed
             || self.inline
@@ -197,11 +201,47 @@ impl Field {
     /// Reconstruct the complete load and return when replaying a typed getter.
     pub fn check_read(&self, ty: &str, backend: &Value) -> Result<()> {
         self.check_value_type(ty)?;
+        if self.value_type.as_deref() != Some(ty) {
+            return Err(bad());
+        }
+        self.check_load(backend)
+    }
+
+    pub fn check_nested(&self, backend: &Value) -> Result<()> {
+        self.nested_parts()?;
+        self.check_load(backend)
+    }
+
+    fn nested_parts(&self) -> Result<(&str, &str, &str)> {
+        let record = self.nested_record.as_deref().ok_or_else(bad)?;
+        let (outer, inner) = self.name.split_once('.').ok_or_else(bad)?;
+        let ident = |s: &str| {
+            !s.is_empty()
+                && !s.as_bytes()[0].is_ascii_digit()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if self.write
+            || !self.inline
+            || self.boolean
+            || self.signed
+            || self.bits != 32
+            || self.spelling != "unsigned int"
+            || self.value_type.is_some()
+            || self.local_file.is_some()
+            || !ident(outer)
+            || !ident(inner)
+            || !record.split("::").all(ident)
+        {
+            return Err(bad());
+        }
+        Ok((record, outer, inner))
+    }
+
+    fn check_load(&self, backend: &Value) -> Result<()> {
         let a: Access = serde_json::from_value(backend["access"].clone()).map_err(|_| bad())?;
         let width = (self.bits / 8) as usize;
         let offset = usize::try_from(a.offset).map_err(|_| bad())?;
-        if self.value_type.as_deref() != Some(ty)
-            || self.bits != a.bits
+        if self.bits != a.bits
             || !a.record_align.is_power_of_two()
             || a.record_align < width
             || !offset.is_multiple_of(width)
@@ -224,6 +264,34 @@ impl Field {
         }
         Ok(())
     }
+}
+
+// The embedded struct and its unsigned member must both be direct,
+// addressable subobjects. Clang indents a direct member by two spaces.
+// A union, a base, or a bitfield cannot match the two rows.
+fn nested_layout(layout: &str, f: &Field) -> Result<(Record, Option<i32>)> {
+    let (name, outer, inner) = f.nested_parts()?;
+    let (parent, base) = record_layout(
+        layout,
+        &f.receiver,
+        Some(&format!("  struct {name} {outer}")),
+    )?;
+    let (child, member) = record_layout(layout, name, Some(&format!("  unsigned int {inner}")))?;
+    let base = base.ok_or_else(bad)?;
+    let relative = member.ok_or_else(bad)?;
+    if base < 0
+        || relative < 0
+        || child.record_align < 4
+        || child.record_align > parent.record_align
+        || !(base as usize).is_multiple_of(child.record_align)
+        || relative as usize + 4 > child.dsize
+        || (base as usize)
+            .checked_add(child.size)
+            .is_none_or(|end| end > parent.dsize)
+    {
+        return Err(bad());
+    }
+    Ok((parent, base.checked_add(relative)))
 }
 
 fn access(layout: &str, f: &Field) -> Result<Access> {
@@ -250,7 +318,11 @@ fn access(layout: &str, f: &Field) -> Result<Access> {
             record_align,
         },
         offset,
-    ) = record_layout(layout, &f.receiver, Some(&field))?;
+    ) = if f.nested_record.is_some() {
+        nested_layout(layout, f)?
+    } else {
+        record_layout(layout, &f.receiver, Some(&field))?
+    };
     let offset = offset.ok_or_else(bad)?;
     if offset < 0
         || record_align < byte_width
@@ -452,7 +524,9 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         record_align: a.record_align,
     };
     let pointer = f.value_type.as_ref().is_some_and(|t| t.ends_with(" *"));
-    let mut lines = if pointer {
+    let mut lines = if f.nested_record.is_some() {
+        read_header(ir, &f.symbol, "i64", true, false, &record)?
+    } else if pointer {
         read_header(ir, &f.symbol, "ptr", false, false, &record)?
     } else if f.value_type.is_some() {
         abi_header(ir, &f.symbol, &result, false, false, &record)?
@@ -499,6 +573,13 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
             || !ir.lines().any(|s| s == defined)
             || lines.next() != Some(&format!("  %{} = trunc nuw i8 %{dest} to i1", dest + 1))
             || lines.next() != Some(&format!("  ret i1 %{}", dest + 1))
+        {
+            return Err(bad());
+        }
+    } else if f.nested_record.is_some() {
+        number(meta)?;
+        if lines.next() != Some(&format!("  %{} = zext i32 %{dest} to i64", dest + 1))
+            || lines.next() != Some(&format!("  ret i64 %{}", dest + 1))
         {
             return Err(bad());
         }
@@ -803,12 +884,67 @@ mod tests {
     }
 
     #[test]
+    fn nested_read_checks_both_layouts_and_the_unsigned_conversion() {
+        let f = Field {
+            symbol: "get".into(),
+            receiver: "demo::view".into(),
+            name: "options.limit".into(),
+            spelling: "unsigned int".into(),
+            nested_record: Some("demo::config".into()),
+            value_type: None,
+            boolean: false,
+            bits: 32,
+            signed: false,
+            inline: true,
+            local_file: None,
+            write: false,
+        };
+        let layout = "0 | struct demo::config
+4 |   unsigned int limit
+  | [sizeof=8, dsize=8, align=4,
+0 | class demo::view
+8 |   struct demo::config options
+  | [sizeof=16, dsize=16, align=8,";
+        let a = access(layout, &f).unwrap();
+        assert_eq!(a.offset, 12);
+        assert_eq!(bytes(&a, false).unwrap(), [0x8b, 0x47, 12, 0xc3]);
+        for bad in [
+            layout.replace("4 |", "4:0-3 |"),
+            layout.replace("4 |", "8 |"),
+            layout.replace("8 |", "16 |"),
+            layout.replace("unsigned int", "int"),
+            layout.replace("struct demo::config options", "union demo::config options"),
+            layout.replace("   unsigned int", "     unsigned int"),
+            layout.repeat(2),
+        ] {
+            assert!(access(&bad, &f).is_err());
+        }
+        let ir = "define linkonce_odr hidden noundef i64 @get(ptr noundef nonnull align 8 dereferenceable(16) %0) unnamed_addr #4 comdat align 2 {
+  %2 = getelementptr inbounds nuw i8, ptr %0, i64 12
+  %3 = load i32, ptr %2, align 4, !tbaa !123
+  %4 = zext i32 %3 to i64
+  ret i64 %4
+}";
+        llvm(ir, &f, &a).unwrap();
+        for wrong in [
+            ir.replace("zext", "sext"),
+            ir.replace("12\n", "4\n"),
+            ir.replace("load i32", "load i64"),
+            ir.replace("align 4", "align 8"),
+            ir.replace("ret i64 %4", "ret i64 0"),
+        ] {
+            assert!(llvm(&wrong, &f, &a).is_err());
+        }
+    }
+
+    #[test]
     fn pointer_reads_bind_the_pointer_load_and_complete_body() {
         let mut f = Field {
             symbol: "get".into(),
             receiver: "demo::view".into(),
             name: "ptr".into(),
             spelling: "item *".into(),
+            nested_record: None,
             value_type: Some("demo::item *".into()),
             boolean: false,
             bits: 64,
@@ -849,6 +985,7 @@ mod tests {
             symbol: "read".into(),
             receiver: "demo::view".into(),
             name: "enabled".into(),
+            nested_record: None,
             value_type: None,
             spelling: "bool".into(),
             boolean: true,
@@ -891,6 +1028,7 @@ mod tests {
             symbol: "get".into(),
             receiver: "demo::packet".into(),
             name: "value".into(),
+            nested_record: None,
             value_type: None,
             spelling: "short".into(),
             boolean: false,
@@ -924,6 +1062,7 @@ mod tests {
             symbol: "set".into(),
             receiver: "demo::packet".into(),
             name: "flag".into(),
+            nested_record: None,
             value_type: None,
             spelling: "bool".into(),
             boolean: true,

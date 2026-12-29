@@ -877,6 +877,7 @@ pub(super) fn stored(
         name: spec.field.clone(),
         spelling,
         value_type: Some(result.to_owned()),
+        nested_record: None,
         boolean: false,
         bits,
         signed: false,
@@ -916,6 +917,89 @@ pub(super) fn local_method(name: &str, is_const: bool) -> Option<(&str, String)>
     Some((record, symbol))
 }
 
+// Check the exact widening cast and both non-volatile lvalues. The
+// layout check independently resolves both direct members and rejects
+// bitfields and union storage.
+fn nested_unsigned(
+    spec: &super::Method,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::Field> {
+    let (outer, inner) = spec.field.split_once('.')?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let (ret, suffix) = t.bind.canonical_signature.split_once(" ()")?;
+    let post = format!("result == self.{}", spec.field);
+    if !matches!(ret, "unsigned long" | "unsigned long long")
+        || !t.bind.qualifiers.is_const
+        || !crate::members::getter_contract(t, &post, spec.guard.as_deref())
+    {
+        return None;
+    }
+    let Definition {
+        record,
+        definition,
+        inline,
+        ..
+    } = resolve(t, path, roots)?;
+    let field = unique(
+        children(record)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == outer),
+    )?;
+    let record_type = ty(field)?;
+    let qualified = if record_type.contains("::") {
+        record_type.to_owned()
+    } else {
+        format!("{}::{record_type}", receiver.rsplit_once("::")?.0)
+    };
+    let cast = only(
+        only(read_body(definition)?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let load = only(cast, "ImplicitCastExpr")?;
+    let leaf = only(load, "MemberExpr")?;
+    let base = only(leaf, "MemberExpr")?;
+    let this = only(base, "CXXThisExpr")?;
+    let spelled = cast["type"]["qualType"].as_str()?;
+    if !inline
+        || definition["storageClass"] == "static"
+        || definition["isImplicit"] == true
+        || ty(definition)? != format!("{spelled} (){suffix}")
+        || cast["castKind"] != "IntegralCast"
+        || ty(cast)? != ret
+        || load["castKind"] != "LValueToRValue"
+        || ty(load)? != "unsigned int"
+        || leaf["isArrow"] != false
+        || leaf["name"] != inner
+        || ty(leaf)? != "const unsigned int"
+        || leaf["referencedMemberDecl"].as_str()?.is_empty()
+        || field["mutable"] == true
+        || field["isBitfield"] == true
+        || base["isArrow"] != true
+        || base["name"] != outer
+        || base["referencedMemberDecl"].as_str()? != field["id"].as_str()?
+        || ty(base)? != format!("const {record_type}")
+        || ty(this)? != format!("const {receiver} *")
+    {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::Field {
+        name: spec.field.clone(),
+        receiver: receiver.to_owned(),
+        symbol: method_symbol(t, definition)?,
+        spelling: "unsigned int".into(),
+        nested_record: Some(qualified),
+        value_type: None,
+        local_file: None,
+        bits: 32,
+        inline,
+        signed: false,
+        boolean: false,
+        write: false,
+    })
+}
+
 pub(super) fn scalar(
     spec: &super::Method,
     t: &TargetBlock,
@@ -926,6 +1010,9 @@ pub(super) fn scalar(
     let (receiver, _) = t.qualified_name.rsplit_once("::")?;
     if t.status != contracts_schema::AnnotationStatus::Ready {
         return None;
+    }
+    if spec.field.contains('.') && !function_local {
+        return nested_unsigned(spec, t, path, roots);
     }
     let sig = &t.bind.canonical_signature;
     let (ret, suffix, write) = if let Some(set) = sig.strip_prefix("void (") {
@@ -1042,6 +1129,7 @@ pub(super) fn scalar(
         name: spec.field.clone(),
         spelling: spelling.into(),
         value_type: None,
+        nested_record: None,
         boolean,
         bits,
         signed,

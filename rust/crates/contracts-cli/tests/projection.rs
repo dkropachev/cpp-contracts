@@ -212,6 +212,25 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["binding"]["backend"]["projection"]["nested_record"].is_string() {
+        for (path, value) in [
+            ("/source/binding/specification/field", json!("wrong.member")),
+            (
+                "/source/binding/backend/projection/nested_record",
+                Value::Null,
+            ),
+            ("/source/binding/backend/access/offset", json!(17)),
+            ("/source/binding/backend/access/bits", json!(64)),
+            ("/source/binding/backend/body/code", json!("c3")),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "unsigned-constant-projection" {
         for (path, value) in [
             (
@@ -2528,5 +2547,73 @@ int main() { return 0; }
             run(ExitCode::ToolOrIntegrityError);
         }
         fs::write(&side, &contract).unwrap();
+    }
+}
+
+#[test]
+fn nested_unsigned_read_requires_exact_path_and_zero_extension() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct config { unsigned tag, size; };
+struct view {
+ config first, second;
+ virtual size_t get() const noexcept { return second.size; }
+};
+view instance;
+}
+int main(){return 0;}
+"#;
+    let id = format!("clang:{}", "a".repeat(64));
+    let check = |body: &str, expected| {
+        let offset = body.find("get()").unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":6,
+            "column":offset - body[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":"unsigned long () const noexcept",
+            "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let contract = format!("//@ target demo::view::get() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt ready(self) -> bool\n//@ requires ready(self)\n//@ ensures result == self.second.size\n//@ throws false\n//@ modifies nothing\nunsigned long contract_aaaaaaaaaaaaaaaaaaaa(const view& self) noexcept;\n");
+        fs::write(root.join("include/view.cc.contracts.hpp"), contract).unwrap();
+        fs::write(root.join("include/view.cc"), body).unwrap();
+        let spec = json!({"methods":[{"target_id":id,"field":"second.size","guard":"ready"}]});
+        fs::write(root.join("spec.json"), spec.to_string()).unwrap();
+        let run = build(root);
+        let proof = run(expected);
+        if expected == ExitCode::Pass {
+            let b = &proof["projections"][0]["binding"]["backend"];
+            let image = root.join("app");
+            let off = b["linked_image"]["locations"][0]["file_offset"]
+                .as_u64()
+                .unwrap() as usize;
+            let mut bytes = fs::read(&image).unwrap();
+            bytes[off + 2] = 12;
+            fs::write(&image, bytes).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        proof
+    };
+    let proof = check(body, ExitCode::Pass);
+    let b = &proof["projections"][0]["binding"]["backend"];
+    assert_eq!(b["projection"]["nested_record"], "demo::config");
+    assert_eq!(b["access"]["offset"], 20);
+    assert_eq!(b["body"]["code"], "8b4714c3");
+    for bad in [
+        body.replace("second.size", "first.size"),
+        body.replace("second.size", "second.tag"),
+        body.replace("unsigned tag", "int tag"),
+        body.replace("unsigned tag", "volatile unsigned tag"),
+        body.replace("unsigned tag", "unsigned long tag"),
+        body.replace("tag, size;", "tag, size:6;"),
+        body.replace("struct config", "union config"),
+        body.replace("return second.size;", "return second.size + 0;"),
+    ] {
+        check(&bad, ExitCode::ToolOrIntegrityError);
     }
 }

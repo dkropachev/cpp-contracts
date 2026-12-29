@@ -72,7 +72,12 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
                 && params.is_empty()
                 && pure_getter(t, &eq.clause, guard, suffix)
                 && match read {
-                    Read::Field(name) => ident(name) && value_type(result),
+                    Read::Field(name) => {
+                        (ident(name) && value_type(result))
+                            || (name.split('.').count() == 2
+                                && super::field_path(name)
+                                && matches!(result, "unsigned long" | "unsigned long long"))
+                    }
                     Read::RefField(name) => ident(name) && lvalue_ref_type(result),
                     Read::CopyField(name) => ident(name) && copyable_value_type(result),
                     _ => false,

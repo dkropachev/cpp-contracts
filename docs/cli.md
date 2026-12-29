@@ -1003,6 +1003,22 @@ above. This rule covers direct scalar reads in a named local class
 inside an ordinary zero-argument function. It excludes writes, record
 copies, overloads with arguments and ambiguous class layouts.
 
+#### Checking a widened integer in an embedded struct
+
+For a const in-class getter that returns an embedded `unsigned int`
+as `unsigned long` or `unsigned long long`, give the two field names
+in the scalar rule, for example `"field": "options.limit"`. The exact
+postcondition is `result == self.options.limit`. A named receiver
+requirement uses the same `guard` field as a direct read.
+
+The verifier checks the two member expressions and the implicit
+conversion. It adds the offsets from the two Clang layouts and checks
+the bounds and alignment at both levels. The optimized LLVM function
+must zero-extend the loaded 32 bits. The linked x86-64 function must
+load the same word into EAX, which clears the upper half of RAX, and
+return. This rule requires a live receiver and an initialized subobject.
+It excludes unions, bitfields, volatile reads and signed conversions.
+
 #### Checking a reference to a direct field
 
 For a method such as `const info& selected() const { return second; }`,

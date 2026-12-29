@@ -26,6 +26,7 @@ impl Pair {
                 name: self.fields[index].clone(),
                 spelling: "bool".into(),
                 value_type: None,
+                nested_record: None,
                 boolean: true,
                 bits: 8,
                 signed: false,

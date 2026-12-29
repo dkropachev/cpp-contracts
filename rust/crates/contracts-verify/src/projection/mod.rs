@@ -631,7 +631,16 @@ fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let source = if bridge { &binding["binding"] } else { binding };
     let backend = &source["backend"];
     let spec = &source["specification"];
-    if spec.get("value_type").is_some() || backend["projection"].get("value_type").is_some() {
+    if spec["field"].as_str().is_some_and(|s| s.contains('.'))
+        || backend["projection"].get("nested_record").is_some()
+    {
+        let field: contracts_exec::scalar_projection::Field =
+            serde_json::from_value(backend["projection"].clone())?;
+        if field.name != spec["field"] || spec.get("value_type").is_some() {
+            return Err("changed nested field".into());
+        }
+        field.check_nested(backend)?;
+    } else if spec.get("value_type").is_some() || backend["projection"].get("value_type").is_some() {
         let field: contracts_exec::scalar_projection::Field =
             serde_json::from_value(backend["projection"].clone())?;
         if field.name != spec["field"] {
