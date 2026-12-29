@@ -715,6 +715,11 @@ int caller_b(int x) { return helper_internal(x); }
         .unwrap();
     assert_eq!(inv.status, "inventoried");
 
+    // The key must match independently generated inventory sidecars.
+    let caller = inv.functions.iter().find(|f| f.qualified_name == "caller_b").unwrap();
+    let key = br#"{"anonymous_contexts":[],"canonical_type":"int (int)","constraints":[],"template_constraints":[],"usr":"c:@F@caller_b#I#"}"#;
+    assert_eq!(caller.id, format!("clang:{}", contracts_schema::sha256_bytes(key)));
+
     // 1. C++20 `requires(sizeof(T) > 1)` vs `requires(sizeof(T) > 2)` yield 2 DISTINCT canonical IDs,
     //    and their parameter-renamed redeclarations merge cleanly into those exact 2 IDs!
     let constrained_fs: Vec<&ExtractedFunction> = inv

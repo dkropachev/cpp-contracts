@@ -54,6 +54,15 @@ const/ref qualifiers and exception specification. A target without enough
 template context is ambiguous. Identity comes from the inventory's public
 canonical identity helper, including its constraint and anonymous-context rules.
 
+For a native C++ function, the inventory hashes the compact, sorted JSON
+object with keys `usr`, `canonical_type`, `constraints`, `template_constraints`
+and `anonymous_contexts`. Each enclosing template contributes its constraint
+list, including an empty list. An anonymous context contributes the expansion
+location and, if distinct, the spelling location. Only internal or no-linkage
+declarations include `internal_source`. Cursor kind is metadata. Regenerate
+inventories and any bindings produced by a different key format together.
+A mismatched ID cannot be recovered by matching names or locations alone.
+
 The definition owns a redeclared function's single contract. A declaration-only
 API owns its declaration contract. Include repetition does not create another
 contract. Member stubs have explicit `self`; other arguments retain the owning
