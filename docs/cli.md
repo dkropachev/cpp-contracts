@@ -537,6 +537,14 @@ state. Only control, return and exception metadata may change. The
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
 
+For a pure const getter that subtracts two unsigned fields, the verifier
+can also check `requires self.used <= self.total` with
+`ensures result == self.total - self.used`. The result and subtraction
+must have the same LP64 word width. The equation holds modulo that
+width for all inputs. The ordering premise excludes underflow. The
+report and replay evidence retain the caller's precondition for every
+complete member contract with a nontrivial entry condition.
+
 Header and translation-unit probes record pure virtual methods separately
 in `evidence.pure_virtual_declarations` in each profile's `member_reports`
 and `source_tu_reports`. Replay checks the source and dependencies even

@@ -463,13 +463,15 @@ pub(crate) fn caller_precondition(
     t: &contracts_sidecar::TargetBlock,
     complete: bool,
 ) -> Option<String> {
-    if !complete || (t.antt_decls.is_empty()
-        && !t.requires().iter().any(|req| req.text.ends_with(" != nullptr")))
-    {
+    if !complete {
+        return None;
+    }
+    let clauses = t.requires();
+    if clauses.is_empty() || matches!(clauses.as_slice(), [req] if req.text == "true") {
         return None;
     }
     Some(
-        t.requires()
+        clauses
             .iter()
             .map(|c| c.text.as_str())
             .collect::<Vec<_>>()
