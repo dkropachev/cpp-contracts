@@ -9,7 +9,8 @@ pub(super) enum Parent<'a> {
     Record(&'a Value),
     Template(&'a Value),
     Primary(&'a Value),
-    Nested(&'a Value, &'a Value),
+    Outer(&'a str),
+    Nested(&'a str, &'a Value),
 }
 
 impl<'a> Parent<'a> {
@@ -28,8 +29,11 @@ impl<'a> Parent<'a> {
                     && node["tagUsed"] != "union"
                     && node["isImplicit"] != true =>
             {
-                Self::Nested(outer, node)
+                outer["name"]
+                    .as_str()
+                    .map_or(Self::Other, |owner| Self::Nested(owner, node))
             }
+            (Self::Outer(owner), Some("CXXRecordDecl")) => Self::Nested(owner, node),
             (Self::Other, Some("CXXRecordDecl")) | (Self::Record(_), Some("CXXRecordDecl"))
                 if node["completeDefinition"] == true
                     && node["tagUsed"] != "union"
@@ -233,7 +237,7 @@ impl PrimaryEmpty {
     fn check(parent: Parent<'_>, block: &TargetBlock, method: &Value) -> Option<Self> {
         let (receiver, name) = block.qualified_name.rsplit_once("::")?;
         let (outer, record, owner) = match parent {
-            Parent::Primary(record) => (record, record, receiver),
+            Parent::Primary(record) => (record["name"].as_str()?, record, receiver),
             Parent::Nested(outer, record) => (outer, record, receiver.rsplit_once("::")?.0),
             _ => return None,
         };
@@ -249,8 +253,8 @@ impl PrimaryEmpty {
             _ => return None,
         };
         if context["kind"] != "ClassTemplate"
-            || context["name"] != outer["name"]
-            || outer["name"] != owner.rsplit("::").next()?
+            || context["name"] != outer
+            || outer != owner.rsplit("::").next()?
             || record["name"] != receiver.rsplit("::").next()?
             || q.is_static
             || q.ref_qualifier != "none"
@@ -296,5 +300,76 @@ impl PrimaryEmpty {
             && fields
                 .iter()
                 .all(|name| self.fields.iter().filter(|f| *f == name).count() == 1)
+    }
+}
+
+// An out-of-line nested record is a separate JSON root. Never join
+// declarations on names alone, even when both records use the same header.
+#[derive(Default)]
+pub(super) struct Forwards(std::collections::BTreeMap<String, Option<Forward>>);
+
+struct Forward {
+    context: String,
+    owner: String,
+    nested: String,
+}
+
+impl Forwards {
+    pub(super) fn index(&mut self, decl: &Value) {
+        // Clang's namespace filter can emit a complete namespace as
+        // one JSON root. Never descend through a specialization.
+        if decl["kind"] == "NamespaceDecl" {
+            for item in children(decl) {
+                self.index(item);
+            }
+            return;
+        }
+        if decl["kind"] != "ClassTemplateDecl" {
+            return;
+        }
+        for record in children(decl) {
+            if !matches!(Parent::Template(decl).descend(record), Parent::Primary(_)) {
+                continue;
+            }
+            let (Some(context), Some(owner)) = (record["id"].as_str(), record["name"].as_str())
+            else {
+                continue;
+            };
+            for item in children(record) {
+                if item["kind"] != "CXXRecordDecl"
+                    || item["isImplicit"] == true
+                    || item["completeDefinition"] == true
+                    || item["tagUsed"] == "union"
+                {
+                    continue;
+                }
+                let (Some(id), Some(nested)) = (item["id"].as_str(), item["name"].as_str()) else {
+                    continue;
+                };
+                self.0
+                    .entry(id.to_owned())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| {
+                        Some(Forward {
+                            context: context.into(),
+                            owner: owner.into(),
+                            nested: nested.into(),
+                        })
+                    });
+            }
+        }
+    }
+
+    pub(super) fn owner(&self, decl: &Value) -> Option<String> {
+        if decl["kind"] != "CXXRecordDecl"
+            || decl["completeDefinition"] != true
+            || decl["isImplicit"] == true
+            || decl["tagUsed"] == "union"
+        {
+            return None;
+        }
+        let forward = self.0.get(decl["previousDecl"].as_str()?)?.as_ref()?;
+        (decl["parentDeclContextId"] == forward.context && decl["name"] == forward.nested)
+            .then(|| forward.owner.clone())
     }
 }

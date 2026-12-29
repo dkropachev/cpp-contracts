@@ -3814,6 +3814,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
+    forwards: primary::Forwards,
     dispatch: BTreeMap<String, Option<PureVirtual>>,
     primary: BTreeMap<String, Option<primary::Operation>>,
     found: BTreeMap<String, Member>,
@@ -3929,7 +3930,12 @@ fn walk_decl(
             n["kind"].as_str(),
             Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
         );
-    let child_parent = parent.descend(n);
+    let owner = if !in_specialization && matches!(parent, primary::Parent::Other) {
+        state.forwards.owner(n)
+    } else {
+        None
+    };
+    let child_parent = owner.as_deref().map_or(parent, primary::Parent::Outer).descend(n);
     let child_empty_teardown = has_empty_teardown(n);
     let is_lambda_expr = n["kind"] == "LambdaExpr";
     for child in children(n) {
@@ -3995,6 +4001,7 @@ fn inspect_chunk(
     }
     if has_template || selected {
         index_nested_template_fields(&decl, &mut state.nested_fields);
+        state.forwards.index(&decl);
     }
     if !selected {
         return Ok(());
