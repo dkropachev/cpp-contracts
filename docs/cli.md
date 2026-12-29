@@ -526,6 +526,29 @@ directories. Keep the checked files available throughout both passes.
 Omit the plan to skip this step. The ordinary coverage and cache thresholds
 apply in either case.
 
+#### Reusing production evidence in another process
+
+Save `projection_snapshot_sha256` separately from the working directory
+after reviewing the run. Keep the same checkout, plan, verifier, builds
+and generated projects. Pass the trusted digest on the next invocation.
+
+```sh
+contracts --root /source --container never seastar verify --workers 4 \
+  --output /out/verify --projection-plan /out/plan.json \
+  --reuse-projections-sha256 "$TRUSTED_PROJECTION_DIGEST" \
+  --reuse-scoped-sha256 "$TRUSTED_SCOPED_DIGEST" --json
+```
+
+Either digest may be omitted to repeat its corresponding checks. A stale
+pin, modified theorem, changed input or different plan fails the request.
+The verifier checks the production snapshot before using any paths or
+arguments from it. Never read a digest from an untrusted cache.
+
+`restored_projections` counts the retained builds that passed these checks.
+`projection_preparation_ms` includes initial build or restoration time.
+The clean pass still starts with an empty proof store. The warm pass only
+credits a hit when the stored verdict passes replay and reconciliation.
+
 #### Checking a byte getter through code generation
 
 The optional `getter-backend` command builds a Rattle model and an

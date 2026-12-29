@@ -274,3 +274,19 @@ entry_status = source 1 1
         ),
     ]
 }
+
+/// Validate the live tool identities and re-read the bound action without
+/// invoking Bazel or depending on the old server's mutable output tree.
+pub(super) fn replay_tools(project: &Path, evidence: &Value) -> Result<(), VerifyError> {
+    let config = BackendConfig::default();
+    let query = strict_contained_path(project, "actions.json")?;
+    if sha256_file(Path::new(BAZEL))? != evidence["bazel_sha256"]
+        || sha256_file(Path::new(COMPILER))? != evidence["compiler_sha256"]
+        || json!(config.identity()?) != evidence["config"]
+        || sha256_file(&query)? != evidence["actions_sha256"]
+        || json!(validate_verdict_action_graph(&query, &config, "", true)?) != evidence["action"]
+    {
+        return Err(fail("stale production tool or verdict action"));
+    }
+    Ok(())
+}

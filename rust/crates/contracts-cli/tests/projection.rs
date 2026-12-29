@@ -150,15 +150,39 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let root = std::path::Path::new(&cache).parent().unwrap();
     let work = root.join("example");
     let source = std::path::PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
-    let request =
+    let request: contracts_verify::projection::Request =
         serde_json::from_str(&std::env::var("CONTRACTS_TEST_PROJECTION").unwrap()).unwrap();
     let proof = contracts_verify::projection::Checked::build(
         &source,
-        request,
+        request.clone(),
         &work,
         std::path::Path::new(&cache),
     )
     .unwrap();
+    use contracts_verify::projection::snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    let context = json!({"policy":"test"});
+    let pin = snapshot::save(&file, std::slice::from_ref(&proof), &context).unwrap();
+    let restore =
+        |digest: &str, request: &contracts_verify::projection::Request, context: &Value| {
+            snapshot::restore(
+                &source,
+                std::slice::from_ref(request),
+                context,
+                &file,
+                digest,
+            )
+        };
+    assert!(restore(&"0".repeat(64), &request, &context).is_err());
+    assert!(restore(&pin, &request, &json!({"policy":"other"})).is_err());
+    let mut other = request.clone();
+    other.profile.push_str("-other");
+    assert!(restore(&pin, &other, &context).is_err());
+    assert_eq!(
+        restore(&pin, &request, &context).unwrap()[0].report(),
+        proof.report()
+    );
     let mut changed = proof.report().clone();
     changed["source"]["binding"]["specification"]["absent"] = json!(0);
     assert!(contracts_verify::projection::check_record(&changed).is_err());
@@ -171,6 +195,9 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let original = fs::read(&theorem).unwrap();
     fs::write(&theorem, b"stale").unwrap();
     assert!(proof.recheck().is_err());
+    assert!(restore(&pin, &request, &context).is_err());
     fs::write(&theorem, original).unwrap();
     proof.recheck().unwrap();
+    fs::write(&file, b"{}").unwrap();
+    assert!(restore(&pin, &request, &context).is_err());
 }

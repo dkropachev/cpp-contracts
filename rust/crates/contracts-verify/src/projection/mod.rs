@@ -1,3 +1,4 @@
+pub mod snapshot;
 mod source;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
 use contracts_exec::{
@@ -273,7 +274,7 @@ pub struct Request {
 }
 
 /// Constructed only after both compiler checks and the verified build.
-/// Deliberately not deserializable from disk.
+/// Restoration requires an independently trusted snapshot digest and live checks.
 pub struct Checked {
     root: std::path::PathBuf,
     request: Request,
@@ -373,7 +374,13 @@ impl Checked {
         };
         let directory = Path::new(get("directory")?);
         let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
-        if json!(compiler) != b["compiler"]
+        let tools = contracts_antt::AnTTToolchain::discover()?;
+        let source_tools = &self.report["source"]["antt_receipt"]["tools"];
+        if source_tools != &self.report["bridge"]["tools"]
+            || sha256_file(&tools.antt_bin)? != source_tools["antt_sha256"]
+            || sha256_file(&tools.antt_core_bin)? != source_tools["antt_core_sha256"]
+            || r.profile != b["profile"]
+            || json!(compiler) != b["compiler"]
             || sha256_file(&src)? != b["source_sha256"]
             || sha256_file(&side)? != b["sidecar_sha256"]
             || sha256_file(&self.root.join("contracts.toml"))? != b["config_sha256"]
@@ -410,9 +417,8 @@ impl Checked {
                 }
             }
         }
-        if sha256_file(&self.project.join("actions.json"))? != data["actions_sha256"]
-            || sha256_file(&self.project.join("build.log"))? != data["build_log_sha256"]
-        {
+        crate::getter_backend::replay_tools(&self.project, data)?;
+        if sha256_file(&self.project.join("build.log"))? != data["build_log_sha256"] {
             return Err("changed build evidence".into());
         }
         Ok(())
