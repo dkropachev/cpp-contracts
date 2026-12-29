@@ -210,6 +210,27 @@ fn move_transfer_clauses(clause: &str) -> Option<(String, std::collections::BTre
     Some((param_name?, out))
 }
 
+fn exchange_field_clause(clause: &str) -> Option<(&str, &str)> {
+    let (ret_part, set_part) = clause.split_once(" && ")?;
+    let field = ret_part
+        .trim()
+        .strip_prefix("result == old(self.")?
+        .strip_suffix(')')?;
+    if !field_path(field) {
+        return None;
+    }
+    let (lhs, rhs) = set_part.trim().split_once(" == ")?;
+    if lhs.trim().strip_prefix("self.") != Some(field) {
+        return None;
+    }
+    let rhs = rhs.trim();
+    if matches!(rhs, "nullptr" | "0" | "true" | "false") || uint_lit(rhs) || ident(rhs) {
+        Some((field, rhs))
+    } else {
+        None
+    }
+}
+
 fn split_top_level_params(list: &str) -> Option<Vec<&str>> {
     if list.is_empty() {
         return Some(Vec::new());
@@ -293,6 +314,19 @@ pub fn candidate(t: &TargetBlock) -> bool {
                     || preserved_values_for_target(t, &c.text))
             {
                 return true;
+            }
+        }
+        // `return std::exchange(self.f, val)` ensuring `result == old(self.f) && self.f == val`.
+        if !t.bind.qualifiers.is_static
+            && !t.bind.qualifiers.is_const
+            && exchange_field_clause(&c.text).is_some()
+        {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if value_type(ret)
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
+                {
+                    return true;
+                }
             }
         }
         // Simple void or fluent setters ensuring `self.f == val`, or unsigned field updates.
@@ -530,6 +564,18 @@ pub fn candidate(t: &TargetBlock) -> bool {
                             .any(|req| req.text == format!("self.{p} != nullptr"))
                 })
         };
+        let deref_member_path = |x: &str| {
+            x.strip_prefix("self.")
+                .and_then(|s| s.split_once("->"))
+                .is_some_and(|(p, m)| {
+                    !p.is_empty()
+                        && p.split('.').all(ident)
+                        && ident(m)
+                        && t.requires()
+                            .iter()
+                            .any(|req| req.text == format!("self.{p} != nullptr"))
+                })
+        };
         if inner.contains("&&") || inner.contains("||") {
             return inner
                 .split(" && ")
@@ -552,12 +598,15 @@ pub fn candidate(t: &TargetBlock) -> bool {
                     || field_path(x)
                     || addr_field_path(x)
                     || deref_field_path(x)
+                    || deref_member_path(x)
             }
             [x, "+" | "-" | "*", k] if uint_lit(k) => field_path(x),
             [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
-            [x, "==" | "!=" | ">", "0"] => field_path(x),
+            [x, "==" | "!=" | ">", "0"] => field_path(x) || deref_member_path(x),
             [x, "==" | "!=", "nullptr"] => field_path(x),
-            [x, "==" | "!=" | "<" | "<=" | ">" | ">=", k] if uint_lit(k) => field_path(x),
+            [x, "==" | "!=" | "<" | "<=" | ">" | ">=", k] if uint_lit(k) => {
+                field_path(x) || deref_member_path(x)
+            }
             [x, "==" | "!=" | "<" | "<=" | ">" | ">=", y] => field_path(x) && field_path(y),
             [x, "%", m] => field_path(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
@@ -706,7 +755,13 @@ fn write_sequence(
 }
 
 pub fn equation_for_target(t: &TargetBlock, member: &Member, clause: &str) -> Option<Equation> {
-    if let Member::Getter(Read::DerefField(f)) = member {
+    let required_nonnull = match member {
+        Member::Getter(Read::DerefField(f)) => Some(f.as_str()),
+        Member::Getter(Read::DerefMemberField { ptr, .. })
+        | Member::Getter(Read::DerefMemberCompareConst { ptr, .. }) => Some(ptr.as_str()),
+        _ => None,
+    };
+    if let Some(f) = required_nonnull {
         if !t
             .requires()
             .iter()
@@ -764,6 +819,60 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         code: "branch (nonzero (cell (literal 4))) (finish 1 (cell (cell (literal 4))) (literal 0)) (pointer_guard (literal 0))".into(),
                         result: "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 (m (m 4))) 3 0) (put m 0 6)".into(),
                         fields: vec![f.clone()],
+                    });
+                }
+                Read::DerefMemberField { ptr, member }
+                    if clause == format!("result == self.{ptr}->{member}") =>
+                {
+                    return Some(Equation {
+                        clause: clause.into(),
+                        code: "branch (nonzero (cell (literal 4))) (finish 1 (cell (cell (literal 4))) (literal 0)) (pointer_guard (literal 0))".into(),
+                        result: "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 (m (m 4))) 3 0) (put m 0 6)".into(),
+                        fields: vec![ptr.clone()],
+                    });
+                }
+                Read::DerefMemberCompareConst {
+                    ptr,
+                    member,
+                    value,
+                    op,
+                } if clause == format!("result == (self.{ptr}->{member} {op} {value})") => {
+                    let (expr, want) = match op.as_str() {
+                        "==" => (
+                            format!("equal (cell (cell (literal 4))) (literal {value})"),
+                            format!("bit (eqb (m (m 4)) {value})"),
+                        ),
+                        "!=" => (
+                            format!("negate (equal (cell (cell (literal 4))) (literal {value}))"),
+                            format!("bit (not (truth (bit (eqb (m (m 4)) {value}))))"),
+                        ),
+                        "<" => (
+                            format!("less (cell (cell (literal 4))) (literal {value})"),
+                            format!("bit (ltb (m (m 4)) {value})"),
+                        ),
+                        "<=" => (
+                            format!("less_equal (cell (cell (literal 4))) (literal {value})"),
+                            format!("bit (leb (m (m 4)) {value})"),
+                        ),
+                        ">" => (
+                            format!("less (literal {value}) (cell (cell (literal 4)))"),
+                            format!("bit (ltb {value} (m (m 4)))"),
+                        ),
+                        ">=" => (
+                            format!("less_equal (literal {value}) (cell (cell (literal 4)))"),
+                            format!("bit (leb {value} (m (m 4)))"),
+                        ),
+                        _ => return None,
+                    };
+                    return Some(Equation {
+                        clause: clause.into(),
+                        code: format!(
+                            "branch (nonzero (cell (literal 4))) (finish 1 ({expr}) (literal 0)) (pointer_guard (literal 0))"
+                        ),
+                        result: format!(
+                            "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 ({want})) 3 0) (put m 0 6)"
+                        ),
+                        fields: vec![ptr.clone()],
                     });
                 }
                 Read::Constant { value, is_bool } => {
@@ -1174,6 +1283,42 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 return None;
             }
             (body, result, names)
+        }
+        Member::ExchangeField {
+            field,
+            parameters,
+            replacement,
+        } => {
+            let (want_field, want_rhs) = exchange_field_clause(clause)?;
+            if want_field != field {
+                return None;
+            }
+            let (expr, term, valid_rhs): (String, String, Vec<String>) = match replacement {
+                Initial::Zero => (
+                    "literal 0".into(),
+                    "0".into(),
+                    vec!["0".into(), "nullptr".into()],
+                ),
+                Initial::Bool(b) => {
+                    let n = if *b { "1" } else { "0" };
+                    (format!("literal {n}"), n.into(), vec![b.to_string()])
+                }
+                Initial::Literal(v) => (format!("literal {v}"), v.to_string(), vec![v.to_string()]),
+                Initial::Parameter(i) => (
+                    format!("input {i}"),
+                    format!("args {i}"),
+                    vec![parameters.get(*i)?.clone()],
+                ),
+                _ => return None,
+            };
+            if !valid_rhs.iter().any(|r| r == want_rhs) {
+                return None;
+            }
+            (
+                format!("cleanup (finish 1 (cell (literal 4)) (literal 0)) (write (literal 4) ({expr}))"),
+                format!("put (put (put (put (put (put (put (put (put m 0 1) 1 (m 4)) 3 0) 0 0) 4 ({term})) 0 1) 1 (m 4)) 2 (m 2)) 3 0"),
+                vec![field.clone()],
+            )
         }
         Member::Setter {
             parameters,
@@ -2467,6 +2612,119 @@ void c2(void* self, void* x) noexcept;
     .unwrap();
     assert!(!pure_source_contract(&parsed_pr474.target_blocks[0], &mv1, &mv1_res));
 
+    // ExchangeField and pointer-guarded DerefMemberField/DerefMemberCompareConst.
+    let sc_pr481 = r#"
+//@ target demo::sem::release() noexcept
+//@ bind {"canonical_signature": "unsigned long () noexcept", "id": "clang:pr481_rel", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == old(self._n) && self._n == 0
+//@ throws false
+//@ modifies self
+unsigned long e1(void* self) noexcept;
+
+//@ target demo::sem::swap(unsigned long) noexcept
+//@ bind {"canonical_signature": "unsigned long (unsigned long) noexcept", "id": "clang:pr481_swp", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == old(self._n) && self._n == next
+//@ throws false
+//@ modifies self
+unsigned long e2(void* self, unsigned long next) noexcept;
+
+//@ target demo::lwp::owned() const noexcept
+//@ bind {"canonical_signature": "bool () const noexcept", "id": "clang:pr481_own", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires self._p != nullptr
+//@ ensures result == (self._p->_count == 1)
+//@ throws false
+//@ modifies nothing
+bool e3(const void* self) noexcept;
+
+//@ target demo::lwp::owned_unguarded() const noexcept
+//@ bind {"canonical_signature": "bool () const noexcept", "id": "clang:pr481_own_bad", "owner": {"column": 1, "file": "include/a.hh", "line": 4, "offset": 30}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._p->_count == 1)
+//@ throws false
+//@ modifies nothing
+bool e4(const void* self) noexcept;
+
+//@ target demo::listener::address() const noexcept
+//@ bind {"canonical_signature": "demo::addr () const noexcept", "id": "clang:pr481_adr", "owner": {"column": 1, "file": "include/a.hh", "line": 5, "offset": 40}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires self._entry != nullptr
+//@ ensures result == self._entry->addr
+//@ throws false
+//@ modifies nothing
+int e5(const void* self) noexcept;
+"#;
+    let parsed_pr481 = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        sc_pr481,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let ex_zero = Member::ExchangeField {
+        field: "_n".into(),
+        parameters: vec![],
+        replacement: Initial::Zero,
+    };
+    let ex_param = Member::ExchangeField {
+        field: "_n".into(),
+        parameters: vec!["next".into()],
+        replacement: Initial::Parameter(0),
+    };
+    let dm_cmp = Member::Getter(Read::DerefMemberCompareConst {
+        ptr: "_p".into(),
+        member: "_count".into(),
+        value: 1,
+        op: "==".into(),
+    });
+    let dm_field = Member::Getter(Read::DerefMemberField {
+        ptr: "_entry".into(),
+        member: "addr".into(),
+    });
+    assert!(candidate(&parsed_pr481.target_blocks[0]));
+    assert!(candidate(&parsed_pr481.target_blocks[1]));
+    assert!(candidate(&parsed_pr481.target_blocks[2]));
+    assert!(!candidate(&parsed_pr481.target_blocks[3]));
+    assert!(candidate(&parsed_pr481.target_blocks[4]));
+    let ex_zero_res = equation_for_target(
+        &parsed_pr481.target_blocks[0],
+        &ex_zero,
+        "result == old(self._n) && self._n == 0",
+    )
+    .unwrap();
+    assert!(equation(&ex_zero, "result == old(self._n) && self._n == 1").is_none());
+    let ex_param_res = equation_for_target(
+        &parsed_pr481.target_blocks[1],
+        &ex_param,
+        "result == old(self._n) && self._n == next",
+    )
+    .unwrap();
+    let dm_cmp_res = equation_for_target(
+        &parsed_pr481.target_blocks[2],
+        &dm_cmp,
+        "result == (self._p->_count == 1)",
+    )
+    .unwrap();
+    assert!(equation_for_target(
+        &parsed_pr481.target_blocks[3],
+        &dm_cmp,
+        "result == (self._p->_count == 1)",
+    )
+    .is_none());
+    let dm_field_res = equation_for_target(
+        &parsed_pr481.target_blocks[4],
+        &dm_field,
+        "result == self._entry->addr",
+    )
+    .unwrap();
+    assert!(!pure_source_contract(&parsed_pr481.target_blocks[0], &ex_zero, &ex_zero_res));
+    assert!(!pure_source_contract(&parsed_pr481.target_blocks[2], &dm_cmp, &dm_cmp_res));
+    assert!(!pure_source_contract(&parsed_pr481.target_blocks[4], &dm_field, &dm_field_res));
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -2507,6 +2765,10 @@ void c2(void* self, void* x) noexcept;
             &deref_res,
             &mv1_res,
             &mv2_res,
+            &ex_zero_res,
+            &ex_param_res,
+            &dm_cmp_res,
+            &dm_field_res,
         ]
         .into_iter()
         .enumerate()
@@ -2521,6 +2783,6 @@ void c2(void* self, void* x) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 36);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 40);
     }
 }
