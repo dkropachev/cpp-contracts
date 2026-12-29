@@ -588,6 +588,15 @@ observed specialization alone provides no evidence for the primary
 definition. Specializations, overrides and generated code still need
 separate checks.
 
+A parameterless Boolean method in a primary class or a directly
+nested class can qualify when it returns a Boolean literal or negates
+one ordinary Boolean field of the receiver. The `primary_boolean`
+record binds the expression, receiver and contract. For negation, Clang
+must resolve the exact field in that record. The verifier rejects
+dependent conversions, bitfields and volatile reads. The contract
+must match the expression and every caller requirement. A method in a
+specialization or an inlined caller needs separate evidence.
+
 For an empty, parameterless `void` method in the primary class or a
 directly nested class, the probe records `primary_empty`. Clang must
 show an empty compound statement in that definition. The frame proof

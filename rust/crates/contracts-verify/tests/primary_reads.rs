@@ -543,3 +543,85 @@ fn direct_pointer_requires_the_fixed_canonical_result_and_same_primary() {
         }
     }
 }
+
+#[test]
+fn clang_checks_boolean_return_in_the_primary_definition() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("box.hh");
+    for (field, result, post, expected) in [
+        ("bool flag;", "false", "!result", true),
+        ("bool flag;", "true", "result == true", true),
+        ("bool flag;", "true", "!result", false),
+        ("bool flag;", "sizeof(T) == 4", "result", false),
+        ("bool flag;", "!flag", "result == !self.flag", true),
+        ("bool other;", "!other", "result == !self.flag", false),
+        ("bool flag:1;", "!flag", "result == !self.flag", false),
+        (
+            "volatile bool flag;",
+            "!flag",
+            "result == !self.flag",
+            false,
+        ),
+        ("T flag;", "!flag", "result == !self.flag", false),
+    ] {
+        let unit = format!("namespace demo {{\ntemplate<class T> struct box {{\n {field}\n bool size() const noexcept {{ return {result}; }}\n}};\ntemplate struct box<int>;\n}}\n");
+        std::fs::write(&file, &unit).unwrap();
+        let out = std::process::Command::new(&compiler)
+            .args([
+                "-x",
+                "c++",
+                "-std=c++23",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=demo::box",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = target()
+            .replace("unsigned long", "bool")
+            .replace("const void* self", "const box& self")
+            .replace("result == self.count", post);
+        let mut block = parse(&text);
+        let pos = unit.find("size()").unwrap();
+        block.bind.owner.offset = Some(pos as u64);
+        block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
+        block.bind.owner.line = unit[..pos].lines().count();
+        let check = |ast: &[u8]| {
+            let batch = extract_with_primary_methods(tmp.path(), ast, &[&block]).unwrap();
+            batch.boolean.get(&block.bind.id).is_some_and(|method| {
+                let m = &batch.members[&block.bind.id];
+                equation(m, post).is_some_and(|mut eq| {
+                    let valid =
+                        contracts_verify::members::primary_boolean_contract(&block, m, &eq, method);
+                    eq.clause.push('0');
+                    assert!(!contracts_verify::members::primary_boolean_contract(
+                        &block, m, &eq, method
+                    ));
+                    valid
+                })
+            })
+        };
+        assert_eq!(check(&out.stdout), expected, "{unit}");
+        if expected && result == "!flag" {
+            let ast = String::from_utf8(out.stdout).unwrap();
+            let changed = ast.replace(
+                "\"referencedMemberDecl\": \"0x",
+                "\"referencedMemberDecl\": \"missing",
+            );
+            assert_ne!(changed, ast);
+            assert!(!check(changed.as_bytes()));
+        }
+    }
+}

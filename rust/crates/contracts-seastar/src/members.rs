@@ -178,7 +178,10 @@ pub fn verify(
             .empty
             .get(&id)
             .filter(|method| contracts_verify::members::primary_empty_contract(t, &member, &eq, method));
-        let template = primary.is_some() || empty.is_some();
+        let boolean = found.boolean.get(&id).filter(|method| {
+            contracts_verify::members::primary_boolean_contract(t, &member, &eq, method)
+        });
+        let template = primary.is_some() || empty.is_some() || boolean.is_some();
         let constructor = found.constructors.get(&id).filter(|c| {
             contracts_verify::members::constructor_contract(t, &member, &eq, c)
         });
@@ -190,6 +193,9 @@ pub fn verify(
         }
         if let Some(read) = primary {
             proofs[index]["primary_read"] = json!(read);
+        }
+        if let Some(method) = boolean {
+            proofs[index]["primary_boolean"] = json!(method);
         }
         if let Some(method) = empty {
             proofs[index]["primary_empty"] = json!(method);

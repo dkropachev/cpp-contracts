@@ -7,7 +7,7 @@ mod primary;
 pub use constructor::CompleteConstructor;
 pub use dispatch::PureVirtual;
 use contracts_sidecar::TargetBlock;
-pub use primary::{PrimaryEmpty, PrimaryRead};
+pub use primary::{PrimaryBoolean, PrimaryEmpty, PrimaryRead};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -4056,6 +4056,7 @@ pub struct MemberBatch {
     pub members: BTreeMap<String, Member>,
     pub primary: BTreeMap<String, PrimaryRead>,
     pub empty: BTreeMap<String, PrimaryEmpty>,
+    pub boolean: BTreeMap<String, PrimaryBoolean>,
 }
 
 /// Retain template evidence only for declarations that survived the full
@@ -4106,6 +4107,7 @@ pub fn extract_with_primary_methods<R: BufRead>(
     let mut primary = BTreeMap::new();
     let mut pointer_reads = BTreeMap::new();
     let mut empty = BTreeMap::new();
+    let mut boolean = BTreeMap::new();
     for (id, op) in state.primary {
         if !state.found.contains_key(&id) {
             continue;
@@ -4116,6 +4118,9 @@ pub fn extract_with_primary_methods<R: BufRead>(
             }
             Some(primary::Operation::Read(read)) => {
                 primary.insert(id, read);
+            }
+            Some(primary::Operation::Boolean(method)) => {
+                boolean.insert(id, method);
             }
             Some(primary::Operation::Empty(method)) => {
                 empty.insert(id, method);
@@ -4142,6 +4147,7 @@ pub fn extract_with_primary_methods<R: BufRead>(
         members: state.found,
         primary,
         empty,
+        boolean,
     })
 }
 
