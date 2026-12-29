@@ -1,0 +1,91 @@
+//! Slot 4 contains the identity of the direct subobject, not its contents.
+//! The ABI bridge instantiates it with the normalized receiver plus offset.
+use super::{AnTTProjectInput, Result};
+use contracts_exec::scalar_projection::reference::{Address, Reference};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Spec {
+    pub target_id: String,
+    pub reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_unit: Option<String>,
+}
+
+pub(super) fn offset(binding: &Value) -> Result<u32> {
+    let spec: Spec = serde_json::from_value(binding["specification"].clone())?;
+    let backend = &binding["backend"];
+    let f: Reference = serde_json::from_value(backend["projection"].clone())?;
+    let a: Address = serde_json::from_value(backend["address"].clone())?;
+    let locations = backend["linked_image"]["locations"]
+        .as_array()
+        .ok_or("missing symbol")?;
+    let record = &backend["record"];
+    let span = record["dsize"].as_u64().ok_or("missing receiver size")?;
+    let align = record["record_align"]
+        .as_u64()
+        .ok_or("missing receiver alignment")?;
+    let body = json!(a.body(&f.symbol)?);
+    if f.name != spec.reference
+        || f.referent.is_empty()
+        || binding["name"]
+            .as_str()
+            .and_then(|s| s.rsplit_once("::"))
+            .map(|(r, _)| r)
+            != Some(f.receiver.as_str())
+        || !align.is_power_of_two()
+        || !a.align.is_power_of_two()
+        || a.align as u64 > align
+        || !(a.offset as usize).is_multiple_of(a.align)
+        || a.size == 0
+        || u64::from(a.offset)
+            .checked_add(a.size as u64)
+            .is_none_or(|end| end > span)
+        || span > record["size"].as_u64().ok_or("missing receiver extent")?
+        || backend["body"] != body
+        || locations.len() != 1
+        || locations[0]["symbol"] != f.symbol
+        || locations[0]["size"] != body["code"].as_str().ok_or("missing instructions")?.len() / 2
+    {
+        return Err("mismatched direct reference binding".into());
+    }
+    Ok(a.offset)
+}
+
+pub(super) fn project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+    let displacement = offset(if bridge { &input["binding"] } else { input })?;
+    let (module, name, code) = if bridge {
+        (
+            "reference_bridge",
+            "address",
+            format!(
+                "
+pub address : (args frame : ℕ → ℕ) →
+    let m = put (put frame 4 ((args 0 + {displacement}) % 18446744073709551616)) 0 0 in
+    run (finish 1 (cell (literal 4)) (literal 0)) args m ≡
+    run (finish 1 (add 18446744073709551616 (input 0) (literal {displacement})) (literal 0)) args m
+address args frame = refl
+"
+            ),
+        )
+    } else {
+        (
+            "reference_source",
+            "field",
+            "
+pub field : (args frame : ℕ → ℕ) →
+    let m = put frame 0 0 in
+    run (finish 1 (cell (literal 4)) (literal 0)) args m ≡
+    put (put (put m 0 1) 1 (m 4)) 3 0
+field args frame = refl
+"
+            .to_owned(),
+        )
+    };
+    let mut p = AnTTProjectInput::new(module);
+    p.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
+    p.show_theorem(format!("{module}.{name}"));
+    Ok(p)
+}

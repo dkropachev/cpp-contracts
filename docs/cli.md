@@ -621,6 +621,36 @@ For virtual functions this check covers entry to the named implementation.
 The caller still needs to establish which override runs. Adjustment thunks,
 devirtualized calls and copies inlined into callers require separate checks.
 
+#### Checking a reference to a direct field
+
+For a method such as `const info& selected() const { return second; }`,
+name the direct subobject and the translation unit that emits the method.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reference": "second",
+  "translation_unit": "src/view.cc"
+}
+```
+
+The pure definition must have no parameters, require `true`, ensure
+`result == self.second`, throw `false` and modify `nothing`. Here equality
+means the returned reference identifies the same subobject. The verifier
+does not invoke a user-defined equality operator. It checks the field
+declaration, its size and alignment, and the byte displacement within
+the receiver. It rejects conversions, reference members, temporaries and
+loads of the field value.
+
+The source theorem puts the field address in the return slot while
+preserving the modeled frame. The bridge relates it to the receiver
+address plus the layout displacement. LLVM must return the matching
+pointer. The complete x86-64 body must copy RDI to RAX at offset zero
+or compute the address with LEA, then return. Rattle checks the same
+addition on 64-bit words. The receiver and subobject must be live,
+aligned and contained in a non-wrapping address range. Callers remain
+responsible for dispatch and the lifetime of the returned reference.
+
 #### Checking an empty implementation
 
 For an in-class `void` method with no arguments and an empty body,

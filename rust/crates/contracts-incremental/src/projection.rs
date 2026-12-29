@@ -59,6 +59,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
                 | "constant-return-projection"
                 | "boolean-pair-projection"
                 | "empty-method-projection"
+                | "reference-projection"
         )
     ) {
         evidence.facts.insert(

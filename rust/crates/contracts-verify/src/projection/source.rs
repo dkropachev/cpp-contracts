@@ -653,3 +653,81 @@ pub(super) fn scalar(
         write,
     })
 }
+
+/// Bind a direct reference return without stripping conversions. A reference
+/// member, adjusted base, temporary or second receiver is a different operation.
+pub(super) fn reference(
+    name: &str,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::reference::Reference> {
+    let Definition {
+        record,
+        definition,
+        decl,
+        inline,
+    } = resolve(t, path, roots)?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let (ret, suffix) = t.bind.canonical_signature.split_once(" &()")?;
+    let cv = if t.bind.qualifiers.is_const {
+        "const "
+    } else {
+        ""
+    };
+    let referent = ret.strip_prefix(cv)?;
+    if t.status != contracts_schema::AnnotationStatus::Ready
+        || !crate::members::reference_contract(t, name, suffix)
+        || referent.is_empty()
+        || referent.contains(['*', '&', '[', ']', '(', ')'])
+        || referent.starts_with("const ")
+        || referent.contains("volatile")
+        || decl["storageClass"] == "static"
+        || decl["isImplicit"] == true
+        || decl["type"] != definition["type"]
+        || (!inline && decl["virtual"] == true)
+    {
+        return None;
+    }
+    let field = unique(
+        children(record)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == name),
+    )?;
+    let field_id = field["id"].as_str().filter(|s| !s.is_empty())?;
+    let spelling = field["type"]["qualType"].as_str()?;
+    let field_ty = ty(field)?;
+    let symbol = method_symbol(t, definition)?;
+    let member = only(only(read_body(definition)?, "ReturnStmt")?, "MemberExpr")?;
+    let this = only(member, "CXXThisExpr")?;
+    // A nested record name may be unqualified in the AST. Its fully
+    // qualified type must also match the exact direct layout row.
+    if (field_ty != referent && !referent.ends_with(&format!("::{field_ty}")))
+        || ty(definition)? != format!("{cv}{spelling} &(){suffix}")
+        || decl["mangledName"] != symbol
+        || field["isBitfield"] == true
+        || field["mutable"] == true
+        || children(field).iter().any(|n| {
+            matches!(
+                n["kind"].as_str(),
+                Some("NoUniqueAddressAttr" | "PackedAttr" | "AlignedAttr")
+            )
+        })
+        || member["valueCategory"] != "lvalue"
+        || member["name"] != name
+        || member["referencedMemberDecl"] != field_id
+        || member["isArrow"] != true
+        || ty(member)? != format!("{cv}{field_ty}")
+        || ty(this)? != format!("{cv}{receiver} *")
+    {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::reference::Reference {
+        symbol,
+        receiver: receiver.to_owned(),
+        name: name.to_owned(),
+        referent: referent.to_owned(),
+        spelling: spelling.to_owned(),
+        inline,
+    })
+}

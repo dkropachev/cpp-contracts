@@ -1044,6 +1044,17 @@ pub(crate) fn read_contract(t: &TargetBlock, field: &str, guard: Option<&str>) -
 }
 
 pub(crate) fn getter_contract(t: &TargetBlock, post: &str, guard: Option<&str>) -> bool {
+    let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
+        return false;
+    };
+    scalar(result) && pure_getter(t, post, guard, suffix)
+}
+
+pub(crate) fn reference_contract(t: &TargetBlock, field: &str, suffix: &str) -> bool {
+    ident(field) && pure_getter(t, &format!("result == self.{field}"), None, suffix)
+}
+
+fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
     let precondition = match (guard, t.antt_decls.as_slice()) {
         (None, []) => singleton(t.requires(), "true"),
         (Some(name), [decl]) => {
@@ -1056,9 +1067,6 @@ pub(crate) fn getter_contract(t: &TargetBlock, post: &str, guard: Option<&str>) 
         }
         _ => false,
     };
-    let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
-        return false;
-    };
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
     let signature_matches = matches!(
@@ -1068,8 +1076,7 @@ pub(crate) fn getter_contract(t: &TargetBlock, post: &str, guard: Option<&str>) 
             | (false, 4, " noexcept")
             | (true, 4, " const noexcept")
     );
-    scalar(result)
-        && signature_matches
+    signature_matches
         && !q.is_static
         && q.ref_qualifier == "none"
         && t.bind.ownership.as_deref() == Some("definition")
