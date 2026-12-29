@@ -2749,4 +2749,26 @@ int main(){return 0;}
         fs::write(&src, body.replace("&one;", &format!("{expr};"))).unwrap();
         build(root)(fail);
     }
+
+    fs::write(&src, body).unwrap();
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let debug = build_mode(root, true);
+    let proof = debug(ExitCode::Pass);
+    let backend = &proof["binding"]["backend"];
+    let loc = &backend["linked_image"]["locations"][0];
+    assert_eq!(loc["size"], 77);
+    assert_eq!(backend["address"]["offset"], 4);
+    assert_eq!(backend["receiver_guard"]["continuation"], 63);
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    let image = root.join("app");
+    let original = fs::read(&image).unwrap();
+    // Change the alignment mask, guard branch, handler, spill or ADD.
+    for byte in [30, 43, 59, 66, 70] {
+        let mut changed = original.clone();
+        changed[off + byte] ^= 1;
+        fs::write(&image, changed).unwrap();
+        debug(fail);
+    }
 }

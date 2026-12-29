@@ -74,7 +74,7 @@ fn layout_type<'a>(layout: &'a str, canonical: &str) -> Result<&'a str> {
     Ok(name)
 }
 
-fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
+pub(super) fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
     let ty = f.referent.as_str();
     let scalar = match ty {
         "bool" | "char" | "unsigned char" | "signed char" => Some(1),

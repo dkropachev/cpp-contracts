@@ -1104,6 +1104,15 @@ without reading the storage. The caller must supply live aligned
 storage and a receiver for which forming this address is valid. Any
 later read needs a separate proof of lifetime and active membership.
 
+The sanitized Debug rule covers an unpacked receiver aligned to four
+bytes with an initial integer of at most four bytes followed by union
+storage represented by a 32-bit integer or an array of these integers.
+It matches the typed LLVM field calculation, the complete receiver
+check, both spill slots, the handler relocation and the four-byte
+addition. The caller must provide a valid return address and 24 private
+writable stack bytes below it. Only a valid receiver takes the path that
+skips the sanitizer call.
+
 A const reference getter defined on a class inside a zero-argument
 function can use `"function_local": true` in the reference rule. The
 same symbol and file requirements as for local scalar getters apply.

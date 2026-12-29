@@ -1,7 +1,9 @@
 //! Debug non-static leaves with one Clang UBSan receiver check. Only a
 //! live, aligned receiver skips the external call. The invalid path is
 //! identified and bound, without assuming any behavior for its handler.
-use super::{bad, pointer, record_layout, target, unsigned, Body, Constant, Empty, Record, Result};
+use super::{
+    bad, pointer, record_layout, reference, target, unsigned, Body, Constant, Empty, Record, Result,
+};
 use crate::{
     linked::mapped_function,
     rust_m2::linkage::{inspect_elf64_envelope, parse_linked_with_owners},
@@ -19,9 +21,12 @@ use std::{collections::BTreeMap, path::Path};
 const HANDLER: &str = "__ubsan_handle_type_mismatch_v1";
 pub const PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to eight bytes. The System V return address is valid and the 40 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
 
+pub const STORAGE_PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to four bytes. The System V return address is valid and the 24 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Method {
+    Storage(reference::Reference),
     Boolean(Constant),
     Unsigned(unsigned::Literal),
     Pointer(pointer::Method),
@@ -29,8 +34,24 @@ pub enum Method {
 }
 
 impl Method {
+    fn alignment(&self) -> u8 {
+        if matches!(self, Self::Storage(_)) {
+            4
+        } else {
+            8
+        }
+    }
+
     fn definition(&self) -> Result<(&str, &str, bool)> {
         match self {
+            Self::Storage(f)
+                if f.anonymous_union.is_some()
+                    && !f.inline
+                    && f.local_file.is_none()
+                    && f.parameter.is_none() =>
+            {
+                Ok((&f.symbol, &f.receiver, false))
+            }
             Self::Unsigned(unsigned::Literal {
                 symbol,
                 entry: unsigned::Entry::Method(name),
@@ -68,12 +89,22 @@ impl Method {
     fn llvm(&self, layout: &str, record: &Record, ir: &str) -> Result<Option<(String, usize)>> {
         let (symbol, _, inline) = self.definition()?;
         let integer;
+        let mut operation = String::new();
+        let align = self.alignment();
+        let mask = align - 1;
         let (result, mut ret) = match self {
             Self::Boolean(f) => ("noundef zeroext i1", format!("i1 {}", f.value)),
             Self::Unsigned(f) => {
                 let (ext, width) = f.abi()?;
                 integer = format!("noundef {ext}{width}");
                 (integer.as_str(), format!("{width} {}", f.value))
+            }
+            Self::Storage(f) => {
+                let ty = storage_type(f, layout, ir)?;
+                operation = format!(
+                    "  %5 = getelementptr inbounds nuw {ty}, ptr %this1, i32 0, i32 1, !dbg !N\n"
+                );
+                ("noundef ptr", "ptr %5".into())
             }
             Self::Pointer(_) => ("noundef ptr", "ptr null".into()),
             Self::Empty(_) => ("void", "void".into()),
@@ -85,7 +116,7 @@ impl Method {
         };
         let comdat = if inline { " comdat" } else { "" };
         let mut params = format!(
-            "ptr noundef nonnull align 8 dereferenceable({}) %this",
+            "ptr noundef nonnull align {align} dereferenceable({}) %this",
             record.dsize
         );
         let mut allocas = String::new();
@@ -104,6 +135,8 @@ impl Method {
                 r.record_align, r.dsize, arg.name
             ));
             spill(&arg.name);
+            ""
+        } else if matches!(self, Self::Storage(_)) {
             ""
         } else {
             " unnamed_addr"
@@ -140,7 +173,7 @@ entry:
 {allocas}{stores}  %this1 = load ptr, ptr %this.addr, align 8
   %0 = icmp ne ptr %this1, null, !nosanitize !N
   %1 = ptrtoint ptr %this1 to i64, !nosanitize !N
-  %2 = and i64 %1, 7, !nosanitize !N
+  %2 = and i64 %1, {mask}, !nosanitize !N
   %3 = icmp eq i64 %2, 0, !nosanitize !N
   %4 = and i1 %0, %3, !nosanitize !N
   br i1 %4, label %cont, label %handler.type_mismatch, !prof !N, !nosanitize !N
@@ -150,7 +183,7 @@ handler.type_mismatch:                            ; preds = %entry
   br label %cont, !dbg !N, !nosanitize !N
 
 cont:                                             ; preds = %handler.type_mismatch, %entry
-  ret {ret}, !dbg !N"
+{operation}  ret {ret}, !dbg !N"
         );
         if Regex::new(r"([!#@])[0-9]+")
             .unwrap()
@@ -162,8 +195,8 @@ cont:                                             ; preds = %handler.type_mismat
         Ok(storage)
     }
 
-    // Both encodings save RBP, allocate the frame, store the receiver
-    // and copy it via RCX. SETNE checks for non-null. AND 7, SETE, AND,
+    // The encodings save RBP, allocate the frame, store the receiver
+    // and copy it via RCX. SETNE checks for non-null. AND (alignment - 1), SETE, AND,
     // TEST 1 and JNE +19 skip precisely the descriptor load and call.
     fn encoding(&self) -> Result<(Vec<u8>, usize)> {
         let extra = self.parameter().is_some();
@@ -176,9 +209,9 @@ cont:                                             ; preds = %handler.type_mismat
             bytes.extend([0x48, 0x89, 0x75, 0xf0]);
         }
         bytes.extend([0x48, 0x8b, 0x4d, 0xf8, 0x48, 0x89, 0x4d, saved]);
-        bytes.extend(
-            hex::decode("4883f9000f95c04883e1074883f9000f94c120c8a8017513").map_err(|_| bad())?,
-        );
+        bytes.extend(hex::decode("4883f9000f95c04883e1").map_err(|_| bad())?);
+        bytes.push(self.alignment() - 1);
+        bytes.extend(hex::decode("4883f9000f94c120c8a8017513").map_err(|_| bad())?);
         bytes.extend([0x48, 0x8b, 0x75, saved, 0x48, 0xbf]);
         let data = bytes.len();
         bytes.extend([0; 8]);
@@ -195,11 +228,75 @@ cont:                                             ; preds = %handler.type_mismat
                 bytes.extend([0; 8]);
             }
             Self::Pointer(_) => bytes.extend([0x31, 0xc0]),
+            // Reload the checked receiver from the second spill slot and
+            // add the independently checked byte displacement.
+            Self::Storage(_) => bytes.extend([0x48, 0x8b, 0x45, 0xf0, 0x48, 0x83, 0xc0, 4]),
             Self::Empty(_) => (),
         }
         bytes.extend([0x48, 0x83, 0xc4, stack, 0x5d, 0xc3]);
         Ok((bytes, data))
     }
+}
+
+// For this typed GEP the first field is an integer of at most four
+// bytes. The next is an unpacked union with four-byte alignment, so
+// System V places it at byte four. Recompute that alignment from LLVM
+// types independently of the two Clang layout lookups.
+fn storage_type(f: &reference::Reference, layout: &str, ir: &str) -> Result<String> {
+    let union = f.anonymous_union.as_ref().ok_or_else(bad)?;
+    let (storage, _) = super::record_layout_for(layout, union, None, true)?;
+    let class = format!("0 | class {}", f.receiver);
+    let tag = if layout.lines().any(|l| l.trim() == class) {
+        "class"
+    } else {
+        "struct"
+    };
+    let owner = format!(r#"%"{tag}.{}""#, f.receiver);
+    let fields = unpacked(ir, &owner)?;
+    let mut fields = fields.split(", ");
+    if !matches!(fields.next(), Some("i8" | "i16" | "i32")) || storage.record_align != 4 {
+        return Err(bad());
+    }
+    let mut name = fields.next().ok_or_else(bad)?;
+    if !name.starts_with("%union.") {
+        return Err(bad());
+    }
+    // Clang may represent the union by nested single-field records.
+    // Only accept an i32 or a fixed array of i32 at the leaf.
+    for _ in 0..8 {
+        let inner = unpacked(ir, name)?;
+        let words = if inner == "i32" {
+            1
+        } else if let Some(n) = inner
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(" x i32]"))
+        {
+            n.parse::<usize>().map_err(|_| bad())?
+        } else if inner.starts_with('%') && !inner.contains(',') {
+            name = inner;
+            continue;
+        } else {
+            return Err(bad());
+        };
+        return (words.checked_mul(4) == Some(storage.size))
+            .then_some(owner)
+            .ok_or_else(bad);
+    }
+    Err(bad())
+}
+
+fn unpacked<'a>(ir: &'a str, name: &str) -> Result<&'a str> {
+    let start = format!("{name} = type ");
+    let mut lines = ir.lines().filter_map(|l| l.strip_prefix(&start));
+    let fields = lines
+        .next()
+        .and_then(|s| s.strip_prefix("{ "))
+        .and_then(|s| s.strip_suffix(" }"))
+        .ok_or_else(bad)?;
+    if lines.next().is_some() {
+        return Err(bad());
+    }
+    Ok(fields)
 }
 
 // ASan wraps a short constant in a zero-padded COMDAT. Require the
@@ -317,7 +414,8 @@ pub fn validate(backend: &Value) -> Result<()> {
         || loc["symbol"] != body.symbol
         || loc["calls"] != json!(body.calls)
         || loc["size"] != body.code.len() / 2
-        || backend["record"]["record_align"] != 8
+        || backend["record"]["record_align"] != method.alignment()
+        || (matches!(method, Method::Storage(_)) && backend["address"]["offset"] != 4)
     {
         return Err(bad());
     }
@@ -328,7 +426,7 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     target(ir)?;
     let (symbol, receiver, inline) = method.definition()?;
     let (r, _) = record_layout(layout, receiver, None)?;
-    if r.record_align != 8 {
+    if r.record_align != usize::from(method.alignment()) {
         return Err(bad());
     }
     let storage = method.llvm(layout, &r, ir)?;
@@ -429,6 +527,13 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     let mut report = json!({"projection":method,"record":r,"body":body,"receiver_guard":guard,
         "object_sha256":obj.object_sha256,"layout_sha256":sha256_bytes(layout.as_bytes()),
         "llvm_sha256":sha256_bytes(ir.as_bytes()),"linked_image":{"sha256":elf.sha256,"locations":[loc]}});
+    if let Method::Storage(f) = &method {
+        let (_, addr) = reference::location(f, layout)?;
+        if addr.offset != 4 {
+            return Err(bad());
+        }
+        report["address"] = json!(addr);
+    }
     if matches!(method, Method::Pointer(_)) {
         report["returned_address"] = json!(literal.unwrap_or_default());
         report["literal"] = record;
@@ -440,6 +545,41 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_gep_requires_a_unique_aligned_union_after_the_integer() {
+        let field = reference::Reference {
+            symbol: "get".into(),
+            receiver: "demo::holder".into(),
+            name: "item".into(),
+            referent: "int".into(),
+            spelling: "int".into(),
+            inline: false,
+            anonymous_union: Some("demo::holder::(anonymous at main.cc:3:2)".into()),
+            parameter: None,
+            local_file: None,
+        };
+        let layout = "0 | union demo::holder::(anonymous at main.cc:3:2)
+  | [sizeof=16, dsize=16, align=4,";
+        let ir = r#"%"struct.demo::holder" = type { i16, %union.anon, i32 }
+%union.anon = type { %struct.wrap }
+%struct.wrap = type { [4 x i32] }"#;
+        assert_eq!(
+            storage_type(&field, layout, ir).unwrap(),
+            r#"%"struct.demo::holder""#
+        );
+        for changed in [
+            ir.replace("i16", "i64"),
+            ir.replace("[4 x i32]", "[2 x i64]"),
+            ir.replace("[4 x i32]", "[2 x i32]"),
+            ir.replace("[4 x i32]", "%union.anon"),
+            ir.replace("{ %struct.wrap }", "<{ %struct.wrap }>"),
+            ir.replace("%union.anon, i32", "i32, %union.anon"),
+            format!("{ir}\\n%union.anon = type {{ i32 }}"),
+        ] {
+            assert!(storage_type(&field, layout, &changed).is_err());
+        }
+    }
 
     #[test]
     fn sanitized_string_needs_unique_initializer_and_zero_padding() {

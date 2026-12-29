@@ -907,6 +907,7 @@ fn verify_in_plan(
                 | Selection::Empty(_)
                 | Selection::Pointer(_)
                 | Selection::Constant(_)
+                | Selection::Reference(_)
         )
     {
         return Err("unsupported Debug projection".into());
@@ -1101,9 +1102,13 @@ fn verify_in_plan(
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let field = source::reference(spec, first, &source, &roots)
                 .ok_or("unsupported direct reference or contract")?;
-            let backend = contracts_exec::scalar_projection::reference::check(
-                &field, layout, ir, &rebuilt, image,
-            )?;
+            let backend = if debug {
+                sanitized::check(sanitized::Method::Storage(field), layout, ir, &rebuilt, image)?
+            } else {
+                contracts_exec::scalar_projection::reference::check(
+                    &field, layout, ir, &rebuilt, image,
+                )?
+            };
             if spec.union_address {
                 (vec![backend], json!([
                     "Slot 4 holds the raw address of the named anonymous union member. Equality compares addresses. No stored value is read.",
@@ -1294,7 +1299,11 @@ fn verify_in_plan(
             premises
                 .as_array_mut()
                 .ok_or("missing receiver premises")?
-                .push(json!(sanitized::PREMISE));
+                .push(json!(if matches!(selection, Selection::Reference(_)) {
+                    sanitized::STORAGE_PREMISE
+                } else {
+                    sanitized::PREMISE
+                }));
         }
         if debug && matches!(selection, Selection::Arguments(_)) {
             premises
