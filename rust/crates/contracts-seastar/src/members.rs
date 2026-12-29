@@ -1,5 +1,5 @@
-//! Batched include probe. It checks only the equations extracted from this
-//! context. Whole-target coverage needs every relevant instantiation.
+//! Batched include probe for member equations and pure virtual declarations.
+//! Whole-target coverage needs every relevant instantiation and dispatch target.
 use crate::SeastarError;
 use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::llvm_ir::extract::{
@@ -61,7 +61,7 @@ pub fn verify(
                 && t.effective_profiles.iter().any(|p| p == profile)
                 && !known.contains(&t.bind.id)
                 && t.bind.owner.file == sc.source_relpath
-                && candidate(t)
+                && (candidate(t) || t.bind.ownership.as_deref() == Some("declaration"))
             {
                 if t.qualified_name.contains("::~") {
                     // Exclude out-of-line and defaulted declarations from
@@ -195,8 +195,20 @@ pub fn verify(
             targets.len()
         )));
     }
+    let mut declarations = Vec::new();
+    for (id, method) in &found.dispatch {
+        let (t, sc) = targets[id];
+        let sha = deps.get(&sc.source_relpath)
+            .ok_or_else(|| fail("dispatch header missing from probe dependencies"))?;
+        declarations.push(json!({
+            "target_id": id, "name": t.qualified_name, "owner": t.bind.owner,
+            "header_sha256": sha, "sidecar_sha256": sc.sha256, "contract_sha256": t.block_sha256,
+            "declaration": method, "scope":"pure-virtual-declaration",
+            "requires_dispatch_proof": true, "executable_outcome":"unproved"
+        }));
+    }
     let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"probe_inputs":probe_inputs,
-        "candidates":targets.len(),"targets":proofs,"premises":premises});
+        "candidates":targets.len(),"targets":proofs,"pure_virtual_declarations":declarations,"premises":premises});
     project.add_file(
         "src/Lib.antt",
         contracts_verify::members::source_text(&evidence, &code)?,
@@ -249,6 +261,29 @@ pub fn verify(
             sidecar_sha256: sc.sha256.clone(),
             block_sha256: t.block_sha256.clone(),
             facts,
+        });
+    }
+    for id in found.dispatch.keys() {
+        let (t,sc) = targets[id];
+        let source_sha = &deps[&sc.source_relpath];
+        if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != *source_sha
+            || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
+        {
+            return Err(fail("dispatch source or sidecar changed"));
+        }
+        let fact = Fact {
+            receipt_sha256: receipt_sha256.clone(),
+            claims: BTreeSet::from([format!("clang.pure_virtual.{id}")]),
+            premises: BTreeSet::from([
+                "The pinned Clang header probe represents this declaration in the selected profile.".into(),
+                "Every dispatch target, override and separately defined body requires its own verification.".into()
+            ]),
+        };
+        entries.push(Evidence {
+            profile_id: profile.into(), target_id: id.clone(), qualified_name: t.qualified_name.clone(),
+            source_file: sc.source_relpath.clone(), source_sha256: source_sha.clone(),
+            sidecar_sha256: sc.sha256.clone(), block_sha256: t.block_sha256.clone(),
+            facts: BTreeMap::from([(Kind::Declaration, fact)]),
         });
     }
     Ok(report)
