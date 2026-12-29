@@ -65,3 +65,24 @@ impl Binding<'_> {
         })
     }
 }
+
+#[cfg(test)]
+pub(crate) fn check_entries(entries: &[Evidence], evidence: &Value, others: usize) {
+    let slots = evidence["pure_virtual_declarations"].as_array().unwrap();
+    assert!(!slots.is_empty());
+    assert_eq!(entries.len(), others + slots.len());
+    let mut seen = BTreeSet::new();
+    for slot in slots {
+        let id = slot["target_id"].as_str().unwrap();
+        assert!(seen.insert(id));
+        assert_eq!(slot["requires_dispatch_proof"], true);
+        assert_eq!(slot["executable_outcome"], "unproved");
+        let mut matching = entries.iter().filter(|entry| entry.target_id == id);
+        let entry = matching.next().unwrap();
+        assert!(matching.next().is_none());
+        assert_eq!(entry.facts.len(), 1);
+        assert!(entry.facts[&Kind::Declaration]
+            .claims
+            .contains(&format!("clang.pure_virtual.{id}")));
+    }
+}

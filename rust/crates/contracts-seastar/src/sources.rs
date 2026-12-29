@@ -725,7 +725,7 @@ mod tests {
             assert_eq!(deleted.iter().filter(|t| t["owner"]["file"] == "src/core/prometheus.cc").count(), 7);
         }
         assert!(mem_n >= 1, "expected >=1 .cc member equations, got {mem_n}");
-        assert_eq!(entries.len(), del_n + mem_n);
+        crate::dispatch::check_entries(&entries, &report["evidence"], del_n + mem_n);
         let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
         // Negative control: altering a saved probe input digest must fail replay.

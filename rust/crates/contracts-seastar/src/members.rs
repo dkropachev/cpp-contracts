@@ -364,13 +364,14 @@ fn real_member_batch() {
     .unwrap();
     let mut entries = Vec::new();
     let r = verify(&root, &sidecars, "c++23-dev", &mut entries, None).unwrap();
+    let proofs = r["evidence"]["targets"].as_array().unwrap();
     eprintln!(
         "{} candidates, {} member equations",
         r["evidence"]["candidates"],
-        entries.len()
+        proofs.len()
     );
-    let proofs = r["evidence"]["targets"].as_array().unwrap();
-    assert!(entries.len() >= 50, "expected >=50 member equations, got {}", entries.len());
+    assert!(proofs.len() >= 50, "expected >=50 member equations, got {}", proofs.len());
+    crate::dispatch::check_entries(&entries, &r["evidence"], proofs.len());
     for name in [
         "seastar::internal::shard_aware_token_bucket::consumer::is_active",
         "seastar::http::client::connections_nr",
