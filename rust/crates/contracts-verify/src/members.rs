@@ -170,6 +170,45 @@ fn split_params_and_suffix(rest: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn move_transfer_clauses(clause: &str) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    let parts: Vec<&str> = clause.split(" && ").map(str::trim).collect();
+    if parts.is_empty() || !parts.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut param_name: Option<String> = None;
+    let mut out = std::collections::BTreeMap::new();
+    for pair in parts.chunks_exact(2) {
+        let (copy_lhs, copy_rhs) = pair[0].split_once(" == ")?;
+        let field = copy_lhs.trim().strip_prefix("self.")?;
+        if !ident(field) {
+            return None;
+        }
+        let old_inner = copy_rhs.trim().strip_prefix("old(")?.strip_suffix(')')?;
+        let (p1, f1) = old_inner.split_once('.')?;
+        if !ident(p1) || p1 == "self" || p1 == "result" || f1 != field {
+            return None;
+        }
+        let (reset_lhs, reset_rhs) = pair[1].split_once(" == ")?;
+        let (p2, f2) = reset_lhs.trim().split_once('.')?;
+        if p2 != p1 || f2 != field {
+            return None;
+        }
+        let rhs = reset_rhs.trim();
+        if !(matches!(rhs, "nullptr" | "0" | "true" | "false") || uint_lit(rhs)) {
+            return None;
+        }
+        match &param_name {
+            None => param_name = Some(p1.to_owned()),
+            Some(prev) if prev != p1 => return None,
+            _ => {}
+        }
+        if out.insert(field.to_owned(), rhs.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some((param_name?, out))
+}
+
 fn split_top_level_params(list: &str) -> Option<Vec<&str>> {
     if list.is_empty() {
         return Some(Vec::new());
@@ -218,12 +257,20 @@ pub fn candidate(t: &TargetBlock) -> bool {
             return c.text == "resources_released(self)";
         }
         if constructor {
-            let args = t
+            let Some((list, _)) = t
                 .bind
                 .canonical_signature
                 .strip_prefix("void (")
-                .and_then(split_params_and_suffix);
-            return args.is_some() && initial_values(&c.text).is_some();
+                .and_then(split_params_and_suffix)
+            else {
+                return false;
+            };
+            if initial_values(&c.text).is_some() {
+                return true;
+            }
+            return split_top_level_params(list)
+                .is_some_and(|ps| ps.len() == 1 && ps[0].ends_with(" &&"))
+                && move_transfer_clauses(&c.text).is_some();
         }
         let inert_params = |list: &str| {
             split_top_level_params(list).is_some_and(|params| {
@@ -1083,6 +1130,50 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             )
         }
         Member::Constructor { parameters, fields } => write_sequence(parameters, fields, clause)?,
+        Member::MoveConstructor { param, transfers } => {
+            let (want_param, expected) = move_transfer_clauses(clause)?;
+            if want_param != *param || expected.is_empty() || transfers.is_empty() {
+                return None;
+            }
+            let mut body = "skip".to_owned();
+            let mut result = "m".to_owned();
+            let mut names = Vec::new();
+            let mut matched = 0usize;
+            for (index, (field, reset)) in transfers.iter().enumerate() {
+                let s_self = 4 * (2 * index + 1);
+                let s_src = 4 * (2 * index + 2);
+                let (expr, term, valid_rhs): (String, String, Vec<String>) = match reset {
+                    Initial::Zero => (
+                        "literal 0".into(),
+                        "0".into(),
+                        vec!["0".into(), "nullptr".into()],
+                    ),
+                    Initial::Bool(b) => {
+                        let n = if *b { "1" } else { "0" };
+                        (format!("literal {n}"), n.into(), vec![b.to_string()])
+                    }
+                    Initial::Literal(v) => {
+                        (format!("literal {v}"), v.to_string(), vec![v.to_string()])
+                    }
+                    _ => return None,
+                };
+                if let Some(want_rhs) = expected.get(field.as_str()) {
+                    if !valid_rhs.iter().any(|r| r == want_rhs) {
+                        return None;
+                    }
+                    matched += 1;
+                }
+                names.push(field.clone());
+                body = format!(
+                    "sequence ({body}) (sequence (write (literal {s_self}) (cell (literal {s_src}))) (write (literal {s_src}) ({expr})))"
+                );
+                result = format!("put (put ({result}) {s_self} (m {s_src})) {s_src} {term}");
+            }
+            if matched != expected.len() {
+                return None;
+            }
+            (body, result, names)
+        }
         Member::Setter {
             parameters,
             assignments,
@@ -2318,6 +2409,54 @@ void* c3(void* self, const void* o) noexcept;
     assert!(equation_for_target(&parsed_pr433.target_blocks[1], &deref_m, "result == *self._dp").is_none());
     assert!(!pure_source_contract(&parsed_pr433.target_blocks[0], &deref_m, &deref_res));
 
+    // PR #474: MoveConstructor transfers scalar/pointer fields and resets source.
+    let sc_pr474 = r#"
+//@ target demo::del::del(demo::del &&) noexcept
+//@ bind {"canonical_signature": "void (demo::del &&) noexcept", "id": "clang:pr474_del", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._impl == old(x._impl) && x._impl == nullptr
+//@ throws false
+//@ modifies self
+//@ modifies x
+void c1(void* self, void* x) noexcept;
+
+//@ target demo::tbuf::tbuf(demo::tbuf<T> &&) noexcept
+//@ bind {"canonical_signature": "void (demo::tbuf<T> &&) noexcept", "id": "clang:pr474_tbuf", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0
+//@ throws false
+//@ modifies self
+//@ modifies x
+void c2(void* self, void* x) noexcept;
+"#;
+    let parsed_pr474 =
+        contracts_sidecar::parse_sidecar_str("include/a.hh.contracts.hpp", sc_pr474, Some("include/a.hh"))
+            .unwrap();
+    let mv1 = Member::MoveConstructor {
+        param: "x".into(),
+        transfers: std::collections::BTreeMap::from([("_impl".into(), Initial::Zero)]),
+    };
+    let mv2 = Member::MoveConstructor {
+        param: "x".into(),
+        transfers: std::collections::BTreeMap::from([
+            ("_buffer".into(), Initial::Zero),
+            ("_size".into(), Initial::Zero),
+        ]),
+    };
+    assert!(candidate(&parsed_pr474.target_blocks[0]));
+    assert!(candidate(&parsed_pr474.target_blocks[1]));
+    let mv1_res = equation(&mv1, "self._impl == old(x._impl) && x._impl == nullptr").unwrap();
+    assert!(equation(&mv1, "self._impl == old(y._impl) && y._impl == nullptr").is_none());
+    assert!(equation(&mv1, "self._impl == old(x._impl) && x._impl == true").is_none());
+    let mv2_res = equation(
+        &mv2,
+        "self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0",
+    )
+    .unwrap();
+    assert!(!pure_source_contract(&parsed_pr474.target_blocks[0], &mv1, &mv1_res));
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -2356,6 +2495,8 @@ void* c3(void* self, const void* o) noexcept;
             &enum_res,
             &empty_dtor_res,
             &deref_res,
+            &mv1_res,
+            &mv2_res,
         ]
         .into_iter()
         .enumerate()
@@ -2370,6 +2511,6 @@ void* c3(void* self, const void* o) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 34);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 36);
     }
 }

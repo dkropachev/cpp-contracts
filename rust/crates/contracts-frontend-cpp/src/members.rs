@@ -3,6 +3,7 @@
 //! definitions.
 mod constructor;
 mod dispatch;
+mod move_ctor;
 mod primary;
 pub use constructor::CompleteConstructor;
 pub use dispatch::PureVirtual;
@@ -143,6 +144,10 @@ pub enum Member {
     Constructor {
         parameters: Vec<String>,
         fields: BTreeMap<String, Initial>,
+    },
+    MoveConstructor {
+        param: String,
+        transfers: BTreeMap<String, Initial>,
     },
     Setter {
         parameters: Vec<String>,
@@ -1219,12 +1224,17 @@ fn parse_addr_of_ref_initial(
 
 #[cfg(test)]
 fn constructor(nodes: &[Value]) -> Option<Member> {
-    constructor_with_enums(nodes, &BTreeMap::new())
+    constructor_with_enums(nodes, "", false, &BTreeMap::new())
 }
 
-fn constructor_with_enums(nodes: &[Value], enums: &BTreeMap<String, u128>) -> Option<Member> {
+fn constructor_with_enums(
+    nodes: &[Value],
+    record: &str,
+    templated: bool,
+    enums: &BTreeMap<String, u128>,
+) -> Option<Member> {
     let (body, initializers) = nodes.split_last()?;
-    if body["kind"] != "CompoundStmt" || !children(body).is_empty() {
+    if body["kind"] != "CompoundStmt" {
         return None;
     }
     let mut parameters = Vec::new();
@@ -1293,6 +1303,38 @@ fn constructor_with_enums(nodes: &[Value], enums: &BTreeMap<String, u128>) -> Op
                 }
             }
             _ => return None,
+        }
+    }
+    if !children(body).is_empty() {
+        if record.is_empty() {
+            return None;
+        }
+        for stmt in children(body) {
+            let cur = strip_noop(stmt);
+            if cur["kind"] != "BinaryOperator" || cur["opcode"] != "=" {
+                return None;
+            }
+            let [lhs, rhs] = children(cur) else {
+                return None;
+            };
+            let lhs = strip_noop(lhs);
+            let raw_ty = ty(lhs)?;
+            if raw_ty.contains("volatile") || !value_type(raw_ty) {
+                return None;
+            }
+            if !has_this(lhs) || !receiver_matches_mode(lhs, record, templated) {
+                return None;
+            }
+            let fname = member_path(lhs)?;
+            if !seen_fields.insert(fname.clone()) {
+                return None;
+            }
+            let initial = parse_initial_with_enums(rhs, raw_ty, &ids, enums).or_else(|| {
+                (!scalar(raw_ty))
+                    .then(|| parse_addr_of_ref_initial(rhs, raw_ty, &ref_ids))
+                    .flatten()
+            })?;
+            fields.insert(fname, initial);
         }
     }
     (!fields.is_empty()).then_some(Member::Constructor { parameters, fields })
@@ -3792,7 +3834,14 @@ fn lower_with_assignments(
                 return None;
             }
             let executable = strip_comments(children(node));
-            constructor_with_enums(&executable, enums)
+            let record = block
+                .qualified_name
+                .rsplit_once("::")
+                .map(|(r, _)| r)
+                .unwrap_or("");
+            let templated = !block.bind.template_context.is_empty();
+            move_ctor::extract(&executable)
+                .or_else(|| constructor_with_enums(&executable, record, templated, enums))
         }
         "CXXDestructorDecl" => {
             if block.bind.qualifiers.is_static {
@@ -8549,6 +8598,192 @@ unsigned long v9(const void* self) noexcept;
             for id in ["clang:p439_qb", "clang:p439_qe", "clang:p439_tp"] {
                 assert!(!ext10.contains_key(id), "unexpected {id} in {ext10:?}");
             }
+
+            // Real Clang E2E test for PR #474: MoveConstructor ownership transfers
+            // (concrete, templated multi-field with sibling move, bool cancel) and
+            // constructor-body field initialization, plus negative controls.
+            let src11 = dir.path().join("pr474_e2e.cc");
+            let code11 = r#"namespace pr474 {
+struct impl { int x; };
+struct del {
+    impl* _impl;
+    del(del&& x) noexcept : _impl(x._impl) { x._impl = nullptr; }
+};
+
+template <typename T>
+struct tbuf {
+    T* _buffer;
+    unsigned long _size;
+    del _deleter;
+    tbuf(tbuf&& x) noexcept : _buffer(x._buffer), _size(x._size), _deleter(static_cast<del&&>(x._deleter)) {
+        x._buffer = nullptr;
+        x._size = 0;
+    }
+};
+
+template <typename F>
+struct defer_act {
+    F _func;
+    bool _cancelled;
+    defer_act(defer_act&& o) noexcept : _func(static_cast<F&&>(o._func)), _cancelled(o._cancelled) {
+        o._cancelled = true;
+    }
+};
+
+struct bad_mv {
+    int* _a;
+    int* _b;
+    bad_mv(bad_mv&& x) noexcept : _a(x._a), _b(nullptr) { x._b = nullptr; }
+};
+
+struct gdatum {
+    unsigned char* data;
+    unsigned size;
+    gdatum() { data = nullptr; size = 0; }
+};
+
+inline void inst11(tbuf<char>&& tb, defer_act<int>&& da) {
+    tbuf<char> t2(static_cast<tbuf<char>&&>(tb));
+    defer_act<int> d2(static_cast<defer_act<int>&&>(da));
+    (void)t2;
+    (void)d2;
+}
+}
+"#;
+            std::fs::write(&src11, code11).unwrap();
+            let out11 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr474::",
+                ])
+                .arg(&src11)
+                .output()
+                .unwrap();
+            assert!(
+                out11.status.success(),
+                "clang failed: {}",
+                String::from_utf8_lossy(&out11.stderr)
+            );
+            let json11 = String::from_utf8(out11.stdout).unwrap();
+            let locate11 = |needle: &str| {
+                let off = code11.find(needle).unwrap();
+                let before = &code11[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, col, off)
+            };
+            let (l_del, c_del, o_del) = locate11("del(del&& x)");
+            let (l_tb, c_tb, o_tb) = locate11("tbuf(tbuf&& x)");
+            let (l_da, c_da, o_da) = locate11("defer_act(defer_act&& o)");
+            let (l_bad, c_bad, o_bad) = locate11("bad_mv(bad_mv&& x)");
+            let (l_gd, c_gd, o_gd) = locate11("gdatum() {");
+            let tc_tb = r#"[{"constraints":[],"display_name":"tbuf<T>","kind":"ClassTemplate","name":"tbuf","usr":"c:@N@pr474@ST>1#T@tbuf"}]"#;
+            let tc_da = r#"[{"constraints":[],"display_name":"defer_act<F>","kind":"ClassTemplate","name":"defer_act","usr":"c:@N@pr474@ST>1#T@defer_act"}]"#;
+            let sc11 = format!(
+                r#"// Adjacent source contract declarations.
+#pragma once
+//@ target pr474::del::del(pr474::del &&) noexcept
+//@ bind {{"canonical_signature":"void (pr474::del &&) noexcept","id":"clang:p474_del","owner":{{"column":{c_del},"file":"pr474_e2e.cc","line":{l_del},"offset":{o_del}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._impl == old(x._impl) && x._impl == nullptr
+//@ throws false
+//@ modifies self
+//@ modifies x
+void w1(void* self, void* x) noexcept;
+
+//@ target pr474::tbuf::tbuf<T>(pr474::tbuf<T> &&) noexcept
+//@ bind {{"canonical_signature":"void (pr474::tbuf<T> &&) noexcept","id":"clang:p474_tb","owner":{{"column":{c_tb},"file":"pr474_e2e.cc","line":{l_tb},"offset":{o_tb}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_tb},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0
+//@ throws false
+//@ modifies self
+//@ modifies x
+void w2(void* self, void* x) noexcept;
+
+//@ target pr474::defer_act::defer_act<F>(pr474::defer_act<F> &&) noexcept
+//@ bind {{"canonical_signature":"void (pr474::defer_act<F> &&) noexcept","id":"clang:p474_da","owner":{{"column":{c_da},"file":"pr474_e2e.cc","line":{l_da},"offset":{o_da}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_da},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._cancelled == old(o._cancelled) && o._cancelled == true
+//@ throws false
+//@ modifies self
+//@ modifies o
+void w3(void* self, void* o) noexcept;
+
+//@ target pr474::bad_mv::bad_mv(pr474::bad_mv &&) noexcept
+//@ bind {{"canonical_signature":"void (pr474::bad_mv &&) noexcept","id":"clang:p474_bad","owner":{{"column":{c_bad},"file":"pr474_e2e.cc","line":{l_bad},"offset":{o_bad}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._b == old(x._b) && x._b == nullptr
+//@ throws false
+//@ modifies self
+//@ modifies x
+void w4(void* self, void* x) noexcept;
+
+//@ target pr474::gdatum::gdatum()
+//@ bind {{"canonical_signature":"void ()","id":"clang:p474_gd","owner":{{"column":{c_gd},"file":"pr474_e2e.cc","line":{l_gd},"offset":{o_gd}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self.data == nullptr && self.size == 0
+//@ throws false
+//@ modifies self
+void w5(void* self);
+"#
+            );
+            let parsed11 = contracts_sidecar::parse_sidecar_str(
+                "pr474_e2e.cc.contracts.hpp",
+                &sc11,
+                Some("pr474_e2e.cc"),
+            )
+            .unwrap();
+            let refs11: Vec<&TargetBlock> = parsed11.target_blocks.iter().collect();
+            let ext11 = extract_from_reader(
+                dir.path(),
+                std::io::Cursor::new(json11.as_bytes()),
+                &refs11,
+            )
+            .unwrap();
+            assert_eq!(
+                ext11.get("clang:p474_del"),
+                Some(&Member::MoveConstructor {
+                    param: "x".into(),
+                    transfers: BTreeMap::from([("_impl".into(), Initial::Zero)]),
+                })
+            );
+            assert_eq!(
+                ext11.get("clang:p474_tb"),
+                Some(&Member::MoveConstructor {
+                    param: "x".into(),
+                    transfers: BTreeMap::from([
+                        ("_buffer".into(), Initial::Zero),
+                        ("_size".into(), Initial::Zero),
+                    ]),
+                })
+            );
+            assert_eq!(
+                ext11.get("clang:p474_da"),
+                Some(&Member::MoveConstructor {
+                    param: "o".into(),
+                    transfers: BTreeMap::from([("_cancelled".into(), Initial::Bool(true))]),
+                })
+            );
+            assert!(!ext11.contains_key("clang:p474_bad"));
+            assert_eq!(
+                ext11.get("clang:p474_gd"),
+                Some(&Member::Constructor {
+                    parameters: vec![],
+                    fields: BTreeMap::from([
+                        ("data".into(), Initial::Zero),
+                        ("size".into(), Initial::Zero),
+                    ]),
+                })
+            );
         }
     }
 }
