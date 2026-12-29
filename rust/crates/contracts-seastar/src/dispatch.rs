@@ -115,7 +115,20 @@ pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
         .as_array()
         .ok_or_else(|| fail("missing declarations"))?
     {
-        if let Some(binding) = row["declaration"].get("canonicalization") {
+        let declaration = &row["declaration"];
+        if let Some(context) = declaration.get("primary") {
+            if context["kind"] != "ClassTemplate"
+                || context["name"].as_str().is_none_or(|s| s.is_empty())
+                || context["usr"].as_str().is_none_or(|s| s.is_empty())
+                || declaration.get("symbol").is_some()
+                || declaration.get("canonicalization").is_none()
+            {
+                return Err(fail("invalid primary dispatch declaration"));
+            }
+        } else if declaration["symbol"].as_str().is_none_or(|s| s.is_empty()) {
+            return Err(fail("missing dispatch symbol"));
+        }
+        if let Some(binding) = declaration.get("canonicalization") {
             if !valid_binding(binding) {
                 return Err(fail("missing canonical type evidence"));
             }
@@ -295,4 +308,22 @@ fn replay_rejects_wrong_pointer_and_missing_nonnull_condition() {
             "{err}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn primary_dispatch_requires_a_cursor_without_a_concrete_symbol() {
+    let mut declaration = json!({"primary":{"kind":"ClassTemplate","name":"iface","usr":"class"}});
+    let check = |d: &Value| {
+        let result = replay(&json!({"pure_virtual_declarations":[{"declaration":d}]}));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("invalid primary dispatch declaration"));
+    };
+    check(&declaration);
+    declaration["canonicalization"] =
+        json!({"usr":"method","spelling":"void ()","libclang_sha256":DIGEST});
+    declaration["symbol"] = json!("concrete");
+    check(&declaration);
 }

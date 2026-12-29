@@ -1,7 +1,7 @@
 //! A pure virtual declaration establishes a dispatch obligation. A qualified
 //! call can still reach a separate definition of the same method.
 use super::{children, primary::Parent, TargetBlock, Value};
-use crate::libclang::ExtractedFunction;
+use crate::libclang::{ContextEntry, ExtractedFunction};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -12,7 +12,10 @@ pub struct PureVirtual {
     signature: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     canonicalization: Option<Canonicalization>,
-    symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary: Option<ContextEntry>,
     owner_file: String,
     line: usize,
     column: u64,
@@ -28,22 +31,68 @@ pub(super) struct Canonicalization {
 
 pub(super) struct Candidate {
     spelling: String,
+    ref_qualifier: String,
+    needs_cursor: bool,
     declaration: PureVirtual,
+}
+
+// Match only the nested name. The compiler type and location select the
+// overload. An ABI tag is a length-prefixed identifier after the method.
+fn nested_symbol(symbol: &str, name: &str, cv: bool, qualifier: &str) -> Option<bool> {
+    let mut prefix = String::from(if cv { "_ZNK" } else { "_ZN" });
+    prefix.push_str(match qualifier {
+        "none" => "",
+        "&" => "R",
+        "&&" => "O",
+        _ => return None,
+    });
+    for part in name.split("::") {
+        if part == "operator()" {
+            prefix.push_str("cl");
+        } else {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            prefix.push_str(&part.len().to_string());
+            prefix.push_str(part);
+        }
+    }
+    let mut rest = symbol.strip_prefix(&prefix)?;
+    let tagged = rest.starts_with('B');
+    while let Some(tag) = rest.strip_prefix('B') {
+        let pos = tag.find(|c: char| !c.is_ascii_digit())?;
+        let len = tag[..pos].parse::<usize>().ok()?;
+        let (text, tail) = tag[pos..].split_at_checked(len)?;
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        rest = tail;
+    }
+    (!rest.strip_prefix('E')?.is_empty()).then_some(tagged)
 }
 
 impl Candidate {
     pub(super) fn check(parent: Parent<'_>, block: &TargetBlock, node: &Value) -> Option<Self> {
-        let Parent::Record(record) = parent else {
-            return None;
-        };
         let (receiver, method) = block.qualified_name.rsplit_once("::")?;
+        let (record, primary) = match (parent, block.bind.template_context.as_slice()) {
+            (Parent::Record(record), []) => (record, None),
+            (Parent::Primary(record), [context]) if context["name"] == record["name"] => {
+                (record, Some(context))
+            }
+            (Parent::Nested(outer, record), [context])
+                if context["name"] == outer
+                    && receiver.rsplit_once("::")?.0.rsplit("::").next()? == outer =>
+            {
+                (record, Some(context))
+            }
+            _ => return None,
+        };
         let q = &block.bind.qualifiers;
+        let owner = &block.bind.owner;
         let signature = &block.bind.canonical_signature;
         if block.bind.ownership.as_deref() != Some("declaration")
-            || !block.bind.template_context.is_empty()
             || !block.bind.template_parameters.is_empty()
             || q.is_static
-            || q.ref_qualifier != "none"
             || record["definitionData"]["isAbstract"] != true
             || record["name"] != receiver.rsplit("::").next()?
             || node["kind"] != "CXXMethodDecl"
@@ -64,40 +113,59 @@ impl Candidate {
         {
             return None;
         }
-        let suffix = match (q.is_const, q.exception_specification) {
-            (false, 0) => ")",
-            (true, 0) => ") const",
-            (false, 4) => ") noexcept",
-            (true, 4) => ") const noexcept",
+        let cv = if q.is_const { " const" } else { "" };
+        let qualifier = match q.ref_qualifier.as_str() {
+            "none" => "",
+            "&" => " &",
+            "&&" => " &&",
             _ => return None,
         };
-        if !signature.ends_with(suffix) {
+        let exception = match q.exception_specification {
+            0 => "",
+            4 => " noexcept",
+            _ => return None,
+        };
+        let suffix = format!("){cv}{qualifier}{exception}");
+        let spelling = node["type"]["qualType"].as_str()?;
+        if !signature.ends_with(&suffix) || !spelling.ends_with(&suffix) {
             return None;
         }
-        // Restrict this rule to ordinary nested Itanium names. The
-        // location and exact function type above distinguish overloads.
-        let mut prefix = String::from(if q.is_const { "_ZNK" } else { "_ZN" });
-        for part in block.qualified_name.split("::") {
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        let symbol = node["mangledName"].as_str();
+        let (primary, needs_cursor) = if let Some(context) = primary {
+            if symbol.is_some()
+                || context["kind"] != "ClassTemplate"
+                || context["usr"].as_str()?.is_empty()
+            {
                 return None;
             }
-            prefix.push_str(&part.len().to_string());
-            prefix.push_str(part);
-        }
-        prefix.push('E');
-        let symbol = node["mangledName"].as_str()?;
-        if symbol.strip_prefix(&prefix)?.is_empty() {
-            return None;
-        }
-        let owner = &block.bind.owner;
+            let entry = ContextEntry {
+                name: context["name"].as_str()?.to_owned(),
+                kind: "ClassTemplate".into(),
+                usr: context["usr"].as_str()?.to_owned(),
+                constraints: serde_json::from_value(context["constraints"].clone()).ok()?,
+                anonymous_anchor: None,
+                spelling_anchor: None,
+            };
+            (Some(entry), true)
+        } else {
+            let tagged =
+                nested_symbol(symbol?, &block.qualified_name, q.is_const, &q.ref_qualifier)?;
+            (
+                None,
+                tagged || method == "operator()" || !qualifier.is_empty(),
+            )
+        };
         Some(Self {
-            spelling: node["type"]["qualType"].as_str()?.to_owned(),
+            spelling: spelling.to_owned(),
+            ref_qualifier: q.ref_qualifier.clone(),
+            needs_cursor,
             declaration: PureVirtual {
                 canonicalization: None,
                 receiver: receiver.into(),
                 method: method.into(),
                 signature: signature.clone(),
-                symbol: symbol.into(),
+                symbol: symbol.map(str::to_owned),
+                primary,
                 owner_file: owner.file.clone(),
                 line: owner.line,
                 column: owner.column?,
@@ -107,7 +175,7 @@ impl Candidate {
     }
 
     pub(super) fn split(self) -> Result<PureVirtual, Box<Self>> {
-        if self.spelling == self.declaration.signature {
+        if !self.needs_cursor && self.spelling == self.declaration.signature {
             Ok(self.declaration)
         } else {
             Err(Box::new(self))
@@ -119,10 +187,11 @@ impl Candidate {
         if !function.qualifiers.is_pure_virtual
             || !function.qualifiers.is_virtual
             || function.qualifiers.is_static
-            || function.qualifiers.ref_qualifier != "none"
+            || function.qualifiers.ref_qualifier != self.ref_qualifier
             || function.classification != "declaration-only"
             || function.ownership != "declaration"
-            || !function.template_context.is_empty()
+            || function.template_context != d.primary.as_slice()
+            || !function.template_args.is_empty()
             || !function.template_parameters.is_empty()
             || function.usr.is_empty()
             || function.signature != self.spelling
@@ -227,5 +296,22 @@ impl super::MemberBatch {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_names_check_call_operators_qualifiers_and_tag_lengths() {
+    let accepts = |s| nested_symbol(s, "demo::iface::operator()", false, "&&");
+    assert_eq!(accepts("_ZNO4demo5ifaceclEi"), Some(false));
+    assert_eq!(accepts("_ZNO4demo5ifaceclB5cxx11Ei"), Some(true));
+    for name in [
+        "_ZNR4demo5ifaceclEi",
+        "_ZNO4demo5ifaceclB4cxx11Ei",
+        "_ZNO4demo5ifaceclB0Ei",
+        "_ZNO4demo5ifaceclB123Ei",
+        "_ZNO4demo5ifaceclE",
+    ] {
+        assert!(accepts(name).is_none(), "{name}");
     }
 }
