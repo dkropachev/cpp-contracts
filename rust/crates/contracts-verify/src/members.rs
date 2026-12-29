@@ -2,9 +2,10 @@
 //! Member names are used only for matching and never enter AnTT source.
 use contracts_frontend_cpp::members::{scalar, Initial, Member, Read};
 use contracts_sidecar::TargetBlock;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Equation {
     clause: String,
     code: String,
@@ -151,6 +152,16 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
         result,
         fields,
     })
+}
+
+pub fn source_text(evidence: &serde_json::Value, code: &str) -> Result<String, crate::VerifyError> {
+    let digest = contracts_schema::canonical_json_sha256(evidence)?;
+    let library = contracts_antt::find_library("lifetime/Lifetime")
+        .ok_or_else(|| crate::VerifyError::IntegrityViolation("missing lifetime library".into()))?;
+    Ok(format!(
+        "-- {digest}\nfrom std.Path use ◌≡◌, refl\n{}\n{code}",
+        library.content
+    ))
 }
 
 impl Equation {

@@ -400,6 +400,37 @@ enough storage. Unsigned arithmetic wraps at its declared width. The
 `member-equation` counter records these partial results separately from
 full-contract cache hits and executable preservation.
 
+#### Checking a byte getter through code generation
+
+The optional `getter-backend` command builds a Rattle model and an
+isolated C++ probe for a direct unsigned-byte bitfield getter in a
+two-byte record. Use the pinned image, a fresh output directory and
+a writable Bazel output root. Prime the Bazel repository downloads
+before an offline run. The lockfile ships with the verifier. This
+separate experiment can use several GiB of build storage.
+
+```sh
+contracts --root /source --container never seastar getter-backend \
+  --profile c++23-dev \
+  --target clang:2ee4f18d0e715763c9cee32ff14020147ef8d793f9d5e4e27ed687732464a281 \
+  --output /out/getter --bazel-root /out/bazel
+```
+
+This selects `frame_header::get_fin`. The verifier reconstructs the exact
+kernel input from the live member equations. The Rattle function receives
+the extracted byte. Its specification requires the same value on return,
+and its closed entry uses 1. The build checks the verdict action, retains
+the theorem and compares the published binary with the verdict bytes.
+
+The C++ probe calls the actual getter. The checker compares the Clang
+layout, LLVM and x86-64 return values for all 65,536 possible inputs and
+checks the linked instruction bytes. The probe entry expects an object
+reference under the System V ABI. Do not run the PIE as a standalone
+program. Inspect `getter.json` for the selected target, input bindings,
+action graph, artifact hashes and assumptions. Neither whole-program
+preservation nor other callers are covered. This experiment provides
+no full-contract cache credit.
+
 #### Source coverage by subsystem
 
 Source report schema 4 groups the full verdicts in `subsystem_coverage`
