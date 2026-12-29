@@ -373,6 +373,7 @@ pub(crate) fn verify(
             .to_string(),
     ]);
     let mem_premises = BTreeSet::from([
+        crate::members::MEMBER_EFFECTS.to_string(),
         "The translation-unit probe, Clang field identities and selected scalar/pointer translations represent the bound definition in this profile."
             .to_string(),
         "The selected definition applies. The equation covers neither an overriding body nor an unchecked template substitution."

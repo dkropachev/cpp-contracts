@@ -916,13 +916,24 @@ fn enum_field(n: &Value) -> Option<String> {
     Some(value["name"].as_str()?.into())
 }
 
+// A class parameter passed by value can modify the receiver or throw on
+// destruction even if there is no statement in the body.
+fn inert_parameter(p: &Value) -> bool {
+    p["kind"] == "ParmVarDecl" && ty(p).is_some_and(|t| {
+        value_type(t) || t.ends_with(" &") || t.ends_with(" &&")
+    })
+}
+
 fn copy_field(n: &Value, result_ty: &str) -> Option<String> {
     let n = strip_noop(n);
     if n["kind"] != "CXXConstructExpr" || n["constructionKind"] != "complete" {
         return None;
     }
     let ctor = n["ctorType"]["qualType"].as_str()?;
-    if !ctor.starts_with("void (const ") || !ctor.contains(" &)") {
+    let (param, suffix) = ctor.strip_prefix("void (const ")?.split_once(" &)")?;
+    if !same_qualified_name(param, result_ty)
+        || !matches!(suffix, " noexcept" | " noexcept(true)")
+    {
         return None;
     }
     let arg = strip_noop(one(n)?);
@@ -976,7 +987,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 if let Some((body, params)) = executable.split_last() {
                     if body["kind"] == "CompoundStmt"
                         && children(body).is_empty()
-                        && params.iter().all(|p| p["kind"] == "ParmVarDecl")
+                        && params.iter().all(inert_parameter)
                     {
                         return Some(Member::NoOp);
                     }
@@ -1334,6 +1345,18 @@ mod tests {
     }
 
     #[test]
+    fn empty_body_requires_inert_argument_teardown() {
+        let param = |name: &str| json!({"kind":"ParmVarDecl","type":{"qualType":name}});
+        for t in ["int", "release_guard *", "release_guard &", "const release_guard &", "release_guard &&"] {
+            assert!(inert_parameter(&param(t)), "{t}");
+        }
+        for t in ["release_guard", "std::unique_ptr<owner>", "token_t"] {
+            assert!(!inert_parameter(&param(t)), "{t}");
+        }
+        assert!(!inert_parameter(&json!({"kind":"ParmVarDecl"})));
+    }
+
+    #[test]
     fn default_init_sibling_ctors_copy_fields_and_anonymous_receivers() {
         // Constructor with CXXDefaultInitExpr + non-interfering base initializer.
         let ctor_nodes = vec![
@@ -1385,8 +1408,10 @@ mod tests {
             Some("_id".into())
         );
         let mut bad_copy = copy_expr.clone();
-        bad_copy["ctorType"]["qualType"] = json!("void (int)");
-        assert!(copy_field(&bad_copy, "seastar::rpc::connection_id").is_none());
+        for t in ["void (int)", "void (const connection_id &)", "void (const connection_id &) noexcept(false)", "void (const other &) noexcept"] {
+            bad_copy["ctorType"]["qualType"] = json!(t);
+            assert!(copy_field(&bad_copy, "seastar::rpc::connection_id").is_none(), "{t}");
+        }
     }
 
     #[test]
