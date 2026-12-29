@@ -403,10 +403,19 @@ enough storage. Unsigned arithmetic wraps at its declared width. The
 `member-equation` counter records these partial results separately from
 full-contract cache hits and executable preservation.
 
+For a pure, non-template getter that reads one scalar field, the verifier
+also checks the full set of source clauses. It requires exactly
+`requires true`, `ensures result == self.FIELD`, `throws false` and
+`modifies nothing`. The kernel checks normal return and the complete final
+state. Only control, return and exception metadata may change. The
+`source-contract` count overlaps `member-equation` and applies to the
+selected definition under the recorded assumptions. Other translation
+units and production executable preservation remain separate obligations.
+
 #### Checking a byte getter through code generation
 
 The optional `getter-backend` command builds a Rattle model and an
-isolated C++ probe for a direct unsigned-byte bitfield getter in a
+isolated C++ probe for a pure unsigned-byte bitfield getter in a
 two-byte record. The supported builds are C++23 and C++26 development
 and release. Debug builds add sanitizer calls and shadow-memory checks
 outside this instruction model. They remain enabled for source checks

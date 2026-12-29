@@ -22,6 +22,7 @@ pub mod matrix;
 mod members;
 mod obligations;
 pub mod pilot;
+mod probes;
 mod subsystems;
 pub use subsystems::{CoverageBySubsystem, SubsystemCoverage};
 pub mod suite;

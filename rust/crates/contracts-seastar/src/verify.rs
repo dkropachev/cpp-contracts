@@ -482,7 +482,24 @@ pub fn run_seastar_full_verification(
     let (warm_cache_hits, warm_cache_misses, warm_elapsed_ms) = {
         let mut warm_cfg = clean_cfg;
         warm_cfg.bundle_out_dir = incremental_bundle_dir.clone();
-        let warm_res = run_incremental_pass_parallel(&warm_cfg, opts.max_workers, check_target)?;
+        let warm_res = contracts_incremental::run_incremental_pass_parallel_with_preflight(
+            &warm_cfg,
+            opts.max_workers,
+            || {
+                for &profile in SEASTAR_DECLARED_PROFILES {
+                    crate::probes::replay(
+                        &root,
+                        profile,
+                        &gate_method_reports[profile],
+                        &member_reports[profile],
+                        &deleted_overload_checks[profile],
+                    )
+                    .map_err(|e| contracts_incremental::IncrementalError::Integrity(e.to_string()))?;
+                }
+                Ok(())
+            },
+            check_target,
+        )?;
         (
             warm_res.cache_hits,
             warm_res.cache_misses,
@@ -552,7 +569,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 4,
+        schema_version: 5,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,

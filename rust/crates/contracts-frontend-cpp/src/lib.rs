@@ -17,6 +17,7 @@ pub mod ir;
 pub mod libclang;
 pub mod members;
 pub mod native_replay;
+pub mod probe;
 pub mod session;
 
 pub use compile_commands::{

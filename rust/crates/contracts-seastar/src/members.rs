@@ -5,7 +5,10 @@ use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity,
 };
-use contracts_frontend_cpp::{members::extract, native_replay::parse_make_depfile};
+use contracts_frontend_cpp::{
+    members::{extract, Member, Read},
+    probe::dependencies,
+};
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
 use contracts_schema::{
     canonical_json_sha256, read_regular_to_string, sha256_file, strict_contained_path,
@@ -83,6 +86,7 @@ pub fn verify(
         return Err(fail("member compiler changed"));
     }
     let flags = crate::gate::flags(profile)?;
+    let probe_inputs = crate::probes::inputs(root, &compiler, &flags, &source)?;
     let output = compiler_command(&compiler)
         .args(&flags)
         .arg("-I")
@@ -112,18 +116,9 @@ pub fn verify(
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
     )?;
     drop(ast);
-    let mut deps = BTreeMap::new();
-    for file in parse_make_depfile(&read_regular_to_string(&dep)?, "members:")? {
-        let path = Path::new(&file);
-        if path != probe {
-            deps.insert(
-                path.strip_prefix(root)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string(),
-                sha256_file(&path.canonicalize().map_err(fail)?)?,
-            );
-        }
+    let deps = dependencies(root, &probe, &dep, "members:")?;
+    if probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
+        return Err(fail("member probe dependencies changed during extraction"));
     }
     let mut proofs = Vec::new();
     let mut rows = Vec::new();
@@ -153,9 +148,11 @@ pub fn verify(
         let sha = deps
             .get(&sc.source_relpath)
             .ok_or_else(|| fail("member dependency missing"))?;
+        let pure = matches!(&member, Member::Getter(Read::Field(field))
+            if contracts_verify::members::pure_projection(t, field));
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
-            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"equation":eq,"theorem":theorem}));
-        rows.push((t, sc, sha, theorem));
+            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"equation":eq,"theorem":theorem}));
+        rows.push((t, sc, sha, theorem, pure));
     }
     if proofs.is_empty() {
         return Err(fail(format!(
@@ -163,7 +160,7 @@ pub fn verify(
             targets.len()
         )));
     }
-    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"dependencies_sha256":canonical_json_sha256(&deps)?,
+    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"probe_inputs":probe_inputs,
         "candidates":targets.len(),"targets":proofs,"premises":premises});
     project.add_file(
         "src/Lib.antt",
@@ -186,11 +183,20 @@ pub fn verify(
     }
     let report = json!({"status":"conditional","evidence":evidence,"antt_receipt":receipt});
     let receipt_sha256 = canonical_json_sha256(&report)?;
-    for (t, sc, source_sha, theorem) in rows {
+    for (t, sc, source_sha, theorem, pure) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != *source_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("member source or sidecar changed"));
+        }
+        let fact = Fact {
+            receipt_sha256: receipt_sha256.clone(),
+            claims: BTreeSet::from([theorem]),
+            premises: premises.clone(),
+        };
+        let mut facts = BTreeMap::from([(Kind::MemberEquation, fact.clone())]);
+        if pure {
+            facts.insert(Kind::SourceContract, fact);
         }
         entries.push(Evidence {
             profile_id: profile.into(),
@@ -200,14 +206,7 @@ pub fn verify(
             source_sha256: source_sha.clone(),
             sidecar_sha256: sc.sha256.clone(),
             block_sha256: t.block_sha256.clone(),
-            facts: BTreeMap::from([(
-                Kind::MemberEquation,
-                Fact {
-                    receipt_sha256: receipt_sha256.clone(),
-                    claims: BTreeSet::from([theorem]),
-                    premises: premises.clone(),
-                },
-            )]),
+            facts,
         });
     }
     Ok(report)
@@ -326,6 +325,33 @@ fn real_member_batch() {
         .find(|t| t.qualified_name.ends_with("::frame_header::get_fin"))
         .unwrap();
     let binding = contracts_verify::getter_backend::binding(target, &r).unwrap();
+    let pure =
+        |t: &contracts_sidecar::TargetBlock| contracts_verify::members::pure_projection(t, "fin");
+    assert!(pure(target));
+    assert!(entries
+        .iter()
+        .any(|e| e.target_id == target.bind.id && e.facts.contains_key(&Kind::SourceContract)));
+    eprintln!(
+        "{} pure projections",
+        entries
+            .iter()
+            .filter(|e| e.facts.contains_key(&Kind::SourceContract))
+            .count()
+    );
+    for i in 0..target.clauses.len() {
+        let mut changed = target.clone();
+        changed.clauses[i].text = "changed".into();
+        assert!(!pure(&changed));
+        changed.clauses.remove(i);
+        assert!(!pure(&changed));
+    }
+    let mut changed = target.clone();
+    changed.clauses.push(target.clauses[0].clone());
+    assert!(!pure(&changed));
+    assert!(contracts_verify::getter_backend::binding(&changed, &r).is_err());
+    changed = target.clone();
+    changed.is_pure = false;
+    assert!(!pure(&changed));
     let mut changed = r.clone();
     changed["evidence"]["profile"] = json!("another");
     assert!(contracts_verify::getter_backend::binding(target, &changed).is_err());
