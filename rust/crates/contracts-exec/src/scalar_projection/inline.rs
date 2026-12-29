@@ -1,6 +1,7 @@
 //! Evidence for a direct Boolean getter at a named caller position.
-//! Claims are local to the selected load or conditional call.
+//! Claims cover a load, a conditional call or a conditional pointer selection.
 pub mod branch;
+pub mod choice;
 use super::{access, bad, target, Field};
 use crate::{
     linked::mapped_function,
@@ -24,6 +25,19 @@ pub struct Site {
     pub callers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallthrough_call: Option<branch::Call>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub string_choice: Option<choice::Strings>,
+}
+
+impl Site {
+    fn folded(&self) -> bool {
+        self.fallthrough_call.is_some() || self.string_choice.is_some()
+    }
+    fn column_in_caller(&self) -> u64 {
+        self.string_choice
+            .as_ref()
+            .map_or(self.column, |x| x.expression_column)
+    }
 }
 
 /// Positions derived from the bound Clang definition, never from the rule.
@@ -152,7 +166,7 @@ fn select(
             return Err("wrong symbolizer input".into());
         }
         let caller = match (
-            site.fallthrough_call.is_some(),
+            site.folded(),
             row["Symbol"].as_array().ok_or("missing frames")?.as_slice(),
         ) {
             (true, [caller]) => caller,
@@ -170,7 +184,7 @@ fn select(
             && caller["FileName"] == json!(read.unit)
             && hex(&caller["StartAddress"]) == Some(symbol.offset_in_section as u64)
             && caller["Line"] == site.line
-            && caller["Column"] == site.column
+            && caller["Column"] == site.column_in_caller()
         {
             matches.push(pc);
         }
@@ -275,6 +289,32 @@ fn inline_position(
     Some(())
 }
 
+fn condition<'a>(
+    body: &'a str,
+    load: &str,
+    meta: &BTreeMap<&str, &str>,
+    read: &Read<'_>,
+    site: &Site,
+) -> Result<(&'a str, &'a str, &'a str)> {
+    let mut next = body.lines().skip_while(|s| *s != load).skip(1);
+    let trunc = next.next().ok_or("missing Boolean conversion")?;
+    let consumer = next.next().ok_or("missing Boolean consumer")?;
+    let byte = load
+        .trim()
+        .split_once(" = ")
+        .ok_or("missing byte result")?
+        .0;
+    let (bit, expr) = trunc
+        .trim()
+        .split_once(" = ")
+        .ok_or("missing Boolean result")?;
+    let suffix = expr
+        .strip_prefix(&format!("trunc nuw i8 {byte} to i1, "))
+        .ok_or("expected canonical Boolean truncation")?;
+    inline_position(meta, suffix, read, site).ok_or("wrong Boolean conversion location")?;
+    Ok((trunc, bit, consumer))
+}
+
 // Match the optimized SSA read at the same nested source position. The
 // pointer operand must be the result of the matching byte displacement.
 fn llvm(
@@ -321,7 +361,7 @@ fn llvm(
         // comparison. Its load, conversion and branch still need locations.
         let address = match tail.split_once(", !dbg !") {
             Some((v, _)) => v,
-            None if site.fallthrough_call.is_some() => tail,
+            None if site.folded() => tail,
             None => return Err("missing inline address location".into()),
         };
         let base = address
@@ -336,6 +376,9 @@ fn llvm(
             code.push('\n');
             code.push_str(&successor);
             argument = Some(reg);
+        } else if let Some(rule) = &site.string_choice {
+            code.push('\n');
+            code.push_str(&choice::llvm(ir, body, line, &meta, read, site, rule)?);
         }
         reads.push((code, argument));
     }
@@ -354,6 +397,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
         || !f.boolean
         || f.local_file.is_some()
         || access.offset <= 0
+        || (site.fallthrough_call.is_some() && site.string_choice.is_some())
         || site.line == 0
         || site.column == 0
         || site.callers.is_empty()
@@ -374,7 +418,8 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
     {
         return Err("unsupported inline getter or caller set".into());
     }
-    let object = parse_elf64_object_bytes(&read_regular_bytes(files.object)?, "build object")?;
+    let raw = read_regular_bytes(files.object)?;
+    let object = parse_elf64_object_bytes(&raw, "build object")?;
     let annotated =
         parse_elf64_object_bytes(&read_regular_bytes(files.annotated)?, "line-table object")?;
     let file = read
@@ -415,7 +460,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
         let candidates = original
             .iter()
             .filter_map(|(&pc, bytes)| {
-                if site.fallthrough_call.is_some() {
+                if site.folded() {
                     branch::compare(bytes, access.offset).map(|_| pc)
                 } else {
                     decode(bytes, access.offset).map(|_| pc)
@@ -461,7 +506,40 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
                 argument: argument.ok_or_else(bad)?,
                 receiver: reg,
             };
-            (reg, Some(edge.check(pc, imm, call)?))
+            (reg, Some(("branch", edge.check(pc, imm, call)?)))
+        } else if let Some(rule) = &site.string_choice {
+            let (reg, imm) = branch::compare(code, access.offset).ok_or_else(bad)?;
+            let context = choice::Context {
+                symbol,
+                object: &object,
+                raw: &raw,
+                original: &original,
+                linked: &linked,
+                code: bytes,
+                base,
+                image: &data,
+                envelope: &envelope,
+            };
+            let result = context.check(pc, reg, imm, rule)?;
+            for addr in [
+                &result["source"]["move_address"],
+                &result["initial"]["move_address"],
+                &result["cmov_address"],
+            ] {
+                let rel = addr
+                    .as_u64()
+                    .and_then(|a| a.checked_sub(base))
+                    .ok_or_else(bad)?;
+                select(
+                    &lines,
+                    files.annotated,
+                    symbol,
+                    vec![symbol.offset_in_section as u64 + rel],
+                    read,
+                    site,
+                )?;
+            }
+            (reg, Some(("choice", result)))
         } else {
             (decode(code, access.offset).ok_or_else(bad)?, None)
         };
@@ -469,8 +547,8 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
             "caller_offset":off,"caller_size":bytes.len(),"object_address":pc,"code":hex::encode(code),
             "receiver_register":reg,"llvm_read":ir,
             "linked_caller_sha256":sha256_bytes(bytes),"object_caller_sha256":symbol.bytes_sha256});
-        if let Some(branch) = decision {
-            location["branch"] = branch;
+        if let Some((kind, result)) = decision {
+            location[kind] = result;
         } else {
             location["destination"] = json!("eax");
         }
