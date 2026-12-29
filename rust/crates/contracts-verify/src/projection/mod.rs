@@ -50,6 +50,7 @@ struct ConstantSpec {
 enum Selection {
     Nullable(Spec),
     Constant(ConstantSpec),
+    Pair(PairSpec),
     Scalar {
         methods: Vec<Method>,
         translation_unit: Option<String>,
@@ -60,12 +61,87 @@ impl Selection {
     fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
         match self {
             Self::Nullable(_) => owner,
+            Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Scalar {
                 translation_unit, ..
             } => translation_unit.as_deref().unwrap_or(owner),
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairSpec {
+    target_id: String,
+    fields: [String; 2],
+    truth_table: [bool; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_unit: Option<String>,
+}
+
+fn pair_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+    use contracts_frontend_cpp::members::{Member, Predicate, Read};
+    let binding = if bridge { &input["binding"] } else { input };
+    let spec: PairSpec = serde_json::from_value(binding["specification"].clone())?;
+    let backend = &binding["backend"];
+    let pair: contracts_exec::scalar_projection::pair::Pair =
+        serde_json::from_value(backend["projection"].clone())?;
+    let expression: Predicate = serde_json::from_value(backend["expression"].clone())?;
+    let clause = backend["clause"].as_str().ok_or("missing Boolean clause")?;
+    let equation =
+        crate::members::equation(&Member::Getter(Read::Predicate(expression.clone())), clause)
+            .ok_or("predicate does not match the source contract")?;
+    fn bits(expr: &Predicate, fields: &[String; 2]) -> Option<u8> {
+        match expr {
+            Predicate::Field(f) if f == &fields[0] => Some(0b1100),
+            Predicate::Field(f) if f == &fields[1] => Some(0b1010),
+            Predicate::Not(x) => Some(bits(x, fields)? ^ 15),
+            Predicate::And(x, y) => Some(bits(x, fields)? & bits(y, fields)?),
+            Predicate::Or(x, y) => Some(bits(x, fields)? | bits(y, fields)?),
+            _ => None,
+        }
+    }
+    let mask = bits(&expression, &spec.fields).ok_or("unsupported predicate leaf")?;
+    let source_table: [bool; 4] = std::array::from_fn(|i| mask & (1 << i) != 0);
+    if pair.fields != spec.fields
+        || equation.fields != spec.fields
+        || spec.truth_table != source_table
+        || pair.table != source_table
+        || backend["llvm_table"] != json!(source_table)
+        || backend["machine_table"] != json!(source_table)
+    {
+        return Err("Boolean truth tables disagree".into());
+    }
+    let mut project = AnTTProjectInput::new(if bridge {
+        "boolean_bridge"
+    } else {
+        "boolean_source"
+    });
+    let code = if bridge {
+        let mut code = String::new();
+        for (idx, bit) in source_table.into_iter().enumerate() {
+            let (a, b) = (idx >> 1, idx & 1);
+            let value = u8::from(bit);
+            let name = format!("inputs_{a}_{b}");
+            code.push_str(&format!(
+                "
+pub {name} : (args frame : ℕ → ℕ) →
+    let m = put (put (put frame 4 {a}) 8 {b}) 0 0 in
+    run ({}) args m ≡ put (put (put m 0 1) 1 {value}) 3 0
+{name} args frame = refl
+",
+                equation.code
+            ));
+            project.show_theorem(format!("boolean_bridge.{name}"));
+        }
+        code
+    } else {
+        project.show_theorem("boolean_source.member_0");
+        equation.theorem(0)
+    };
+    project.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
+    Ok(project)
 }
 
 fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
@@ -265,6 +341,7 @@ pub fn verify(
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
+        Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
     if ids.is_empty()
@@ -359,7 +436,7 @@ pub fn verify(
     };
     let ns = match &selection {
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
-        Selection::Scalar { .. } | Selection::Constant(_) => receiver,
+        Selection::Scalar { .. } | Selection::Constant(_) | Selection::Pair(_) => receiver,
     };
     if ns.is_empty()
         || !ns
@@ -404,6 +481,21 @@ pub fn verify(
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
         }
+        Selection::Pair(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let (pair, expression, clause) = source::pair(spec, first, &source, &roots)
+                .ok_or("unsupported two-field source or contract")?;
+            let mut backend = contracts_exec::scalar_projection::pair::check(
+                &pair, layout, &ir, &rebuilt, image,
+            )?;
+            backend["expression"] = json!(expression);
+            backend["clause"] = json!(clause);
+            (vec![backend],json!([
+                "Both Boolean fields must be live, initialized to 0 or 1 and stable, even on a short-circuited path.",
+                "Slots 4 and 8 hold the fields in rule order. The four cases are 00, 01, 10 and 11.",
+                "A live aligned receiver, Clang layout, System V entry and unchanged code apply. Callers must establish the dispatch target."
+            ]))
+        }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let literal = source::constant(spec.constant, first, &source, &roots)
@@ -441,6 +533,7 @@ pub fn verify(
         let specification = match &selection {
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Pair(spec) => json!(spec),
             Selection::Scalar { methods, .. } => json!(methods[index]),
         };
         let mut premises = premises.clone();
@@ -460,6 +553,7 @@ pub fn verify(
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
             ),
+            Selection::Pair(_) => ("boolean-pair-projection", pair_project(&binding, false)?),
             Selection::Constant(_) => (
                 "constant-return-projection",
                 constant_project(&binding, false)?,
@@ -487,7 +581,9 @@ pub fn verify(
         return Err("input changed during verification".into());
     }
     match selection {
-        Selection::Nullable(_) | Selection::Constant(_) => Ok(reports.remove(0)),
+        Selection::Nullable(_) | Selection::Constant(_) | Selection::Pair(_) => {
+            Ok(reports.remove(0))
+        }
         Selection::Scalar { .. } => Ok(
             json!({"kind":"scalar-projections","projections":reports,"whole_project_complete":false}),
         ),
@@ -570,6 +666,15 @@ impl Checked {
                 "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
+        } else if source["kind"] == "boolean-pair-projection" {
+            let table =
+                serde_json::from_value(source["binding"]["specification"]["truth_table"].clone())?;
+            let bridge = run(pair_project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::pair(binding, table, work, cache)?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":["The exact symbol is entered in the supplied image. Virtual dispatch is a caller obligation.",
+                "The two inputs are initialized, stable canonical Boolean bytes. The Rattle theorem covers the four normalized results."]})]
         } else if source["kind"] == "constant-return-projection" {
             let value =
                 serde_json::from_value(source["binding"]["specification"]["constant"].clone())?;
@@ -652,6 +757,7 @@ impl Checked {
         let expected = match selection {
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Pair(spec) => json!(spec),
             Selection::Scalar { methods, .. } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
                 if self.report["scalar_bindings"].as_array().map(Vec::len) != Some(methods.len()) {
@@ -815,6 +921,17 @@ pub fn check_record(report: &Value) -> Result<()> {
                 files,
             )
         }
+        Some("boolean-pair-projection") => {
+            let table = serde_json::from_value(b["specification"]["truth_table"].clone())?;
+            let files = crate::getter_backend::pair_sources(&pair, table);
+            (
+                pair,
+                "generated-boolean-pair",
+                pair_project(b, false)?,
+                pair_project(source, true)?,
+                files,
+            )
+        }
         Some("constant-return-projection") => {
             let value = serde_json::from_value(b["specification"]["constant"].clone())?;
             let files = crate::getter_backend::constant_sources(&pair, value);
@@ -869,6 +986,41 @@ pub fn check_record(report: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn predicate_bridge_exhausts_the_declared_inputs() {
+        let table = json!([true, true, false, true]);
+        let fields = json!(["required", "present"]);
+        let source = json!({"binding":{
+            "specification":{"target_id":"example","truth_table":table,"fields":fields},
+            "backend":{
+                "projection":{"receiver":"demo::flags","symbol":"ready","table":table,"fields":fields},
+                "llvm_table":table,"machine_table":table,
+                "expression":{"Not":{"And":[{"Field":"required"},{"Not":{"Field":"present"}}]}},
+                "clause":"result == !(self.required && !self.present)"
+            }
+        }});
+        for kind in ["llvm_table", "machine_table"] {
+            for i in 0..4 {
+                let mut altered = source.clone();
+                altered["binding"]["backend"][kind][i] = json!(!table[i].as_bool().unwrap());
+                assert!(pair_project(&altered, true).is_err());
+            }
+        }
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+            let receipt = run(pair_project(&source, true).unwrap()).unwrap();
+            assert_eq!(receipt["dual_kernel"]["axioms_none_count"], 4);
+            assert_eq!(
+                receipt["dual_kernel"]["shown_theorems"],
+                json!([
+                    "boolean_bridge.inputs_0_0",
+                    "boolean_bridge.inputs_0_1",
+                    "boolean_bridge.inputs_1_0",
+                    "boolean_bridge.inputs_1_1"
+                ])
+            );
+        }
+    }
+
     #[test]
     fn bridge_cannot_move_between_programs() {
         if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {

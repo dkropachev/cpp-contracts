@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Equation {
     pub clause: String,
-    code: String,
+    pub(crate) code: String,
     result: String,
-    fields: Vec<String>,
+    pub(crate) fields: Vec<String>,
 }
 
 fn ident(s: &str) -> bool {

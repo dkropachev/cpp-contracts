@@ -69,7 +69,9 @@ pub fn restore(
     for request in requests {
         let path = contracts_schema::strict_contained_path(&root, &request.spec)?;
         let count = match serde_json::from_slice::<super::Selection>(&read_regular_bytes(&path)?)? {
-            super::Selection::Nullable(_) | super::Selection::Constant(_) => 1,
+            super::Selection::Nullable(_)
+            | super::Selection::Constant(_)
+            | super::Selection::Pair(_) => 1,
             super::Selection::Scalar { methods, .. } => methods.len(),
         };
         if !(1..=128).contains(&count) {

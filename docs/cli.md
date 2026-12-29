@@ -615,6 +615,34 @@ For virtual functions this check covers entry to the named implementation.
 The caller still needs to establish which override runs. Adjustment thunks,
 devirtualized calls and copies inlined into callers require separate checks.
 
+#### Checking a two-field Boolean predicate
+
+Use a truth table to check an in-class method that reads two direct Boolean
+fields. For example, `!(self.required && !self.present)` is false only when
+`required` is true and `present` is false.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "fields": ["required", "present"],
+  "truth_table": [true, true, false, true],
+  "translation_unit": "src/feature.cc"
+}
+```
+
+List the fields in order of first use. List the results for 00, 01, 10
+and 11, with the first field on the left. Both fields must hold stable
+canonical bytes throughout the call, even when C++ short-circuits a read.
+The selected method must be pure, take no arguments and have the exact
+Boolean equation in its postcondition. The verifier checks the equation
+over an arbitrary frame and proves each of the four cases in both kernels.
+It also evaluates the optimized LLVM instructions and the x86-64 return
+sequence independently. It accepts two direct loads, Boolean logic and
+selection in the supported straight-line forms. Each read must use the
+field offset from Clang. The object and linked implementation must agree
+byte for byte. The normalized Rattle function returns the table entry for
+the two field values. The caller still has to establish the dispatch target.
+
 #### Including a linked method in the six-profile gate
 
 Run the following in the pinned container with the production checkout
