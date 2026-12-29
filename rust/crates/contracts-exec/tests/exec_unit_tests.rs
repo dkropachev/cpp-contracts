@@ -1387,3 +1387,31 @@ fn generic_matrix_binds_stage_semantics_and_replay_context() {
         assert_eq!(report.overall_verdict, MatrixVerdict::Violated);
     }
 }
+
+#[test]
+fn compiled_pilots_cannot_replace_preservation_or_claim_unconditional_success() {
+    use contracts_exec::matrix::MatrixScope;
+    let mut spec = build_canonical_matrix_fixture(MatrixRepoKind::Generic, true);
+    spec.scope = MatrixScope::CompiledPilot;
+    let evaluate = |s: &contracts_exec::matrix::ExecutableMatrixSpec| {
+        evaluate_executable_matrix(s, Some(s)).unwrap().overall_verdict
+    };
+    assert_eq!(evaluate(&spec), MatrixVerdict::Violated);
+    for cell in &mut spec.cells {
+        for (st, stage) in cell.stages.iter_mut().zip(spec.scope.stages()) {
+            st.stage = stage;
+            st.evidence_kind = stage.evidence_kind().into();
+            st.outcome = ProofStatus::Conditional;
+        }
+    }
+    assert_eq!(evaluate(&spec), MatrixVerdict::CompleteConditional);
+    let mut promoted = spec.clone();
+    promoted.cells[0].stages[0].outcome = ProofStatus::Proved;
+    assert_eq!(evaluate(&promoted), MatrixVerdict::Violated);
+    let mut relabeled = spec.clone();
+    relabeled.scope = MatrixScope::Preservation;
+    assert_eq!(evaluate(&relabeled), MatrixVerdict::Violated);
+    let report = evaluate_executable_matrix(&spec, Some(&relabeled)).unwrap();
+    assert!(!report.clean_equals_incremental);
+    assert_eq!(report.overall_verdict, MatrixVerdict::Violated);
+}

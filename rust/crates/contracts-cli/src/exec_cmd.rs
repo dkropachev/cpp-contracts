@@ -960,6 +960,10 @@ pub fn run<W1: Write, W2: Write>(
                 }
             };
 
+            if clean_spec.scope != contracts_exec::matrix::MatrixScope::Preservation {
+                let _ = writeln!(err, "contracts exec matrix: preservation evidence is required");
+                return ExitCode::GateFailed;
+            }
             let inc_spec: Option<ExecutableMatrixSpec> = match incremental_spec {
                 Some(p) => {
                     let text = match read_regular_to_string(p) {

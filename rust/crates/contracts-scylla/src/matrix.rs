@@ -16,7 +16,8 @@ use contracts_exec::llvm_ir::{parse_llvm_ir, REQUIRED_TARGET_TRIPLE};
 use contracts_exec::matrix::{
     evaluate_executable_matrix, verify_matrix_dual_kernel, ExcludedExtensionEntry,
     ExecutableMatrixSpec, MatrixBoundarySpec, MatrixCellSpec, MatrixEvaluationReport,
-    MatrixRepoKind, MatrixStageEvidence, MatrixStageKind, MatrixVerdict, MATRIX_SCHEMA_VERSION,
+    MatrixRepoKind, MatrixScope, MatrixStageEvidence, MatrixStageKind, MatrixVerdict,
+    MATRIX_SCHEMA_VERSION,
 };
 use contracts_exec::rust_m2::linkage::inspect_elf64_envelope;
 use contracts_exec::target_x86_64::{
@@ -482,8 +483,11 @@ fn compile_and_inspect_profile(
         }
 
         let d0 = src_sha.clone();
-        let d1 = sha256_bytes(format!("{d0}:{}", pilot.root_id).as_bytes());
-        let d2 = sha256_bytes(format!("{d1}:{}", pilot.export_symbol).as_bytes());
+        let d1 =
+            sha256_bytes(format!("{d0}:{}:{}", pilot.root_id, pilot.expected_anchor).as_bytes());
+        let d2 = sha256_bytes(
+            format!("{d1}:{}:{PILOT_LIB_RS}:{PILOT_BIN_RS}", pilot.export_symbol).as_bytes(),
+        );
         let d3 = ir_fn_digest;
         let d4 = sha256_bytes(format!("{d3}:{}:{}", sym_entry.bytes_sha256, obj_sha).as_bytes());
         let d5 = sha256_bytes(format!("{d4}:{exe_sha}").as_bytes());
@@ -491,29 +495,28 @@ fn compile_and_inspect_profile(
         let config_id = format!("linux-x86_64-rust-{profile_id}");
         let feature_set = vec!["default".to_string(), "pie".to_string()];
 
-        let mk_stage =
-            |stage: MatrixStageKind, kind: &str, in_d: &str, out_d: &str| MatrixStageEvidence {
-                stage,
-                evidence_kind: kind.to_string(),
+        let mk_stage = |stage: MatrixStageKind, in_d: &str, out_d: &str| MatrixStageEvidence {
+            stage,
+            evidence_kind: stage.evidence_kind().to_string(),
+            outcome: ProofStatus::Conditional,
+            root_id: pilot.root_id.to_string(),
+            config_id: config_id.clone(),
+            profile_id: profile_id.to_string(),
+            feature_set: feature_set.clone(),
+            in_digest: in_d.to_string(),
+            out_digest: out_d.to_string(),
+            receipt_valid: true,
+            axioms_none: true,
+            holes_zero: true,
+            progress: ProgressRecord {
                 outcome: ProofStatus::Conditional,
-                root_id: pilot.root_id.to_string(),
-                config_id: config_id.clone(),
-                profile_id: profile_id.to_string(),
-                feature_set: feature_set.clone(),
-                in_digest: in_d.to_string(),
-                out_digest: out_d.to_string(),
-                receipt_valid: true,
-                axioms_none: true,
-                holes_zero: true,
-                progress: ProgressRecord {
-                    outcome: ProofStatus::Conditional,
-                    discharged_by_safety: false,
-                    premises: vec![
-                        "Pinned rustc/LLVM compilation and dynamic linker contracts (#219, #341)"
-                            .to_string(),
-                    ],
-                },
-            };
+                discharged_by_safety: false,
+                premises: vec![
+                    "Pinned rustc/LLVM compilation and dynamic linker contracts (#219, #341)"
+                        .to_string(),
+                ],
+            },
+        };
 
         let deps_digest = sha256_bytes(dynamic_needed.join(",").as_bytes());
         cells.push(MatrixCellSpec {
@@ -537,36 +540,11 @@ fn compile_and_inspect_profile(
             ],
             claimed_outcome: ProofStatus::Conditional,
             stages: [
-                mk_stage(
-                    MatrixStageKind::SourceSidecar,
-                    "checked-source-contract",
-                    &d0,
-                    &d1,
-                ),
-                mk_stage(
-                    MatrixStageKind::SourceVerification,
-                    "checked-source-proof",
-                    &d1,
-                    &d2,
-                ),
-                mk_stage(
-                    MatrixStageKind::LlvmIr,
-                    "checked-llvm-ir-preservation",
-                    &d2,
-                    &d3,
-                ),
-                mk_stage(
-                    MatrixStageKind::TargetX86_64,
-                    "checked-x86-64-machine-refinement",
-                    &d3,
-                    &d4,
-                ),
-                mk_stage(
-                    MatrixStageKind::ConcurrencyLowering,
-                    "checked-pie-linkage-and-policy",
-                    &d4,
-                    &d5,
-                ),
+                mk_stage(MatrixStageKind::SourceAnchor, &d0, &d1),
+                mk_stage(MatrixStageKind::PilotSource, &d1, &d2),
+                mk_stage(MatrixStageKind::ExportedIr, &d2, &d3),
+                mk_stage(MatrixStageKind::DecodedObject, &d3, &d4),
+                mk_stage(MatrixStageKind::LinkedSelfCheck, &d4, &d5),
             ],
         });
 
@@ -682,6 +660,7 @@ pub fn run_scylla_executable_matrix(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: "scylla-rust-driver-2profile-m2-executable-matrix".to_string(),
         repo_kind: MatrixRepoKind::RustDriver,
+        scope: MatrixScope::CompiledPilot,
         declared_profiles: declared_profiles.clone(),
         required_roots: required_roots.clone(),
         cells: clean_cells,
@@ -692,6 +671,7 @@ pub fn run_scylla_executable_matrix(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: "scylla-rust-driver-2profile-m2-executable-matrix".to_string(),
         repo_kind: MatrixRepoKind::RustDriver,
+        scope: MatrixScope::CompiledPilot,
         declared_profiles: declared_profiles.clone(),
         required_roots,
         cells: incr_cells,
@@ -771,6 +751,7 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let report = run_scylla_executable_matrix(driver_root, tmp.path()).unwrap();
+        assert_eq!(report.matrix_report.scope, MatrixScope::CompiledPilot);
         assert_eq!(report.total_pilots, 7);
         assert_eq!(report.total_cells, 14);
         assert!(report.all_pie_verified);

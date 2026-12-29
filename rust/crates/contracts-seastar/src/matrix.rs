@@ -307,6 +307,7 @@ pub fn run_seastar_executable_matrix(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: "seastar-6profile-m2-executable-matrix".to_string(),
         repo_kind: MatrixRepoKind::Seastar,
+        scope: contracts_exec::matrix::MatrixScope::Preservation,
         declared_profiles: SEASTAR_DECLARED_PROFILES
             .iter()
             .map(|s| (*s).to_string())

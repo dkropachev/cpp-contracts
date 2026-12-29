@@ -30,7 +30,7 @@ use crate::error::ExecError;
 use crate::library::find_exec_library;
 
 /// Matrix schema version.
-pub const MATRIX_SCHEMA_VERSION: u32 = 1;
+pub const MATRIX_SCHEMA_VERSION: u32 = 2;
 
 /// Matrix receipt kind identifier.
 pub const MATRIX_RECEIPT_KIND: &str = "checked-executable-matrix-evidence";
@@ -57,26 +57,59 @@ pub enum MatrixStageKind {
     LlvmIr,
     TargetX86_64,
     ConcurrencyLowering,
+    SourceAnchor,
+    PilotSource,
+    ExportedIr,
+    DecodedObject,
+    LinkedSelfCheck,
 }
 
 impl MatrixStageKind {
-    fn proof_kind(self) -> &'static str {
+    pub fn evidence_kind(self) -> &'static str {
         match self {
             Self::SourceSidecar => "checked-source-sidecar",
             Self::SourceVerification => "checked-source-verification",
             Self::LlvmIr => "checked-llvm-ir-correspondence",
             Self::TargetX86_64 => "checked-x86-64-preservation",
             Self::ConcurrencyLowering => "checked-concurrency-lowering",
+            Self::SourceAnchor => "pilot-source-anchor",
+            Self::PilotSource => "pilot-source-binding",
+            Self::ExportedIr => "pilot-llvm-export",
+            Self::DecodedObject => "pilot-object-decoding",
+            Self::LinkedSelfCheck => "pilot-linked-self-check",
         }
     }
+}
 
-    pub const ALL: [Self; 5] = [
-        Self::SourceSidecar,
-        Self::SourceVerification,
-        Self::LlvmIr,
-        Self::TargetX86_64,
-        Self::ConcurrencyLowering,
-    ];
+/// Pilot checks describe the compiled sample only. They cannot satisfy the
+/// stage requirements of a preservation matrix or yield CompleteProved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatrixScope {
+    Preservation,
+    CompiledPilot,
+}
+
+impl MatrixScope {
+    pub fn stages(self) -> [MatrixStageKind; 5] {
+        use MatrixStageKind::*;
+        match self {
+            Self::Preservation => [
+                SourceSidecar,
+                SourceVerification,
+                LlvmIr,
+                TargetX86_64,
+                ConcurrencyLowering,
+            ],
+            Self::CompiledPilot => [
+                SourceAnchor,
+                PilotSource,
+                ExportedIr,
+                DecodedObject,
+                LinkedSelfCheck,
+            ],
+        }
+    }
 }
 
 /// Matrix-level verdict (matches `MatrixVerdict` in `ExecutableMatrix.antt`).
@@ -246,6 +279,7 @@ pub struct ExecutableMatrixSpec {
     pub schema_version: u32,
     pub matrix_id: String,
     pub repo_kind: MatrixRepoKind,
+    pub scope: MatrixScope,
     pub declared_profiles: Vec<String>,
     pub required_roots: Vec<String>,
     pub cells: Vec<MatrixCellSpec>,
@@ -282,6 +316,7 @@ pub struct MatrixEvaluationReport {
     pub schema_version: u32,
     pub matrix_id: String,
     pub repo_kind: MatrixRepoKind,
+    pub scope: MatrixScope,
     pub overall_verdict: MatrixVerdict,
     pub declared_profiles: Vec<String>,
     pub observed_profiles: Vec<String>,
@@ -305,6 +340,7 @@ struct MatrixEvaluationReportWire {
     schema_version: u32,
     matrix_id: String,
     repo_kind: MatrixRepoKind,
+    scope: MatrixScope,
     overall_verdict: MatrixVerdict,
     declared_profiles: Vec<String>,
     observed_profiles: Vec<String>,
@@ -328,6 +364,9 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
         D: serde::Deserializer<'de>,
     {
         let raw = MatrixEvaluationReportWire::deserialize(deserializer)?;
+        if raw.schema_version != MATRIX_SCHEMA_VERSION {
+            return Err(serde::de::Error::custom("unsupported matrix report version"));
+        }
         raw.progress
             .validate()
             .map_err(serde::de::Error::custom)?;
@@ -348,16 +387,17 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
             ));
         }
         if raw.overall_verdict == MatrixVerdict::CompleteProved
-            && !raw.active_boundary_ids.is_empty()
+            && (!raw.active_boundary_ids.is_empty() || raw.scope == MatrixScope::CompiledPilot)
         {
             return Err(serde::de::Error::custom(
-                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries",
+                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries or pilot scope",
             ));
         }
         Ok(Self {
             schema_version: raw.schema_version,
             matrix_id: raw.matrix_id,
             repo_kind: raw.repo_kind,
+            scope: raw.scope,
             overall_verdict: raw.overall_verdict,
             declared_profiles: raw.declared_profiles,
             observed_profiles: raw.observed_profiles,
@@ -479,6 +519,7 @@ pub fn compute_matrix_semantic_digest(
         spec.schema_version,
         &spec.matrix_id,
         spec.repo_kind,
+        spec.scope,
         &spec.declared_profiles,
         &spec.required_roots,
         ordered.into_values().collect::<Vec<_>>(),
@@ -600,7 +641,7 @@ pub fn evaluate_executable_matrix(
         let mut boundary_honest = cell_viols.is_empty();
         // 1. Verify exact 5-stage ordering
         let mut stages_ordered = true;
-        for (i, expected_kind) in MatrixStageKind::ALL.iter().enumerate() {
+        for (i, expected_kind) in clean_spec.scope.stages().iter().enumerate() {
             if cell.stages[i].stage != *expected_kind {
                 stages_ordered = false;
                 cell_viols.push(format!(
@@ -694,15 +735,18 @@ pub fn evaluate_executable_matrix(
             ));
         }
 
-        // 6. Verify every stage is sound, uses genuine proof evidence (never hash-only/compilation-only),
-        //    has zero axioms/holes, and keeps progress separated from safety!
+        // 6. Check evidence kinds within the declared scope and separate progress.
         let mut stages_sound = true;
         let mut progress_separated = true;
         let mut combined_stage = ProofStatus::Proved;
         for st in &cell.stages {
             combined_stage = combine_outcome(combined_stage, st.outcome);
+            if clean_spec.scope == MatrixScope::CompiledPilot && st.outcome == ProofStatus::Proved {
+                stages_sound = false;
+                cell_viols.push(format!("cell `{}` promotes a compiled pilot to proved", cell.cell_id));
+            }
             if matches!(st.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-                && st.evidence_kind != st.stage.proof_kind()
+                && st.evidence_kind != st.stage.evidence_kind()
             {
                 stages_sound = false;
                 cell_viols.push(format!(
@@ -891,6 +935,7 @@ pub fn evaluate_executable_matrix(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: clean_spec.matrix_id.clone(),
         repo_kind: clean_spec.repo_kind,
+        scope: clean_spec.scope,
         overall_verdict,
         declared_profiles: clean_spec.declared_profiles.clone(),
         observed_profiles,
@@ -927,6 +972,7 @@ fn compute_matrix_report_sha256(r: &MatrixEvaluationReport) -> Result<String, Ex
         progress: &'a ProgressRecord,
         promoted_excluded_count: usize,
         repo_kind: MatrixRepoKind,
+        scope: MatrixScope,
         schema_version: u32,
         unobserved_profiles: &'a [String],
         violations: &'a [String],
@@ -946,6 +992,7 @@ fn compute_matrix_report_sha256(r: &MatrixEvaluationReport) -> Result<String, Ex
         progress: &r.progress,
         promoted_excluded_count: r.promoted_excluded_count,
         repo_kind: r.repo_kind,
+        scope: r.scope,
         schema_version: r.schema_version,
         unobserved_profiles: &r.unobserved_profiles,
         violations: &r.violations,
@@ -1069,7 +1116,7 @@ impl MatrixVerificationEvidence {
                 && !self.report.active_boundary_ids.is_empty()
             {
                 return Err(ExecError::ReceiptIntegrity(
-                    "matrix claims complete-proved with active #219 boundaries".to_string(),
+                    "matrix claims complete-proved with active #219 boundaries or pilot scope".to_string(),
                 ));
             }
             for req in [
@@ -1409,6 +1456,7 @@ pub fn build_canonical_matrix_fixture(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: format!("{repo_kind:?}-m2-matrix").to_lowercase(),
         repo_kind,
+        scope: MatrixScope::Preservation,
         declared_profiles,
         required_roots: vec![root_id],
         cells,

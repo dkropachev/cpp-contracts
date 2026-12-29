@@ -1,7 +1,8 @@
 # M2 Executable Coverage Matrix (`#210`)
 
 Use `contracts exec matrix --spec clean.json --incremental-spec incremental.json`
-with `repo_kind` set to `generic` for any project supplying the five x86-64
+with `schema_version` set to `2`, `scope` set to `preservation` and
+`repo_kind` set to `generic` for any project supplying the five x86-64
 stages. Declare the exact roots and profiles. Give each cell a distinct
 identity and supply a separate incremental run. The CLI's built-in
 `--repo generic`, `seastar` and `rust-driver` examples are synthetic controls.
@@ -10,6 +11,12 @@ The evaluator checks the supplied evidence records. It cannot establish
 the truth of a producer's receipt flags on its own. Replay the underlying
 stage proofs against the actual inputs before constructing those records.
 The matrix theorem concerns their composition.
+
+The Scylla driver adapter uses a separate `compiled-pilot` scope. It checks
+source anchors, the pilot source binding, exported LLVM functions, decoded
+object code and a linked self-check. A successful result is conditional and
+covers only those pilot checks. The scope is bound into the replay digest and
+report. The preservation command rejects pilot input.
 
 | Stage | Evidence required for a successful stage |
 | --- | --- |

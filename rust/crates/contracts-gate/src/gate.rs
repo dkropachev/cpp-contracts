@@ -1555,8 +1555,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         );
                     }
                 }
-                let matched = match_target_boundaries(
-                    &registry,
+                let matched = matcher.match_target(
                     std::slice::from_ref(&rep.qualified_name),
                     std::slice::from_ref(&rep.source_file),
                     None,
