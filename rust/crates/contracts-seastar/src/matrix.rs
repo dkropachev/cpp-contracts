@@ -14,7 +14,7 @@ use contracts_schema::{
     strict_contained_path, AnnotationStatus, BoundaryVerdict, ProgressRecord, ProofStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,10 +54,85 @@ pub struct SeastarExecutableMatrixResult {
     pub unconditional_proved: bool,
     pub declared_profiles: Vec<String>,
     pub pilot_runs: Vec<SeastarMatrixPilotSummary>,
+    pub bitfield_getter_checks: BTreeMap<String, serde_json::Value>,
     pub replayed_receipts: Vec<String>,
     pub matrix_report: MatrixEvaluationReport,
     pub progress: ProgressRecord,
     pub fingerprint: String,
+}
+
+const FRAME_HEADER_GETTERS: &[contracts_exec::bitfield::GetterSpec<'static>] = &[
+    contracts_exec::bitfield::GetterSpec { symbol: "read_fin", method: "get_fin", field: "fin" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_rsv1", method: "get_rsv1", field: "rsv1" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_rsv2", method: "get_rsv2", field: "rsv2" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_rsv3", method: "get_rsv3", field: "rsv3" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_opcode", method: "get_opcode", field: "opcode" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_masked", method: "get_masked", field: "masked" },
+    contracts_exec::bitfield::GetterSpec { symbol: "read_length", method: "get_length", field: "length" },
+];
+
+fn check_bitfield_getters(
+    seastar_root: &Path,
+    work_dir: &Path,
+    clang_bin: Option<&Path>,
+) -> Result<BTreeMap<String, serde_json::Value>, SeastarError> {
+    let compiler_path = match clang_bin {
+        Some(p) => p.to_path_buf(),
+        None => contracts_exec::llvm_ir::discover_compiler("clang++")?,
+    };
+    let compiler = contracts_exec::llvm_ir::probe_compiler_identity(&compiler_path)?;
+    let header_path = strict_contained_path(seastar_root, "include/seastar/websocket/parser.hh")?;
+    let header_sha = contracts_schema::sha256_file(&header_path)?;
+    let mut out = BTreeMap::new();
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        let flags = crate::gate::flags(profile)?;
+        if flags.iter().any(|arg| arg.starts_with("-fsanitize=")) {
+            out.insert(
+                profile.to_string(),
+                serde_json::json!({
+                    "profile": profile,
+                    "status": "unsupported",
+                    "executable_outcome": "unproved",
+                    "whole_project_complete": false,
+                    "reason": "sanitizer callbacks and shadow memory require additional instruction and runtime checks",
+                }),
+            );
+            continue;
+        }
+        let sub = work_dir.join(format!("bitfield-getters-{profile}"));
+        if sub.exists() {
+            fs::remove_dir_all(&sub).map_err(|source| SeastarError::Io {
+                path: sub.clone(),
+                source,
+            })?;
+        }
+        let batch = contracts_exec::bitfield::compile_batch(
+            &sub,
+            &compiler,
+            &flags,
+            &seastar_root.join("include"),
+            "seastar/websocket/parser.hh",
+            "seastar::experimental::websocket::frame_header",
+            FRAME_HEADER_GETTERS,
+        )?;
+        if contracts_schema::sha256_file(&header_path)? != header_sha {
+            return Err(SeastarError::Matrix(
+                "websocket parser header changed during bitfield getter check".into(),
+            ));
+        }
+        out.insert(
+            profile.to_string(),
+            serde_json::json!({
+                "profile": profile,
+                "status": "conditional",
+                "executable_outcome": "unproved",
+                "whole_project_complete": false,
+                "header_sha256": header_sha,
+                "batch": batch,
+            }),
+        );
+    }
+    Ok(out)
 }
 
 fn pilot_root_id(kind: SeastarPilotKind) -> &'static str {
@@ -329,8 +404,11 @@ pub fn run_seastar_executable_matrix(
         ));
     }
 
+    let bitfield_getter_checks =
+        check_bitfield_getters(seastar_root, work_dir, clang_bin.as_deref())?;
+
     let mut result = SeastarExecutableMatrixResult {
-        schema_version: 3,
+        schema_version: 4,
         kind: "seastar-executable-matrix-report".to_string(),
         overall_verdict: matrix_report.overall_verdict,
         unconditional_proved: false,
@@ -339,6 +417,7 @@ pub fn run_seastar_executable_matrix(
             .map(|s| (*s).to_string())
             .collect(),
         pilot_runs: pilot_summaries,
+        bitfield_getter_checks,
         replayed_receipts,
         progress: matrix_report.progress.clone(),
         matrix_report,
