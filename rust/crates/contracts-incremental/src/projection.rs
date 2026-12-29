@@ -70,6 +70,12 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
             evidence.facts[&Kind::SourceContract].clone(),
         );
     }
+    if p["source"]["kind"] == "zero-count-projection" {
+        evidence.facts.insert(
+            Kind::FiniteDecision,
+            evidence.facts[&Kind::SourceContract].clone(),
+        );
+    }
     Ok(evidence)
 }
 

@@ -1767,6 +1767,17 @@ for signed leading counts. The proof assumes Clang's builtin semantics.
 It excludes zero and negative arguments and provides source evidence
 only. A rule file with zero counts rejects `--check-lowering`.
 
+For a production Debug build, pass a single rule to `projection --spec`.
+Add `"translation_unit": "src/example.cc"` to identify the compilation
+database entry that emits the specialization. This path checks the
+sanitized x86-64-v3 LLVM definition, relocatable object, linked symbol
+and sanitizer calls. It requires the positive argument in RDI, a valid
+return address, 40 bytes of private stack and the specified LZCNT and
+TZCNT semantics. The bridge checks each set-bit position and the stack
+accesses. Rattle checks the return calculation on the corresponding
+bit index. The proof covers entry at this symbol. Calls that inline it
+and paths that invoke a sanitizer handler remain outside its scope.
+
 To extend a standalone decision to an optimized probe, add
 `--check-lowering`. This selects `-O2 -fvisibility=hidden` and requires
 a two-byte record, a one-to-seven-bit field, and a supported mask and

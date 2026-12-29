@@ -1,7 +1,7 @@
 //! Finite pure decisions. Compare the implementation and the admissible
 //! results of the contract independently with a reviewed value set.
 mod clang;
-mod zeros;
+pub(crate) mod zeros;
 pub mod probe;
 
 use crate::VerifyError;
