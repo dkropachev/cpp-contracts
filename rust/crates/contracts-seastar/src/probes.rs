@@ -57,15 +57,25 @@ impl<'a> Batch<'a> {
                 )?;
                 contracts_schema::sha256_file(&header)?;
             }
-            flags.push("-idirafter".into());
-            flags.push(
-                generated
-                    .to_str()
-                    .ok_or_else(|| {
-                        SeastarError::FullVerify("non-UTF8 generated include path".into())
-                    })?
-                    .to_string(),
-            );
+            let proto =
+                contracts_schema::strict_contained_path(path, &format!("{profile}/gen/src"))?;
+            let proto = proto
+                .canonicalize()
+                .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
+            contracts_schema::sha256_file(&contracts_schema::strict_contained_path(
+                &proto,
+                "proto/metrics2.pb.h",
+            )?)?;
+            for dir in [proto, generated] {
+                flags.push("-idirafter".into());
+                flags.push(
+                    dir.to_str()
+                        .ok_or_else(|| {
+                            SeastarError::FullVerify("non-UTF8 generated include path".into())
+                        })?
+                        .into(),
+                );
+            }
         }
         Ok(Self {
             profile,
@@ -166,7 +176,20 @@ fn generated_batch_needs_the_selected_profile_and_all_parser_headers() {
         assert!(Batch::new("c++23-dev", Some(root)).is_err());
         std::fs::write(generated.join(format!("{name}.hh")), "// generated").unwrap();
     }
+    assert!(Batch::new("c++23-dev", Some(root)).is_err());
+    let proto = root.join("c++23-dev/gen/src/proto");
+    std::fs::create_dir_all(&proto).unwrap();
+    std::fs::write(proto.join("metrics2.pb.h"), "// generated").unwrap();
     let batch = Batch::new("c++23-dev", Some(root)).unwrap();
+    assert!(batch.flags.contains(
+        &proto
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string()
+    ));
     assert!(batch.generated);
     assert_eq!(batch.headers().len(), 4);
     assert!(Batch::new("c++23-dev", None).unwrap().headers().is_empty());

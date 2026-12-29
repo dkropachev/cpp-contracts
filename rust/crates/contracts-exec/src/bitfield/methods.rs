@@ -1,6 +1,5 @@
-//! Exhaustive LLVM IR, x86-64 object, and linked PIE verification for
-//! non-trivial pure methods on Seastar's two-byte `frame_header` bitfield
-//! record (`is_opcode_known` and `get_rest_of_header_length`).
+//! Exhaustively check two methods on a two-byte record against independent
+//! field policies. Callers select all C++ names and protocol values.
 
 use super::{invalid, layout, Result};
 use crate::{
@@ -13,16 +12,23 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy)]
-struct OpcodeKnownModel {
-    mask: u16,
-    bound: u16,
+/// A flag contributes a fixed cost. Two distinguished tag values add
+/// a further cost. All other tags contribute zero.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LengthPolicy {
+    pub flag_cost: u64,
+    pub additions: [(u16, u64); 2],
 }
 
-impl OpcodeKnownModel {
-    fn eval(&self, word: u16) -> bool {
-        (word & self.mask) < self.bound
-    }
+pub struct RecordMethods<'a> {
+    pub header: &'a str,
+    pub record: &'a str,
+    pub predicate: &'a str,
+    pub decision: super::Decision<'a>,
+    pub length_method: &'a str,
+    pub flag: &'a str,
+    pub tag: &'a str,
+    pub length: LengthPolicy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,55 +97,6 @@ fn extract_ir_function<'a>(module: &'a str, symbol: &str) -> Result<Vec<&'a str>
     found.ok_or_else(invalid)
 }
 
-fn parse_opcode_known_ir(module: &str, symbol: &str) -> Result<OpcodeKnownModel> {
-    check_target_header(module)?;
-    let lines = extract_ir_function(module, symbol)?;
-    if lines.len() != 6 {
-        return Err(invalid());
-    }
-    if !lines[0].contains("zeroext i1 @")
-        || !lines[0].contains("ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0)")
-    {
-        return Err(invalid());
-    }
-    if lines[1] != "  %2 = load i16, ptr %0, align 1" {
-        return Err(invalid());
-    }
-    let mask = lines[2]
-        .strip_prefix("  %3 = and i16 %2, ")
-        .ok_or_else(invalid)?
-        .parse::<u16>()
-        .map_err(|_| invalid())?;
-    let cmp_rhs = lines[3]
-        .strip_prefix("  %4 = icmp samesign ult i16 %3, ")
-        .or_else(|| lines[3].strip_prefix("  %4 = icmp ult i16 %3, "))
-        .ok_or_else(invalid)?;
-    let bound = cmp_rhs.parse::<u16>().map_err(|_| invalid())?;
-    // For `icmp samesign ult`, both operands must be non-negative as i16 (< 32768).
-    if lines[3].contains("samesign") && (mask >= 32768 || bound >= 32768) {
-        return Err(invalid());
-    }
-    if lines[4] != "  ret i1 %4" || lines[5] != "}" {
-        return Err(invalid());
-    }
-    Ok(OpcodeKnownModel { mask, bound })
-}
-
-fn parse_opcode_known_x86(code: &[u8]) -> Result<OpcodeKnownModel> {
-    match code {
-        // movzwl (%rdi), %eax ; and $imm8, %eax ; cmp $imm8, %ax ; setb %al ; ret
-        [0x0f, 0xb7, 0x07, 0x83, 0xe0, mask, 0x66, 0x83, 0xf8, bound, 0x0f, 0x92, 0xc0, 0xc3]
-            if *mask < 128 && *bound < 128 =>
-        {
-            Ok(OpcodeKnownModel {
-                mask: u16::from(*mask),
-                bound: u16::from(*bound),
-            })
-        }
-        _ => Err(invalid()),
-    }
-}
-
 fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
     check_target_header(module)?;
     let raw = extract_ir_function(module, symbol)?;
@@ -152,7 +109,8 @@ fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
         return Err(invalid());
     }
     if !lines[0].contains(" i64 @")
-        || !lines[0].contains("ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0)")
+        || !lines[0]
+            .contains("ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0)")
     {
         return Err(invalid());
     }
@@ -226,7 +184,9 @@ fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
         if lines[idx + 2] != format!("  br label %{def_label}") {
             return Err(invalid());
         }
-        branch_vals.insert(lbl, (var, val, disjoint));
+        if branch_vals.insert(lbl, (var, val, disjoint)).is_some() || lbl == def_label {
+            return Err(invalid());
+        }
         idx += 3;
     }
 
@@ -242,11 +202,11 @@ fn parse_rest_len_ir(module: &str, symbol: &str) -> Result<RestLenModel> {
         .ok_or_else(invalid)?;
     let (v0, val0, d0) = *branch_vals.get(cases[0].1).ok_or_else(invalid)?;
     let (v1, val1, d1) = *branch_vals.get(cases[1].1).ok_or_else(invalid)?;
-    let expected_incoming: BTreeMap<&str, &str> = BTreeMap::from([
-        (cases[0].1, v0),
-        (cases[1].1, v1),
-        ("1", "%5"),
-    ]);
+    if cases[0].0 == cases[1].0 || cases[0].1 == cases[1].1 || v0 == v1 {
+        return Err(invalid());
+    }
+    let expected_incoming: BTreeMap<&str, &str> =
+        BTreeMap::from([(cases[0].1, v0), (cases[1].1, v1), ("1", "%5")]);
     let mut actual_incoming = BTreeMap::new();
     let trimmed_phi = phi_rhs
         .strip_prefix('[')
@@ -291,21 +251,8 @@ fn parse_rest_len_x86(code: &[u8]) -> Result<RestLenModel> {
     // 29: 48 83 c8 <val_a>     or     $val_a, %rax
     // 33: c3                   ret
     match code {
-        [
-            0x0f, 0xb7, 0x0f,
-            0x89, 0xc8,
-            0xc1, 0xe8, sh_m,
-            0x83, 0xe0, mask_m,
-            0xc1, 0xe9, sh_l,
-            0x83, 0xf9, c_a,
-            0x74, rel_a,
-            0x83, 0xf9, c_b,
-            0x75, rel_def,
-            0x48, 0x83, 0xc8, val_b,
-            0xc3,
-            0x48, 0x83, 0xc8, val_a,
-            0xc3,
-        ] if *sh_m < 16
+        [0x0f, 0xb7, 0x0f, 0x89, 0xc8, 0xc1, 0xe8, sh_m, 0x83, 0xe0, mask_m, 0xc1, 0xe9, sh_l, 0x83, 0xf9, c_a, 0x74, rel_a, 0x83, 0xf9, c_b, 0x75, rel_def, 0x48, 0x83, 0xc8, val_b, 0xc3, 0x48, 0x83, 0xc8, val_a, 0xc3]
+            if *sh_m < 16
             && *mask_m < 128
             && *sh_l < 16
             && *c_a < 128
@@ -330,67 +277,78 @@ fn parse_rest_len_x86(code: &[u8]) -> Result<RestLenModel> {
     }
 }
 
-fn compare_opcode_known(
-    opcode_bits: (u32, u32),
-    ir: OpcodeKnownModel,
-    x86: OpcodeKnownModel,
-) -> Result<()> {
-    for word in 0..=u16::MAX {
-        let opcode = (word >> opcode_bits.0) & ((1u16 << opcode_bits.1) - 1);
-        let expected = matches!(opcode, 0 | 1 | 2 | 8 | 9 | 10);
-        if ir.eval(word) != expected || x86.eval(word) != expected {
-            return Err(ExecError::Extraction(format!(
-                "is_opcode_known disagreement on input {word:#06x}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn compare_rest_len(
+    policy: LengthPolicy,
     masked_bits: (u32, u32),
     length_bits: (u32, u32),
     ir: RestLenModel,
     x86: RestLenModel,
 ) -> Result<()> {
+    if masked_bits.1 != 1
+        || policy.additions[0].0 == policy.additions[1].0
+        || policy
+            .additions
+            .iter()
+            .any(|(tag, _)| *tag >= 1u16 << length_bits.1)
+    {
+        return Err(invalid());
+    }
     for word in 0..=u16::MAX {
         let masked = (word >> masked_bits.0) & ((1u16 << masked_bits.1) - 1);
         let length = (word >> length_bits.0) & ((1u16 << length_bits.1) - 1);
-        let expected = (if masked != 0 { 4u64 } else { 0 })
-            + match length {
-                126 => 2,
-                127 => 8,
-                _ => 0,
-            };
+        let base = if masked != 0 { policy.flag_cost } else { 0 };
+        let extra = policy
+            .additions
+            .iter()
+            .find(|(tag, _)| *tag == length)
+            .map_or(0, |(_, n)| *n);
+        let expected = base.checked_add(extra).ok_or_else(invalid)?;
         if ir.eval(word)? != expected || x86.eval(word)? != expected {
             return Err(ExecError::Extraction(format!(
-                "get_rest_of_header_length disagreement on input {word:#06x}"
+                "length disagreement on input {word:#06x}"
             )));
         }
     }
     Ok(())
 }
 
-/// Compile and exhaustively verify `frame_header::is_opcode_known()` and
-/// `frame_header::get_rest_of_header_length()` in a single translation unit
-/// and linked PIE image against live Clang record layout, LLVM IR, and x86-64
-/// object bytes over all 65,536 two-byte header inputs.
-pub fn compile_frame_header_methods(
+/// Compile both public methods together and validate their complete bodies.
+pub fn compile_record_methods(
     work: &Path,
     compiler: &crate::llvm_ir::CompilerIdentity,
     flags: &[String],
     include: &Path,
+    spec: &RecordMethods<'_>,
 ) -> Result<Value> {
     if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
         return Err(invalid());
     }
-    let header = "seastar/websocket/parser.hh";
-    let record = "seastar::experimental::websocket::frame_header";
+    let (header, record, predicate, length_method) =
+        (spec.header, spec.record, spec.predicate, spec.length_method);
+    if !header
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+        || header.split('/').any(|s| matches!(s, "" | "." | ".."))
+        || !record.split("::").all(super::valid_ident)
+        || ![
+            predicate,
+            length_method,
+            spec.flag,
+            spec.tag,
+            spec.decision.field,
+        ]
+        .into_iter()
+        .all(super::valid_ident)
+        || predicate == length_method
+        || spec.flag == spec.tag
+    {
+        return Err(invalid());
+    }
     let source = format!(
         "#include <{header}>\n\
          #include <cstdint>\n\
-         extern \"C\" bool check_opcode_known({record} &x) {{ return x.is_opcode_known(); }}\n\
-         extern \"C\" uint64_t check_rest_len({record} &x) {{ return x.get_rest_of_header_length(); }}\n"
+         extern \"C\" bool check_predicate({record} &x) {{ return x.{predicate}(); }}\n\
+         extern \"C\" uint64_t check_length({record} &x) {{ return x.{length_method}(); }}\n"
     );
     std::fs::create_dir_all(work).map_err(|e| ExecError::Extraction(e.to_string()))?;
     contracts_schema::atomic_write_bytes(&work.join("methods.cc"), source.as_bytes())?;
@@ -431,7 +389,7 @@ pub fn compile_frame_header_methods(
         &[
             "-nostdlib",
             "-pie",
-            "-Wl,-e,check_opcode_known,-u,check_rest_len,--gc-sections",
+            "-Wl,-e,check_predicate,-u,check_length,--gc-sections",
             "methods.o",
             "-o",
             "methods.pie",
@@ -439,28 +397,30 @@ pub fn compile_frame_header_methods(
         false,
     )?;
 
-    let opcode_bits = layout(&dump, record, "opcode")?;
-    let masked_bits = layout(&dump, record, "masked")?;
-    let length_bits = layout(&dump, record, "length")?;
+    let opcode_bits = layout(&dump, record, spec.decision.field)?;
+    let masked_bits = layout(&dump, record, spec.flag)?;
+    let length_bits = layout(&dump, record, spec.tag)?;
     let ir = read_regular_to_string(&work.join("methods.ll"))?;
     let obj = parse_elf64_object(&work.join("methods.o"))?;
 
-    let sym_opcode = obj.get_function("check_opcode_known")?;
-    let body_opcode = Body::leaf("check_opcode_known", &sym_opcode.raw_bytes);
+    let sym_opcode = obj.get_function("check_predicate")?;
+    let body_opcode = Body::leaf("check_predicate", &sym_opcode.raw_bytes);
     body_opcode.check_object(&obj)?;
-    compare_opcode_known(
+    let decision = super::decision::verify(
+        "check_predicate",
+        &spec.decision,
         opcode_bits,
-        parse_opcode_known_ir(&ir, "check_opcode_known")?,
-        parse_opcode_known_x86(&sym_opcode.raw_bytes)?,
+        &ir,
+        &sym_opcode.raw_bytes,
     )?;
-
-    let sym_rest = obj.get_function("check_rest_len")?;
-    let body_rest = Body::leaf("check_rest_len", &sym_rest.raw_bytes);
+    let sym_rest = obj.get_function("check_length")?;
+    let body_rest = Body::leaf("check_length", &sym_rest.raw_bytes);
     body_rest.check_object(&obj)?;
     compare_rest_len(
+        spec.length,
         masked_bits,
         length_bits,
-        parse_rest_len_ir(&ir, "check_rest_len")?,
+        parse_rest_len_ir(&ir, "check_length")?,
         parse_rest_len_x86(&sym_rest.raw_bytes)?,
     )?;
 
@@ -475,17 +435,17 @@ pub fn compile_frame_header_methods(
         "header": header,
         "methods": [
             {
-                "symbol": "check_opcode_known",
-                "method": format!("{record}::is_opcode_known"),
-                "fields": [{"field": "opcode", "offset": opcode_bits.0, "width": opcode_bits.1}],
+                "symbol": "check_predicate",
+                "method": format!("{record}::{predicate}"),"decision":decision,
+                "fields": [{"field":spec.decision.field, "offset": opcode_bits.0, "width": opcode_bits.1}],
                 "inputs": 65536,
             },
             {
-                "symbol": "check_rest_len",
-                "method": format!("{record}::get_rest_of_header_length"),
+                "symbol": "check_length",
+                "method": format!("{record}::{length_method}"),"length":spec.length,
                 "fields": [
-                    {"field": "masked", "offset": masked_bits.0, "width": masked_bits.1},
-                    {"field": "length", "offset": length_bits.0, "width": length_bits.1},
+                    {"field":spec.flag, "offset": masked_bits.0, "width": masked_bits.1},
+                    {"field":spec.tag, "offset": length_bits.0, "width": length_bits.1},
                 ],
                 "inputs": 65536,
             },
@@ -512,14 +472,14 @@ mod tests {
     const SAMPLE_IR: &str = r#"target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
-define hidden zeroext i1 @check_opcode_known(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {
+define hidden zeroext i1 @check_predicate(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {
   %2 = load i16, ptr %0, align 1
   %3 = and i16 %2, 112
   %4 = icmp samesign ult i16 %3, 48
   ret i1 %4
 }
 
-define hidden range(i64 0, 16) i64 @check_rest_len(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {
+define hidden range(i64 0, 16) i64 @check_length(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {
   %2 = load i16, ptr %0, align 1
   %3 = lshr i16 %2, 6
   %4 = and i16 %3, 4
@@ -553,34 +513,55 @@ define hidden range(i64 0, 16) i64 @check_rest_len(ptr noundef nonnull readonly 
     ];
 
     #[test]
-    fn frame_header_methods_accept_exact_ir_and_x86_and_reject_mutants() {
-        let ir_op = parse_opcode_known_ir(SAMPLE_IR, "check_opcode_known").unwrap();
-        let x86_op = parse_opcode_known_x86(OPCODE_X86).unwrap();
-        compare_opcode_known((4, 4), ir_op, x86_op).unwrap();
-
-        // Negative controls for is_opcode_known.
-        assert!(parse_opcode_known_ir(&SAMPLE_IR.replace("load i16", "load volatile i16"), "check_opcode_known").is_err());
-        let bad_ir = parse_opcode_known_ir(&SAMPLE_IR.replace(", 48", ", 64"), "check_opcode_known").unwrap();
-        assert!(compare_opcode_known((4, 4), bad_ir, x86_op).is_err());
-        let mut bad_x86 = OPCODE_X86.to_vec();
-        bad_x86[5] = 0x60;
-        let bad_x86_m = parse_opcode_known_x86(&bad_x86).unwrap();
-        assert!(compare_opcode_known((4, 4), ir_op, bad_x86_m).is_err());
-
-        let ir_rest = parse_rest_len_ir(SAMPLE_IR, "check_rest_len").unwrap();
+    fn record_methods_accept_exact_ir_and_x86_and_reject_mutants() {
+        let rule = super::super::Decision {
+            field: "code",
+            width: 4,
+            accepted: &[0, 1, 2, 8, 9, 10],
+        };
+        let check = |ir: &str, bytes: &[u8]| {
+            super::super::decision::verify("check_predicate", &rule, (4, 4), ir, bytes)
+        };
+        check(SAMPLE_IR, OPCODE_X86).unwrap();
+        assert!(check(
+            &SAMPLE_IR.replace("load i16", "load volatile i16"),
+            OPCODE_X86
+        )
+        .is_err());
+        assert!(check(&SAMPLE_IR.replace(", 48", ", 64"), OPCODE_X86).is_err());
+        let mut bad = OPCODE_X86.to_vec();
+        bad[5] = 0x60;
+        assert!(check(SAMPLE_IR, &bad).is_err());
+        let policy = LengthPolicy {
+            flag_cost: 4,
+            additions: [(126, 2), (127, 8)],
+        };
+        let ir_rest = parse_rest_len_ir(SAMPLE_IR, "check_length").unwrap();
         let x86_rest = parse_rest_len_x86(REST_X86).unwrap();
-        compare_rest_len((8, 1), (9, 7), ir_rest, x86_rest).unwrap();
+        compare_rest_len(policy, (8, 1), (9, 7), ir_rest, x86_rest).unwrap();
 
-        // Negative controls for get_rest_of_header_length.
-        assert!(parse_rest_len_ir(&SAMPLE_IR.replace("load i16", "load volatile i16"), "check_rest_len").is_err());
-        let bad_rest_ir = parse_rest_len_ir(&SAMPLE_IR.replace("or disjoint i64 %5, 2", "or disjoint i64 %5, 4"), "check_rest_len").unwrap();
-        assert!(compare_rest_len((8, 1), (9, 7), bad_rest_ir, x86_rest).is_err());
+        let other = LengthPolicy {
+            flag_cost: 2,
+            ..policy
+        };
+        assert!(compare_rest_len(other, (8, 1), (9, 7), ir_rest, x86_rest).is_err());
+        assert!(parse_rest_len_ir(
+            &SAMPLE_IR.replace("load i16", "load volatile i16"),
+            "check_length"
+        )
+        .is_err());
+        let bad_rest_ir = parse_rest_len_ir(
+            &SAMPLE_IR.replace("or disjoint i64 %5, 2", "or disjoint i64 %5, 4"),
+            "check_length",
+        )
+        .unwrap();
+        assert!(compare_rest_len(policy, (8, 1), (9, 7), bad_rest_ir, x86_rest).is_err());
         let mut bad_jump = REST_X86.to_vec();
         bad_jump[18] = 0x09;
         assert!(parse_rest_len_x86(&bad_jump).is_err());
         let mut bad_const = REST_X86.to_vec();
         bad_const[27] = 0x04;
         let bad_const_m = parse_rest_len_x86(&bad_const).unwrap();
-        assert!(compare_rest_len((8, 1), (9, 7), ir_rest, bad_const_m).is_err());
+        assert!(compare_rest_len(policy, (8, 1), (9, 7), ir_rest, bad_const_m).is_err());
     }
 }

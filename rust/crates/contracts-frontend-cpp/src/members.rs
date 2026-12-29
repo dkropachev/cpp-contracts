@@ -56,6 +56,7 @@ pub enum Read {
     },
     EnumField(String),
     RefField(String),
+    CopyField(String),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub enum Member {
         parameters: Vec<String>,
         assignments: BTreeMap<String, Initial>,
     },
+    NoOp,
 }
 
 pub fn scalar(ty: &str) -> bool {
@@ -236,12 +238,12 @@ fn integer_literal(n: &Value) -> Option<u128> {
     let n = strip_noop(n);
     match n["kind"].as_str()? {
         "IntegerLiteral" => n["value"].as_str()?.parse::<u128>().ok(),
+        "ConstantExpr" => n["value"].as_str()?.parse::<u128>().ok(),
         "ImplicitCastExpr" if n["castKind"] == "IntegralCast" && scalar(ty(n)?) => {
             let inner = strip_noop(one(n)?);
-            if inner["kind"] == "IntegerLiteral" {
-                inner["value"].as_str()?.parse::<u128>().ok()
-            } else {
-                None
+            match inner["kind"].as_str()? {
+                "IntegerLiteral" | "ConstantExpr" => inner["value"].as_str()?.parse::<u128>().ok(),
+                _ => None,
             }
         }
         _ => None,
@@ -393,13 +395,26 @@ fn read(n: &Value) -> Option<Read> {
     }
 }
 
-fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[&str]) -> Option<Initial> {
+fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -> Option<Initial> {
+    let value = if value["kind"] == "CXXDefaultInitExpr" {
+        one(value)?
+    } else {
+        value
+    };
     if ty(value)? != expected_ty {
         return None;
     }
     let inner = strip_noop(value);
     match inner["kind"].as_str()? {
         "CXXBoolLiteralExpr" => Some(Initial::Bool(inner["value"].as_bool()?)),
+        "CXXNullPtrLiteralExpr" if expected_ty.ends_with(" *") => Some(Initial::Zero),
+        "ImplicitCastExpr"
+            if inner["castKind"] == "NullToPointer"
+                && expected_ty.ends_with(" *")
+                && one(inner).is_some_and(|c| c["kind"] == "CXXNullPtrLiteralExpr") =>
+        {
+            Some(Initial::Zero)
+        }
         _ if integer_literal(inner).is_some() && expected_ty != "bool" => {
             let v = integer_literal(inner)?;
             Some(if v == 0 {
@@ -414,7 +429,9 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[&str]) -> Option
                 return None;
             }
             let id = reference["referencedDecl"]["id"].as_str()?;
-            Some(Initial::Parameter(param_ids.iter().position(|x| *x == id)?))
+            Some(Initial::Parameter(
+                param_ids.iter().position(|x| *x == Some(id))?,
+            ))
         }
     }
 }
@@ -427,21 +444,41 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
     let mut fields = BTreeMap::new();
+    let mut seen_fields = BTreeSet::new();
     for n in initializers {
         match n["kind"].as_str()? {
-            "ParmVarDecl" if value_type(ty(n)?) => {
-                parameters.push(n["name"].as_str()?.to_owned());
-                ids.push(n["id"].as_str()?);
+            "ParmVarDecl" => {
+                let param_ty = ty(n)?;
+                parameters.push(n["name"].as_str().unwrap_or_default().to_owned());
+                if value_type(param_ty) {
+                    ids.push(n["id"].as_str());
+                } else {
+                    ids.push(None);
+                }
             }
-            "CXXCtorInitializer" if n["anyInit"]["kind"] == "FieldDecl" => {
-                let f = &n["anyInit"];
-                let f_ty = ty(f)?;
-                if !value_type(f_ty) {
+            "CXXCtorInitializer" => {
+                if n["isDelegating"] == true {
                     return None;
                 }
-                let value = one(n)?;
-                let initial = parse_initial(value, f_ty, &ids)?;
-                if fields.insert(f["name"].as_str()?.into(), initial).is_some() {
+                if n["anyInit"]["kind"] == "FieldDecl" {
+                    let f = &n["anyInit"];
+                    let fname = f["name"].as_str()?.to_owned();
+                    if !seen_fields.insert(fname.clone()) {
+                        return None;
+                    }
+                    let f_ty = ty(f)?;
+                    if value_type(f_ty) {
+                        if let Some(initial) =
+                            one(n).and_then(|value| parse_initial(value, f_ty, &ids))
+                        {
+                            fields.insert(fname, initial);
+                            continue;
+                        }
+                    }
+                }
+                // Non-value-type sibling or base initializers are ignored only
+                // if they do not reference `this`.
+                if has_this(n) {
                     return None;
                 }
             }
@@ -451,7 +488,19 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
     (!fields.is_empty()).then_some(Member::Constructor { parameters, fields })
 }
 
-fn setter(nodes: &[Value], record: &str) -> Option<Member> {
+fn is_return_deref_this(stmt: &Value, record: &str) -> bool {
+    if stmt["kind"] != "ReturnStmt" {
+        return false;
+    }
+    let Some(expr) = one(stmt).map(strip_noop) else {
+        return false;
+    };
+    expr["kind"] == "UnaryOperator"
+        && expr["opcode"] == "*"
+        && one(expr).is_some_and(|c| c["kind"] == "CXXThisExpr" && receiver_matches(c, record))
+}
+
+fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || children(body).is_empty() {
         return None;
@@ -463,10 +512,20 @@ fn setter(nodes: &[Value], record: &str) -> Option<Member> {
             return None;
         }
         parameters.push(p["name"].as_str()?.to_owned());
-        ids.push(p["id"].as_str()?);
+        ids.push(Some(p["id"].as_str()?));
     }
+    let stmts = children(body);
+    let assign_stmts = if fluent {
+        let (last, rest) = stmts.split_last()?;
+        if !is_return_deref_this(last, record) {
+            return None;
+        }
+        rest
+    } else {
+        stmts
+    };
     let mut assignments = BTreeMap::new();
-    for stmt in children(body) {
+    for stmt in assign_stmts {
         if stmt["kind"] != "BinaryOperator" || stmt["opcode"] != "=" {
             return None;
         }
@@ -563,10 +622,17 @@ fn cleanup(n: &Value) -> Option<Member> {
     })
 }
 
+fn normalize_anon(s: &str) -> String {
+    s.replace("(anonymous namespace)", "(anonymous)")
+}
+
 fn receiver_matches(n: &Value, record: &str) -> bool {
     if n["kind"] == "CXXThisExpr" {
-        return ty(n)
-            .is_some_and(|t| t.trim_start_matches("const ").strip_suffix(" *") == Some(record));
+        return ty(n).is_some_and(|t| {
+            t.trim_start_matches("const ")
+                .strip_suffix(" *")
+                .is_some_and(|r| r == record || normalize_anon(r) == normalize_anon(record))
+        });
     }
     if matches!(
         n["kind"].as_str(),
@@ -698,15 +764,31 @@ fn split_signature(sig: &str) -> Option<(&str, &str)> {
     Some((sig[..idx].trim_end(), &sig[idx + 1..]))
 }
 
-fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
-    let (body, params) = nodes.split_last()?;
+fn is_static_assert_stmt(stmt: &Value) -> bool {
+    stmt["kind"] == "DeclStmt"
+        && !children(stmt).is_empty()
+        && children(stmt)
+            .iter()
+            .all(|d| d["kind"] == "StaticAssertDecl")
+}
+
+fn single_return_stmt(body: &Value) -> Option<&Value> {
     if body["kind"] != "CompoundStmt" {
         return None;
     }
-    let ret = one(body)?;
-    if ret["kind"] != "ReturnStmt" {
+    let stmts: Vec<&Value> = children(body)
+        .iter()
+        .filter(|s| !is_static_assert_stmt(s))
+        .collect();
+    let [ret] = stmts.as_slice() else {
         return None;
-    }
+    };
+    (ret["kind"] == "ReturnStmt").then_some(*ret)
+}
+
+fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
+    let (body, params) = nodes.split_last()?;
+    let ret = single_return_stmt(body)?;
     let expression = one(ret)?;
     let (result_ty, _) = split_signature(&block.bind.canonical_signature)?;
     if !scalar(result_ty) || ty(expression)? != result_ty {
@@ -834,6 +916,34 @@ fn enum_field(n: &Value) -> Option<String> {
     Some(value["name"].as_str()?.into())
 }
 
+// A class parameter passed by value can modify the receiver or throw on
+// destruction even if there is no statement in the body.
+fn inert_parameter(p: &Value) -> bool {
+    p["kind"] == "ParmVarDecl" && ty(p).is_some_and(|t| {
+        value_type(t) || t.ends_with(" &") || t.ends_with(" &&")
+    })
+}
+
+fn copy_field(n: &Value, result_ty: &str) -> Option<String> {
+    let n = strip_noop(n);
+    if n["kind"] != "CXXConstructExpr" || n["constructionKind"] != "complete" {
+        return None;
+    }
+    let ctor = n["ctorType"]["qualType"].as_str()?;
+    let (param, suffix) = ctor.strip_prefix("void (const ")?.split_once(" &)")?;
+    if !same_qualified_name(param, result_ty)
+        || !matches!(suffix, " noexcept" | " noexcept(true)")
+    {
+        return None;
+    }
+    let arg = strip_noop(one(n)?);
+    let arg_ty = ty(arg)?;
+    if arg_ty.contains("volatile") || !same_qualified_name(strip_top_const(arg_ty), result_ty) {
+        return None;
+    }
+    member_path(arg)
+}
+
 fn strip_comments(nodes: &[Value]) -> Vec<Value> {
     nodes
         .iter()
@@ -874,7 +984,23 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             let (result_ty, signature) = split_signature(&block.bind.canonical_signature)?;
             if result_ty == "void" {
                 let record = block.qualified_name.rsplit_once("::")?.0;
-                return setter(&executable, record);
+                if let Some((body, params)) = executable.split_last() {
+                    if body["kind"] == "CompoundStmt"
+                        && children(body).is_empty()
+                        && params.iter().all(inert_parameter)
+                    {
+                        return Some(Member::NoOp);
+                    }
+                }
+                return setter(&executable, record, false);
+            }
+            if lvalue_ref_type(result_ty) {
+                let record = block.qualified_name.rsplit_once("::")?.0;
+                if same_ref_target_type(record, result_ty) {
+                    if let Some(fluent) = setter(&executable, record, true) {
+                        return Some(fluent);
+                    }
+                }
             }
             if executable.len() == 2 && result_ty == "bool" && executable[0]["kind"] == "ParmVarDecl"
             {
@@ -893,11 +1019,8 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 return None;
             }
             let body = &executable[0];
-            let ret = one(body)?;
+            let ret = single_return_stmt(body)?;
             let expression = one(ret)?;
-            if body["kind"] != "CompoundStmt" || ret["kind"] != "ReturnStmt" {
-                return None;
-            }
             let record = block.qualified_name.rsplit_once("::")?.0;
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
@@ -917,7 +1040,12 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 {
                     return None;
                 }
-                return Some(Member::Getter(Read::EnumField(enum_field(expression)?)));
+                if let Some(field) = enum_field(expression) {
+                    return Some(Member::Getter(Read::EnumField(field)));
+                }
+                return Some(Member::Getter(Read::CopyField(copy_field(
+                    expression, result_ty,
+                )?)));
             }
             if !same_value_type(ty(expression)?, result_ty) {
                 return None;
@@ -973,7 +1101,7 @@ fn inspect_chunk(
     if !offsets.iter().any(|s| part.contains(s)) {
         return Ok(());
     }
-    let decl: Value = serde_json::from_str(part)?;
+    let decl: Value = crate::ast_json::declaration(part)?;
     let Some(file) = decl["loc"]["file"].as_str() else {
         return Ok(());
     };
@@ -1202,8 +1330,88 @@ mod tests {
                 ]}
             ]}),
         ];
-        assert!(matches!(setter(&set_nodes, "box"), Some(Member::Setter { .. })));
-        assert!(setter(&set_nodes, "other").is_none());
+        assert!(matches!(setter(&set_nodes, "box", false), Some(Member::Setter { .. })));
+        assert!(setter(&set_nodes, "other", false).is_none());
+
+        let mut fluent_nodes = set_nodes.clone();
+        fluent_nodes[1]["inner"].as_array_mut().unwrap().push(json!({
+            "kind":"ReturnStmt",
+            "inner":[{"kind":"UnaryOperator","opcode":"*","type":{"qualType":"box"},
+                "inner":[{"kind":"CXXThisExpr","type":{"qualType":"box *"}}]}]
+        }));
+        assert!(matches!(setter(&fluent_nodes, "box", true), Some(Member::Setter { .. })));
+        assert!(setter(&fluent_nodes, "box", false).is_none());
+        assert!(setter(&fluent_nodes, "other", true).is_none());
+    }
+
+    #[test]
+    fn empty_body_requires_inert_argument_teardown() {
+        let param = |name: &str| json!({"kind":"ParmVarDecl","type":{"qualType":name}});
+        for t in ["int", "release_guard *", "release_guard &", "const release_guard &", "release_guard &&"] {
+            assert!(inert_parameter(&param(t)), "{t}");
+        }
+        for t in ["release_guard", "std::unique_ptr<owner>", "token_t"] {
+            assert!(!inert_parameter(&param(t)), "{t}");
+        }
+        assert!(!inert_parameter(&json!({"kind":"ParmVarDecl"})));
+    }
+
+    #[test]
+    fn default_init_sibling_ctors_copy_fields_and_anonymous_receivers() {
+        // Constructor with CXXDefaultInitExpr + non-interfering base initializer.
+        let ctor_nodes = vec![
+            json!({"kind":"ParmVarDecl","id":"p0","name":"s","type":{"qualType":"const std::string &"}}),
+            json!({"kind":"ParmVarDecl","id":"p1","name":"n","type":{"qualType":"unsigned int"}}),
+            json!({"kind":"CXXCtorInitializer","baseInit":{"qualType":"base"},"inner":[{"kind":"CXXConstructExpr"}]}),
+            json!({"kind":"CXXCtorInitializer","anyInit":{"kind":"FieldDecl","name":"_n","type":{"qualType":"unsigned int"}},
+                "inner":[{"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":{"qualType":"unsigned int"},
+                    "inner":[{"kind":"DeclRefExpr","type":{"qualType":"unsigned int"},"referencedDecl":{"id":"p1","name":"n"}}]}]}),
+            json!({"kind":"CXXCtorInitializer","anyInit":{"kind":"FieldDecl","name":"_flag","type":{"qualType":"bool"}},
+                "inner":[{"kind":"CXXDefaultInitExpr","type":{"qualType":"bool"},"inner":[{"kind":"CXXBoolLiteralExpr","type":{"qualType":"bool"},"value":false}]}]}),
+            json!({"kind":"CompoundStmt","inner":[]}),
+        ];
+        assert_eq!(
+            constructor(&ctor_nodes),
+            Some(Member::Constructor {
+                parameters: vec!["s".into(), "n".into()],
+                fields: BTreeMap::from([
+                    ("_flag".into(), Initial::Bool(false)),
+                    ("_n".into(), Initial::Parameter(1)),
+                ]),
+            })
+        );
+        // Delegating constructor must be rejected.
+        let mut delegating = ctor_nodes.clone();
+        delegating[2]["isDelegating"] = json!(true);
+        assert!(constructor(&delegating).is_none());
+        // Sibling initializer referencing `this` must be rejected.
+        let mut self_ref = ctor_nodes.clone();
+        self_ref[2]["inner"][0]["inner"] = json!([{"kind":"CXXThisExpr","type":{"qualType":"derived *"}}]);
+        assert!(constructor(&self_ref).is_none());
+
+        // Anonymous namespace normalization.
+        let anon_this = json!({"kind":"CXXThisExpr","type":{"qualType":"const seastar::(anonymous namespace)::pipe *"}});
+        assert!(receiver_matches(&anon_this, "seastar::(anonymous)::pipe"));
+        assert!(!receiver_matches(&anon_this, "seastar::(anonymous)::other"));
+
+        // By-value copy field getter.
+        let copy_expr = json!({
+            "kind":"CXXConstructExpr","constructionKind":"complete",
+            "type":{"qualType":"connection_id"},
+            "ctorType":{"qualType":"void (const connection_id &) noexcept"},
+            "inner":[{"kind":"MemberExpr","name":"_id","isArrow":true,"referencedMemberDecl":"f1",
+                "type":{"qualType":"const connection_id"},
+                "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const conn *"}}]}]
+        });
+        assert_eq!(
+            copy_field(&copy_expr, "seastar::rpc::connection_id"),
+            Some("_id".into())
+        );
+        let mut bad_copy = copy_expr.clone();
+        for t in ["void (int)", "void (const connection_id &)", "void (const connection_id &) noexcept(false)", "void (const other &) noexcept"] {
+            bad_copy["ctorType"]["qualType"] = json!(t);
+            assert!(copy_field(&bad_copy, "seastar::rpc::connection_id").is_none(), "{t}");
+        }
     }
 
     #[test]

@@ -37,6 +37,26 @@ fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>
     Some(expected)
 }
 
+fn field_path(s: &str) -> bool {
+    !s.is_empty() && s.split('.').all(ident)
+}
+
+fn preserved_fields(clause: &str) -> Option<Vec<String>> {
+    let mut fields = Vec::new();
+    for item in clause.split(" && ") {
+        let (lhs, rhs) = item.split_once(" == ")?;
+        let path = lhs.strip_prefix("self.")?;
+        if !field_path(path) || rhs != format!("old(self.{path})") {
+            return None;
+        }
+        if fields.iter().any(|f| f == path) {
+            return None;
+        }
+        fields.push(path.to_owned());
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
     let idx = sig.find('(')?;
     Some((sig[..idx].trim_end(), &sig[idx + 1..]))
@@ -56,21 +76,24 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 .canonical_signature
                 .strip_prefix("void (")
                 .and_then(|s| s.split_once(')'));
-            return args.is_some_and(|(list, _)| {
-                list.is_empty() || list.split(", ").all(value_type)
-            }) && initial_values(&c.text).is_some();
+            return args.is_some() && initial_values(&c.text).is_some();
         }
-        // Simple void setters: `void (value_type...)` ensuring `self.f == val`.
-        if let Some((list, _)) = t
-            .bind
-            .canonical_signature
-            .strip_prefix("void (")
-            .and_then(|s| s.split_once(')'))
+        // Empty-body void no-op methods ensuring `self.f == old(self.f)`.
+        if t.bind.canonical_signature.starts_with("void (")
+            && preserved_fields(&c.text).is_some()
         {
-            if (list.is_empty() || list.split(", ").all(value_type))
-                && initial_values(&c.text).is_some()
-            {
-                return true;
+            return true;
+        }
+        // Simple void or fluent setters ensuring `self.f == val`.
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if ret == "void" || lvalue_ref_type(ret) {
+                if let Some((list, _)) = rest.split_once(')') {
+                    if (list.is_empty() || list.split(", ").all(value_type))
+                        && initial_values(&c.text).is_some()
+                    {
+                        return true;
+                    }
+                }
             }
         }
         let Some(rhs) = c.text.strip_prefix("result == ") else {
@@ -249,7 +272,7 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
         }
         Member::Getter(read) => {
             let (expr, want, fields) = match read {
-                Read::Field(f) | Read::EnumField(f) | Read::RefField(f)
+                Read::Field(f) | Read::EnumField(f) | Read::RefField(f) | Read::CopyField(f)
                     if clause == format!("result == self.{f}") =>
                 {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
@@ -408,6 +431,7 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             parameters,
             assignments,
         } => write_sequence(parameters, assignments, clause)?,
+        Member::NoOp => ("skip".into(), "m".into(), preserved_fields(clause)?),
     };
     Some(Equation {
         clause: clause.into(),
@@ -467,18 +491,28 @@ pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
 /// Pure, non-template, 4-clause side-effect-free definitions whose entire
 /// sidecar contract is discharged by the verified `Lifetime.antt` equation.
 pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
-    if !matches!(member, Member::Getter(_))
-        || t.bind.ownership.as_deref() != Some("definition")
+    if t.bind.ownership.as_deref() != Some("definition")
         || !t.bind.template_context.is_empty()
         || !t.bind.template_parameters.is_empty()
-        || !t.is_pure
         || !t.antt_decls.is_empty()
-        || t.clauses.len() != 4
         || t.bind.qualifiers.ref_qualifier != "none"
         || !singleton(t.requires(), "true")
-        || !singleton(t.ensures(), &eq.clause)
         || !singleton(t.throws(), "false")
         || !singleton(t.modifies(), "nothing")
+    {
+        return false;
+    }
+    if matches!(member, Member::NoOp) {
+        let ensures = t.ensures();
+        return !ensures.is_empty()
+            && t.clauses.len() == 3 + ensures.len()
+            && ensures.iter().all(|c| preserved_fields(&c.text).is_some())
+            && t.bind.canonical_signature.starts_with("void (");
+    }
+    if !matches!(member, Member::Getter(_))
+        || !t.is_pure
+        || t.clauses.len() != 4
+        || !singleton(t.ensures(), &eq.clause)
     {
         return false;
     }
@@ -510,7 +544,7 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         Member::Getter(Read::ParamFieldCompare { .. }) => {
             !q.is_const && result == "bool" && params.contains(", ")
         }
-        Member::Getter(Read::EnumField(_)) => {
+        Member::Getter(Read::EnumField(_) | Read::CopyField(_)) => {
             params.is_empty() && !q.is_static && enum_like_type(result)
         }
         Member::Getter(Read::RefField(_)) => {
@@ -594,4 +628,17 @@ fn clause_and_order_must_match() {
     };
     assert!(equation(&set, "self._skip == true").is_some());
     assert!(equation(&set, "self._skip == false").is_none());
+
+    assert!(equation(&Member::NoOp, "self._g == old(self._g)").is_some());
+    assert!(equation(
+        &Member::NoOp,
+        "self._a == old(self._a) && self._b == old(self._b)"
+    )
+    .is_some());
+    assert!(equation(&Member::NoOp, "self._a == old(self._b)").is_none());
+    assert!(equation(&Member::NoOp, "self._a == 0").is_none());
+
+    let copy = Member::Getter(Read::CopyField("_info.addr".into()));
+    assert!(equation(&copy, "result == self._info.addr").is_some());
+    assert!(equation(&copy, "result == self._info.server").is_none());
 }

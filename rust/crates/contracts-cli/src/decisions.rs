@@ -9,7 +9,7 @@ pub fn run(
     out: &mut impl std::io::Write,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if cli.container == crate::container::ContainerMode::Always {
-        return Err("run decisions inside the selected proof environment".into());
+        return Err("run header checks inside the selected proof environment".into());
     }
     let root = resolve_root(cli)?.canonicalize()?;
     let cfg = contracts_schema::load_config(
@@ -32,6 +32,16 @@ pub fn run(
         }
         flags.push(format!("-D{d}"));
     }
+    let lowering = matches!(
+        cli.command,
+        crate::cli::Commands::Decisions {
+            check_lowering: true,
+            ..
+        }
+    );
+    if lowering {
+        flags.extend(["-O2".to_string(), "-fvisibility=hidden".to_string()]);
+    }
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     let probe = Probe {
         root: &root,
@@ -40,7 +50,25 @@ pub fn run(
         flags: &flags,
         profile,
     };
-    let result = probe.verify_file(|| compiler_command(&compiler))?;
+    if matches!(cli.command, crate::cli::Commands::Callbacks { .. }) {
+        let (sidecars, _) = contracts_sidecar::scan_and_parse(
+            &root,
+            &contracts_sidecar::ScanOptions {
+                source_roots: cfg.project.source_roots,
+                exclude_prefixes: cfg.project.exclude_prefixes,
+                paths: vec![],
+            },
+        )?;
+        let report =
+            contracts_verify::callback::verify(&probe, &sidecars, || compiler_command(&compiler))?;
+        serde_json::to_writer_pretty(&mut *out, &report)?;
+        writeln!(out)?;
+        return Ok(report["status"] == "conditional");
+    }
+    let result = probe.verify_file(
+        || compiler_command(&compiler),
+        lowering.then_some(&compiler),
+    )?;
     serde_json::to_writer_pretty(&mut *out, &result)?;
     writeln!(out)?;
     Ok(result["checks"]

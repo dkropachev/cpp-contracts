@@ -122,9 +122,20 @@ pub enum Commands {
 
     /// Check a project's finite C++ decisions with a standalone header probe.
     Decisions {
+        /// Check an optimized two-byte record predicate in LLVM, x86-64 and a linked PIE.
+        #[arg(long)]
+        check_lowering: bool,
         #[arg(long)]
         profile: String,
         /// Define a preprocessor macro for this probe. May be repeated.
+        #[arg(long)]
+        define: Vec<String>,
+    },
+
+    /// Verify detachment, one-shot dispatch, reentry and the immediate caller's loop.
+    Callbacks {
+        #[arg(long)]
+        profile: String,
         #[arg(long)]
         define: Vec<String>,
     },

@@ -80,7 +80,7 @@ fn inspect_chunk(
         return Ok(());
     }
 
-    let decl: Value = serde_json::from_str(part).map_err(|e| {
+    let decl: Value = crate::ast_json::declaration(part).map_err(|e| {
         CppFrontendError::NativeReplay(format!("invalid Clang JSON AST chunk: {e}"))
     })?;
     let Some(file) = decl["loc"]["file"].as_str() else {

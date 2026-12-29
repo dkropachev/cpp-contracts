@@ -148,11 +148,30 @@ fn check_frame_header_methods(
                 source,
             })?;
         }
-        let batch = contracts_exec::bitfield::compile_frame_header_methods(
+        use contracts_exec::bitfield::{compile_record_methods, Decision, LengthPolicy, RecordMethods};
+        let spec = RecordMethods {
+            header: "seastar/websocket/parser.hh",
+            record: "seastar::experimental::websocket::frame_header",
+            predicate: "is_opcode_known",
+            decision: Decision {
+                field: "opcode",
+                width: 4,
+                accepted: &[0, 1, 2, 8, 9, 10],
+            },
+            length_method: "get_rest_of_header_length",
+            flag: "masked",
+            tag: "length",
+            length: LengthPolicy {
+                flag_cost: 4,
+                additions: [(126, 2), (127, 8)],
+            },
+        };
+        let batch = compile_record_methods(
             &sub,
             &compiler,
             &flags,
             &seastar_root.join("include"),
+            &spec,
         )?;
         if contracts_schema::sha256_file(&header_path)? != header_sha {
             return Err(SeastarError::Matrix(
