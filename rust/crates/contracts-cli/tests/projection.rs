@@ -10,26 +10,7 @@ fn nullable_tag_checks_real_build_and_rejects_drift() {
     let root = dir.path();
     fs::create_dir(root.join("contracts")).unwrap();
     fs::create_dir(root.join("include")).unwrap();
-    fs::write(root.join("contracts.toml"),r#"schema_version = 1
-[project]
-name = "decision-test"
-language = "cpp"
-source_roots = ["include"]
-[toolchain]
-image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
-lock_file = "environment/toolchain.lock.json"
-antt_kernel = "both"
-allow_axioms = false
-allow_holes = false
-[boundaries]
-registry = "contracts/boundaries.toml"
-require_canonical = true
-[profiles.demo]
-std = "c++23"
-mode = "dev"
-target_triple = "x86_64-unknown-linux-gnu"
-compile_commands = "build/compile_commands.json"
-"#).unwrap();
+    configure(root);
     let id = format!("clang:{}", "a".repeat(64));
     let src = root.join("include/view.cc");
     let body = r#"#include <memory>
@@ -63,63 +44,8 @@ int main() { return 0; }
     let spec = root.join("spec.json");
     let mut rule = json!({"target_id":id,"relation":"tag_or_missing","pointer":"data","pointee":"demo::payload","field":"tag","width":4,"absent":255});
     fs::write(&spec, rule.to_string()).unwrap();
-    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
-    let args = [
-        "-O2",
-        "-std=gnu++23",
-        "-fvisibility=hidden",
-        "-o",
-        "view.o",
-        "-c",
-        src.to_str().unwrap(),
-    ];
-    let db = root.join("compile_commands.json");
     let image = root.join("app");
-    let driver = &compiler;
-    let mut arguments = vec![driver.to_str().unwrap()];
-    arguments.extend(args);
-    fs::write(
-        &db,
-        json!([{"directory":root,"file":src,"arguments":arguments}]).to_string(),
-    )
-    .unwrap();
-    for args in [args.as_slice(), &["view.o", "-o", "app"]] {
-        assert!(std::process::Command::new(&compiler)
-            .current_dir(root)
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    }
-    let run = |expected| {
-        let (mut out, mut err) = (vec![], vec![]);
-        let exit = contracts_cli::run_with_io(
-            [
-                "contracts",
-                "--root",
-                root.to_str().unwrap(),
-                "--container",
-                "never",
-                "projection",
-                "--profile",
-                "demo",
-                "--spec",
-                spec.to_str().unwrap(),
-                "--database",
-                db.to_str().unwrap(),
-                "--image",
-                image.to_str().unwrap(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
-        if expected == ExitCode::Pass {
-            serde_json::from_slice::<Value>(&out).unwrap()
-        } else {
-            Value::Null
-        }
-    };
+    let run = build(root);
     let report = run(ExitCode::Pass);
     assert_eq!(
         report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
@@ -152,18 +78,19 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let source = std::path::PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
     let request: contracts_verify::projection::Request =
         serde_json::from_str(&std::env::var("CONTRACTS_TEST_PROJECTION").unwrap()).unwrap();
-    let proof = contracts_verify::projection::Checked::build(
+    let proofs = contracts_verify::projection::Checked::build(
         &source,
         request.clone(),
         &work,
         std::path::Path::new(&cache),
     )
     .unwrap();
+    let proof = &proofs[0];
     use contracts_verify::projection::snapshot;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snapshot.json");
     let context = json!({"policy":"test"});
-    let pin = snapshot::save(&file, std::slice::from_ref(&proof), &context).unwrap();
+    let pin = snapshot::save(&file, &proofs, &context).unwrap();
     let restore =
         |digest: &str, request: &contracts_verify::projection::Request, context: &Value| {
             snapshot::restore(
@@ -183,6 +110,14 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
         restore(&pin, &request, &context).unwrap()[0].report(),
         proof.report()
     );
+    if proofs.len() > 1 {
+        let mut changed = proof.report().clone();
+        changed["scalar_index"] = json!(1);
+        assert!(contracts_verify::projection::check_record(&changed).is_err());
+        let mut changed = proof.report().clone();
+        changed["bridge"] = proofs[1].report()["bridge"].clone();
+        assert!(contracts_verify::projection::check_record(&changed).is_err());
+    }
     let mut changed = proof.report().clone();
     changed["source"]["binding"]["specification"]["absent"] = json!(0);
     assert!(contracts_verify::projection::check_record(&changed).is_err());
@@ -200,4 +135,162 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     proof.recheck().unwrap();
     fs::write(&file, b"{}").unwrap();
     assert!(restore(&pin, &request, &context).is_err());
+}
+
+fn configure(root: &std::path::Path) {
+    fs::write(root.join("contracts.toml"),r#"schema_version = 1
+[project]
+name = "decision-test"
+language = "cpp"
+source_roots = ["include"]
+[toolchain]
+image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
+lock_file = "environment/toolchain.lock.json"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+require_canonical = true
+[profiles.demo]
+std = "c++23"
+mode = "dev"
+target_triple = "x86_64-unknown-linux-gnu"
+compile_commands = "build/compile_commands.json"
+"#).unwrap();
+}
+
+#[test]
+fn direct_getters_require_exact_equations_and_linked_bytes() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = "#include <cstddef>
+namespace demo {
+struct view {
+ unsigned long pad, count;
+ bool flag;
+ /// Current counter.
+ unsigned long size() const;
+ bool enabled() const;
+};
+unsigned long view::size() const {return count;}
+bool view::enabled() const {return flag;}
+}
+int main(){return 0;}
+";
+    let src = root.join("include/view.cc");
+    fs::write(&src, body).unwrap();
+    let mut sidecar = String::new();
+    let mut getters = vec![];
+    for (prefix, name, ty, field) in [
+        ("a", "size", "unsigned long", "count"),
+        ("b", "enabled", "bool", "flag"),
+    ] {
+        let id = format!("clang:{}", prefix.repeat(64));
+        let offset = body.rfind(&format!("{name}()")).unwrap();
+        let line = body[..offset].lines().count();
+        let column = offset - body[..offset].rfind('\n').unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":column,"offset":offset},
+            "ownership":"definition","canonical_signature":format!("{ty} () const"),"qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        sidecar.push_str(&format!("//@ target demo::view::{name}() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\n{ty} contract_{}(const view& self);\n\n",prefix.repeat(20)));
+        getters.push(json!({"target_id":id,"field":field}));
+    }
+    fs::write(root.join("include/view.cc.contracts.hpp"), &sidecar).unwrap();
+    let spec = root.join("spec.json");
+    let rule = json!({"getters":getters});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let run = build(root);
+    let report = run(ExitCode::Pass);
+
+    let reports = report["projections"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["binding"]["backend"]["access"]["offset"], 8);
+    assert_eq!(reports[1]["binding"]["backend"]["access"]["offset"], 16);
+    let off = reports[1]["binding"]["backend"]["linked_image"]["locations"][1]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    let mut data = fs::read(&image).unwrap();
+    data[off + 3] ^= 8;
+    fs::write(&image, &data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    data[off + 3] ^= 8;
+    fs::write(&image, &data).unwrap();
+    fs::write(
+        root.join("include/view.cc.contracts.hpp"),
+        sidecar.replace("self.count", "self.pad"),
+    )
+    .unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string().replace("count", "pad")).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}
+
+fn build(root: &std::path::Path) -> impl Fn(ExitCode) -> Value + '_ {
+    let src = root.join("include/view.cc");
+    let spec = root.join("spec.json");
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let args = [
+        "-O2",
+        "-std=gnu++23",
+        "-fvisibility=hidden",
+        "-o",
+        "view.o",
+        "-c",
+        src.to_str().unwrap(),
+    ];
+    let db = root.join("compile_commands.json");
+    let image = root.join("app");
+    let driver = &compiler;
+    let mut arguments = vec![driver.to_str().unwrap()];
+    arguments.extend(args);
+    fs::write(
+        &db,
+        json!([{"directory":root,"file":src,"arguments":arguments}]).to_string(),
+    )
+    .unwrap();
+    for args in [args.as_slice(), &["-no-pie", "view.o", "-o", "app"]] {
+        assert!(std::process::Command::new(&compiler)
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    move |expected| {
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "projection",
+                "--profile",
+                "demo",
+                "--spec",
+                spec.to_str().unwrap(),
+                "--database",
+                db.to_str().unwrap(),
+                "--image",
+                image.to_str().unwrap(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        if expected == ExitCode::Pass {
+            serde_json::from_slice::<Value>(&out).unwrap()
+        } else {
+            Value::Null
+        }
+    }
 }

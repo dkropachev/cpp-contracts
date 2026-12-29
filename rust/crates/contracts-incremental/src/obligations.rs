@@ -305,28 +305,39 @@ impl Catalog {
         })
     }
 
-    pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<()> {
+    pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<bool> {
         let e = crate::projection::evidence(proof.report())?;
         e.validate()?;
         let key = (e.profile_id.clone(), e.target_id.clone());
-        if self.get(&key.0, &key.1).is_some() {
-            return Err(invalid("ambiguous production projection"));
+        // A live scalar proof re-proves both facts of the same source getter.
+        // Never discard a different obligation or admit duplicate preservation.
+        let existing = self.get(&key.0, &key.1);
+        if let Some(old) = existing {
+            let mut same = e.clone();
+            same.facts.clone_from(&old.facts);
+            if *old != same
+                || !e.facts.contains_key(&Kind::MemberEquation)
+                || !old
+                    .facts
+                    .keys()
+                    .copied()
+                    .eq([Kind::MemberEquation, Kind::SourceContract])
+            {
+                return Err(invalid("ambiguous production projection"));
+            }
         }
+        let replaced = existing.is_some();
         self.profiles
             .entry(key.0.clone())
             .or_default()
             .insert(key.1.clone(), e);
         self.projections.insert(key, proof);
-        Ok(())
+        Ok(replaced)
     }
 
     pub fn recheck_projections(&self) -> Result<()> {
-        for proof in self.projections.values() {
-            proof
-                .recheck()
-                .map_err(|error| IncrementalError::Integrity(error.to_string()))?;
-        }
-        Ok(())
+        contracts_verify::projection::recheck_all(self.projections.values())
+            .map_err(|error| IncrementalError::Integrity(error.to_string()))
     }
 
     fn get(&self, profile: &str, id: &str) -> Option<&Evidence> {

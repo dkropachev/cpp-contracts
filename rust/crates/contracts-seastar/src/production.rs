@@ -46,16 +46,14 @@ pub(crate) fn verify(
     }
     let snapshot_path = opts.work_dir.join("production-evidence.json");
     let context = serde_json::json!({"inputs":context,"plan":contracts_schema::sha256_bytes(&raw)});
-    let mut restored = opts
+    let restored = opts
         .reuse_projections_sha256
         .as_ref()
         .map(|pin| {
-            snapshot::restore(root, &plan.requests, &context, &snapshot_path, pin)
-                .map(Vec::into_iter)
-                .map_err(fail)
+            snapshot::restore(root, &plan.requests, &context, &snapshot_path, pin).map_err(fail)
         })
         .transpose()?;
-    let mut checked = Vec::new();
+    let mut checked = restored.unwrap_or_default();
     for r in plan.requests {
         let config = profiles
             .get(&r.profile)
@@ -65,12 +63,12 @@ pub(crate) fn verify(
                 return Err(fail("different production compilation database"));
             }
         }
-        let proof = match restored.as_mut() {
-            Some(proofs) => proofs
-                .next()
-                .ok_or_else(|| fail("missing retained proof"))?,
-            None => Checked::build(root, r, &plan.workspace, &plan.bazel_root).map_err(fail)?,
-        };
+        if opts.reuse_projections_sha256.is_none() {
+            checked
+                .extend(Checked::build(root, r, &plan.workspace, &plan.bazel_root).map_err(fail)?);
+        }
+    }
+    for proof in &checked {
         let report = proof.report();
         if report["source"]["binding"]["compiler"]["binary_sha256"] != crate::CLANG_SHA256 {
             return Err(fail("unreviewed production compiler"));
@@ -82,7 +80,6 @@ pub(crate) fn verify(
                 return Err(fail("unreviewed projection proof tools"));
             }
         }
-        checked.push(proof);
     }
     if raw != read_regular_bytes(path)? {
         return Err(fail("production plan changed"));

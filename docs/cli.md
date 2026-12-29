@@ -529,6 +529,22 @@ sanitizer paths, fail closed. The conditional result covers that symbol
 in that image under the reported assumptions. It gives no full proof
 cache credit. Other callers, other builds and startup remain separate.
 
+#### Checking scalar getters together
+
+The same command accepts a JSON object with a `getters` array. Each entry
+contains a `target_id` from the sidecar and a `field` such as `count`. Select
+1 to 128 distinct out-of-line methods on one class in one translation unit.
+Each must be pure, take no arguments and return the named field directly.
+The four contract clauses must require `true`, ensure `result == self.count`
+for that field, throw `false` and modify `nothing`.
+
+The supported forms return an unsigned 64-bit integer or a Boolean stored
+as 0 or 1. The receiver has eight-byte alignment and each selected field
+has a positive eight-byte-aligned offset. The verifier checks the exact
+optimized LLVM load, Boolean range when applicable, object instructions
+and linked symbol bytes. A mismatch rejects the group. Each element of
+`projections` has its own source proof and conditional symbol result.
+
 #### Including a linked method in the six-profile gate
 
 Run the following in the pinned container with the production checkout
@@ -554,9 +570,14 @@ contracts --root /source --container never seastar verify --workers 4 \
   --output /out/verify --projection-plan /out/plan.json --json
 ```
 
-Each request repeats the source and linked checks above. It also proves
-both cases of the translation to a function of pointer presence and field
-value. Rattle builds that function and checks the generated theorem.
+Each request repeats the source and linked checks above. For a nullable
+getter the verifier proves both branches of the translation to a function
+of pointer presence and field value. For scalar getters it proves a
+separate translation per method to the identity function on unsigned
+64-bit inputs. One Rattle build checks that function for the whole group.
+Its input includes the digest of the ordered source and translation proofs.
+Replay checks each method at its own position and rechecks the shared
+files and include closure once per identical set of inputs in each pass.
 The C++ instruction checks relate the loaded symbol to the same function
 under explicit ABI, layout, input and environment assumptions. Rattle
 does not compile the C++ executable. Only the composed evidence qualifies
