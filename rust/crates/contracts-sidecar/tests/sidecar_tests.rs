@@ -1563,3 +1563,57 @@ fn qualified_name_preserves_anonymous_namespace_and_nested_lambdas() {
         "seastar::gate::try_enter"
     );
 }
+
+#[test]
+fn scoped_lint_uses_owner_predicates_without_counting_the_header() {
+    use contracts_sidecar::{discover_lint_inputs, lint_with_context, ParsedSidecarOutcome};
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for path in ["include/demo/gate.hh", "src/demo/gate.cc"] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), "").unwrap();
+    }
+    let header = wrap_sidecar("", r#"//@ type {"cpp":"demo::gate","id":"abcd1234abcd1234abcd1234","location":{"column":7,"file":"include/demo/gate.hh","line":10,"offset":20}}
+//@ antt gate_valid(self) -> bool
+//@ invariant gate_valid(self)
+struct record_abcd1234abcd1234abcd;"#);
+    let bind = sample_bind_json(
+        &format!("clang:{}", "1".repeat(64)), "src/demo/gate.cc", 4,
+        "int () const noexcept", true, 4, &["c++23-dev"],
+    );
+    let body = wrap_sidecar(
+        "// symbolic C++ type: demo::gate\nstruct type_0123456789abcdef;",
+        &format!("//@ target demo::gate::count() const noexcept
+//@ bind {bind}
+//@ status ready
+//@ requires gate_valid(self)
+//@ ensures result >= 0
+//@ throws false
+//@ modifies nothing
+int contract_11111111111111111111(const type_0123456789abcdef& self) noexcept;"),
+    );
+    fs::write(root.join("src/demo/gate.cc.contracts.hpp"), body).unwrap();
+    let scan = ScanOptions {
+        paths: vec!["src/demo/gate.cc".into()],
+        source_roots: vec!["include".into(), "src".into()],
+        ..ScanOptions::default()
+    };
+    let check = |definition: &str| {
+        fs::write(root.join("include/demo/gate.hh.contracts.hpp"), definition).unwrap();
+        let (mut files, context) = discover_lint_inputs(root, &scan).unwrap();
+        assert_eq!(files.len(), 1);
+        let ParsedSidecarOutcome::Parsed(sc) = files.remove(0) else { panic!("invalid fixture") };
+        let report = lint_with_context(&[sc], &context, vec![], None, &LintOptions::default());
+        assert_eq!((report.files_checked, report.targets_checked), (1, 1));
+        report
+    };
+    let good = check(&header);
+    assert!(good.passed(), "{:?}", good.diagnostics);
+    for bad in [
+        header.replace("demo::gate", "demo::other"),
+        header.replace("gate_valid(self)", "gate_valid(self, x)"),
+        header.replace("//@ antt gate_valid(self) -> bool", ""),
+    ] {
+        assert!(!check(&bad).passed());
+    }
+}

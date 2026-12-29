@@ -197,6 +197,14 @@ contracts lint [PATHS...] [--strict-hygiene] [--fail-on-pending] [--boundaries <
 
 Validates sidecar syntax, `//@ status` allowlist (`ready`/`pending` only; `//@ status proved` fails closed), `//@ bind` JSON integrity, `owner.file` / `owner.line` normalization, cross-file `#229` profile disjointness, anti-boilerplate rules, and boundary marker hygiene.
 
+When you select files, `lint`, `check` and `ci` also read type predicates
+from sidecars under the configured source roots. A method defined in an
+implementation file can use its owner's declarations from a header.
+Only the selected files contribute diagnostics and readiness counts.
+A malformed file outside the selection supplies no declarations. Missing
+predicates and incorrect argument counts still fail at the call site.
+Filesystem integrity errors still stop the scan.
+
 ---
 
 ### `check` — Fast Developer Frontend Check

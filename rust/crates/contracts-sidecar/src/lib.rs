@@ -17,7 +17,7 @@ pub use expressions::{
     TypedExprKind, UnaryOp, ValueCategory, DEFAULT_MAX_EXPR_DEPTH,
 };
 pub use hygiene::{
-    lint_sidecar, lint_sidecars, render_lint_human, render_lint_json, render_lint_markdown,
+    lint_sidecar, lint_sidecars, lint_with_context, render_lint_human, render_lint_json, render_lint_markdown,
     render_lint_sarif, LintDiagnostic, LintOptions, LintReport, LintSeverity,
     CORE_BOILERPLATE_DENYLIST, STRICT_BOILERPLATE_DENYLIST,
 };
@@ -37,7 +37,7 @@ pub use scaffold::{
     ScaffoldReport,
 };
 pub use scanner::{
-    aggregate_backlog, discover_and_parse_parallel, discover_sidecars, is_excluded_relpath,
+    aggregate_backlog, discover_and_parse_parallel, discover_lint_inputs, discover_sidecars, is_excluded_relpath,
     scan_and_parse, scan_repository, subsystem_for_relpath, BacklogReport, FileBacklog,
     ParsedSidecarOutcome, PendingTarget, ScanOptions, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
     DEFAULT_SOURCE_ROOTS,

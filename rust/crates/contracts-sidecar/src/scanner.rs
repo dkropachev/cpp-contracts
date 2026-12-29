@@ -461,6 +461,39 @@ pub fn discover_and_parse_parallel(
 ) -> Result<Vec<ParsedSidecarOutcome>, SidecarError> {
     let discovered = discover_sidecars(repo_root, opts)?;
 
+    parse_discovered(&discovered)
+}
+
+/// Parse selected files and collect type declarations from the other
+/// configured roots. Context does not contribute targets or diagnostics.
+/// A malformed context file supplies no predicates. Integrity errors still
+/// stop discovery, and missing declarations still fail at their use sites.
+pub fn discover_lint_inputs(
+    repo_root: &Path,
+    opts: &ScanOptions,
+) -> Result<(Vec<ParsedSidecarOutcome>, Vec<SidecarFile>), SidecarError> {
+    let selected = discover_sidecars(repo_root, opts)?;
+    let outcomes = parse_discovered(&selected)?;
+    if opts.paths.is_empty() || selected.is_empty() {
+        return Ok((outcomes, Vec::new()));
+    }
+    let mut all = opts.clone();
+    all.paths.clear();
+    let mut other = discover_sidecars(repo_root, &all)?;
+    other.retain(|(rel, _)| selected.binary_search_by(|(path, _)| path.cmp(rel)).is_err());
+    let context = parse_discovered(&other)?
+        .into_iter()
+        .filter_map(|item| match item {
+            ParsedSidecarOutcome::Parsed(sc) if !sc.type_blocks.is_empty() => Some(sc),
+            _ => None,
+        })
+        .collect();
+    Ok((outcomes, context))
+}
+
+fn parse_discovered(
+    discovered: &[(String, PathBuf)],
+) -> Result<Vec<ParsedSidecarOutcome>, SidecarError> {
     let results: Vec<Result<ParsedSidecarOutcome, SidecarError>> = discovered
         .par_iter()
         .map(|(rel, full_path)| {

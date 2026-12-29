@@ -26,7 +26,7 @@ use contracts_schema::{
     ContractsConfig, ExitCode, ProofStatus, SchemaError,
 };
 use contracts_sidecar::{
-    discover_and_parse_parallel, lint_sidecars, trace_transitive_includes_many, LintDiagnostic,
+    discover_and_parse_parallel, discover_lint_inputs, lint_with_context, trace_transitive_includes_many, LintDiagnostic,
     LintOptions, LintSeverity, ParsedSidecarOutcome, ScanOptions, SidecarError, SidecarFile,
     DEFAULT_EXCLUDE_PREFIXES, DEFAULT_INCLUDE_DIRS, DEFAULT_SOURCE_ROOTS,
 };
@@ -596,7 +596,7 @@ pub fn run<W1: Write, W2: Write>(
                 paths: sidecar_paths,
             };
 
-            let outcomes = match discover_and_parse_parallel(&repo_root, &scan_opts) {
+            let (outcomes, context) = match discover_lint_inputs(&repo_root, &scan_opts) {
                 Ok(o) => o,
                 Err(e) if e.is_integrity_error() => {
                     let _ = writeln!(err, "contracts check: filesystem integrity error: {e}");
@@ -642,8 +642,9 @@ pub fn run<W1: Write, W2: Write>(
                 strict_hygiene: args.strict_hygiene,
                 fail_on_pending: args.fail_on_pending,
             };
-            let lint_report = lint_sidecars(
+            let lint_report = lint_with_context(
                 &parsed_files,
+                &context,
                 parse_diagnostics,
                 boundary_registry.as_ref(),
                 &lint_opts,

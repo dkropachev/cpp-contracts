@@ -20,7 +20,7 @@ use contracts_schema::{
     ProofStatus,
 };
 use contracts_sidecar::{
-    discover_and_parse_parallel, discover_sidecars, lint_sidecars, LintDiagnostic, LintOptions,
+    discover_lint_inputs, discover_sidecars, lint_sidecars, lint_with_context, LintDiagnostic, LintOptions,
     LintReport, LintSeverity, ParsedSidecarOutcome, ScanOptions, DEFAULT_EXCLUDE_PREFIXES,
     DEFAULT_SOURCE_ROOTS,
 };
@@ -417,7 +417,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
             exclude_prefixes: req.exclude_prefixes.clone(),
             paths: lint_paths,
         };
-        let outcomes = discover_and_parse_parallel(&req.repo_root, &lint_scan)?;
+        let (outcomes, context) = discover_lint_inputs(&req.repo_root, &lint_scan)?;
         let mut parsed_sidecars = Vec::new();
         let mut parse_diags = Vec::new();
         for outcome in outcomes {
@@ -440,8 +440,9 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
                 }
             }
         }
-        lint_sidecars(
+        lint_with_context(
             &parsed_sidecars,
+            &context,
             parse_diags,
             loaded_registry.as_ref(),
             &lint_opts,
