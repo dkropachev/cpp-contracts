@@ -59,6 +59,17 @@ fn update_clause(clause: &str) -> Option<(&str, char, &str)> {
     }
 }
 
+fn update_clauses(clause: &str) -> Option<std::collections::BTreeMap<&str, (char, &str)>> {
+    let mut expected = std::collections::BTreeMap::new();
+    for item in clause.split(" && ") {
+        let (lhs, op, delta) = update_clause(item)?;
+        if expected.insert(lhs, (op, delta)).is_some() {
+            return None;
+        }
+    }
+    (!expected.is_empty()).then_some(expected)
+}
+
 fn field_path(s: &str) -> bool {
     !s.is_empty() && s.split('.').all(ident)
 }
@@ -87,7 +98,10 @@ fn split_signature(sig: &str) -> Option<(&str, &str)> {
 pub fn candidate(t: &TargetBlock) -> bool {
     let mut parts = t.qualified_name.rsplit("::");
     let name = parts.next();
-    let constructor = name == parts.next();
+    fn strip_tpl(s: &str) -> &str {
+        s.split('<').next().unwrap_or(s)
+    }
+    let constructor = name.map(strip_tpl) == parts.next().map(strip_tpl);
     t.ensures().iter().any(|c| {
         if name.is_some_and(|n| n.starts_with('~')) {
             return c.text == "resources_released(self)";
@@ -112,9 +126,15 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 if let Some((list, _)) = rest.split_once(')') {
                     let params_ok = list.is_empty()
                         || list.split(", ").all(|p| {
-                            value_type(p) || p.ends_with(" &") || p.ends_with(" &&")
+                            value_type(p)
+                                || enum_like_type(p)
+                                || p.ends_with(" &")
+                                || p.ends_with(" &&")
                         });
-                    if params_ok && (initial_values(&c.text).is_some() || update_clause(&c.text).is_some()) {
+                    if params_ok
+                        && (initial_values(&c.text).is_some()
+                            || update_clauses(&c.text).is_some())
+                    {
                         return true;
                     }
                 }
@@ -575,41 +595,50 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             parameters,
             assignments,
         } => write_sequence(parameters, assignments, clause)?,
-        Member::UpdateField {
-            field,
+        Member::UpdateFields {
             parameters,
-            delta,
-            subtract,
-            width,
+            updates,
         } => {
-            let (lhs, op, want_delta) = update_clause(clause)?;
-            if lhs != field || (*subtract != (op == '-')) {
+            let mut expected = update_clauses(clause)?;
+            if updates.is_empty() {
                 return None;
             }
-            let (delta_name, expr, term) = match delta {
-                Initial::Parameter(i) => (
-                    parameters.get(*i)?.clone(),
-                    format!("input {i}"),
-                    format!("args {i}"),
-                ),
-                Initial::Zero => ("0".to_owned(), "literal 0".into(), "0".into()),
-                Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
-                Initial::Bool(_) | Initial::Field(_) => return None,
-            };
-            if want_delta != delta_name {
+            let mut body = "skip".to_owned();
+            let mut result = "m".to_owned();
+            let mut names = Vec::new();
+            for (index, upd) in updates.iter().enumerate() {
+                let slot = 4 * (index + 1);
+                names.push(upd.field.clone());
+                let (delta_name, expr, term) = match &upd.delta {
+                    Initial::Parameter(i) => (
+                        parameters.get(*i)?.clone(),
+                        format!("input {i}"),
+                        format!("args {i}"),
+                    ),
+                    Initial::Zero => ("0".to_owned(), "literal 0".into(), "0".into()),
+                    Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
+                    Initial::Bool(_) | Initial::Field(_) => return None,
+                };
+                if let Some((op, want_delta)) = expected.remove(upd.field.as_str()) {
+                    if upd.subtract != (op == '-') || want_delta != delta_name {
+                        return None;
+                    }
+                }
+                let modulus = 1u128.checked_shl(upd.width)?;
+                let (op_name, calc) = if upd.subtract {
+                    ("subtract", format!("m {slot} + {modulus} - {term}"))
+                } else {
+                    ("add", format!("m {slot} + {term}"))
+                };
+                body = format!(
+                    "sequence ({body}) (write (literal {slot}) ({op_name} {modulus} (cell (literal {slot})) ({expr})))"
+                );
+                result = format!("put ({result}) {slot} (({calc}) % {modulus})");
+            }
+            if !expected.is_empty() {
                 return None;
             }
-            let modulus = 1u128.checked_shl(*width)?;
-            let (op_name, calc) = if *subtract {
-                ("subtract", format!("m 4 + {modulus} - {term}"))
-            } else {
-                ("add", format!("m 4 + {term}"))
-            };
-            (
-                format!("write (literal 4) ({op_name} {modulus} (cell (literal 4)) ({expr}))"),
-                format!("put m 4 (({calc}) % {modulus})"),
-                vec![field.clone()],
-            )
+            (body, result, names)
         }
         Member::ConditionalSet {
             zero_field,
@@ -1003,25 +1032,57 @@ bool c_sm(void* self) noexcept;
     let cf_ne_res = equation(&cf_ne, "result == (self._head != self._tail)").unwrap();
     assert!(equation(&cf_ne, "result == (self._head == self._tail)").is_none());
 
-    let upd_add = Member::UpdateField {
-        field: "_size".into(),
+    let upd_add = Member::UpdateFields {
         parameters: vec!["data".into(), "size".into()],
-        delta: Initial::Parameter(1),
-        subtract: false,
-        width: 64,
+        updates: vec![contracts_frontend_cpp::members::FieldUpdate {
+            field: "_size".into(),
+            delta: Initial::Parameter(1),
+            subtract: false,
+            width: 64,
+        }],
     };
     let upd_add_res = equation(&upd_add, "self._size == old(self._size) + size").unwrap();
     assert!(equation(&upd_add, "self._size == old(self._size) - size").is_none());
 
-    let upd_dec = Member::UpdateField {
-        field: "_pending".into(),
+    let upd_dec = Member::UpdateFields {
         parameters: vec![],
-        delta: Initial::Literal(1),
-        subtract: true,
-        width: 32,
+        updates: vec![contracts_frontend_cpp::members::FieldUpdate {
+            field: "_pending".into(),
+            delta: Initial::Literal(1),
+            subtract: true,
+            width: 32,
+        }],
     };
     let upd_dec_res = equation(&upd_dec, "self._pending == old(self._pending) - 1").unwrap();
     assert!(equation(&upd_dec, "self._pending == old(self._pending) + 1").is_none());
+
+    let upd_multi = Member::UpdateFields {
+        parameters: vec!["len".into()],
+        updates: vec![
+            contracts_frontend_cpp::members::FieldUpdate {
+                field: "ops".into(),
+                delta: Initial::Literal(1),
+                subtract: false,
+                width: 64,
+            },
+            contracts_frontend_cpp::members::FieldUpdate {
+                field: "bytes".into(),
+                delta: Initial::Parameter(0),
+                subtract: false,
+                width: 64,
+            },
+        ],
+    };
+    let upd_multi_res = equation(
+        &upd_multi,
+        "self.ops == old(self.ops) + 1 && self.bytes == old(self.bytes) + len",
+    )
+    .unwrap();
+    assert!(equation(
+        &upd_multi,
+        "self.ops == old(self.ops) + 1 && self.bytes == old(self.bytes) - len",
+    )
+    .is_none());
 
     let copy_set = Member::Setter {
         parameters: vec![],
@@ -1068,6 +1129,7 @@ bool c_sm(void* self) noexcept;
             &cf_ne_res,
             &upd_add_res,
             &upd_dec_res,
+            &upd_multi_res,
             &copy_set_res,
             &multi_cmp_res,
         ]
@@ -1084,6 +1146,6 @@ bool c_sm(void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 8);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 9);
     }
 }

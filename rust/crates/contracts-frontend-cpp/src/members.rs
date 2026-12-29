@@ -82,6 +82,14 @@ pub enum Initial {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FieldUpdate {
+    pub field: String,
+    pub delta: Initial,
+    pub subtract: bool,
+    pub width: u32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Member {
     Getter(Read),
     Cleanup {
@@ -96,12 +104,9 @@ pub enum Member {
         parameters: Vec<String>,
         assignments: BTreeMap<String, Initial>,
     },
-    UpdateField {
-        field: String,
+    UpdateFields {
         parameters: Vec<String>,
-        delta: Initial,
-        subtract: bool,
-        width: u32,
+        updates: Vec<FieldUpdate>,
     },
     ConditionalSet {
         zero_field: String,
@@ -510,45 +515,62 @@ fn read(n: &Value) -> Option<Read> {
     }
 }
 
+fn assignable_type(ty: &str) -> bool {
+    value_type(ty) || enum_like_type(ty)
+}
+
 fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -> Option<Initial> {
     let value = if value["kind"] == "CXXDefaultInitExpr" {
         one(value)?
     } else {
         value
     };
+    // Uninstantiated template constructors wrap dependent pointer initializers
+    // like `: cb(b)` in a `ParenListExpr` around the bare `DeclRefExpr`.
+    if value["kind"] == "ParenListExpr" && expected_ty.ends_with(" *") && value_type(expected_ty) {
+        let inner = strip_noop(one(value)?);
+        if inner["kind"] == "DeclRefExpr" && ty(inner) == Some(expected_ty) {
+            let id = inner["referencedDecl"]["id"].as_str()?;
+            return Some(Initial::Parameter(
+                param_ids.iter().position(|x| *x == Some(id))?,
+            ));
+        }
+        return None;
+    }
     if ty(value)? != expected_ty {
         return None;
     }
     let inner = strip_noop(value);
-    match inner["kind"].as_str()? {
-        "CXXBoolLiteralExpr" => Some(Initial::Bool(inner["value"].as_bool()?)),
-        "CXXNullPtrLiteralExpr" if expected_ty.ends_with(" *") => Some(Initial::Zero),
-        "ImplicitCastExpr"
-            if inner["castKind"] == "NullToPointer"
-                && expected_ty.ends_with(" *")
-                && one(inner).is_some_and(|c| c["kind"] == "CXXNullPtrLiteralExpr") =>
-        {
-            Some(Initial::Zero)
-        }
-        _ if integer_literal(inner).is_some() && expected_ty != "bool" => {
-            let v = integer_literal(inner)?;
-            Some(if v == 0 {
-                Initial::Zero
-            } else {
-                Initial::Literal(v)
-            })
-        }
-        _ => {
-            let reference = load(value)?;
-            if reference["kind"] != "DeclRefExpr" {
-                return None;
+    if value_type(expected_ty) {
+        match inner["kind"].as_str()? {
+            "CXXBoolLiteralExpr" => return Some(Initial::Bool(inner["value"].as_bool()?)),
+            "CXXNullPtrLiteralExpr" if expected_ty.ends_with(" *") => return Some(Initial::Zero),
+            "ImplicitCastExpr"
+                if inner["castKind"] == "NullToPointer"
+                    && expected_ty.ends_with(" *")
+                    && one(inner).is_some_and(|c| c["kind"] == "CXXNullPtrLiteralExpr") =>
+            {
+                return Some(Initial::Zero);
             }
-            let id = reference["referencedDecl"]["id"].as_str()?;
-            Some(Initial::Parameter(
-                param_ids.iter().position(|x| *x == Some(id))?,
-            ))
+            _ if integer_literal(inner).is_some() && expected_ty != "bool" => {
+                let v = integer_literal(inner)?;
+                return Some(if v == 0 {
+                    Initial::Zero
+                } else {
+                    Initial::Literal(v)
+                });
+            }
+            _ => {}
         }
     }
+    let reference = load_with(value, assignable_type)?;
+    if reference["kind"] != "DeclRefExpr" {
+        return None;
+    }
+    let id = reference["referencedDecl"]["id"].as_str()?;
+    Some(Initial::Parameter(
+        param_ids.iter().position(|x| *x == Some(id))?,
+    ))
 }
 
 fn constructor(nodes: &[Value]) -> Option<Member> {
@@ -565,7 +587,7 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
             "ParmVarDecl" => {
                 let param_ty = ty(n)?;
                 parameters.push(n["name"].as_str().unwrap_or_default().to_owned());
-                if value_type(param_ty) {
+                if assignable_type(param_ty) {
                     ids.push(n["id"].as_str());
                 } else {
                     ids.push(None);
@@ -582,7 +604,7 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
                         return None;
                     }
                     let f_ty = ty(f)?;
-                    if value_type(f_ty) {
+                    if assignable_type(f_ty) {
                         if let Some(initial) =
                             one(n).and_then(|value| parse_initial(value, f_ty, &ids))
                         {
@@ -624,7 +646,7 @@ fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Optio
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
     for p in params {
-        if p["kind"] != "ParmVarDecl" || !value_type(ty(p)?) {
+        if p["kind"] != "ParmVarDecl" || !assignable_type(ty(p)?) {
             return None;
         }
         parameters.push(p["name"].as_str()?.to_owned());
@@ -653,7 +675,7 @@ fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Optio
             return None;
         }
         let lhs_ty = ty(lhs)?;
-        if !value_type(lhs_ty) || lhs_ty.contains("volatile") {
+        if !assignable_type(lhs_ty) || lhs_ty.contains("volatile") {
             return None;
         }
         let initial = match parse_initial(rhs, lhs_ty, &ids) {
@@ -663,7 +685,7 @@ fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Optio
                 if assign_stmts.len() != 1 || ty(rhs) != Some(lhs_ty) {
                     return None;
                 }
-                let src = load_with(rhs, value_type)?;
+                let src = load_with(rhs, assignable_type)?;
                 let src_name = member_path(src)?;
                 if !has_this(src) || !receiver_matches_mode(src, record, templated) {
                     return None;
@@ -692,14 +714,11 @@ fn unsigned_width(t: &str) -> Option<u32> {
     }
 }
 
-fn update_field(nodes: &[Value], record: &str, templated: bool) -> Option<Member> {
+fn update_fields(nodes: &[Value], record: &str, templated: bool) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
-    if body["kind"] != "CompoundStmt" {
+    if body["kind"] != "CompoundStmt" || children(body).is_empty() {
         return None;
     }
-    let [stmt] = children(body) else {
-        return None;
-    };
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
     for p in params {
@@ -725,45 +744,55 @@ fn update_field(nodes: &[Value], record: &str, templated: bool) -> Option<Member
         let width = unsigned_width(lhs_ty)?;
         Some((path, lhs_ty.to_owned(), width))
     };
-    if stmt["kind"] == "UnaryOperator" {
-        let subtract = match stmt["opcode"].as_str()? {
-            "++" => false,
-            "--" => true,
-            _ => return None,
-        };
-        let lhs = one(stmt)?;
-        let (field, _, width) = check_lhs(lhs)?;
-        return Some(Member::UpdateField {
-            field,
-            parameters,
-            delta: Initial::Literal(1),
-            subtract,
-            width,
-        });
-    }
-    if stmt["kind"] == "CompoundAssignOperator" {
-        let subtract = match stmt["opcode"].as_str()? {
-            "+=" => false,
-            "-=" => true,
-            _ => return None,
-        };
-        let [lhs, rhs] = children(stmt) else {
+    let mut updates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for stmt in children(body) {
+        let upd = if stmt["kind"] == "UnaryOperator" {
+            let subtract = match stmt["opcode"].as_str()? {
+                "++" => false,
+                "--" => true,
+                _ => return None,
+            };
+            let lhs = one(stmt)?;
+            let (field, _, width) = check_lhs(lhs)?;
+            FieldUpdate {
+                field,
+                delta: Initial::Literal(1),
+                subtract,
+                width,
+            }
+        } else if stmt["kind"] == "CompoundAssignOperator" {
+            let subtract = match stmt["opcode"].as_str()? {
+                "+=" => false,
+                "-=" => true,
+                _ => return None,
+            };
+            let [lhs, rhs] = children(stmt) else {
+                return None;
+            };
+            let (field, lhs_ty, width) = check_lhs(lhs)?;
+            let delta = parse_initial(rhs, &lhs_ty, &ids)?;
+            if matches!(delta, Initial::Bool(_) | Initial::Field(_)) {
+                return None;
+            }
+            FieldUpdate {
+                field,
+                delta,
+                subtract,
+                width,
+            }
+        } else {
             return None;
         };
-        let (field, lhs_ty, width) = check_lhs(lhs)?;
-        let delta = parse_initial(rhs, &lhs_ty, &ids)?;
-        if matches!(delta, Initial::Bool(_) | Initial::Field(_)) {
+        if !seen.insert(upd.field.clone()) {
             return None;
         }
-        return Some(Member::UpdateField {
-            field,
-            parameters,
-            delta,
-            subtract,
-            width,
-        });
+        updates.push(upd);
     }
-    None
+    (!updates.is_empty()).then_some(Member::UpdateFields {
+        parameters,
+        updates,
+    })
 }
 
 // Only the call event is checked. A destructor may also have implicit
@@ -1369,13 +1398,18 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
     let kind = node["kind"].as_str()?;
     let node_name = node["name"].as_str()?;
     let block_name = block.qualified_name.rsplit("::").next()?;
+    let templated_ctor = kind == "CXXConstructorDecl" && !block.bind.template_context.is_empty();
     let name_matches = if kind == "CXXConversionDecl" {
         node_name.starts_with("operator ") && block_name.starts_with("operator ")
+    } else if templated_ctor {
+        node_name == block_name
+            || strip_template_args(node_name) == strip_template_args(block_name)
     } else {
         node_name == block_name
     };
     if node["isImplicit"] == true
         || (!matches!(kind, "CXXMethodDecl" | "CXXConversionDecl" | "FunctionDecl")
+            && !templated_ctor
             && node["mangledName"].as_str()?.is_empty())
         || !name_matches
     {
@@ -1404,7 +1438,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                     }
                 }
                 return setter(&executable, record, false, templated)
-                    .or_else(|| update_field(&executable, record, templated));
+                    .or_else(|| update_fields(&executable, record, templated));
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
@@ -2375,13 +2409,15 @@ unsigned long c2(const void* self) noexcept;
             }]
         })];
         assert_eq!(
-            update_field(&inc_nodes, "demo::S", false),
-            Some(Member::UpdateField {
-                field: "_pending".into(),
+            update_fields(&inc_nodes, "demo::S", false),
+            Some(Member::UpdateFields {
                 parameters: vec![],
-                delta: Initial::Literal(1),
-                subtract: false,
-                width: 64,
+                updates: vec![FieldUpdate {
+                    field: "_pending".into(),
+                    delta: Initial::Literal(1),
+                    subtract: false,
+                    width: 64,
+                }],
             })
         );
         let add_nodes = vec![
@@ -2406,13 +2442,133 @@ unsigned long c2(const void* self) noexcept;
             }),
         ];
         assert_eq!(
-            update_field(&add_nodes, "demo::S", false),
-            Some(Member::UpdateField {
-                field: "_size".into(),
+            update_fields(&add_nodes, "demo::S", false),
+            Some(Member::UpdateFields {
                 parameters: vec!["data".into(), "size".into()],
-                delta: Initial::Parameter(1),
-                subtract: false,
-                width: 64,
+                updates: vec![FieldUpdate {
+                    field: "_size".into(),
+                    delta: Initial::Parameter(1),
+                    subtract: false,
+                    width: 64,
+                }],
+            })
+        );
+        // Multi-statement distinct unsigned field updates (`ops++; bytes += len;`).
+        let multi_upd_nodes = vec![
+            json!({"kind": "ParmVarDecl", "id": "plen", "name": "len", "type": {"qualType": "unsigned long"}}),
+            json!({
+                "kind": "CompoundStmt",
+                "inner": [
+                    {
+                        "kind": "UnaryOperator",
+                        "opcode": "++",
+                        "type": {"qualType": "unsigned long"},
+                        "inner": [u64_member("ops")]
+                    },
+                    {
+                        "kind": "CompoundAssignOperator",
+                        "opcode": "+=",
+                        "type": {"qualType": "unsigned long"},
+                        "inner": [
+                            u64_member("bytes"),
+                            {
+                                "kind": "ImplicitCastExpr",
+                                "castKind": "LValueToRValue",
+                                "type": {"qualType": "unsigned long"},
+                                "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "unsigned long"}, "referencedDecl": {"id": "plen", "name": "len"}}]
+                            }
+                        ]
+                    }
+                ]
+            }),
+        ];
+        assert_eq!(
+            update_fields(&multi_upd_nodes, "demo::S", false),
+            Some(Member::UpdateFields {
+                parameters: vec!["len".into()],
+                updates: vec![
+                    FieldUpdate {
+                        field: "ops".into(),
+                        delta: Initial::Literal(1),
+                        subtract: false,
+                        width: 64,
+                    },
+                    FieldUpdate {
+                        field: "bytes".into(),
+                        delta: Initial::Parameter(0),
+                        subtract: false,
+                        width: 64,
+                    },
+                ],
+            })
+        );
+        // Enum setter and templated constructor (with dependent pointer ParenListExpr).
+        let enum_setter = vec![
+            json!({"kind": "ParmVarDecl", "id": "pv", "name": "v", "type": {"qualType": "demo::tls_version"}}),
+            json!({
+                "kind": "CompoundStmt",
+                "inner": [{
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": {"qualType": "demo::tls_version"},
+                    "inner": [
+                        {
+                            "kind": "MemberExpr",
+                            "name": "_min_tls_version",
+                            "isArrow": true,
+                            "referencedMemberDecl": "f_ver",
+                            "type": {"qualType": "demo::tls_version"},
+                            "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::S *"}}]
+                        },
+                        {
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "demo::tls_version"},
+                            "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "demo::tls_version"}, "referencedDecl": {"id": "pv", "name": "v"}}]
+                        }
+                    ]
+                }]
+            }),
+        ];
+        assert_eq!(
+            setter(&enum_setter, "demo::S", false, false),
+            Some(Member::Setter {
+                parameters: vec!["v".into()],
+                assignments: BTreeMap::from([("_min_tls_version".into(), Initial::Parameter(0))]),
+            })
+        );
+        let tpl_ctor_nodes = vec![
+            json!({"kind": "ParmVarDecl", "id": "pb", "name": "b", "type": {"qualType": "CB *"}}),
+            json!({"kind": "ParmVarDecl", "id": "pi", "name": "i", "type": {"qualType": "unsigned long"}}),
+            json!({
+                "kind": "CXXCtorInitializer",
+                "anyInit": {"kind": "FieldDecl", "name": "cb", "type": {"qualType": "CB *"}},
+                "inner": [{
+                    "kind": "ParenListExpr",
+                    "type": {"qualType": "NULL TYPE"},
+                    "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "CB *"}, "referencedDecl": {"id": "pb", "name": "b"}}]
+                }]
+            }),
+            json!({
+                "kind": "CXXCtorInitializer",
+                "anyInit": {"kind": "FieldDecl", "name": "idx", "type": {"qualType": "unsigned long"}},
+                "inner": [{
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "unsigned long"},
+                    "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "unsigned long"}, "referencedDecl": {"id": "pi", "name": "i"}}]
+                }]
+            }),
+            json!({"kind": "CompoundStmt"}),
+        ];
+        assert_eq!(
+            constructor(&tpl_ctor_nodes),
+            Some(Member::Constructor {
+                parameters: vec!["b".into(), "i".into()],
+                fields: BTreeMap::from([
+                    ("cb".into(), Initial::Parameter(0)),
+                    ("idx".into(), Initial::Parameter(1)),
+                ]),
             })
         );
         let copy_setter_nodes = vec![json!({
