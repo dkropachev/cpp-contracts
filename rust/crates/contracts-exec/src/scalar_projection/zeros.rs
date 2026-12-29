@@ -119,8 +119,9 @@ pub fn check(f: Count, ir: &str, object: &Path, image: &Path) -> Result<Value> {
     let (file_offset, segment, linked) = mapped_function(&image, &elf, &tables, &f.symbol)?;
     let address = tables.text_symbols[&f.symbol].0;
     let mut guards = vec![];
-    for (pair, &(data, call, name)) in function.relocations.chunks_exact(2).zip(f.sites()) {
-        sanitizer::relocations(&obj, &pair[0], &pair[1], data, call, name)?;
+    let (pairs, _) = function.relocations.as_chunks::<2>();
+    for ([descriptor, handler], &(data, call, name)) in pairs.iter().zip(f.sites()) {
+        sanitizer::relocations(&obj, descriptor, handler, data, call, name)?;
         mapped_function(&image, &elf, &tables, name)?;
         guards.push(Guard {
             descriptor: sanitizer::descriptor(&elf, linked, data)?,
