@@ -5,7 +5,7 @@ use contracts_schema::{
     discover_config, load_config, to_pretty_canonical_json_string, ExitCode, SchemaError,
 };
 use contracts_sidecar::{
-    discover_and_parse_parallel, lint_sidecars, render_lint_human, render_lint_json,
+    discover_lint_inputs, lint_with_context, render_lint_human, render_lint_json,
     render_lint_markdown, render_lint_sarif, scaffold_from_inventory_file, scan_repository,
     BacklogReport, LintDiagnostic, LintOptions, LintSeverity, ParsedSidecarOutcome, ScanOptions,
     ScaffoldOptions, ScaffoldReport, SidecarError, DEFAULT_EXCLUDE_PREFIXES, DEFAULT_SOURCE_ROOTS,
@@ -289,7 +289,7 @@ pub fn run_lint<W1: Write, W2: Write>(
         paths: args.paths.clone(),
     };
 
-    let outcomes = match discover_and_parse_parallel(&resolved.repo_root, &scan_opts) {
+    let (outcomes, context) = match discover_lint_inputs(&resolved.repo_root, &scan_opts) {
         Ok(o) => o,
         Err(e) => {
             let _ = writeln!(err, "contracts lint: {e}");
@@ -324,7 +324,7 @@ pub fn run_lint<W1: Write, W2: Write>(
         strict_hygiene: args.strict_hygiene,
         fail_on_pending: args.fail_on_pending,
     };
-    let report = lint_sidecars(&sidecars, parse_diags, boundaries.as_ref(), &lint_opts);
+    let report = lint_with_context(&sidecars, &context, parse_diags, boundaries.as_ref(), &lint_opts);
 
     let fmt = args.format.unwrap_or(cli.format);
     match fmt {

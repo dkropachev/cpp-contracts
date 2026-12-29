@@ -1179,9 +1179,23 @@ pub fn lint_sidecars(
     boundary_registry: Option<&BoundaryRegistry>,
     opts: &LintOptions,
 ) -> LintReport {
+    lint_with_context(sidecars, &[], initial_diagnostics, boundary_registry, opts)
+}
+
+/// Use the same declaration order as a full scan. Only selected files
+/// contribute hygiene checks, diagnostics and readiness totals.
+pub fn lint_with_context(
+    sidecars: &[SidecarFile],
+    context: &[SidecarFile],
+    initial_diagnostics: Vec<LintDiagnostic>,
+    boundary_registry: Option<&BoundaryRegistry>,
+    opts: &LintOptions,
+) -> LintReport {
+    let mut declarations: Vec<_> = sidecars.iter().chain(context).collect();
+    declarations.sort_by(|a, b| a.relpath.cmp(&b.relpath));
     // Build repo-wide map of `//@ type` cpp name -> { antt_name -> arity }.
     let mut repo_type_predicates: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    for sc in sidecars {
+    for sc in declarations {
         for tb in &sc.type_blocks {
             let entry = repo_type_predicates
                 .entry(tb.type_payload.cpp.clone())
