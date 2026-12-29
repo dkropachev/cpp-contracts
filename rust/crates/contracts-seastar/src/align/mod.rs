@@ -274,6 +274,11 @@ mod tests {
             contracts_exec::matrix::MatrixVerdict::Incomplete
         );
         assert_eq!(matrix.pilot_runs.len(), crate::PILOT_PROFILES.len() * 2);
+        assert!(matrix.matrix_report.clean_equals_incremental);
+        assert_eq!(matrix.replayed_receipts.len(), matrix.pilot_runs.len());
+        for (cell, hash) in matrix.pilot_runs.iter().rev().zip(&matrix.replayed_receipts) {
+            assert_eq!(hash, &cell.receipt_sha256);
+        }
         for cell in &matrix.pilot_runs {
             assert_eq!(
                 cell.executable_outcome,
@@ -338,5 +343,21 @@ mod tests {
                 .unwrap();
             }
         }
+
+        // Copy only a receipt into a separate workspace. A wrong digest
+        // must fail before validation, and the right digest alone cannot
+        // stand in for missing live artifacts.
+        let cell = &matrix.pilot_runs[0];
+        let scratch = tempfile::tempdir().unwrap();
+        let cfg = crate::build_seastar_pilot_config(
+            &root, cell.pilot, &cell.profile_id, scratch.path(), None, vec![], true,
+        ).unwrap();
+        let name = format!("{}_{}_receipt.json", cfg.pilot_name, cfg.profile_id);
+        std::fs::copy(work.join(&name), scratch.path().join(&name)).unwrap();
+        use contracts_exec::pilot::PilotEvidenceReceipt;
+        assert!(PilotEvidenceReceipt::replay(&cfg, &"0".repeat(64), |_| panic!()).is_err());
+        assert!(PilotEvidenceReceipt::replay(&cfg, &cell.receipt_sha256, |r| {
+            verify_seastar_pilot_receipt(r, &root, scratch.path(), &cfg)
+        }).is_err());
     }
 }

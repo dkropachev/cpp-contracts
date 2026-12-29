@@ -3,6 +3,7 @@
 
 use contracts_antt::AnTTRunner;
 use contracts_boundaries::load_registry;
+use contracts_exec::pilot::PilotEvidenceReceipt;
 use contracts_exec::matrix::{
     evaluate_executable_matrix, ExcludedExtensionEntry, ExecutableMatrixSpec, MatrixBoundarySpec,
     MatrixCellSpec, MatrixRepoKind, MatrixStageEvidence, MatrixStageKind, MatrixVerdict,
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::coverage::SEASTAR_DECLARED_PROFILES;
 use crate::error::SeastarError;
 use crate::pilot::{
-    run_seastar_pilot, verify_seastar_pilot_receipt, SeastarPilotKind, SeastarPilotRunResult,
+    build_seastar_pilot_config, run_seastar_pilot, verify_seastar_pilot_receipt, SeastarPilotKind,
 };
 
 /// Summary record for one `(pilot, profile)` cell executed in the 6-profile Seastar M2 matrix.
@@ -53,6 +54,7 @@ pub struct SeastarExecutableMatrixResult {
     pub unconditional_proved: bool,
     pub declared_profiles: Vec<String>,
     pub pilot_runs: Vec<SeastarMatrixPilotSummary>,
+    pub replayed_receipts: Vec<String>,
     pub matrix_report: MatrixEvaluationReport,
     pub progress: ProgressRecord,
     pub fingerprint: String,
@@ -66,13 +68,13 @@ fn pilot_root_id(kind: SeastarPilotKind) -> &'static str {
 }
 
 fn build_cell_from_pilot_result(
-    run: &SeastarPilotRunResult,
+    kind: SeastarPilotKind,
+    r: &PilotEvidenceReceipt,
     reverify_valid: bool,
 ) -> Result<MatrixCellSpec, SeastarError> {
-    let r = &run.receipt;
-    let root_id = pilot_root_id(run.pilot).to_string();
+    let root_id = pilot_root_id(kind).to_string();
     let config_id = format!("linux-x86_64-{}", r.profile_id);
-    let mut feature_set = match run.pilot {
+    let mut feature_set = match kind {
         SeastarPilotKind::Align => vec!["no-exceptions".to_string()],
         SeastarPilotKind::Gate => vec![
             "exceptions".to_string(),
@@ -116,6 +118,7 @@ fn build_cell_from_pilot_result(
     let d5 = r.stage4_concurrency.stage_out_digest.clone();
 
     let deps_digest = canonical_json_sha256(&(
+        &r.receipt_sha256,
         &r.stage2_llvm_ir.dep_file_sha256s,
         &r.stage1_source.extra_source_sha256s,
         &r.stage4_concurrency.runtime_boundary_hooks,
@@ -154,7 +157,7 @@ fn build_cell_from_pilot_result(
     ];
 
     Ok(MatrixCellSpec {
-        cell_id: format!("seastar::{}::{}", run.pilot.as_str(), r.profile_id),
+        cell_id: format!("seastar::{}::{}", kind.as_str(), r.profile_id),
         root_id: root_id.clone(),
         config_id: config_id.clone(),
         profile_id: r.profile_id.clone(),
@@ -222,10 +225,6 @@ pub fn run_seastar_executable_matrix(
         source,
     })?;
 
-    let cfg = load_config(&strict_contained_path(seastar_root, "contracts.toml")?)?;
-    let boundary_path = strict_contained_path(seastar_root, &cfg.boundaries.registry)?;
-    let (registry, _) = load_registry(&boundary_path, seastar_root, true)?;
-
     let mut pilot_summaries = Vec::new();
     let mut cells = Vec::new();
     let mut referenced_boundaries: BTreeSet<String> = BTreeSet::new();
@@ -285,9 +284,84 @@ pub fn run_seastar_executable_matrix(
                 ten_axis_reverify_valid: reverify.valid,
                 dual_kernel_passed: run.receipt.stage4_concurrency.antt_receipt.dual_kernel.terminal_passed,
             });
-            cells.push(build_cell_from_pilot_result(&run, reverify.valid)?);
+            cells.push(build_cell_from_pilot_result(kind, &run.receipt, reverify.valid)?);
         }
     }
+
+    let spec = matrix_spec(seastar_root, cells, referenced_boundaries)?;
+    // A second pass reads the persisted receipts in reverse order, rebuilds
+    // the live profile configuration and rechecks all ten axes. No cells
+    // from the clean spec are available to the replay evaluator.
+    let mut replayed_receipts = Vec::new();
+    let mut incremental_cells = Vec::new();
+    let mut referenced = BTreeSet::new();
+    for summary in pilot_summaries.iter().rev() {
+        let config = build_seastar_pilot_config(
+            seastar_root,
+            summary.pilot,
+            &summary.profile_id,
+            work_dir,
+            clang_bin.clone(),
+            extra_include_dirs.clone(),
+            link_pie_executable,
+        )?;
+        let workspace = work_dir.join(format!(
+            "pilot-workspace-{}-{}", config.pilot_name, config.profile_id
+        ));
+        let receipt = PilotEvidenceReceipt::replay(&config, &summary.receipt_sha256, |r| {
+            verify_seastar_pilot_receipt(r, seastar_root, &workspace, &config)
+        })?;
+        referenced.extend(receipt.stage4_concurrency.runtime_boundary_hooks.iter().cloned());
+        incremental_cells.push(build_cell_from_pilot_result(summary.pilot, &receipt, true)?);
+        replayed_receipts.push(receipt.receipt_sha256);
+    }
+    let incremental = matrix_spec(seastar_root, incremental_cells, referenced)?;
+    let matrix_report = evaluate_executable_matrix(&spec, Some(&incremental))?;
+    if !matrix_report.clean_equals_incremental {
+        return Err(SeastarError::Matrix("pilot replay diverged from clean matrix".into()));
+    }
+    if matches!(matrix_report.overall_verdict, MatrixVerdict::CompleteConditional | MatrixVerdict::CompleteProved) {
+        return Err(SeastarError::Matrix("pilot evidence cannot prove executable preservation".into()));
+    }
+    if matrix_report.progress.discharged_by_safety {
+        return Err(SeastarError::Matrix(
+            "Seastar M2 matrix violated progress.discharged_by_safety == false".to_string(),
+        ));
+    }
+
+    let mut result = SeastarExecutableMatrixResult {
+        schema_version: 3,
+        kind: "seastar-executable-matrix-report".to_string(),
+        overall_verdict: matrix_report.overall_verdict,
+        unconditional_proved: false,
+        declared_profiles: SEASTAR_DECLARED_PROFILES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        pilot_runs: pilot_summaries,
+        replayed_receipts,
+        progress: matrix_report.progress.clone(),
+        matrix_report,
+        fingerprint: String::new(),
+    };
+    result.fingerprint = canonical_json_sha256(&result)?;
+
+    atomic_write_json(
+        &work_dir.join("seastar-executable-matrix-report.json"),
+        &result,
+    )?;
+    Ok(result)
+}
+
+
+fn matrix_spec(
+    seastar_root: &Path,
+    cells: Vec<MatrixCellSpec>,
+    referenced_boundaries: BTreeSet<String>,
+) -> Result<ExecutableMatrixSpec, SeastarError> {
+    let cfg = load_config(&strict_contained_path(seastar_root, "contracts.toml")?)?;
+    let boundary_path = strict_contained_path(seastar_root, &cfg.boundaries.registry)?;
+    let (registry, _) = load_registry(&boundary_path, seastar_root, true)?;
 
     let mut boundaries = Vec::new();
     for entry in &registry.entries {
@@ -310,7 +384,7 @@ pub fn run_seastar_executable_matrix(
         }
     }
 
-    let spec = ExecutableMatrixSpec {
+    Ok(ExecutableMatrixSpec {
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: "seastar-6profile-m2-executable-matrix".to_string(),
         repo_kind: MatrixRepoKind::Seastar,
@@ -339,39 +413,5 @@ pub fn run_seastar_executable_matrix(
                 rationale: "DPDK kernel-bypass polling drivers remain explicitly unexamined (#219)".to_string(),
             },
         ],
-    };
-
-    // No independent incremental run exists in this pilot. Do not submit
-    // the same spec twice to obtain a positive matrix proof.
-    let matrix_report = evaluate_executable_matrix(&spec, None)?;
-    if matches!(matrix_report.overall_verdict, MatrixVerdict::CompleteConditional | MatrixVerdict::CompleteProved) {
-        return Err(SeastarError::Matrix("pilot evidence cannot prove executable preservation".into()));
-    }
-    if matrix_report.progress.discharged_by_safety {
-        return Err(SeastarError::Matrix(
-            "Seastar M2 matrix violated progress.discharged_by_safety == false".to_string(),
-        ));
-    }
-
-    let mut result = SeastarExecutableMatrixResult {
-        schema_version: 3,
-        kind: "seastar-executable-matrix-report".to_string(),
-        overall_verdict: matrix_report.overall_verdict,
-        unconditional_proved: false,
-        declared_profiles: SEASTAR_DECLARED_PROFILES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-        pilot_runs: pilot_summaries,
-        progress: matrix_report.progress.clone(),
-        matrix_report,
-        fingerprint: String::new(),
-    };
-    result.fingerprint = canonical_json_sha256(&result)?;
-
-    atomic_write_json(
-        &work_dir.join("seastar-executable-matrix-report.json"),
-        &result,
-    )?;
-    Ok(result)
+    })
 }
