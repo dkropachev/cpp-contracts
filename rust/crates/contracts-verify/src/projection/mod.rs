@@ -323,6 +323,47 @@ pub {name} : (args frame : ℕ → ℕ) →
             }
         }
     }
+    if item["kind"] == "inline-string-choice" {
+        let spec = &item["binding"]["specification"]["inline_site"]["string_choice"];
+        for (i, loc) in locations.iter().enumerate() {
+            let choice = &loc["choice"];
+            let imm = choice["immediate"]
+                .as_u64()
+                .filter(|v| *v <= 1)
+                .ok_or("missing comparison operand")?;
+            let eq = choice["move_if_equal"]
+                .as_bool()
+                .ok_or("missing selection condition")?;
+            let zf = format!("equal (cell (literal 4)) (literal {imm})");
+            let condition = if eq { zf } else { format!("negate ({zf})") };
+            let src = choice["source"]["address"]
+                .as_u64()
+                .ok_or("missing source address")?;
+            let dst = choice["initial"]["address"]
+                .as_u64()
+                .ok_or("missing initial address")?;
+            for (value, key) in ["when_false", "when_true"].iter().enumerate() {
+                let expected = if choice["source"]["text"] == spec[*key] {
+                    src
+                } else if choice["initial"]["text"] == spec[*key] {
+                    dst
+                } else {
+                    return Err("unmatched literal in selection".into());
+                };
+                let name = format!("choice_{i}_{value}");
+                code.push_str(&format!(
+                    "
+pub {name} : (args frame : ℕ → ℕ) →
+    let m = put (put frame 4 {value}) 0 0 in
+    run (finish 1 (select ({condition}) (literal {src}) (literal {dst})) (literal 0)) args m ≡
+    put (put (put m 0 1) 1 {expected}) 3 0
+{name} args frame = refl
+"
+                ));
+                project.show_theorem(format!("inline_bridge.{name}"));
+            }
+        }
+    }
     project.add_file("src/Lib.antt", crate::members::source_text(item, &code)?);
     Ok(project)
 }
@@ -656,7 +697,13 @@ pub fn verify(
                     layout,
                 },
             )?;
-            let premises = if spec.inline_site.fallthrough_call.is_some() {
+            let premises = if spec.inline_site.string_choice.is_some() {
+                json!([
+                    "Execution reaches the first literal move with a live receiver in the comparison base register. Slot 4 holds its stable canonical Boolean byte.",
+                    "The Clang layout and locations, instruction boundaries, fixed executable addresses and unchanged read-only data and code apply.",
+                    "The proof covers the selected pointer and literal bytes at the conditional move. It leaves later uses and other copies open."
+                ])
+            } else if spec.inline_site.fallthrough_call.is_some() {
                 json!([
                     "Each comparison is reached with its base register pointing at the live receiver. Slot 4 holds a stable canonical Boolean byte.",
                     "Clang layout and locations, LLVM instruction boundaries, unchanged code and valid stack space for argument setup and the call are assumed.",
@@ -779,7 +826,9 @@ pub fn verify(
             "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
             Selection::Inline(spec) => {
-                let kind = if spec.inline_site.fallthrough_call.is_some() {
+                let kind = if spec.inline_site.string_choice.is_some() {
+                    "inline-string-choice"
+                } else if spec.inline_site.fallthrough_call.is_some() {
                     "inline-field-branch"
                 } else {
                     "inline-field-read"

@@ -670,6 +670,49 @@ the System V calling convention. It establishes which edge reaches this
 call instruction. The callee body, later control flow, other copies and
 whole-symbol coverage remain open.
 
+#### Checking a conditional string selection
+
+Use `string_choice` when an inlined Boolean getter selects a pointer to
+one of two distinct string literals. For example, this rule describes
+`return p->active() ? "enabled" : "disabled"` in `choose`.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "translation_unit": "src/feature.cc",
+  "field": "flag",
+  "inline_site": {
+    "line": 10,
+    "column": 13,
+    "callers": ["choose"],
+    "string_choice": {
+      "expression_column": 10,
+      "when_true": "enabled",
+      "when_false": "disabled"
+    }
+  }
+}
+```
+
+Use the column of the getter name for `column` and the start of the
+conditional expression for `expression_column`. Both are one-based and
+on the same line. Choose one operation per site. A `fallthrough_call`
+cannot accompany a `string_choice`.
+
+The verifier checks the optimized LLVM load, Boolean conversion, pointer
+selection and both constant arrays. It accepts fixed-address x86-64
+executables where two immediate pointer loads surround a field comparison
+and a register CMOVE or CMOVNE selects the result. Both relocations must
+refer to immutable object strings. Each mapped range must be read-only
+and contain the expected UTF-8 bytes followed by a zero. Empty strings
+are valid. Embedded zeros and strings longer than 4096 bytes are rejected.
+
+The `inline-string-choice` result assumes execution reaches the first
+pointer load with a live receiver, a stable Boolean field and unchanged
+mapped data and code. Both kernels check the result address for each
+field value in each caller. The claim ends at the conditional move.
+It leaves subsequent uses of the pointer and whole-function behavior open.
+
 #### Checking a Boolean return or a method defined in a header
 
 For a pure method defined inside a class, select a single Boolean literal

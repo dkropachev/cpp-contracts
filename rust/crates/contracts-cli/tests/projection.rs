@@ -1038,3 +1038,107 @@ int main() { return 0; }
         run(ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn inline_choice_checks_both_mapped_strings_and_the_selected_address() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct view {
+  int pad;
+  bool flag;
+  bool active() const noexcept { return flag; }
+};
+}
+extern "C" const char* choose(demo::view* p) {
+  return p->active() ? "enabled" : "disabled";
+}
+int main() { return 0; }
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("active()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":6,"column":8,"offset":offset},
+        "ownership":"definition","canonical_signature":"bool () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::view::active() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.flag\n//@ throws false\n//@ modifies nothing\nbool contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let rule = json!({"target_id":id,"field":"flag","translation_unit":"include/view.cc",
+        "inline_site":{"line":10,"column":13,"callers":["choose"],
+            "string_choice":{"expression_column":10,"when_true":"enabled","when_false":"disabled"}}});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(proof["kind"], "inline-string-choice");
+    assert_eq!(proof["site_outcome"], "conditional");
+    assert_eq!(proof["symbol_outcome"], "unproved");
+    assert_eq!(proof["whole_project_complete"], false);
+    assert_eq!(
+        proof["bridge"]["dual_kernel"]["shown_theorems"],
+        json!([
+            "inline_bridge.load7",
+            "inline_bridge.choice_0_0",
+            "inline_bridge.choice_0_1"
+        ])
+    );
+    assert!(contracts_verify::projection::check_record(&json!({"source":proof})).is_err());
+    let loc = &proof["binding"]["backend"]["linked_image"]["locations"][0];
+    let choice = &loc["choice"];
+    assert_eq!(choice["source"]["text"], "enabled");
+    assert_eq!(choice["initial"]["text"], "disabled");
+    assert_eq!(
+        choice["addresses_for_zero_one"],
+        json!([choice["initial"]["address"], choice["source"]["address"]])
+    );
+    for (key, bad) in [
+        ("when_true", json!("disabled")),
+        ("when_false", json!("disable")),
+        ("expression_column", json!(13)),
+    ] {
+        let mut altered = rule.clone();
+        altered["inline_site"]["string_choice"][key] = bad;
+        fs::write(&spec, altered.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    let mut swapped = rule.clone();
+    swapped["inline_site"]["string_choice"]["when_true"] = json!("disabled");
+    swapped["inline_site"]["string_choice"]["when_false"] = json!("enabled");
+    fs::write(&spec, swapped.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let data = fs::read(&image).unwrap();
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    let src = choice["source"]["file_offset"].as_u64().unwrap() as usize;
+    let dst = choice["initial"]["file_offset"].as_u64().unwrap() as usize;
+    assert_eq!(&data[src..src + 8], b"enabled\0");
+    assert_eq!(&data[dst..dst + 9], b"disabled\0");
+    assert_eq!(data[off + 11], 0x45);
+    // Both relocated addresses, both data ranges and their terminators,
+    // the comparison immediate and the conditional move must be checked.
+    for pos in [
+        off - 4,
+        off + 5,
+        src,
+        dst,
+        src + 7,
+        dst + 8,
+        off + 3,
+        off + 11,
+    ] {
+        let mut changed = data.clone();
+        changed[pos] ^= 1;
+        fs::write(&image, changed).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+}

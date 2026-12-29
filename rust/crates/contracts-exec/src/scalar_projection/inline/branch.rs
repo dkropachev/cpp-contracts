@@ -1,6 +1,6 @@
 //! Folded Boolean load, comparison and conditional jump. The fallthrough
 //! edge must reach the same direct call as the selected LLVM successor.
-use super::{bad, inline_position, register, ElfFunctionSymbol, Read, Result, Site};
+use super::{bad, register, ElfFunctionSymbol, Read, Result, Site};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -58,22 +58,7 @@ pub(super) fn llvm(
     if !symbol_name(&rule.symbol) {
         return Err("invalid direct callee".into());
     }
-    let mut next = body.lines().skip_while(|s| *s != load).skip(1);
-    let trunc = next.next().ok_or("missing Boolean conversion")?;
-    let br = next.next().ok_or("missing conditional branch")?;
-    let byte = load
-        .trim()
-        .split_once(" = ")
-        .ok_or("missing byte result")?
-        .0;
-    let (bit, expr) = trunc
-        .trim()
-        .split_once(" = ")
-        .ok_or("missing Boolean result")?;
-    let suffix = expr
-        .strip_prefix(&format!("trunc nuw i8 {byte} to i1, "))
-        .ok_or("expected canonical Boolean truncation")?;
-    inline_position(meta, suffix, read, site).ok_or("wrong Boolean conversion location")?;
+    let (trunc, bit, br) = super::condition(body, load, meta, read, site)?;
     let rest = br
         .trim()
         .strip_prefix(&format!("br i1 {bit}, label %"))
@@ -309,6 +294,7 @@ mod tests {
             line: 9,
             column: 8,
             fallthrough_call: None,
+            string_choice: None,
         };
         let rule = Call {
             symbol: "act".into(),
