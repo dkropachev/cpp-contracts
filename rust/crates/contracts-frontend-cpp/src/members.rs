@@ -446,13 +446,21 @@ fn compare_zero(n: &Value) -> Option<Read> {
         if matches!(
             inner["kind"].as_str(),
             Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
-        ) && inner["castKind"] == "PointerToBoolean"
-        {
-            let f = pointer_field(one(inner)?)?;
-            return Some(Read::CompareNullPtr {
-                field: f,
-                is_not_null: false,
-            });
+        ) {
+            if inner["castKind"] == "PointerToBoolean" {
+                let f = pointer_field(one(inner)?)?;
+                return Some(Read::CompareNullPtr {
+                    field: f,
+                    is_not_null: false,
+                });
+            }
+            if inner["castKind"] == "IntegralToBoolean" {
+                let f = unsigned_field(one(inner)?)?;
+                return Some(Read::CompareZero {
+                    field: f,
+                    op: "==".into(),
+                });
+            }
         }
     }
     if n["kind"] == "BinaryOperator" {
@@ -634,6 +642,11 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
     } else {
         value
     };
+    let value = if value["kind"] == "InitListExpr" && ty(value) == Some(expected_ty) {
+        one(value)?
+    } else {
+        value
+    };
     // Uninstantiated template constructors wrap dependent pointer initializers
     // like `: cb(b)` or `: _buffer(nullptr)` in a `ParenListExpr`.
     if value["kind"] == "ParenListExpr" && expected_ty.ends_with(" *") && value_type(expected_ty) {
@@ -783,6 +796,59 @@ fn is_return_deref_this(stmt: &Value, record: &str, templated: bool) -> bool {
             .is_some_and(|c| c["kind"] == "CXXThisExpr" && receiver_matches_mode(c, record, templated))
 }
 
+fn parse_copy_assign_stmt(
+    stmt: &Value,
+    record: &str,
+    templated: bool,
+    param_ids: &[Option<&str>],
+) -> Option<(String, Initial)> {
+    if stmt["kind"] != "CXXOperatorCallExpr" {
+        return None;
+    }
+    let [callee, lhs, rhs] = children(stmt) else {
+        return None;
+    };
+    if callee["kind"] != "ImplicitCastExpr" || callee["castKind"] != "FunctionToPointerDecay" {
+        return None;
+    }
+    let decl_ref = one(callee)?;
+    let op_decl = &decl_ref["referencedDecl"];
+    if decl_ref["kind"] != "DeclRefExpr"
+        || op_decl["kind"] != "CXXMethodDecl"
+        || op_decl["name"] != "operator="
+    {
+        return None;
+    }
+    let lhs_ty = ty(lhs)?;
+    if !enum_like_type(lhs_ty) || lhs_ty.contains("volatile") {
+        return None;
+    }
+    let op_ty = op_decl["type"]["desugaredQualType"]
+        .as_str()
+        .or_else(|| op_decl["type"]["qualType"].as_str())?;
+    let (ret_part, rest) = op_ty.split_once(" &(")?;
+    let (param_part, suffix) = rest.strip_prefix("const ")?.split_once(" &)")?;
+    if !same_qualified_name(ret_part, lhs_ty)
+        || !same_qualified_name(param_part, lhs_ty)
+        || !matches!(suffix, " noexcept" | " noexcept(true)")
+    {
+        return None;
+    }
+    let lhs_name = member_path(lhs)?;
+    if !has_this(lhs) || !receiver_matches_mode(lhs, record, templated) {
+        return None;
+    }
+    let arg = strip_noop(rhs);
+    if arg["kind"] != "DeclRefExpr"
+        || ty(arg).is_none_or(|t| t.contains("volatile") || !same_qualified_name(strip_top_const(t), lhs_ty))
+    {
+        return None;
+    }
+    let id = arg["referencedDecl"]["id"].as_str()?;
+    let idx = param_ids.iter().position(|x| *x == Some(id))?;
+    Some((lhs_name, Initial::Parameter(idx)))
+}
+
 fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || children(body).is_empty() {
@@ -809,6 +875,12 @@ fn setter(nodes: &[Value], record: &str, fluent: bool, templated: bool) -> Optio
     };
     let mut assignments = BTreeMap::new();
     for stmt in assign_stmts {
+        if let Some((lhs_name, initial)) = parse_copy_assign_stmt(stmt, record, templated, &ids) {
+            if assignments.insert(lhs_name, initial).is_some() {
+                return None;
+            }
+            continue;
+        }
         if stmt["kind"] != "BinaryOperator" || stmt["opcode"] != "=" {
             return None;
         }
@@ -3977,6 +4049,19 @@ struct cfg {
 struct task {
     tag _sg;
     explicit task(tag sg) noexcept : _sg(sg) {}
+    void set_sg(tag sg) noexcept { _sg = sg; }
+};
+struct throwing_tag {
+    unsigned _id;
+    throwing_tag& operator=(const throwing_tag& o) { _id = o._id; return *this; }
+};
+struct brace_buf {
+    bool _immediate;
+    unsigned _front;
+    throwing_tag _bad;
+    explicit brace_buf(bool immediate) noexcept : _immediate{immediate}, _front{0} {}
+    bool empty() const noexcept { return !_front; }
+    void set_bad(throwing_tag b) { _bad = b; }
 };
 template<class T> struct buf {
     T *_buffer;
@@ -4019,6 +4104,10 @@ inline bool check_zero() { return apply([](unsigned char b) { return b == 0; });
             let (l4, c4, o4) = loc_of("buf() noexcept");
             let (l5, c5, o5) = loc_of("set_container");
             let (l6, c6, o6) = loc_of("[](unsigned char");
+            let (l7, c7, o7) = loc_of("set_sg");
+            let (l8, c8, o8) = loc_of("brace_buf(bool");
+            let (l9, c9, o9) = loc_of("empty() const");
+            let (l10, c10, o10) = loc_of("set_bad");
             let e2e_sidecar = format!(
                 r#"
 //@ target demo::ticket::is_non_zero() const noexcept
@@ -4076,6 +4165,43 @@ void c5(void* self, void* container) noexcept;
 //@ throws false
 //@ modifies nothing
 bool c6(const void* self, unsigned char b);
+
+//@ target demo::task::set_sg(demo::tag) noexcept
+//@ bind {{"canonical_signature":"void (demo::tag) noexcept","id":"clang:e2e_set_sg","owner":{{"column":{c7},"file":"e2e_features.hh","line":{l7},"offset":{o7}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._sg == sg
+//@ throws false
+//@ modifies self
+void c7(void* self, int sg) noexcept;
+
+//@ target demo::brace_buf::brace_buf(bool) noexcept
+//@ bind {{"canonical_signature":"void (bool) noexcept","id":"clang:e2e_brace","owner":{{"column":{c8},"file":"e2e_features.hh","line":{l8},"offset":{o8}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._immediate == immediate && self._front == 0
+//@ throws false
+//@ modifies self
+void c8(void* self, bool immediate) noexcept;
+
+//@ target demo::brace_buf::empty() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:e2e_empty","owner":{{"column":{c9},"file":"e2e_features.hh","line":{l9},"offset":{o9}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._front == 0)
+//@ throws false
+//@ modifies nothing
+bool c9(const void* self) noexcept;
+
+//@ target demo::brace_buf::set_bad(demo::throwing_tag)
+//@ bind {{"canonical_signature":"void (demo::throwing_tag)","id":"clang:e2e_bad","owner":{{"column":{c10},"file":"e2e_features.hh","line":{l10},"offset":{o10}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._bad == b
+//@ throws true
+//@ modifies self
+void c10(void* self, int b);
 "#
             );
             let e2e_parsed = contracts_sidecar::parse_sidecar_str(
@@ -4135,6 +4261,31 @@ bool c6(const void* self, unsigned char b);
                     op: "==".into(),
                 }))
             );
+            assert_eq!(
+                extracted.get("clang:e2e_set_sg"),
+                Some(&Member::Setter {
+                    parameters: vec!["sg".into()],
+                    assignments: BTreeMap::from([("_sg".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_brace"),
+                Some(&Member::Constructor {
+                    parameters: vec!["immediate".into()],
+                    fields: BTreeMap::from([
+                        ("_front".into(), Initial::Zero),
+                        ("_immediate".into(), Initial::Parameter(0)),
+                    ]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_empty"),
+                Some(&Member::Getter(Read::CompareZero {
+                    field: "_front".into(),
+                    op: "==".into(),
+                }))
+            );
+            assert!(!extracted.contains_key("clang:e2e_bad"));
         }
 
         let ptr_member = json!({
