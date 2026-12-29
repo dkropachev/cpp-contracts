@@ -1251,7 +1251,123 @@ fn parameter_reference(
         spelling: spelling.into(),
         inline: false,
         parameter: Some(param),
+        anonymous_union: None,
         local_file: None,
+    })
+}
+
+// Clang represents an anonymous union member with two MemberExprs.
+// Match the implicit storage field and its union declaration by source
+// offset, then require the exact selected leaf and built-in address-of.
+fn union_address(
+    spec: &super::reference::Spec,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::reference::Reference> {
+    let name = &spec.reference;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let suffix = t.bind.canonical_signature.strip_prefix("const void *()")?;
+    if spec.function_local
+        || spec.parameter.is_some()
+        || !t.bind.qualifiers.is_const
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || !matches!(t.stub.params.as_slice(), [p] if p.name=="self" && p.is_const && p.is_ref)
+        || !crate::members::pure_getter(
+            t,
+            &format!("result == &self.{name}"),
+            spec.guard.as_deref(),
+            suffix,
+        )
+    {
+        return None;
+    }
+    let Definition {
+        record,
+        definition,
+        decl,
+        inline,
+    } = resolve(t, path, roots)?;
+    let symbol = method_symbol(t, definition)?;
+    let cast = only(
+        only(read_body(definition)?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let address = only(cast, "UnaryOperator")?;
+    let member = only(address, "MemberExpr")?;
+    let storage = only(member, "MemberExpr")?;
+    let this = only(storage, "CXXThisExpr")?;
+    if inline
+        || decl["type"] != definition["type"]
+        || decl["mangledName"] != symbol
+        || decl["virtual"] == true
+        || decl["storageClass"] == "static"
+        || ty(definition)? != t.bind.canonical_signature
+        || cast["castKind"] != "BitCast"
+        || ty(cast)? != "const void *"
+        || address["opcode"] != "&"
+        || address["valueCategory"] != "prvalue"
+        || member["isArrow"] != false
+        || member["name"] != *name
+        || member["valueCategory"] != "lvalue"
+        || storage["isArrow"] != true
+        || storage["name"] != ""
+        || storage["valueCategory"] != "lvalue"
+        || ty(this)? != format!("const {receiver} *")
+    {
+        return None;
+    }
+    let base = unique(children(record).iter().filter(|n| {
+        n["kind"] == "FieldDecl"
+            && n["id"] == storage["referencedMemberDecl"]
+            && n["isImplicit"] == true
+    }))?;
+    let offset = base["loc"]["offset"].as_u64()?;
+    let union = unique(children(record).iter().filter(|n| {
+        n["kind"] == "CXXRecordDecl"
+            && n["tagUsed"] == "union"
+            && n["completeDefinition"] == true
+            && n["name"].is_null()
+            && n["loc"]["offset"] == offset
+    }))?;
+    let field = unique(
+        children(union)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == *name),
+    )?;
+    let spelling = field["type"]["qualType"].as_str()?;
+    let referent = spelling.strip_prefix("::").unwrap_or(spelling);
+    let origin = ty(base)?
+        .strip_prefix(&format!("{receiver}::(anonymous union at "))?
+        .strip_suffix(')')?;
+    let line = union["loc"]["line"].as_u64()?;
+    let col = union["loc"]["col"].as_u64()?;
+    if origin != format!("{}:{line}:{col}", record["loc"]["file"].as_str()?)
+        || origin.contains(['\r', '\n'])
+        || base["id"].as_str()?.is_empty()
+        || field["id"].as_str()?.is_empty()
+        || field["id"] != member["referencedMemberDecl"]
+        || field["isBitfield"] == true
+        || field["mutable"] == true
+        || referent.is_empty()
+        || referent.contains(['*', '&', '[', ']', '(', ')'])
+        || referent.contains("volatile")
+        || ty(storage)? != format!("const {}", ty(base)?)
+        || member["type"]["qualType"] != format!("const {spelling}")
+        || address["type"]["qualType"] != format!("const {spelling} *")
+    {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::reference::Reference {
+        symbol,
+        receiver: receiver.into(),
+        name: name.clone(),
+        referent: referent.into(),
+        spelling: spelling.into(),
+        inline,
+        local_file: None,
+        parameter: None,
+        anonymous_union: Some(format!("{receiver}::(anonymous at {origin})")),
     })
 }
 
@@ -1263,6 +1379,9 @@ pub(super) fn reference(
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::reference::Reference> {
+    if spec.union_address {
+        return union_address(spec, t, path, roots);
+    }
     let name = spec.reference.as_str();
     if let Some(parameter) = &spec.parameter {
         if spec.function_local || spec.guard.is_some() {
@@ -1343,6 +1462,7 @@ pub(super) fn reference(
         receiver: receiver.to_owned(),
         name: name.to_owned(),
         referent: referent.to_owned(),
+        anonymous_union: None,
         parameter: None,
         local_file,
         spelling: spelling.to_owned(),
