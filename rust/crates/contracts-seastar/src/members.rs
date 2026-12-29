@@ -15,7 +15,7 @@ use contracts_schema::{
     AnnotationStatus,
 };
 use contracts_sidecar::SidecarFile;
-use contracts_verify::members::{candidate, equation, pure_source_contract};
+use contracts_verify::members::{candidate, equation_for_target, pure_source_contract};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -156,7 +156,7 @@ pub fn verify(
         let Some(eq) = t
             .ensures()
             .into_iter()
-            .find_map(|c| equation(&member, &c.text))
+            .find_map(|c| equation_for_target(t, &member, &c.text))
         else {
             continue;
         };

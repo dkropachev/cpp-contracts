@@ -24,7 +24,9 @@ use contracts_schema::{
     AnnotationStatus,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
-use contracts_verify::members::{candidate, equation, pure_projection, pure_source_contract};
+use contracts_verify::members::{
+    candidate, equation_for_target, pure_projection, pure_source_contract,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -73,7 +75,7 @@ fn likely_member_candidate(t: &TargetBlock, lines: &[String]) -> bool {
         return lines
             .iter()
             .take(10)
-            .any(|l| l.contains("close(") || l.contains("destroy("));
+            .any(|l| l.contains("close(") || l.contains("destroy(") || l.contains('{'));
     }
     true
 }
@@ -336,7 +338,7 @@ pub(crate) fn verify(
             let Some(eq) = t
                 .ensures()
                 .into_iter()
-                .find_map(|c| equation(member, &c.text))
+                .find_map(|c| equation_for_target(t, member, &c.text))
             else {
                 continue;
             };
