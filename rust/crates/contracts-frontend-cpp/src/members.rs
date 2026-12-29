@@ -65,6 +65,21 @@ pub enum Read {
         value: u128,
         op: String,
     },
+    ParamCompareAny {
+        name: String,
+        index: usize,
+        values: Vec<u128>,
+    },
+    ParamShiftLeft {
+        name: String,
+        index: usize,
+        shift: u32,
+        width: u32,
+    },
+    ParamField {
+        param: String,
+        field: String,
+    },
     CompareNullPtr {
         field: String,
         is_not_null: bool,
@@ -1489,19 +1504,129 @@ fn single_return_stmt(body: &Value) -> Option<&Value> {
     (ret["kind"] == "ReturnStmt").then_some(*ret)
 }
 
+fn collect_param_eq_const_or(
+    n: &Value,
+    param_id: &str,
+    param_ty: &str,
+    out: &mut Vec<u128>,
+) -> Option<()> {
+    let n = strip_noop(n);
+    if n["kind"] != "BinaryOperator" || ty(n)? != "bool" {
+        return None;
+    }
+    let [a, b] = children(n) else { return None };
+    match n["opcode"].as_str()? {
+        "||" => {
+            collect_param_eq_const_or(a, param_id, param_ty, out)?;
+            collect_param_eq_const_or(b, param_id, param_ty, out)?;
+            Some(())
+        }
+        "==" => {
+            let check_param_load = |node: &Value| -> bool {
+                let node = strip_promo_scalar(node);
+                let Some(reference) = load_with(node, scalar) else {
+                    return false;
+                };
+                reference["kind"] == "DeclRefExpr"
+                    && reference["referencedDecl"]["id"].as_str() == Some(param_id)
+                    && ty(node) == Some(param_ty)
+            };
+            let val = if check_param_load(a) {
+                integer_literal(b)?
+            } else if check_param_load(b) {
+                integer_literal(a)?
+            } else {
+                return None;
+            };
+            if out.contains(&val) {
+                return None;
+            }
+            out.push(val);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn param_compare_any(n: &Value, param: &Value) -> Option<Read> {
+    if param["kind"] != "ParmVarDecl" {
+        return None;
+    }
+    let param_ty = ty(param)?;
+    if !scalar(param_ty) || param_ty == "bool" {
+        return None;
+    }
+    let param_id = param["id"].as_str()?;
+    let param_name = param["name"].as_str()?;
+    let mut values = Vec::new();
+    collect_param_eq_const_or(n, param_id, param_ty, &mut values)?;
+    if values.len() < 2 {
+        return None;
+    }
+    Some(Read::ParamCompareAny {
+        name: param_name.to_owned(),
+        index: 0,
+        values,
+    })
+}
+
+fn param_shift_left(n: &Value, param: &Value, result_ty: &str) -> Option<Read> {
+    if param["kind"] != "ParmVarDecl" {
+        return None;
+    }
+    let param_ty = ty(param)?;
+    let width = unsigned_width(param_ty)?;
+    if unsigned_width(result_ty) != Some(width) {
+        return None;
+    }
+    let n = strip_noop(n);
+    let op_node = if n["kind"] == "ImplicitCastExpr" && n["castKind"] == "IntegralCast" {
+        if ty(n)? != result_ty {
+            return None;
+        }
+        strip_noop(one(n)?)
+    } else {
+        n
+    };
+    if op_node["kind"] != "BinaryOperator"
+        || op_node["opcode"] != "<<"
+        || ty(op_node)? != param_ty
+    {
+        return None;
+    }
+    let [a, b] = children(op_node) else {
+        return None;
+    };
+    let reference = load_with(a, unsigned_scalar)?;
+    if reference["kind"] != "DeclRefExpr"
+        || reference["referencedDecl"]["id"] != param["id"]
+        || ty(a) != Some(param_ty)
+    {
+        return None;
+    }
+    let shift = u32::try_from(integer_literal(b)?).ok()?;
+    if shift == 0 || shift >= width {
+        return None;
+    }
+    Some(Read::ParamShiftLeft {
+        name: param["name"].as_str()?.to_owned(),
+        index: 0,
+        shift,
+        width,
+    })
+}
+
 fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     let ret = single_return_stmt(body)?;
     let expression = one(ret)?;
     let (result_ty, _) = split_signature(&block.bind.canonical_signature)?;
-    if !scalar(result_ty) || ty(expression)? != result_ty {
+    if !value_type(result_ty) || ty(expression)? != result_ty || has_this(expression) {
         return None;
     }
-    if params.iter().all(inert_parameter) {
+    if scalar(result_ty) && params.iter().all(inert_parameter) {
         if let Some(c) = constant(expression) {
-            if !has_this(expression) {
-                return Some(Member::Getter(c));
-            }
+            return Some(Member::Getter(c));
         }
     }
     if params.is_empty() {
@@ -1512,24 +1637,44 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
         if p["kind"] != "ParmVarDecl" {
             return None;
         }
-        if result_ty == "bool" && !has_this(expression) {
+        if result_ty == "bool" {
             if let Some(cmp) = param_compare_const(expression, p) {
                 return Some(Member::Getter(cmp));
             }
+            if let Some(any_cmp) = param_compare_any(expression, p) {
+                return Some(Member::Getter(any_cmp));
+            }
         }
-        if ty(p)? != result_ty {
-            return None;
+        if let Some(shl) = param_shift_left(expression, p, result_ty) {
+            return Some(Member::Getter(shl));
         }
-        let reference = load_with(expression, scalar)?;
-        if reference["kind"] != "DeclRefExpr"
-            || reference["referencedDecl"]["id"] != p["id"]
-        {
-            return None;
+        if inert_parameter(p) {
+            if let Some((field, field_ty)) = param_value_field(expression, p["id"].as_str()?) {
+                if same_value_type(&field_ty, result_ty) {
+                    return Some(Member::Getter(Read::ParamField {
+                        param: p["name"].as_str()?.to_owned(),
+                        field,
+                    }));
+                }
+            }
         }
-        return Some(Member::Getter(Read::Parameter {
-            name: p["name"].as_str()?.to_owned(),
-            index: 0,
-        }));
+    }
+    if scalar(result_ty) && params.iter().all(inert_parameter) {
+        if let Some(reference) = load_with(expression, scalar) {
+            if reference["kind"] == "DeclRefExpr" {
+                let ref_id = reference["referencedDecl"]["id"].as_str()?;
+                if let Some((index, p)) = params
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p["id"].as_str() == Some(ref_id) && ty(p) == Some(result_ty))
+                {
+                    return Some(Member::Getter(Read::Parameter {
+                        name: p["name"].as_str()?.to_owned(),
+                        index,
+                    }));
+                }
+            }
+        }
     }
     if params.len() == 2 && result_ty == "bool" {
         let (p0, p1) = (&params[0], &params[1]);
@@ -2044,29 +2189,25 @@ fn lower_with_assignments(
                     }
                 }
             }
-            if kind == "CXXMethodDecl"
-                && executable.len() == 2
-                && result_ty == "bool"
-                && executable[0]["kind"] == "ParmVarDecl"
-            {
-                let body = &executable[1];
-                let ret = one(body)?;
-                let expression = one(ret)?;
-                let record = block.qualified_name.rsplit_once("::")?.0;
-                let templated = !block.bind.template_context.is_empty();
-                if body["kind"] == "CompoundStmt" && ret["kind"] == "ReturnStmt" {
-                    if let Some(cmp) =
-                        member_eq_param(expression, &executable[0], record, templated)
-                    {
-                        return Some(Member::Getter(cmp));
-                    }
-                    if !has_this(expression) {
-                        if let Some(cmp) = param_compare_const(expression, &executable[0]) {
-                            return Some(Member::Getter(cmp));
+            if kind == "CXXMethodDecl" && executable.len() >= 2 {
+                if executable.len() == 2
+                    && result_ty == "bool"
+                    && executable[0]["kind"] == "ParmVarDecl"
+                {
+                    let body = &executable[1];
+                    if let Some(ret) = single_return_stmt(body) {
+                        if let Some(expression) = one(ret) {
+                            let record = block.qualified_name.rsplit_once("::")?.0;
+                            let templated = !block.bind.template_context.is_empty();
+                            if let Some(cmp) =
+                                member_eq_param(expression, &executable[0], record, templated)
+                            {
+                                return Some(Member::Getter(cmp));
+                            }
                         }
                     }
                 }
-                return None;
+                return lower_stateless_return(block, &executable);
             }
             if executable.len() != 1 || !signature.starts_with(')') {
                 return None;
@@ -4681,6 +4822,189 @@ void c6(void* self, int b);
             );
             assert!(!extracted.contains_key("clang:tv_bad"));
             assert!(!extracted.contains_key("clang:tv_set_bad"));
+
+            // Real Clang 22 E2E test for unsigned left shifts, param-compare-any,
+            // param field projections, multi-param inert parameter returns, and
+            // non-static inert-param constant lambdas.
+            let src2 = dir.path().join("stateless_ext_e2e.cc");
+            let cpp2 = r#"#include <cstddef>
+namespace ext {
+struct label_key { size_t hash; };
+struct key_hasher {
+    size_t operator()(const label_key& lk) const noexcept { return lk.hash; }
+};
+struct visitor {
+    bool visit_group_start(const label_key& name, bool used) { return used; }
+};
+struct ch {
+    static bool is_inet(unsigned short family) { return family == 2 || family == 10; }
+};
+struct non_inert {
+    ~non_inert() {}
+};
+struct bad_const {
+    bool ignore_non_inert(non_inert x) const { return true; }
+};
+constexpr size_t operator""_KiB(unsigned long long n) { return n << 10; }
+constexpr size_t bad_shift(unsigned long long n) { return n << 64; }
+inline bool const_lambda_call(const label_key& k) {
+    auto fn = [](const label_key&) { return true; };
+    return fn(k);
+}
+}
+"#;
+            std::fs::write(&src2, cpp2).unwrap();
+            let out2 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=ext::",
+                ])
+                .arg(&src2)
+                .output()
+                .unwrap();
+            assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+            let json2 = String::from_utf8(out2.stdout).unwrap();
+            let loc2 = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp2.find(needle).unwrap();
+                let prefix = &cpp2[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (l1, c1, o1) = loc2("operator()(const label_key& lk)");
+            let (l2, c2, o2) = loc2("visit_group_start(");
+            let (l3, c3, o3) = loc2("is_inet(");
+            let (l4, c4, o4) = loc2("operator\"\"_KiB");
+            let (l5, c5, o5) = loc2("bad_shift(");
+            let (l6, c6, o6) = loc2("ignore_non_inert(");
+            let (l7, c7, o7) = loc2("[](const label_key&)");
+            let sc2 = format!(
+                r#"
+//@ target ext::key_hasher::operator()(const ext::label_key &) const noexcept
+//@ bind {{"canonical_signature":"unsigned long (const ext::label_key &) const noexcept","id":"clang:se_hash","owner":{{"column":{c1},"file":"stateless_ext_e2e.cc","line":{l1},"offset":{o1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == lk.hash
+//@ throws false
+//@ modifies nothing
+unsigned long c1(const void* self, const void* lk) noexcept;
+
+//@ target ext::visitor::visit_group_start(const ext::label_key &, bool)
+//@ bind {{"canonical_signature":"bool (const ext::label_key &, bool)","id":"clang:se_visit","owner":{{"column":{c2},"file":"stateless_ext_e2e.cc","line":{l2},"offset":{o2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == used
+//@ throws false
+//@ modifies nothing
+bool c2(void* self, const void* name, bool used);
+
+//@ target ext::ch::is_inet(unsigned short)
+//@ bind {{"canonical_signature":"bool (unsigned short)","id":"clang:se_inet","owner":{{"column":{c3},"file":"stateless_ext_e2e.cc","line":{l3},"offset":{o3}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":true}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (family == 2 || family == 10)
+//@ throws false
+//@ modifies nothing
+bool c3(unsigned short family);
+
+//@ target ext::operator""_KiB(unsigned long long)
+//@ bind {{"canonical_signature":"unsigned long (unsigned long long)","id":"clang:se_kib","owner":{{"column":{c4},"file":"stateless_ext_e2e.cc","line":{l4},"offset":{o4}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == n * 1024
+//@ throws false
+//@ modifies nothing
+unsigned long c4(unsigned long long n);
+
+//@ target ext::bad_shift(unsigned long long)
+//@ bind {{"canonical_signature":"unsigned long (unsigned long long)","id":"clang:se_bad_shift","owner":{{"column":{c5},"file":"stateless_ext_e2e.cc","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == n * 0
+//@ throws false
+//@ modifies nothing
+unsigned long c5(unsigned long long n);
+
+//@ target ext::bad_const::ignore_non_inert(ext::non_inert) const
+//@ bind {{"canonical_signature":"bool (ext::non_inert) const","id":"clang:se_bad_const","owner":{{"column":{c6},"file":"stateless_ext_e2e.cc","line":{l6},"offset":{o6}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result
+//@ throws false
+//@ modifies nothing
+bool c6(const void* self, int x);
+
+//@ target ext::const_lambda_call::(lambda at stateless_ext_e2e.cc:{l7}:{c7})::operator()(const ext::label_key &) const
+//@ bind {{"canonical_signature":"bool (const ext::label_key &) const","id":"clang:se_lam","owner":{{"column":{c7},"file":"stateless_ext_e2e.cc","line":{l7},"offset":{o7}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result
+//@ throws false
+//@ modifies nothing
+bool c7(const void* self, const void* arg0);
+"#
+            );
+            let parsed2 = contracts_sidecar::parse_sidecar_str(
+                "stateless_ext_e2e.cc.contracts.hpp",
+                &sc2,
+                Some("stateless_ext_e2e.cc"),
+            )
+            .unwrap();
+            let refs2: Vec<&TargetBlock> = parsed2.target_blocks.iter().collect();
+            let ext2 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json2.as_bytes()), &refs2)
+                    .unwrap();
+            assert_eq!(
+                ext2.get("clang:se_hash"),
+                Some(&Member::Getter(Read::ParamField {
+                    param: "lk".into(),
+                    field: "hash".into(),
+                }))
+            );
+            assert_eq!(
+                ext2.get("clang:se_visit"),
+                Some(&Member::Getter(Read::Parameter {
+                    name: "used".into(),
+                    index: 1,
+                }))
+            );
+            assert_eq!(
+                ext2.get("clang:se_inet"),
+                Some(&Member::Getter(Read::ParamCompareAny {
+                    name: "family".into(),
+                    index: 0,
+                    values: vec![2, 10],
+                }))
+            );
+            assert_eq!(
+                ext2.get("clang:se_kib"),
+                Some(&Member::Getter(Read::ParamShiftLeft {
+                    name: "n".into(),
+                    index: 0,
+                    shift: 10,
+                    width: 64,
+                }))
+            );
+            assert_eq!(
+                ext2.get("clang:se_lam"),
+                Some(&Member::Getter(Read::Constant {
+                    value: 1,
+                    is_bool: true,
+                }))
+            );
+            assert!(!ext2.contains_key("clang:se_bad_shift"));
+            assert!(!ext2.contains_key("clang:se_bad_const"));
         }
     }
 }

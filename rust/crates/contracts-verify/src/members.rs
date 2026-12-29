@@ -1,8 +1,8 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
 use contracts_frontend_cpp::members::{
-    copyable_value_type, enum_like_type, lvalue_ref_type, scalar, value_type, Initial, Member,
-    Predicate, Read,
+    copyable_value_type, enum_like_type, lvalue_ref_type, scalar, unsigned_scalar, value_type,
+    Initial, Member, Predicate, Read,
 };
 use contracts_sidecar::TargetBlock;
 use serde::{Deserialize, Serialize};
@@ -178,9 +178,18 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
+        let inert_params = |list: &str| {
+            split_top_level_params(list).is_some_and(|params| {
+                params
+                    .into_iter()
+                    .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+            })
+        };
         if matches!(c.text.as_str(), "result" | "!result") {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
-                if ret == "bool" && (rest.starts_with(')') || t.bind.qualifiers.is_static) {
+                if ret == "bool"
+                    && rest.split_once(')').is_some_and(|(list, _)| inert_params(list))
+                {
                     return true;
                 }
             }
@@ -188,6 +197,16 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
+        // Constant return with zero or inert parameters (`return 1;`, `[](const T&) { return true; }`).
+        if matches!(rhs, "true" | "false") || uint_lit(rhs) {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if scalar(ret)
+                    && rest.split_once(')').is_some_and(|(list, _)| inert_params(list))
+                {
+                    return true;
+                }
+            }
+        }
         // Conditional exclusive acquisition: `result == (old(self.z) == 0 && !old(self.b))`.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "bool" && rest.starts_with(')') && !t.bind.qualifiers.is_static {
@@ -224,7 +243,8 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
-        // 1-parameter scalar comparison against a constant (`param == k`, `param < k`, ...).
+        // 1-parameter scalar comparison against constant(s) (`param == k`, `param < k`,
+        // or `param == k1 || param == k2`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "bool" {
                 if let Some((param_ty, _)) = rest.split_once(')') {
@@ -241,20 +261,65 @@ pub fn candidate(t: &TargetBlock) -> bool {
                         ) {
                             return true;
                         }
+                        if inner.contains(" || ")
+                            && inner.split(" || ").all(|part| {
+                                let w: Vec<_> = part.split_whitespace().collect();
+                                matches!(w.as_slice(), [p, "==", k] if ident(p) && uint_lit(k))
+                            })
+                        {
+                            return true;
+                        }
                     }
                 }
             }
         }
-        // 1-parameter scalar identity functions (e.g. `ntoh(unsigned char)`).
+        // 1-parameter unsigned left-shift / power-of-two scaling (`n << 10` / `n * 1024`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if let Some((param_ty, _)) = rest.split_once(')') {
                 if !param_ty.is_empty()
                     && !param_ty.contains(',')
-                    && scalar(ret)
-                    && param_ty == ret
-                    && ident(rhs)
+                    && unsigned_scalar(ret)
+                    && unsigned_scalar(param_ty)
                 {
-                    return true;
+                    let inner = rhs
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(rhs);
+                    let words: Vec<_> = inner.split_whitespace().collect();
+                    if matches!(words.as_slice(), [p, "<<" | "*", k] if ident(p) && uint_lit(k)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 1-parameter value-field projection (`result == lk.hash`).
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if value_type(ret) {
+                if let Some((list, _)) = rest.split_once(')') {
+                    if let Some(params) = split_top_level_params(list) {
+                        if params.len() == 1 && inert_params(list) {
+                            if let Some((p, f)) = rhs.split_once('.') {
+                                if p != "self" && ident(p) && ident(f) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Scalar parameter projection with inert parameters (`ntoh(x)`, `visit_group_start(name, used)`).
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if scalar(ret) && ident(rhs) {
+                if let Some((list, _)) = rest.split_once(')') {
+                    if let Some(params) = split_top_level_params(list) {
+                        if !params.is_empty()
+                            && inert_params(list)
+                            && params.contains(&ret)
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -615,6 +680,59 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         _ => return None,
                     };
                     (expr, want, vec![])
+                }
+                Read::ParamCompareAny {
+                    name,
+                    index,
+                    values,
+                } => {
+                    if values.len() < 2 {
+                        return None;
+                    }
+                    let expected_inner = values
+                        .iter()
+                        .map(|v| format!("{name} == {v}"))
+                        .collect::<Vec<_>>()
+                        .join(" || ");
+                    if clause != format!("result == ({expected_inner})") {
+                        return None;
+                    }
+                    let first = values[0];
+                    let mut expr = format!("equal (input {index}) (literal {first})");
+                    let mut want = format!("bit (eqb (args {index}) {first})");
+                    for &v in &values[1..] {
+                        expr = format!("either ({expr}) (equal (input {index}) (literal {v}))");
+                        want = format!(
+                            "bit (truth ({want}) || truth (bit (eqb (args {index}) {v})))"
+                        );
+                    }
+                    (expr, want, vec![])
+                }
+                Read::ParamShiftLeft {
+                    name,
+                    index,
+                    shift,
+                    width,
+                } => {
+                    let factor = 1u128.checked_shl(*shift)?;
+                    let modulus = 1u128.checked_shl(*width)?;
+                    let ok = clause == format!("result == ({name} << {shift})")
+                        || clause == format!("result == {name} << {shift}")
+                        || clause == format!("result == ({name} * {factor})")
+                        || clause == format!("result == {name} * {factor}");
+                    if !ok {
+                        return None;
+                    }
+                    (
+                        format!("multiply {modulus} (input {index}) (literal {factor})"),
+                        format!("(args {index} * {factor}) % {modulus}"),
+                        vec![],
+                    )
+                }
+                Read::ParamField { param, field }
+                    if clause == format!("result == {param}.{field}") =>
+                {
+                    ("input 0".into(), "args 0".into(), vec![field.clone()])
                 }
                 Read::CompareNullPtr { field, is_not_null } => {
                     let expected = if *is_not_null {
@@ -1008,14 +1126,35 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     if !suffix_ok {
         return false;
     }
+    let inert_params = |list: &str| {
+        split_top_level_params(list).is_some_and(|ps| {
+            ps.into_iter()
+                .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+        })
+    };
     match member {
-        Member::Getter(Read::Parameter { .. }) => {
-            !q.is_const && scalar(result) && params == result
+        Member::Getter(Read::Parameter { index, .. }) => {
+            scalar(result)
+                && split_top_level_params(params).is_some_and(|ps| {
+                    ps.get(*index) == Some(&result) && inert_params(params)
+                })
         }
-        Member::Getter(Read::ParamCompareConst { .. }) => {
+        Member::Getter(Read::ParamCompareConst { .. } | Read::ParamCompareAny { .. }) => {
             result == "bool" && !params.is_empty() && !params.contains(',') && scalar(params)
         }
-        Member::Getter(Read::Constant { .. }) => params.is_empty() && scalar(result),
+        Member::Getter(Read::ParamShiftLeft { .. }) => {
+            !q.is_const
+                && unsigned_scalar(result)
+                && !params.is_empty()
+                && !params.contains(',')
+                && unsigned_scalar(params)
+        }
+        Member::Getter(Read::ParamField { .. }) => {
+            value_type(result)
+                && split_top_level_params(params)
+                    .is_some_and(|ps| ps.len() == 1 && inert_params(params))
+        }
+        Member::Getter(Read::Constant { .. }) => scalar(result) && inert_params(params),
         Member::Getter(Read::FieldCompareParam { .. }) => {
             !q.is_static && result == "bool" && !params.is_empty() && !params.contains(',')
         }
@@ -1452,6 +1591,37 @@ void c3(const void* self) noexcept;
     assert!(pure_source_contract(dur_blk, &copy_m, &copy_eq));
     assert!(!pure_source_contract(dep_blk, &copy_m, &copy_eq));
 
+    let shl_m = Member::Getter(Read::ParamShiftLeft {
+        name: "n".into(),
+        index: 0,
+        shift: 10,
+        width: 64,
+    });
+    let shl_res = equation(&shl_m, "result == n * 1024").unwrap();
+    assert!(equation(&shl_m, "result == (n << 10)").is_some());
+    assert!(equation(&shl_m, "result == n * 512").is_none());
+
+    let any_m = Member::Getter(Read::ParamCompareAny {
+        name: "family".into(),
+        index: 0,
+        values: vec![2, 10],
+    });
+    let any_res = equation(&any_m, "result == (family == 2 || family == 10)").unwrap();
+    assert!(equation(&any_m, "result == (family == 2 || family == 11)").is_none());
+
+    let pfield_m = Member::Getter(Read::ParamField {
+        param: "lk".into(),
+        field: "hash".into(),
+    });
+    let pfield_res = equation(&pfield_m, "result == lk.hash").unwrap();
+    assert!(equation(&pfield_m, "result == lk.other").is_none());
+
+    let p2_m = Member::Getter(Read::Parameter {
+        name: "used".into(),
+        index: 1,
+    });
+    let p2_res = equation(&p2_m, "result == used").unwrap();
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1473,6 +1643,10 @@ void c3(const void* self) noexcept;
             &copy_set_res,
             &multi_cmp_res,
             &arith_const_res,
+            &shl_res,
+            &any_res,
+            &pfield_res,
+            &p2_res,
         ]
         .into_iter()
         .enumerate()
@@ -1487,6 +1661,6 @@ void c3(const void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 17);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 21);
     }
 }
