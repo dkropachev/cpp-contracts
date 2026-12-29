@@ -1,5 +1,5 @@
 //! Exact x86-64 SysV leaf projections. A single compilation can supply many
-//! methods. Each returns a Boolean literal or accesses one field at its
+//! methods. Each is empty, returns a Boolean literal or accesses one field at its
 //! Clang layout offset, with no other instructions or relocations.
 pub mod pair;
 use crate::{
@@ -255,7 +255,8 @@ fn read_header<'a>(
             " align 2 {",
         )
     };
-    let head=format!("define {linkage} noundef {result} @{}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",symbol,record.record_align);
+    let defined = if result == "void" { "" } else { "noundef " };
+    let head = format!("define {linkage} {defined}{result} @{symbol}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",record.record_align);
     let mut lines = ir.lines();
     let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
     let header = lines
@@ -381,6 +382,49 @@ pub fn check_constant(
     target(ir)?;
     let (record, _) = record_layout(layout, &f.receiver, None)?;
     let body = literal_body(f, &record, ir)?;
+    check_leaf(json!(f), record, body, layout, ir, object, image)
+}
+
+#[derive(Serialize)]
+pub struct Empty {
+    pub symbol: String,
+    pub receiver: String,
+    pub preserves: Vec<String>,
+}
+
+pub fn check_empty(
+    f: &Empty,
+    layout: &str,
+    ir: &str,
+    object: &Path,
+    image: &Path,
+) -> Result<Value> {
+    target(ir)?;
+    let (record, _) = record_layout(layout, &f.receiver, None)?;
+    let mut lines = read_header(ir, &f.symbol, "void", true, &record)?;
+    if lines.next() != Some("  ret void") || lines.next() != Some("}") {
+        return Err(bad());
+    }
+    check_leaf(
+        json!(f),
+        record,
+        Body::leaf(&f.symbol, &[0xc3]),
+        layout,
+        ir,
+        object,
+        image,
+    )
+}
+
+fn check_leaf(
+    f: Value,
+    record: Record,
+    body: Body,
+    layout: &str,
+    ir: &str,
+    object: &Path,
+    image: &Path,
+) -> Result<Value> {
     let raw = read_regular_bytes(object)?;
     body.check_object(&parse_elf64_object_bytes(&raw, &object.to_string_lossy())?)?;
     let data = read_regular_bytes(image)?;

@@ -422,6 +422,91 @@ pub(super) fn pair(
     ))
 }
 
+fn method_symbol(t: &TargetBlock, definition: &Value) -> Option<String> {
+    // An empty or constant method has no CXXThisExpr to identify its receiver. Match the entire
+    // Itanium name, since Clang's AST dump filter also matches substrings.
+    let mut symbol = if t.bind.qualifiers.is_const {
+        "_ZNK"
+    } else {
+        "_ZN"
+    }
+    .to_owned();
+    for name in t.qualified_name.split("::") {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return None;
+        }
+        symbol.push_str(&format!("{}{name}", name.len()));
+    }
+    symbol.push_str("Ev");
+    if definition["mangledName"] != symbol {
+        return None;
+    }
+    Some(symbol)
+}
+
+pub(super) fn empty(
+    preserves: &[String],
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::Empty> {
+    use contracts_frontend_cpp::members::Member;
+    let Definition {
+        record,
+        definition,
+        inline,
+        ..
+    } = resolve(t, path, roots)?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let q = &t.bind.qualifiers;
+    let signature = t.bind.canonical_signature.as_str();
+    if !inline
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || q.is_static
+        || definition["storageClass"] == "static"
+        || definition["isImplicit"] == true
+        || ty(definition)? != signature
+        || !matches!(
+            (q.is_const, q.exception_specification, signature),
+            (false, 0, "void ()")
+                | (true, 0, "void () const")
+                | (false, 4, "void () noexcept")
+                | (true, 4, "void () const noexcept")
+        )
+        || !children(read_body(definition)?).is_empty()
+    {
+        return None;
+    }
+    let clauses = t.ensures();
+    let [post] = clauses.as_slice() else {
+        return None;
+    };
+    let eq = crate::members::equation(&Member::NoOp, &post.text)?;
+    if !crate::members::pure_source_contract(t, &Member::NoOp, &eq) || eq.fields != preserves {
+        return None;
+    }
+    // The empty frame equation is valid for all slots. Require each
+    // named slot to be a real direct member of this class nonetheless.
+    for name in preserves {
+        let field = unique(
+            children(record)
+                .iter()
+                .filter(|d| d["kind"] == "FieldDecl" && d["name"] == *name),
+        )?;
+        if ty(field)?.contains("volatile")
+            || ty(field)?.contains('&')
+            || field["isBitfield"] == true
+        {
+            return None;
+        }
+    }
+    Some(contracts_exec::scalar_projection::Empty {
+        symbol: method_symbol(t, definition)?,
+        receiver: receiver.to_owned(),
+        preserves: preserves.to_owned(),
+    })
+}
+
 pub(super) fn constant(
     expected: bool,
     t: &TargetBlock,
@@ -450,24 +535,7 @@ pub(super) fn constant(
     if literal["value"] != expected || ty(literal)? != "bool" || !children(literal).is_empty() {
         return None;
     }
-    // A literal has no CXXThisExpr to identify its receiver. Match the entire
-    // Itanium name, since Clang's AST dump filter also matches substrings.
-    let mut symbol = if t.bind.qualifiers.is_const {
-        "_ZNK"
-    } else {
-        "_ZN"
-    }
-    .to_owned();
-    for name in t.qualified_name.split("::") {
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            return None;
-        }
-        symbol.push_str(&format!("{}{name}", name.len()));
-    }
-    symbol.push_str("Ev");
-    if definition["mangledName"] != symbol {
-        return None;
-    }
+    let symbol = method_symbol(t, definition)?;
     Some(contracts_exec::scalar_projection::Constant {
         symbol,
         receiver: receiver.to_owned(),

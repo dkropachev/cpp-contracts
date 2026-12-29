@@ -615,6 +615,32 @@ For virtual functions this check covers entry to the named implementation.
 The caller still needs to establish which override runs. Adjustment thunks,
 devirtualized calls and copies inlined into callers require separate checks.
 
+#### Checking an empty implementation
+
+For an in-class `void` method with no arguments and an empty body,
+list the direct fields its contract preserves.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "preserves": ["first", "second"],
+  "translation_unit": "src/feature.cc"
+}
+```
+
+The method must require `true`, throw `false`, modify `nothing` and ensure
+`self.first == old(self.first) && self.second == old(self.second)` in the
+listed order. Each name must bind to a distinct direct field. Its model
+value must be initialized and stable during the call. The verifier requires
+an empty source body, a single LLVM return and exactly one x86-64 `ret` in
+the object and linked image. Redundant writes eliminated by optimization
+fail the source check.
+
+The kernels check that the entire frame and each arbitrary slot are unchanged.
+Rattle checks identity on a normalized word of that frame. The proof assumes
+a valid call and return to this implementation. It does not establish which
+override a caller selects or whether a scheduler runs the callback.
+
 #### Checking a two-field Boolean predicate
 
 Use a truth table to check an in-class method that reads two direct Boolean

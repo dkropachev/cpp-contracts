@@ -71,6 +71,7 @@ pub fn restore(
         let count = match serde_json::from_slice::<super::Selection>(&read_regular_bytes(&path)?)? {
             super::Selection::Nullable(_)
             | super::Selection::Constant(_)
+            | super::Selection::Empty(_)
             | super::Selection::Pair(_) => 1,
             super::Selection::Scalar { methods, .. } => methods.len(),
         };

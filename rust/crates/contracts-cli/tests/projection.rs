@@ -604,3 +604,81 @@ struct flags {
     fs::write(&path, bytes).unwrap();
     run(ExitCode::ToolOrIntegrityError);
 }
+
+#[test]
+fn empty_override_preserves_real_fields_only() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let header = root.join("include/callback.hh");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct callback { virtual void done() noexcept = 0; };
+struct deferred : callback {
+ int first=0, second=1;
+ void done() noexcept override {}
+};
+}
+"#;
+    fs::write(&header, body).unwrap();
+    fs::write(
+        root.join("include/view.cc"),
+        "#include \"callback.hh\"\ndemo::deferred instance;\nint main(){return 0;}\n",
+    )
+    .unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.rfind("done()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/callback.hh","line":6,"column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"void () noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::deferred::done() noexcept\n//@ bind {bind}\n//@ status ready\n//@ requires true\n//@ ensures self.first == old(self.first) && self.second == old(self.second)\n//@ throws false\n//@ modifies nothing\nvoid contract_aaaaaaaaaaaaaaaaaaaa(deferred& self);\n");
+    let side = root.join("include/callback.hh.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let rule =
+        json!({"target_id":id,"preserves":["first","second"],"translation_unit":"include/view.cc"});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let result = run(ExitCode::Pass);
+    assert_eq!(result["binding"]["backend"]["body"]["code"], "c3");
+    assert_eq!(
+        result["antt_receipt"]["dual_kernel"]["shown_theorems"],
+        json!(["empty_method.preserve"])
+    );
+    for (before, after) in [
+        ("requires true", "requires false"),
+        ("modifies nothing", "modifies self.first"),
+        ("old(self.first)", "old(self.second)"),
+    ] {
+        fs::write(&side, contract.replace(before, after)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    // Even a matching sidecar and rule cannot refer to an invented field.
+    fs::write(&side, contract.replace("second", "absent")).unwrap();
+    fs::write(&spec, rule.to_string().replace("second", "absent")).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&side, &contract).unwrap();
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let mut bytes = fs::read(&image).unwrap();
+    let off = result["binding"]["backend"]["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    bytes[off] = 0x90;
+    fs::write(&image, bytes).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    for stmt in ["first = first;", "second++;"] {
+        fs::write(
+            &header,
+            body.replace("override {}", &format!("override {{ {stmt} }}")),
+        )
+        .unwrap();
+        build(root)(ExitCode::ToolOrIntegrityError);
+    }
+}
