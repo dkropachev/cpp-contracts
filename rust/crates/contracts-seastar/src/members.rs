@@ -171,7 +171,7 @@ pub fn verify(
             if contracts_verify::members::pure_projection(t, field));
         let full_source = pure || pure_source_contract(t, &member, &eq);
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
-            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"equation":eq,"theorem":theorem}));
+            "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"caller_precondition":caller_precondition(t, full_source),"equation":eq,"theorem":theorem}));
         rows.push((t, sc, sha, theorem, full_source));
     }
     if proofs.is_empty() {
@@ -209,10 +209,14 @@ pub fn verify(
         {
             return Err(fail("member source or sidecar changed"));
         }
+        let mut premises = premises.clone();
+        if let Some(condition) = caller_precondition(t, pure) {
+            premises.insert(format!("The caller must establish {condition} at entry."));
+        }
         let fact = Fact {
             receipt_sha256: receipt_sha256.clone(),
             claims: BTreeSet::from([theorem]),
-            premises: premises.clone(),
+            premises,
         };
         let mut facts = BTreeMap::from([(Kind::MemberEquation, fact.clone())]);
         if pure {
@@ -403,4 +407,11 @@ fn instrumented_getters_do_not_start_a_standalone_backend() {
         let error = getter_backend(absent, profile, "getter", absent, absent).unwrap_err();
         assert!(error.to_string().contains("sanitizer callbacks"));
     }
+}
+
+pub(crate) fn caller_precondition(t: &contracts_sidecar::TargetBlock, complete: bool) -> Option<&str> {
+    if !complete || t.antt_decls.is_empty() {
+        return None;
+    }
+    Some(t.requires().first()?.text.as_str())
 }

@@ -512,13 +512,30 @@ enough storage. Unsigned arithmetic wraps at its declared width. The
 full-contract cache hits and executable preservation.
 
 For a pure, non-template getter that reads one scalar field, the verifier
-also checks the full set of source clauses. It requires exactly
-`requires true`, `ensures result == self.FIELD`, `throws false` and
-`modifies nothing`. The kernel checks normal return and the complete final
+also checks the full set of source clauses. The unrestricted case requires
+exactly `requires true`, `ensures result == self.FIELD`, `throws false`
+and `modifies nothing`. The kernel checks normal return and the complete final
 state. Only control, return and exception metadata may change. The
 `source-contract` count overlaps `member-equation` and applies to the
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
+
+A non-template `void` setter can also satisfy the complete source
+contract. It must assign a single field from its only scalar or pointer
+parameter, or assign a Boolean literal without parameters. It must
+specify that exact assignment in `ensures`, name only that field in
+`modifies`, and declare `throws false`. The equation checks the entire
+frame after the write. Extra writes, extra clauses, a broader frame
+or a method returning a reference leave this check partial.
+
+For these setters and for pure zero-argument getters of a field, a copied
+value or a scalar constant, a single `requires ready(self)` may replace
+`requires true`. The name can vary. The contract must declare that exact
+predicate with `//@ antt ready(self) -> bool`. The equation holds for
+all input frames under the recorded premises. The report records
+`caller_precondition` and the evidence retains the caller's obligation
+to establish it. This check grants no proof of the predicate and no
+credit for callers or executable preservation.
 
 #### Checking a production nullable field getter
 
