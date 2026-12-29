@@ -32,19 +32,7 @@ pub(super) fn literal(ir: &str, global: &str, text: &str) -> Result<()> {
     {
         return Err("unsupported literal or symbol".into());
     }
-    let mut init = String::new();
-    for b in text.bytes() {
-        if (32..=126).contains(&b) && !matches!(b, b'"' | b'\\') {
-            init.push(char::from(b));
-        } else {
-            init.push_str(&format!("\\{b:02X}"));
-        }
-    }
-    let value = if text.is_empty() {
-        "zeroinitializer".to_string()
-    } else {
-        format!("c\"{init}\\00\"")
-    };
+    let value = initializer(text);
     let expected = format!(
         "{global} = private unnamed_addr constant [{} x i8] {value}, align 1",
         text.len() + 1
@@ -53,6 +41,22 @@ pub(super) fn literal(ir: &str, global: &str, text: &str) -> Result<()> {
         return Err("selected LLVM string differs from rule".into());
     }
     Ok(())
+}
+
+pub(super) fn initializer(text: &str) -> String {
+    let mut init = String::new();
+    for b in text.bytes() {
+        if (32..=126).contains(&b) && !matches!(b, b'"' | b'\\') {
+            init.push(char::from(b));
+        } else {
+            init.push_str(&format!("\\{b:02X}"));
+        }
+    }
+    if text.is_empty() {
+        "zeroinitializer".to_string()
+    } else {
+        format!("c\"{init}\\00\"")
+    }
 }
 
 pub(super) fn string_at(data: &[u8], offset: usize, text: &str) -> bool {
@@ -71,6 +75,16 @@ pub(super) struct LiteralMap<'a> {
 
 impl LiteralMap<'_> {
     pub fn check(&self, patch: usize, address: u32, text: &str) -> Result<Value> {
+        self.storage(patch, address, text, None)
+    }
+
+    pub(super) fn storage(
+        &self,
+        patch: usize,
+        address: u32,
+        text: &str,
+        padded: Option<(&str, usize)>,
+    ) -> Result<Value> {
         if address == 0 || self.envelope.file_type != ET_EXEC {
             return Err("expected a nonzero fixed literal address".into());
         }
@@ -80,14 +94,15 @@ impl LiteralMap<'_> {
             .iter()
             .find(|r| r.offset_in_function == patch)
             .ok_or("missing literal relocation")?;
-        if r.r_type != 10
-            || r.patch_width != 4
+        let (relocation, width) = if padded.is_some() { (1, 8) } else { (10, 4) };
+        if r.r_type != relocation
+            || r.patch_width != width
             || r.is_undefined
             || r.symbol_type != "SECTION"
             || r.symbol_bind != "LOCAL"
             || r.symbol_section.as_ref() != Some(&r.symbol_name)
         {
-            return Err("expected R_X86_64_32 against a local string section".into());
+            return Err("expected an absolute relocation against a local string section".into());
         }
         let mut sections = self
             .object
@@ -110,8 +125,6 @@ impl LiteralMap<'_> {
         let off = usize::try_from(r.addend)?;
         if sections.next().is_some()
             || section.sh_type != SHT_PROGBITS
-            || section.sh_flags != (SHF_ALLOC | SHF_MERGE | SHF_STRINGS)
-            || section.sh_entsize != 1
             || !string_at(
                 &self.raw[section.sh_offset..section.sh_offset + section.sh_size],
                 off,
@@ -120,8 +133,32 @@ impl LiteralMap<'_> {
         {
             return Err("object relocation does not name the expected string".into());
         }
+        let bytes = if let Some((name, total)) = padded {
+            const SHF_GROUP: u64 = 0x200;
+            if section.name != name
+                || off != 0
+                || section.sh_flags != (SHF_ALLOC | SHF_GROUP)
+                || section.sh_addralign != 32
+                || section.sh_entsize != 0
+                || section.sh_size != total
+                || address & 31 != 0
+                || total <= text.len()
+                || self.raw[section.sh_offset + text.len()..section.sh_offset + total]
+                    .iter()
+                    .any(|v| *v != 0)
+            {
+                return Err("invalid padded literal section".into());
+            }
+            total
+        } else {
+            if section.sh_flags != (SHF_ALLOC | SHF_MERGE | SHF_STRINGS) || section.sh_entsize != 1
+            {
+                return Err("invalid merged string section".into());
+            }
+            text.len() + 1
+        };
         let address = u64::from(address);
-        let end = address + text.len() as u64 + 1;
+        let end = address + bytes as u64;
         let mut mappings = self.envelope.segments.iter().filter(|s| {
             s.p_type == PT_LOAD
                 && s.virtual_address < end
@@ -133,7 +170,10 @@ impl LiteralMap<'_> {
         if mappings.next().is_some()
             || seg.flags != PF_R
             || end - seg.virtual_address > seg.file_size.min(seg.memory_size)
-            || !string_at(self.image, file_offset, text)
+            || self
+                .image
+                .get(file_offset..file_offset.checked_add(bytes).ok_or_else(bad)?)
+                != Some(&self.raw[section.sh_offset + off..section.sh_offset + off + bytes])
         {
             return Err("linked literal does not match a unique read-only mapping".into());
         }

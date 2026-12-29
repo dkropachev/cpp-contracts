@@ -1094,14 +1094,23 @@ different flags and inlined copies.
 
 #### Checking a sanitized receiver in Debug
 
-For a Boolean literal, an inline null pointer return or an empty method
-with entry conditions, the checker recognizes one Clang UBSan receiver
-check. The empty method may take one record reference. The exact LLVM
+For a Boolean literal, an inline null pointer return, a short string
+literal or an empty method with entry conditions, the checker recognizes
+one Clang UBSan receiver check. The empty method may take one record
+reference. The exact LLVM
 and x86-64 sequences test for a nonzero address with three zero low bits.
-The checker verifies the conditional jump, both object relocations, the
+The checker verifies the conditional jump, both sanitizer relocations, the
 linked writable descriptor mapping and the direct call target
 `__ubsan_handle_type_mismatch_v1`. The report records the offsets and
 resolved addresses under `backend.receiver_guard`.
+
+For a string, Clang also emits an absolute 64-bit relocation. The checker
+matches the LLVM constant, its NUL terminator and ASan padding against
+the object section and one read-only mapping in the executable. The rule
+accepts strings of at most 31 bytes without embedded NULs. It checks the
+full MOVABS immediate and requires it to fit the 32-bit address model.
+The proof covers the address and nullness. It assumes the loaded mapping
+is stable and leaves dereferences and pointer provenance to callers.
 
 The caller supplies a live receiver aligned to eight bytes and 40 bytes
 of private writable stack below a valid return address. The bridge checks
