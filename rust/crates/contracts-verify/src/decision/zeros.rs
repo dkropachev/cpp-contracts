@@ -19,10 +19,12 @@ enum Direction {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Rule {
+pub(crate) struct Rule {
     pub target_id: String,
     zero_count: Direction,
     argument: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_unit: Option<String>,
 }
 
 fn children(n: &Value) -> Option<&[Value]> {
@@ -45,11 +47,11 @@ impl Rule {
         !self.argument.starts_with("unsigned ")
     }
 
-    fn digits(&self) -> u8 {
+    pub(crate) fn digits(&self) -> u8 {
         64 - u8::from(self.signed())
     }
 
-    fn adjusts(&self) -> bool {
+    pub(crate) fn adjusts(&self) -> bool {
         self.signed() && self.zero_count == Direction::Leading
     }
 
@@ -67,7 +69,7 @@ impl Rule {
         format!("__builtin_{op}{suffix}")
     }
 
-    fn symbol(&self, name: &str) -> Option<String> {
+    pub(crate) fn symbol(&self, name: &str) -> Option<String> {
         let arg = match self.argument.as_str() {
             "long" => "l",
             "unsigned long" => "m",
@@ -117,7 +119,12 @@ impl Rule {
         .then_some(())
     }
 
-    fn definition(&self, t: &TargetBlock, header: &Path, roots: &[Value]) -> Option<String> {
+    pub(crate) fn definition(
+        &self,
+        t: &TargetBlock,
+        header: &Path,
+        roots: &[Value],
+    ) -> Option<String> {
         self.contract(t)?;
         let symbol = self.symbol(&t.qualified_name)?;
         let (scope, name) = t.qualified_name.rsplit_once("::")?;
@@ -243,13 +250,42 @@ impl Rule {
             .definition(t, header, &roots)
             .ok_or_else(|| bad("unsupported zero count definition or contract"))?;
         let digits = self.digits();
-        binding["premises"] = json!([
+        if self.translation_unit.is_some() {
+            return Err(bad("unexpected translation unit for header probe"));
+        }
+        binding["premises"] = self.premises();
+        let check = json!({"rule":self,"symbol":symbol,"builtin":self.builtin(),"subtract_sign_bit":self.adjusts(),
+                         "cases":digits,"counterexamples":[]});
+        let project = self.project(&json!({"binding":binding,"check":check}))?;
+        let receipt = AnTTRunner::discover()?.verify_project(&project)?;
+        receipt.verify_integrity()?;
+        if receipt.verdict != DualKernelVerdict::Passed
+            || receipt.allow_axioms_used
+            || receipt.allow_holes_used
+            || receipt.dual_kernel.shown_theorems != project.shown_theorems
+            || receipt.dual_kernel.axioms_none_count != usize::from(digits)
+        {
+            return Err(bad("zero count proof failed"));
+        }
+        Ok(
+            json!({"binding":binding,"check":check,"antt_receipt":receipt,"status":"conditional","executable_outcome":"unproved"}),
+        )
+    }
+
+    pub(crate) fn leading(&self) -> bool {
+        self.zero_count == Direction::Leading
+    }
+
+    pub(crate) fn premises(&self) -> Value {
+        json!([
           "The bound Clang specialization runs on LP64 with 64-bit long and long long and 32-bit int.",
           "The argument is strictly positive. Its highest and lowest set bits lie within the value digits.",
           "For each nonzero 64-bit word the Clang leading zero builtin returns 63 minus the highest set bit index and the trailing zero builtin returns the lowest set bit index."
-        ]);
-        let check = json!({"rule":self,"symbol":symbol,"builtin":self.builtin(),"subtract_sign_bit":self.adjusts(),
-                         "cases":digits,"counterexamples":[]});
+        ])
+    }
+
+    pub(crate) fn project(&self, evidence: &Value) -> Result<AnTTProjectInput, VerifyError> {
+        let digits = self.digits();
         let mut project = AnTTProjectInput::new("zero_count");
         let mut code = String::new();
         // A positive signed word has its top bit clear, so the signed
@@ -281,20 +317,8 @@ pub {name} : eval (both (equal ({result}) (literal {expected})) (both (less_equa
         }
         project.add_file(
             "src/Lib.antt",
-            crate::members::source_text(&json!({"binding":binding,"check":check}), &code)?,
+            crate::members::source_text(evidence, &code)?,
         );
-        let receipt = AnTTRunner::discover()?.verify_project(&project)?;
-        receipt.verify_integrity()?;
-        if receipt.verdict != DualKernelVerdict::Passed
-            || receipt.allow_axioms_used
-            || receipt.allow_holes_used
-            || receipt.dual_kernel.shown_theorems != project.shown_theorems
-            || receipt.dual_kernel.axioms_none_count != usize::from(digits)
-        {
-            return Err(bad("zero count proof failed"));
-        }
-        Ok(
-            json!({"binding":binding,"check":check,"antt_receipt":receipt,"status":"conditional","executable_outcome":"unproved"}),
-        )
+        Ok(project)
     }
 }

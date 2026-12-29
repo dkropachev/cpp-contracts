@@ -231,6 +231,24 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["kind"] == "zero-count-projection" {
+        for (path, value) in [
+            ("/source/binding/backend/guards/0/handler", json!(0)),
+            ("/source/binding/backend/guards/0/descriptor", json!(0)),
+            ("/source/binding/backend/body/code", json!("c3")),
+            ("/source/binding/specification/argument", json!("int")),
+            ("/source/binding/premises", json!([])),
+            ("/assumptions", json!([])),
+            ("/bridge/dual_kernel/shown_theorems", json!([])),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "unsigned-constant-projection" {
         for (path, value) in [
             (
@@ -634,6 +652,10 @@ fn build(root: &std::path::Path) -> impl Fn(ExitCode) -> Value + '_ {
 }
 
 fn build_mode(root: &std::path::Path, debug: bool) -> impl Fn(ExitCode) -> Value + '_ {
+    build_flags(root,debug,&[])
+}
+
+fn build_flags<'a>(root: &'a std::path::Path,debug:bool, extra:&[&str]) -> impl Fn(ExitCode) -> Value + 'a {
     let src = root.join("include/view.cc");
     let spec = root.join("spec.json");
     let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
@@ -651,6 +673,7 @@ fn build_mode(root: &std::path::Path, debug: bool) -> impl Fn(ExitCode) -> Value
     } else {
         vec!["-O2"]
     };
+    args.extend_from_slice(extra);
     args.extend([
         "-std=gnu++23",
         "-fvisibility=hidden",
@@ -2770,5 +2793,55 @@ int main(){return 0;}
         changed[off + byte] ^= 1;
         fs::write(&image, changed).unwrap();
         debug(fail);
+    }
+}
+
+#[test]
+fn zero_count_checks_every_byte_of_the_debug_specialization() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let id = format!("clang:{}", "b".repeat(64));
+    let source="namespace demo {\ntemplate<class T> unsigned long zeros(T) noexcept;\ntemplate<> inline unsigned long zeros<long>(long x) noexcept { return __builtin_clzl((unsigned long)x) - 1; }\n}\n";
+    fs::write(root.join("include/zeros.hh"), source).unwrap();
+    fs::write(
+        root.join("include/view.cc"),
+        "#include \"zeros.hh\"\nint main(){ return demo::zeros(1L); }\n",
+    )
+    .unwrap();
+    let offset = source.find("zeros<long>").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/zeros.hh","line":3,"column":offset-source[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned long (long) noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::zeros(long) noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires x > 0\n//@ ensures 0 <= result && result < 63\n//@ throws false\n//@ modifies nothing\nunsigned long contract_bbbbbbbbbbbbbbbbbbbb(long x) noexcept;\n");
+    fs::write(root.join("include/zeros.hh.contracts.hpp"), contract).unwrap();
+    let spec = json!({"target_id":id,"zero_count":"leading","argument":"long","translation_unit":"include/view.cc"});
+    fs::write(root.join("spec.json"), spec.to_string()).unwrap();
+    let check = build_flags(root, true, &["-march=x86-64-v3"]);
+    let proof = check(ExitCode::Pass);
+    assert_eq!(proof["kind"], "zero-count-projection");
+    let b = &proof["binding"]["backend"];
+    let loc = &b["linked_image"]["locations"][0];
+    assert_eq!(loc["size"], 105);
+    assert_eq!(b["guards"].as_array().unwrap().len(), 2);
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    let image = root.join("app");
+    let original = fs::read(&image).unwrap();
+    // Nonzero branch, handler displacement, LZCNT, DEC, overflow branch,
+    // second handler displacement and signed result extension.
+    for i in [25, 37, 48, 54, 66, 90, 98] {
+        let mut data = original.clone();
+        data[off + i] ^= 1;
+        fs::write(&image, data).unwrap();
+        check(ExitCode::ToolOrIntegrityError);
     }
 }

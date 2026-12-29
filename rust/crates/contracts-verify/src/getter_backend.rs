@@ -256,6 +256,61 @@ entry_status = source 1 1
     ]
 }
 
+pub(crate) fn count(
+    binding: String,
+    top: Option<u8>,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Count(top), work, cache)
+}
+
+pub(super) fn count_sources(binding: &str, top: Option<u8>) -> [(&'static str, String); 2] {
+    let (expression, spec) = match top {
+        Some(n) => (
+            format!("{n}u64.wrapping_sub(p0)"),
+            format!("({n} + 18446744073709551616 - p0) % 18446744073709551616"),
+        ),
+        None => ("p0".into(), "p0".into()),
+    };
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound zero-count bit position {binding}
+#[total]
+pub fn verified(p0: u64) -> u64
+    ensures {{ result ≡ specs.source p0 }}
+{{
+    return {expression};
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return (verified(1u64) % 256u64) as u8;
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌
+
+abbrev pub source : ℕ → ℕ
+source p0 = {spec}
+
+abbrev pub entry_status : ℕ
+entry_status = (source 1) % 256
+"
+            ),
+        ),
+    ]
+}
+
 pub(crate) fn reference(
     binding: String,
     offset: u32,
@@ -357,6 +412,7 @@ entry_status = {present}
 }
 
 enum Model {
+    Count(Option<u8>),
     Pointer(u32),
     Reference(u32),
     Pair([bool; 4]),
@@ -417,6 +473,10 @@ fn build_bound(
         Model::Pointer(address) => {
             files.extend(pointer_sources(&binding, address));
             "generated-pointer-projection"
+        }
+        Model::Count(top) => {
+            files.extend(count_sources(&binding, top));
+            "generated-zero-count"
         }
         Model::Reference(offset) => {
             files.extend(reference_sources(&binding, offset));

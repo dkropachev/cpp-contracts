@@ -7,10 +7,7 @@ use super::{
 use crate::{
     linked::mapped_function,
     rust_m2::linkage::{inspect_elf64_envelope, parse_linked_with_owners},
-    target_x86_64::{
-        elf_obj::{ET_EXEC, PT_LOAD},
-        parse_elf64_object_bytes,
-    },
+    target_x86_64::{elf_obj::ET_EXEC, parse_elf64_object_bytes},
 };
 use contracts_schema::{read_regular_bytes, sha256_bytes};
 use regex::Regex;
@@ -441,28 +438,10 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     if more.len() != usize::from(storage.is_some())
         || function.binding != if inline { "WEAK" } else { "GLOBAL" }
         || function.raw_bytes != bytes
-        || location.r_type != 1
-        || location.patch_width != 8
-        || location.offset_in_function != data
-        || location.is_undefined
-        || location.symbol_name != ".data"
-        || location.symbol_type != "SECTION"
-        || location.addend < 0
-        || !obj.sections.iter().any(|s| {
-            s.name == ".data"
-                && s.is_writable()
-                && !s.is_executable()
-                && (location.addend as usize) < s.sh_size
-        })
-        || runtime.r_type != 4
-        || runtime.offset_in_function != call
-        || runtime.patch_width != 4
-        || runtime.symbol_name != HANDLER
-        || !runtime.is_undefined
-        || runtime.addend != -4
     {
         return Err(bad());
     }
+    super::sanitizer::relocations(&obj, location, runtime, data, call, HANDLER)?;
     let image = read_regular_bytes(image)?;
     let elf = inspect_elf64_envelope(&image)?;
     if elf.file_type != ET_EXEC {
@@ -473,23 +452,7 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     let (address, _) = tables.text_symbols[symbol];
     mapped_function(&image, &elf, &tables, HANDLER)?;
     let (handler, _) = tables.text_symbols[HANDLER];
-    let descriptor = u64::from_le_bytes(
-        linked
-            .get(data..data + 8)
-            .ok_or_else(bad)?
-            .try_into()
-            .unwrap(),
-    );
-    let mut mappings = elf.segments.iter().filter(|s| {
-        s.p_type == PT_LOAD
-            && descriptor
-                .checked_sub(s.virtual_address)
-                .is_some_and(|d| d < s.memory_size)
-    });
-    let s = mappings.next().ok_or_else(bad)?;
-    if mappings.next().is_some() || s.flags != 6 || descriptor - s.virtual_address >= s.file_size {
-        return Err(bad());
-    }
+    let descriptor = super::sanitizer::descriptor(&elf, linked, data)?;
     let guard = Guard {
         descriptor,
         handler,

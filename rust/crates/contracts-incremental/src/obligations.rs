@@ -56,6 +56,24 @@ pub struct Evidence {
 
 const KEY: &str = "target_obligations";
 
+fn covers_source(old: &BTreeMap<Kind, Fact>, new: &BTreeMap<Kind, Fact>) -> bool {
+    if let Some(full) = new.get(&Kind::FiniteDecision) {
+        let Some(source) = old.get(&Kind::FiniteDecision) else {
+            return false;
+        };
+        return old.len() == 2
+            && old.get(&Kind::SourceContract) == Some(source)
+            && new.get(&Kind::SourceContract) == Some(full)
+            && source.claims == full.claims
+            && source.premises.is_subset(&full.premises);
+    }
+    new.contains_key(&Kind::MemberEquation)
+        && old.contains_key(&Kind::MemberEquation)
+        && old
+            .keys()
+            .all(|k| matches!(k, Kind::MemberEquation | Kind::SourceContract))
+}
+
 impl Evidence {
     fn validate(&self) -> Result<()> {
         if self.facts.is_empty()
@@ -348,14 +366,7 @@ impl Catalog {
         if let Some(old) = existing {
             let mut same = e.clone();
             same.facts.clone_from(&old.facts);
-            if *old != same
-                || !e.facts.contains_key(&Kind::MemberEquation)
-                || !old.facts.contains_key(&Kind::MemberEquation)
-                || old
-                    .facts
-                    .keys()
-                    .any(|k| !matches!(k, Kind::MemberEquation | Kind::SourceContract))
-            {
+            if *old != same || !covers_source(&old.facts, &e.facts) {
                 return Err(invalid("ambiguous production projection"));
             }
         }
@@ -465,4 +476,34 @@ impl Catalog {
             .hits;
         Ok(stats)
     }
+}
+
+#[test]
+fn production_decision_must_cover_the_same_contract() {
+    use Kind::{FiniteDecision, Preservation, SourceContract};
+    let source = Fact {
+        receipt_sha256: "a".repeat(64),
+        claims: BTreeSet::from(["position_0".into()]),
+        premises: BTreeSet::from(["positive".into()]),
+    };
+    let mut full = source.clone();
+    full.receipt_sha256 = "b".repeat(64);
+    full.premises.insert("instruction semantics".into());
+    let pair = |fact: &Fact| {
+        BTreeMap::from([
+            (FiniteDecision, fact.clone()),
+            (SourceContract, fact.clone()),
+        ])
+    };
+    let old = pair(&source);
+    let mut new = pair(&full);
+    new.insert(Preservation, full.clone());
+    assert!(covers_source(&old, &new));
+    assert!(!covers_source(&new, &new));
+    assert!(!covers_source(&pair(&full), &old));
+    let mut split = old.clone();
+    split.insert(SourceContract, full.clone());
+    assert!(!covers_source(&split, &new));
+    full.claims.insert("unrelated".into());
+    assert!(!covers_source(&old, &pair(&full)));
 }
