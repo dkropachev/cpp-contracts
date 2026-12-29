@@ -1741,6 +1741,32 @@ name and octet type. The checker rejects bit-fields, explicit alignment,
 packing and `[[no_unique_address]]` on that field. The caller must
 establish that one variant is active and its first field is initialized.
 
+For an inline specialization that counts leading or trailing zeros,
+add a rule of this form to the same array.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "zero_count": "leading",
+  "argument": "long"
+}
+```
+
+The argument can be `long`, `long long` or either unsigned type.
+The function must be pure, take its argument by value, return
+`unsigned long` and be `noexcept`. For an argument named `x` use
+`requires x > 0`, `throws false`, `modifies nothing` and
+`ensures 0 <= result && result < 63`. Use 64 for unsigned inputs.
+The rule requires the x86-64 Linux LP64 target.
+
+Clang must resolve the exact specialization, parameter and builtin.
+For positive inputs, the highest set bit determines the leading count
+and the lowest set bit determines the trailing count. Both kernels
+check each possible position, including subtraction of the sign bit
+for signed leading counts. The proof assumes Clang's builtin semantics.
+It excludes zero and negative arguments and provides source evidence
+only. A rule file with zero counts rejects `--check-lowering`.
+
 To extend a standalone decision to an optimized probe, add
 `--check-lowering`. This selects `-O2 -fvisibility=hidden` and requires
 a two-byte record, a one-to-seven-bit field, and a supported mask and
