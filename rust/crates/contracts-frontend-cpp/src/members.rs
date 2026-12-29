@@ -102,6 +102,10 @@ pub enum Read {
     EnumField(String),
     RefField(String),
     CopyField(String),
+    NonNullStringLiteral,
+    NullPtr,
+    SelfRef,
+    AddrOfField(String),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1842,13 +1846,28 @@ fn collect_param_eq_fields(
 
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
     let mut angle = 0usize;
-    for (i, b) in sig.bytes().enumerate() {
-        match b {
+    let bytes = sig.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
             b'<' => angle += 1,
             b'>' => angle = angle.saturating_sub(1),
-            b'(' if angle == 0 => return Some((sig[..i].trim_end(), &sig[i + 1..])),
+            b'(' if angle == 0 => {
+                let rest = &sig[i..];
+                if rest.starts_with("(anonymous")
+                    || rest.starts_with("(unnamed ")
+                    || rest.starts_with("(lambda at ")
+                {
+                    if let Some(close) = rest.find(')') {
+                        i += close + 1;
+                        continue;
+                    }
+                }
+                return Some((sig[..i].trim_end(), &sig[i + 1..]));
+            }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -2055,7 +2074,96 @@ fn void_ptr_static_cast(expression: &Value, param: &Value, result_ty: &str) -> O
     })
 }
 
-fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
+fn string_literal_ptr(n: &Value) -> bool {
+    let n = strip_noop(n);
+    n["kind"] == "ImplicitCastExpr"
+        && n["castKind"] == "ArrayToPointerDecay"
+        && ty(n) == Some("const char *")
+        && one(n)
+            .map(strip_noop)
+            .is_some_and(|c| c["kind"] == "StringLiteral")
+}
+
+fn addr_of_field(expression: &Value, result_ty: &str) -> Option<String> {
+    if !value_type(result_ty) || scalar(result_ty) {
+        return None;
+    }
+    let expr_ty = ty(expression)?;
+    if !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty)) {
+        return None;
+    }
+    let mut cur = strip_noop(expression);
+    // Optional implicit BitCast to `const void *` / `void *` or NoOp adding pointee const.
+    while cur["kind"] == "ImplicitCastExpr"
+        && matches!(cur["castKind"].as_str(), Some("NoOp" | "BitCast"))
+    {
+        if cur["castKind"] == "BitCast" && !matches!(ty(cur), Some("const void *" | "void *")) {
+            return None;
+        }
+        let inner = one(cur)?;
+        if ty(inner).is_some_and(|t| t.contains("volatile"))
+            || ty(cur).is_some_and(|t| t.contains("volatile"))
+        {
+            return None;
+        }
+        cur = strip_noop(inner);
+    }
+    // Overloaded operator& is CXXOperatorCallExpr; UnaryOperator "&" is built-in address-of.
+    if cur["kind"] != "UnaryOperator" || cur["opcode"] != "&" {
+        return None;
+    }
+    let member = unwrap_noop_lvalue(one(cur)?);
+    let m_ty = ty(member)?;
+    if m_ty.contains("volatile") {
+        return None;
+    }
+    let (m_const, m_name) = match m_ty.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, m_ty),
+    };
+    let type_ok = match result_ty {
+        "const void *" => true,
+        "void *" => !m_const,
+        _ => {
+            let p_base = result_ty.strip_suffix(" *")?;
+            let (p_const, p_name) = match p_base.strip_prefix("const ") {
+                Some(rest) => (true, rest),
+                None => (false, p_base),
+            };
+            (!m_const || p_const)
+                && (same_qualified_name(m_name, p_name) || same_qualified_name(p_name, m_name))
+        }
+    };
+    if !type_ok {
+        return None;
+    }
+    member_path(member)
+}
+
+fn array_decay_field(expression: &Value, result_ty: &str) -> Option<String> {
+    if !value_type(result_ty) || scalar(result_ty) {
+        return None;
+    }
+    let expr = strip_noop(expression);
+    if expr["kind"] != "ImplicitCastExpr" || expr["castKind"] != "ArrayToPointerDecay" {
+        return None;
+    }
+    let expr_ty = ty(expr)?;
+    if !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty)) {
+        return None;
+    }
+    let inner = unwrap_noop_lvalue(one(expr)?);
+    if ty(inner)?.contains("volatile") {
+        return None;
+    }
+    member_path(inner)
+}
+
+fn lower_stateless_return(
+    block: &TargetBlock,
+    nodes: &[Value],
+    enums: &BTreeMap<String, u128>,
+) -> Option<Member> {
     if let Some(noop) = empty_void_noop(block, nodes) {
         return Some(noop);
     }
@@ -2074,11 +2182,32 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
         }
         return None;
     }
+    if enum_like_type(result_ty) && params.iter().all(inert_parameter) {
+        let expr_ty = ty(expression)?;
+        if same_qualified_name(expr_ty, result_ty) || same_qualified_name(result_ty, expr_ty) {
+            if let Some(v) = enum_const_direct(expression, enums) {
+                return Some(Member::Getter(Read::Constant {
+                    value: v,
+                    is_bool: false,
+                }));
+            }
+        }
+        return None;
+    }
     let expr_ty = ty(expression)?;
     if !value_type(result_ty)
         || !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty))
     {
         return None;
+    }
+    if result_ty == "const char *"
+        && params.iter().all(inert_parameter)
+        && string_literal_ptr(expression)
+    {
+        return Some(Member::Getter(Read::NonNullStringLiteral));
+    }
+    if !scalar(result_ty) && params.iter().all(inert_parameter) && is_nullptr_literal(expression) {
+        return Some(Member::Getter(Read::NullPtr));
     }
     if scalar(result_ty) && params.iter().all(inert_parameter) {
         if let Some(c) = constant(expression) {
@@ -2250,8 +2379,10 @@ fn same_qualified_atom(a: &str, s: &str) -> bool {
 }
 
 fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
-    let a = strip_tag_prefix(ast_name);
-    let s = strip_tag_prefix(sig_name);
+    let a_norm = normalize_anon(strip_tag_prefix(ast_name));
+    let s_norm = normalize_anon(strip_tag_prefix(sig_name));
+    let a = a_norm.as_str();
+    let s = s_norm.as_str();
     if same_qualified_atom(a, s) {
         return true;
     }
@@ -2620,12 +2751,12 @@ fn lower_with_assignments(
     match kind {
         "FunctionDecl" => {
             let executable = strip_comments(children(node));
-            lower_stateless_return(block, &executable)
+            lower_stateless_return(block, &executable, enums)
         }
         "CXXMethodDecl" | "CXXConversionDecl" => {
             let executable = strip_comments(children(node));
             if block.bind.qualifiers.is_static {
-                return lower_stateless_return(block, &executable);
+                return lower_stateless_return(block, &executable, enums);
             }
             let (result_ty, signature) = split_signature(&block.bind.canonical_signature)?;
             let templated = !block.bind.template_context.is_empty();
@@ -2668,7 +2799,7 @@ fn lower_with_assignments(
                         }
                     }
                 }
-                return lower_stateless_return(block, &executable);
+                return lower_stateless_return(block, &executable, enums);
             }
             if executable.len() != 1 || !signature.starts_with(')') {
                 return None;
@@ -2702,15 +2833,21 @@ fn lower_with_assignments(
                 } else {
                     same_ref_target_type(expr_ty, result_ty)
                 };
-                if !type_ok
-                    || !has_this(expression)
-                    || !receiver_matches_mode(expression, record, templated)
-                {
+                if !type_ok {
+                    return None;
+                }
+                if is_return_deref_this(ret, record, templated) {
+                    return Some(Member::Getter(Read::SelfRef));
+                }
+                if !has_this(expression) || !receiver_matches_mode(expression, record, templated) {
                     return None;
                 }
                 return Some(Member::Getter(Read::RefField(member_path(expression)?)));
             }
             if templated && value_type(result_ty) && !scalar(result_ty) {
+                if !has_this(expression) && is_nullptr_literal(expression) {
+                    return Some(Member::Getter(Read::NullPtr));
+                }
                 let mut expr = strip_noop(expression);
                 if expr["kind"] == "ImplicitCastExpr" && expr["castKind"] == "NoOp" {
                     if let (Some(inner), Some(outer_ty)) = (one(expr), ty(expr)) {
@@ -2756,10 +2893,20 @@ fn lower_with_assignments(
             }
             if copyable_value_type(result_ty) {
                 let expr_ty = ty(expression)?;
-                if !same_qualified_name(expr_ty, result_ty)
-                    || !has_this(expression)
-                    || !receiver_matches_mode(expression, record, templated)
+                if !(same_qualified_name(expr_ty, result_ty)
+                    || same_qualified_name(result_ty, expr_ty))
                 {
+                    return None;
+                }
+                if enum_like_type(result_ty) && !has_this(expression) {
+                    if let Some(v) = enum_const_direct(expression, enums) {
+                        return Some(Member::Getter(Read::Constant {
+                            value: v,
+                            is_bool: false,
+                        }));
+                    }
+                }
+                if !has_this(expression) || !receiver_matches_mode(expression, record, templated) {
                     return None;
                 }
                 if enum_like_type(result_ty) {
@@ -2771,8 +2918,34 @@ fn lower_with_assignments(
                     expression, result_ty,
                 )?)));
             }
-            if !same_value_type(ty(expression)?, result_ty) {
+            let expr_ty = ty(expression)?;
+            if !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty)) {
                 return None;
+            }
+            if result_ty == "const char *"
+                && !has_this(expression)
+                && string_literal_ptr(expression)
+            {
+                return Some(Member::Getter(Read::NonNullStringLiteral));
+            }
+            if value_type(result_ty)
+                && !scalar(result_ty)
+                && !has_this(expression)
+                && is_nullptr_literal(expression)
+            {
+                return Some(Member::Getter(Read::NullPtr));
+            }
+            if value_type(result_ty)
+                && !scalar(result_ty)
+                && has_this(expression)
+                && receiver_matches_mode(expression, record, templated)
+            {
+                if let Some(path) = addr_of_field(expression, result_ty) {
+                    return Some(Member::Getter(Read::AddrOfField(path)));
+                }
+                if let Some(path) = array_decay_field(expression, result_ty) {
+                    return Some(Member::Getter(Read::Field(path)));
+                }
             }
             let lowered = read_with_enums(expression, enums)?;
             if matches!(lowered, Read::Constant { .. }) {
@@ -6148,6 +6321,239 @@ void* c15(long* p) noexcept;
                 }))
             );
             assert!(!ext5.contains_key("clang:p429_u3"));
+
+            // Real Clang E2E test for PR #430: string-literal const char* returns,
+            // return *this (including anonymous-namespace split_signature), return nullptr,
+            // built-in &self.field / const void* / array-decay returns, and enum constants.
+            let src6 = dir.path().join("str_self_null_addr_enum_e2e.cc");
+            let cpp6 = r#"namespace pr430 {
+enum class idle_res : int { no_more_work = 0, did_work = 1 };
+struct inner { unsigned int len; };
+struct weird { weird* operator&() { return nullptr; } };
+struct base_obj {};
+struct err_obj : base_obj {
+    inner _in;
+    unsigned char _buf[16];
+    weird _w;
+    const char* what() const noexcept { return "broken"; }
+    static const char* role() { return "server"; }
+    err_obj& done() noexcept { return *this; }
+    base_obj& as_base() noexcept { return *this; }
+    err_obj* parent() noexcept { return nullptr; }
+    unsigned int* len_ptr() noexcept { return &_in.len; }
+    const void* raw_in() const noexcept { return &_in; }
+    unsigned char* buf() noexcept { return _buf; }
+    weird* bad_addr() noexcept { return &_w; }
+    idle_res step() const noexcept { return idle_res::did_work; }
+};
+namespace {
+struct anon_iter {
+    anon_iter& operator++() noexcept { return *this; }
+};
+}
+inline idle_res idle_cb(int) noexcept { return idle_res::no_more_work; }
+}
+"#;
+            std::fs::write(&src6, cpp6).unwrap();
+            let out6 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr430::",
+                ])
+                .arg(&src6)
+                .output()
+                .unwrap();
+            assert!(out6.status.success(), "{}", String::from_utf8_lossy(&out6.stderr));
+            let json6 = String::from_utf8(out6.stdout).unwrap();
+            let loc6 = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp6.find(needle).unwrap();
+                let prefix = &cpp6[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (wl, wc, wo) = loc6("what() const");
+            let (rl, rc, ro) = loc6("role()");
+            let (dl, dc, doff) = loc6("done() noexcept");
+            let (bl, bc, bo) = loc6("as_base() noexcept");
+            let (pl, pc, po) = loc6("parent() noexcept");
+            let (ll, lc, lo) = loc6("len_ptr() noexcept");
+            let (vl, vc, vo) = loc6("raw_in() const");
+            let (al, ac, ao) = loc6("buf() noexcept");
+            let (xl, xc, xo) = loc6("bad_addr() noexcept");
+            let (sl, sc, so) = loc6("step() const");
+            let (il, ic, io) = loc6("operator++() noexcept");
+            let (cl, cc, co) = loc6("idle_cb(int)");
+            let sc6 = format!(
+                r#"
+//@ target pr430::err_obj::what() const noexcept
+//@ bind {{"canonical_signature":"const char *() const noexcept","id":"clang:p430_what","owner":{{"column":{wc},"file":"str_self_null_addr_enum_e2e.cc","line":{wl},"offset":{wo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result != nullptr
+//@ throws false
+//@ modifies nothing
+const char* c1(const void* self) noexcept;
+
+//@ target pr430::err_obj::role()
+//@ bind {{"canonical_signature":"const char *()","id":"clang:p430_role","owner":{{"column":{rc},"file":"str_self_null_addr_enum_e2e.cc","line":{rl},"offset":{ro}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":true}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result != nullptr
+//@ throws false
+//@ modifies nothing
+const char* c2();
+
+//@ target pr430::err_obj::done() noexcept
+//@ bind {{"canonical_signature":"pr430::err_obj &() noexcept","id":"clang:p430_done","owner":{{"column":{dc},"file":"str_self_null_addr_enum_e2e.cc","line":{dl},"offset":{doff}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* c3(void* self) noexcept;
+
+//@ target pr430::err_obj::as_base() noexcept
+//@ bind {{"canonical_signature":"pr430::base_obj &() noexcept","id":"clang:p430_base","owner":{{"column":{bc},"file":"str_self_null_addr_enum_e2e.cc","line":{bl},"offset":{bo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* c4(void* self) noexcept;
+
+//@ target pr430::err_obj::parent() noexcept
+//@ bind {{"canonical_signature":"pr430::err_obj *() noexcept","id":"clang:p430_null","owner":{{"column":{pc},"file":"str_self_null_addr_enum_e2e.cc","line":{pl},"offset":{po}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == nullptr
+//@ throws false
+//@ modifies nothing
+void* c5(void* self) noexcept;
+
+//@ target pr430::err_obj::len_ptr() noexcept
+//@ bind {{"canonical_signature":"unsigned int *() noexcept","id":"clang:p430_addr","owner":{{"column":{lc},"file":"str_self_null_addr_enum_e2e.cc","line":{ll},"offset":{lo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == &self._in.len
+//@ throws false
+//@ modifies nothing
+unsigned int* c6(void* self) noexcept;
+
+//@ target pr430::err_obj::raw_in() const noexcept
+//@ bind {{"canonical_signature":"const void *() const noexcept","id":"clang:p430_raw","owner":{{"column":{vc},"file":"str_self_null_addr_enum_e2e.cc","line":{vl},"offset":{vo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == &self._in
+//@ throws false
+//@ modifies nothing
+const void* c7(const void* self) noexcept;
+
+//@ target pr430::err_obj::buf() noexcept
+//@ bind {{"canonical_signature":"unsigned char *() noexcept","id":"clang:p430_buf","owner":{{"column":{ac},"file":"str_self_null_addr_enum_e2e.cc","line":{al},"offset":{ao}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._buf
+//@ throws false
+//@ modifies nothing
+unsigned char* c8(void* self) noexcept;
+
+//@ target pr430::err_obj::bad_addr() noexcept
+//@ bind {{"canonical_signature":"pr430::weird *() noexcept","id":"clang:p430_bad","owner":{{"column":{xc},"file":"str_self_null_addr_enum_e2e.cc","line":{xl},"offset":{xo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == &self._w
+//@ throws false
+//@ modifies nothing
+void* c9(void* self) noexcept;
+
+//@ target pr430::err_obj::step() const noexcept
+//@ bind {{"canonical_signature":"pr430::idle_res () const noexcept","id":"clang:p430_step","owner":{{"column":{sc},"file":"str_self_null_addr_enum_e2e.cc","line":{sl},"offset":{so}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == 1
+//@ throws false
+//@ modifies nothing
+int c10(const void* self) noexcept;
+
+//@ target pr430::(anonymous)::anon_iter::operator++() noexcept
+//@ bind {{"canonical_signature":"pr430::(anonymous namespace)::anon_iter &() noexcept","id":"clang:p430_anon","owner":{{"column":{ic},"file":"str_self_null_addr_enum_e2e.cc","line":{il},"offset":{io}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* c11(void* self) noexcept;
+
+//@ target pr430::idle_cb(int) noexcept
+//@ bind {{"canonical_signature":"pr430::idle_res (int) noexcept","id":"clang:p430_cb","owner":{{"column":{cc},"file":"str_self_null_addr_enum_e2e.cc","line":{cl},"offset":{co}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == 0
+//@ throws false
+//@ modifies nothing
+int c12(int x) noexcept;
+"#
+            );
+            let parsed6 = contracts_sidecar::parse_sidecar_str(
+                "str_self_null_addr_enum_e2e.cc.contracts.hpp",
+                &sc6,
+                Some("str_self_null_addr_enum_e2e.cc"),
+            )
+            .unwrap();
+            let refs6: Vec<&TargetBlock> = parsed6.target_blocks.iter().collect();
+            let ext6 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json6.as_bytes()), &refs6)
+                    .unwrap();
+            assert_eq!(ext6.get("clang:p430_what"), Some(&Member::Getter(Read::NonNullStringLiteral)));
+            assert_eq!(ext6.get("clang:p430_role"), Some(&Member::Getter(Read::NonNullStringLiteral)));
+            assert_eq!(ext6.get("clang:p430_done"), Some(&Member::Getter(Read::SelfRef)));
+            assert!(!ext6.contains_key("clang:p430_base"));
+            assert_eq!(ext6.get("clang:p430_null"), Some(&Member::Getter(Read::NullPtr)));
+            assert_eq!(
+                ext6.get("clang:p430_addr"),
+                Some(&Member::Getter(Read::AddrOfField("_in.len".into())))
+            );
+            assert_eq!(
+                ext6.get("clang:p430_raw"),
+                Some(&Member::Getter(Read::AddrOfField("_in".into())))
+            );
+            assert_eq!(
+                ext6.get("clang:p430_buf"),
+                Some(&Member::Getter(Read::Field("_buf".into())))
+            );
+            assert!(!ext6.contains_key("clang:p430_bad"));
+            assert_eq!(
+                ext6.get("clang:p430_step"),
+                Some(&Member::Getter(Read::Constant {
+                    value: 1,
+                    is_bool: false,
+                }))
+            );
+            assert_eq!(ext6.get("clang:p430_anon"), Some(&Member::Getter(Read::SelfRef)));
+            assert_eq!(
+                ext6.get("clang:p430_cb"),
+                Some(&Member::Getter(Read::Constant {
+                    value: 0,
+                    is_bool: false,
+                }))
+            );
         }
     }
 }

@@ -122,13 +122,28 @@ fn preserved_values_for_target(t: &TargetBlock, clause: &str) -> bool {
 
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
     let mut angle = 0usize;
-    for (i, b) in sig.bytes().enumerate() {
-        match b {
+    let bytes = sig.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
             b'<' => angle += 1,
             b'>' => angle = angle.saturating_sub(1),
-            b'(' if angle == 0 => return Some((sig[..i].trim_end(), &sig[i + 1..])),
+            b'(' if angle == 0 => {
+                let rest = &sig[i..];
+                if rest.starts_with("(anonymous")
+                    || rest.starts_with("(unnamed ")
+                    || rest.starts_with("(lambda at ")
+                {
+                    if let Some(close) = rest.find(')') {
+                        i += close + 1;
+                        continue;
+                    }
+                }
+                return Some((sig[..i].trim_end(), &sig[i + 1..]));
+            }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -256,13 +271,34 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
+        // Non-null string literal return (`const char* what() const noexcept { return "..."; }`).
+        if c.text == "result != nullptr" {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if ret == "const char *"
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
+                {
+                    return true;
+                }
+            }
+        }
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
-        // Constant return with zero or inert parameters (`return 1;`, `[](const T&) { return true; }`).
+        // Constant nullptr pointer return (`return nullptr;`).
+        if rhs == "nullptr" {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if value_type(ret)
+                    && !scalar(ret)
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
+                {
+                    return true;
+                }
+            }
+        }
+        // Constant return with zero or inert parameters (`return 1;`, `[](const T&) { return true; }`, enum constants).
         if matches!(rhs, "true" | "false") || uint_lit(rhs) {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
-                if scalar(ret)
+                if (scalar(ret) || (enum_like_type(ret) && uint_lit(rhs)))
                     && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
                 {
                     return true;
@@ -399,6 +435,11 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }) {
             return false;
         }
+        if rhs == "self" {
+            return !t.bind.qualifiers.is_static
+                && split_signature(&t.bind.canonical_signature)
+                    .is_some_and(|(r, _)| lvalue_ref_type(r));
+        }
         if matches!(rhs, "true" | "false") || uint_lit(rhs) {
             return true;
         }
@@ -409,6 +450,10 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let field = |x: &str| x.strip_prefix("self.").is_some_and(ident);
         let field_path = |x: &str| {
             x.strip_prefix("self.")
+                .is_some_and(|p| !p.is_empty() && p.split('.').all(ident))
+        };
+        let addr_field_path = |x: &str| {
+            x.strip_prefix("&self.")
                 .is_some_and(|p| !p.is_empty() && p.split('.').all(ident))
         };
         if inner.contains("&&") || inner.contains("||") {
@@ -428,7 +473,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
-            [x] => field(x.trim_start_matches('!')) || field_path(x),
+            [x] => field(x.trim_start_matches('!')) || field_path(x) || addr_field_path(x),
             [x, "+" | "-" | "*", k] if uint_lit(k) => field_path(x),
             [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
             [x, "==" | "!=" | ">", "0"] => field_path(x),
@@ -608,6 +653,18 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                     if clause == format!("result == self.{f}") =>
                 {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
+                }
+                Read::NonNullStringLiteral if clause == "result != nullptr" => {
+                    ("literal 1".into(), "1".into(), vec![])
+                }
+                Read::NullPtr if clause == "result == nullptr" => {
+                    ("literal 0".into(), "0".into(), vec![])
+                }
+                Read::SelfRef if clause == "result == self" => {
+                    ("literal 4".into(), "4".into(), vec![])
+                }
+                Read::AddrOfField(f) if clause == format!("result == &self.{f}") => {
+                    ("literal 4".into(), "4".into(), vec![f.clone()])
                 }
                 Read::Constant { value, is_bool } => {
                     let matches_clause = if *is_bool {
@@ -1258,7 +1315,18 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
                         || (lvalue_ref_type(result) && lvalue_ref_type(ps[0])))
             })
         }
-        Member::Getter(Read::Constant { .. }) => scalar(result) && inert_params(params),
+        Member::Getter(Read::Constant { is_bool, .. }) => {
+            (scalar(result) || (!is_bool && enum_like_type(result))) && inert_params(params)
+        }
+        Member::Getter(Read::NonNullStringLiteral) => {
+            result == "const char *" && inert_params(params)
+        }
+        Member::Getter(Read::NullPtr) => {
+            value_type(result) && !scalar(result) && inert_params(params)
+        }
+        Member::Getter(Read::SelfRef) => {
+            params.is_empty() && !q.is_static && lvalue_ref_type(result)
+        }
         Member::Getter(Read::FieldCompareParam { .. }) => {
             !q.is_static && result == "bool" && !params.is_empty() && !params.contains(',')
         }
@@ -1921,6 +1989,97 @@ void* c4(const void* ptr);
         &ptr_p_res,
     ));
 
+    // PR #430: NonNullStringLiteral, NullPtr, SelfRef (incl. anonymous namespace),
+    // AddrOfField, and enum Constant returns.
+    let pr430_sc = r#"
+//@ target demo::err::what() const noexcept
+//@ bind {"canonical_signature": "const char *() const noexcept", "id": "clang:pr430_what", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result != nullptr
+//@ throws false
+//@ modifies nothing
+const char* c1(const void* self) noexcept;
+
+//@ target demo::task::waiting() noexcept
+//@ bind {"canonical_signature": "demo::task *() noexcept", "id": "clang:pr430_null", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == nullptr
+//@ throws false
+//@ modifies nothing
+void* c2(void* self) noexcept;
+
+//@ target demo::(anonymous)::iter::operator++() noexcept
+//@ bind {"canonical_signature": "demo::(anonymous namespace)::iter &() noexcept", "id": "clang:pr430_self", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* c3(void* self) noexcept;
+
+//@ target demo::box::addr() const noexcept
+//@ bind {"canonical_signature": "const void *() const noexcept", "id": "clang:pr430_addr", "owner": {"column": 1, "file": "include/a.hh", "line": 4, "offset": 30}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == &self._in
+//@ throws false
+//@ modifies nothing
+const void* c4(const void* self) noexcept;
+
+//@ target demo::idle(int) noexcept
+//@ bind {"canonical_signature": "demo::idle_res (int) noexcept", "id": "clang:pr430_enum", "owner": {"column": 1, "file": "include/a.hh", "line": 5, "offset": 40}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == 0
+//@ throws false
+//@ modifies nothing
+int c5(int x) noexcept;
+"#;
+    let parsed_pr430 = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        pr430_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let str_m = Member::Getter(Read::NonNullStringLiteral);
+    let str_res = equation(&str_m, "result != nullptr").unwrap();
+    assert!(equation(&str_m, "result == nullptr").is_none());
+    assert!(candidate(&parsed_pr430.target_blocks[0]));
+    assert!(pure_source_contract(&parsed_pr430.target_blocks[0], &str_m, &str_res));
+
+    let null_m = Member::Getter(Read::NullPtr);
+    let null_res = equation(&null_m, "result == nullptr").unwrap();
+    assert!(equation(&null_m, "result != nullptr").is_none());
+    assert!(candidate(&parsed_pr430.target_blocks[1]));
+    assert!(pure_source_contract(&parsed_pr430.target_blocks[1], &null_m, &null_res));
+
+    let self_m = Member::Getter(Read::SelfRef);
+    let self_res = equation(&self_m, "result == self").unwrap();
+    assert!(equation(&self_m, "result == 4").is_none());
+    assert!(candidate(&parsed_pr430.target_blocks[2]));
+    assert!(pure_source_contract(&parsed_pr430.target_blocks[2], &self_m, &self_res));
+
+    let addr_m = Member::Getter(Read::AddrOfField("_in".into()));
+    let addr_res = equation(&addr_m, "result == &self._in").unwrap();
+    assert!(equation(&addr_m, "result == self._in").is_none());
+    assert!(candidate(&parsed_pr430.target_blocks[3]));
+    assert!(pure_source_contract(&parsed_pr430.target_blocks[3], &addr_m, &addr_res));
+
+    let enum_m = Member::Getter(Read::Constant {
+        value: 0,
+        is_bool: false,
+    });
+    let enum_res = equation(&enum_m, "result == 0").unwrap();
+    assert!(candidate(&parsed_pr430.target_blocks[4]));
+    assert!(pure_source_contract(&parsed_pr430.target_blocks[4], &enum_m, &enum_res));
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1952,6 +2111,11 @@ void* c4(const void* ptr);
             &addr_ctor_res,
             &ref_pf_res,
             &ptr_p_res,
+            &str_res,
+            &null_res,
+            &self_res,
+            &addr_res,
+            &enum_res,
         ]
         .into_iter()
         .enumerate()
@@ -1966,6 +2130,6 @@ void* c4(const void* ptr);
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 27);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 32);
     }
 }
