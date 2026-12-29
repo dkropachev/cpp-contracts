@@ -1353,26 +1353,41 @@ pub(super) fn pointer(
 
 pub(super) fn unsigned(
     expected: u8,
+    debug: bool,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::unsigned::Literal> {
+    use contracts_exec::scalar_projection::unsigned::Entry;
     use contracts_frontend_cpp::members::{Member, Read};
-    let Definition {
-        definition, inline, ..
-    } = resolve(t, path, roots)?;
     let q = &t.bind.qualifiers;
+    let (definition, entry) = if q.is_static {
+        let d = resolve(t, path, roots)?;
+        if !debug
+            || !d.inline
+            || d.definition["storageClass"] != "static"
+            || d.definition["constexpr"] != true
+        {
+            return None;
+        }
+        (d.definition, Entry::StaticDebug)
+    } else {
+        let function = free_definition(t, path, roots)?;
+        let entry = match (debug, function["constexpr"] == true) {
+            (true, true) => Entry::InlineDebug,
+            (true, false) => Entry::FunctionDebug,
+            (false, false) => Entry::FunctionOptimized,
+            (false, true) => return None,
+        };
+        (function, entry)
+    };
     let suffix = match q.exception_specification {
         0 => "",
         4 => " noexcept",
         _ => return None,
     };
-    if !inline
-        || !q.is_static
-        || q.is_const
-        || definition["storageClass"] != "static"
+    if q.is_const
         || definition["isImplicit"] == true
-        || definition["constexpr"] != true
         || t.status != contracts_schema::AnnotationStatus::Ready
     {
         return None;
@@ -1404,6 +1419,7 @@ pub(super) fn unsigned(
         return None;
     }
     Some(contracts_exec::scalar_projection::unsigned::Literal {
+        entry,
         symbol: method_symbol(t, definition)?,
         result: result.into(),
         value: expected,

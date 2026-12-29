@@ -352,6 +352,14 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
 
 const LITERAL_STACK: &str = "A valid System V call supplies a stable return address and eight bytes of private writable stack immediately below the entry stack pointer.";
 
+fn unsigned_premise(entry: contracts_exec::scalar_projection::unsigned::Entry) -> &'static str {
+    if entry.uses_frame() {
+        LITERAL_STACK
+    } else {
+        "A valid System V call supplies a stable return address."
+    }
+}
+
 fn unsigned_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let b = if bridge { &input["binding"] } else { input };
     let spec: UnsignedSpec = serde_json::from_value(b["specification"].clone())?;
@@ -361,10 +369,10 @@ fn unsigned_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let body = literal.body()?;
     let locations = backend["linked_image"]["locations"]
         .as_array()
-        .ok_or("missing static function")?;
+        .ok_or("missing unsigned function")?;
     if spec.unsigned_constant != literal.value
         || b["translation_unit"] != spec.translation_unit
-        || b["premises"] != json!([LITERAL_STACK])
+        || b["premises"] != json!([unsigned_premise(literal.entry)])
         || backend["body"] != json!(body)
         || locations.len() != 1
         || locations[0]["symbol"] != literal.symbol
@@ -378,7 +386,13 @@ fn unsigned_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     } else {
         "unsigned_return"
     };
-    literal_project(input, module, literal.value, spec.unsigned_constant, bridge)
+    literal_project(
+        input,
+        module,
+        literal.value,
+        spec.unsigned_constant,
+        bridge && literal.entry.uses_frame(),
+    )
 }
 
 fn literal_project(
@@ -820,9 +834,6 @@ pub fn verify(
         return Err("compiler, target or source mismatch".into());
     }
     let debug = p.mode.as_deref() == Some("debug");
-    if matches!(selection, Selection::Unsigned(_)) && !debug {
-        return Err("unsigned constant requires the supported Debug ABI".into());
-    }
     if debug
         && !matches!(
             selection,
@@ -870,7 +881,9 @@ pub fn verify(
             receiver.rsplit("::").next().ok_or("missing local record")?
         }
         Selection::Reference(spec) if spec.parameter.is_some() => &first.qualified_name,
-        Selection::Arguments(_) if !first.bind.qualifiers.is_static => &first.qualified_name,
+        Selection::Arguments(_) | Selection::Unsigned(_) if !first.bind.qualifiers.is_static => {
+            &first.qualified_name
+        }
         Selection::Arguments(_) => receiver,
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
         Selection::Scalar { function_local, .. }
@@ -1060,12 +1073,12 @@ pub fn verify(
         }
         Selection::Unsigned(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let literal = source::unsigned(spec.unsigned_constant, first, &source, &roots)
+            let literal = source::unsigned(spec.unsigned_constant, debug, first, &source, &roots)
                 .ok_or("unsupported unsigned literal or contract")?;
             let proof = contracts_exec::scalar_projection::unsigned::check(
                 &literal, layout, &ir, &rebuilt, image,
             )?;
-            (vec![proof], json!([LITERAL_STACK]))
+            (vec![proof], json!([unsigned_premise(literal.entry)]))
         }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
@@ -1411,8 +1424,9 @@ impl Checked {
             let bridge = run(unsigned_project(&source, true)?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
             let backend = crate::getter_backend::constant(binding, value, work, cache)?;
+            let premise = &source["binding"]["premises"][0];
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
-                "assumptions":[LITERAL_STACK,"The supplied immutable image enters the selected static definition directly. Inlined callers are outside this proof.",
+                "assumptions":[premise,"The supplied immutable image enters the selected definition directly. Inlined callers are outside this proof.",
                 "Rattle checks the unsigned byte. The checked System V return instructions preserve this value at the declared result width."]})]
         } else if source["kind"] == "constant-return-projection" {
             let value = u8::from(serde_json::from_value::<bool>(

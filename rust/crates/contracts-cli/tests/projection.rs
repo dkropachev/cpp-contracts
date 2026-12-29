@@ -223,7 +223,13 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             ("/source/binding/premises", json!([])),
             (
                 "/bridge/dual_kernel/shown_theorems",
-                json!(["unsigned_bridge.literal_result"]),
+                if proof.report()["source"]["binding"]["backend"]["projection"]["entry"]
+                    == "function-optimized"
+                {
+                    json!([])
+                } else {
+                    json!(["unsigned_bridge.literal_result"])
+                },
             ),
         ] {
             let mut changed = proof.report().clone();
@@ -2322,4 +2328,73 @@ int main(){return 0;}
     data[loc["file_offset"].as_u64().unwrap() as usize + 3] = 8;
     fs::write(image, data).unwrap();
     run(ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn namespace_unsigned_constant_checks_frame_and_optimized_return_bytes() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    for (debug, kind, value, expected) in [
+        (true, "", 0, "554889e531c05dc3"),
+        (true, "constexpr ", 16, "554889e5b8100000005dc3"),
+        (false, "", 0, "31c0c3"),
+        (false, "", 23, "b817000000c3"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("contracts")).unwrap();
+        fs::create_dir(root.join("include")).unwrap();
+        configure(root);
+        if debug {
+            let path = root.join("contracts.toml");
+            let dev = fs::read_to_string(&path).unwrap();
+            fs::write(path, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+        }
+        let body=format!("#include <cstddef>\nnamespace demo {{\n{kind}std::size_t amount() {{ return {value}; }}\n}}\nauto keep=demo::amount;\nint main() {{ return 0; }}\n");
+        fs::write(root.join("include/view.cc"), &body).unwrap();
+        let offset = body.find("amount()").unwrap();
+        let id = format!("clang:{}", "a".repeat(64));
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":3,"column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":"unsigned long ()",
+            "qualifiers":{"const":false,"static":false,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let side = root.join("include/view.cc.contracts.hpp");
+        let contract=format!("//@ target demo::amount()\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == {value}\n//@ throws false\n//@ modifies nothing\nunsigned long contract_aaaaaaaaaaaaaaaaaaaa();\n");
+        fs::write(&side, &contract).unwrap();
+        fs::write(
+            root.join("spec.json"),
+            json!({"target_id":id,"unsigned_constant":value,"translation_unit":"include/view.cc"})
+                .to_string(),
+        )
+        .unwrap();
+        let run = build_mode(root, debug);
+        let proof = run(ExitCode::Pass);
+        let b = &proof["binding"];
+        assert_eq!(b["backend"]["body"]["code"], expected);
+        assert_eq!(
+            b["premises"][0]
+                .as_str()
+                .unwrap()
+                .contains("private writable stack"),
+            debug
+        );
+        for changed in [
+            contract.replace("demo::", "other::"),
+            contract.replace("unsigned long ()", "unsigned int ()"),
+            contract.replace("requires true", "requires false"),
+        ] {
+            fs::write(&side, changed).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&side, &contract).unwrap();
+        let offset = b["backend"]["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let app = root.join("app");
+        let mut data = fs::read(&app).unwrap();
+        data[offset + if debug { 5 } else { 1 }] ^= 1;
+        fs::write(app, data).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
 }
