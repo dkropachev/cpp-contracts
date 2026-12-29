@@ -77,6 +77,7 @@ pub struct SeastarFullVerificationReport {
     pub deleted_overload_checks: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
+    pub decision_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
     pub clean_cache_misses: u64,
@@ -465,6 +466,13 @@ pub fn run_seastar_full_verification(
             crate::members::verify(&root, &sidecars, profile, &mut entries)?,
         );
     }
+    let mut decision_reports = BTreeMap::new();
+    if root.join("contracts/decisions.json").try_exists().map_err(|e| SeastarError::FullVerify(e.to_string()))? {
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            let report = crate::decisions::register(&root, profile, &mut entries)?;
+            decision_reports.insert(profile.to_string(), report);
+        }
+    }
     let catalog = contracts_incremental::obligations::Catalog::new(entries)?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
@@ -493,6 +501,7 @@ pub fn run_seastar_full_verification(
                         &gate_method_reports[profile],
                         &member_reports[profile],
                         &deleted_overload_checks[profile],
+                        decision_reports.get(profile),
                     )
                     .map_err(|e| contracts_incremental::IncrementalError::Integrity(e.to_string()))?;
                 }
@@ -569,7 +578,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 5,
+        schema_version: 6,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -582,6 +591,7 @@ pub fn run_seastar_full_verification(
         domain_controls: verified_domains,
         gate_method_reports,
         member_reports,
+        decision_reports,
         deleted_overload_checks,
         clean_bundle_dir,
         incremental_bundle_dir,

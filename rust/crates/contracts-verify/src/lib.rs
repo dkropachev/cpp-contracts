@@ -7,6 +7,7 @@
 
 pub mod classify;
 pub mod cpp_engines;
+pub mod decision;
 pub mod emitter;
 pub mod engine;
 pub mod error;

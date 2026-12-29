@@ -29,6 +29,7 @@ pub(crate) fn replay(
     gate: &Value,
     member: &Value,
     deleted: &Value,
+    decisions: Option<&Value>,
 ) -> Result<(), SeastarError> {
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     let flags = crate::gate::flags(profile)?;
@@ -58,6 +59,24 @@ pub(crate) fn replay(
         let fresh = inputs(root, &compiler, &flags, source)?;
         if serde_json::to_value(fresh)? != *saved {
             return Err(fail());
+        }
+    }
+    let spec = root.join("contracts/decisions.json");
+    if spec.try_exists().map_err(|_| fail())? != decisions.is_some() {
+        return Err(fail());
+    }
+    if let Some(report) = decisions {
+        if report["rules_sha256"] != contracts_schema::sha256_file(&spec)? {
+            return Err(fail());
+        }
+        for result in report["checks"].as_object().ok_or_else(fail)?.values() {
+            let binding = &result["binding"];
+            let source = binding["probe"].as_str().ok_or_else(fail)?;
+            if serde_json::to_value(inputs(root, &compiler, &flags, source)?)?
+                != binding["probe_inputs"]
+            {
+                return Err(fail());
+            }
         }
     }
     Ok(())

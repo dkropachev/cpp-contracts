@@ -108,6 +108,15 @@ pub enum Commands {
     /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
     Verify(VerifyArgs),
 
+    /// Check a project's finite C++ decisions with a standalone header probe.
+    Decisions {
+        #[arg(long)]
+        profile: String,
+        /// Define a preprocessor macro for this probe. May be repeated.
+        #[arg(long)]
+        define: Vec<String>,
+    },
+
     /// Check a finite protocol model and emit JSON (no source proof)
     Protocol {
         model: PathBuf,

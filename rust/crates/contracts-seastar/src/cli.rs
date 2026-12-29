@@ -69,6 +69,12 @@ pub enum Command {
         json: bool,
     },
 
+    /// Compare pure Boolean methods and their contracts with contracts/decisions.json.
+    Decisions {
+        #[arg(long)]
+        profile: String,
+    },
+
     /// Build the checked Rattle projection of a byte getter at a live target.
     GetterBackend {
         #[arg(long)]
@@ -264,6 +270,13 @@ pub fn execute(seastar_root: &Path, args: &Args, out: &mut impl Write) -> Result
                     .map_err(|e| e.to_string())?;
             }
             Ok(true)
+        }
+        Command::Decisions { profile } => {
+            let report = crate::decisions::verify(seastar_root, profile).map_err(|e| e.to_string())?;
+            let text = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+            writeln!(out, "{text}").map_err(|e| e.to_string())?;
+            Ok(report["checks"].as_object().is_some_and(|checks|
+                !checks.is_empty() && checks.values().all(|c| c["status"] == "conditional")))
         }
         Command::GetterBackend { profile, target, output, bazel_root } => {
             let report = crate::members::getter_backend(seastar_root, profile, target, output, bazel_root)

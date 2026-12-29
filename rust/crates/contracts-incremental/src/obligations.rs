@@ -22,6 +22,7 @@ pub enum Kind {
     Declaration,
     SourceSafety,
     MemberEquation,
+    FiniteDecision,
     Ownership,
     Exit,
     Progress,

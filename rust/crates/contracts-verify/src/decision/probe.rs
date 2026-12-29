@@ -1,0 +1,159 @@
+//! Compile a header probe with the adapter's trusted driver invocation.
+//! Only Clang output is read. No project executable is run.
+use super::{bad, check, Rule};
+use crate::VerifyError;
+use contracts_antt::{AnTTRunner, DualKernelVerdict};
+use contracts_frontend_cpp::probe::{dependencies, snapshot};
+use contracts_schema::{
+    canonical_json_sha256, read_regular_to_string, sha256_file, strict_contained_path,
+};
+use contracts_sidecar::{scan_and_parse, ScanOptions, SidecarFile, TargetBlock};
+use serde_json::{json, Value};
+use std::{path::Path, process::Command};
+
+pub struct Probe<'a> {
+    pub root: &'a Path,
+    pub include: &'a Path,
+    pub profile: &'a str,
+    pub compiler: &'a Value,
+    pub flags: &'a [String],
+}
+
+impl Probe<'_> {
+    pub fn verify_file(&self, command: impl Fn() -> Command) -> Result<Value, VerifyError> {
+        let spec = strict_contained_path(self.root, "contracts/decisions.json")?;
+        let text = read_regular_to_string(&spec)?;
+        let rules: Vec<Rule> = serde_json::from_str(&text)?;
+        if rules.is_empty() {
+            return Err(bad("empty decisions file"));
+        }
+        let (sidecars, _) = scan_and_parse(
+            self.root,
+            &ScanOptions {
+                source_roots: vec!["include".into()],
+                exclude_prefixes: vec![],
+                paths: vec![],
+            },
+        )?;
+        let mut reports = std::collections::BTreeMap::new();
+        for rule in rules {
+            let mut targets = sidecars
+                .iter()
+                .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)))
+                .filter(|(_, t)| {
+                    t.bind.id == rule.target_id
+                        && t.effective_profiles.iter().any(|p| p == self.profile)
+                });
+            let (sc, t) = targets
+                .next()
+                .ok_or_else(|| bad("missing decision target"))?;
+            if targets.next().is_some() || reports.contains_key(&rule.target_id) {
+                return Err(bad("ambiguous or duplicate decision target"));
+            }
+            let report = self.run(&command, sc, t, rule)?;
+            reports.insert(t.bind.id.clone(), report);
+        }
+        if read_regular_to_string(&spec)? != text {
+            return Err(bad("decision rules changed"));
+        }
+        Ok(
+            json!({"profile":self.profile,"checks":reports,"rules_sha256":contracts_schema::sha256_bytes(text.as_bytes()),"whole_project_complete":false}),
+        )
+    }
+
+    fn run(
+        &self,
+        command: impl Fn() -> Command,
+        sidecar: &SidecarFile,
+        t: &TargetBlock,
+        rule: Rule,
+    ) -> Result<Value, VerifyError> {
+        if sidecar.source_relpath != t.bind.owner.file
+            || !t.effective_profiles.iter().any(|p| p == self.profile)
+        {
+            return Err(bad("target outside selected header or profile"));
+        }
+        let header = strict_contained_path(self.root, &sidecar.source_relpath)?;
+        let input = strict_contained_path(self.root, &sidecar.relpath)?;
+        let digest = sha256_file(&header)?;
+        let name = header
+            .strip_prefix(self.include)
+            .ok()
+            .and_then(|p| p.to_str())
+            .ok_or_else(|| bad("outside include root"))?;
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+        {
+            return Err(bad("unsupported include spelling"));
+        }
+        let (scope, _) = t
+            .qualified_name
+            .rsplit_once("::")
+            .and_then(|(owner, _)| owner.rsplit_once("::"))
+            .ok_or_else(|| bad("missing namespace"))?;
+        if scope.is_empty() {
+            return Err(bad("empty namespace"));
+        }
+        let source = format!("#include <{name}>\n");
+        let new_command = || {
+            let mut c = command();
+            c.args(self.flags).arg("-I").arg(self.include);
+            c
+        };
+        let before = snapshot(self.root, &mut new_command(), &source)?;
+        let temp = tempfile::tempdir()?;
+        let unit = temp.path().join("probe.cc");
+        let dep = temp.path().join("probe.d");
+        std::fs::write(&unit, &source)?;
+        let output = new_command()
+            .args(["-Xclang", "-ast-dump=json", "-Xclang"])
+            .arg(format!("-ast-dump-filter={scope}"))
+            .args(["-fsyntax-only", "-MD", "-MT", "decision", "-MF"])
+            .arg(&dep)
+            .arg(&unit)
+            .output()?;
+        if !output.status.success() {
+            return Err(bad(&String::from_utf8_lossy(&output.stderr)));
+        }
+        let deps = dependencies(self.root, &unit, &dep, "decision:")?;
+        if deps.get(&sidecar.source_relpath) != Some(&digest)
+            || canonical_json_sha256(&deps)? != before.dependencies_sha256
+        {
+            return Err(bad("unexpected compiler dependencies"));
+        }
+        let ast = std::str::from_utf8(&output.stdout).map_err(|_| bad("malformed Clang output"))?;
+        let proof = check(rule, t, &header, ast)?;
+        let binding = json!({"profile":self.profile,"target_id":t.bind.id,"name":t.qualified_name,
+            "owner":t.bind.owner,"block_sha256":t.block_sha256,"sidecar_sha256":sidecar.sha256,
+            "source_sha256":digest,"compiler":self.compiler,"flags":self.flags,"probe":source,"probe_inputs":before,
+            "premises":["The selected Clang definition and field layout apply to this call.",
+                        "The receiver is live with initialized storage and no interfering writes."]});
+        let mut report = json!({"binding":binding,"check":proof,"status":"violated","executable_outcome":"unproved"});
+        if proof.counterexamples.is_empty() {
+            let project = proof.project(&binding)?;
+            let receipt = AnTTRunner::discover()?.verify_project(&project)?;
+            receipt.verify_integrity()?;
+            if receipt.verdict != DualKernelVerdict::Passed
+                || receipt.allow_axioms_used
+                || receipt.allow_holes_used
+                || receipt.dual_kernel.shown_theorems != project.shown_theorems
+                || receipt.dual_kernel.axioms_none_count != proof.cases * 4
+            {
+                return Err(bad(&format!(
+                    "kernel rejected finite proof: {:?}",
+                    receipt.elaboration
+                )));
+            }
+            report["antt_receipt"] = json!(receipt);
+            report["status"] = json!("conditional");
+        }
+        if sha256_file(&input)? != sidecar.sha256
+            || sha256_file(&header)? != digest
+            || before != snapshot(self.root, &mut new_command(), &source)?
+        {
+            return Err(bad("source or dependency changed during verification"));
+        }
+        Ok(report)
+    }
+}
