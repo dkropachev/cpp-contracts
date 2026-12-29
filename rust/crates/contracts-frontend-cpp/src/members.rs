@@ -1,7 +1,9 @@
 //! Restricted, side-effect-free member and pure function projections. Reject
 //! calls, unrelated receivers, volatile reads, implicit narrowing and ambiguous
 //! definitions.
+mod dispatch;
 mod primary;
+pub use dispatch::PureVirtual;
 use contracts_sidecar::TargetBlock;
 pub use primary::{PrimaryEmpty, PrimaryRead};
 use serde::Serialize;
@@ -3812,6 +3814,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
+    dispatch: BTreeMap<String, Option<PureVirtual>>,
     primary: BTreeMap<String, Option<primary::Operation>>,
     found: BTreeMap<String, Member>,
     seen: BTreeSet<String>,
@@ -3859,7 +3862,18 @@ fn walk_decl(
             ) {
                 if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
                     let id = &block.bind.id;
-                    if !state.poisoned.contains(id) {
+                    if block.bind.ownership.as_deref() == Some("declaration") {
+                        // Any duplicate at the same location invalidates
+                        // declaration evidence, even if both look identical.
+                        state.dispatch.entry(id.clone()).and_modify(|v| *v = None)
+                            .or_insert_with(|| {
+                                if in_specialization {
+                                    None
+                                } else {
+                                    PureVirtual::check(parent, block, n)
+                                }
+                            });
+                    } else if !state.poisoned.contains(id) {
                         let has_body = children(n).iter().any(|c| c["kind"] == "CompoundStmt");
                         if !(in_specialization
                             && !block.bind.template_context.is_empty()
@@ -4019,6 +4033,7 @@ pub fn extract_from_reader<R: BufRead>(
 }
 
 pub struct MemberBatch {
+    pub dispatch: BTreeMap<String, PureVirtual>,
     pub members: BTreeMap<String, Member>,
     pub primary: BTreeMap<String, PrimaryRead>,
     pub empty: BTreeMap<String, PrimaryEmpty>,
@@ -4086,6 +4101,7 @@ pub fn extract_with_primary_methods<R: BufRead>(
         }
     }
     Ok(MemberBatch {
+        dispatch: state.dispatch.into_iter().filter_map(|(id, d)| Some((id, d?))).collect(),
         members: state.found,
         primary,
         empty,

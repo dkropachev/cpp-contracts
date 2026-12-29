@@ -6,6 +6,7 @@ use serde::Serialize;
 #[derive(Clone, Copy)]
 pub(super) enum Parent<'a> {
     Other,
+    Record(&'a Value),
     Template(&'a Value),
     Primary(&'a Value),
     Nested(&'a Value, &'a Value),
@@ -28,6 +29,13 @@ impl<'a> Parent<'a> {
                     && node["isImplicit"] != true =>
             {
                 Self::Nested(outer, node)
+            }
+            (Self::Other, Some("CXXRecordDecl")) | (Self::Record(_), Some("CXXRecordDecl"))
+                if node["completeDefinition"] == true
+                    && node["tagUsed"] != "union"
+                    && node["isImplicit"] != true =>
+            {
+                Self::Record(node)
             }
             _ => Self::Other,
         }

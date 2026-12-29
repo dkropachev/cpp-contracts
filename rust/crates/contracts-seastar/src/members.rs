@@ -1,5 +1,5 @@
-//! Batched include probe. It checks only the equations extracted from this
-//! context. Whole-target coverage needs every relevant instantiation.
+//! Batched include probe for member equations and pure virtual declarations.
+//! Whole-target coverage needs every relevant instantiation and dispatch target.
 use crate::SeastarError;
 use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
 use contracts_exec::llvm_ir::extract::{
@@ -61,7 +61,7 @@ pub fn verify(
                 && t.effective_profiles.iter().any(|p| p == profile)
                 && !known.contains(&t.bind.id)
                 && t.bind.owner.file == sc.source_relpath
-                && candidate(t)
+                && (candidate(t) || t.bind.ownership.as_deref() == Some("declaration"))
             {
                 if t.qualified_name.contains("::~") {
                     // Exclude out-of-line and defaulted declarations from
@@ -195,8 +195,22 @@ pub fn verify(
             targets.len()
         )));
     }
+    let mut declarations = Vec::new();
+    for (id, method) in &found.dispatch {
+        let (t, sc) = targets[id];
+        let sha = deps
+            .get(&sc.source_relpath)
+            .ok_or_else(|| fail("dispatch header missing from probe dependencies"))?;
+        declarations.push(crate::dispatch::Binding {
+            target: t,
+            sidecar: sc,
+            source_sha: sha,
+            declaration: method,
+        });
+    }
+    let dispatch_rows: Vec<_> = declarations.iter().map(|d| d.record()).collect();
     let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"probe_inputs":probe_inputs,
-        "candidates":targets.len(),"targets":proofs,"premises":premises});
+        "candidates":targets.len(),"targets":proofs,"pure_virtual_declarations":dispatch_rows,"premises":premises});
     project.add_file(
         "src/Lib.antt",
         contracts_verify::members::source_text(&evidence, &code)?,
@@ -250,6 +264,9 @@ pub fn verify(
             block_sha256: t.block_sha256.clone(),
             facts,
         });
+    }
+    for declaration in declarations {
+        entries.push(declaration.evidence(root, profile, &receipt_sha256)?);
     }
     Ok(report)
 }
@@ -347,13 +364,14 @@ fn real_member_batch() {
     .unwrap();
     let mut entries = Vec::new();
     let r = verify(&root, &sidecars, "c++23-dev", &mut entries, None).unwrap();
+    let proofs = r["evidence"]["targets"].as_array().unwrap();
     eprintln!(
         "{} candidates, {} member equations",
         r["evidence"]["candidates"],
-        entries.len()
+        proofs.len()
     );
-    let proofs = r["evidence"]["targets"].as_array().unwrap();
-    assert!(entries.len() >= 50, "expected >=50 member equations, got {}", entries.len());
+    assert!(proofs.len() >= 50, "expected >=50 member equations, got {}", proofs.len());
+    crate::dispatch::check_entries(&entries, &r["evidence"], proofs.len());
     for name in [
         "seastar::internal::shard_aware_token_bucket::consumer::is_active",
         "seastar::http::client::connections_nr",
