@@ -887,8 +887,8 @@ pub(super) fn stored(
 // Clang spells a function-local record without any enclosing scopes in
 // both the this expression and the layout dump. Require the entire local
 // name, including the enclosing no-argument function, in the Itanium ABI.
-fn local_receiver<'a>(t: &'a TargetBlock, definition: &Value) -> Option<&'a str> {
-    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+pub(super) fn local_method(name: &str, is_const: bool) -> Option<(&str, String)> {
+    let (receiver, method) = name.rsplit_once("::")?;
     let (function, record) = receiver.rsplit_once("::")?;
     let encode = |name: &str| {
         (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
@@ -905,13 +905,13 @@ fn local_receiver<'a>(t: &'a TargetBlock, definition: &Value) -> Option<&'a str>
         symbol.push_str(&encode(function)?);
     }
     symbol.push_str("vEN");
-    if t.bind.qualifiers.is_const {
+    if is_const {
         symbol.push('K');
     }
     symbol.push_str(&encode(record)?);
     symbol.push_str(&encode(method)?);
     symbol.push_str("Ev");
-    (definition["mangledName"] == symbol).then_some(record)
+    Some((record, symbol))
 }
 
 pub(super) fn scalar(
@@ -972,7 +972,11 @@ pub(super) fn scalar(
         None
     };
     let receiver = if function_local {
-        local_receiver(t, definition)?.to_owned()
+        let (record, symbol) = local_method(&t.qualified_name, t.bind.qualifiers.is_const)?;
+        if definition["mangledName"] != symbol {
+            return None;
+        }
+        record.to_owned()
     } else {
         receiver.replace("(anonymous)::", "(anonymous namespace)::")
     };
@@ -1147,6 +1151,7 @@ fn parameter_reference(
         spelling: spelling.into(),
         inline: false,
         parameter: Some(param),
+        local_file: None,
     })
 }
 
@@ -1160,6 +1165,9 @@ pub(super) fn reference(
 ) -> Option<contracts_exec::scalar_projection::reference::Reference> {
     let name = spec.reference.as_str();
     if let Some(parameter) = &spec.parameter {
+        if spec.function_local || spec.guard.is_some() {
+            return None;
+        }
         return parameter_reference(name, parameter, t, path, roots);
     }
     let Definition {
@@ -1177,7 +1185,7 @@ pub(super) fn reference(
     };
     let referent = ret.strip_prefix(cv)?;
     if t.status != contracts_schema::AnnotationStatus::Ready
-        || !crate::members::reference_contract(t, name, suffix)
+        || !crate::members::reference_contract(t, name, suffix, spec.guard.as_deref())
         || referent.is_empty()
         || referent.contains(['*', '&', '[', ']', '(', ')'])
         || referent.starts_with("const ")
@@ -1197,7 +1205,15 @@ pub(super) fn reference(
     let field_id = field["id"].as_str().filter(|s| !s.is_empty())?;
     let spelling = field["type"]["qualType"].as_str()?;
     let field_ty = ty(field)?;
-    let symbol = method_symbol(t, definition)?;
+    let (receiver, symbol, local_file) = if spec.function_local {
+        if !inline || !t.bind.qualifiers.is_const {
+            return None;
+        }
+        let (record, symbol) = local_method(&t.qualified_name, true)?;
+        (record, symbol, Some(path.file_name()?.to_str()?.to_owned()))
+    } else {
+        (receiver, method_symbol(t, definition)?, None)
+    };
     let member = only(only(read_body(definition)?, "ReturnStmt")?, "MemberExpr")?;
     let this = only(member, "CXXThisExpr")?;
     // A nested record name may be unqualified in the AST. Its fully
@@ -1228,6 +1244,7 @@ pub(super) fn reference(
         name: name.to_owned(),
         referent: referent.to_owned(),
         parameter: None,
+        local_file,
         spelling: spelling.to_owned(),
         inline,
     })

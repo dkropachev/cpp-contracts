@@ -1,6 +1,6 @@
 //! A reference return forms an address. A load from the same displacement
 //! returns a value and cannot establish the identity of the subobject.
-use super::{bad, check_leaf, record_layout, target, Record, Result};
+use super::{bad, check_bound_leaf, record_layout, target, Record, Result};
 use crate::linked::Body;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +15,8 @@ pub struct Reference {
     pub referent: String,
     pub spelling: String,
     pub inline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<super::arguments::Parameter>,
 }
@@ -87,7 +89,7 @@ fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
         };
         (bytes, bytes, spelling.to_owned())
     } else {
-        let ty = if f.parameter.is_some() && ty.contains('<') {
+        let ty = if (f.parameter.is_some() || f.local_file.is_some()) && ty.contains('<') {
             layout_type(layout, ty)?
         } else {
             ty
@@ -121,7 +123,18 @@ fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
 }
 
 fn llvm(f: &Reference, rec: &Record, addr: &Address, ir: &str) -> Result<()> {
-    let (linkage, effects, captures, suffix, end) = if f.inline {
+    let (linkage, effects, captures, suffix, end) = if f.local_file.is_some() {
+        if !f.inline || f.parameter.is_some() || addr.offset == 0 {
+            return Err(bad());
+        }
+        (
+            "internal",
+            "readnone ",
+            "captures(ret: address, provenance) ",
+            " unnamed_addr",
+            " align 2 {",
+        )
+    } else if f.inline {
         (
             "linkonce_odr hidden",
             "",
@@ -189,7 +202,15 @@ pub fn check(f: &Reference, layout: &str, ir: &str, object: &Path, image: &Path)
     let (record, address) = location(f, layout)?;
     llvm(f, &record, &address, ir)?;
     let body = address.body(&f.symbol)?;
-    let mut report = check_leaf(json!(f), record, body, layout, ir, object, image)?;
+    let mut report = check_bound_leaf(
+        json!(f),
+        record,
+        (body, f.local_file.as_deref()),
+        layout,
+        ir,
+        object,
+        image,
+    )?;
     report["address"] = json!(address);
     Ok(report)
 }
@@ -236,6 +257,7 @@ mod tests {
             spelling: "data".into(),
             inline: true,
             parameter: None,
+            local_file: None,
         };
         let (record, mut addr) = location(&f, LAYOUT).unwrap();
         llvm(&f, &record, &addr, IR).unwrap();

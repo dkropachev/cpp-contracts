@@ -10,6 +10,10 @@ use serde_json::{json, Value};
 pub(super) struct Spec {
     pub target_id: String,
     pub reference: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub function_local: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,9 +36,26 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
     let body = json!(a.body(&f.symbol)?);
     let name = binding["name"].as_str().ok_or("missing function name")?;
     let owner_matches = match (&spec.parameter, &f.parameter) {
+        (None, None) if spec.function_local => {
+            f.inline
+                && super::source::local_method(name, true)
+                    .is_some_and(|(record, symbol)| record == f.receiver && symbol == f.symbol)
+                && binding["source"] == binding["translation_unit"]
+                && f.local_file.as_deref().is_some_and(|file| {
+                    binding["source"]
+                        .as_str()
+                        .and_then(|s| std::path::Path::new(s).file_name())
+                        .is_some_and(|base| base == file)
+                        && locations
+                            .first()
+                            .is_some_and(|loc| loc["local_file"] == file)
+                })
+        }
+        _ if spec.function_local || f.local_file.is_some() => false,
         (None, None) => name.rsplit_once("::").map(|(r, _)| r) == Some(f.receiver.as_str()),
         (Some(parameter), Some(arg)) => {
-            !f.inline
+            spec.guard.is_none()
+                && !f.inline
                 && parameter == &arg.name
                 && super::arguments::ident(parameter)
                 && arg.ty.strip_prefix("const ").unwrap_or(&arg.ty) == format!("{} &", f.receiver)
