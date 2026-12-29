@@ -70,6 +70,9 @@ pub struct SeastarFullVerificationReport {
     pub lint_files_checked: usize,
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
+    pub scoped_snapshot_sha256: String,
+    pub restored_scoped_targets: usize,
+    pub scoped_preparation_ms: u64,
     pub scoped_obligations: contracts_incremental::obligations::Statistics,
     pub subsystem_coverage: crate::CoverageBySubsystem,
     pub core_suite_report: SuiteRunReport,
@@ -103,6 +106,7 @@ pub struct SeastarVerifyOptions {
     pub cmake_build_dir: Option<PathBuf>,
     pub source_revision: Option<String>,
     pub allow_dirty: bool,
+    pub reuse_scoped_sha256: Option<String>,
 }
 
 /// Classify a Seastar C++ source path into its primary `VerificationDomain`.
@@ -444,44 +448,21 @@ pub fn run_seastar_full_verification(
     let root = seastar_root
         .canonicalize()
         .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
-    let mut deleted_overload_checks = BTreeMap::new();
-    let mut gate_method_reports = BTreeMap::new();
-    for &profile in SEASTAR_DECLARED_PROFILES {
-        let report = crate::gate::verify_gate_methods(seastar_root, profile)?;
-        let check = crate::deleted::verify(&root, profile)?;
-        deleted_overload_checks.insert(profile.to_owned(), check);
-        gate_method_reports.insert(profile.to_owned(), report);
-    }
-    let mut entries = Vec::new();
-    for &profile in SEASTAR_DECLARED_PROFILES {
-        entries.extend(crate::obligations::checked(
-            profile,
-            &gate_method_reports[profile],
-            &deleted_overload_checks[profile],
-        )?);
-    }
-    let mut deleted_declaration_reports = BTreeMap::new();
-    for &profile in SEASTAR_DECLARED_PROFILES {
-        deleted_declaration_reports.insert(
-            profile.to_owned(),
-            crate::deleted::verify_batch(&root, &sidecars, profile, &mut entries)?,
-        );
-    }
-    let mut member_reports = BTreeMap::new();
-    for &profile in SEASTAR_DECLARED_PROFILES {
-        member_reports.insert(
-            profile.to_owned(),
-            crate::members::verify(&root, &sidecars, profile, &mut entries)?,
-        );
-    }
-    let mut decision_reports = BTreeMap::new();
-    if root.join("contracts/decisions.json").try_exists().map_err(|e| SeastarError::FullVerify(e.to_string()))? {
-        for &profile in SEASTAR_DECLARED_PROFILES {
-            let report = crate::decisions::register(&root, profile, &mut entries)?;
-            decision_reports.insert(profile.to_string(), report);
-        }
-    }
-    let catalog = contracts_incremental::obligations::Catalog::new(entries)?;
+    let snapshot_path = opts.work_dir.join("scoped-evidence.json");
+    let context = || crate::scoped::context(
+        &root, &sidecars, &profiles_map, runner, &boundary_path, &toolchain.lock_sha256,
+    );
+    let started = std::time::Instant::now();
+    let before = context()?;
+    let scoped = if let Some(pin) = &opts.reuse_scoped_sha256 {
+        contracts_incremental::snapshot::restore(
+            &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root),
+        )?
+    } else {
+        crate::scoped::Scoped::extract(&root, &sidecars)?
+    };
+    let scoped_preparation_ms = started.elapsed().as_millis() as u64;
+    let catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
          inputs: &contracts_incremental::CacheKeyInputs| catalog.check(closure, inputs);
@@ -501,21 +482,7 @@ pub fn run_seastar_full_verification(
         let warm_res = contracts_incremental::run_incremental_pass_parallel_with_preflight(
             &warm_cfg,
             opts.max_workers,
-            || {
-                for &profile in SEASTAR_DECLARED_PROFILES {
-                    crate::probes::replay(
-                        &root,
-                        profile,
-                        &gate_method_reports[profile],
-                        &member_reports[profile],
-                        &deleted_overload_checks[profile],
-                        &deleted_declaration_reports[profile],
-                        decision_reports.get(profile),
-                    )
-                    .map_err(|e| contracts_incremental::IncrementalError::Integrity(e.to_string()))?;
-                }
-                Ok(())
-            },
+            || scoped.replay(&root),
             check_target,
         )?;
         (
@@ -553,6 +520,9 @@ pub fn run_seastar_full_verification(
             stats,
         )
     };
+    if before != context()? {
+        return Err(SeastarError::FullVerify("scoped inputs changed during replay".into()));
+    }
     drop(sidecars);
     if !equivalence.equivalent {
         return Err(SeastarError::FullVerify(format!(
@@ -581,6 +551,10 @@ pub fn run_seastar_full_verification(
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
 
+    let scoped_snapshot_sha256 = match &opts.reuse_scoped_sha256 {
+        Some(pin) => pin.clone(),
+        None => contracts_incremental::snapshot::save(&snapshot_path, &before, &scoped)?,
+    };
     let progress = gate_report.progress.clone();
     let overall_verdict = gate_report.overall_verdict;
     let unconditional_proved = gate_report.unconditional_proved;
@@ -594,15 +568,22 @@ pub fn run_seastar_full_verification(
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,
+        scoped_snapshot_sha256,
+        restored_scoped_targets: if opts.reuse_scoped_sha256.is_some() {
+            scoped.entries.len()
+        } else {
+            0
+        },
+        scoped_preparation_ms,
         scoped_obligations,
         subsystem_coverage,
         core_suite_report,
         domain_controls: verified_domains,
-        gate_method_reports,
-        member_reports,
-        decision_reports,
-        deleted_overload_checks,
-        deleted_declaration_reports,
+        gate_method_reports: scoped.gate_method_reports,
+        member_reports: scoped.member_reports,
+        decision_reports: scoped.decision_reports,
+        deleted_overload_checks: scoped.deleted_overload_checks,
+        deleted_declaration_reports: scoped.deleted_declaration_reports,
         clean_bundle_dir,
         incremental_bundle_dir,
         clean_cache_misses,
