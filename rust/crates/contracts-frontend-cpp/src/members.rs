@@ -15,6 +15,7 @@ pub enum Predicate {
     NonNull(String),
     Zero(String),
     NonZero(String),
+    GtZero(String),
     Not(Box<Predicate>),
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
@@ -374,10 +375,29 @@ fn predicate(n: &Value) -> Option<Predicate> {
             let [a, b] = children(n) else {
                 return None;
             };
-            let (a, b) = (Box::new(predicate(a)?), Box::new(predicate(b)?));
             match n["opcode"].as_str()? {
-                "&&" => Some(Predicate::And(a, b)),
-                "||" => Some(Predicate::Or(a, b)),
+                "&&" => Some(Predicate::And(
+                    Box::new(predicate(a)?),
+                    Box::new(predicate(b)?),
+                )),
+                "||" => Some(Predicate::Or(
+                    Box::new(predicate(a)?),
+                    Box::new(predicate(b)?),
+                )),
+                "==" | "!=" | ">" | "<" => match compare_zero(n)? {
+                    Read::CompareZero { field, op } => match op.as_str() {
+                        "==" => Some(Predicate::Zero(field)),
+                        "!=" => Some(Predicate::NonZero(field)),
+                        ">" => Some(Predicate::GtZero(field)),
+                        _ => None,
+                    },
+                    Read::CompareNullPtr { field, is_not_null } => Some(if is_not_null {
+                        Predicate::NonNull(field)
+                    } else {
+                        Predicate::Null(field)
+                    }),
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -615,9 +635,12 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
         value
     };
     // Uninstantiated template constructors wrap dependent pointer initializers
-    // like `: cb(b)` in a `ParenListExpr` around the bare `DeclRefExpr`.
+    // like `: cb(b)` or `: _buffer(nullptr)` in a `ParenListExpr`.
     if value["kind"] == "ParenListExpr" && expected_ty.ends_with(" *") && value_type(expected_ty) {
         let inner = strip_noop(one(value)?);
+        if is_nullptr_literal(inner) {
+            return Some(Initial::Zero);
+        }
         if inner["kind"] == "DeclRefExpr" && ty(inner) == Some(expected_ty) {
             let id = inner["referencedDecl"]["id"].as_str()?;
             return Some(Initial::Parameter(
@@ -641,6 +664,14 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
             {
                 return Some(Initial::Zero);
             }
+            // Uninstantiated template setters like `_container = container;`
+            // omit the `LValueToRValue` cast on a dependent pointer parameter.
+            "DeclRefExpr" if expected_ty.ends_with(" *") && ty(inner) == Some(expected_ty) => {
+                let id = inner["referencedDecl"]["id"].as_str()?;
+                return Some(Initial::Parameter(
+                    param_ids.iter().position(|x| *x == Some(id))?,
+                ));
+            }
             _ if integer_literal(inner).is_some() && expected_ty != "bool" => {
                 let v = integer_literal(inner)?;
                 return Some(if v == 0 {
@@ -650,6 +681,28 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
                 });
             }
             _ => {}
+        }
+    }
+    if enum_like_type(expected_ty)
+        && inner["kind"] == "CXXConstructExpr"
+        && inner["constructionKind"] == "complete"
+    {
+        let ctor = inner["ctorType"]["qualType"].as_str()?;
+        let (param, suffix) = ctor.strip_prefix("void (const ")?.split_once(" &)")?;
+        if same_qualified_name(param, expected_ty)
+            && matches!(suffix, " noexcept" | " noexcept(true)")
+        {
+            let arg = strip_noop(one(inner)?);
+            if arg["kind"] == "DeclRefExpr"
+                && ty(arg).is_some_and(|t| {
+                    !t.contains("volatile") && same_qualified_name(strip_top_const(t), expected_ty)
+                })
+            {
+                let id = arg["referencedDecl"]["id"].as_str()?;
+                return Some(Initial::Parameter(
+                    param_ids.iter().position(|x| *x == Some(id))?,
+                ));
+            }
         }
     }
     let reference = load_with(value, assignable_type)?;
@@ -692,13 +745,16 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
                     if !seen_fields.insert(fname.clone()) {
                         return None;
                     }
-                    let f_ty = ty(f)?;
-                    if assignable_type(f_ty) {
-                        if let Some(initial) =
-                            one(n).and_then(|value| parse_initial(value, f_ty, &ids))
-                        {
-                            fields.insert(fname, initial);
-                            continue;
+                    let raw_f_ty = ty(f)?;
+                    if !raw_f_ty.contains("volatile") {
+                        let f_ty = strip_top_const(raw_f_ty);
+                        if assignable_type(f_ty) {
+                            if let Some(initial) =
+                                one(n).and_then(|value| parse_initial(value, f_ty, &ids))
+                            {
+                                fields.insert(fname, initial);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1932,6 +1988,93 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
     }
 }
 
+fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
+    if let Some(f) = loc["file"].as_str() {
+        cur_file.clear();
+        cur_file.push_str(f);
+    }
+    if let Some(l) = loc["line"].as_u64() {
+        *cur_line = Some(l);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_decl(
+    n: &Value,
+    root: &Path,
+    in_specialization: bool,
+    cur_file: &mut String,
+    cur_line: &mut Option<u64>,
+    wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
+    found: &mut BTreeMap<String, Member>,
+    seen: &mut BTreeSet<String>,
+    poisoned: &mut BTreeSet<String>,
+) {
+    let loc = &n["loc"];
+    update_loc(loc, cur_file, cur_line);
+    if n["isImplicit"] != true
+        && matches!(
+            n["kind"].as_str(),
+            Some(
+                "CXXMethodDecl"
+                    | "CXXConversionDecl"
+                    | "CXXConstructorDecl"
+                    | "CXXDestructorDecl"
+                    | "FunctionDecl"
+            )
+        )
+    {
+        let path = Path::new(cur_file.as_str());
+        if path.starts_with(root) {
+            if let (Some(line), Some(col), Some(offset)) = (
+                loc["line"].as_u64().or(*cur_line),
+                loc["col"].as_u64(),
+                loc["offset"].as_u64(),
+            ) {
+                if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
+                    let id = &block.bind.id;
+                    if !poisoned.contains(id) {
+                        let has_body = children(n).iter().any(|c| c["kind"] == "CompoundStmt");
+                        if !(in_specialization
+                            && !block.bind.template_context.is_empty()
+                            && !has_body)
+                        {
+                            let lowered = lower(block, n);
+                            if seen.insert(id.clone()) {
+                                match lowered {
+                                    Some(member) => {
+                                        found.insert(id.clone(), member);
+                                    }
+                                    None => {
+                                        poisoned.insert(id.clone());
+                                    }
+                                }
+                            } else if block.bind.template_context.is_empty()
+                                || lowered.as_ref() != found.get(id)
+                            {
+                                poisoned.insert(id.clone());
+                                found.remove(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    update_loc(&n["range"]["begin"], cur_file, cur_line);
+    update_loc(&n["range"]["end"], cur_file, cur_line);
+    let child_spec = in_specialization
+        || matches!(
+            n["kind"].as_str(),
+            Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
+        );
+    for child in children(n) {
+        walk_decl(
+            child, root, child_spec, cur_file, cur_line, wanted, found, seen, poisoned,
+        );
+    }
+}
+
 fn inspect_chunk(
     root: &Path,
     part: &str,
@@ -1957,70 +2100,22 @@ fn inspect_chunk(
     let Some(file) = decl["loc"]["file"].as_str() else {
         return Ok(());
     };
-    let path = Path::new(file);
-    if !path.starts_with(root) {
+    if !Path::new(file).starts_with(root) {
         return Ok(());
     }
-    let mut stack = vec![(&decl, false)];
-    while let Some((n, in_specialization)) = stack.pop() {
-        let loc = &n["loc"];
-        if loc["file"].as_str().is_some_and(|f| f != file) {
-            continue;
-        }
-        if matches!(
-            n["kind"].as_str(),
-            Some(
-                "CXXMethodDecl"
-                    | "CXXConversionDecl"
-                    | "CXXConstructorDecl"
-                    | "CXXDestructorDecl"
-                    | "FunctionDecl"
-            )
-        ) {
-            if let (Some(line), Some(col), Some(offset)) = (
-                loc["line"].as_u64(),
-                loc["col"].as_u64(),
-                loc["offset"].as_u64(),
-            ) {
-                if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
-                    let id = &block.bind.id;
-                    if poisoned.contains(id) {
-                        continue;
-                    }
-                    let has_body = children(n).iter().any(|c| c["kind"] == "CompoundStmt");
-                    if in_specialization && !block.bind.template_context.is_empty() && !has_body {
-                        continue;
-                    }
-                    let lowered = lower(block, n);
-                    if seen.insert(id.clone()) {
-                        match lowered {
-                            Some(member) => {
-                                found.insert(id.clone(), member);
-                            }
-                            None => {
-                                poisoned.insert(id.clone());
-                            }
-                        }
-                    } else if block.bind.template_context.is_empty()
-                        || lowered.as_ref() != found.get(id)
-                    {
-                        poisoned.insert(id.clone());
-                        found.remove(id);
-                    }
-                }
-            }
-        } else {
-            let child_spec = in_specialization
-                || matches!(
-                    n["kind"].as_str(),
-                    Some(
-                        "ClassTemplateSpecializationDecl"
-                            | "ClassTemplatePartialSpecializationDecl"
-                    )
-                );
-            stack.extend(children(n).iter().map(|c| (c, child_spec)));
-        }
-    }
+    let mut cur_file = file.to_owned();
+    let mut cur_line = decl["loc"]["line"].as_u64();
+    walk_decl(
+        &decl,
+        root,
+        false,
+        &mut cur_file,
+        &mut cur_line,
+        wanted,
+        found,
+        seen,
+        poisoned,
+    );
     Ok(())
 }
 
@@ -3858,6 +3953,188 @@ bool c1(int x) noexcept;
                 .target_blocks[0];
                 assert_eq!(lower(blk, fns[0]), expected, "{fname}");
             }
+
+            // End-to-end extract_from_reader on real Clang 22 AST covering:
+            // - same-line lambda inside a function body (nested descent + inherited line)
+            // - const-field constructor
+            // - ParenListExpr(nullptr) template constructor
+            // - noexcept copy-initialization of enum-like struct in constructor
+            // - dependent pointer setter `_container = container;`
+            // - compound `(_weight > 0) && (_size > 0)` predicate
+            let e2e_file = dir.path().join("e2e_features.hh");
+            let e2e_src = r#"#include <cstddef>
+namespace demo {
+struct tag { unsigned _id; };
+struct ticket {
+    unsigned _weight;
+    unsigned _size;
+    bool is_non_zero() const noexcept { return (_weight > 0) && (_size > 0); }
+};
+struct cfg {
+    const unsigned _max_queues;
+    explicit cfg(unsigned max_queues) noexcept : _max_queues(max_queues) {}
+};
+struct task {
+    tag _sg;
+    explicit task(tag sg) noexcept : _sg(sg) {}
+};
+template<class T> struct buf {
+    T *_buffer;
+    size_t _size;
+    buf() noexcept : _buffer(nullptr), _size(0) {}
+};
+template<class S> struct svc {
+    S *_container = nullptr;
+    void set_container(S *container) noexcept { _container = container; }
+};
+template<class F> bool apply(F f) { return f(0); }
+inline bool check_zero() { return apply([](unsigned char b) { return b == 0; }); }
+}
+"#;
+            std::fs::write(&e2e_file, e2e_src).unwrap();
+            let e2e_out = std::process::Command::new("clang++")
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=demo::",
+                ])
+                .arg(&e2e_file)
+                .output()
+                .unwrap();
+            assert!(e2e_out.status.success());
+            let e2e_json = String::from_utf8(e2e_out.stdout).unwrap();
+            let loc_of = |needle: &str| -> (usize, u64, u64) {
+                let off = e2e_src.find(needle).unwrap();
+                let prefix = &e2e_src[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line, col as u64, off as u64)
+            };
+            let (l1, c1, o1) = loc_of("is_non_zero");
+            let (l2, c2, o2) = loc_of("cfg(unsigned");
+            let (l3, c3, o3) = loc_of("task(tag");
+            let (l4, c4, o4) = loc_of("buf() noexcept");
+            let (l5, c5, o5) = loc_of("set_container");
+            let (l6, c6, o6) = loc_of("[](unsigned char");
+            let e2e_sidecar = format!(
+                r#"
+//@ target demo::ticket::is_non_zero() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:e2e_nz","owner":{{"column":{c1},"file":"e2e_features.hh","line":{l1},"offset":{o1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._weight > 0 && self._size > 0)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self) noexcept;
+
+//@ target demo::cfg::cfg(unsigned int) noexcept
+//@ bind {{"canonical_signature":"void (unsigned int) noexcept","id":"clang:e2e_cfg","owner":{{"column":{c2},"file":"e2e_features.hh","line":{l2},"offset":{o2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._max_queues == max_queues
+//@ throws false
+//@ modifies self
+void c2(void* self, unsigned int max_queues) noexcept;
+
+//@ target demo::task::task(demo::tag) noexcept
+//@ bind {{"canonical_signature":"void (demo::tag) noexcept","id":"clang:e2e_task","owner":{{"column":{c3},"file":"e2e_features.hh","line":{l3},"offset":{o3}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._sg == sg
+//@ throws false
+//@ modifies self
+void c3(void* self, int sg) noexcept;
+
+//@ target demo::buf::buf<T>() noexcept
+//@ bind {{"canonical_signature":"void () noexcept","id":"clang:e2e_buf","owner":{{"column":{c4},"file":"e2e_features.hh","line":{l4},"offset":{o4}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[{{"constraints":[],"display_name":"buf<T>","kind":"ClassTemplate","name":"buf","usr":"c:@N@demo@ST>1#T@buf"}}],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._buffer == 0 && self._size == 0
+//@ throws false
+//@ modifies self
+void c4(void* self) noexcept;
+
+//@ target demo::svc::set_container(type-parameter-0-0 *) noexcept
+//@ bind {{"canonical_signature":"void (type-parameter-0-0 *) noexcept","id":"clang:e2e_svc","owner":{{"column":{c5},"file":"e2e_features.hh","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[{{"constraints":[],"display_name":"svc<S>","kind":"ClassTemplate","name":"svc","usr":"c:@N@demo@ST>1#T@svc"}}],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._container == container
+//@ throws false
+//@ modifies self
+void c5(void* self, void* container) noexcept;
+
+//@ target demo::check_zero::(lambda at e2e_features.hh:{l6}:{c6})::operator()(unsigned char) const
+//@ bind {{"canonical_signature":"bool (unsigned char) const","id":"clang:e2e_lam","owner":{{"column":{c6},"file":"e2e_features.hh","line":{l6},"offset":{o6}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (b == 0)
+//@ throws false
+//@ modifies nothing
+bool c6(const void* self, unsigned char b);
+"#
+            );
+            let e2e_parsed = contracts_sidecar::parse_sidecar_str(
+                "e2e_features.hh.contracts.hpp",
+                &e2e_sidecar,
+                Some("e2e_features.hh"),
+            )
+            .unwrap();
+            let refs: Vec<_> = e2e_parsed.target_blocks.iter().collect();
+            let extracted =
+                extract_from_reader(dir.path(), std::io::Cursor::new(e2e_json.as_bytes()), &refs)
+                    .unwrap();
+            assert_eq!(
+                extracted.get("clang:e2e_nz"),
+                Some(&Member::Getter(Read::Predicate(Predicate::And(
+                    Box::new(Predicate::GtZero("_weight".into())),
+                    Box::new(Predicate::GtZero("_size".into())),
+                ))))
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_cfg"),
+                Some(&Member::Constructor {
+                    parameters: vec!["max_queues".into()],
+                    fields: BTreeMap::from([("_max_queues".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_task"),
+                Some(&Member::Constructor {
+                    parameters: vec!["sg".into()],
+                    fields: BTreeMap::from([("_sg".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_buf"),
+                Some(&Member::Constructor {
+                    parameters: vec![],
+                    fields: BTreeMap::from([
+                        ("_buffer".into(), Initial::Zero),
+                        ("_size".into(), Initial::Zero),
+                    ]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_svc"),
+                Some(&Member::Setter {
+                    parameters: vec!["container".into()],
+                    assignments: BTreeMap::from([("_container".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                extracted.get("clang:e2e_lam"),
+                Some(&Member::Getter(Read::ParamCompareConst {
+                    name: "b".into(),
+                    index: 0,
+                    value: 0,
+                    op: "==".into(),
+                }))
+            );
         }
 
         let ptr_member = json!({

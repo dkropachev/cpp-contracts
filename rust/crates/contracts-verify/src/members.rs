@@ -247,6 +247,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
                     match words.as_slice() {
                         [x] => field(x),
                         [x, "==" | "!=", "0" | "nullptr"] => field_path(x),
+                        [x, ">", "0"] => field_path(x),
                         _ => false,
                     }
                 });
@@ -312,6 +313,14 @@ fn boolean(p: &Predicate, fields: &mut Vec<String>) -> (String, String, String) 
             let slot = field_slot(f, fields);
             (
                 format!("self.{f} != 0"),
+                format!("nonzero (cell (literal {slot}))"),
+                format!("bit (truth (m {slot}))"),
+            )
+        }
+        Predicate::GtZero(f) => {
+            let slot = field_slot(f, fields);
+            (
+                format!("self.{f} > 0"),
                 format!("nonzero (cell (literal {slot}))"),
                 format!("bit (truth (m {slot}))"),
             )
@@ -1245,6 +1254,14 @@ bool c_sm(void* self) noexcept;
     let zero_and_res = equation(&zero_and, "result == (self._a == 0 && self._b == 0)").unwrap();
     assert!(equation(&zero_and, "result == (self._a != 0 && self._b == 0)").is_none());
 
+    let gt_zero_and = Member::Getter(Read::Predicate(Predicate::And(
+        Box::new(Predicate::GtZero("_weight".into())),
+        Box::new(Predicate::GtZero("_size".into())),
+    )));
+    let gt_zero_and_res =
+        equation(&gt_zero_and, "result == (self._weight > 0 && self._size > 0)").unwrap();
+    assert!(equation(&gt_zero_and, "result == (self._weight == 0 && self._size > 0)").is_none());
+
     let upd_add = Member::UpdateFields {
         parameters: vec!["data".into(), "size".into()],
         updates: vec![contracts_frontend_cpp::members::FieldUpdate {
@@ -1356,6 +1373,7 @@ bool c_sm(void* self) noexcept;
             &pcc_lt_res,
             &null_or_res,
             &zero_and_res,
+            &gt_zero_and_res,
             &upd_add_res,
             &upd_dec_res,
             &upd_multi_res,
@@ -1376,6 +1394,6 @@ bool c_sm(void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 16);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 17);
     }
 }
