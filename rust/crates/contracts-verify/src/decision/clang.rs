@@ -360,10 +360,8 @@ fn is_standard_layout_variant_record(rec: &Value) -> bool {
                 }
                 seen_field = true;
             }
-            Some("AccessSpecDecl") => {
-                if seen_field {
-                    access_changed_after_field = true;
-                }
+            Some("AccessSpecDecl") if seen_field => {
+                access_changed_after_field = true;
             }
             _ => {}
         }
