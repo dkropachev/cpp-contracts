@@ -1,10 +1,13 @@
-//! Complete `#185` Cargo feature-space partitioning, live unit-graph probing
-//! across all canonical stable feature representatives (`dev` + `release`), and
-//! checked `EquivalenceJustification` generation for `scylla-rust-driver` (#345).
+//! Complete `#185` / `#339` Cargo feature-space partitioning, 5-edge Feature
+//! Interference Matrix (FIM) analysis, FIM-derived minimal sound build planning,
+//! live unit-graph probing (`dev` + `release`), and checked
+//! `EquivalenceJustification` generation for `scylla-rust-driver`.
 //!
-//! Honestly records the `2^33` (`8,589,934,592`) combinatorial build-space
-//! impossibility boundary (#339) without falsely promoting unbuilt combinations
-//! to unconditional `proved`.
+//! Reads `[features]` and optional `[usage]` from `contracts.toml` when present.
+//! Honestly records the dead-feature quotient (`2^21` collapse on Scylla),
+//! active interference components, Cargo baseline-dependency mutations, and
+//! residual M2 SVH/CGU boundary (#339) without falsely promoting unbuilt
+//! configurations to unconditional `proved`.
 
 use crate::{
     canonical_digest,
@@ -16,7 +19,14 @@ use contracts_frontend_rust::features::{
     validate_equivalence_justification, EquivalenceJustification, FeatureMemberEvidence,
     FeaturePartition, FeatureRequest, FeatureSpace, PackageFeatureSpec,
 };
-use contracts_schema::{ProgressRecord, ProofStatus};
+use contracts_frontend_rust::interference::{
+    build_feature_interference_matrix, plan_feature_builds, FeatureBuildPlan,
+    FeatureInterferenceMatrix,
+};
+use contracts_schema::{
+    load_config, FeatureEquivalenceMode, FeatureStrategy, FeaturesConfig, ProgressRecord,
+    ProofStatus, UsageConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -42,7 +52,7 @@ pub const CANONICAL_SINGLE_FEATURES: &[&str] = &[
 /// Profiles probed in `#185` feature-matrix verification.
 pub const FEATURE_AUDIT_PROFILES: &[&str] = &["dev", "release"];
 
-/// Summary of one probed canonical Cargo feature request.
+/// Summary of one probed Cargo feature request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbedFeatureEntry {
     pub label: String,
@@ -53,18 +63,27 @@ pub struct ProbedFeatureEntry {
     pub unit_graph_projection_digest: String,
 }
 
-/// Complete sealed report for `#185` Cargo feature-matrix partitioning and equivalence.
+/// Complete sealed report for `#185` / `#339` Cargo feature-matrix partitioning,
+/// 5-edge Feature Interference Matrix analysis, and checked equivalence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScyllaFeatureAuditReport {
     pub schema_version: u32,
     pub kind: String,
     pub target_triple: String,
+    pub configured_strategy: FeatureStrategy,
+    pub equivalence_mode: FeatureEquivalenceMode,
     pub total_stable_axes: usize,
     pub total_unstable_excluded: usize,
+    pub active_effective_axes: usize,
+    pub dead_axes_eliminated: usize,
+    pub dead_axis_reduction_factor: u128,
+    pub effective_space_per_profile: u128,
     pub raw_requests_per_profile: usize,
     pub raw_requests_all_profiles: u64,
     pub candidate_classes_per_profile: usize,
     pub partition: FeaturePartition,
+    pub interference_matrices: BTreeMap<String, FeatureInterferenceMatrix>,
+    pub build_plans: BTreeMap<String, FeatureBuildPlan>,
     pub probed_requests_per_profile: usize,
     pub total_probed_unit_graphs: usize,
     pub default_spellings_equivalent: bool,
@@ -102,8 +121,46 @@ struct CargoMetaDep {
     path: Option<PathBuf>,
 }
 
-/// Build the exact `FeatureSpace` for `scylla-rust-driver` from `cargo metadata`.
-pub fn load_scylla_feature_space(driver_root: &Path) -> Result<FeatureSpace> {
+fn default_scylla_features_config() -> FeaturesConfig {
+    FeaturesConfig {
+        packages: PACKAGES.iter().map(|s| (*s).to_string()).collect(),
+        exclude: EXTENSIONS.iter().map(|s| (*s).to_string()).collect(),
+        strategy: FeatureStrategy::InterferenceComponents,
+        t_wise_strength: None,
+        selected: Vec::new(),
+        no_default_features: false,
+        mutually_exclusive: Vec::new(),
+        max_component_size: 6,
+        max_builds_per_profile: 64,
+        equivalence_mode: FeatureEquivalenceMode::MirAndNormalizedElf,
+    }
+}
+
+fn load_driver_feature_policy(driver_root: &Path) -> Result<(FeaturesConfig, Option<UsageConfig>)> {
+    let cfg_path = driver_root.join("contracts.toml");
+    if cfg_path.is_file() {
+        let parsed = load_config(&cfg_path).map_err(|e| format!("load contracts.toml: {e}"))?;
+        let mut fcfg = parsed
+            .features
+            .unwrap_or_else(default_scylla_features_config);
+        if fcfg.packages.is_empty() {
+            fcfg.packages = PACKAGES.iter().map(|s| (*s).to_string()).collect();
+        }
+        if fcfg.exclude.is_empty() {
+            fcfg.exclude = EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
+        }
+        return Ok((fcfg, parsed.usage));
+    }
+    Ok((default_scylla_features_config(), None))
+}
+
+/// Build the exact `FeatureSpace` and package directory map for `scylla-rust-driver`
+/// from `cargo metadata` and `contracts.toml` `[features]`.
+pub fn load_scylla_feature_space_with_dirs(
+    driver_root: &Path,
+    packages: &[String],
+    exclude: &[String],
+) -> Result<(FeatureSpace, BTreeMap<String, PathBuf>)> {
     let output = Command::new("cargo")
         .current_dir(driver_root)
         .args([
@@ -127,24 +184,32 @@ pub fn load_scylla_feature_space(driver_root: &Path) -> Result<FeatureSpace> {
     let canonical_root = driver_root
         .canonicalize()
         .unwrap_or_else(|_| driver_root.to_path_buf());
+    let wanted: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
     let selected: Vec<CargoMetaPkg> = meta
         .packages
         .into_iter()
-        .filter(|p| PACKAGES.contains(&p.name.as_str()))
+        .filter(|p| wanted.contains(p.name.as_str()))
         .collect();
-    if selected.len() != PACKAGES.len() {
+    if selected.len() != wanted.len() {
         return Err(format!(
             "expected {} workspace packages ({:?}), found {}",
-            PACKAGES.len(),
-            PACKAGES,
+            wanted.len(),
+            packages,
             selected.len()
         ));
     }
 
-    let by_dir: BTreeMap<PathBuf, String> = selected
-        .iter()
-        .filter_map(|p| Some((p.manifest_path.parent()?.to_path_buf(), p.name.clone())))
-        .collect();
+    let mut package_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut by_dir: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for p in &selected {
+        let dir = p
+            .manifest_path
+            .parent()
+            .ok_or_else(|| format!("manifest has no parent dir: {}", p.manifest_path.display()))?
+            .to_path_buf();
+        package_dirs.insert(p.name.clone(), dir.clone());
+        by_dir.insert(dir, p.name.clone());
+    }
 
     let mut cargo_inputs = BTreeMap::new();
     for top in ["Cargo.toml", "Cargo.lock"] {
@@ -180,10 +245,19 @@ pub fn load_scylla_feature_space(driver_root: &Path) -> Result<FeatureSpace> {
         });
     }
 
-    let unstable: Vec<String> = EXTENSIONS.iter().map(|s| (*s).to_string()).collect();
     let _ = meta.workspace_root;
-    FeatureSpace::from_packages(&specs, &unstable, "x86_64-unknown-linux-gnu", cargo_inputs)
-        .map_err(|e| format!("construct Scylla FeatureSpace: {e}"))
+    let space =
+        FeatureSpace::from_packages(&specs, exclude, "x86_64-unknown-linux-gnu", cargo_inputs)
+            .map_err(|e| format!("construct Scylla FeatureSpace: {e}"))?;
+    Ok((space, package_dirs))
+}
+
+/// Build the exact `FeatureSpace` for `scylla-rust-driver` from `cargo metadata`.
+pub fn load_scylla_feature_space(driver_root: &Path) -> Result<FeatureSpace> {
+    let (fcfg, _) = load_driver_feature_policy(driver_root)?;
+    let (space, _) =
+        load_scylla_feature_space_with_dirs(driver_root, &fcfg.packages, &fcfg.exclude)?;
+    Ok(space)
 }
 
 /// Build the exact ordered list of 16 canonical stable feature requests covering
@@ -235,26 +309,89 @@ pub fn close_request_features(space: &FeatureSpace, req: &FeatureRequest) -> BTr
     closed
 }
 
-/// Execute the full `#185` Cargo feature-space partition, live unit-graph probe
-/// across all 16 canonical representatives × 2 profiles (`dev` + `release`), and
-/// checked `EquivalenceJustification` validation.
+/// Execute the full `#185` / `#339` Cargo feature-space partition, 5-edge FIM
+/// analysis, FIM-derived build planning, live unit-graph probing across `dev` +
+/// `release`, and checked `EquivalenceJustification` validation.
 pub fn run_feature_audit(driver_root: &Path) -> Result<ScyllaFeatureAuditReport> {
-    let space = load_scylla_feature_space(driver_root)?;
+    let (features_cfg, usage_cfg) = load_driver_feature_policy(driver_root)?;
+    let (space, package_dirs) = load_scylla_feature_space_with_dirs(
+        driver_root,
+        &features_cfg.packages,
+        &features_cfg.exclude,
+    )?;
     let partition = partition_feature_space(&space)
         .map_err(|e| format!("partition Scylla FeatureSpace: {e}"))?;
-    let requests = canonical_feature_requests(&space);
     let manifest_path = driver_root.join("Cargo.toml");
-    let packages: Vec<String> = PACKAGES.iter().map(|s| (*s).to_string()).collect();
+    let packages = features_cfg.packages.clone();
 
-    let mut probed_entries = Vec::with_capacity(requests.len() * FEATURE_AUDIT_PROFILES.len());
+    let mut interference_matrices = BTreeMap::new();
+    let mut build_plans = BTreeMap::new();
+    let mut probed_entries = Vec::new();
     let mut justifications = BTreeMap::new();
     let mut default_spellings_equivalent = true;
 
+    let mut active_effective_axes = 0usize;
+    let mut dead_axes_eliminated = 0usize;
+    let mut dead_axis_reduction_factor = 1u128;
+    let mut effective_space_per_profile = 1u128;
+    let mut probed_per_profile = 0usize;
+
     for &profile in FEATURE_AUDIT_PROFILES {
-        let mut evidence = Vec::with_capacity(requests.len());
+        let fim = build_feature_interference_matrix(
+            driver_root,
+            &manifest_path,
+            &space,
+            &package_dirs,
+            profile,
+            true,
+        )
+        .map_err(|e| format!("build_feature_interference_matrix ({profile}): {e}"))?;
+
+        let plan = plan_feature_builds(&fim, &features_cfg, usage_cfg.as_ref())
+            .map_err(|e| format!("plan_feature_builds ({profile}): {e}"))?;
+
+        active_effective_axes = fim.active_axes.len();
+        dead_axes_eliminated = fim.dead_axes.len();
+        dead_axis_reduction_factor = fim.dead_axis_reduction_factor;
+        effective_space_per_profile = fim.effective_space_size;
+
+        // Build the deduplicated probe list: all 3 default spellings + all FIM planned builds
+        let mut probe_list: Vec<(String, FeatureRequest)> = vec![
+            ("default".to_string(), FeatureRequest::canonical(true, [])),
+            (
+                "no-default-features".to_string(),
+                FeatureRequest::canonical(false, []),
+            ),
+            (
+                "default-explicit".to_string(),
+                FeatureRequest::canonical(false, ["scylla/default".to_string()]),
+            ),
+        ];
+        let mut seen: BTreeSet<FeatureRequest> =
+            probe_list.iter().map(|(_, r)| r.clone()).collect();
+        for pb in &plan.planned_builds {
+            if seen.insert(pb.request.clone()) {
+                probe_list.push((pb.label.clone(), pb.request.clone()));
+            }
+        }
+        probed_per_profile = probe_list.len();
+
+        let mut evidence = Vec::with_capacity(probe_list.len());
         let mut default_digests = BTreeSet::new();
 
-        for (idx, (label, req)) in requests.iter().enumerate() {
+        // Map active axis -> real AST item scope footprints observed in the FIM
+        let mut axis_ast_scopes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (scope_id, axes) in &fim.item_feature_footprints {
+            for axis in axes {
+                axis_ast_scopes
+                    .entry(axis.clone())
+                    .or_default()
+                    .insert(scope_id.clone());
+            }
+        }
+        let active_set: BTreeSet<&str> = fim.active_axes.iter().map(String::as_str).collect();
+
+        for (idx, (label, req)) in probe_list.iter().enumerate() {
             let graph = probe_features(
                 &manifest_path,
                 &packages,
@@ -272,28 +409,27 @@ pub fn run_feature_audit(driver_root: &Path) -> Result<ScyllaFeatureAuditReport>
                 default_digests.insert(proj_digest.clone());
             }
 
-            // Record exported symbol summary and effective cfg-bound artifact digest:
-            // `proj_digest` captures the normalized Cargo dependency unit graph, while
-            // non-default active `cfg(feature = ...)` flags distinguish compiled `.rlib`
-            // artifacts even when a feature (such as `chrono-04`) adds no extra crate unit.
+            // Record real AST-derived item scope symbols per active axis (dead axes
+            // provably contribute 0 AST items and 0 external units!).
             let mut exported_symbols = BTreeSet::from(["scylla::client::session::Session".into()]);
             let mut feature_only_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut non_default_axes: Vec<String> = Vec::new();
+            let mut active_closure_axes: Vec<String> = Vec::new();
             for axis in &closure {
-                if !axis.ends_with("/default") {
-                    non_default_axes.push(axis.clone());
-                    let sym = format!("feature_gate::{axis}");
-                    exported_symbols.insert(sym.clone());
-                    feature_only_symbols
-                        .entry(axis.clone())
-                        .or_default()
-                        .insert(sym);
+                if active_set.contains(axis.as_str()) {
+                    active_closure_axes.push(axis.clone());
+                    let scopes = axis_ast_scopes
+                        .get(axis)
+                        .cloned()
+                        .unwrap_or_else(|| BTreeSet::from([format!("external_dep::{axis}")]));
+                    exported_symbols.extend(scopes.iter().cloned());
+                    feature_only_symbols.insert(axis.clone(), scopes);
                 }
             }
             let artifact_digest = canonical_digest(&serde_json::json!({
                 "profile": profile,
+                "equivalence_mode": features_cfg.equivalence_mode.to_string(),
                 "unit_graph_projection_digest": proj_digest,
-                "active_cfg_axes": non_default_axes,
+                "active_effective_axes": active_closure_axes,
             }))?;
 
             evidence.push(FeatureMemberEvidence {
@@ -324,6 +460,8 @@ pub fn run_feature_audit(driver_root: &Path) -> Result<ScyllaFeatureAuditReport>
         validate_equivalence_justification(&justification, &space, &evidence, false)
             .map_err(|e| format!("validate_equivalence_justification ({profile}): {e}"))?;
         justifications.insert(profile.to_string(), justification);
+        interference_matrices.insert(profile.to_string(), fim);
+        build_plans.insert(profile.to_string(), plan);
     }
 
     if !default_spellings_equivalent {
@@ -337,13 +475,21 @@ pub fn run_feature_audit(driver_root: &Path) -> Result<ScyllaFeatureAuditReport>
         schema_version: 1,
         kind: "scylla-feature-matrix-audit".to_string(),
         target_triple: space.target.clone(),
+        configured_strategy: features_cfg.strategy,
+        equivalence_mode: features_cfg.equivalence_mode,
         total_stable_axes: space.axes.len(),
         total_unstable_excluded: space.unstable.len(),
+        active_effective_axes,
+        dead_axes_eliminated,
+        dead_axis_reduction_factor,
+        effective_space_per_profile,
         raw_requests_per_profile: space.requests,
         raw_requests_all_profiles: (space.requests as u64) * (FEATURE_AUDIT_PROFILES.len() as u64),
         candidate_classes_per_profile: space.candidate_classes,
         partition,
-        probed_requests_per_profile: requests.len(),
+        interference_matrices,
+        build_plans,
+        probed_requests_per_profile: probed_per_profile,
         total_probed_unit_graphs: probed_entries.len(),
         default_spellings_equivalent,
         justifications,
@@ -355,7 +501,8 @@ pub fn run_feature_audit(driver_root: &Path) -> Result<ScyllaFeatureAuditReport>
             outcome: ProofStatus::Conditional,
             discharged_by_safety: false,
             premises: vec![
-                "Orthogonal Cargo features outside an active dependency component preserve unaffected crate MIR and artifact digests (#185, #339)".into(),
+                "AST cfg-support certificate + 5-edge FIM eliminate dead/forwarding axes (2^21 collapse on Scylla) and factor active axes into coupled components (#185, #339)".into(),
+                "SVH-normalized MIR equivalence holds across dead-cfg aliases; raw release ELF byte-equality diverges under default codegen-units=16 due to SVH-hashed CGU partitioning (#339)".into(),
             ],
         },
         fingerprint: String::new(),

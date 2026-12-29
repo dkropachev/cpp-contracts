@@ -12,6 +12,7 @@ pub mod coverage;
 pub mod driver;
 pub mod error;
 pub mod features;
+pub mod interference;
 pub mod shared_ir;
 
 pub use composition::{
@@ -52,6 +53,15 @@ pub use features::{
     EquivalenceClass, EquivalenceJustification, FeatureMemberEvidence, FeaturePartition,
     FeatureRequest, FeatureSpace, PackageFeatureSpec, PartitionBucket, EQUIVALENCE_KIND,
     EQUIVALENCE_SCHEMA_VERSION,
+};
+pub use interference::{
+    analyze_crate_cfg_support, build_feature_interference_matrix, compare_profile_mir_invariance,
+    extract_consumer_features_from_manifest, normalize_rustc_svh_tokens, plan_feature_builds,
+    scan_rust_file_cfgs, shrink_verification_for_usage, BaselineDependencyMutation, CfgGuardSite,
+    CfgPredicate, CrateCfgSupport, CrateMirInvariance, FeatureBuildPlan,
+    FeatureInterferenceMatrix, InterferenceComponent, InterferenceEdge, InterferenceReason,
+    PlannedFeatureBuild, ProfileMirInvarianceReport, UsageVerificationSlice, BUILD_PLAN_KIND,
+    FIM_KIND, FIM_SCHEMA_VERSION, USAGE_SLICE_KIND,
 };
 pub use shared_ir::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedContract, SharedExpr,

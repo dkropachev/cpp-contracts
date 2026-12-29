@@ -127,6 +127,24 @@ contracts boundaries diff     --base <PATH> --head <PATH> [--no-path-check]
 
 ---
 
+### `features` — Feature Interference Matrix, Build Planning & User Shrinking (`#185`, `#339`)
+
+```bash
+contracts features analyze [--profile <dev|release>] [--package <PKG>]... [--exclude <FEAT>]... [--no-cargo-probe]
+contracts features plan    [--profile <dev|release>] [--strategy <STRATEGY>] [--package <PKG>]... [--exclude <FEAT>]...
+contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consumer-manifest <CARGO_TOML>] \
+                           [--feature <FEAT>]... [--no-default-features] [--unpinned] \
+                           [--entrypoint <SYM>]... [--crate <CRATE>]...
+```
+
+| Subcommand | Purpose & Fail-Closed Guarantees |
+| --- | --- |
+| `analyze` | Builds the 5-edge Feature Interference Matrix (pre-expansion AST `cfg`-support, out-of-line `#[cfg(test)] mod` resolution, item-scope & trait-coherence edges, live Cargo `--unit-graph` transitive unification & baseline-dep mutations, and conservative `build.rs`/env checks). Eliminates provably dead/forwarding axes and decomposes active axes into connected components (`proof_status = "unproved"`). |
+| `plan` | Derives the minimal sound build plan and component-state coverage accounting from `contracts.toml` `[features]` (and `[usage]` when pinned). Enforces `max_component_size` and `max_builds_per_profile` fail-closed. |
+| `shrink` | Intersects a consumer's pinned feature set (or consumer `Cargo.toml`) and API entrypoints against the live coverage `DependencyGraph` and FIM, shrinking feature configs, reachable definitions, monomorphized instances, and boundary edges to the user's exact slice. Fails closed if any entrypoint matches zero definitions. |
+
+---
+
 ### `inventory` — Multi-Profile C++ / Rust Function Inventory
 
 ```bash

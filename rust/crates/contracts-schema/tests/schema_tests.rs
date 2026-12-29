@@ -488,3 +488,90 @@ fn relative_paths_work_for_discover_config_and_run_manager() {
         fs::canonicalize(tmp.path().join("sub/build/explicit-run")).unwrap()
     );
 }
+
+#[test]
+fn contracts_toml_features_and_usage_sections_validate_and_fail_closed() {
+    use contracts_schema::{FeatureEquivalenceMode, FeatureStrategy};
+
+    let with_features_and_usage = format!(
+        r#"{VALID_TOML}
+[features]
+packages = ["scylla", "scylla-cql", "scylla-cql-core", "scylla-macros"]
+exclude = ["scylla/unstable-testing"]
+strategy = "interference-components"
+max_component_size = 6
+max_builds_per_profile = 32
+equivalence_mode = "mir-and-normalized-elf"
+
+[usage]
+consumer_name = "payments-rustls"
+features = ["scylla/rustls-023", "scylla/metrics"]
+no_default_features = true
+pin_features = true
+entrypoints = [
+    "scylla::client::session_builder::SessionBuilder::build",
+    "scylla::client::session::Session::query_unpaged",
+]
+crates = ["scylla"]
+"#
+    );
+    let cfg = parse_config_str(&with_features_and_usage).expect("valid features + usage config");
+    let feats = cfg.features.expect("features section");
+    assert_eq!(feats.strategy, FeatureStrategy::InterferenceComponents);
+    assert_eq!(
+        feats.equivalence_mode,
+        FeatureEquivalenceMode::MirAndNormalizedElf
+    );
+    assert_eq!(feats.max_component_size, 6);
+    assert_eq!(feats.max_builds_per_profile, 32);
+
+    let usage = cfg.usage.expect("usage section");
+    assert_eq!(usage.consumer_name.as_deref(), Some("payments-rustls"));
+    assert!(usage.pin_features);
+    assert!(usage.no_default_features);
+    assert_eq!(usage.entrypoints.len(), 2);
+
+    // t_wise_strength rejected when strategy != "t-wise"
+    let bad_t = format!(
+        "{VALID_TOML}\n[features]\nstrategy = \"interference-components\"\nt_wise_strength = 2\n"
+    );
+    assert!(matches!(
+        parse_config_str(&bad_t),
+        Err(SchemaError::ConfigValidation(_))
+    ));
+
+    // t-wise with strength 2 accepted, strength 1 rejected
+    let ok_t = format!("{VALID_TOML}\n[features]\nstrategy = \"t-wise\"\nt_wise_strength = 2\n");
+    assert!(parse_config_str(&ok_t).is_ok());
+    let low_t = format!("{VALID_TOML}\n[features]\nstrategy = \"t-wise\"\nt_wise_strength = 1\n");
+    assert!(matches!(
+        parse_config_str(&low_t),
+        Err(SchemaError::ConfigValidation(_))
+    ));
+
+    // max_component_size out of bounds rejected
+    let bad_comp = format!("{VALID_TOML}\n[features]\nmax_component_size = 0\n");
+    assert!(matches!(
+        parse_config_str(&bad_comp),
+        Err(SchemaError::ConfigValidation(_))
+    ));
+    let huge_comp = format!("{VALID_TOML}\n[features]\nmax_component_size = 20\n");
+    assert!(matches!(
+        parse_config_str(&huge_comp),
+        Err(SchemaError::ConfigValidation(_))
+    ));
+
+    // path traversal in usage.consumer_manifest rejected
+    let bad_manifest = format!("{VALID_TOML}\n[usage]\nconsumer_manifest = \"../Cargo.toml\"\n");
+    assert!(matches!(
+        parse_config_str(&bad_manifest),
+        Err(SchemaError::ConfigValidation(_))
+    ));
+
+    // unknown key in [features] or [usage] rejected (deny_unknown_fields)
+    let unknown_feat = format!("{VALID_TOML}\n[features]\nskip_proofs = true\n");
+    assert!(matches!(
+        parse_config_str(&unknown_feat),
+        Err(SchemaError::ConfigParse(_))
+    ));
+}

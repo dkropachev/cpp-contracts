@@ -17,8 +17,9 @@ pub use canonical::{
 };
 pub use config::{
     discover_config, is_safe_container_image, load_config, parse_config_str, BoundariesConfig,
-    BudgetsConfig, ContractsConfig, ExecConfig, ExecPilotConfig, ProfileConfig, ProjectConfig,
-    ProjectLanguage, ToolchainConfig, CONFIG_FILENAME, CONFIG_SCHEMA_VERSION,
+    BudgetsConfig, ContractsConfig, ExecConfig, ExecPilotConfig, FeatureEquivalenceMode,
+    FeatureStrategy, FeaturesConfig, ProfileConfig, ProjectConfig, ProjectLanguage,
+    ToolchainConfig, UsageConfig, CONFIG_FILENAME, CONFIG_SCHEMA_VERSION,
 };
 pub use error::SchemaError;
 pub use exit_code::ExitCode;
