@@ -884,11 +884,42 @@ pub(super) fn stored(
     })
 }
 
+// Clang spells a function-local record without any enclosing scopes in
+// both the this expression and the layout dump. Require the entire local
+// name, including the enclosing no-argument function, in the Itanium ABI.
+fn local_receiver<'a>(t: &'a TargetBlock, definition: &Value) -> Option<&'a str> {
+    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+    let (function, record) = receiver.rsplit_once("::")?;
+    let encode = |name: &str| {
+        (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .then(|| format!("{}{name}", name.len()))
+    };
+    let mut symbol = String::from("_ZZ");
+    if function.contains("::") {
+        symbol.push('N');
+        for part in function.split("::") {
+            symbol.push_str(&encode(part)?);
+        }
+        symbol.push('E');
+    } else {
+        symbol.push_str(&encode(function)?);
+    }
+    symbol.push_str("vEN");
+    if t.bind.qualifiers.is_const {
+        symbol.push('K');
+    }
+    symbol.push_str(&encode(record)?);
+    symbol.push_str(&encode(method)?);
+    symbol.push_str("Ev");
+    (definition["mangledName"] == symbol).then_some(record)
+}
+
 pub(super) fn scalar(
     spec: &super::Method,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
+    function_local: bool,
 ) -> Option<contracts_exec::scalar_projection::Field> {
     let (receiver, _) = t.qualified_name.rsplit_once("::")?;
     if t.status != contracts_schema::AnnotationStatus::Ready {
@@ -929,16 +960,22 @@ pub(super) fn scalar(
         decl,
         inline,
     } = resolve(t, path, roots)?;
-    let local_file = if receiver.split("::").any(|s| s == "(anonymous)") {
+    let local_file = if function_local || receiver.split("::").any(|s| s == "(anonymous)") {
         if !inline || write {
             return None;
         }
-        method_symbol(t, definition)?;
+        if !function_local {
+            method_symbol(t, definition)?;
+        }
         Some(path.file_name()?.to_str()?.to_owned())
     } else {
         None
     };
-    let receiver = receiver.replace("(anonymous)::", "(anonymous namespace)::");
+    let receiver = if function_local {
+        local_receiver(t, definition)?.to_owned()
+    } else {
+        receiver.replace("(anonymous)::", "(anonymous namespace)::")
+    };
     let field = unique(
         children(record)
             .iter()

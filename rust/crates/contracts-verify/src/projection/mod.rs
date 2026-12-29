@@ -87,6 +87,8 @@ enum Selection {
     Pair(PairSpec),
     Scalar {
         methods: Vec<Method>,
+        #[serde(default)]
+        function_local: bool,
         translation_unit: Option<String>,
     },
 }
@@ -865,7 +867,9 @@ pub fn verify(
         Selection::Arguments(_) if !first.bind.qualifiers.is_static => &first.qualified_name,
         Selection::Arguments(_) => receiver,
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
-        Selection::Scalar { .. } if receiver.split("::").any(|s| s == "(anonymous)") => {
+        Selection::Scalar { function_local, .. }
+            if *function_local || receiver.split("::").any(|s| s == "(anonymous)") =>
+        {
             if unit != source {
                 return Err("a local method must be defined in its producing file".into());
             }
@@ -926,7 +930,7 @@ pub fn verify(
                 guard: None,
                 value_type: None,
             };
-            let field = source::scalar(&method, first, &source, &roots)
+            let field = source::scalar(&method, first, &source, &roots, false)
                 .ok_or("unsupported inline field or contract")?;
             let read = source::inline_read(first, &source, &unit, &roots)
                 .ok_or("unsupported inline read position")?;
@@ -1069,17 +1073,23 @@ pub fn verify(
                 "Only this exact implementation is checked. Callers must establish the dispatch target."
             ]))
         }
-        Selection::Scalar { methods, .. } => {
+        Selection::Scalar {
+            methods,
+            function_local,
+            ..
+        } => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let mut checks = String::new();
             let fields = methods
                 .iter()
                 .zip(&targets)
                 .map(|(g, (_, t))| {
-                    if g.value_type.is_some() {
+                    if *function_local && g.value_type.is_some() {
+                        None
+                    } else if g.value_type.is_some() {
                         source::stored(g, t, &source, &roots, layout, &mut checks)
                     } else {
-                        source::scalar(g, t, &source, &roots)
+                        source::scalar(g, t, &source, &roots, *function_local)
                     }
                     .ok_or_else(|| format!("unsupported scalar method {}", t.qualified_name))
                 })

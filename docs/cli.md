@@ -948,6 +948,16 @@ Duplicate local names, missing file markers and duplicate file basenames
 leave the implementation unproved. The result relies on the file marker
 accurately identifying the translation unit.
 
+For a class defined inside a function, set `"function_local": true` next
+to the `methods` array. Use a qualified selector such as
+`demo::make::view::count() const` for a getter on the local class
+`view` in `demo::make()`. Clang may report only `view` in the layout
+and receiver type. The verifier requires the full Itanium symbol for
+the enclosing function, record and getter as well as the file checks
+above. This rule covers direct scalar reads in a named local class
+inside an ordinary zero-argument function. It excludes writes, record
+copies, overloads with arguments and ambiguous class layouts.
+
 #### Checking a reference to a direct field
 
 For a method such as `const info& selected() const { return second; }`,
