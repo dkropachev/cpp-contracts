@@ -477,8 +477,9 @@ pub fn run_seastar_full_verification(
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
     let mut catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
+    let mut scoped_only = scoped.entries.len();
     for proof in projections {
-        catalog.add_projection(proof)?;
+        scoped_only -= usize::from(catalog.add_projection(proof)?);
     }
     catalog.recheck_projections()?;
     let check_target =
@@ -604,7 +605,7 @@ pub fn run_seastar_full_verification(
         projection_preparation_ms,
         scoped_snapshot_sha256,
         restored_scoped_targets: if opts.reuse_scoped_sha256.is_some() {
-            scoped.entries.len()
+            scoped_only
         } else {
             0
         },

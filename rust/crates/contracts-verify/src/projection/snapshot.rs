@@ -28,6 +28,7 @@ fn identity(root: &Path, requests: &[Request], context: &Value) -> Result<String
 
 /// Only verified results are eligible for a new snapshot.
 pub fn save(path: &Path, proofs: &[Checked], context: &Value) -> Result<String> {
+    super::recheck_all(proofs)?;
     let first = proofs.first().ok_or("empty projection snapshot")?;
     let mut requests = vec![];
     let mut reports = vec![];
@@ -35,7 +36,6 @@ pub fn save(path: &Path, proofs: &[Checked], context: &Value) -> Result<String> 
         if proof.root != first.root {
             return Err("mixed production roots".into());
         }
-        proof.recheck()?;
         requests.push(proof.request.clone());
         reports.push(proof.report.clone());
     }
@@ -64,14 +64,27 @@ pub fn restore(
         return Err("production snapshot digest mismatch".into());
     }
     let saved: Snapshot = serde_json::from_slice(&bytes)?;
+    let root = root.canonicalize()?;
+    let mut expanded = Vec::new();
+    for request in requests {
+        let path = contracts_schema::strict_contained_path(&root, &request.spec)?;
+        let count = match serde_json::from_slice::<super::Selection>(&read_regular_bytes(&path)?)? {
+            super::Selection::Nullable(_) => 1,
+            super::Selection::Scalar { getters } => getters.len(),
+        };
+        if !(1..=128).contains(&count) {
+            return Err("invalid projection count".into());
+        }
+        expanded.extend(std::iter::repeat_n(request.clone(), count));
+    }
+    let requests = &expanded;
     if saved.schema_version != 1
         || requests.is_empty()
         || saved.reports.len() != requests.len()
-        || saved.context_sha256 != identity(root, requests, context)?
+        || saved.context_sha256 != identity(&root, requests, context)?
     {
         return Err("production snapshot inputs changed".into());
     }
-    let root = root.canonicalize()?;
     let mut checked = vec![];
     for (request, report) in requests.iter().zip(saved.reports) {
         let project: PathBuf = serde_json::from_value(report["retained_project"].clone())?;
@@ -82,8 +95,8 @@ pub fn restore(
             project,
             report,
         };
-        proof.recheck()?;
         checked.push(proof);
     }
+    super::recheck_all(&checked)?;
     Ok(checked)
 }

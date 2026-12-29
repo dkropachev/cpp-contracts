@@ -1,4 +1,4 @@
-//! Accept only a live, typed result from the nullable projection verifier.
+//! Accept only a live, typed result from the production projection verifier.
 //! Never upgrade the status of a source-only result or an imported report.
 use crate::{
     obligations::{Evidence, Fact, Kind},
@@ -21,7 +21,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
         .map_err(|error| IncrementalError::Integrity(error.to_string()))?;
     let b = &p["source"]["binding"];
     let source = &p["source"]["antt_receipt"];
-    Ok(Evidence {
+    let mut evidence = Evidence {
         profile_id: string(&b["profile"])?,
         target_id: string(&b["specification"]["target_id"])?,
         qualified_name: string(&b["name"])?,
@@ -51,7 +51,14 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
                 },
             ),
         ]),
-    })
+    };
+    if p["source"]["kind"] == "scalar-field-projection" {
+        evidence.facts.insert(
+            Kind::MemberEquation,
+            evidence.facts[&Kind::SourceContract].clone(),
+        );
+    }
+    Ok(evidence)
 }
 
 pub(crate) fn inputs(p: &Value) -> Result<BTreeMap<String, Value>> {

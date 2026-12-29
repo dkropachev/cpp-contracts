@@ -193,3 +193,86 @@ pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<
         absent: spec.absent,
     })
 }
+
+/// Match an out-of-line getter with its declaration and the field in the
+/// same record. Clang spells aliases on method types but desugars the read.
+pub(super) fn scalar(
+    getter: &super::Getter,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::Field> {
+    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+    let class = receiver.rsplit("::").next()?;
+    if t.status != contracts_schema::AnnotationStatus::Ready
+        || !t.bind.qualifiers.is_const
+        || !crate::members::pure_projection(t, &getter.field)
+    {
+        return None;
+    }
+    let boolean = match t.bind.canonical_signature.as_str() {
+        "bool () const" => true,
+        "unsigned long () const" | "unsigned long long () const" => false,
+        _ => return None,
+    };
+    let owner = &t.bind.owner;
+    let definition = unique(roots.iter().filter(|n| {
+        n["kind"] == "CXXMethodDecl"
+            && n["name"] == method
+            && n["loc"]["file"] == path.to_str().unwrap_or_default()
+            && n["loc"]["line"] == owner.line
+            && n["loc"]["col"].as_u64() == owner.column
+            && n["loc"]["offset"].as_u64() == owner.offset
+    }))?;
+    let record = unique(roots.iter().filter(|n| {
+        n["kind"] == "CXXRecordDecl"
+            && n["name"] == class
+            && n["completeDefinition"] == true
+            && n["id"] == definition["parentDeclContextId"]
+    }))?;
+    if owner.column.is_none() || owner.offset.is_none() || record["tagUsed"] == "union" {
+        return None;
+    }
+    let prev = unique(children(record).iter().filter(|d| {
+        d["kind"] == "CXXMethodDecl" && d["id"] == definition["previousDecl"] && d["name"] == method
+    }))?;
+    let field = unique(
+        children(record)
+            .iter()
+            .filter(|d| d["kind"] == "FieldDecl" && d["name"] == getter.field),
+    )?;
+    let symbol = definition["mangledName"].as_str()?;
+    let read = only(
+        only(only(definition, "CompoundStmt")?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let member = only(read, "MemberExpr")?;
+    let this = only(member, "CXXThisExpr")?;
+    let spelling = field["type"]["qualType"].as_str()?;
+    if prev["mangledName"] != symbol
+        || prev["virtual"] == true
+        || prev["storageClass"] == "static"
+        || children(prev).iter().any(|n| n["kind"] != "FullComment")
+        || prev["type"] != definition["type"]
+        || field["isBitfield"] == true
+        || field["mutable"] == true
+        || ty(definition)? != format!("{spelling} () const")
+        || format!("{} () const", ty(field)?) != t.bind.canonical_signature
+        || read["castKind"] != "LValueToRValue"
+        || ty(read)? != ty(field)?
+        || member["referencedMemberDecl"] != field["id"]
+        || member["isArrow"] != true
+        || member["name"] != getter.field
+        || ty(member)? != format!("const {}", ty(field)?)
+        || ty(this)? != format!("const {receiver} *")
+    {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::Field {
+        symbol: symbol.into(),
+        receiver: receiver.into(),
+        name: getter.field.clone(),
+        spelling: spelling.into(),
+        boolean,
+    })
+}

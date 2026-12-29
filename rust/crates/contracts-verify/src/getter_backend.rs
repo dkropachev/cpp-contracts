@@ -1,4 +1,4 @@
-//! Build a closed byte-valued field projection with Rattle. The projection
+//! Build a closed scalar field projection with Rattle. The projection
 //! receives the field value, never an address or a modeled object layout.
 use crate::VerifyError;
 use contracts_antt::{rattle_module_file, validate_verdict_action_graph, BackendConfig};
@@ -14,6 +14,8 @@ fn fail(reason: impl Into<String>) -> VerifyError {
     VerifyError::IntegrityViolation(reason.into())
 }
 
+const IDENTITY:&str="from Prim.Native.Nat use ℕ\n\nabbrev pub source : ℕ → ℕ\nsource p0 = p0\n\nabbrev pub entry_status : ℕ\nentry_status = source 1\n";
+
 fn project(
     binding: &str,
     config: &BackendConfig,
@@ -22,10 +24,19 @@ fn project(
         return Err(fail("invalid projection binding"));
     }
     Ok(BTreeMap::from([
-        ("MODULE.bazel",rattle_module_file(Path::new("/opt/rattle/rattle"))?),
-        ("MODULE.bazel.lock",include_str!("../rattle/MODULE.bazel.lock").into()),
-        ("BUILD.bazel",config.rattle_build_file()?),
-        ("src/main.rt",format!(r#"#![targets("x86_64-linux")]
+        (
+            "MODULE.bazel",
+            rattle_module_file(Path::new("/opt/rattle/rattle"))?,
+        ),
+        (
+            "MODULE.bazel.lock",
+            include_str!("../rattle/MODULE.bazel.lock").into(),
+        ),
+        ("BUILD.bazel", config.rattle_build_file()?),
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
 // Bound source equation {binding}
 #[total]
 pub fn verified(p0: u8) -> u8
@@ -40,9 +51,14 @@ fn main() -> u8
 {{
     return verified(1u8);
 }}
-"#)),
-        ("specs/Lib.antt","from Prim.Native.Nat use ℕ\n\nabbrev pub source : ℕ → ℕ\nsource p0 = p0\n\nabbrev pub entry_status : ℕ\nentry_status = source 1\n".into()),
-        ("proofs/Lib.antt","pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n".into())
+"#
+            ),
+        ),
+        ("specs/Lib.antt", IDENTITY.into()),
+        (
+            "proofs/Lib.antt",
+            "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n".into(),
+        ),
     ]))
 }
 
@@ -121,7 +137,7 @@ pub fn build(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
-    build_bound(binding(target, source_report)?, None, work, cache)
+    build_bound(binding(target, source_report)?, Model::Byte, work, cache)
 }
 
 pub(crate) fn nullable(
@@ -130,12 +146,49 @@ pub(crate) fn nullable(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
-    build_bound(binding, Some(fallback), work, cache)
+    build_bound(binding, Model::Nullable(fallback), work, cache)
+}
+
+pub(crate) fn scalar(binding: String, work: &Path, cache: &Path) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Scalar, work, cache)
+}
+
+enum Model {
+    Byte,
+    Nullable(u8),
+    Scalar,
+}
+
+pub(super) fn scalar_sources(binding: &str) -> [(&'static str, String); 2] {
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound scalar projections {binding}
+#[total]
+pub fn verified(p0: u64) -> u64
+    ensures {{ result ≡ specs.source p0 }}
+{{
+    return p0;
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return verified(1u64) as u8;
+}}
+"#
+            ),
+        ),
+        ("specs/Lib.antt", IDENTITY.into()),
+    ]
 }
 
 fn build_bound(
     binding: String,
-    fallback: Option<u8>,
+    model: Model,
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
@@ -150,11 +203,16 @@ fn build_bound(
     }
     let config = BackendConfig::default();
     let mut files = project(&binding, &config)?;
-    let scope = if let Some(value) = fallback {
-        files.extend(nullable_sources(&binding, value));
-        "generated-nullable-projection"
-    } else {
-        "generated-byte-getter"
+    let scope = match model {
+        Model::Nullable(value) => {
+            files.extend(nullable_sources(&binding, value));
+            "generated-nullable-projection"
+        }
+        Model::Scalar => {
+            files.extend(scalar_sources(&binding));
+            "generated-scalar-projection"
+        }
+        Model::Byte => "generated-byte-getter",
     };
     fs::create_dir_all(cache)?;
     fs::create_dir(work)?;
