@@ -494,7 +494,16 @@ pub fn discover_lint_inputs(
 fn parse_discovered(
     discovered: &[(String, PathBuf)],
 ) -> Result<Vec<ParsedSidecarOutcome>, SidecarError> {
-    let results: Vec<Result<ParsedSidecarOutcome, SidecarError>> = discovered
+    map_discovered(discovered, std::convert::identity)
+}
+
+// Rayon preserves the discovery order. Collect before propagating errors so
+// an integrity failure still takes precedence over syntax diagnostics.
+fn map_discovered<T: Send>(
+    discovered: &[(String, PathBuf)],
+    finish: impl Fn(ParsedSidecarOutcome) -> T + Sync,
+) -> Result<Vec<T>, SidecarError> {
+    let results: Vec<Result<T, SidecarError>> = discovered
         .par_iter()
         .map(|(rel, full_path)| {
             let text = read_regular_to_string(full_path)?;
@@ -512,6 +521,7 @@ fn parse_discovered(
                 }),
                 Err(other) => Err(other),
             }
+            .map(&finish)
         })
         .collect();
 
@@ -522,77 +532,85 @@ fn parse_discovered(
     Ok(outcomes)
 }
 
-/// Aggregate a slice of parsed `SidecarFile`s into a deterministic `BacklogReport`.
+struct FileSummary {
+    file: FileBacklog,
+    profiles: BTreeSet<String>,
+    pending: Vec<PendingTarget>,
+}
+
+fn summarize(sc: &SidecarFile) -> FileSummary {
+    let subsystem = subsystem_for_relpath(&sc.source_relpath);
+    let mut profiles = BTreeSet::new();
+    let mut pending = Vec::new();
+    for tgt in &sc.target_blocks {
+        profiles.extend(tgt.effective_profiles.iter().map(String::as_str));
+        match tgt.status {
+            AnnotationStatus::Ready => {}
+            AnnotationStatus::Pending => pending.push(PendingTarget {
+                sidecar: sc.relpath.clone(),
+                source_file: sc.source_relpath.clone(),
+                line: tgt.bind.owner.line,
+                target_id: tgt.bind.id.clone(),
+                qualified_name: tgt.qualified_name.clone(),
+                selector: tgt.selector.clone(),
+                subsystem: subsystem.clone(),
+                profiles: tgt.effective_profiles.clone(),
+            }),
+        }
+    }
+    FileSummary {
+        file: FileBacklog {
+            sidecar: sc.relpath.clone(),
+            source_file: sc.source_relpath.clone(),
+            subsystem,
+            type_blocks: sc.type_blocks.len(),
+            total_targets: sc.target_blocks.len(),
+            ready: sc.target_blocks.len() - pending.len(),
+            pending: pending.len(),
+            proved: 0,
+        },
+        profiles: profiles.into_iter().map(str::to_owned).collect(),
+        pending,
+    }
+}
+
+/// Aggregate a slice of parsed sidecars into a deterministic backlog.
 pub fn aggregate_backlog(repo_root: &Path, sidecars: &[SidecarFile]) -> Result<BacklogReport, SidecarError> {
+    aggregate(repo_root, sidecars.iter().map(summarize))
+}
+
+fn aggregate(
+    repo_root: &Path,
+    summaries: impl Iterator<Item = FileSummary>,
+) -> Result<BacklogReport, SidecarError> {
     let mut ready = 0usize;
-    let mut pending = 0usize;
     let mut type_blocks = 0usize;
     let mut sidecars_with_targets = 0usize;
     let mut bound_profiles = BTreeSet::new();
     let mut subsystems: BTreeMap<String, SubsystemBacklog> = BTreeMap::new();
-    let mut files = Vec::with_capacity(sidecars.len());
+    let mut files = Vec::with_capacity(summaries.size_hint().0);
     let mut pending_targets = Vec::new();
-
-    for sc in sidecars {
-        let subsys = subsystem_for_relpath(&sc.source_relpath);
-        let sub_entry = subsystems.entry(subsys.clone()).or_default();
-        sub_entry.sidecar_files += 1;
-        sub_entry.type_blocks += sc.type_blocks.len();
-        type_blocks += sc.type_blocks.len();
-
-        let mut file_ready = 0usize;
-        let mut file_pending = 0usize;
-
-        for tgt in &sc.target_blocks {
-            for pid in &tgt.effective_profiles {
-                bound_profiles.insert(pid.clone());
-            }
-            match tgt.status {
-                AnnotationStatus::Ready => {
-                    file_ready += 1;
-                    ready += 1;
-                    sub_entry.ready += 1;
-                }
-                AnnotationStatus::Pending => {
-                    file_pending += 1;
-                    pending += 1;
-                    sub_entry.pending += 1;
-                    pending_targets.push(PendingTarget {
-                        sidecar: sc.relpath.clone(),
-                        source_file: sc.source_relpath.clone(),
-                        line: tgt.bind.owner.line,
-                        target_id: tgt.bind.id.clone(),
-                        qualified_name: tgt.qualified_name.clone(),
-                        selector: tgt.selector.clone(),
-                        subsystem: subsys.clone(),
-                        profiles: tgt.effective_profiles.clone(),
-                    });
-                }
-            }
-        }
-
-        let file_total = file_ready + file_pending;
-        sub_entry.total_targets += file_total;
-        if file_total > 0 {
-            sidecars_with_targets += 1;
-            sub_entry.sidecars_with_targets += 1;
-        }
-
-        files.push(FileBacklog {
-            sidecar: sc.relpath.clone(),
-            source_file: sc.source_relpath.clone(),
-            subsystem: subsys,
-            type_blocks: sc.type_blocks.len(),
-            total_targets: file_total,
-            ready: file_ready,
-            pending: file_pending,
-            proved: 0,
-        });
+    for summary in summaries {
+        let file = summary.file;
+        let has_targets = usize::from(file.total_targets != 0);
+        let sub = subsystems.entry(file.subsystem.clone()).or_default();
+        sub.sidecar_files += 1;
+        sub.sidecars_with_targets += has_targets;
+        sub.type_blocks += file.type_blocks;
+        sub.ready += file.ready;
+        sub.pending += file.pending;
+        sub.total_targets += file.total_targets;
+        sidecars_with_targets += has_targets;
+        ready += file.ready;
+        type_blocks += file.type_blocks;
+        bound_profiles.extend(summary.profiles);
+        pending_targets.extend(summary.pending);
+        files.push(file);
     }
-
+    let pending = pending_targets.len();
     let bound_profiles_vec: Vec<String> = bound_profiles.into_iter().collect();
     let summary_for_hash = json!({
-        "sidecar_files": sidecars.len(),
+        "sidecar_files": files.len(),
         "sidecars_with_targets": sidecars_with_targets,
         "type_blocks": type_blocks,
         "total_targets": ready + pending,
@@ -610,7 +628,7 @@ pub fn aggregate_backlog(repo_root: &Path, sidecars: &[SidecarFile]) -> Result<B
         schema_version: 1,
         kind: "sidecar-backlog".to_string(),
         source_root: repo_root.display().to_string(),
-        sidecar_files: sidecars.len(),
+        sidecar_files: files.len(),
         sidecars_with_targets,
         type_blocks,
         total_targets: ready + pending,
@@ -633,29 +651,26 @@ pub fn scan_and_parse(
     opts: &ScanOptions,
 ) -> Result<(Vec<SidecarFile>, BacklogReport), SidecarError> {
     let outcomes = discover_and_parse_parallel(repo_root, opts)?;
-    let mut sidecars = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
-        match outcome {
-            ParsedSidecarOutcome::Parsed(sc) => sidecars.push(sc),
-            ParsedSidecarOutcome::ParseError {
-                relpath,
-                line,
-                message,
-            } => {
-                return Err(SidecarError::Parse {
-                    file: relpath,
-                    line,
-                    message,
-                });
-            }
-        }
-    }
+    let sidecars = outcomes.into_iter().map(parsed).collect::<Result<Vec<_>, _>>()?;
     let report = aggregate_backlog(repo_root, &sidecars)?;
     Ok((sidecars, report))
 }
 
-/// Scan repository sidecars in parallel and compute the `BacklogReport`.
+fn parsed(outcome: ParsedSidecarOutcome) -> Result<SidecarFile, SidecarError> {
+    match outcome {
+        ParsedSidecarOutcome::Parsed(sc) => Ok(sc),
+        ParsedSidecarOutcome::ParseError { relpath, line, message } => {
+            Err(SidecarError::Parse { file: relpath, line, message })
+        }
+    }
+}
+
+/// Validate every sidecar, retaining only the per-file summaries. The
+/// parser and its allocations stay local to each worker.
 pub fn scan_repository(repo_root: &Path, opts: &ScanOptions) -> Result<BacklogReport, SidecarError> {
-    let (_, report) = scan_and_parse(repo_root, opts)?;
-    Ok(report)
+    let discovered = discover_sidecars(repo_root, opts)?;
+    let summaries = map_discovered(&discovered, |outcome| {
+        parsed(outcome).map(|sc| summarize(&sc))
+    })?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    aggregate(repo_root, summaries.into_iter())
 }
