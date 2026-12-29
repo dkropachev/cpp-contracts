@@ -760,6 +760,8 @@ pub(super) fn stored(
     use contracts_exec::scalar_projection::{word_layout, Field};
     let result = spec.value_type.as_deref()?;
     let pointer = result.ends_with(" *");
+    let is_const = t.bind.qualifiers.is_const;
+    let cv = if is_const { "const " } else { "" };
     let name = result.strip_suffix(" *").unwrap_or(result);
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
     let valid = |s: &str| {
@@ -772,7 +774,10 @@ pub(super) fn stored(
         || !valid(method)
         || !valid(&spec.field)
         || t.status != contracts_schema::AnnotationStatus::Ready
-        || !t.bind.qualifiers.is_const
+        || (!pointer && !is_const)
+        || (pointer
+            && !matches!(t.stub.params.as_slice(), [p]
+            if p.name == "self" && p.is_ref && p.is_const == is_const))
     {
         return None;
     }
@@ -805,10 +810,11 @@ pub(super) fn stored(
     )?;
     let spelled = field["type"]["qualType"].as_str()?;
     let short = result.rsplit("::").next()?;
-    if inline
+    if (inline && !pointer)
         || decl["mangledName"] != symbol
         || decl["type"] != definition["type"]
-        || decl["virtual"] == true
+        || (!pointer && decl["virtual"] == true)
+        || decl["pure"] == true
         || decl["storageClass"] == "static"
         || decl["isImplicit"] == true
         || definition["isImplicit"] == true
@@ -829,7 +835,11 @@ pub(super) fn stored(
             only(read, "MemberExpr")?,
             spelled.to_owned(),
             64,
-            format!("{spelled}const"),
+            if is_const {
+                format!("{spelled}const")
+            } else {
+                spelled.to_owned()
+            },
         )
     } else {
         let copy = only(stmt, "CXXConstructExpr")?;
@@ -853,12 +863,12 @@ pub(super) fn stored(
         || member["name"] != spec.field
         || member["isArrow"] != true
         || member["type"]["qualType"] != member_ty
-        || ty(this)? != format!("const {receiver} *")
+        || ty(this)? != format!("{cv}{receiver} *")
     {
         return None;
     }
     checks.push_str(&format!(
-        "\nstatic_assert(__is_same(decltype(((const ::{receiver}*)nullptr)->{method}()), ::{result}));\n"
+        "\nstatic_assert(__is_same(decltype((({cv}::{receiver}*)nullptr)->{method}()), ::{result}));\n"
     ));
     if !pointer {
         checks.push_str(&format!(

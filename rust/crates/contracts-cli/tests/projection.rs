@@ -2617,3 +2617,67 @@ int main(){return 0;}
         check(&bad, ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn in_class_pointer_reads_match_receiver_and_linked_load() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let header = root.join("include/holder.hh");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct node {};
+struct base { virtual node *get() noexcept = 0; };
+struct holder final : base {
+ node *ptr;
+ node *get() noexcept override { return ptr; }
+};
+}
+"#;
+    fs::write(&header, body).unwrap();
+    fs::write(
+        root.join("include/view.cc"),
+        "#include \"holder.hh\"\ndemo::holder instance;\nint main(){return 0;}\n",
+    )
+    .unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.rfind("get()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/holder.hh","line":body[..offset].lines().count(),
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"demo::node *() noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract = format!("//@ target demo::holder::get() noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.ptr\n//@ throws false\n//@ modifies nothing\ntype_554dd0f36047a30b contract_aaaaaaaaaaaaaaaaaaaa(holder& self) noexcept;\n");
+    let side = root.join("include/holder.hh.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let spec = json!({"translation_unit":"include/view.cc","methods":[{"target_id":id,"field":"ptr","value_type":"demo::node *"}]});
+    fs::write(root.join("spec.json"), spec.to_string()).unwrap();
+    let run = build(root);
+    let report = run(ExitCode::Pass);
+    let b = &report["projections"][0]["binding"];
+    assert_eq!(b["backend"]["body"]["code"], "488b4708c3");
+    assert_eq!(b["backend"]["projection"]["inline"], true);
+    let fail = ExitCode::ToolOrIntegrityError;
+    fs::write(
+        &side,
+        contract.replace("holder& self", "const holder& self"),
+    )
+    .unwrap();
+    run(fail);
+    fs::write(&side, contract).unwrap();
+    let offset = b["backend"]["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    let image = root.join("app");
+    let mut bytes = fs::read(&image).unwrap();
+    bytes[offset + 3] ^= 8;
+    fs::write(image, bytes).unwrap();
+    run(fail);
+    fs::write(header, body.replace("return ptr;", "return ptr + 1;")).unwrap();
+    build(root)(fail);
+}
