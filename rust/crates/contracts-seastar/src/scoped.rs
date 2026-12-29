@@ -113,20 +113,6 @@ impl Scoped {
                 crate::deleted::verify_batch(root, sidecars, profile, &mut entries, builds)?,
             );
         }
-        let mut member_reports = BTreeMap::new();
-        for &profile in SEASTAR_DECLARED_PROFILES {
-            member_reports.insert(
-                profile.to_owned(),
-                crate::members::verify(root, sidecars, profile, &mut entries, builds)?,
-            );
-        }
-        let mut source_tu_reports = BTreeMap::new();
-        for &profile in SEASTAR_DECLARED_PROFILES {
-            source_tu_reports.insert(
-                profile.to_owned(),
-                crate::sources::verify(root, sidecars, profile, &mut entries, builds)?,
-            );
-        }
         let mut decision_reports = BTreeMap::new();
         if root
             .join("contracts/decisions.json")
@@ -150,6 +136,20 @@ impl Scoped {
                     crate::callbacks::register(root, sidecars, profile, &mut entries)?,
                 );
             }
+        }
+        let mut member_reports = BTreeMap::new();
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            member_reports.insert(
+                profile.to_owned(),
+                crate::members::verify(root, sidecars, profile, &mut entries, builds)?,
+            );
+        }
+        let mut source_tu_reports = BTreeMap::new();
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            source_tu_reports.insert(
+                profile.to_owned(),
+                crate::sources::verify(root, sidecars, profile, &mut entries, builds)?,
+            );
         }
         Ok(Self {
             callback_reports,
