@@ -11,6 +11,8 @@ pub(super) struct Spec {
     pub target_id: String,
     pub reference: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub union_address: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub function_local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
@@ -64,7 +66,15 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
         }
         _ => false,
     };
-    if f.name != spec.reference
+    if spec.union_address != f.anonymous_union.is_some()
+        || f.anonymous_union.as_ref().is_some_and(|name| {
+            f.inline
+                || f.parameter.is_some()
+                || f.local_file.is_some()
+                || !name.starts_with(&format!("{}::(anonymous at ", f.receiver))
+                || !name.ends_with(')')
+        })
+        || f.name != spec.reference
         || f.referent.is_empty()
         || !owner_matches
         || !align.is_power_of_two()

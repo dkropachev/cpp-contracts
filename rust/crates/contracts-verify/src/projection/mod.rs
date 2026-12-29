@@ -1104,11 +1104,19 @@ fn verify_in_plan(
             let backend = contracts_exec::scalar_projection::reference::check(
                 &field, layout, ir, &rebuilt, image,
             )?;
-            (vec![backend], json!([
-                "Equality denotes reference identity. Slot 4 holds the address of the named direct field.",
-                "The aligned receiver and subobject are live and their address range does not wrap. Future use requires a live referent.",
-                "The caller establishes the dispatch target. Clang layout, System V entry and unchanged loaded code apply."
-            ]))
+            if spec.union_address {
+                (vec![backend], json!([
+                    "Slot 4 holds the raw address of the named anonymous union member. Equality compares addresses. No stored value is read.",
+                    "The aligned receiver and its union storage are live. Forming the member address is valid and the range does not wrap. A later access needs separate lifetime and active-member checks.",
+                    "Clang layout, System V entry and unchanged loaded code apply."
+                ]))
+            } else {
+                (vec![backend], json!([
+                    "Equality denotes reference identity. Slot 4 holds the address of the named direct field.",
+                    "The aligned receiver and subobject are live and their address range does not wrap. Future use requires a live referent.",
+                    "The caller establishes the dispatch target. Clang layout, System V entry and unchanged loaded code apply."
+                ]))
+            }
         }
         Selection::Arguments(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;

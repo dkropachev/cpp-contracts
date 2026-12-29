@@ -2681,3 +2681,72 @@ struct holder final : base {
     fs::write(header, body.replace("return ptr;", "return ptr + 1;")).unwrap();
     build(root)(fail);
 }
+
+#[test]
+fn union_address_binds_the_member_even_when_another_has_the_same_address() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+struct payload { unsigned int value; };
+namespace demo {
+struct holder {
+ unsigned int flag;
+ union { ::payload one; ::payload two; };
+ const void *get() const noexcept;
+};
+const void *holder::get() const noexcept { return &one; }
+}
+int main(){return 0;}
+"#;
+    let src = root.join("include/view.cc");
+    fs::write(&src, body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.rfind("get()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":9,
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"const void *() const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract = format!("//@ target demo::holder::get() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == &self.one\n//@ throws false\n//@ modifies nothing\nconst void *contract_aaaaaaaaaaaaaaaaaaaa(const holder& self) noexcept;\n");
+    let side = root.join("include/view.cc.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let rule = json!({"target_id":id,"reference":"one","union_address":true});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    let backend = &proof["binding"]["backend"];
+    assert_eq!(backend["address"], json!({"offset":4,"size":4,"align":4}));
+    assert_eq!(backend["body"]["code"], "488d4704c3");
+    assert!(backend["projection"]["anonymous_union"]
+        .as_str()
+        .unwrap()
+        .ends_with("view.cc:6:2)"));
+    let fail = ExitCode::ToolOrIntegrityError;
+    fs::write(&spec, rule.to_string().replace("true", "false")).unwrap();
+    run(fail);
+    fs::write(&spec, rule.to_string()).unwrap();
+    for expr in ["self.one", "&self.two"] {
+        fs::write(&side, contract.replace("&self.one", expr)).unwrap();
+        run(fail);
+    }
+    fs::write(&side, contract).unwrap();
+    let image = root.join("app");
+    let mut data = fs::read(&image).unwrap();
+    let off = backend["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    data[off + 3] ^= 4;
+    fs::write(image, data).unwrap();
+    run(fail);
+    for expr in ["&two", "static_cast<const void *>(&one)", "&one.value"] {
+        fs::write(&src, body.replace("&one;", &format!("{expr};"))).unwrap();
+        build(root)(fail);
+    }
+}

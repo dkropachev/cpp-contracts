@@ -16,6 +16,8 @@ pub struct Reference {
     pub spelling: String,
     pub inline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub anonymous_union: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<super::arguments::Parameter>,
@@ -104,7 +106,31 @@ fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
         (sub.size, sub.record_align, format!("{tag} {ty}"))
     };
     let row = format!("  {spelling} {}", f.name);
-    let (receiver, offset) = record_layout(layout, &f.receiver, Some(&row))?;
+    let (receiver, offset) = if let Some(union) = &f.anonymous_union {
+        if f.inline
+            || f.local_file.is_some()
+            || f.parameter.is_some()
+            || !union.starts_with(&format!("{}::(anonymous at ", f.receiver))
+        {
+            return Err(bad());
+        }
+        let (storage, inner) = super::record_layout_for(layout, union, Some(&row), true)?;
+        let outer = format!("  union {union} ");
+        let (owner, offset) = record_layout(layout, &f.receiver, Some(&outer))?;
+        let start = usize::try_from(offset.ok_or_else(bad)?).map_err(|_| bad())?;
+        if inner != Some(0)
+            || storage.size < size
+            || storage.record_align < align
+            || storage.record_align > owner.record_align
+            || !start.is_multiple_of(storage.record_align)
+            || start.checked_add(storage.size).ok_or_else(bad)? > owner.dsize
+        {
+            return Err(bad());
+        }
+        (owner, offset)
+    } else {
+        record_layout(layout, &f.receiver, Some(&row))?
+    };
     let offset = u32::try_from(offset.ok_or_else(bad)?).map_err(|_| bad())?;
     if align > receiver.record_align
         || !(offset as usize).is_multiple_of(align)
@@ -160,9 +186,17 @@ fn llvm(f: &Reference, rec: &Record, addr: &Address, ir: &str) -> Result<()> {
             },
         )
     };
+    let result = if f.anonymous_union.is_some() {
+        "nonnull".to_owned()
+    } else {
+        format!(
+            "nonnull align {} dereferenceable({})",
+            addr.align, addr.size
+        )
+    };
     let head = format!(
-        "define {linkage} noundef nonnull align {} dereferenceable({}) ptr @{}(ptr noundef nonnull {effects}align {} {captures}dereferenceable(",
-        addr.align, addr.size, f.symbol, rec.record_align,
+        "define {linkage} noundef {result} ptr @{}(ptr noundef nonnull {effects}align {} {captures}dereferenceable(",
+        f.symbol, rec.record_align,
     );
     let mut lines = ir.lines();
     let (span, tail) = lines
@@ -248,6 +282,55 @@ mod tests {
     }
 
     #[test]
+    fn union_address_requires_the_exact_storage_and_address_calculation() {
+        let f = Reference {
+            symbol: "get".into(),
+            receiver: "view".into(),
+            name: "key".into(),
+            referent: "int".into(),
+            spelling: "int".into(),
+            inline: false,
+            anonymous_union: Some("view::(anonymous at main.cc:3:2)".into()),
+            parameter: None,
+            local_file: None,
+        };
+        // Clang leaves a space after an unnamed field's type.
+        let layout = concat!(
+            "0 | union view::(anonymous at main.cc:3:2)\n",
+            "0 |   int key\n",
+            "  | [sizeof=4, dsize=4, align=4,\n",
+            "0 | struct view\n",
+            "4 |   union view::(anonymous at main.cc:3:2) \n",
+            "  | [sizeof=8, dsize=8, align=4,",
+        );
+        let ir = "define hidden noundef nonnull ptr @get(ptr noundef nonnull readnone align 4 captures(ret: address, provenance) dereferenceable(8) %0) local_unnamed_addr #1 align 2 {
+  %2 = getelementptr inbounds nuw i8, ptr %0, i64 4
+  ret ptr %2
+}";
+        let (record, addr) = location(&f, layout).unwrap();
+        assert_eq!(addr.offset, 4);
+        llvm(&f, &record, &addr, ir).unwrap();
+        for changed in [
+            layout.replace("int key", "int other"),
+            layout.replace("0 |   int", "1 |   int"),
+            layout.replace("4 |   union", "8 |   union"),
+            layout.replace("0 | union", "0 | struct"),
+            layout.replacen("main.cc:3", "main.cc:4", 1),
+            layout.replace("sizeof=4", "sizeof=8"),
+            layout.replace("4 |   union", "2 |   union"),
+        ] {
+            assert!(location(&f, &changed).is_err());
+        }
+        for changed in [
+            ir.replace("i64 4", "i64 8"),
+            ir.replace("ret ptr %2", "%3 = load ptr, ptr %2\n  ret ptr %3"),
+            ir.replace("nonnull ptr", "nonnull align 4 dereferenceable(4) ptr"),
+        ] {
+            assert!(llvm(&f, &record, &addr, &changed).is_err());
+        }
+    }
+
+    #[test]
     fn reference_requires_exact_subobject_and_no_load() {
         let f = Reference {
             symbol: "get".into(),
@@ -256,6 +339,7 @@ mod tests {
             referent: "demo::data".into(),
             spelling: "data".into(),
             inline: true,
+            anonymous_union: None,
             parameter: None,
             local_file: None,
         };

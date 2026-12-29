@@ -71,12 +71,22 @@ fn record_layout(
     receiver: &str,
     field: Option<&str>,
 ) -> Result<(Record, Option<i32>)> {
+    record_layout_for(layout, receiver, field, false)
+}
+
+fn record_layout_for(
+    layout: &str,
+    receiver: &str,
+    field: Option<&str>,
+    union: bool,
+) -> Result<(Record, Option<i32>)> {
     let class = format!("0 | class {receiver}");
-    let record = format!("0 | struct {receiver}");
+    let tag = if union { "union" } else { "struct" };
+    let record = format!("0 | {tag} {receiver}");
     let mut lines = layout.lines();
     let mut found = None;
     while let Some(line) = lines.next() {
-        if line.trim() != class && line.trim() != record {
+        if (union || line.trim() != class) && line.trim() != record {
             continue;
         }
         if found.is_some() {

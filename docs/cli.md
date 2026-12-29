@@ -1092,6 +1092,18 @@ declaration, its size and alignment, and the byte displacement within
 the receiver. It rejects conversions, reference members, temporaries and
 loads of the field value.
 
+For an out-of-line const method returning `const void *`, use
+`"reference": "first"` together with `"union_address": true` when the
+body returns `&first` from a direct anonymous union. The postcondition
+must be `result == &self.first`. The verifier checks the built-in
+address operation, the implicit conversion to `const void *`, both
+field declarations and the layout of the union within the receiver.
+The selected member must start at offset zero within the union. The
+LLVM body and linked instructions must return the computed address
+without reading the storage. The caller must supply live aligned
+storage and a receiver for which forming this address is valid. Any
+later read needs a separate proof of lifetime and active membership.
+
 A const reference getter defined on a class inside a zero-argument
 function can use `"function_local": true` in the reference rule. The
 same symbol and file requirements as for local scalar getters apply.
