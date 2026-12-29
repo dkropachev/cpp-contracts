@@ -37,6 +37,8 @@ struct Method {
     field: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     guard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_type: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +46,8 @@ struct Method {
 struct ConstantSpec {
     target_id: String,
     constant: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     translation_unit: Option<String>,
 }
@@ -451,6 +455,19 @@ fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let module = if bridge { "scalar_bridge" } else { "scalar" };
     let mut project = AnTTProjectInput::new(module);
     let source = if bridge { &binding["binding"] } else { binding };
+    let backend = &source["backend"];
+    let spec = &source["specification"];
+    if spec.get("value_type").is_some() || backend["projection"].get("value_type").is_some() {
+        let field: contracts_exec::scalar_projection::Field =
+            serde_json::from_value(backend["projection"].clone())?;
+        if field.name != spec["field"] {
+            return Err("changed field name".into());
+        }
+        field.check_read(
+            spec["value_type"].as_str().ok_or("missing field type")?,
+            backend,
+        )?;
+    }
     let write = source["backend"]["projection"]["write"]
         .as_bool()
         .ok_or("missing scalar direction")?;
@@ -760,6 +777,7 @@ pub fn verify(
                 target_id: spec.target_id.clone(),
                 field: spec.field.clone(),
                 guard: None,
+                value_type: None,
             };
             let field = source::scalar(&method, first, &source, &roots)
                 .ok_or("unsupported inline field or contract")?;
@@ -881,8 +899,9 @@ pub fn verify(
         }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let literal = source::constant(spec.constant, first, &source, &roots)
-                .ok_or("unsupported Boolean return or contract")?;
+            let literal =
+                source::constant(spec.constant, spec.guard.as_deref(), first, &source, &roots)
+                    .ok_or("unsupported Boolean return or contract")?;
             (vec![contracts_exec::scalar_projection::check_constant(&literal, layout, &ir, &rebuilt, image)?], json!([
                 "A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply.",
                 "Only this exact implementation is checked. Callers must establish the dispatch target."
@@ -890,14 +909,45 @@ pub fn verify(
         }
         Selection::Scalar { methods, .. } => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let mut checks = String::new();
             let fields = methods
                 .iter()
                 .zip(&targets)
                 .map(|(g, (_, t))| {
-                    source::scalar(g, t, &source, &roots)
-                        .ok_or_else(|| format!("unsupported scalar method {}", t.qualified_name))
+                    if g.value_type.is_some() {
+                        source::stored(g, t, &source, &roots, layout, &mut checks)
+                    } else {
+                        source::scalar(g, t, &source, &roots)
+                    }
+                    .ok_or_else(|| format!("unsupported scalar method {}", t.qualified_name))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !checks.is_empty() {
+                // Reuse the exact expansion. Re-including the source would change
+                // __INCLUDE_LEVEL__ and could select a different definition.
+                let typed = work.path().join("types.ii");
+                let mut input = expanded.clone();
+                input.extend_from_slice(checks.as_bytes());
+                std::fs::write(&typed, input)?;
+                let checked = compiler_command(&compiler)
+                    .current_dir(build)
+                    .args(options)
+                    .args([
+                        "-Qunused-arguments",
+                        "-x",
+                        "c++-cpp-output",
+                        "-fsyntax-only",
+                    ])
+                    .arg(&typed)
+                    .output()?;
+                if !checked.status.success() {
+                    return Err(format!(
+                        "field type or copy check failed: {}",
+                        String::from_utf8_lossy(&checked.stderr)
+                    )
+                    .into());
+                }
+            }
             (contracts_exec::scalar_projection::check(&fields,layout,&ir,&rebuilt,image)?,json!([
                 "Only this exact implementation is checked. Callers must establish the dispatch target.",
                 "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
@@ -931,11 +981,27 @@ pub fn verify(
                     "The linked symbol table and its unique local file marker identify the producing translation unit."
                 ));
             }
-            if let Some(guard) = &methods[index].guard {
-                premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
+            if let Some(ty) = &methods[index].value_type {
+                let premise = if ty.ends_with(" *") {
+                    "The initialized pointer is represented by its 64-bit address. Provenance, lifetime and dereferences remain caller obligations."
+                } else {
+                    "Equality is identity of the copied unsigned object representation. No overloaded comparison is evaluated."
+                };
+                premises
+                    .as_array_mut()
+                    .ok_or("missing projection premises")?
+                    .push(json!(premise));
+            }
+        }
+        let guard = match &selection {
+            Selection::Scalar { methods, .. } => &methods[index].guard,
+            Selection::Constant(spec) => &spec.guard,
+            _ => &None,
+        };
+        if let Some(guard) = guard {
+            premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
                     format!("The caller must establish {guard}(self). This check does not establish the predicate or its satisfiability.")
                 ));
-            }
         }
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
             "source_sha256":source_sha,"translation_unit":unit_rel,"translation_unit_sha256":unit_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,

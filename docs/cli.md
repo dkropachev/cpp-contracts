@@ -621,6 +621,44 @@ optimized LLVM load or store, Boolean conversion when applicable, object
 instructions and linked symbol bytes. A mismatch rejects the group. Each element of
 `projections` has its own source proof and conditional symbol result.
 
+#### Reading a record or pointer field
+
+For an out-of-line const getter that returns the field by value, set
+`value_type` to the qualified C++ result type. Use one space before a
+pointer star. The same `guard` option applies.
+
+```json
+{
+  "methods": [
+    {
+      "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "field": "address",
+      "value_type": "demo::address"
+    },
+    {
+      "target_id": "clang:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "field": "filter",
+      "value_type": "demo::filter *"
+    }
+  ]
+}
+```
+
+Clang checks the getter's resolved type against the same preprocessed
+translation unit. This requires a publicly callable getter and a named
+type visible at the end of that unit. Each record must be standard layout,
+trivially copyable, trivially constructible from a const reference and
+trivially destructible, with a unique object representation. The layout
+must contain a single unsigned 32- or 64-bit integer, optionally wrapped
+in more single-field records, at offset zero without padding. The getter
+must copy the field directly. Equality means the unsigned word is identical.
+The proof makes no claim about a user-defined comparison operator.
+
+A pointer read returns the initialized 64-bit address. The caller remains
+responsible for provenance, lifetime and any use of the pointee. Both
+forms require the exact aligned load and return in LLVM, the object and
+the linked symbol. A conversion, extra computation or write fails the check.
+
 #### Checking a Boolean getter after inlining
 
 Use the same `contracts projection` command with an `inline_site` rule.
@@ -840,7 +878,10 @@ with the JSON rule below. Replace the example ID with the ID in the sidecar.
 The method must take no arguments. The body must consist of a single
 `return true;` or `return false;` matching the rule. The four clauses must
 require `true`, ensure `result == true` or `result == false` as selected,
-throw `false` and modify `nothing`. A return that becomes constant only
+throw `false` and modify `nothing`. For a named receiver precondition,
+replace `requires true` with the predicate and supply `guard` as for a field
+read. The predicate remains a caller obligation.
+A return that becomes constant only
 after optimization fails the source check. The checker binds the receiver
 and method to the full Itanium symbol and checks the LLVM Boolean return,
 the System V return in AL and the complete object and linked bodies.

@@ -25,6 +25,7 @@ impl Pair {
                 symbol: self.symbol.clone(),
                 name: self.fields[index].clone(),
                 spelling: "bool".into(),
+                value_type: None,
                 boolean: true,
                 bits: 8,
                 signed: false,

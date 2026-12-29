@@ -16,12 +16,16 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub symbol: String,
     pub receiver: String,
     pub name: String,
     pub spelling: String,
+    /// Canonical C++ type for a record copy or an object pointer load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
     pub boolean: bool,
     pub bits: u32,
     pub signed: bool,
@@ -31,7 +35,8 @@ pub struct Field {
     pub write: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Access {
     size: usize,
     offset: i32,
@@ -110,9 +115,128 @@ fn record_layout(
     found.ok_or_else(bad)
 }
 
+// Only a chain of single-member records ending in one unsigned word.
+// Offsets are relative to the outer record. Reject bases, siblings,
+// pointers, bitfields, unions, volatile members and padding at any level.
+pub fn word_layout(layout: &str, name: &str) -> Result<(String, u32)> {
+    let (record, _) = record_layout(layout, name, None)?;
+    let spellings = [format!("struct {name}"), format!("class {name}")];
+    let mut lines = layout.lines();
+    let spelling = lines
+        .find_map(|line| {
+            let tag = line.trim().strip_prefix("0 | ")?;
+            spellings.iter().find(|s| s.as_str() == tag)
+        })
+        .ok_or_else(bad)?;
+    let mut indent = 2;
+    loop {
+        let line = lines
+            .next()
+            .ok_or_else(bad)?
+            .trim()
+            .strip_prefix("0 | ")
+            .ok_or_else(bad)?;
+        if line.len() - line.trim_start().len() != indent {
+            return Err(bad());
+        }
+        let (ty, field) = line.trim_start().rsplit_once(' ').ok_or_else(bad)?;
+        if field.is_empty()
+            || !field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(bad());
+        }
+        let bits = match ty {
+            "unsigned int" => 32,
+            "unsigned long" | "unsigned long long" => 64,
+            _ if ty.starts_with("struct ") || ty.starts_with("class ") => {
+                indent += 2;
+                continue;
+            }
+            _ => return Err(bad()),
+        };
+        if !lines
+            .next()
+            .is_some_and(|l| l.trim().starts_with("| [sizeof="))
+            || record.size != record.dsize
+            || record.size != bits / 8
+        {
+            return Err(bad());
+        }
+        return Ok((spelling.clone(), bits as u32));
+    }
+}
+
+impl Field {
+    fn check_value_type(&self, ty: &str) -> Result<()> {
+        let base = ty.strip_suffix(" *").unwrap_or(ty);
+        if self.write
+            || self.boolean
+            || self.signed
+            || self.inline
+            || self.local_file.is_some()
+            || !base.split("::").all(|part| {
+                !part.is_empty()
+                    && !part.as_bytes()[0].is_ascii_digit()
+                    && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+        {
+            return Err(bad());
+        }
+        let valid = if ty.ends_with(" *") {
+            self.bits == 64
+                && (self.spelling == ty || Some(self.spelling.as_str()) == ty.rsplit("::").next())
+        } else {
+            matches!(self.bits, 32 | 64)
+                && ["struct ", "class "]
+                    .iter()
+                    .any(|p| self.spelling.strip_prefix(p) == Some(ty))
+        };
+        valid.then_some(()).ok_or_else(bad)
+    }
+
+    /// Reconstruct the complete load and return when replaying a typed getter.
+    pub fn check_read(&self, ty: &str, backend: &Value) -> Result<()> {
+        self.check_value_type(ty)?;
+        let a: Access = serde_json::from_value(backend["access"].clone()).map_err(|_| bad())?;
+        let width = (self.bits / 8) as usize;
+        let offset = usize::try_from(a.offset).map_err(|_| bad())?;
+        if self.value_type.as_deref() != Some(ty)
+            || self.bits != a.bits
+            || !a.record_align.is_power_of_two()
+            || a.record_align < width
+            || !offset.is_multiple_of(width)
+            || offset + width > a.dsize
+            || a.dsize > a.size
+        {
+            return Err(bad());
+        }
+        let code = bytes(&a, false)?;
+        let locations = backend["linked_image"]["locations"]
+            .as_array()
+            .ok_or_else(bad)?;
+        let mut matching = locations.iter().filter(|loc| loc["symbol"] == self.symbol);
+        let loc = matching.next().ok_or_else(bad)?;
+        if matching.next().is_some()
+            || loc["size"] != code.len()
+            || backend["body"] != json!(Body::leaf(&self.symbol, &code))
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
 fn access(layout: &str, f: &Field) -> Result<Access> {
     if !matches!(f.bits, 8 | 16 | 32 | 64) || (f.boolean && (f.bits != 8 || f.signed)) {
         return Err(bad());
+    }
+    if let Some(ty) = &f.value_type {
+        f.check_value_type(ty)?;
+        if !ty.ends_with(" *") && word_layout(layout, ty)? != (f.spelling.clone(), f.bits) {
+            return Err(bad());
+        }
     }
     let byte_width = (f.bits / 8) as usize;
     let ty = match (f.boolean, f.spelling.as_str()) {
@@ -245,6 +369,25 @@ fn read_header<'a>(
     local: bool,
     record: &Record,
 ) -> Result<std::str::Lines<'a>> {
+    let defined = if result == "void" { "" } else { "noundef " };
+    abi_header(
+        ir,
+        symbol,
+        &format!("{defined}{result}"),
+        inline,
+        local,
+        record,
+    )
+}
+
+fn abi_header<'a>(
+    ir: &'a str,
+    symbol: &str,
+    result: &str,
+    inline: bool,
+    local: bool,
+    record: &Record,
+) -> Result<std::str::Lines<'a>> {
     let (linkage, read, attrs, separator, end) = if local {
         (
             "internal",
@@ -270,8 +413,7 @@ fn read_header<'a>(
             " align 2 {",
         )
     };
-    let defined = if result == "void" { "" } else { "noundef " };
-    let head = format!("define {linkage} {defined}{result} @{symbol}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",record.record_align);
+    let head = format!("define {linkage} {result} @{symbol}(ptr noundef nonnull {read}align {} {attrs}dereferenceable(",record.record_align);
     let mut lines = ir.lines();
     let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
     let header = lines
@@ -311,14 +453,21 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         dsize: a.dsize,
         record_align: a.record_align,
     };
-    let mut lines = read_header(
-        ir,
-        &f.symbol,
-        &result,
-        f.inline,
-        f.local_file.is_some(),
-        &record,
-    )?;
+    let pointer = f.value_type.as_ref().is_some_and(|t| t.ends_with(" *"));
+    let mut lines = if pointer {
+        read_header(ir, &f.symbol, "ptr", false, false, &record)?
+    } else if f.value_type.is_some() {
+        abi_header(ir, &f.symbol, &result, false, false, &record)?
+    } else {
+        read_header(
+            ir,
+            &f.symbol,
+            &result,
+            f.inline,
+            f.local_file.is_some(),
+            &record,
+        )?
+    };
     let number = |s: &str| s.parse::<usize>().map_err(|_| bad());
     let (dest, ptr) = if a.offset == 0 {
         (2, 0)
@@ -332,10 +481,12 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         }
         (3, 2)
     };
-    let load = format!(
-        "  %{dest} = load i{}, ptr %{ptr}, align {align}, !tbaa !",
-        a.bits
-    );
+    let loaded = if pointer {
+        "ptr".to_owned()
+    } else {
+        format!("i{}", a.bits)
+    };
+    let load = format!("  %{dest} = load {loaded}, ptr %{ptr}, align {align}, !tbaa !");
     let meta = lines
         .next()
         .and_then(|s| s.strip_prefix(&load))
@@ -355,7 +506,7 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         }
     } else {
         number(meta)?;
-        if lines.next() != Some(&format!("  ret i{} %{dest}", a.bits)) {
+        if lines.next() != Some(&format!("  ret {loaded} %{dest}")) {
             return Err(bad());
         }
     }
@@ -560,11 +711,81 @@ mod tests {
     }
 
     #[test]
+    fn copied_records_must_cover_exactly_one_unsigned_word() {
+        let text = "0 | struct demo::word
+0 |   struct demo::inner x
+0 |     unsigned int raw
+  | [sizeof=4, dsize=4, align=1,";
+        assert_eq!(
+            word_layout(text, "demo::word").unwrap(),
+            ("struct demo::word".into(), 32)
+        );
+        for (from, to) in [
+            ("raw", "raw\n0 |   unsigned int other"),
+            ("unsigned int", "volatile unsigned int"),
+            ("unsigned int", "int"),
+            ("struct demo::inner", "union demo::inner"),
+            ("struct demo::inner x", "struct demo::inner (base)"),
+            ("0 |     ", "1 |     "),
+            ("0 |     ", "0:0-31 |     "),
+            ("sizeof=4", "sizeof=8"),
+            ("dsize=4", "dsize=3"),
+        ] {
+            assert!(
+                word_layout(&text.replace(from, to), "demo::word").is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_reads_bind_the_pointer_load_and_complete_body() {
+        let mut f = Field {
+            symbol: "get".into(),
+            receiver: "demo::view".into(),
+            name: "ptr".into(),
+            spelling: "item *".into(),
+            value_type: Some("demo::item *".into()),
+            boolean: false,
+            bits: 64,
+            signed: false,
+            inline: false,
+            local_file: None,
+            write: false,
+        };
+        let layout = "0 | struct demo::view\n8 |   item * ptr\n  | [sizeof=16, dsize=16, align=8,";
+        let a = access(layout, &f).unwrap();
+        let ir="define hidden noundef ptr @get(ptr noundef nonnull readonly align 8 captures(none) dereferenceable(16) %0) local_unnamed_addr #0 align 2 {
+  %2 = getelementptr inbounds nuw i8, ptr %0, i64 8
+  %3 = load ptr, ptr %2, align 8, !tbaa !2
+  ret ptr %3
+}";
+        llvm(ir, &f, &a).unwrap();
+        for (from, to) in [
+            ("load ptr", "load i64"),
+            ("ret ptr %3", "ret ptr %0"),
+            ("i64 8", "i64 4"),
+        ] {
+            assert!(llvm(&ir.replace(from, to), &f, &a).is_err());
+        }
+        let ty = "demo::item *";
+        let mut backend = json!({"access":a,"body":Body::leaf("get",&[0x48,0x8b,0x47,8,0xc3]),
+            "linked_image":{"locations":[{"symbol":"get","size":5}]}});
+        f.check_read(ty, &backend).unwrap();
+        assert!(f.check_read("other::item *", &backend).is_err());
+        backend["access"]["offset"] = json!(0);
+        assert!(f.check_read(ty, &backend).is_err());
+        f.write = true;
+        assert!(access(layout, &f).is_err());
+    }
+
+    #[test]
     fn boolean_is_a_canonical_byte_at_the_exact_field_offset() {
         let field = Field {
             symbol: "read".into(),
             receiver: "demo::view".into(),
             name: "enabled".into(),
+            value_type: None,
             spelling: "bool".into(),
             boolean: true,
             bits: 8,
@@ -606,6 +827,7 @@ mod tests {
             symbol: "get".into(),
             receiver: "demo::packet".into(),
             name: "value".into(),
+            value_type: None,
             spelling: "short".into(),
             boolean: false,
             bits: 16,
@@ -638,6 +860,7 @@ mod tests {
             symbol: "set".into(),
             receiver: "demo::packet".into(),
             name: "flag".into(),
+            value_type: None,
             spelling: "bool".into(),
             boolean: true,
             bits: 8,

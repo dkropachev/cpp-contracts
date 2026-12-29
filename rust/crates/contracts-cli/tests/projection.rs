@@ -124,6 +124,28 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let mut changed = proof.report().clone();
     changed["bridge"] = changed["source"]["antt_receipt"].clone();
     assert!(contracts_verify::projection::check_record(&changed).is_err());
+    if proof.report()["source"]["binding"]["specification"]["value_type"].is_string() {
+        for (path, value) in [
+            ("/source/binding/backend/access/offset", json!(1)),
+            (
+                "/source/binding/backend/projection/value_type",
+                json!("other::word"),
+            ),
+            (
+                "/source/binding/specification/value_type",
+                json!("other::word"),
+            ),
+            ("/source/binding/backend/projection/write", json!(true)),
+            ("/source/binding/backend/body/code", json!("c3")),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "reference-projection" {
         for (path, value) in [
             ("/source/binding/backend/address/offset", json!(7)),
@@ -499,6 +521,92 @@ fn build(root: &std::path::Path) -> impl Fn(ExitCode) -> Value + '_ {
     }
 }
 #[test]
+fn stored_values_require_exact_types_and_trivial_word_copies() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let src = root.join("include/view.cc");
+    let side = root.join("include/view.cc.contracts.hpp");
+    let spec = root.join("spec.json");
+    let body = "#include <cstddef>
+namespace other { struct item {}; }
+namespace demo {
+struct item {};
+struct value { unsigned int raw; };
+struct view {
+ value field;
+ item *ptr;
+ value read() const;
+ item *get() const;
+};
+value view::read() const {return field;}
+item *view::get() const {return ptr;}
+}
+int main(){return 0;}
+";
+    let check = |body: &str, pointer_type: &str, expected: ExitCode| {
+        fs::write(&src, body).unwrap();
+        let mut sidecar = String::new();
+        let mut methods = vec![];
+        for (key, name, ty, field, sep) in [
+            ("a", "read", "demo::value", "field", " "),
+            ("b", "get", pointer_type, "ptr", ""),
+        ] {
+            let id = format!("clang:{}", key.repeat(64));
+            let offset = body.rfind(&format!("{name}()")).unwrap();
+            let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":body[..offset].lines().count(),
+                "column":offset - body[..offset].rfind('\n').unwrap(),"offset":offset},
+                "ownership":"definition","canonical_signature":format!("{ty}{sep}() const"),
+                "qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+                "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+            sidecar.push_str(&format!("//@ target demo::view::{name}() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\n{ty} contract_{}(const view& self);\n\n",key.repeat(20)));
+            methods.push(json!({"target_id":id,"field":field,"value_type":ty}));
+        }
+        fs::write(&side, sidecar).unwrap();
+        fs::write(&spec, json!({"methods":methods}).to_string()).unwrap();
+        build(root)(expected)
+    };
+    let ptr = "demo::item *";
+    let report = check(body, ptr, ExitCode::Pass);
+    let run = build(root);
+    for (i, code, assumption) in [
+        (0, "8b07c3", "unsigned object representation"),
+        (1, "488b4708c3", "Provenance"),
+    ] {
+        let b = &report["projections"][i]["binding"];
+        assert_eq!(b["backend"]["body"]["code"], code);
+        assert!(b["premises"].to_string().contains(assumption));
+        let offset = b["backend"]["linked_image"]["locations"][i]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let image = root.join("app");
+        let mut bytes = fs::read(&image).unwrap();
+        bytes[offset] ^= 1;
+        fs::write(&image, &bytes).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+        bytes[offset] ^= 1;
+        fs::write(&image, &bytes).unwrap();
+    }
+    let fail = ExitCode::ToolOrIntegrityError;
+    check(body, "other::item *", fail);
+    check(body, "demo::item **", fail);
+    for replacement in [
+        "unsigned int raw; value(const value& x) noexcept : raw(x.raw) {}",
+        "unsigned int raw, extra;",
+        "volatile unsigned int raw;",
+        "unsigned int raw:32;",
+    ] {
+        check(&body.replace("unsigned int raw;", replacement), ptr, fail);
+    }
+    check(&body.replace("return ptr;", "return ptr + 0;"), ptr, fail);
+}
+
+#[test]
 fn virtual_bool_implementations_bind_the_header_unit_and_literal() {
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
         return;
@@ -578,6 +686,25 @@ struct flags : base {
         bytes[offset + 1] ^= 1;
         fs::write(&image, &bytes).unwrap();
     }
+    let mut guarded = specs[0].clone();
+    fs::write(
+        &side,
+        contracts.replacen(
+            "requires true",
+            "antt allowed(self) -> bool\n//@ requires allowed(self)",
+            1,
+        ),
+    )
+    .unwrap();
+    fs::write(&spec, guarded.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    guarded["guard"] = json!("allowed");
+    fs::write(&spec, guarded.to_string()).unwrap();
+    assert!(run(ExitCode::Pass)["binding"]["premises"]
+        .to_string()
+        .contains("allowed(self)"));
+    fs::write(&side, &contracts).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
     let mut wrong = specs[0].clone();
     wrong["translation_unit"] = json!("include/flags.hh");
     fs::write(&spec, wrong.to_string()).unwrap();
