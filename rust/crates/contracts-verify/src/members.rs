@@ -1242,8 +1242,14 @@ pub fn primary_read_contract(
     let guards: Vec<_> = t.antt_decls.iter().map(|d| d.name.as_str()).collect();
     read.matches(t, member)
         && !t.bind.template_context.is_empty()
-        && getter_requirements(t, &eq.clause, &guards, suffix)
-        && (!matches!(member, Member::Getter(Read::RefField(_)))
+        && match member {
+            Member::Getter(Read::DerefField(field)) => {
+                direct::dereference_requirements(t, &guards, field)
+                    && getter_frame(t, &eq.clause, suffix, guards.len() + 1)
+            }
+            _ => getter_requirements(t, &eq.clause, &guards, suffix),
+        }
+        && (!matches!(member, Member::Getter(Read::RefField(_) | Read::DerefField(_)))
             || matches!(t.stub.params.as_slice(), [p]
                 if p.name == "self" && p.is_ref && p.is_const == t.bind.qualifiers.is_const))
         && equation(member, &eq.clause).is_some_and(|actual| {
@@ -1318,6 +1324,10 @@ pub(crate) fn bool_constant_contract(t: &TargetBlock, post: &str, guards: &[&str
 }
 
 fn getter_requirements(t: &TargetBlock, post: &str, guards: &[&str], suffix: &str) -> bool {
+    direct::preconditions(t, guards) && getter_frame(t, post, suffix, guards.len().max(1))
+}
+
+fn getter_frame(t: &TargetBlock, post: &str, suffix: &str, requirements: usize) -> bool {
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
     let signature_matches = matches!(
@@ -1333,8 +1343,7 @@ fn getter_requirements(t: &TargetBlock, post: &str, guards: &[&str], suffix: &st
         && t.bind.ownership.as_deref() == Some("definition")
         && t.bind.template_parameters.is_empty()
         && t.is_pure
-        && direct::preconditions(t, guards)
-        && t.clauses.len() == 3 + guards.len().max(1)
+        && t.clauses.len() == 3 + requirements
         && singleton(t.ensures(), post)
         && singleton(t.throws(), "false")
         && singleton(t.modifies(), "nothing")

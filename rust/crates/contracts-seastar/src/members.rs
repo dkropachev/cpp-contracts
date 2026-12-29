@@ -149,6 +149,7 @@ pub fn verify(
         "Initialized scalar or pointer fields of a live object, or distinct writable fields during construction or setter execution, with no interference.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
         "For constructors and setters, written fields are distinct non-bitfields and all stored values fit; pointer values preserve identity without dereference.".to_string(),
+        "A reference returned through a pointer requires a live, initialized, nonvolatile referent with stable identity and no interference. The caller keeps it alive throughout use. The modeled nonzero pointer denotes that referent.".to_string(),
         MEMBER_EFFECTS.to_string(),
         "Arithmetic, zero-comparisons and power-of-two bitmasks use the unsigned LP64 word width. Mathematical interpretations require no wraparound.".to_string()
     ]);
@@ -462,7 +463,9 @@ pub(crate) fn caller_precondition(
     t: &contracts_sidecar::TargetBlock,
     complete: bool,
 ) -> Option<String> {
-    if !complete || t.antt_decls.is_empty() {
+    if !complete || (t.antt_decls.is_empty()
+        && !t.requires().iter().any(|req| req.text.ends_with(" != nullptr")))
+    {
         return None;
     }
     Some(

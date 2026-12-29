@@ -463,13 +463,28 @@ fn pointer_and_reference_reads_require_a_matching_canonical_result_and_primary()
         ("derived", "const node &", " const", "count", false),
         ("mutable node", "const node &", " const", "count", false),
         ("T", "T &", "", "count", false),
+        ("T *", "T &", " const", "*count", true),
+        ("mutable T *", "T &", " const", "*count", true),
+        ("T *", "T &", "", "*count", true),
+        ("T *", "const T &", " const", "*count", true),
+        ("derived *", "node &", "", "*count", false),
+        ("node *volatile", "node &", "", "*count", false),
+        ("T *", "T &", "", "*(count + 1)", false),
+        ("T *", "T &", "", "*other", false),
     ] {
         let (base, prefix, attr) = match (ret, cv, expect) {
             ("demo::node *", _, true) => (": base", "virtual ", " override"),
             ("node *", " const", true) => (": base", "", " final"),
             _ => ("", "", ""),
         };
-        let other = if ret.ends_with('&') { "node" } else { "node *" };
+        let indirect = expr.starts_with('*');
+        let other = if indirect {
+            "T *"
+        } else if ret.ends_with('&') {
+            "node"
+        } else {
+            "node *"
+        };
         let unit=format!("namespace demo {{\nstruct node {{}}; struct derived : node {{}};\nstruct base {{ virtual node *size(){cv} noexcept = 0; }};\ntemplate<class T> struct box {base} {{\n using alias = node; {field} count; {other} other;\n {prefix}{ret}size(){cv} noexcept{attr} {{ return {expr}; }}\n}};\ntemplate struct box<node>;\n}}\n");
         std::fs::write(&file, &unit).unwrap();
         let ast = std::process::Command::new(&compiler)
@@ -497,8 +512,15 @@ fn pointer_and_reference_reads_require_a_matching_canonical_result_and_primary()
             .iter()
             .find(|f| f.qualified_name == "demo::box::size" && f.template_context.len() == 1)
             .unwrap();
+        let contract = if indirect {
+            target()
+                .replace("requires true", "requires self.count != nullptr")
+                .replace("result == self.count", "result == *self.count")
+        } else {
+            target()
+        };
         let mut block = parse(
-            &target()
+            &contract
                 .replace("unsigned long () const noexcept", &f.canonical_signature)
                 .replace(
                     "const void* self",
@@ -535,13 +557,33 @@ fn pointer_and_reference_reads_require_a_matching_canonical_result_and_primary()
                 .unwrap();
             batch.primary.get(&b.bind.id).is_some_and(|read| {
                 let m = &batch.members[&b.bind.id];
-                equation(m, "result == self.count")
+                equation(m, &b.ensures()[0].text)
                     .is_some_and(|eq| primary_read_contract(b, m, &eq, read))
             })
         };
         assert_eq!(check(&block), expect, "{unit} {f:#?}");
         if expect {
             let mut wrong = block.clone();
+            if indirect {
+                for pre in ["true", "self.other != nullptr", "self.count == nullptr"] {
+                    wrong.clauses[0].text = pre.into();
+                    assert!(!check(&wrong), "{pre}");
+                }
+                wrong = block.clone();
+                wrong.clauses[1].text = "result == self.count".into();
+                assert!(!check(&wrong));
+                let guarded = parse(&contract.replace(
+                    "//@ requires self.count",
+                    "//@ antt live(self) -> bool\n//@ requires live(self)\n//@ requires self.count",
+                ));
+                wrong = block.clone();
+                wrong.clauses = guarded.clauses;
+                wrong.antt_decls = guarded.antt_decls;
+                assert!(check(&wrong));
+                wrong.clauses.swap(0, 1);
+                assert!(!check(&wrong));
+                wrong = block.clone();
+            }
             let kind = if ret.ends_with('&') { "&" } else { "*" };
             wrong.bind.canonical_signature = format!("other::node {kind}(){cv} noexcept");
             assert!(!check(&wrong));

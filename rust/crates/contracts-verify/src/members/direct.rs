@@ -14,7 +14,22 @@ pub(super) fn preconditions(t: &TargetBlock, guards: &[&str]) -> bool {
     if guards.is_empty() {
         return t.antt_decls.is_empty() && singleton(t.requires(), "true");
     }
+    named_requirements(t, guards, &t.requires())
+}
+
+pub(super) fn dereference_requirements(t: &TargetBlock, guards: &[&str], field: &str) -> bool {
     let requirements = t.requires();
+    let Some((nonnull, named)) = requirements.split_last() else {
+        return false;
+    };
+    nonnull.text == format!("self.{field} != nullptr") && named_requirements(t, guards, named)
+}
+
+fn named_requirements(
+    t: &TargetBlock,
+    guards: &[&str],
+    requirements: &[&contracts_sidecar::ContractClause],
+) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     guards.len() == requirements.len()
         && guards.len() == t.antt_decls.len()
