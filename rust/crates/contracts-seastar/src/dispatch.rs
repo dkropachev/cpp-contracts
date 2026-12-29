@@ -86,3 +86,96 @@ pub(crate) fn check_entries(entries: &[Evidence], evidence: &Value, others: usiz
             .contains(&format!("clang.pure_virtual.{id}")));
     }
 }
+
+// The JSON AST carries the written type, which may contain typedefs.
+// Index the same source with the pinned C API before accepting aliases.
+const LIBCLANG: &str = "/usr/local/lib64/libclang.so.22.1.8";
+const DIGEST: &str = "845410055bd559e18edf124165f60ca70c9a8d5bd33563ced2f26b4d3a9a7829";
+
+fn fail(e: impl std::fmt::Display) -> SeastarError {
+    SeastarError::FullVerify(format!("canonical virtual declarations: {e}"))
+}
+
+fn check_library() -> Result<(), SeastarError> {
+    if sha256_file(Path::new(LIBCLANG))? != DIGEST {
+        return Err(fail("pinned libclang changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn replay(evidence: &Value) -> Result<(), SeastarError> {
+    let mut used = false;
+    for row in evidence["pure_virtual_declarations"]
+        .as_array()
+        .ok_or_else(|| fail("missing declarations"))?
+    {
+        if let Some(binding) = row["declaration"].get("canonicalization") {
+            if binding["libclang_sha256"] != DIGEST
+                || binding["usr"].as_str().is_none_or(str::is_empty)
+                || binding["spelling"].as_str().is_none_or(str::is_empty)
+            {
+                return Err(fail("missing canonical type evidence"));
+            }
+            used = true;
+        }
+    }
+    if used {
+        check_library()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve(
+    batch: &mut contracts_frontend_cpp::members::MemberBatch,
+    root: &Path,
+    probe: &Path,
+    profile: &str,
+    flags: &[String],
+    includes: &[&str],
+    deps: &BTreeMap<String, String>,
+) -> Result<(), SeastarError> {
+    use contracts_frontend_cpp::{
+        libclang::LibClang, CompileCommandEntry, ProfileSpec, ScopeFilter,
+    };
+    if !batch.needs_canonical_types() {
+        return Ok(());
+    }
+    check_library()?;
+    let lib = LibClang::load(Some(Path::new(LIBCLANG))).map_err(fail)?;
+    if lib.identity().sha256.as_deref() != Some(DIGEST) {
+        return Err(fail("loaded library differs"));
+    }
+    let mut args: Vec<_> = flags
+        .iter()
+        .filter(|a| !a.starts_with("-std="))
+        .cloned()
+        .collect();
+    for dir in includes {
+        args.push("-I".into());
+        args.push(
+            root.join(dir)
+                .to_str()
+                .ok_or_else(|| fail("invalid include directory"))?
+                .to_owned(),
+        );
+    }
+    let dialect = flags
+        .iter()
+        .find_map(|s| s.strip_prefix("-std="))
+        .ok_or_else(|| fail("missing C++ dialect"))?;
+    let spec = ProfileSpec::new(profile, dialect, "", vec![]);
+    let entry = CompileCommandEntry {
+        directory: root.to_owned(),
+        file: probe.to_owned(),
+        rel_path: None,
+        cleaned_args: args,
+        is_header_probe: false,
+        exclusion_reason: None,
+        context_id: profile.to_owned(),
+    };
+    let scope =
+        ScopeFilter::new(root, vec!["include".into(), "src".into()], vec![]).map_err(fail)?;
+    batch
+        .resolve_virtuals(&lib, &entry, &spec, &scope, deps)
+        .map_err(fail)
+}

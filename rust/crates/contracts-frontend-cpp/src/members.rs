@@ -3818,7 +3818,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 struct Extraction {
     constructors: BTreeMap<String, CompleteConstructor>,
     forwards: primary::Forwards,
-    dispatch: BTreeMap<String, Option<PureVirtual>>,
+    dispatch: BTreeMap<String, Option<dispatch::Candidate>>,
     primary: BTreeMap<String, Option<primary::Operation>>,
     found: BTreeMap<String, Member>,
     seen: BTreeSet<String>,
@@ -3874,7 +3874,7 @@ fn walk_decl(
                                 if in_specialization {
                                     None
                                 } else {
-                                    PureVirtual::check(parent, block, n)
+                                    dispatch::Candidate::check(parent, block, n)
                                 }
                             });
                     } else if !state.poisoned.contains(id) {
@@ -4047,7 +4047,9 @@ pub fn extract_from_reader<R: BufRead>(
     Ok(extract_with_primary_methods(root, reader, targets)?.members)
 }
 
+#[derive(Default)]
 pub struct MemberBatch {
+    aliases: BTreeMap<String, dispatch::Candidate>,
     pub constructors: BTreeMap<String, CompleteConstructor>,
     pub dispatch: BTreeMap<String, PureVirtual>,
     pub members: BTreeMap<String, Member>,
@@ -4117,9 +4119,20 @@ pub fn extract_with_primary_methods<R: BufRead>(
         }
     }
     state.constructors.retain(|id, _| state.found.contains_key(id));
+    let mut dispatch = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for (id, candidate) in state.dispatch {
+        if let Some(candidate) = candidate {
+            match candidate.split() {
+                Ok(declaration) => { dispatch.insert(id, declaration); }
+                Err(pending) => { aliases.insert(id, *pending); }
+            }
+        }
+    }
     Ok(MemberBatch {
         constructors: state.constructors,
-        dispatch: state.dispatch.into_iter().filter_map(|(id, d)| Some((id, d?))).collect(),
+        dispatch,
+        aliases,
         members: state.found,
         primary,
         empty,

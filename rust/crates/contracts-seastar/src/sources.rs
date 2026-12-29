@@ -130,10 +130,10 @@ fn run_tu(
     let rel = &task.sc.source_relpath;
     let include = source_probe_inputs(root, compiler, flags, rel)?;
 
+    let tmp = tempfile::tempdir().map_err(fail)?;
     let run_ast = |tag: &str,
                    consume: &mut dyn FnMut(std::process::ChildStdout) -> Result<(), SeastarError>|
-     -> Result<(), SeastarError> {
-        let tmp = tempfile::tempdir().map_err(fail)?;
+     -> Result<_, SeastarError> {
         let probe = tmp.path().join(format!("{tag}.cc"));
         let dep = tmp.path().join(format!("{tag}.d"));
         let stderr_path = tmp.path().join(format!("{tag}.stderr"));
@@ -183,13 +183,11 @@ fn run_tu(
                 "dependencies changed during extraction of {rel} in {profile}"
             )));
         }
-        Ok(())
+        Ok((probe, deps))
     };
 
     let mut deleted = BTreeMap::new();
-    let mut members = BTreeMap::new();
-    let mut constructors = BTreeMap::new();
-    let mut dispatch = BTreeMap::new();
+    let mut batch = contracts_frontend_cpp::members::MemberBatch::default();
 
     if !task.del_targets.is_empty() {
         run_ast("src_del", &mut |stdout| {
@@ -198,23 +196,21 @@ fn run_tu(
         })?;
     }
     if !task.mem_targets.is_empty() {
-        run_ast("src_mem", &mut |stdout| {
-            let extracted = extract_members(root, BufReader::new(stdout), &task.mem_targets)
+        let (probe, deps) = run_ast("src_mem", &mut |stdout| {
+            batch = extract_members(root, BufReader::new(stdout), &task.mem_targets)
                 .map_err(fail)?;
-            members = extracted.members;
-            constructors = extracted.constructors;
-            dispatch = extracted.dispatch;
             Ok(())
         })?;
+        crate::dispatch::resolve(&mut batch, root, &probe, profile, flags, &["", "include", "src"], &deps)?;
     }
 
     Ok(TuOutput {
         relpath: rel.clone(),
         include,
         deleted,
-        members,
-        constructors,
-        dispatch,
+        members: batch.members,
+        constructors: batch.constructors,
+        dispatch: batch.dispatch,
     })
 }
 
@@ -574,6 +570,7 @@ pub(crate) fn replay(
         )));
     }
     let flags = &batch.flags;
+    crate::dispatch::replay(&report["evidence"])?;
     let probes = checked_probes(&report["evidence"])?;
     let work: Vec<(&str, &Value)> = probes.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let queue = Mutex::new(VecDeque::from(work));

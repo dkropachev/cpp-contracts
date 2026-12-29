@@ -1,13 +1,17 @@
 //! A pure virtual declaration establishes a dispatch obligation. A qualified
 //! call can still reach a separate definition of the same method.
 use super::{children, primary::Parent, TargetBlock, Value};
+use crate::libclang::ExtractedFunction;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
 pub struct PureVirtual {
     receiver: String,
     method: String,
     signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canonicalization: Option<Canonicalization>,
     symbol: String,
     owner_file: String,
     line: usize,
@@ -15,7 +19,19 @@ pub struct PureVirtual {
     offset: u64,
 }
 
-impl PureVirtual {
+#[derive(Debug, Serialize)]
+struct Canonicalization {
+    spelling: String,
+    usr: String,
+    libclang_sha256: String,
+}
+
+pub(super) struct Candidate {
+    spelling: String,
+    declaration: PureVirtual,
+}
+
+impl Candidate {
     pub(super) fn check(parent: Parent<'_>, block: &TargetBlock, node: &Value) -> Option<Self> {
         let Parent::Record(record) = parent else {
             return None;
@@ -38,7 +54,7 @@ impl PureVirtual {
             || node["explicitlyDeleted"] == true
             || !node["explicitlyDefaulted"].is_null()
             || node["storageClass"] == "static"
-            || node["type"]["qualType"].as_str()? != signature
+            || node["type"]["qualType"].as_str()?.is_empty()
             || children(node)
                 .iter()
                 .any(|item| !matches!(item["kind"].as_str(), Some("ParmVarDecl" | "FullComment")))
@@ -72,14 +88,128 @@ impl PureVirtual {
         }
         let owner = &block.bind.owner;
         Some(Self {
-            receiver: receiver.into(),
-            method: method.into(),
-            signature: signature.clone(),
-            symbol: symbol.into(),
-            owner_file: owner.file.clone(),
-            line: owner.line,
-            column: owner.column?,
-            offset: owner.offset?,
+            spelling: node["type"]["qualType"].as_str()?.to_owned(),
+            declaration: PureVirtual {
+                canonicalization: None,
+                receiver: receiver.into(),
+                method: method.into(),
+                signature: signature.clone(),
+                symbol: symbol.into(),
+                owner_file: owner.file.clone(),
+                line: owner.line,
+                column: owner.column?,
+                offset: owner.offset?,
+            },
         })
+    }
+
+    pub(super) fn split(self) -> Result<PureVirtual, Box<Self>> {
+        if self.spelling == self.declaration.signature {
+            Ok(self.declaration)
+        } else {
+            Err(Box::new(self))
+        }
+    }
+
+    fn resolve(mut self, function: &ExtractedFunction, library: &str) -> Option<PureVirtual> {
+        let d = &self.declaration;
+        if !function.qualifiers.is_pure_virtual
+            || !function.qualifiers.is_virtual
+            || function.qualifiers.is_static
+            || function.qualifiers.ref_qualifier != "none"
+            || function.classification != "declaration-only"
+            || function.ownership != "declaration"
+            || !function.template_context.is_empty()
+            || !function.template_parameters.is_empty()
+            || function.usr.is_empty()
+            || function.signature != self.spelling
+            || function.canonical_signature != d.signature
+            || function.qualified_name != format!("{}::{}", d.receiver, d.method)
+            || function.spelling_location != function.owner
+            || function.owner.file != d.owner_file
+            || function.owner.line as usize != d.line
+            || u64::from(function.owner.column) != d.column
+            || u64::from(function.owner.offset) != d.offset
+        {
+            return None;
+        }
+        self.declaration.canonicalization = Some(Canonicalization {
+            spelling: self.spelling,
+            usr: function.usr.clone(),
+            libclang_sha256: library.to_owned(),
+        });
+        Some(self.declaration)
+    }
+}
+
+impl super::MemberBatch {
+    pub fn needs_canonical_types(&self) -> bool {
+        !self.aliases.is_empty()
+    }
+
+    /// The spelling comes from the independent JSON AST. Only a matching
+    /// native cursor can bind that spelling to the inventory signature.
+    pub fn resolve_virtuals(
+        &mut self,
+        lib: &crate::libclang::LibClang,
+        entry: &crate::CompileCommandEntry,
+        profile: &crate::ProfileSpec,
+        scope: &crate::ScopeFilter,
+        deps: &BTreeMap<String, String>,
+    ) -> Result<(), crate::CppFrontendError> {
+        use contracts_schema::sha256_file;
+        fn fail(reason: impl ToString) -> crate::CppFrontendError {
+            crate::CppFrontendError::Extraction(reason.to_string())
+        }
+        let root = &scope.source_root;
+        let probe = &entry.file;
+        let library = lib
+            .identity()
+            .sha256
+            .as_deref()
+            .ok_or_else(|| fail("unidentified libclang"))?;
+        let inventory = lib.extract_translation_unit(entry, profile, scope)?;
+        if inventory.status != "parsed" {
+            return Err(fail(format!(
+                "libclang rejected {}: {:?}",
+                profile.id,
+                inventory.diagnostics.iter().find(|d| d.severity >= 3)
+            )));
+        }
+        // The driver also tracks file-existence queries. Every opened file
+        // must match, even when the driver spells its system path differently.
+        let mut measured = BTreeMap::new();
+        for (path, digest) in deps {
+            let file = root.join(path).canonicalize().map_err(fail)?;
+            if measured
+                .insert(file, digest)
+                .is_some_and(|prior| prior != digest)
+            {
+                return Err(fail("conflicting dependency digests"));
+            }
+        }
+        let probe_sha = sha256_file(probe)?;
+        measured.insert(probe.canonicalize().map_err(fail)?, &probe_sha);
+        for d in &inventory.dependencies {
+            let file = root.join(&d.path).canonicalize().map_err(fail)?;
+            if measured.get(&file).copied() != Some(&d.sha256) {
+                return Err(fail(format!("unmatched dependency {}", d.path)));
+            }
+        }
+        let mut by_id = BTreeMap::new();
+        for function in &inventory.functions {
+            by_id
+                .entry(&function.id)
+                .and_modify(|row| *row = None)
+                .or_insert(Some(function));
+        }
+        for (id, candidate) in std::mem::take(&mut self.aliases) {
+            if let Some(Some(f)) = by_id.get(&id) {
+                if let Some(proof) = candidate.resolve(f, library) {
+                    self.dispatch.insert(id, proof);
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -121,6 +121,7 @@ pub(crate) fn replay(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail());
     }
+    crate::dispatch::replay(&member["evidence"])?;
     for evidence in [&member["evidence"], &deleted_batch["evidence"]] {
         let source = evidence["probe"].as_str().ok_or_else(fail)?;
         if evidence["flags"] != serde_json::json!(batch.flags)

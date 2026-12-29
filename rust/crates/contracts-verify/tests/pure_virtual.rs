@@ -101,3 +101,86 @@ fn clang_separates_the_declaration_from_an_out_of_line_definition() {
         );
     }
 }
+
+#[test]
+fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
+    use contracts_frontend_cpp::{
+        libclang::LibClang, CompileCommandEntry, ProfileSpec, ScopeFilter,
+    };
+    use std::collections::BTreeMap;
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let lib = LibClang::load(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("iface.hh");
+    let unit="namespace demo { using flag = bool; struct iface {\n virtual flag ready() const = 0;\n virtual flag ready(int) const = 0;\n}; }";
+    std::fs::write(&file, unit).unwrap();
+    let probe = root.join("probe.cc");
+    std::fs::write(&probe, "#include \"iface.hh\"\n").unwrap();
+    let ast = std::process::Command::new(compiler)
+        .args([
+            "-std=c++23",
+            "-fsyntax-only",
+            "-Xclang",
+            "-ast-dump=json",
+            "-Xclang",
+            "-ast-dump-filter=demo::iface",
+        ])
+        .arg(&probe)
+        .output()
+        .unwrap();
+    assert!(ast.status.success());
+    let entry = CompileCommandEntry {
+        directory: root.to_owned(),
+        file: probe,
+        rel_path: None,
+        cleaned_args: vec![],
+        is_header_probe: false,
+        exclusion_reason: None,
+        context_id: "test".into(),
+    };
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let profile = ProfileSpec::new("test", "c++23", "", vec![]);
+    let inventory = lib
+        .extract_translation_unit(&entry, &profile, &scope)
+        .unwrap();
+    let method = |sig: &str| {
+        inventory
+            .functions
+            .iter()
+            .find(|f| f.canonical_signature == sig)
+            .unwrap()
+    };
+    let mut block = target();
+    let f = method("bool () const");
+    block.bind.id = f.id.clone();
+    block.bind.owner.column = Some(u64::from(f.owner.column));
+    block.bind.owner.offset = Some(u64::from(f.owner.offset));
+    block.bind.owner.line = f.owner.line as usize;
+    let deps = BTreeMap::from([(
+        "iface.hh".to_string(),
+        contracts_schema::sha256_file(&file).unwrap(),
+    )]);
+    let resolve = |t: &TargetBlock, deps: &BTreeMap<String, String>| {
+        let mut batch = extract_with_primary_methods(root, ast.stdout.as_slice(), &[t]).unwrap();
+        assert!(batch.dispatch.is_empty());
+        batch.resolve_virtuals(&lib, &entry, &profile, &scope, deps)?;
+        Ok::<_, contracts_frontend_cpp::CppFrontendError>(batch.dispatch.remove(&t.bind.id))
+    };
+    let proof = serde_json::to_value(resolve(&block, &deps).unwrap().unwrap()).unwrap();
+    assert_eq!(proof["signature"], "bool () const");
+    assert_eq!(proof["canonicalization"]["spelling"], "flag () const");
+    assert_eq!(proof["canonicalization"]["usr"], f.usr);
+    let mut other = block.clone();
+    other.bind.id = method("bool (int) const").id.clone();
+    assert!(resolve(&other, &deps).unwrap().is_none());
+    other.bind.id = block.bind.id.clone();
+    other.bind.canonical_signature = "int () const".into();
+    assert!(resolve(&other, &deps).unwrap().is_none());
+    assert!(resolve(&block, &BTreeMap::new()).is_err());
+    std::fs::write(file, unit.replace("flag = bool", "flag = int")).unwrap();
+    assert!(resolve(&block, &deps).is_err());
+}
