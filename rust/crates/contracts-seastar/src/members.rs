@@ -129,8 +129,9 @@ pub fn verify(
     let mut rows = Vec::new();
     let mut project = AnTTProjectInput::new("member_equations");
     let mut code = String::new();
-    let premises=BTreeSet::from([
+    let premises = BTreeSet::from([
         "The include probe, Clang field identities and selected scalar translations represent the bound definition in this profile.".to_string(),
+        "The selected definition applies. The equation covers neither an overriding body nor an unchecked template substitution.".to_string(),
         "Initialized scalar fields of a live object, or distinct writable fields during construction, with no interference.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
         "For constructors, initialized fields are distinct non-bitfields and all stored values fit.".to_string(),
@@ -308,6 +309,13 @@ fn real_member_batch() {
     );
     let proofs = r["evidence"]["targets"].as_array().unwrap();
     assert!(entries.len() >= 10);
+    for name in [
+        "seastar::http::client::connections_nr",
+        "seastar::json::json_base_element::is_verify",
+        "seastar::coroutine::experimental::internal::buffered::generator_promise_base::yield_awaiter::await_ready",
+    ] {
+        assert!(entries.iter().any(|e| e.qualified_name == name), "missing {name}");
+    }
     let target = sidecars
         .iter()
         .flat_map(|sc| sc.target_blocks.iter())

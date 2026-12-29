@@ -388,8 +388,11 @@ preservation. The generic `exec matrix` command without a spec uses sample input
 Each profile in `member_reports` records one batched header probe, its
 dependency digest, the selected Clang definitions, and a dual-kernel
 receipt. The generic extractor handles direct scalar reads, Boolean
-negation, same-width unsigned arithmetic, scalar constructor initializers
-and simple destructor calls. It requires an unambiguous source location
+negation and conjunctions or disjunctions of initialized Boolean fields,
+same-width unsigned arithmetic, scalar constructor initializers and
+simple destructor calls. Short-circuit operands must be total and free
+of effects. For a virtual call or template this covers only the selected
+definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
 The proof covers the selected equation in this include context. For

@@ -6,9 +6,17 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub enum Predicate {
+    Field(String),
+    Not(Box<Predicate>),
+    And(Box<Predicate>, Box<Predicate>),
+    Or(Box<Predicate>, Box<Predicate>),
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Read {
     Field(String),
-    Not(String),
+    Predicate(Predicate),
     Arithmetic {
         left: String,
         op: String,
@@ -82,12 +90,36 @@ fn field(n: &Value) -> Option<String> {
     }
     Some(member["name"].as_str()?.into())
 }
+// Restrict both operands to total reads of initialized booleans. This
+// allows short-circuiting to be erased without hiding effects or traps.
+fn predicate(n: &Value) -> Option<Predicate> {
+    if ty(n)? != "bool" {
+        return None;
+    }
+    match n["kind"].as_str()? {
+        "ImplicitCastExpr" => Some(Predicate::Field(field(n)?)),
+        "ParenExpr" => predicate(one(n)?),
+        "UnaryOperator" if n["opcode"] == "!" => {
+            Some(Predicate::Not(Box::new(predicate(one(n)?)?)))
+        }
+        "BinaryOperator" => {
+            let [a, b] = children(n) else {
+                return None;
+            };
+            let (a, b) = (Box::new(predicate(a)?), Box::new(predicate(b)?));
+            match n["opcode"].as_str()? {
+                "&&" => Some(Predicate::And(a, b)),
+                "||" => Some(Predicate::Or(a, b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 fn read(n: &Value) -> Option<Read> {
     match n["kind"].as_str()? {
         "ImplicitCastExpr" => Some(Read::Field(field(n)?)),
-        "UnaryOperator" if n["opcode"] == "!" && ty(one(n)?)? == "bool" => {
-            Some(Read::Not(field(one(n)?)?))
-        }
+        _ if ty(n)? == "bool" => Some(Read::Predicate(predicate(n)?)),
         "BinaryOperator" => {
             let [a, b] = children(n) else { return None };
             let op = n["opcode"].as_str()?;
@@ -223,9 +255,17 @@ fn cleanup(n: &Value) -> Option<Member> {
     })
 }
 
+fn receiver_matches(n: &Value, record: &str) -> bool {
+    if n["kind"] == "CXXThisExpr" {
+        return ty(n)
+            .is_some_and(|t| t.trim_start_matches("const ").strip_suffix(" *") == Some(record));
+    }
+    !children(n).is_empty() && children(n).iter().all(|c| receiver_matches(c, record))
+}
+
 pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
     if node["isImplicit"] == true
-        || node["mangledName"].as_str()?.is_empty()
+        || (node["kind"] != "CXXMethodDecl" && node["mangledName"].as_str()?.is_empty())
         || node["name"].as_str()? != block.qualified_name.rsplit("::").next()?
         || block.bind.qualifiers.is_static
     {
@@ -233,9 +273,20 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
     }
     match node["kind"].as_str()? {
         "CXXMethodDecl" => {
-            let body = one(node)?;
+            let mut executable = children(node).iter().filter(|c| c["kind"] != "FullComment");
+            let body = executable.next()?;
+            if executable.next().is_some() {
+                return None;
+            }
             let ret = one(body)?;
             let expression = one(ret)?;
+            // A non-dependent read in a template definition need not have
+            // an emitted symbol. Require the exact qualified receiver there.
+            if node["mangledName"].as_str().is_none_or(str::is_empty)
+                && !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
+            {
+                return None;
+            }
             let (result, signature) = block.bind.canonical_signature.split_once(" (")?;
             if body["kind"] != "CompoundStmt"
                 || ret["kind"] != "ReturnStmt"
@@ -247,7 +298,15 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             }
             Some(Member::Getter(read(expression)?))
         }
-        "CXXConstructorDecl" => constructor(children(node)),
+        "CXXConstructorDecl" => {
+            let nodes = children(node);
+            let executable = if nodes.last().is_some_and(|n| n["kind"] == "FullComment") {
+                &nodes[..nodes.len() - 1]
+            } else {
+                nodes
+            };
+            constructor(executable)
+        }
         "CXXDestructorDecl" => cleanup(node),
         _ => None,
     }
@@ -338,6 +397,18 @@ pub fn extract(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn booleans_reject_effectful_rhs_and_unrelated_receivers() {
+        let value = json!({"kind":"ImplicitCastExpr","type":{"qualType":"bool"},"castKind":"LValueToRValue",
+            "inner":[{"kind":"MemberExpr","type":{"qualType":"const bool"},"isArrow":true,
+            "name":"valid","referencedMemberDecl":"id","inner":[{"kind":"CXXThisExpr","type":{"qualType":"const packet *"}}]}]});
+        let mut test = json!({"kind":"BinaryOperator","type":{"qualType":"bool"},"opcode":"||","inner":[value,value]});
+        assert!(matches!(predicate(&test), Some(Predicate::Or(..))));
+        assert!(receiver_matches(&test, "packet"));
+        assert!(!receiver_matches(&test, "other"));
+        test["inner"][1]["kind"] = json!("CallExpr");
+        assert!(predicate(&test).is_none());
+    }
     #[test]
     fn cleanup_checks_the_receiver_and_rejects_extra_calls() {
         let mut body = json!({"inner":[{"kind":"CompoundStmt","inner":[
