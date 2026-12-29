@@ -32,6 +32,8 @@ struct Spec {
 struct Method {
     target_id: String,
     field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +358,14 @@ pub fn verify(
             Selection::Nullable(spec) => json!(spec),
             Selection::Scalar { methods } => json!(methods[index]),
         };
+        let mut premises = premises.clone();
+        if let Selection::Scalar { methods } = &selection {
+            if let Some(guard) = &methods[index].guard {
+                premises.as_array_mut().ok_or("missing projection premises")?.push(json!(
+                    format!("The caller must establish {guard}(self). This check does not establish the predicate or its satisfiability.")
+                ));
+            }
+        }
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
             "source_sha256":source_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
             "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":sha256_bytes(&db),"arguments":args,

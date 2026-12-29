@@ -660,6 +660,24 @@ fn singleton(clauses: Vec<&contracts_sidecar::ContractClause>, expected: &str) -
 /// metadata. The theorem fixes the whole post-state and leaves every object
 /// and external slot unchanged.
 pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
+    read_contract(t, field, None)
+}
+
+/// A named guard restricts callers only. The read theorem must still
+/// establish the result for every initialized field value.
+pub(crate) fn read_contract(t: &TargetBlock, field: &str, guard: Option<&str>) -> bool {
+    let precondition = match (guard, t.antt_decls.as_slice()) {
+        (None, []) => singleton(t.requires(), "true"),
+        (Some(name), [decl]) => {
+            ident(name)
+                && !matches!(name, "true" | "false" | "self" | "result" | "exception")
+                && decl.name == name
+                && decl.params == ["self"]
+                && decl.return_type == "bool"
+                && singleton(t.requires(), &format!("{name}(self)"))
+        }
+        _ => false,
+    };
     let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
         return false;
     };
@@ -681,9 +699,8 @@ pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
         && t.bind.template_context.is_empty()
         && t.bind.template_parameters.is_empty()
         && t.is_pure
-        && t.antt_decls.is_empty()
+        && precondition
         && t.clauses.len() == 4
-        && singleton(t.requires(), "true")
         && singleton(t.ensures(), &format!("result == self.{field}"))
         && singleton(t.throws(), "false")
         && singleton(t.modifies(), "nothing")

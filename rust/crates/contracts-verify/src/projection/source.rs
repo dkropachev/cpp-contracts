@@ -284,7 +284,7 @@ pub(super) fn scalar(
         }
         (param, suffix, true)
     } else {
-        if !crate::members::pure_projection(t, &spec.field) {
+        if !crate::members::read_contract(t, &spec.field, spec.guard.as_deref()) {
             return None;
         }
         let (ret, suffix) = sig.split_once(" ()")?;
@@ -350,7 +350,8 @@ pub(super) fn scalar(
     let symbol = definition["mangledName"].as_str()?;
     let spelling = field["type"]["qualType"].as_str()?;
     let member = if write {
-        if inline || ty(definition)? != format!("void ({spelling}){suffix}") {
+        if spec.guard.is_some() || inline || ty(definition)? != format!("void ({spelling}){suffix}")
+        {
             return None;
         }
         setter(t, &spec.field, definition, decl, ret)?

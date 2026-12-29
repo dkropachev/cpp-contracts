@@ -244,6 +244,12 @@ int main(){return 0;}
         sidecar.push_str(&format!("//@ target demo::view::{name}({ty})\n//@ bind {bind}\n//@ status ready\n//@ requires true\n//@ ensures self.{field} == x\n//@ throws false\n//@ modifies self.{field}\nvoid contract_{}(view& self, {ty} x);\n\n",prefix.repeat(20)));
         methods.push(json!({"target_id":id,"field":field}));
     }
+    let sidecar = sidecar.replacen(
+        "//@ requires true",
+        "//@ antt owned(self) -> bool\n//@ requires owned(self)",
+        1,
+    );
+    methods[0]["guard"] = json!("owned");
     fs::write(root.join("include/view.cc.contracts.hpp"), &sidecar).unwrap();
     let spec = root.join("spec.json");
     let rule = json!({"methods":methods});
@@ -253,6 +259,22 @@ int main(){return 0;}
     let report = run(ExitCode::Pass);
 
     let reports = report["projections"].as_array().unwrap();
+    assert!(reports[0]["binding"]["premises"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s.as_str().unwrap().contains("owned(self)")));
+    assert!(!reports[1]["binding"]["premises"]
+        .to_string()
+        .contains("owned(self)"));
+    let mut missing = rule.clone();
+    missing["methods"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("guard");
+    fs::write(&spec, missing.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string()).unwrap();
     assert_eq!(reports.len(), 9);
     for (r, (offset, bits)) in reports.iter().zip([
         (8, 64),
@@ -301,6 +323,10 @@ int main(){return 0;}
     data[off + 3] ^= 8;
     fs::write(&image, &data).unwrap();
     for (before, after) in [
+        ("requires owned(self)", "requires false"),
+        ("requires owned(self)", "requires true"),
+        ("owned(self)", "unrelated(self)"),
+        ("owned(self) -> bool", "owned(self) -> integer"),
         ("modifies self.count", "modifies self"),
         ("ensures self.count == x", "ensures self.pad == x"),
         ("ensures self.count == x", "ensures self.count == 0"),

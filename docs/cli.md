@@ -555,6 +555,14 @@ A getter must be pure, take no arguments and return the named field directly.
 The four contract clauses must require `true`, ensure `result == self.count`
 for that field, throw `false` and modify `nothing`.
 
+A read may instead require a named Boolean predicate of the receiver.
+For `//@ antt owned(self) -> bool` and `//@ requires owned(self)`, include
+`"guard": "owned"` in that method's JSON entry. The name, signature and
+entire precondition must match. The verifier proves the read for every
+initialized field value and records the predicate as a caller obligation.
+Satisfiability and compliance by individual callers remain separate.
+A setter cannot use this option.
+
 An out-of-line setter must return `void` and assign its only by-value
 parameter directly to the field. For `count = x`, the four clauses must
 require `true`, ensure `self.count == x`, throw `false` and modify only
