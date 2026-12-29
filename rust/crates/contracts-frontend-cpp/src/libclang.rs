@@ -1756,15 +1756,20 @@ impl LibClang {
         };
 
         let constraints = self.extract_constraint_tokens(canonical);
-        let template_constraints: Vec<&[String]> = contexts
+        // Empty constraint lists still identify enclosing template levels.
+        let template_constraints: Vec<_> = template_context
             .iter()
-            .filter(|c| !c.constraints.is_empty())
-            .map(|c| c.constraints.as_slice())
+            .map(|c| &c.constraints)
             .collect();
-        let anonymous_contexts: Vec<(&Option<SourceLoc>, &Option<SourceLoc>)> = contexts
+        let anonymous_contexts: Vec<_> = contexts
             .iter()
-            .filter(|c| c.anonymous_anchor.is_some())
-            .map(|c| (&c.anonymous_anchor, &c.spelling_anchor))
+            .filter_map(|c| {
+                let expansion = c.anonymous_anchor.as_ref()?;
+                Some(match &c.spelling_anchor {
+                    Some(spelling) => serde_json::json!({"expansion":expansion,"spelling":spelling}),
+                    None => serde_json::json!(expansion),
+                })
+            })
             .collect();
         let linkage = unsafe { (self.vt.clang_getCursorLinkage)(canonical) };
         let internal_source = if linkage == 1 || linkage == 2 {
@@ -1776,15 +1781,19 @@ impl LibClang {
             None
         };
 
-        let id_hash = canonical_json_sha256(&(
-            &usr,
-            &kind,
-            &canonical_signature,
-            &constraints,
-            &template_constraints,
-            &anonymous_contexts,
-            &internal_source,
-        ))?;
+        // Sidecar IDs are hashes of the named inventory key. Cursor kind
+        // remains metadata and cannot split one canonical declaration.
+        let mut key = serde_json::json!({
+            "usr": usr,
+            "canonical_type": canonical_signature,
+            "constraints": constraints,
+            "template_constraints": template_constraints,
+            "anonymous_contexts": anonymous_contexts,
+        });
+        if let Some(file) = internal_source {
+            key["internal_source"] = serde_json::Value::String(file);
+        }
+        let id_hash = canonical_json_sha256(&key)?;
         let id = format!("clang:{id_hash}");
 
         let macro_owners: Vec<MacroOwner> = macros_by_file
