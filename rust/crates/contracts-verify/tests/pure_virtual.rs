@@ -116,7 +116,7 @@ fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let file = root.join("iface.hh");
-    let unit="namespace demo { using flag = bool; struct iface {\n virtual flag ready() const = 0;\n virtual flag ready(int) const = 0;\n}; }";
+    let unit="namespace demo { using flag = bool; struct iface {\n virtual flag ready() const = 0;\n virtual flag ready(int) const = 0;\n virtual int take() && = 0;\n virtual long operator()(int) = 0;\n};\n template<class T> struct iface_template {\n virtual bool read() = 0;\n struct nested { virtual void close() noexcept = 0; };\n }; }";
     std::fs::write(&file, unit).unwrap();
     let probe = root.join("probe.cc");
     std::fs::write(&probe, "#include \"iface.hh\"\n").unwrap();
@@ -180,6 +180,49 @@ fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
     other.bind.id = block.bind.id.clone();
     other.bind.canonical_signature = "int () const".into();
     assert!(resolve(&other, &deps).unwrap().is_none());
+    for (signature, qualifier, exception, primary) in [
+        ("int () &&", "&&", 0, false),
+        ("long (int)", "none", 0, false),
+        ("bool ()", "none", 0, true),
+        ("void () noexcept", "none", 4, true),
+    ] {
+        let method = method(signature);
+        let mut t = block.clone();
+        t.qualified_name = method.qualified_name.clone();
+        t.bind.id = method.id.clone();
+        t.bind.canonical_signature = signature.into();
+        t.bind.qualifiers.is_const = false;
+        t.bind.qualifiers.exception_specification = exception;
+        t.bind.qualifiers.ref_qualifier = qualifier.into();
+        t.bind.owner.column = Some(u64::from(method.owner.column));
+        t.bind.owner.offset = Some(u64::from(method.owner.offset));
+        t.bind.owner.line = method.owner.line as usize;
+        t.bind.template_context = method
+            .template_context
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name":entry.name, "kind":entry.kind, "usr":entry.usr,
+                    "constraints":entry.constraints,
+                })
+            })
+            .collect();
+        let proof = resolve(&t, &deps)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing declaration {method:?}"));
+        let value = serde_json::to_value(proof).unwrap();
+        assert_eq!(value["canonicalization"]["usr"], method.usr);
+        assert_eq!(value["primary"].is_object(), primary);
+        assert_eq!(value["symbol"].is_string(), !primary);
+        if primary {
+            t.bind.template_context[0]["usr"] = json!("wrong");
+            assert!(resolve(&t, &deps).unwrap().is_none());
+            t.bind.template_context.clear();
+        } else {
+            t.bind.qualifiers.ref_qualifier = "&".into();
+        }
+        assert!(resolve(&t, &deps).unwrap().is_none());
+    }
     assert!(resolve(&block, &BTreeMap::new()).is_err());
     std::fs::write(file, unit.replace("flag = bool", "flag = int")).unwrap();
     assert!(resolve(&block, &deps).is_err());

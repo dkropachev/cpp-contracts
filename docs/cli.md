@@ -552,6 +552,13 @@ can also track files checked for existence. Replay retains that larger
 set and checks the library digest. The `declaration.canonicalization`
 record contains the written type, compiler USR and library digest.
 
+Call operators, reference-qualified methods and methods with an ABI tag
+also require the canonical cursor. For a primary class template or a
+class nested directly inside it, the probe checks the enclosing template
+identity and constraints. Its declaration records the primary context
+in place of a concrete symbol. A specialization cannot supply that
+evidence.
+
 Clang can mark a project file as a system header when a generated
 system header includes it. The canonical type lookup can visit that
 file if it owns a selected declaration, the project scope includes it
