@@ -445,17 +445,18 @@ in `callback_reports` and rechecks the rule and header inputs on reuse.
 For a checkout with six configured CMake builds, pass
 `--cmake-build-dir /build` to `seastar verify`. Each
 `/build/<profile>` must contain `compile_commands.json` and the generated
-HTTP parser headers. Generate them without compiling the full library.
+HTTP parser and metrics Protobuf headers. Generate them without compiling the full library.
 
 ```sh
 for profile in c++{23,26}-{debug,dev,release}; do
   ninja -C "/build/$profile" \
+    gen/src/proto/metrics2.pb.h \
     gen/include/seastar/http/{request_parser,response_parser,chunk_parsers}.hh
 done
 ```
 
 This enables the member and deleted declaration probes to include the
-HTTP, Prometheus and WebSocket headers that depend on generated files.
+HTTP, Prometheus and WebSocket headers and implementation files that depend on generated files.
 They still use the verifier's declared profile flags. The report binds
 the database digest and checks the preprocessed inputs and resolved
 dependencies of each batch. The build here supplies parser headers. Use
