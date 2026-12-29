@@ -71,6 +71,9 @@ pub struct SeastarFullVerificationReport {
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
     pub production_projections: Vec<Value>,
+    pub projection_snapshot_sha256: Option<String>,
+    pub restored_projections: usize,
+    pub projection_preparation_ms: u64,
     pub scoped_snapshot_sha256: String,
     pub restored_scoped_targets: usize,
     pub scoped_preparation_ms: u64,
@@ -108,6 +111,7 @@ pub struct SeastarVerifyOptions {
     pub source_revision: Option<String>,
     pub allow_dirty: bool,
     pub projection_plan: Option<PathBuf>,
+    pub reuse_projections_sha256: Option<String>,
     pub reuse_scoped_sha256: Option<String>,
 }
 
@@ -394,9 +398,20 @@ pub fn run_seastar_full_verification(
         profiles_map.insert(pid.to_string(), prof_obj);
     }
 
-    let projections = crate::production::verify(
-        seastar_root, opts.projection_plan.as_deref(), &profiles_map,
+    let root = seastar_root
+        .canonicalize()
+        .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
+    let builds = opts.cmake_build_dir.as_deref();
+    let snapshot_path = opts.work_dir.join("scoped-evidence.json");
+    let context = || crate::scoped::context(
+        &root, &sidecars, &profiles_map, runner, &boundary_path, &lock_sha256,
+    );
+    let before = context()?;
+    let preparing = std::time::Instant::now();
+    let (projections, projection_snapshot_sha256) = crate::production::verify(
+        &root, opts, &before, &profiles_map,
     )?;
+    let projection_preparation_ms = preparing.elapsed().as_millis() as u64;
     let production_projections: Vec<_> = projections.iter().map(|p|p.report().clone()).collect();
     let toolkit_digest = canonical_json_sha256(&(
         &production_projections,
@@ -407,7 +422,7 @@ pub fn run_seastar_full_verification(
     let toolchain = ToolchainIdentity {
         image: cfg.toolchain.image.clone(),
         lock_file: cfg.toolchain.lock_file.clone(),
-        lock_sha256,
+        lock_sha256: lock_sha256.clone(),
         antt_kernel: cfg.toolchain.antt_kernel.clone(),
         allow_axioms: cfg.toolchain.allow_axioms,
         allow_holes: cfg.toolchain.allow_holes,
@@ -450,16 +465,7 @@ pub fn run_seastar_full_verification(
     };
 
     // Bind the reviewed gate methods and the deleted declaration separately.
-    let root = seastar_root
-        .canonicalize()
-        .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
-    let builds = opts.cmake_build_dir.as_deref();
-    let snapshot_path = opts.work_dir.join("scoped-evidence.json");
-    let context = || crate::scoped::context(
-        &root, &sidecars, &profiles_map, runner, &boundary_path, &toolchain.lock_sha256,
-    );
     let started = std::time::Instant::now();
-    let before = context()?;
     let scoped = if let Some(pin) = &opts.reuse_scoped_sha256 {
         contracts_incremental::snapshot::restore(
             &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root, builds),
@@ -590,7 +596,10 @@ pub fn run_seastar_full_verification(
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,
+        restored_projections: if opts.reuse_projections_sha256.is_some() { production_projections.len() } else { 0 },
         production_projections,
+        projection_snapshot_sha256,
+        projection_preparation_ms,
         scoped_snapshot_sha256,
         restored_scoped_targets: if opts.reuse_scoped_sha256.is_some() {
             scoped.entries.len()

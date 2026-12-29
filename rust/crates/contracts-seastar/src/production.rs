@@ -1,6 +1,6 @@
 use crate::SeastarError;
 use contracts_schema::{read_regular_bytes, sha256_file};
-use contracts_verify::projection::{Checked, Request};
+use contracts_verify::projection::{snapshot, Checked, Request};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -22,10 +22,16 @@ fn fail(e: impl ToString) -> SeastarError {
 
 pub(crate) fn verify(
     root: &Path,
-    plan: Option<&Path>,
+    opts: &crate::verify::SeastarVerifyOptions,
+    context: &Value,
     profiles: &BTreeMap<String, Value>,
-) -> Result<Vec<Checked>, SeastarError> {
-    let Some(path) = plan else { return Ok(vec![]) };
+) -> Result<(Vec<Checked>, Option<String>), SeastarError> {
+    let Some(path) = &opts.projection_plan else {
+        if opts.reuse_projections_sha256.is_some() {
+            return Err(fail("missing production plan"));
+        }
+        return Ok((vec![], None));
+    };
     let raw = read_regular_bytes(path)?;
     let plan: Plan = serde_json::from_slice(&raw)?;
     if plan.requests.is_empty()
@@ -38,6 +44,17 @@ pub(crate) fn verify(
             "expected projection requests and separate absolute build directories",
         ));
     }
+    let snapshot_path = opts.work_dir.join("production-evidence.json");
+    let context = serde_json::json!({"inputs":context,"plan":contracts_schema::sha256_bytes(&raw)});
+    let mut restored = opts
+        .reuse_projections_sha256
+        .as_ref()
+        .map(|pin| {
+            snapshot::restore(root, &plan.requests, &context, &snapshot_path, pin)
+                .map(Vec::into_iter)
+                .map_err(fail)
+        })
+        .transpose()?;
     let mut checked = Vec::new();
     for r in plan.requests {
         let config = profiles
@@ -48,7 +65,12 @@ pub(crate) fn verify(
                 return Err(fail("different production compilation database"));
             }
         }
-        let proof = Checked::build(root, r, &plan.workspace, &plan.bazel_root).map_err(fail)?;
+        let proof = match restored.as_mut() {
+            Some(proofs) => proofs
+                .next()
+                .ok_or_else(|| fail("missing retained proof"))?,
+            None => Checked::build(root, r, &plan.workspace, &plan.bazel_root).map_err(fail)?,
+        };
         let report = proof.report();
         if report["source"]["binding"]["compiler"]["binary_sha256"] != crate::CLANG_SHA256 {
             return Err(fail("unreviewed production compiler"));
@@ -65,5 +87,9 @@ pub(crate) fn verify(
     if raw != read_regular_bytes(path)? {
         return Err(fail("production plan changed"));
     }
-    Ok(checked)
+    let pin = match &opts.reuse_projections_sha256 {
+        Some(pin) => pin.clone(),
+        None => snapshot::save(&snapshot_path, &checked, &context).map_err(fail)?,
+    };
+    Ok((checked, Some(pin)))
 }

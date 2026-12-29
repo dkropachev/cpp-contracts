@@ -262,3 +262,12 @@ retained generated project and checked outputs. Reconciliation requires each
 bundle to agree with this live evidence. The warm count credits a full
 result only when the proof store returned it. A scoped snapshot cannot
 supply a production result.
+
+For cross-process reuse the adapter writes `production-evidence.json`.
+Its separately trusted digest binds the entire ordered plan, verifier
+executable, checkout inputs, tool context and retained reports. The reader
+checks the digest before decoding the file. It then checks the live
+dependencies and revalidates the verdict action against the pinned backend
+configuration. Restoring this evidence skips the original Bazel build.
+The user still needs to trust the initial run. The production and scoped
+snapshots have independent digests and counters.
