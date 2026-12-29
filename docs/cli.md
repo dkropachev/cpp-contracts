@@ -537,8 +537,10 @@ state. Only control, return and exception metadata may change. The
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
 
-The header probe records pure virtual methods separately in
-`member_reports[profile].evidence.pure_virtual_declarations`. For a
+Header and translation-unit probes record pure virtual methods separately
+in `evidence.pure_virtual_declarations` in each profile's `member_reports`
+and `source_tu_reports`. Replay checks the source and dependencies even
+for a private header that contributed only a declaration. For a
 non-template method it checks the declaration location, exact Clang type,
 qualified name, abstract record and Clang's virtual and pure flags.
 The declaration has no body at that location. These compiler observations

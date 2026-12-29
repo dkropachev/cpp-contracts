@@ -15,7 +15,7 @@ use contracts_exec::llvm_ir::extract::{
 };
 use contracts_frontend_cpp::{
     deleted::{extract_from_reader as extract_deleted, DeletedDeclaration},
-    members::{extract_from_reader as extract_members, Member, Read},
+    members::{extract_with_primary_methods as extract_members, Member, PureVirtual, Read},
     probe::{dependencies, snapshot_include, IncludeProbe},
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
@@ -116,6 +116,7 @@ struct TuOutput {
     include: IncludeProbe,
     deleted: BTreeMap<String, DeletedDeclaration>,
     members: BTreeMap<String, Member>,
+    dispatch: BTreeMap<String, PureVirtual>,
 }
 
 fn run_tu(
@@ -186,6 +187,7 @@ fn run_tu(
 
     let mut deleted = BTreeMap::new();
     let mut members = BTreeMap::new();
+    let mut dispatch = BTreeMap::new();
 
     if !task.del_targets.is_empty() {
         run_ast("src_del", &mut |stdout| {
@@ -195,8 +197,10 @@ fn run_tu(
     }
     if !task.mem_targets.is_empty() {
         run_ast("src_mem", &mut |stdout| {
-            members = extract_members(root, BufReader::new(stdout), &task.mem_targets)
+            let extracted = extract_members(root, BufReader::new(stdout), &task.mem_targets)
                 .map_err(fail)?;
+            members = extracted.members;
+            dispatch = extracted.dispatch;
             Ok(())
         })?;
     }
@@ -206,6 +210,7 @@ fn run_tu(
         include,
         deleted,
         members,
+        dispatch,
     })
 }
 
@@ -254,7 +259,10 @@ pub(crate) fn verify(
             if contracts_frontend_cpp::deleted::candidate(lines) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if likely_member_candidate(t, lines) {
+            } else if likely_member_candidate(t, lines)
+                || (t.bind.ownership.as_deref() == Some("declaration")
+                    && !t.qualified_name.contains("::~"))
+            {
                 mem_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
             }
@@ -305,6 +313,7 @@ pub(crate) fn verify(
     let mut del_rows = Vec::new();
     let mut mem_proofs = Vec::new();
     let mut mem_rows = Vec::new();
+    let mut declarations = Vec::new();
     let mut project = AnTTProjectInput::new("source_tu_equations");
     let mut code = String::new();
 
@@ -357,12 +366,21 @@ pub(crate) fn verify(
             }));
             mem_rows.push((t, sc, out.include.source_sha256.clone(), theorem, full_source));
         }
-        if del_verified.len() > before_del || mem_proofs.len() > before_mem {
+        for (id, method) in &out.dispatch {
+            let (target, sidecar) = target_index[id];
+            declarations.push(crate::dispatch::Binding {
+                target,
+                sidecar,
+                source_sha: &out.include.source_sha256,
+                declaration: method,
+            });
+        }
+        if del_verified.len() > before_del || mem_proofs.len() > before_mem || !out.dispatch.is_empty() {
             probes_map.insert(out.relpath.clone(), &out.include);
         }
     }
 
-    if del_verified.is_empty() && mem_proofs.is_empty() {
+    if del_verified.is_empty() && mem_proofs.is_empty() && declarations.is_empty() {
         return Err(fail(format!(
             "no source TU targets verified in {profile}"
         )));
@@ -394,6 +412,7 @@ pub(crate) fn verify(
         "flags": flags,
         "probes": probes_map,
         "deleted_targets": del_verified,
+        "pure_virtual_declarations": declarations.iter().map(|d| d.record()).collect::<Vec<_>>(),
         "member_targets": mem_proofs,
         "deleted_premises": del_premises,
         "member_premises": mem_premises,
@@ -433,6 +452,9 @@ pub(crate) fn verify(
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
+    for declaration in declarations {
+        entries.push(declaration.evidence(root, profile, &receipt_sha256)?);
+    }
     for (t, sc, src_sha, excludes_call) in del_rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != src_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
@@ -503,7 +525,7 @@ fn checked_probes(evidence: &Value) -> Result<&serde_json::Map<String, Value>, S
         .as_object()
         .ok_or_else(|| fail("missing source TU probes"))?;
     let mut files = BTreeSet::new();
-    for kind in ["deleted_targets", "member_targets"] {
+    for kind in ["deleted_targets", "member_targets", "pure_virtual_declarations"] {
         for target in evidence[kind]
             .as_array()
             .ok_or_else(|| fail(format!("missing source TU {kind}")))?
@@ -602,12 +624,19 @@ mod tests {
     #[test]
     fn probes_must_cover_each_target_file_and_match_its_digest() {
         let report = json!({
+            "pure_virtual_declarations":[{"owner":{"file":"b.cc"},"source_sha256":"second"}],
             "deleted_targets":[{"owner":{"file":"a.hh"},"source_sha256":"first"}],
             "member_targets":[{"owner":{"file":"b.cc"},"source_sha256":"second"}],
             "probes":{"a.hh":{"source_sha256":"first"}, "b.cc":{"source_sha256":"second"}}
         });
         checked_probes(&report).unwrap();
         let mut bad = report.clone();
+        bad["pure_virtual_declarations"][0]["source_sha256"] = json!("wrong");
+        assert!(checked_probes(&bad).is_err());
+        bad = report.clone();
+        bad.as_object_mut().unwrap().remove("pure_virtual_declarations");
+        assert!(checked_probes(&bad).is_err());
+        bad = report.clone();
         bad["probes"].as_object_mut().unwrap().remove("a.hh");
         assert!(checked_probes(&bad).is_err());
         bad = report.clone();
@@ -642,7 +671,7 @@ mod tests {
         std::fs::write(root.join("other.cc"), src).unwrap();
         let inputs = source_probe_inputs(&root, &compiler, &batch.flags, "test.cc").unwrap();
         let report = json!({"evidence":{
-            "flags":batch.flags, "probes":{"test.cc":inputs}, "deleted_targets":[],
+            "flags":batch.flags, "probes":{"test.cc":inputs}, "deleted_targets":[], "pure_virtual_declarations":[],
             "member_targets":[{"owner":{"file":"test.cc"},"source_sha256":inputs.source_sha256}]
         }});
         replay(&root, &batch, &report).unwrap();

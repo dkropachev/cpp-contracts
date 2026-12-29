@@ -16,6 +16,7 @@ pub mod coverage;
 mod deleted;
 mod callbacks;
 mod decisions;
+mod dispatch;
 pub mod error;
 pub mod gate;
 pub mod harnesses;
