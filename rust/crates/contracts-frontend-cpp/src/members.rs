@@ -509,6 +509,49 @@ fn index_enum_constants(
         }
         _ => false,
     };
+    if node["kind"] == "VarDecl" && node["constexpr"] == true {
+        if let (Some(id), Some(raw_ty)) = (node["id"].as_str(), ty(node)) {
+            let base_ty = strip_top_const(raw_ty);
+            if !raw_ty.contains("volatile") && unsigned_scalar(base_ty) {
+                for child in children(node) {
+                    let parsed = if child["kind"] == "ConstantExpr" {
+                        child["value"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u128>().ok())
+                    } else if let Some(v) = integer_literal(child) {
+                        Some(v)
+                    } else {
+                        let cur = strip_noop(child);
+                        if matches!(
+                            cur["kind"].as_str(),
+                            Some("ImplicitCastExpr" | "CXXStaticCastExpr" | "CXXFunctionalCastExpr")
+                        ) && cur["castKind"] == "IntegralCast"
+                        {
+                            let inner = strip_noop(one(cur).unwrap_or(cur));
+                            if matches!(
+                                inner["kind"].as_str(),
+                                Some("IntegerLiteral" | "ConstantExpr")
+                            ) {
+                                let max = portable_scalar_max(base_ty);
+                                inner["value"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<u128>().ok())
+                                    .filter(|&v| max.is_some_and(|m| v <= m))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(v) = parsed {
+                        out.insert(id.to_owned(), v);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if node["kind"] == "EnumDecl" {
         if let Some(ename) = node["name"].as_str().filter(|s| !s.is_empty()) {
             let mut full = scope.clone();
@@ -570,6 +613,27 @@ fn index_enum_constants(
 
 fn compare_zero(n: &Value) -> Option<Read> {
     compare_zero_with_enums(n, &BTreeMap::new())
+}
+
+fn constexpr_unsigned_val(n: &Value, enums: &BTreeMap<String, u128>) -> Option<u128> {
+    if let Some(v) = integer_literal(n) {
+        return Some(v);
+    }
+    let cur = strip_noop(n);
+    let decl_ref = if cur["kind"] == "ImplicitCastExpr" && cur["castKind"] == "LValueToRValue" {
+        strip_noop(one(cur)?)
+    } else {
+        cur
+    };
+    if decl_ref["kind"] != "DeclRefExpr" {
+        return None;
+    }
+    let raw_ty = ty(decl_ref)?;
+    if raw_ty.contains("volatile") || !unsigned_scalar(strip_top_const(raw_ty)) {
+        return None;
+    }
+    let id = decl_ref["referencedDecl"]["id"].as_str()?;
+    enums.get(id).copied()
 }
 
 fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<Read> {
@@ -672,7 +736,10 @@ fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<
                 }
             }
         }
-        if let (Some(f), Some(v)) = (unsigned_field(strip_promo_scalar(a)), integer_literal(b)) {
+        if let (Some(f), Some(v)) = (
+            unsigned_field(strip_promo_scalar(a)),
+            constexpr_unsigned_val(b, enums),
+        ) {
             if v == 0 && matches!(op, "==" | "!=" | ">") {
                 return Some(Read::CompareZero {
                     field: f,
@@ -687,7 +754,10 @@ fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<
                 });
             }
         }
-        if let (Some(v), Some(f)) = (integer_literal(a), unsigned_field(strip_promo_scalar(b))) {
+        if let (Some(v), Some(f)) = (
+            constexpr_unsigned_val(a, enums),
+            unsigned_field(strip_promo_scalar(b)),
+        ) {
             let flipped = flip_cmp(op)?;
             if v == 0 && matches!(flipped, "==" | "!=" | ">") {
                 return Some(Read::CompareZero {
@@ -892,6 +962,15 @@ fn direct_assignable_type(ty: &str) -> bool {
 }
 
 fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -> Option<Initial> {
+    parse_initial_with_enums(value, expected_ty, param_ids, &BTreeMap::new())
+}
+
+fn parse_initial_with_enums(
+    value: &Value,
+    expected_ty: &str,
+    param_ids: &[Option<&str>],
+    enums: &BTreeMap<String, u128>,
+) -> Option<Initial> {
     let value = if value["kind"] == "CXXDefaultInitExpr" {
         one(value)?
     } else {
@@ -918,13 +997,22 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
         return None;
     }
     if ty(value)? != expected_ty
-        && !(copyable_value_type(expected_ty)
+        && !((copyable_value_type(expected_ty) || enum_like_type(expected_ty))
             && (same_qualified_name(ty(value)?, expected_ty)
                 || same_qualified_name(expected_ty, ty(value)?)))
     {
         return None;
     }
     let inner = strip_noop(value);
+    if enum_like_type(expected_ty) {
+        if let Some(v) = enum_const_direct(inner, enums) {
+            return Some(if v == 0 {
+                Initial::Zero
+            } else {
+                Initial::Literal(v)
+            });
+        }
+    }
     if value_type(expected_ty) {
         match inner["kind"].as_str()? {
             "CXXBoolLiteralExpr" => return Some(Initial::Bool(inner["value"].as_bool()?)),
@@ -1118,7 +1206,12 @@ fn parse_addr_of_ref_initial(
     same_ptr_from_ref(param_ty, field_ptr_ty).then_some(Initial::AddressOfParameter(idx))
 }
 
+#[cfg(test)]
 fn constructor(nodes: &[Value]) -> Option<Member> {
+    constructor_with_enums(nodes, &BTreeMap::new())
+}
+
+fn constructor_with_enums(nodes: &[Value], enums: &BTreeMap<String, u128>) -> Option<Member> {
     let (body, initializers) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || !children(body).is_empty() {
         return None;
@@ -1167,7 +1260,7 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
                             let f_ty = strip_top_const(raw_f_ty);
                             if assignable_type(f_ty) {
                                 if let Some(initial) = one(n).and_then(|value| {
-                                    parse_initial(value, f_ty, &ids).or_else(|| {
+                                    parse_initial_with_enums(value, f_ty, &ids, enums).or_else(|| {
                                         (value_type(f_ty) && !scalar(f_ty))
                                             .then(|| {
                                                 parse_addr_of_ref_initial(value, f_ty, &ref_ids)
@@ -1293,12 +1386,24 @@ fn parse_copy_assign_stmt(
     Some((lhs_name, Initial::Parameter(idx)))
 }
 
+#[cfg(test)]
 fn setter(
     nodes: &[Value],
     record: &str,
     fluent: bool,
     templated: bool,
     trivial: &BTreeSet<String>,
+) -> Option<Member> {
+    setter_with_enums(nodes, record, fluent, templated, trivial, &BTreeMap::new())
+}
+
+fn setter_with_enums(
+    nodes: &[Value],
+    record: &str,
+    fluent: bool,
+    templated: bool,
+    trivial: &BTreeSet<String>,
+    enums: &BTreeMap<String, u128>,
 ) -> Option<Member> {
     let (body, params) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || children(body).is_empty() {
@@ -1307,6 +1412,7 @@ fn setter(
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
     let mut assign_ids = Vec::new();
+    let mut ref_ids: Vec<Option<(&str, &str)>> = Vec::new();
     for p in params {
         if p["kind"] != "ParmVarDecl" {
             return None;
@@ -1319,6 +1425,7 @@ fn setter(
         parameters.push(p["name"].as_str()?.to_owned());
         ids.push(assignable_type(p_ty).then_some(pid));
         assign_ids.push(Some(pid));
+        ref_ids.push(lvalue_ref_type(p_ty).then_some((pid, p_ty)));
     }
     let stmts = children(body);
     let assign_stmts = if fluent {
@@ -1354,7 +1461,11 @@ fn setter(
         if !direct_assignable_type(lhs_ty) || lhs_ty.contains("volatile") {
             return None;
         }
-        let initial = match parse_initial(rhs, lhs_ty, &ids) {
+        let initial = match parse_initial_with_enums(rhs, lhs_ty, &ids, enums).or_else(|| {
+            (value_type(lhs_ty) && !scalar(lhs_ty))
+                .then(|| parse_addr_of_ref_initial(rhs, lhs_ty, &ref_ids))
+                .flatten()
+        }) {
             Some(init) => init,
             None => {
                 // Allow direct single-statement copy from another distinct same-typed field of self.
@@ -1643,7 +1754,11 @@ fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> 
     if matches!(
         n["kind"].as_str(),
         Some("IntegerLiteral" | "CXXBoolLiteralExpr" | "CXXNullPtrLiteralExpr" | "UnresolvedLookupExpr")
-    ) || (n["kind"] == "DeclRefExpr" && n["referencedDecl"]["kind"] == "EnumConstantDecl")
+    ) || (n["kind"] == "DeclRefExpr"
+        && matches!(
+            n["referencedDecl"]["kind"].as_str(),
+            Some("EnumConstantDecl" | "VarDecl")
+        ))
     {
         return true;
     }
@@ -2258,6 +2373,48 @@ fn string_literal_ptr(n: &Value) -> bool {
             .is_some_and(|c| c["kind"] == "StringLiteral")
 }
 
+fn cond_string_literal_ptr(
+    n: &Value,
+    enums: &BTreeMap<String, u128>,
+    record: &str,
+    templated: bool,
+) -> bool {
+    if string_literal_ptr(n) {
+        return !has_this(n);
+    }
+    let n = strip_noop(n);
+    // Case 1: ArrayToPointerDecay(ConditionalOperator(cond, StringLiteral, StringLiteral))
+    // (Clang lifts decay outside when both string literals have the same length, e.g. "Client"/"Server").
+    if n["kind"] == "ImplicitCastExpr"
+        && n["castKind"] == "ArrayToPointerDecay"
+        && ty(n) == Some("const char *")
+    {
+        if let Some(inner) = one(n).map(strip_noop) {
+            if inner["kind"] == "ConditionalOperator" {
+                if let [cond, t_br, f_br] = children(inner) {
+                    return strip_noop(t_br)["kind"] == "StringLiteral"
+                        && strip_noop(f_br)["kind"] == "StringLiteral"
+                        && read_with_enums(cond, enums).is_some()
+                        && has_this(cond)
+                        && receiver_matches_mode(cond, record, templated);
+                }
+            }
+        }
+    }
+    // Case 2: ConditionalOperator(cond, ArrayToPointerDecay(StringLiteral), ArrayToPointerDecay(StringLiteral))
+    // (when string literals have different lengths).
+    if n["kind"] == "ConditionalOperator" && ty(n) == Some("const char *") {
+        if let [cond, t_br, f_br] = children(n) {
+            return string_literal_ptr(t_br)
+                && string_literal_ptr(f_br)
+                && read_with_enums(cond, enums).is_some()
+                && has_this(cond)
+                && receiver_matches_mode(cond, record, templated);
+        }
+    }
+    false
+}
+
 fn addr_of_field(expression: &Value, result_ty: &str) -> Option<String> {
     if !value_type(result_ty) || scalar(result_ty) {
         return None;
@@ -2614,7 +2771,7 @@ fn raw_scalar_member(n: &Value) -> Option<(String, &str)> {
     None
 }
 
-fn dependent_pointer_compare(n: &Value) -> Option<Read> {
+fn dependent_pointer_compare(n: &Value, enums: &BTreeMap<String, u128>) -> Option<Read> {
     let n = strip_noop(n);
     if n["kind"] == "MemberExpr" {
         return raw_ptr_member(n).map(|field| Read::CompareNullPtr {
@@ -2661,18 +2818,34 @@ fn dependent_pointer_compare(n: &Value) -> Option<Read> {
             });
         }
         if let Some((field, _t)) = raw_scalar_member(a).filter(|(_, t)| unsigned_scalar(t)) {
-            if integer_literal(b) == Some(0) {
-                return Some(Read::CompareZero {
-                    field,
-                    op: op.into(),
+            if let Some(v) = constexpr_unsigned_val(b, enums) {
+                return Some(if v == 0 {
+                    Read::CompareZero {
+                        field,
+                        op: op.into(),
+                    }
+                } else {
+                    Read::CompareConst {
+                        field,
+                        value: v,
+                        op: op.into(),
+                    }
                 });
             }
         }
         if let Some((field, _t)) = raw_scalar_member(b).filter(|(_, t)| unsigned_scalar(t)) {
-            if integer_literal(a) == Some(0) {
-                return Some(Read::CompareZero {
-                    field,
-                    op: op.into(),
+            if let Some(v) = constexpr_unsigned_val(a, enums) {
+                return Some(if v == 0 {
+                    Read::CompareZero {
+                        field,
+                        op: op.into(),
+                    }
+                } else {
+                    Read::CompareConst {
+                        field,
+                        value: v,
+                        op: op.into(),
+                    }
                 });
             }
         }
@@ -2735,7 +2908,15 @@ fn deref_raw_ptr_field(
     }
     let name_ok = p_name == r_name
         || same_qualified_name(p_name, r_name)
-        || same_qualified_name(r_name, p_name);
+        || same_qualified_name(r_name, p_name)
+        || (!templated
+            && ty(cur).is_some_and(|dt| {
+                !dt.contains("volatile")
+                    && (same_ref_target_type(dt, result_ty)
+                        || (r_const
+                            && dt.strip_prefix("const ").is_none()
+                            && same_ref_target_type(&format!("const {dt}"), result_ty)))
+            }));
     if !name_ok {
         return None;
     }
@@ -3150,13 +3331,15 @@ fn lower_with_assignments(
                         return Some(Member::NoOp);
                     }
                 }
-                return setter(&executable, record, false, templated, trivial)
+                return setter_with_enums(&executable, record, false, templated, trivial, enums)
                     .or_else(|| update_fields(&executable, record, templated));
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if same_ref_target_type(record, result_ty) {
-                    if let Some(fluent) = setter(&executable, record, true, templated, trivial) {
+                    if let Some(fluent) =
+                        setter_with_enums(&executable, record, true, templated, trivial, enums)
+                    {
                         return Some(fluent);
                     }
                 }
@@ -3230,11 +3413,15 @@ fn lower_with_assignments(
                 let expr_ty = ty(expression)?;
                 let type_ok = if templated {
                     // A typedef can be spelled on the method and expanded
-                    // on its field. Compare both spellings at the same level.
+                    // on its field. Compare both spellings at the same level,
+                    // allowing zero-cost const qualification on reference members.
                     let referent = ast_result_ty?.strip_suffix(" &")?;
+                    let ref_nc = referent.strip_prefix("const ");
+                    let qual = expression["type"]["qualType"].as_str();
                     !expr_ty.contains("volatile")
                         && (referent == expr_ty
-                            || expression["type"]["qualType"].as_str() == Some(referent))
+                            || qual == Some(referent)
+                            || ref_nc.is_some_and(|r| expr_ty == r || qual == Some(r)))
                 } else {
                     same_ref_target_type(expr_ty, result_ty)
                 };
@@ -3301,7 +3488,7 @@ fn lower_with_assignments(
                 return None;
             }
             if templated && result_ty == "bool" {
-                if let Some(cmp) = dependent_pointer_compare(expression) {
+                if let Some(cmp) = dependent_pointer_compare(expression, enums) {
                     if has_this(expression) && receiver_matches_mode(expression, record, true) {
                         return Some(Member::Getter(cmp));
                     }
@@ -3366,8 +3553,7 @@ fn lower_with_assignments(
                 return None;
             }
             if result_ty == "const char *"
-                && !has_this(expression)
-                && string_literal_ptr(expression)
+                && cond_string_literal_ptr(expression, enums, record, templated)
             {
                 return Some(Member::Getter(Read::NonNullStringLiteral));
             }
@@ -3406,7 +3592,7 @@ fn lower_with_assignments(
                 return None;
             }
             let executable = strip_comments(children(node));
-            constructor(&executable)
+            constructor_with_enums(&executable, enums)
         }
         "CXXDestructorDecl" => {
             if block.bind.qualifiers.is_static {
@@ -3572,7 +3758,7 @@ fn inspect_chunk(
     if has_default {
         index_trivial_assignments(&decl, &mut state.trivial);
     }
-    if has_enum {
+    if has_enum || selected {
         let mut scope = Vec::new();
         index_enum_constants(&decl, &mut scope, &mut state.enums, &mut state.enum_types);
     }
@@ -5711,7 +5897,7 @@ void c11(void* self, int b);
             "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Box<T> *"}}]
         });
         assert_eq!(
-            dependent_pointer_compare(&ptr_member),
+            dependent_pointer_compare(&ptr_member, &BTreeMap::new()),
             Some(Read::CompareNullPtr {
                 field: "_p".into(),
                 is_not_null: true,
@@ -5727,7 +5913,7 @@ void c11(void* self, int b);
             ]
         });
         assert_eq!(
-            dependent_pointer_compare(&eq_null),
+            dependent_pointer_compare(&eq_null, &BTreeMap::new()),
             Some(Read::CompareNullPtr {
                 field: "_p".into(),
                 is_not_null: false,
@@ -5742,7 +5928,7 @@ void c11(void* self, int b);
             "type": {"qualType": "demo::SmartPtr<T>"},
             "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Box<T> *"}}]
         });
-        assert!(dependent_pointer_compare(&non_ptr_member).is_none());
+        assert!(dependent_pointer_compare(&non_ptr_member, &BTreeMap::new()).is_none());
 
         assert!(copyable_value_type(
             "std::chrono::duration<long, std::ratio<1, 1000>>"
@@ -7582,6 +7768,224 @@ unsigned int t18(const void* self) noexcept;
                 Some(&Member::Getter(Read::Field("_u32".into())))
             );
             assert!(!ext8.contains_key("clang:p433_nar"));
+
+            // Real Clang E2E test for PR #438: typedef-desugared DerefField, const-qualified
+            // templated RefField, enum-constant ctors, `&param` pointer setters, conditional
+            // string-literal returns, and `static constexpr` unsigned sentinel comparisons.
+            let src9 = dir.path().join("pr438_e2e.cc");
+            let code9 = r#"namespace pr438 {
+enum class kind_t { ZERO = 0, ONE = 1, TWO = 2 };
+struct big_str { int len; };
+using alias_str = big_str;
+
+struct deref_alias {
+    const alias_str* _name = nullptr;
+    const alias_str& name() const { return *_name; }
+};
+
+template <typename Traits>
+struct tcp_like {
+    using inet_t = typename Traits::inet_t;
+    inet_t& _inet;
+    const inet_t& inet() const { return _inet; }
+};
+
+struct enum_ctor_demo {
+    kind_t _k;
+    enum_ctor_demo() : _k(kind_t::TWO) {}
+    void set_zero() { _k = kind_t::ZERO; }
+    const char* label() const { return _k == kind_t::ONE ? "Client" : "Server"; }
+};
+
+struct addr_setter_demo {
+    big_str* _out = nullptr;
+    void set_out(big_str& out) noexcept { _out = &out; }
+};
+
+template <typename T>
+struct selector {
+    static constexpr unsigned long sentinel = 999;
+    static constexpr unsigned long abi_neg = static_cast<unsigned long>(-1);
+    unsigned long _sel = sentinel;
+    operator bool() const { return _sel != sentinel; }
+    bool is_abi_neg() const { return _sel != abi_neg; }
+};
+
+struct dummy_traits { using inet_t = big_str; };
+inline void inst9(big_str& b) {
+    tcp_like<dummy_traits> t{b};
+    (void)t.inet();
+    selector<int> s;
+    (void)bool(s);
+    (void)s.is_abi_neg();
+}
+}
+"#;
+            std::fs::write(&src9, code9).unwrap();
+            let out9 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr438::",
+                ])
+                .arg(&src9)
+                .output()
+                .unwrap();
+            assert!(
+                out9.status.success(),
+                "clang failed: {}",
+                String::from_utf8_lossy(&out9.stderr)
+            );
+            let json9 = String::from_utf8(out9.stdout).unwrap();
+            let locate9 = |needle: &str| {
+                let off = code9.find(needle).unwrap();
+                let before = &code9[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, col, off)
+            };
+            let (l_dn, c_dn, o_dn) = locate9("name() const");
+            let (l_ti, c_ti, o_ti) = locate9("inet() const");
+            let (l_ec, c_ec, o_ec) = locate9("enum_ctor_demo()");
+            let (l_sz, c_sz, o_sz) = locate9("set_zero()");
+            let (l_lb, c_lb, o_lb) = locate9("label() const");
+            let (l_so, c_so, o_so) = locate9("set_out(big_str& out)");
+            let (l_sb, c_sb, o_sb) = locate9("operator bool()");
+            let (l_an, c_an, o_an) = locate9("is_abi_neg()");
+            let tc_tcp = r#"[{"constraints":[],"display_name":"tcp_like<Traits>","kind":"ClassTemplate","name":"tcp_like","usr":"c:@N@pr438@ST>1#T@tcp_like"}]"#;
+            let tc_sel = r#"[{"constraints":[],"display_name":"selector<T>","kind":"ClassTemplate","name":"selector","usr":"c:@N@pr438@ST>1#T@selector"}]"#;
+            let sc9 = format!(
+                r#"// Adjacent source contract declarations.
+#pragma once
+//@ target pr438::deref_alias::name() const
+//@ bind {{"canonical_signature":"const pr438::big_str &() const","id":"clang:p438_dn","owner":{{"column":{c_dn},"file":"pr438_e2e.cc","line":{l_dn},"offset":{o_dn}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._name != nullptr
+//@ ensures result == *self._name
+//@ throws false
+//@ modifies nothing
+const void* u1(const void* self);
+
+//@ target pr438::tcp_like::inet() const
+//@ bind {{"canonical_signature":"const type-parameter-0-0::inet_t &() const","id":"clang:p438_ti","owner":{{"column":{c_ti},"file":"pr438_e2e.cc","line":{l_ti},"offset":{o_ti}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_tcp},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._inet
+//@ throws false
+//@ modifies nothing
+const void* u2(const void* self);
+
+//@ target pr438::enum_ctor_demo::enum_ctor_demo()
+//@ bind {{"canonical_signature":"void ()","id":"clang:p438_ec","owner":{{"column":{c_ec},"file":"pr438_e2e.cc","line":{l_ec},"offset":{o_ec}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._k == 2
+//@ throws false
+//@ modifies self
+void u3(void* self);
+
+//@ target pr438::enum_ctor_demo::set_zero()
+//@ bind {{"canonical_signature":"void ()","id":"clang:p438_sz","owner":{{"column":{c_sz},"file":"pr438_e2e.cc","line":{l_sz},"offset":{o_sz}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._k == 0
+//@ throws false
+//@ modifies self
+void u4(void* self);
+
+//@ target pr438::enum_ctor_demo::label() const
+//@ bind {{"canonical_signature":"const char *() const","id":"clang:p438_lb","owner":{{"column":{c_lb},"file":"pr438_e2e.cc","line":{l_lb},"offset":{o_lb}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result != nullptr
+//@ throws false
+//@ modifies nothing
+const char* u5(const void* self);
+
+//@ target pr438::addr_setter_demo::set_out(pr438::big_str &) noexcept
+//@ bind {{"canonical_signature":"void (pr438::big_str &) noexcept","id":"clang:p438_so","owner":{{"column":{c_so},"file":"pr438_e2e.cc","line":{l_so},"offset":{o_so}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._out == &out
+//@ throws false
+//@ modifies self
+void u6(void* self, void* out) noexcept;
+
+//@ target pr438::selector::operator bool() const
+//@ bind {{"canonical_signature":"bool () const","id":"clang:p438_sb","owner":{{"column":{c_sb},"file":"pr438_e2e.cc","line":{l_sb},"offset":{o_sb}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_sel},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._sel != 999)
+//@ throws false
+//@ modifies nothing
+bool u7(const void* self);
+
+//@ target pr438::selector::is_abi_neg() const
+//@ bind {{"canonical_signature":"bool () const","id":"clang:p438_an","owner":{{"column":{c_an},"file":"pr438_e2e.cc","line":{l_an},"offset":{o_an}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_sel},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._sel != 18446744073709551615)
+//@ throws false
+//@ modifies nothing
+bool u8(const void* self);
+"#
+            );
+            let parsed9 = contracts_sidecar::parse_sidecar_str(
+                "pr438_e2e.cc.contracts.hpp",
+                &sc9,
+                Some("pr438_e2e.cc"),
+            )
+            .unwrap();
+            let refs9: Vec<&TargetBlock> = parsed9.target_blocks.iter().collect();
+            let ext9 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json9.as_bytes()), &refs9)
+                    .unwrap();
+            assert_eq!(
+                ext9.get("clang:p438_dn"),
+                Some(&Member::Getter(Read::DerefField("_name".into())))
+            );
+            assert_eq!(
+                ext9.get("clang:p438_ti"),
+                Some(&Member::Getter(Read::RefField("_inet".into())))
+            );
+            assert_eq!(
+                ext9.get("clang:p438_ec"),
+                Some(&Member::Constructor {
+                    parameters: vec![],
+                    fields: BTreeMap::from([("_k".into(), Initial::Literal(2))]),
+                })
+            );
+            assert_eq!(
+                ext9.get("clang:p438_sz"),
+                Some(&Member::Setter {
+                    parameters: vec![],
+                    assignments: BTreeMap::from([("_k".into(), Initial::Zero)]),
+                })
+            );
+            assert_eq!(
+                ext9.get("clang:p438_lb"),
+                Some(&Member::Getter(Read::NonNullStringLiteral))
+            );
+            assert_eq!(
+                ext9.get("clang:p438_so"),
+                Some(&Member::Setter {
+                    parameters: vec!["out".into()],
+                    assignments: BTreeMap::from([("_out".into(), Initial::AddressOfParameter(0))]),
+                })
+            );
+            assert_eq!(
+                ext9.get("clang:p438_sb"),
+                Some(&Member::Getter(Read::CompareConst {
+                    field: "_sel".into(),
+                    value: 999,
+                    op: "!=".into(),
+                }))
+            );
+            assert!(!ext9.contains_key("clang:p438_an"));
         }
     }
 }
