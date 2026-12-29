@@ -155,7 +155,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
             split_top_level_params(list).is_some_and(|params| {
                 params
                     .into_iter()
-                    .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+                    .all(|p| p == "..." || value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
             })
         };
         // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)` or `true`.
@@ -1645,6 +1645,26 @@ void c3(const void* self) noexcept;
 
     let noop_true_res = equation(&Member::NoOp, "true").unwrap();
     assert!(equation(&Member::NoOp, "false").is_none());
+
+    // Static variadic SFINAE probe (`static bool check(...)`) stays a valid candidate.
+    let sfinae_sc = r#"
+//@ target seastar::internal::has_broken::check()
+//@ bind {"canonical_signature": "bool (...)", "id": "clang:sfinae_chk", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": true}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures !result
+//@ throws false
+//@ modifies nothing
+bool c1(...);
+"#;
+    let parsed_sfinae = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        sfinae_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    assert!(candidate(&parsed_sfinae.target_blocks[0]));
 
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
