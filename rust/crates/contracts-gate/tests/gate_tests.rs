@@ -874,3 +874,11 @@ fn pr_ci_widens_transitively_diffs_boundaries_and_emits_sarif() {
         .iter()
         .any(|f| f.rule_id.starts_with("boundary-diff/")));
 }
+
+#[test]
+fn projects_must_supply_their_own_profiles() {
+    let root = TempDir::new().unwrap();
+    let request = CoverageGateRequest::for_repo(root.path().to_owned());
+    assert!(matches!(evaluate_coverage_gate(&request),
+        Err(GateError::InvalidInput(message)) if message.contains("declared profile")));
+}

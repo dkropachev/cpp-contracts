@@ -1,9 +1,35 @@
 # M2 Executable Coverage Matrix (`#210`)
 
-`contracts-exec` (`rust/crates/contracts-exec`, invoked via `contracts exec matrix`) extends executable-level functional verification
-beyond the single-target pilots (Seastar `gate` `#18` and Rust driver `#209`)
-across the complete M1-admitted coverage matrices for **both repositories**:
-C++/Seastar and `scylla-rust-driver`.
+Use `contracts exec matrix --spec clean.json --incremental-spec incremental.json`
+with `schema_version` set to `2`, `scope` set to `preservation` and
+`repo_kind` set to `generic` for any project supplying the five x86-64
+stages. Declare the exact roots and profiles. Give each cell a distinct
+identity and supply a separate incremental run. The CLI's built-in
+`--repo generic`, `seastar` and `rust-driver` examples are synthetic controls.
+
+The evaluator checks the supplied evidence records. It cannot establish
+the truth of a producer's receipt flags on its own. Replay the underlying
+stage proofs against the actual inputs before constructing those records.
+The matrix theorem concerns their composition.
+
+The Scylla driver adapter uses a separate `compiled-pilot` scope. It checks
+source anchors, the pilot source binding, exported LLVM functions, decoded
+object code and a linked self-check. A successful result is conditional and
+covers only those pilot checks. The scope is bound into the replay digest and
+report. The preservation command rejects pilot input.
+
+| Stage | Evidence required for a successful stage |
+| --- | --- |
+| Source sidecar | `checked-source-sidecar` |
+| Source verification | `checked-source-verification` |
+| LLVM IR | `checked-llvm-ir-correspondence` |
+| x86-64 | `checked-x86-64-preservation` |
+| Concurrency lowering | `checked-concurrency-lowering` |
+
+Conditional stages need explicit premises or declared conditional boundaries.
+Clean and incremental evidence must match on matrix identity, profile,
+feature sets, cells, stage inputs, progress premises, dependency digests,
+symbol and relocation counts, boundary assumptions and exclusions.
 
 ## Package Architecture
 

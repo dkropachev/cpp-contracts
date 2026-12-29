@@ -32,7 +32,7 @@ use contracts_sidecar::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,8 +50,10 @@ struct CheckDiagnostic {
     message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct CheckReport {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    protocols: BTreeMap<String, crate::protocol_cmd::ProtocolReport>,
     schema_version: u32,
     kind: String,
     status: String,
@@ -977,6 +979,52 @@ pub fn run<W1: Write, W2: Write>(
         baseline_coverage = Some(cov_report);
     }
 
+    // Explicit models are checked even if the changed-file filter selected
+    // no sidecars. Their findings cannot change the source proof status.
+    let mut protocols = BTreeMap::new();
+    let mut checked = BTreeSet::new();
+    for (model, build) in args
+        .protocols
+        .iter()
+        .map(|p| (p, false))
+        .chain(args.protocol_builds.iter().map(|p| (p, true)))
+    {
+        let file = model.display().to_string();
+        if !checked.insert((model, build)) {
+            continue;
+        }
+        let report = match crate::protocol_cmd::check(&repo_root, model, build) {
+            Ok(report) => report,
+            Err(message) => {
+                let _ = writeln!(err, "contracts check: {file}: {message}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        for (kind, entries) in [
+            ("service", &report.model.services),
+            ("claim", &report.model.claims),
+            ("build", &report.builds),
+        ] {
+            for (name, finding) in entries {
+                if finding.outcome != ProofStatus::Conditional {
+                    diagnostics.push(CheckDiagnostic {
+                        severity: "error".into(),
+                        rule_id: format!("protocol/{kind}"),
+                        file: file.clone(),
+                        line: 1,
+                        column: 1,
+                        message: format!(
+                            "{name} ({}) {}",
+                            finding.outcome,
+                            finding.diagnostic.as_deref().unwrap_or_default()
+                        ),
+                    });
+                }
+            }
+        }
+        protocols.insert(file, report);
+    }
+
     diagnostics.sort_by(|a, b| {
         a.file
             .cmp(&b.file)
@@ -995,6 +1043,7 @@ pub fn run<W1: Write, W2: Write>(
     let passed = error_count == 0 && baseline_ok && (!args.strict_hygiene || warning_count == 0);
 
     let report = CheckReport {
+        protocols,
         schema_version: 1,
         kind: "contracts-check".to_string(),
         status: if passed {
@@ -1047,6 +1096,13 @@ fn render_check_report<W1: Write, W2: Write>(
     out: &mut W1,
     err: &mut W2,
 ) {
+    if !report.protocols.is_empty() && !matches!(fmt, OutputFormat::Json | OutputFormat::Sarif) {
+        let _ = writeln!(
+            out,
+            "Checked {} protocol model(s) separately from source proofs.",
+            report.protocols.len()
+        );
+    }
     match fmt {
         OutputFormat::Json => match to_pretty_canonical_json_string(report) {
             Ok(s) => {

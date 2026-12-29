@@ -323,6 +323,13 @@ fn real_cpp_fixture_shared_scalar_bridge_counterexamples_and_freshness() {
 
     // Emit dual artifacts (Scalar.antt + Rattle .rt) and verify constructive audit (zero axioms/holes).
     let artifacts = generate_shared_scalar_artifacts(&inc_unit).unwrap();
+    assert!(artifacts.antt_source.contains("precondition_witness"));
+    let mut vacuous = inc_unit.clone();
+    vacuous.contract.requires.push("x >= 1000".into());
+    assert!(matches!(
+        generate_shared_scalar_artifacts(&vacuous.seal().unwrap()),
+        Err(VerifyError::Unsupported { .. })
+    ));
     assert!(artifacts.antt_source.contains("(add 4294967296 (parameter 0) (literal 1))"));
     assert!(artifacts.rattle_source.contains("wrapping_add"));
     assert!(audit_antt_source(&artifacts.antt_source).is_ok());
@@ -1427,4 +1434,90 @@ fn core_seastar_7_area_suite_6_axis_invalidation_rust_workspace_and_source_mutat
         emit_antt_project(&bad_dom_target),
         Err(VerifyError::IntegrityViolation(_))
     ));
+}
+
+#[test]
+fn checked_precondition_witness_and_contradiction() {
+    let mut unit = make_rust_add_unit("result == x + 1");
+    unit.contract.requires = vec!["x > 8764".into(), "x < 8766".into()];
+    let unit = unit.seal().unwrap();
+    let artifacts = generate_shared_scalar_artifacts(&unit).unwrap();
+    assert!(artifacts.antt_source.contains("admitted 8765"));
+    assert!(artifacts
+        .project
+        .shown_theorems
+        .iter()
+        .any(|s| s == "obligations.precondition_witness"));
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+        let runner = contracts_antt::AnTTRunner::discover().unwrap();
+        let receipt = runner.verify_project(&artifacts.project).unwrap();
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 2);
+        let mut forged = artifacts.project.clone();
+        let src = forged.files.get_mut("src/Lib.antt").unwrap();
+        *src = src.replace("admitted 8765", "admitted 9999");
+        assert!(runner.verify_project(&forged).is_err());
+    }
+    let mut bad = unit;
+    bad.contract.requires.push("x == 0".into());
+    let bad = bad.seal().unwrap();
+    let result = VerificationEngine::new(ConstructiveAuditExecutor)
+        .verify_shared_unit(&bad, None)
+        .unwrap();
+    assert_eq!(result.proof_status, ProofStatus::Unsupported);
+    assert!(result.antt_receipt.is_none());
+}
+
+#[test]
+fn scalar_proofs_require_the_exact_generated_theorems_and_input_files() {
+    struct Stale(bool);
+    impl AnTTExecutor for Stale {
+        fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+            let mut old = project.clone();
+            if self.0 {
+                old.shown_theorems.pop();
+            } else {
+                old.files
+                    .get_mut("src/Lib.antt")
+                    .unwrap()
+                    .push_str("-- stale\n");
+            }
+            ConstructiveAuditExecutor.execute(&old)
+        }
+    }
+    let unit = make_rust_add_unit("result == x + 1");
+    for missing in [true, false] {
+        let engine = VerificationEngine::new(Stale(missing));
+        assert!(matches!(
+            engine.verify_shared_unit(&unit, None),
+            Err(VerifyError::IntegrityViolation(_))
+        ));
+        let target = target_from_shared_unit(unit.clone(), Vec::new());
+        assert!(matches!(
+            engine.verify_target(&target),
+            Err(VerifyError::IntegrityViolation(_))
+        ));
+    }
+}
+
+#[test]
+fn independent_scalar_constraints_guide_witness_and_counterexample_search() {
+    let mut unit = make_rust_add_unit("result == x + 1");
+    unit.contract.requires = vec!["x == 8765".into()];
+    for (i, name) in ["y", "z", "w", "v", "u"].into_iter().enumerate() {
+        let mut param = unit.parameters[0].clone();
+        param.name = name.into();
+        unit.parameters.push(param);
+        unit.contract.requires.push(format!("{name} == {}", 90 + i));
+    }
+    let mut unit = unit.seal().unwrap();
+    let artifacts = generate_shared_scalar_artifacts(&unit).unwrap();
+    assert!(artifacts.antt_source.contains("admitted 8765 90 91 92 93 94"));
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+        let runner = contracts_antt::AnTTRunner::discover().unwrap();
+        runner.verify_project(&artifacts.project).unwrap();
+    }
+    unit.contract.ensures = vec!["result == x".into()];
+    let unit = unit.seal().unwrap();
+    let cex = find_scalar_counterexample(&unit, None).unwrap().unwrap();
+    assert_eq!(cex.arguments, [8765, 90, 91, 92, 93, 94]);
 }

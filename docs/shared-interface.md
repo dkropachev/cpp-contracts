@@ -124,3 +124,39 @@ state `guarantee_level: "source-level-only"`.
 `source-contract-assessment` v1, `source-inventory` v1, `contract-lint` v1,
 `annotation-coverage` v1) and returning clear diagnostics for unknown kinds or
 versions.
+
+## Non-vacuous scalar proofs
+
+For a shared C++ or Rust unit with preconditions, the verifier searches up
+to 512 assignments drawn from boundary values, decimal constants in the
+clauses and their neighbors. For several parameters the search prioritizes
+values that satisfy each parameter's individual constraints. It rechecks
+all clauses together on the selected assignment. Both kernels must also check
+`obligations.precondition_witness` in the same project as the universal
+source theorem. The witness establishes in-range arguments satisfying
+the conjunction of preconditions. A search miss leaves the unit unsupported.
+It cannot establish that the precondition is unsatisfiable. Counterexample
+sampling separately reuses parsed predicates across up to 512 inputs.
+
+## Compile-time API probes
+
+Use `contracts_exec::declaration::check_restrictions` for C++ calls expected
+to fail overload resolution due to deletion, access or unsatisfied constraints.
+Provide the compiler identity, build flags, absolute include directory,
+positive and negative translation units and the ordered list of expected
+rejections. The checker runs Clang twice per batch. It requires a successful
+control and matches every failure to its exact call location, primary
+diagnostic and declaration note. The project adapter must bind these inputs
+to the intended declarations and build profile. This is compiler evidence
+about those call sites only. A declaration with a deleted overload stays
+visible in inventory and receives no executable proof.
+
+Adapters that already extract a Clang record can use
+`contracts_exec::declaration::DeletedMember::check` to match its explicitly
+deleted member by declaration kind, name, type, line, column and byte offset.
+The enclosing record and file must be bound by the adapter. Seastar checks
+the gate's deleted copy constructor in its existing AST capture and also
+requires Clang to reject copy construction and admit move construction via
+compile-time assertions. This adds no compiler process. Both the copy check
+and the rejected exception overload contribute to the subsystem counters
+for deleted calls.

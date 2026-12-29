@@ -13,6 +13,7 @@ pub mod error;
 pub mod evidence;
 pub mod model;
 pub mod mutate;
+pub mod protocol;
 pub mod rust_mir;
 pub mod shared_scalar;
 pub mod suite;

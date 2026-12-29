@@ -1,0 +1,19 @@
+{
+  "name": "indirect call with two possible targets",
+  "states": ["invoke", "first", "second", "returned", "cancelled", "forbidden write"],
+  "initial": 0,
+  "terminal": [3,4,5],
+  "transitions": [
+    {"from": 0, "event": "call-first", "to": 1, "cost": 1},
+    {"from": 0, "event": "call-second", "to": 2, "cost": 2},
+    {"from": 1, "event": "return", "to": 3, "cost": 3},
+    {"from": 2, "event": "return", "to": 3, "cost": 5},
+    {"from": 2, "event": "cancel", "to": 4, "cost": 1}
+  ],
+  "claims": [
+    {"kind": "dispatch", "name": "invoke", "at": [0], "exits": [3,4], "forbidden": [5], "deadline": 7,
+     "implementations": {"call-first": "first callback", "call-second": "second callback"}},
+    {"kind": "response", "name": "first callback", "trigger": [1], "target": [3], "forbidden": [5], "deadline": 3},
+    {"kind": "response", "name": "second callback", "trigger": [2], "target": [3,4], "forbidden": [5], "deadline": 5}
+  ]
+}

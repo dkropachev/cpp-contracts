@@ -162,6 +162,7 @@ pub(super) fn lower(ast: &[u8], header: &Path) -> Result<BTreeMap<String, String
         }
     }
     let gate = record.ok_or_else(|| fail("no gate definition in header"))?;
+    super::COPY.check(&gate)?;
     let count = unique(&gate, "FieldDecl", "_count")?;
     let stopped = unique(&gate, "FieldDecl", "_stopped")?;
     if count["type"]["desugaredQualType"] != "unsigned long"

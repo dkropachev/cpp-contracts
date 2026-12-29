@@ -108,6 +108,14 @@ pub enum Commands {
     /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
     Verify(VerifyArgs),
 
+    /// Check a finite protocol model and emit JSON (no source proof)
+    Protocol {
+        model: PathBuf,
+        /// Read a build manifest and compare locally compiled LLVM transitions
+        #[arg(long)]
+        build: bool,
+    },
+
     /// Run adversarial contract mutation checks (Wave 4, #295)
     Mutate(MutateArgs),
 
@@ -328,6 +336,14 @@ pub struct LintArgs {
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
+    /// Check a repository-relative protocol model alongside source checks (repeatable)
+    #[arg(long = "protocol", value_name = "MODEL")]
+    pub protocols: Vec<PathBuf>,
+
+    /// Compile and check a repository-relative protocol build manifest (repeatable)
+    #[arg(long = "protocol-build", value_name = "MANIFEST")]
+    pub protocol_builds: Vec<PathBuf>,
+
     /// Optional source files, sidecar files, or directories to check
     pub paths: Vec<PathBuf>,
 
@@ -724,7 +740,7 @@ pub enum ExecCommand {
         /// Optional path to incremental `ExecutableMatrixSpec` JSON for clean-vs-incremental equivalence
         #[arg(long)]
         incremental_spec: Option<PathBuf>,
-        /// Repository kind (`seastar` or `rust-driver`) when using built-in fixture
+        /// Repository kind (`generic`, `seastar` or `rust-driver`) when using built-in fixture
         #[arg(long, default_value = "seastar")]
         repo: String,
         /// Optional profile filter

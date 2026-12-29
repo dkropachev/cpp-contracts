@@ -1,0 +1,24 @@
+{
+  "name": "bounded work after admission closes",
+  "states": ["closed", "two owners", "one owner", "drained"],
+  "initial": 0,
+  "terminal": [3],
+  "transitions": [
+    {"from": 0, "event": "split", "to": 1},
+    {"from": 0, "event": "release", "to": 3},
+    {"from": 1, "event": "wait", "to": 1},
+    {"from": 1, "event": "release", "to": 2},
+    {"from": 2, "event": "wait", "to": 2},
+    {"from": 2, "event": "release", "to": 3}
+  ],
+  "services": [
+    {"name": "executor", "events": ["split", "release"],
+     "provider": {"kind": "environment", "assumption": "Continuously runnable owner work is eventually scheduled."}},
+    {"name": "owner", "events": ["release"],
+     "provider": {"kind": "internal", "requires": ["executor"]}}
+  ],
+  "claims": [
+    {"kind": "response", "name": "drain", "trigger": [0], "target": [3],
+     "services": ["owner"], "rank": [[1,1], [0,2], [0,1], [0,0]]}
+  ]
+}

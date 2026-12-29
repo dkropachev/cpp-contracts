@@ -18,8 +18,8 @@
 //! - Clean-vs-incremental replay bundle integrity (exit `2`) and equivalence (exit `1`).
 
 use contracts_boundaries::{
-    build_compliant_template, diff_registries, evaluate_report, load_registry,
-    match_target_boundaries, BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
+    build_compliant_template, diff_registries, evaluate_report, load_registry, BoundaryMatcher,
+    BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
 };
 use contracts_incremental::{
     compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
@@ -761,11 +761,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         )));
     }
 
-    let declared_map = if req.declared_profiles.is_empty() {
-        seastar_declared_profiles()
-    } else {
-        req.declared_profiles.clone()
-    };
+    let declared_map = &req.declared_profiles;
     let declared_profiles: Vec<String> = declared_map.keys().cloned().collect();
     if declared_profiles.is_empty() {
         return Err(GateError::InvalidInput(
@@ -803,6 +799,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let (registry, reg_summary) =
         load_registry(&reg_path, &req.repo_root, req.validate_boundary_paths)?;
     let reg_sha = reg_summary.registry_sha256;
+    let matcher = BoundaryMatcher::new(&registry);
 
     let mut boundary_violations: Vec<PolicyViolation> = Vec::new();
     let mut blockers: Vec<GateBlocker> = Vec::new();
@@ -1464,8 +1461,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
                     // Match EVERY live target against #219 boundary registry regardless of whether
                     // rep.assumptions is empty, populating exact assumption categories/descriptions!
-                    let matched = match_target_boundaries(
-                        &registry,
+                    let matched = matcher.match_target(
                         std::slice::from_ref(&live_t.qualified_name),
                         std::slice::from_ref(&live_t.source_file),
                         None,
@@ -1559,8 +1555,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         );
                     }
                 }
-                let matched = match_target_boundaries(
-                    &registry,
+                let matched = matcher.match_target(
                     std::slice::from_ref(&rep.qualified_name),
                     std::slice::from_ref(&rep.source_file),
                     None,

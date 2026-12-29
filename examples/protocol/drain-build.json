@@ -1,0 +1,8 @@
+{
+  "model": "examples/protocol/drain.json",
+  "events": ["split", "release", "wait"],
+  "implementations": [
+    {"name": "cpp", "language": "cpp", "source": "examples/protocol/drain.cpp", "profile": "release", "initial": "initial", "step": "advance"},
+    {"name": "rust", "language": "rust", "source": "examples/protocol/drain.rs", "profile": "release", "initial": "initial", "step": "advance"}
+  ]
+}

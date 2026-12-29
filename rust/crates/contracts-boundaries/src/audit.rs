@@ -6,12 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::error::{BoundaryError, PolicyViolation};
-use crate::matcher::{
-    match_target_boundaries, normalize_target_source_path, registry_generated_paths,
-};
-use crate::model::{
-    BoundaryEntry, BoundaryRegistry, ALL_VERDICTS, ANNOTATION_READINESS_STATUSES,
-};
+use crate::matcher::{normalize_target_source_path, registry_generated_paths, BoundaryMatcher};
+use crate::model::{BoundaryEntry, BoundaryRegistry, ALL_VERDICTS, ANNOTATION_READINESS_STATUSES};
 use crate::validate::{registry_digest, validate_registry};
 
 const WEAKENING_BOOL_FLAGS: &[&str] = &[
@@ -539,6 +535,7 @@ pub fn evaluate_report(
 
     // 4. Validate optional report["targets"] against cataloged boundaries
     let generated_paths = registry_generated_paths(registry);
+    let matcher = BoundaryMatcher::new(registry);
     let mut checked_targets = 0usize;
     if let Some(raw_targets_val) = report_obj.get("targets") {
         match raw_targets_val.as_array() {
@@ -698,8 +695,7 @@ pub fn evaluate_report(
                         },
                     };
 
-                    let matched = match_target_boundaries(
-                        registry,
+                    let matched = matcher.match_target(
                         &raw_names,
                         &normalized_files,
                         explicit_bid,

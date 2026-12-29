@@ -945,12 +945,13 @@ pub fn run<W1: Write, W2: Write>(
                 }
                 None => {
                     let rk = match repo.as_str() {
+                        "generic" => MatrixRepoKind::Generic,
                         "seastar" => MatrixRepoKind::Seastar,
                         "rust-driver" | "rust" => MatrixRepoKind::RustDriver,
                         other => {
                             let _ = writeln!(
                                 err,
-                                "contracts exec matrix: unknown --repo `{other}` (expected `seastar` or `rust-driver`)"
+                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `seastar` or `rust-driver`)"
                             );
                             return ExitCode::ToolOrIntegrityError;
                         }
@@ -959,6 +960,10 @@ pub fn run<W1: Write, W2: Write>(
                 }
             };
 
+            if clean_spec.scope != contracts_exec::matrix::MatrixScope::Preservation {
+                let _ = writeln!(err, "contracts exec matrix: preservation evidence is required");
+                return ExitCode::GateFailed;
+            }
             let inc_spec: Option<ExecutableMatrixSpec> = match incremental_spec {
                 Some(p) => {
                     let text = match read_regular_to_string(p) {

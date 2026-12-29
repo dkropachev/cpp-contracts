@@ -12,6 +12,8 @@
 //! counterexample extraction (via native evaluator or `execute_ir_function`),
 //! `#219` boundary caps, and `progress.discharged_by_safety == false`.
 
+mod witness;
+
 use contracts_antt::{AnTTProjectInput, AnTTReceipt};
 use contracts_frontend_cpp::ir::{
     execute_ir_function, ExecOutcomeKind, IrFunction, MachineValue, ReferenceTrace,
@@ -1159,6 +1161,26 @@ pub fn translate_contract_clause_to_antt(
     }
 }
 
+pub(crate) fn check_scalar_receipt(
+    receipt: &AnTTReceipt,
+    project: &AnTTProjectInput,
+) -> Result<(), VerifyError> {
+    receipt.verify_integrity()?;
+    if receipt.verdict == contracts_antt::DualKernelVerdict::Passed
+        && (receipt.project_name != project.project_name
+            || receipt.dual_kernel.shown_theorems != project.shown_theorems
+            || project.files.iter().any(|(path, source)| {
+                receipt.input_digests.get(path)
+                    != Some(&contracts_schema::sha256_bytes(source.as_bytes()))
+            }))
+    {
+        return Err(VerifyError::IntegrityViolation(
+            "scalar receipt does not cover the generated files and theorems".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Generate a complete dual-traversal `SharedScalarArtifacts` bundle (constructive
 /// `Scalar.antt` project + independent Rattle `.rt` model) from a `SharedVerificationUnit`.
 pub fn generate_shared_scalar_artifacts(
@@ -1225,6 +1247,8 @@ pub fn generate_shared_scalar_artifacts(
     } else {
         req_terms.join(" && ")
     };
+
+    let witness = witness::theorem(unit, &pre_expr, &args_str, &arrow_types)?;
 
     let mut ens_terms = Vec::new();
     for clause in &unit.contract.ensures {
@@ -1299,7 +1323,7 @@ pub fn generate_shared_scalar_artifacts(
          source{sp}{args_str} = run program (λ index. {env_expr})\n\n\
          abbrev pub safe : {arrow_types}Bool\n\
          safe{sp}{args_str} = succeeds program (λ index. {env_expr})\n\n\
-         pub source_contract : {theorem_sig}\n\
+         {witness}pub source_contract : {theorem_sig}\n\
          {theorem_lhs} = {tactic}\n",
         sp = if args_str.is_empty() { "" } else { " " }
     );
@@ -1309,6 +1333,9 @@ pub fn generate_shared_scalar_artifacts(
     project.add_file("src/Lib.antt", antt_source.clone());
     let theorem_name = "obligations.source_contract".to_string();
     project.show_theorem(theorem_name.clone());
+    if !witness.is_empty() {
+        project.show_theorem("obligations.precondition_witness");
+    }
 
     Ok(SharedScalarArtifacts {
         target_id: unit.id.clone(),
@@ -1401,13 +1428,13 @@ pub fn evaluate_shared_expr(
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("division by zero".into()));
                     }
-                    wrap_bits(l / r, ty)
+                    wrap_bits(l.checked_div(r).ok_or_else(clause_overflow)?, ty)
                 }
                 "%" => {
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("remainder by zero".into()));
                     }
-                    wrap_bits(l % r, ty)
+                    wrap_bits(l.checked_rem(r).ok_or_else(clause_overflow)?, ty)
                 }
                 "<<" => {
                     let bits = match ty {
@@ -1479,6 +1506,10 @@ pub fn evaluate_shared_expr(
     }
 }
 
+fn clause_overflow() -> VerifyError {
+    VerifyError::SharedScalar("contract expression exceeds concrete evaluator range".into())
+}
+
 fn eval_cpp_typed_expr(expr: &TypedExpr, env: &BTreeMap<String, i128>) -> Result<i128, VerifyError> {
     match &expr.kind {
         TypedExprKind::LiteralBool { value } => Ok(i128::from(*value)),
@@ -1492,7 +1523,7 @@ fn eval_cpp_typed_expr(expr: &TypedExpr, env: &BTreeMap<String, i128>) -> Result
             let v = eval_cpp_typed_expr(value, env)?;
             match operator {
                 CppUnaryOp::Not => Ok(i128::from(v == 0)),
-                CppUnaryOp::Neg => Ok(-v),
+                CppUnaryOp::Neg => v.checked_neg().ok_or_else(clause_overflow),
                 CppUnaryOp::Plus => Ok(v),
                 CppUnaryOp::BitNot => Ok(!v),
             }
@@ -1521,20 +1552,20 @@ fn eval_cpp_typed_expr(expr: &TypedExpr, env: &BTreeMap<String, i128>) -> Result
                 v
             };
             Ok(match operator {
-                CppBinaryOp::Add => wrap(l + r),
-                CppBinaryOp::Sub => wrap(l - r),
-                CppBinaryOp::Mul => wrap(l * r),
+                CppBinaryOp::Add => wrap(l.checked_add(r).ok_or_else(clause_overflow)?),
+                CppBinaryOp::Sub => wrap(l.checked_sub(r).ok_or_else(clause_overflow)?),
+                CppBinaryOp::Mul => wrap(l.checked_mul(r).ok_or_else(clause_overflow)?),
                 CppBinaryOp::Div => {
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("clause div by zero".into()));
                     }
-                    l / r
+                    l.checked_div(r).ok_or_else(clause_overflow)?
                 }
                 CppBinaryOp::Rem => {
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("clause rem by zero".into()));
                     }
-                    l % r
+                    l.checked_rem(r).ok_or_else(clause_overflow)?
                 }
                 CppBinaryOp::BitAnd => l & r,
                 CppBinaryOp::BitOr => l | r,
@@ -1592,7 +1623,7 @@ fn eval_rust_contract_expr(
             let v = eval_rust_contract_expr(operand, env)?;
             Ok(match operator {
                 ContractUnaryOp::Not => i128::from(v == 0),
-                ContractUnaryOp::Neg => -v,
+                ContractUnaryOp::Neg => v.checked_neg().ok_or_else(clause_overflow)?,
                 ContractUnaryOp::Plus => v,
                 ContractUnaryOp::BitNot => !v,
             })
@@ -1631,20 +1662,26 @@ fn eval_rust_contract_expr(
                 v
             };
             Ok(match operator {
-                ContractBinaryOp::Add | ContractBinaryOp::WrappingAdd => wrap(l + r),
-                ContractBinaryOp::Sub | ContractBinaryOp::WrappingSub => wrap(l - r),
-                ContractBinaryOp::Mul | ContractBinaryOp::WrappingMul => wrap(l * r),
+                ContractBinaryOp::Add | ContractBinaryOp::WrappingAdd => {
+                    wrap(l.checked_add(r).ok_or_else(clause_overflow)?)
+                }
+                ContractBinaryOp::Sub | ContractBinaryOp::WrappingSub => {
+                    wrap(l.checked_sub(r).ok_or_else(clause_overflow)?)
+                }
+                ContractBinaryOp::Mul | ContractBinaryOp::WrappingMul => {
+                    wrap(l.checked_mul(r).ok_or_else(clause_overflow)?)
+                }
                 ContractBinaryOp::Div => {
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("div by zero".into()));
                     }
-                    l / r
+                    l.checked_div(r).ok_or_else(clause_overflow)?
                 }
                 ContractBinaryOp::Rem => {
                     if r == 0 {
                         return Err(VerifyError::SharedScalar("rem by zero".into()));
                     }
-                    l % r
+                    l.checked_rem(r).ok_or_else(clause_overflow)?
                 }
                 ContractBinaryOp::BitAnd => l & r,
                 ContractBinaryOp::BitOr => l | r,
@@ -1698,6 +1735,50 @@ fn eval_rust_contract_expr(
     }
 }
 
+enum Predicate {
+    Cpp(TypedExpr),
+    Rust(ContractExpr),
+}
+
+impl Predicate {
+    fn parse(unit: &SharedVerificationUnit, text: &str, post: bool) -> Result<Self, VerifyError> {
+        Ok(match unit.language {
+            SharedLanguage::Cpp => {
+                let phase = if post {
+                    CppContractPhase::Ensures
+                } else {
+                    CppContractPhase::Requires
+                };
+                Self::Cpp(parse_contract_expression(
+                    text,
+                    &build_cpp_expr_context(unit, phase),
+                )?)
+            }
+            SharedLanguage::Rust => {
+                let phase = if post {
+                    RustContractPhase::Ensures
+                } else {
+                    RustContractPhase::Requires
+                };
+                let env = ContractTypeEnv::from_shared_signature(
+                    &unit.parameters,
+                    &unit.return_type,
+                    Some(64),
+                )?;
+                Self::Rust(parse_rust_contract_expr(text, &env, phase)?)
+            }
+        })
+    }
+
+    fn evaluate(&self, env: &BTreeMap<String, i128>) -> Result<bool, VerifyError> {
+        let value = match self {
+            Self::Cpp(expr) => eval_cpp_typed_expr(expr, env),
+            Self::Rust(expr) => eval_rust_contract_expr(expr, env),
+        }?;
+        Ok(value != 0)
+    }
+}
+
 /// Evaluate a contract clause (requires or ensures) concretely under `env`.
 pub fn evaluate_contract_clause(
     unit: &SharedVerificationUnit,
@@ -1705,32 +1786,7 @@ pub fn evaluate_contract_clause(
     is_ensures: bool,
     env: &BTreeMap<String, i128>,
 ) -> Result<bool, VerifyError> {
-    match unit.language {
-        SharedLanguage::Cpp => {
-            let phase = if is_ensures {
-                CppContractPhase::Ensures
-            } else {
-                CppContractPhase::Requires
-            };
-            let ctx = build_cpp_expr_context(unit, phase);
-            let typed = parse_contract_expression(clause, &ctx)?;
-            Ok(eval_cpp_typed_expr(&typed, env)? != 0)
-        }
-        SharedLanguage::Rust => {
-            let phase = if is_ensures {
-                RustContractPhase::Ensures
-            } else {
-                RustContractPhase::Requires
-            };
-            let type_env = ContractTypeEnv::from_shared_signature(
-                &unit.parameters,
-                &unit.return_type,
-                Some(64),
-            )?;
-            let parsed = parse_rust_contract_expr(clause, &type_env, phase)?;
-            Ok(eval_rust_contract_expr(&parsed, env)? != 0)
-        }
-    }
+    Predicate::parse(unit, clause, is_ensures)?.evaluate(env)
 }
 
 fn candidate_values_for_type(ty: &SharedType) -> Vec<i128> {
@@ -1751,7 +1807,7 @@ fn candidate_values_for_type(ty: &SharedType) -> Vec<i128> {
                 };
                 vals.extend([-1, -2, max, max - 1, min]);
             } else {
-                let max = if *bits >= 64 {
+                let max = if *bits == 128 {
                     i64::MAX as i128
                 } else {
                     (1i128 << *bits) - 1
@@ -1775,45 +1831,33 @@ pub fn find_scalar_counterexample(
     let Some(ref body) = unit.body else {
         return Ok(None);
     };
-    let domains: Vec<Vec<i128>> = unit
-        .parameters
+    // Reuse typed clauses and input hints across bounded samples.
+    let pre = unit
+        .contract
+        .requires
         .iter()
-        .map(|p| candidate_values_for_type(&p.ty))
-        .collect();
-
-    // Enumerate up to 512 deterministic test vectors.
-    let mut vectors: Vec<Vec<i128>> = vec![vec![]];
-    for dom in &domains {
-        let mut next = Vec::new();
-        'outer: for prefix in &vectors {
-            for &v in dom {
-                let mut row = prefix.clone();
-                row.push(v);
-                next.push(row);
-                if next.len() >= 512 {
-                    break 'outer;
-                }
-            }
+        .map(|s| Predicate::parse(unit, s, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let domains = witness::domains(unit, &pre);
+    let post = unit
+        .contract
+        .ensures
+        .iter()
+        .map(|s| Predicate::parse(unit, s, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut env = BTreeMap::new();
+    for index in 0..512 {
+        let mut n = index;
+        let mut args = vec![0; domains.len()];
+        for (i, domain) in domains.iter().enumerate().rev() {
+            args[i] = domain[n % domain.len()];
+            n /= domain.len();
+            env.insert(unit.parameters[i].name.clone(), args[i]);
         }
-        vectors = next;
-    }
-
-    for args in vectors {
-        let mut env: BTreeMap<String, i128> = unit
-            .parameters
-            .iter()
-            .zip(&args)
-            .map(|(p, &v)| (p.name.clone(), v))
-            .collect();
-
-        let mut pre_holds = true;
-        for req in &unit.contract.requires {
-            if !evaluate_contract_clause(unit, req, false, &env).unwrap_or(false) {
-                pre_holds = false;
-                break;
-            }
+        if n != 0 {
+            break;
         }
-        if !pre_holds {
+        if !pre.iter().all(|p| p.evaluate(&env).unwrap_or(false)) {
             continue;
         }
 
@@ -1832,8 +1876,8 @@ pub fn find_scalar_counterexample(
         };
         env.insert("result".to_string(), observed);
 
-        for ens in &unit.contract.ensures {
-            if !evaluate_contract_clause(unit, ens, true, &env).unwrap_or(false) {
+        for (ens, predicate) in unit.contract.ensures.iter().zip(&post) {
+            if !predicate.evaluate(&env)? {
                 let ir_trace = if let Some(fns) = ir_functions {
                     let margs: Vec<MachineValue> = unit
                         .parameters
@@ -2010,7 +2054,7 @@ where
     } else {
         match executor.execute(&artifacts.project) {
             Ok(receipt) => {
-                receipt.verify_integrity()?;
+                check_scalar_receipt(&receipt, &artifacts.project)?;
                 match receipt.verdict {
                     contracts_antt::DualKernelVerdict::Passed => {
                         (ProofStatus::Proved, Some(receipt), None)

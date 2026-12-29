@@ -12,6 +12,7 @@ pub mod gate_cmd;
 pub mod init;
 pub mod inventory_cmd;
 pub mod mutate_cmd;
+mod protocol_cmd;
 pub mod report_cmd;
 pub mod sidecar_cmd;
 pub mod verify_cmd;
@@ -148,6 +149,22 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Check(args) => check_cmd::run(cli, args, out, err),
 
         // Wave 4 live verification & mutation commands (#295)
+        Commands::Protocol { model, build } => {
+            let result = resolve_root(cli).and_then(|root| {
+                let report = protocol_cmd::check(&root, model, *build)?;
+                serde_json::to_writer_pretty(&mut *out, &report).map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
+                Ok(report.model.passed)
+            });
+            match result {
+                Ok(true) => ExitCode::Pass,
+                Ok(false) => ExitCode::GateFailed,
+                Err(message) => {
+                    let _ = writeln!(err, "contracts protocol: {message}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
         Commands::Verify(args) => verify_cmd::run(cli, args, out, err),
         Commands::Mutate(args) => mutate_cmd::run(cli, args, out, err),
         // Wave 5 live incremental replay, PR CI, and complete-coverage gate (#296)

@@ -469,6 +469,22 @@ pub fn run_seastar_full_verification(
         }
         let report = &gate_method_reports[&closure.profile_id];
         let evidence = &report["evidence"];
+        let copy = &evidence["deleted_copy"];
+        if copy["target_id"] == closure.target_id {
+            if evidence["anchors"]["header_sha256"] != closure.source_sha256
+                || evidence["anchors"]["sidecar_sha256"] != closure.sidecar_sha256
+                || copy["contract_sha256"] != closure.block_sha256
+                || copy["name"] != closure.qualified_name
+            {
+                return Err(contracts_incremental::IncrementalError::Integrity(
+                    "deleted gate constructor binding changed".into(),
+                ));
+            }
+            generated_inputs.insert(
+                "deleted_call_sha256".into(),
+                canonical_json_sha256(report)?.into(),
+            );
+        }
         if evidence["anchors"]["header"] == closure.source_relpath
             && evidence["anchors"]["header_sha256"] == closure.source_sha256
             && evidence["anchors"]["sidecar_sha256"] == closure.sidecar_sha256

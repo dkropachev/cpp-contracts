@@ -30,7 +30,7 @@ use crate::error::ExecError;
 use crate::library::find_exec_library;
 
 /// Matrix schema version.
-pub const MATRIX_SCHEMA_VERSION: u32 = 1;
+pub const MATRIX_SCHEMA_VERSION: u32 = 2;
 
 /// Matrix receipt kind identifier.
 pub const MATRIX_RECEIPT_KIND: &str = "checked-executable-matrix-evidence";
@@ -48,16 +48,6 @@ pub const SEASTAR_DECLARED_PROFILES: [&str; 6] = [
 /// Declared Linux x86-64 Rust driver build profiles.
 pub const RUST_DECLARED_PROFILES: [&str; 2] = ["dev", "release"];
 
-const FORBIDDEN_EVIDENCE_KINDS: &[&str] = &[
-    "compilation-only",
-    "hash-only",
-    "differential-run-only",
-    "disassembly-only",
-    "object-hash-only",
-    "unverified-link",
-    "llvm-ir-extraction-only",
-];
-
 /// The 5 ordered executable assurance stages per matrix cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,16 +57,59 @@ pub enum MatrixStageKind {
     LlvmIr,
     TargetX86_64,
     ConcurrencyLowering,
+    SourceAnchor,
+    PilotSource,
+    ExportedIr,
+    DecodedObject,
+    LinkedSelfCheck,
 }
 
 impl MatrixStageKind {
-    pub const ALL: [Self; 5] = [
-        Self::SourceSidecar,
-        Self::SourceVerification,
-        Self::LlvmIr,
-        Self::TargetX86_64,
-        Self::ConcurrencyLowering,
-    ];
+    pub fn evidence_kind(self) -> &'static str {
+        match self {
+            Self::SourceSidecar => "checked-source-sidecar",
+            Self::SourceVerification => "checked-source-verification",
+            Self::LlvmIr => "checked-llvm-ir-correspondence",
+            Self::TargetX86_64 => "checked-x86-64-preservation",
+            Self::ConcurrencyLowering => "checked-concurrency-lowering",
+            Self::SourceAnchor => "pilot-source-anchor",
+            Self::PilotSource => "pilot-source-binding",
+            Self::ExportedIr => "pilot-llvm-export",
+            Self::DecodedObject => "pilot-object-decoding",
+            Self::LinkedSelfCheck => "pilot-linked-self-check",
+        }
+    }
+}
+
+/// Pilot checks describe the compiled sample only. They cannot satisfy the
+/// stage requirements of a preservation matrix or yield CompleteProved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatrixScope {
+    Preservation,
+    CompiledPilot,
+}
+
+impl MatrixScope {
+    pub fn stages(self) -> [MatrixStageKind; 5] {
+        use MatrixStageKind::*;
+        match self {
+            Self::Preservation => [
+                SourceSidecar,
+                SourceVerification,
+                LlvmIr,
+                TargetX86_64,
+                ConcurrencyLowering,
+            ],
+            Self::CompiledPilot => [
+                SourceAnchor,
+                PilotSource,
+                ExportedIr,
+                DecodedObject,
+                LinkedSelfCheck,
+            ],
+        }
+    }
 }
 
 /// Matrix-level verdict (matches `MatrixVerdict` in `ExecutableMatrix.antt`).
@@ -108,6 +141,7 @@ impl MatrixVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MatrixRepoKind {
+    Generic,
     Seastar,
     RustDriver,
 }
@@ -115,6 +149,7 @@ pub enum MatrixRepoKind {
 impl MatrixRepoKind {
     pub fn default_declared_profiles(self) -> Vec<String> {
         match self {
+            Self::Generic => vec!["default".into()],
             Self::Seastar => SEASTAR_DECLARED_PROFILES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -244,6 +279,7 @@ pub struct ExecutableMatrixSpec {
     pub schema_version: u32,
     pub matrix_id: String,
     pub repo_kind: MatrixRepoKind,
+    pub scope: MatrixScope,
     pub declared_profiles: Vec<String>,
     pub required_roots: Vec<String>,
     pub cells: Vec<MatrixCellSpec>,
@@ -280,6 +316,7 @@ pub struct MatrixEvaluationReport {
     pub schema_version: u32,
     pub matrix_id: String,
     pub repo_kind: MatrixRepoKind,
+    pub scope: MatrixScope,
     pub overall_verdict: MatrixVerdict,
     pub declared_profiles: Vec<String>,
     pub observed_profiles: Vec<String>,
@@ -303,6 +340,7 @@ struct MatrixEvaluationReportWire {
     schema_version: u32,
     matrix_id: String,
     repo_kind: MatrixRepoKind,
+    scope: MatrixScope,
     overall_verdict: MatrixVerdict,
     declared_profiles: Vec<String>,
     observed_profiles: Vec<String>,
@@ -326,6 +364,9 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
         D: serde::Deserializer<'de>,
     {
         let raw = MatrixEvaluationReportWire::deserialize(deserializer)?;
+        if raw.schema_version != MATRIX_SCHEMA_VERSION {
+            return Err(serde::de::Error::custom("unsupported matrix report version"));
+        }
         raw.progress
             .validate()
             .map_err(serde::de::Error::custom)?;
@@ -346,16 +387,17 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
             ));
         }
         if raw.overall_verdict == MatrixVerdict::CompleteProved
-            && !raw.active_boundary_ids.is_empty()
+            && (!raw.active_boundary_ids.is_empty() || raw.scope == MatrixScope::CompiledPilot)
         {
             return Err(serde::de::Error::custom(
-                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries",
+                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries or pilot scope",
             ));
         }
         Ok(Self {
             schema_version: raw.schema_version,
             matrix_id: raw.matrix_id,
             repo_kind: raw.repo_kind,
+            scope: raw.scope,
             overall_verdict: raw.overall_verdict,
             declared_profiles: raw.declared_profiles,
             observed_profiles: raw.observed_profiles,
@@ -409,7 +451,13 @@ fn feature_set_digest(features: &[String]) -> String {
     let mut sorted = features.to_vec();
     sorted.sort();
     sorted.dedup();
-    sha256_bytes(sorted.join(",").as_bytes())
+    // Length prefixes keep {"a,b"} distinct from {"a","b"}.
+    let mut encoded = Vec::new();
+    for name in sorted {
+        encoded.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(name.as_bytes());
+    }
+    sha256_bytes(&encoded)
 }
 
 /// Compute a deterministic semantic digest of the matrix spec + evaluated cells
@@ -428,108 +476,57 @@ pub fn compute_matrix_semantic_digest(
         )));
     }
 
-    #[derive(Serialize)]
-    struct StageDigestItem<'a> {
-        axioms_none: bool,
-        evidence_kind: &'a str,
-        holes_zero: bool,
-        in_digest: &'a str,
-        out_digest: &'a str,
-        outcome: ProofStatus,
-        receipt_valid: bool,
-        stage: MatrixStageKind,
-    }
-
-    #[derive(Serialize)]
-    struct CellDigestItem<'a> {
-        active_boundary_ids: &'a [String],
-        annotation_status: AnnotationStatus,
-        artifact_digest: &'a str,
-        assumptions: &'a [String],
-        boundary_honest: bool,
-        computed_outcome: ProofStatus,
-        config_binding_ok: bool,
-        declared_deps_digest: &'a str,
-        deps_ok: bool,
-        feature_set_digest: String,
-        handoff_chain_ok: bool,
-        linked_deps_digest: &'a str,
-        progress_separated: bool,
-        stages: Vec<StageDigestItem<'a>>,
-        stages_sound: bool,
-        symbols_relocs_ok: bool,
-    }
-
-    let mut cell_map = BTreeMap::new();
-    for (sc, ec) in spec.cells.iter().zip(cells.iter()) {
-        let key = format!("{}::{}::{}", ec.root_id, ec.config_id, ec.profile_id);
-        let stages = sc
-            .stages
-            .iter()
-            .map(|st| StageDigestItem {
-                axioms_none: st.axioms_none,
-                evidence_kind: &st.evidence_kind,
-                holes_zero: st.holes_zero,
-                in_digest: &st.in_digest,
-                out_digest: &st.out_digest,
-                outcome: st.outcome,
-                receipt_valid: st.receipt_valid,
-                stage: st.stage,
-            })
-            .collect();
-        let prev = cell_map.insert(
-            key.clone(),
-            CellDigestItem {
-                active_boundary_ids: &sc.active_boundary_ids,
-                annotation_status: ec.annotation_status,
-                artifact_digest: &sc.artifact_digest,
-                assumptions: &sc.assumptions,
-                boundary_honest: ec.boundary_honest,
-                computed_outcome: ec.computed_outcome,
-                config_binding_ok: ec.config_binding_ok,
-                declared_deps_digest: &sc.declared_deps_digest,
-                deps_ok: ec.deps_ok,
-                feature_set_digest: feature_set_digest(&sc.feature_set),
-                handoff_chain_ok: ec.handoff_chain_ok,
-                linked_deps_digest: &sc.linked_deps_digest,
-                progress_separated: ec.progress_separated,
-                stages,
-                stages_sound: ec.stages_sound,
-                symbols_relocs_ok: ec.symbols_relocs_ok,
-            },
-        );
-        if prev.is_some() {
+    // Bind the full inputs, including observation counts, progress premises,
+    // and every stage binding. Keep memory bounded to one cloned cell.
+    let mut ordered = BTreeMap::new();
+    for (cell, evaluated) in spec.cells.iter().zip(cells) {
+        let key = (&cell.root_id, &cell.config_id, &cell.profile_id);
+        if key
+            != (
+                &evaluated.root_id,
+                &evaluated.config_id,
+                &evaluated.profile_id,
+            )
+            || cell.cell_id != evaluated.cell_id
+        {
+            return Err(ExecError::Matrix("evaluated cell identity mismatch".into()));
+        }
+        let mut normalized = cell.clone();
+        normalized.feature_set.sort();
+        for stage in &mut normalized.stages {
+            stage.feature_set.sort();
+        }
+        let digest = canonical_json_sha256(&(normalized, evaluated))?;
+        if ordered.insert(key, digest).is_some() {
             return Err(ExecError::Matrix(format!(
-                "duplicate matrix cell key `(root_id, config_id, profile_id)` = `{key}`"
+                "duplicate matrix cell key {key:?}"
             )));
         }
     }
-
-    let mut boundaries_map = BTreeMap::new();
-    for b in &spec.boundaries {
-        boundaries_map.insert(&b.boundary_id, (b.verdict, b.enforced, &b.assumptions));
+    let mut boundaries = BTreeMap::new();
+    for entry in &spec.boundaries {
+        if boundaries.insert(&entry.boundary_id, entry).is_some() {
+            return Err(ExecError::Matrix("duplicate boundary".into()));
+        }
     }
-    let mut excluded_map = BTreeMap::new();
-    for ext in &spec.excluded_extensions {
-        excluded_map.insert(&ext.id, (&ext.category, ext.status, &ext.rationale));
+    let mut excluded = BTreeMap::new();
+    for entry in &spec.excluded_extensions {
+        if excluded.insert(&entry.id, entry).is_some() {
+            return Err(ExecError::Matrix("duplicate excluded extension".into()));
+        }
     }
-
-    #[derive(Serialize)]
-    struct MatrixSemanticSeal<'a, C, B, E> {
-        boundaries: B,
-        cells: C,
-        declared_profiles: &'a [String],
-        excluded_extensions: E,
-        required_roots: &'a [String],
-    }
-
-    Ok(canonical_json_sha256(&MatrixSemanticSeal {
-        boundaries: boundaries_map,
-        cells: cell_map,
-        declared_profiles: &spec.declared_profiles,
-        excluded_extensions: excluded_map,
-        required_roots: &spec.required_roots,
-    })?)
+    canonical_json_sha256(&(
+        spec.schema_version,
+        &spec.matrix_id,
+        spec.repo_kind,
+        spec.scope,
+        &spec.declared_profiles,
+        &spec.required_roots,
+        ordered.into_values().collect::<Vec<_>>(),
+        boundaries,
+        excluded,
+    ))
+    .map_err(Into::into)
 }
 
 /// Evaluate a 5-stage executable coverage matrix fail-closed, optionally comparing
@@ -555,6 +552,18 @@ pub fn evaluate_executable_matrix(
         ));
     }
 
+    let profiles: BTreeSet<_> = clean_spec.declared_profiles.iter().collect();
+    let roots: BTreeSet<_> = clean_spec.required_roots.iter().collect();
+    if clean_spec.matrix_id.trim().is_empty()
+        || profiles.len() != clean_spec.declared_profiles.len()
+        || roots.len() != clean_spec.required_roots.len()
+        || profiles.iter().chain(&roots).any(|s| s.trim().is_empty())
+    {
+        return Err(ExecError::Matrix(
+            "empty identity or duplicate profile or root".into(),
+        ));
+    }
+    let mut cell_ids = BTreeSet::new();
     let mut matrix_violations = Vec::new();
     let mut evaluated_cells = Vec::with_capacity(clean_spec.cells.len());
     let mut observed_profile_set = BTreeSet::new();
@@ -565,7 +574,12 @@ pub fn evaluate_executable_matrix(
     let mut weakened_boundary_count = 0usize;
     for b in &clean_spec.boundaries {
         all_active_boundaries.insert(b.boundary_id.clone());
-        if !b.enforced || b.verdict == BoundaryVerdict::Proved {
+        if !b.enforced
+            || b.verdict == BoundaryVerdict::Proved
+            || b.boundary_id.trim().is_empty()
+            || (b.verdict == BoundaryVerdict::Conditional && b.assumptions.is_empty())
+            || b.assumptions.iter().any(|a| a.trim().is_empty())
+        {
             weakened_boundary_count += 1;
             matrix_violations.push(format!(
                 "#219 boundary `{}` weakened or promoted to proved (enforced={}, verdict={})",
@@ -589,17 +603,45 @@ pub fn evaluate_executable_matrix(
         }
     }
 
+    let boundaries: BTreeMap<_, _> = clean_spec
+        .boundaries
+        .iter()
+        .map(|b| (&b.boundary_id, b))
+        .collect();
     for cell in &clean_spec.cells {
+        if cell.cell_id.trim().is_empty()
+            || cell.config_id.trim().is_empty()
+            || !cell_ids.insert(&cell.cell_id)
+            || !roots.contains(&cell.root_id)
+            || !profiles.contains(&cell.profile_id)
+        {
+            return Err(ExecError::Matrix(format!(
+                "duplicate or undeclared matrix identity for {}",
+                cell.cell_id
+            )));
+        }
         let mut cell_viols = Vec::new();
         observed_profile_set.insert(cell.profile_id.clone());
         covered_pairs.insert((cell.root_id.clone(), cell.profile_id.clone()));
+        if cell.assumptions.iter().any(|s| s.trim().is_empty()) {
+            cell_viols.push(format!("cell {} has an empty assumption", cell.cell_id));
+        }
         for b in &cell.active_boundary_ids {
+            if !boundaries.contains_key(b)
+                || (matches!(
+                    cell.claimed_outcome,
+                    ProofStatus::Proved | ProofStatus::Conditional
+                ) && boundaries[b].verdict != BoundaryVerdict::Conditional)
+            {
+                cell_viols.push(format!("cell {} has unresolved boundary {b}", cell.cell_id));
+            }
             all_active_boundaries.insert(b.clone());
         }
 
+        let mut boundary_honest = cell_viols.is_empty();
         // 1. Verify exact 5-stage ordering
         let mut stages_ordered = true;
-        for (i, expected_kind) in MatrixStageKind::ALL.iter().enumerate() {
+        for (i, expected_kind) in clean_spec.scope.stages().iter().enumerate() {
             if cell.stages[i].stage != *expected_kind {
                 stages_ordered = false;
                 cell_viols.push(format!(
@@ -693,14 +735,19 @@ pub fn evaluate_executable_matrix(
             ));
         }
 
-        // 6. Verify every stage is sound, uses genuine proof evidence (never hash-only/compilation-only),
-        //    has zero axioms/holes, and keeps progress separated from safety!
+        // 6. Check evidence kinds within the declared scope and separate progress.
         let mut stages_sound = true;
         let mut progress_separated = true;
         let mut combined_stage = ProofStatus::Proved;
         for st in &cell.stages {
             combined_stage = combine_outcome(combined_stage, st.outcome);
-            if FORBIDDEN_EVIDENCE_KINDS.contains(&st.evidence_kind.as_str()) {
+            if clean_spec.scope == MatrixScope::CompiledPilot && st.outcome == ProofStatus::Proved {
+                stages_sound = false;
+                cell_viols.push(format!("cell `{}` promotes a compiled pilot to proved", cell.cell_id));
+            }
+            if matches!(st.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+                && st.evidence_kind != st.stage.evidence_kind()
+            {
                 stages_sound = false;
                 cell_viols.push(format!(
                     "cell `{}` stage `{:?}` uses forbidden non-proof evidence_kind `{}`",
@@ -754,7 +801,17 @@ pub fn evaluate_executable_matrix(
             combined_stage
         };
 
-        let mut boundary_honest = true;
+        if combined_stage == ProofStatus::Conditional && !has_boundary_or_assump {
+            boundary_honest = false;
+            computed_outcome = ProofStatus::Violated;
+            cell_viols.push(format!(
+                "cell {} has conditional evidence without premises",
+                cell.cell_id
+            ));
+        }
+        if !boundary_honest {
+            computed_outcome = ProofStatus::Violated;
+        }
         if has_boundary_or_assump && cell.claimed_outcome == ProofStatus::Proved {
             boundary_honest = false;
             computed_outcome = ProofStatus::Violated;
@@ -878,6 +935,7 @@ pub fn evaluate_executable_matrix(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: clean_spec.matrix_id.clone(),
         repo_kind: clean_spec.repo_kind,
+        scope: clean_spec.scope,
         overall_verdict,
         declared_profiles: clean_spec.declared_profiles.clone(),
         observed_profiles,
@@ -914,6 +972,7 @@ fn compute_matrix_report_sha256(r: &MatrixEvaluationReport) -> Result<String, Ex
         progress: &'a ProgressRecord,
         promoted_excluded_count: usize,
         repo_kind: MatrixRepoKind,
+        scope: MatrixScope,
         schema_version: u32,
         unobserved_profiles: &'a [String],
         violations: &'a [String],
@@ -933,6 +992,7 @@ fn compute_matrix_report_sha256(r: &MatrixEvaluationReport) -> Result<String, Ex
         progress: &r.progress,
         promoted_excluded_count: r.promoted_excluded_count,
         repo_kind: r.repo_kind,
+        scope: r.scope,
         schema_version: r.schema_version,
         unobserved_profiles: &r.unobserved_profiles,
         violations: &r.violations,
@@ -1056,7 +1116,7 @@ impl MatrixVerificationEvidence {
                 && !self.report.active_boundary_ids.is_empty()
             {
                 return Err(ExecError::ReceiptIntegrity(
-                    "matrix claims complete-proved with active #219 boundaries".to_string(),
+                    "matrix claims complete-proved with active #219 boundaries or pilot scope".to_string(),
                 ));
             }
             for req in [
@@ -1282,17 +1342,22 @@ pub fn build_canonical_matrix_fixture(
 ) -> ExecutableMatrixSpec {
     let declared_profiles = repo_kind.default_declared_profiles();
     let root_id = match repo_kind {
+        MatrixRepoKind::Generic => "example::entry".to_string(),
         MatrixRepoKind::Seastar => "seastar::gate::try_enter".to_string(),
         MatrixRepoKind::RustDriver => "scylla::Session::query_unpaged".to_string(),
     };
+    let boundary_id = match repo_kind {
+        MatrixRepoKind::Seastar => "compiler/ordinary-clang-seastar-executable",
+        _ => "compiler/unchecked-codegen",
+    };
     let active_boundary_ids = if include_boundary {
-        vec!["compiler/ordinary-clang-seastar-executable".to_string()]
+        vec![boundary_id.to_string()]
     } else {
         Vec::new()
     };
     let boundaries = if include_boundary {
         vec![MatrixBoundarySpec {
-            boundary_id: "compiler/ordinary-clang-seastar-executable".to_string(),
+            boundary_id: boundary_id.to_string(),
             verdict: BoundaryVerdict::Conditional,
             enforced: true,
             assumptions: vec![
@@ -1320,6 +1385,7 @@ pub fn build_canonical_matrix_fixture(
         let deps = sha256_bytes(format!("deps:{prof}").as_bytes());
         let config_id = format!("linux-x86_64-{prof}");
         let feats = match repo_kind {
+            MatrixRepoKind::Generic => Vec::new(),
             MatrixRepoKind::Seastar => vec!["openssl".to_string()],
             MatrixRepoKind::RustDriver => vec!["openssl-010".to_string(), "metrics".to_string()],
         };
@@ -1390,6 +1456,7 @@ pub fn build_canonical_matrix_fixture(
         schema_version: MATRIX_SCHEMA_VERSION,
         matrix_id: format!("{repo_kind:?}-m2-matrix").to_lowercase(),
         repo_kind,
+        scope: MatrixScope::Preservation,
         declared_profiles,
         required_roots: vec![root_id],
         cells,
