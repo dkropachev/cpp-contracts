@@ -29,7 +29,7 @@ struct Spec {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Getter {
+struct Method {
     target_id: String,
     field: String,
 }
@@ -38,28 +38,59 @@ struct Getter {
 #[serde(untagged, deny_unknown_fields)]
 enum Selection {
     Nullable(Spec),
-    Scalar { getters: Vec<Getter> },
+    Scalar { methods: Vec<Method> },
 }
 
-fn identity_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let module = if bridge { "scalar_bridge" } else { "scalar" };
     let mut project = AnTTProjectInput::new(module);
-    let (init, want) = if bridge {
-        ("put (put frame 4 (args 0)) 0 0", "args 0")
+    let source = if bridge { &binding["binding"] } else { binding };
+    let write = source["backend"]["projection"]["write"]
+        .as_bool()
+        .ok_or("missing scalar direction")?;
+    let (theorem, code) = if write {
+        // The source proof fixes the whole frame. The bridge uses the
+        // normalized scalar argument as the post-state value of slot 4.
+        let (args, input) = if bridge {
+            ("λ index. value", "value")
+        } else {
+            ("args", "args 0")
+        };
+        let params = if bridge {
+            "(value : ℕ) (frame : ℕ → ℕ)"
+        } else {
+            "(args frame : ℕ → ℕ)"
+        };
+        let var = if bridge { "value" } else { "args" };
+        (
+            "store",
+            format!(
+                "
+pub store : {params} →
+    run (write (literal 4) (input 0)) ({args}) frame ≡ put frame 4 ({input})
+store {var} frame = refl
+"
+            ),
+        )
     } else {
-        ("put frame 0 0", "m 4")
-    };
-    let code = format!(
-        "
+        let (init, want) = if bridge {
+            ("put (put frame 4 (args 0)) 0 0", "args 0")
+        } else {
+            ("put frame 0 0", "m 4")
+        };
+        let code = format!(
+            "
 pub read : (args frame : ℕ → ℕ) →
     let m = {init} in
     run (finish 1 (cell (literal 4)) (literal 0)) args m ≡
     put (put (put m 0 1) 1 ({want})) 3 0
 read args frame = refl
 "
-    );
+        );
+        ("read", code)
+    };
     project.add_file("src/Lib.antt", crate::members::source_text(binding, &code)?);
-    project.show_theorem(format!("{module}.read"));
+    project.show_theorem(format!("{module}.{theorem}"));
     Ok(project)
 }
 
@@ -162,7 +193,7 @@ pub fn verify(
     )?;
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
-        Selection::Scalar { getters } => getters.iter().map(|g| g.target_id.as_str()).collect(),
+        Selection::Scalar { methods } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
     if ids.is_empty()
         || ids.len() > 128
@@ -177,8 +208,8 @@ pub fn verify(
             .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)))
             .filter(|(_, t)| t.bind.id == id && t.effective_profiles.iter().any(|v| v == profile));
         let (sc, t) = matches.next().ok_or("missing active target")?;
-        if matches.next().is_some() || sc.source_relpath != t.bind.owner.file || !t.is_pure {
-            return Err("expected one active pure definition".into());
+        if matches.next().is_some() || sc.source_relpath != t.bind.owner.file {
+            return Err("expected one active definition".into());
         }
         targets.push((sc, t));
     }
@@ -297,19 +328,20 @@ pub fn verify(
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
         }
-        Selection::Scalar { getters } => {
+        Selection::Scalar { methods } => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let fields = getters
+            let fields = methods
                 .iter()
                 .zip(&targets)
                 .map(|(g, (_, t))| {
                     source::scalar(g, t, &source, &roots)
-                        .ok_or_else(|| format!("unsupported scalar getter {}", t.qualified_name))
+                        .ok_or_else(|| format!("unsupported scalar method {}", t.qualified_name))
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             (contracts_exec::scalar_projection::check(&fields,layout,&ir,&rebuilt,image)?,json!([
-                "Slot 4 holds the initialized integer bit pattern, zero-extended to 64 bits, or canonical Boolean byte (0 or 1).",
-                "A live aligned receiver, no interfering writes, Clang layout, System V entry and unchanged loaded code apply."]))
+                "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
+                "The value is the zero-extended integer bit pattern or a canonical Boolean byte (0 or 1).",
+                "A live aligned receiver, no interference, Clang layout, System V entry and unchanged loaded code apply."]))
         }
     };
     let object_sha = sha256_file(&object)?;
@@ -322,7 +354,7 @@ pub fn verify(
         }
         let specification = match &selection {
             Selection::Nullable(spec) => json!(spec),
-            Selection::Scalar { getters } => json!(getters[index]),
+            Selection::Scalar { methods } => json!(methods[index]),
         };
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
             "source_sha256":source_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
@@ -333,10 +365,9 @@ pub fn verify(
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
             ),
-            Selection::Scalar { .. } => (
-                "scalar-field-projection",
-                identity_project(&binding, false)?,
-            ),
+            Selection::Scalar { .. } => {
+                ("scalar-field-projection", scalar_project(&binding, false)?)
+            }
         };
         reports.push(
             json!({"kind":kind,"binding":binding,"antt_receipt":run(project)?,
@@ -418,7 +449,7 @@ impl Checked {
             &request.image,
         )?;
         let reports = if source["kind"] == "scalar-projections" {
-            // Each read has its own premise, source proof and bridge. Only the
+            // Each method has its own premise, source proof and bridge. Only the
             // normalized identity function and its verified build are shared.
             let mut pairs = vec![];
             let mut bindings = vec![];
@@ -426,7 +457,7 @@ impl Checked {
                 .as_array()
                 .ok_or("missing scalar projections")?
             {
-                let bridge = run(identity_project(item, true)?)?;
+                let bridge = run(scalar_project(item, true)?)?;
                 bindings.push(canonical_json_sha256(&(item, &bridge))?);
                 pairs.push((item, bridge));
             }
@@ -436,7 +467,7 @@ impl Checked {
                 "source":item,"bridge":bridge,"backend":backend,
                 "scalar_bindings":bindings,"scalar_index":index,
                 "assumptions":["The supplied build and linked image define the deployment being checked.",
-                "The input represents the low return bits of the same integer type or a canonical Boolean byte.",
+                "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
         } else {
@@ -505,12 +536,12 @@ impl Checked {
         let raw = read_regular_bytes(&rule)?;
         let expected = match serde_json::from_slice::<Selection>(&raw)? {
             Selection::Nullable(spec) => json!(spec),
-            Selection::Scalar { getters } => {
+            Selection::Scalar { methods } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
-                if self.report["scalar_bindings"].as_array().map(Vec::len) != Some(getters.len()) {
+                if self.report["scalar_bindings"].as_array().map(Vec::len) != Some(methods.len()) {
                     return Err("changed scalar group".into());
                 }
-                json!(getters.get(index).ok_or("missing scalar getter")?)
+                json!(methods.get(index).ok_or("missing scalar method")?)
             }
         };
         if expected != b["specification"] || sha256_bytes(&raw) != b["spec_sha256"] {
@@ -659,8 +690,8 @@ pub fn check_record(report: &Value) -> Result<()> {
             (
                 binding,
                 "generated-scalar-projection",
-                identity_project(b, false)?,
-                identity_project(source, true)?,
+                scalar_project(b, false)?,
+                scalar_project(source, true)?,
                 files,
             )
         }

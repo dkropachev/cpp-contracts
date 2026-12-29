@@ -191,22 +191,105 @@ pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<
     })
 }
 
-/// Match a getter with its declaration and the field in the
-/// same record. Clang spells aliases on method types but desugars the read.
+fn setter<'a>(
+    t: &TargetBlock,
+    field: &str,
+    definition: &'a Value,
+    decl: &Value,
+    scalar: &str,
+) -> Option<&'a Value> {
+    let q = &t.bind.qualifiers;
+    let [receiver, arg] = t.stub.params.as_slice() else {
+        return None;
+    };
+    let mut parts = children(definition)
+        .iter()
+        .filter(|n| n["kind"] != "FullComment");
+    let param = parts.next()?;
+    let body = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prev = unique(children(decl).iter().filter(|n| n["kind"] != "FullComment"))?;
+    let name = param["name"].as_str()?;
+    if param["kind"] != "ParmVarDecl"
+        || prev["kind"] != "ParmVarDecl"
+        || ty(param)? != scalar
+        || ty(prev)? != scalar
+        || !children(prev).is_empty()
+        || !children(param).is_empty()
+        || body["kind"] != "CompoundStmt"
+        || t.bind.ownership.as_deref() != Some("definition")
+        || !t.bind.template_context.is_empty()
+        || !t.bind.template_parameters.is_empty()
+        || t.is_pure
+        || !t.antt_decls.is_empty()
+        || q.ref_qualifier != "none"
+        || q.is_const
+        || q.is_static
+        || t.stub.return_type != "void"
+        || receiver.name != "self"
+        || receiver.is_const
+        || !receiver.is_ref
+        || arg.name != name
+        || arg.is_ref
+        || matches!(name, "self" | "result" | "exception")
+        || t.clauses.len() != 4
+        || !matches!(t.requires().as_slice(),[c] if c.text=="true")
+        || !matches!(t.throws().as_slice(),[c] if c.text=="false")
+        || !matches!(t.modifies().as_slice(),[c] if c.text==format!("self.{field}"))
+        || !matches!(t.ensures().as_slice(),[c] if c.text==format!("self.{field} == {name}"))
+    {
+        return None;
+    }
+    let set = only(body, "BinaryOperator")?;
+    let [member, read] = children(set) else {
+        return None;
+    };
+    let reference = only(read, "DeclRefExpr")?;
+    if set["opcode"] != "="
+        || ty(set)? != scalar
+        || member["kind"] != "MemberExpr"
+        || read["kind"] != "ImplicitCastExpr"
+        || read["castKind"] != "LValueToRValue"
+        || ty(read)? != scalar
+        || reference["referencedDecl"]["id"] != param["id"]
+        || reference["referencedDecl"]["kind"] != "ParmVarDecl"
+    {
+        return None;
+    }
+    Some(member)
+}
+
+/// Bind a single field read or write to its declaration in the same record.
 pub(super) fn scalar(
-    getter: &super::Getter,
+    spec: &super::Method,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::Field> {
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
     let class = receiver.rsplit("::").next()?;
-    if t.status != contracts_schema::AnnotationStatus::Ready
-        || !crate::members::pure_projection(t, &getter.field)
-    {
+    if t.status != contracts_schema::AnnotationStatus::Ready {
         return None;
     }
-    let (ret, suffix) = t.bind.canonical_signature.split_once(" ()")?;
+    let sig = &t.bind.canonical_signature;
+    let (ret, suffix, write) = if let Some(set) = sig.strip_prefix("void (") {
+        let (param, suffix) = set.split_once(')')?;
+        if !matches!(
+            (t.bind.qualifiers.exception_specification, suffix),
+            (0, "") | (4, " noexcept")
+        ) {
+            return None;
+        }
+        (param, suffix, true)
+    } else {
+        if !crate::members::pure_projection(t, &spec.field) {
+            return None;
+        }
+        let (ret, suffix) = sig.split_once(" ()")?;
+        (ret, suffix, false)
+    };
     let (bits, signed) = match ret {
         "bool" | "unsigned char" => (8, false),
         "signed char" | "char" => (8, true),
@@ -252,7 +335,7 @@ pub(super) fn scalar(
                 && d["id"] == definition["previousDecl"]
                 && d["name"] == method
         }))?;
-        if children(prev).iter().any(|n| n["kind"] != "FullComment") {
+        if !write && children(prev).iter().any(|n| n["kind"] != "FullComment") {
             return None;
         }
         prev
@@ -262,21 +345,32 @@ pub(super) fn scalar(
     let field = unique(
         children(record)
             .iter()
-            .filter(|d| d["kind"] == "FieldDecl" && d["name"] == getter.field),
+            .filter(|d| d["kind"] == "FieldDecl" && d["name"] == spec.field),
     )?;
     let symbol = definition["mangledName"].as_str()?;
-    let body = unique(
-        children(definition)
-            .iter()
-            .filter(|n| n["kind"] != "FullComment"),
-    )?;
-    if body["kind"] != "CompoundStmt" {
-        return None;
-    }
-    let read = only(only(body, "ReturnStmt")?, "ImplicitCastExpr")?;
-    let member = only(read, "MemberExpr")?;
-    let this = only(member, "CXXThisExpr")?;
     let spelling = field["type"]["qualType"].as_str()?;
+    let member = if write {
+        if inline || ty(definition)? != format!("void ({spelling}){suffix}") {
+            return None;
+        }
+        setter(t, &spec.field, definition, decl, ret)?
+    } else {
+        let body = unique(
+            children(definition)
+                .iter()
+                .filter(|n| n["kind"] != "FullComment"),
+        )?;
+        let read = only(only(body, "ReturnStmt")?, "ImplicitCastExpr")?;
+        if body["kind"] != "CompoundStmt"
+            || ty(definition)? != format!("{spelling} (){suffix}")
+            || read["castKind"] != "LValueToRValue"
+            || ty(read)? != ty(field)?
+        {
+            return None;
+        }
+        only(read, "MemberExpr")?
+    };
+    let this = only(member, "CXXThisExpr")?;
     let cv = if t.bind.qualifiers.is_const {
         "const "
     } else {
@@ -289,13 +383,10 @@ pub(super) fn scalar(
         || decl["type"] != definition["type"]
         || field["isBitfield"] == true
         || field["mutable"] == true
-        || ty(definition)? != format!("{spelling} (){suffix}")
         || ty(field)? != ret
-        || read["castKind"] != "LValueToRValue"
-        || ty(read)? != ty(field)?
         || member["referencedMemberDecl"] != field["id"]
         || member["isArrow"] != true
-        || member["name"] != getter.field
+        || member["name"] != spec.field
         || ty(member)? != format!("{cv}{}", ty(field)?)
         || ty(this)? != format!("{cv}{receiver} *")
     {
@@ -304,11 +395,12 @@ pub(super) fn scalar(
     Some(contracts_exec::scalar_projection::Field {
         symbol: symbol.into(),
         receiver: receiver.into(),
-        name: getter.field.clone(),
+        name: spec.field.clone(),
         spelling: spelling.into(),
         boolean,
         bits,
         signed,
         inline,
+        write,
     })
 }
