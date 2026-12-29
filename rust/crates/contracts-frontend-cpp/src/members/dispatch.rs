@@ -216,7 +216,9 @@ impl Candidate {
 
 impl super::MemberBatch {
     pub fn needs_canonical_types(&self) -> bool {
-        !self.aliases.is_empty() || !self.canonical_reads.is_empty()
+        !self.aliases.is_empty()
+            || !self.canonical_reads.is_empty()
+            || !self.pending_exchange.is_empty()
     }
 
     /// The spelling comes from the independent JSON AST. Only a matching
@@ -245,8 +247,21 @@ impl super::MemberBatch {
             .values()
             .map(|c| c.declaration.owner_file.as_str())
             .chain(self.canonical_reads.values().map(|c| c.file.as_str()))
+            .chain(
+                self.pending_exchange
+                    .values()
+                    .map(|c| c.owner_file.as_str()),
+            )
             .collect();
-        let inventory = lib.extract_with_selected_headers(entry, profile, scope, &owners)?;
+        let exchange_targets: std::collections::BTreeSet<String> =
+            self.pending_exchange.keys().cloned().collect();
+        let (inventory, verified_exchange) = lib.extract_with_selected_headers_and_exchange(
+            entry,
+            profile,
+            scope,
+            &owners,
+            &exchange_targets,
+        )?;
         if inventory.status != "parsed" {
             return Err(fail(format!(
                 "libclang rejected {}: {:?}",
@@ -292,6 +307,15 @@ impl super::MemberBatch {
             if let Some(Some(f)) = by_id.get(&id) {
                 if let Some(proof) = candidate.resolve(f, library) {
                     self.primary.insert(id, proof);
+                }
+            }
+        }
+        for (id, pending) in std::mem::take(&mut self.pending_exchange) {
+            if let Some(sites) = verified_exchange.get(&id) {
+                if !pending.sites.is_empty()
+                    && pending.sites.iter().all(|site| sites.contains(site))
+                {
+                    self.members.insert(id, pending.member);
                 }
             }
         }

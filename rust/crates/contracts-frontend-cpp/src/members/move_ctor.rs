@@ -1,14 +1,26 @@
-//! Restricted move-constructor lowering for RAII ownership transfers such as
-//! `T(T&& x) noexcept : _p(x._p) { x._p = nullptr; }`.
+//! Restricted move-constructor and `std::exchange` lowering for RAII ownership
+//! transfers such as:
+//! - `T(T&& x) noexcept : _p(x._p) { x._p = nullptr; }`
+//! - `T(T&& x) noexcept : _p(std::exchange(x._p, nullptr)) {}`
+//! - `T release() noexcept { return std::exchange(_n, 0); }`
 //!
-//! Only built-in scalar/pointer field copies paired with built-in literal
-//! resets of those exact fields on the rvalue-reference parameter are accepted.
+//! Only built-in scalar/pointer field transfers paired with built-in literal
+//! resets (or same-typed parameter replacements for `ExchangeField`) are
+//! accepted. Any candidate using `std::exchange` records the exact source
+//! offsets of its `exchange` references so `libclang` must verify every call
+//! resolves to system-header `::std::exchange` before promotion.
 use super::{
-    children, has_this, integer_literal, is_nullptr_literal, one, scalar, strip_noop,
-    strip_top_const, ty, value_type, Initial, Member,
+    children, has_this, integer_literal, is_nullptr_literal, load_with, member_path, one,
+    receiver_matches_mode, scalar, single_return_stmt, strip_noop, strip_top_const, ty,
+    value_type, Initial, Member,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct ExchangeCandidate {
+    pub member: Member,
+    pub sites: Vec<(String, u64)>,
+}
 
 fn param_member_name<'a>(expr: &'a Value, param_id: &str) -> Option<&'a str> {
     let cur = strip_noop(expr);
@@ -68,8 +80,24 @@ fn is_param_field_copy(init_expr: &Value, param_id: &str, field_name: &str, fiel
     param_member_name(member_node, param_id) == Some(field_name)
 }
 
+fn unwrap_temp_and_noop(mut n: &Value) -> &Value {
+    loop {
+        n = strip_noop(n);
+        if matches!(
+            n["kind"].as_str(),
+            Some("MaterializeTemporaryExpr" | "ExprWithCleanups" | "ParenListExpr" | "InitListExpr")
+        ) {
+            if let Some(inner) = one(n) {
+                n = inner;
+                continue;
+            }
+        }
+        return n;
+    }
+}
+
 fn parse_reset_literal(rhs: &Value, field_ty: &str) -> Option<Initial> {
-    let cur = strip_noop(rhs);
+    let cur = unwrap_temp_and_noop(rhs);
     if !scalar(field_ty) {
         return is_nullptr_literal(cur).then_some(Initial::Zero);
     }
@@ -87,6 +115,63 @@ fn parse_reset_literal(rhs: &Value, field_ty: &str) -> Option<Initial> {
     })
 }
 
+/// Extract `(callee_offset, arg0, arg1)` from a `std::exchange(arg0, arg1)` call
+/// candidate. Caller MUST verify via `libclang` that `(owner_file, callee_offset)`
+/// resolves to system-header `::std::exchange`.
+fn parse_exchange_call(expr: &Value) -> Option<(u64, &Value, &Value)> {
+    let call = unwrap_temp_and_noop(expr);
+    if call["kind"] != "CallExpr" {
+        return None;
+    }
+    let [callee, arg0, arg1] = children(call) else {
+        return None;
+    };
+    let callee_inner = if callee["kind"] == "ImplicitCastExpr"
+        && callee["castKind"] == "FunctionToPointerDecay"
+    {
+        strip_noop(one(callee)?)
+    } else {
+        strip_noop(callee)
+    };
+    let ok = match callee_inner["kind"].as_str()? {
+        "DeclRefExpr" => {
+            callee_inner["referencedDecl"]["kind"] == "FunctionDecl"
+                && callee_inner["referencedDecl"]["name"] == "exchange"
+        }
+        "UnresolvedLookupExpr" => {
+            callee_inner["name"] == "exchange" && callee_inner["usesADL"] == false
+        }
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    let offset = callee_inner["range"]["end"]["offset"].as_u64()?;
+    Some((offset, arg0, arg1))
+}
+
+fn parse_param_exchange_init(
+    init_expr: &Value,
+    param_id: &str,
+    field_name: &str,
+    field_ty: &str,
+) -> Option<(u64, Initial)> {
+    let (offset, arg0, arg1) = parse_exchange_call(init_expr)?;
+    let arg0 = strip_noop(arg0);
+    if let Some(mty) = ty(arg0) {
+        if mty.contains("volatile")
+            || (mty != "<dependent type>" && strip_top_const(mty) != field_ty)
+        {
+            return None;
+        }
+    }
+    if param_member_name(arg0, param_id) != Some(field_name) {
+        return None;
+    }
+    let reset = parse_reset_literal(arg1, field_ty)?;
+    Some((offset, reset))
+}
+
 fn references_transferred_field(node: &Value, param_id: &str, fields: &BTreeSet<String>) -> bool {
     if let Some(name) = param_member_name(node, param_id) {
         if fields.contains(name) {
@@ -98,13 +183,15 @@ fn references_transferred_field(node: &Value, param_id: &str, fields: &BTreeSet<
         .any(|c| references_transferred_field(c, param_id, fields))
 }
 
-pub(super) fn extract(nodes: &[Value]) -> Option<Member> {
+pub(super) fn extract(nodes: &[Value], owner_file: &str) -> Option<ExchangeCandidate> {
     let (body, prefix) = nodes.split_last()?;
-    if body["kind"] != "CompoundStmt" || children(body).is_empty() {
+    if body["kind"] != "CompoundStmt" {
         return None;
     }
     let mut param: Option<(&str, &str)> = None;
     let mut copied: BTreeMap<String, String> = BTreeMap::new();
+    let mut transfers: BTreeMap<String, Initial> = BTreeMap::new();
+    let mut sites: Vec<(String, u64)> = Vec::new();
     let mut seen_fields: BTreeSet<String> = BTreeSet::new();
     let mut siblings: Vec<&Value> = Vec::new();
     for n in prefix {
@@ -135,12 +222,22 @@ pub(super) fn extract(nodes: &[Value]) -> Option<Member> {
                     let raw_f_ty = ty(f)?;
                     if !raw_f_ty.contains("volatile") {
                         let f_ty = strip_top_const(raw_f_ty);
-                        if value_type(f_ty)
-                            && one(n)
-                                .is_some_and(|val| is_param_field_copy(val, pid, fname, f_ty))
-                        {
-                            copied.insert(fname.to_owned(), f_ty.to_owned());
-                            continue;
+                        if value_type(f_ty) {
+                            if let Some(val) = one(n) {
+                                if is_param_field_copy(val, pid, fname, f_ty) {
+                                    copied.insert(fname.to_owned(), f_ty.to_owned());
+                                    continue;
+                                }
+                                if !owner_file.is_empty() {
+                                    if let Some((offset, reset)) =
+                                        parse_param_exchange_init(val, pid, fname, f_ty)
+                                    {
+                                        transfers.insert(fname.to_owned(), reset);
+                                        sites.push((owner_file.to_owned(), offset));
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -153,10 +250,6 @@ pub(super) fn extract(nodes: &[Value]) -> Option<Member> {
         }
     }
     let (param_name, param_id) = param?;
-    if copied.is_empty() {
-        return None;
-    }
-    let mut transfers: BTreeMap<String, Initial> = BTreeMap::new();
     for stmt in children(body) {
         let cur = strip_noop(stmt);
         if cur["kind"] != "BinaryOperator" || cur["opcode"] != "=" {
@@ -182,8 +275,78 @@ pub(super) fn extract(nodes: &[Value]) -> Option<Member> {
     {
         return None;
     }
-    Some(Member::MoveConstructor {
-        param: param_name.to_owned(),
-        transfers,
+    Some(ExchangeCandidate {
+        member: Member::MoveConstructor {
+            param: param_name.to_owned(),
+            transfers,
+        },
+        sites,
+    })
+}
+
+/// Lower `T m(...) noexcept { return std::exchange(self.<f>, <lit|param>); }`
+/// for built-in scalar/pointer fields. Always records a `std::exchange` site
+/// that must be verified via `libclang` before promotion.
+pub(super) fn extract_exchange_field(
+    nodes: &[Value],
+    record: &str,
+    result_ty: &str,
+    templated: bool,
+    owner_file: &str,
+) -> Option<ExchangeCandidate> {
+    if owner_file.is_empty() || !value_type(result_ty) {
+        return None;
+    }
+    let (body, params) = nodes.split_last()?;
+    let ret = single_return_stmt(body)?;
+    let expr = one(ret)?;
+    let mut parameters = Vec::new();
+    let mut param_ids: Vec<Option<(&str, &str)>> = Vec::new();
+    for p in params {
+        if p["kind"] != "ParmVarDecl" {
+            return None;
+        }
+        let pty = ty(p)?;
+        if !value_type(pty) && !pty.ends_with(" &") && !pty.ends_with(" &&") {
+            return None;
+        }
+        parameters.push(p["name"].as_str().unwrap_or_default().to_owned());
+        param_ids.push(value_type(pty).then(|| (p["id"].as_str().unwrap_or_default(), pty)));
+    }
+    let (offset, arg0, arg1) = parse_exchange_call(expr)?;
+    let arg0 = strip_noop(arg0);
+    if !has_this(arg0) || !receiver_matches_mode(arg0, record, templated) {
+        return None;
+    }
+    let field_ty = ty(arg0)?;
+    if field_ty.contains("volatile") || strip_top_const(field_ty) != result_ty {
+        return None;
+    }
+    let field = member_path(arg0)?;
+    let replacement = if let Some(lit) = parse_reset_literal(arg1, result_ty) {
+        lit
+    } else {
+        let arg1_inner = unwrap_temp_and_noop(arg1);
+        let decl_ref = if let Some(loaded) = load_with(arg1_inner, value_type) {
+            loaded
+        } else {
+            arg1_inner
+        };
+        if decl_ref["kind"] != "DeclRefExpr" {
+            return None;
+        }
+        let id = decl_ref["referencedDecl"]["id"].as_str()?;
+        let idx = param_ids.iter().position(|slot| {
+            slot.is_some_and(|(pid, pty)| !pid.is_empty() && pid == id && pty == result_ty)
+        })?;
+        Initial::Parameter(idx)
+    };
+    Some(ExchangeCandidate {
+        member: Member::ExchangeField {
+            field,
+            parameters,
+            replacement,
+        },
+        sites: vec![(owner_file.to_owned(), offset)],
     })
 }

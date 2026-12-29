@@ -378,6 +378,8 @@ struct ClangVtable {
     clang_getCanonicalCursor: unsafe extern "C" fn(CXCursor) -> CXCursor,
     clang_getCursorSemanticParent: unsafe extern "C" fn(CXCursor) -> CXCursor,
     clang_getCursorReferenced: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_getNumOverloadedDecls: unsafe extern "C" fn(CXCursor) -> c_uint,
+    clang_getOverloadedDecl: unsafe extern "C" fn(CXCursor, c_uint) -> CXCursor,
     clang_getCursorLinkage: unsafe extern "C" fn(CXCursor) -> c_uint,
     clang_getSpecializedCursorTemplate: unsafe extern "C" fn(CXCursor) -> CXCursor,
     clang_isCursorDefinition: unsafe extern "C" fn(CXCursor) -> c_uint,
@@ -575,6 +577,8 @@ impl LibClang {
                 clang_getCanonicalCursor: load_sym(handle, "clang_getCanonicalCursor")?,
                 clang_getCursorSemanticParent: load_sym(handle, "clang_getCursorSemanticParent")?,
                 clang_getCursorReferenced: load_sym(handle, "clang_getCursorReferenced")?,
+                clang_getNumOverloadedDecls: load_sym(handle, "clang_getNumOverloadedDecls")?,
+                clang_getOverloadedDecl: load_sym(handle, "clang_getOverloadedDecl")?,
                 clang_getCursorLinkage: load_sym(handle, "clang_getCursorLinkage")?,
                 clang_getSpecializedCursorTemplate: load_sym(
                     handle,
@@ -722,23 +726,49 @@ impl LibClang {
         scope: &ScopeFilter,
         selected: &BTreeSet<&str>,
     ) -> Result<TuExtractionResult, CppFrontendError> {
+        let (result, _) = self.extract_with_selected_headers_and_exchange(
+            entry,
+            profile,
+            scope,
+            selected,
+            &BTreeSet::new(),
+        )?;
+        Ok(result)
+    }
+
+    /// Like `extract_with_selected_headers`, additionally verifying whether
+    /// `exchange` call sites inside `exchange_targets` resolve to system-header
+    /// `::std::exchange` (rejecting shadowed/user-defined `exchange` templates).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn extract_with_selected_headers_and_exchange(
+        &self,
+        entry: &CompileCommandEntry,
+        profile: &ProfileSpec,
+        scope: &ScopeFilter,
+        selected: &BTreeSet<&str>,
+        exchange_targets: &BTreeSet<String>,
+    ) -> Result<(TuExtractionResult, BTreeMap<String, BTreeSet<(String, u64)>>), CppFrontendError>
+    {
         let rel_display = entry
             .rel_path
             .clone()
             .unwrap_or_else(|| entry.file.to_string_lossy().into_owned());
 
         if let Some(ref reason) = entry.exclusion_reason {
-            return Ok(TuExtractionResult {
-                context_id: entry.context_id.clone(),
-                file: rel_display,
-                status: "excluded".to_string(),
-                exclusion_reason: Some(reason.clone()),
-                arguments: Vec::new(),
-                diagnostics: Vec::new(),
-                dependencies: Vec::new(),
-                functions: Vec::new(),
-                records: Vec::new(),
-            });
+            return Ok((
+                TuExtractionResult {
+                    context_id: entry.context_id.clone(),
+                    file: rel_display,
+                    status: "excluded".to_string(),
+                    exclusion_reason: Some(reason.clone()),
+                    arguments: Vec::new(),
+                    diagnostics: Vec::new(),
+                    dependencies: Vec::new(),
+                    functions: Vec::new(),
+                    records: Vec::new(),
+                },
+                BTreeMap::new(),
+            ));
         }
 
         let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
@@ -820,17 +850,20 @@ impl LibClang {
         let dep_fingerprint = canonical_json_sha256(&dependencies)?;
 
         if has_errors {
-            return Ok(TuExtractionResult {
-                context_id: entry.context_id.clone(),
-                file: rel_display,
-                status: "error".to_string(),
-                exclusion_reason: None,
-                arguments: args,
-                diagnostics,
-                dependencies,
-                functions: Vec::new(),
-                records: Vec::new(),
-            });
+            return Ok((
+                TuExtractionResult {
+                    context_id: entry.context_id.clone(),
+                    file: rel_display,
+                    status: "error".to_string(),
+                    exclusion_reason: None,
+                    arguments: args,
+                    diagnostics,
+                    dependencies,
+                    functions: Vec::new(),
+                    records: Vec::new(),
+                },
+                BTreeMap::new(),
+            ));
         }
 
         // 3. Collect macro expansions per file for macro-owner provenance.
@@ -870,6 +903,7 @@ impl LibClang {
         let mut functions_map: BTreeMap<String, ExtractedFunction> = BTreeMap::new();
         let mut records_map: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
         let mut canonical_identities: BTreeMap<String, CXCursor> = BTreeMap::new();
+        let mut verified_exchange: BTreeMap<String, BTreeSet<(String, u64)>> = BTreeMap::new();
         let mut visited_functions: HashSet<CXCursor> = HashSet::new();
         let mut visited_records: HashSet<CXCursor> = HashSet::new();
         let mut visited_lambdas: HashSet<CXCursor> = HashSet::new();
@@ -894,23 +928,28 @@ impl LibClang {
                 &mut visited_records,
                 &mut visited_lambdas,
                 &mut canonical_identities,
+                exchange_targets,
+                &mut verified_exchange,
                 &mut functions_map,
                 &mut records_map,
                 false,
             )?;
         }
 
-        Ok(TuExtractionResult {
-            context_id: entry.context_id.clone(),
-            file: rel_display,
-            status: "parsed".to_string(),
-            exclusion_reason: None,
-            arguments: args,
-            diagnostics,
-            dependencies,
-            functions: functions_map.into_values().collect(),
-            records: records_map.into_values().collect(),
-        })
+        Ok((
+            TuExtractionResult {
+                context_id: entry.context_id.clone(),
+                file: rel_display,
+                status: "parsed".to_string(),
+                exclusion_reason: None,
+                arguments: args,
+                diagnostics,
+                dependencies,
+                functions: functions_map.into_values().collect(),
+                records: records_map.into_values().collect(),
+            },
+            verified_exchange,
+        ))
     }
 
     /// Extract all translation units for a single profile in parallel via `rayon`,
@@ -1522,6 +1561,8 @@ impl LibClang {
         visited_records: &mut HashSet<CXCursor>,
         visited_lambdas: &mut HashSet<CXCursor>,
         canonical_identities: &mut BTreeMap<String, CXCursor>,
+        exchange_targets: &BTreeSet<String>,
+        verified_exchange: &mut BTreeMap<String, BTreeSet<(String, u64)>>,
         functions_map: &mut BTreeMap<String, ExtractedFunction>,
         records_map: &mut BTreeMap<String, ExtractedRecord>,
         is_lambda: bool,
@@ -1561,6 +1602,16 @@ impl LibClang {
                     } else {
                         canonical_identities.insert(func.id.clone(), canon_cursor);
                     }
+                    if !exchange_targets.is_empty()
+                        && exchange_targets.contains(&func.id)
+                        && unsafe { (self.vt.clang_isCursorDefinition)(cursor) != 0 }
+                    {
+                        self.collect_std_exchange_sites(
+                            cursor,
+                            scope,
+                            verified_exchange.entry(func.id.clone()).or_default(),
+                        );
+                    }
                     merge_extracted_function(functions_map, &func)?;
                 }
             }
@@ -1588,6 +1639,8 @@ impl LibClang {
                         visited_records,
                         visited_lambdas,
                         canonical_identities,
+                        exchange_targets,
+                        verified_exchange,
                         functions_map,
                         records_map,
                         true,
@@ -1616,12 +1669,114 @@ impl LibClang {
                 visited_records,
                 visited_lambdas,
                 canonical_identities,
+                exchange_targets,
+                verified_exchange,
                 functions_map,
                 records_map,
                 false,
             )?;
         }
         Ok(())
+    }
+
+    fn is_system_std_exchange(&self, cursor: CXCursor) -> bool {
+        const CX_CURSOR_FUNCTION_DECL: c_uint = 8;
+        const CX_CURSOR_NAMESPACE: c_uint = 22;
+        const CX_CURSOR_FUNCTION_TEMPLATE: c_uint = 30;
+        const CX_CURSOR_OVERLOADED_DECL_REF: c_uint = 49;
+        const CX_CURSOR_DECL_REF_EXPR: c_uint = 101;
+        const CX_CURSOR_TRANSLATION_UNIT: c_uint = 350;
+
+        if cursor.kind != CX_CURSOR_DECL_REF_EXPR && cursor.kind != CX_CURSOR_OVERLOADED_DECL_REF {
+            return false;
+        }
+        if self.cursor_spelling(cursor) != "exchange" {
+            return false;
+        }
+        let mut decl = if cursor.kind == CX_CURSOR_OVERLOADED_DECL_REF {
+            let count = unsafe { (self.vt.clang_getNumOverloadedDecls)(cursor) };
+            if count != 1 {
+                return false;
+            }
+            unsafe { (self.vt.clang_getOverloadedDecl)(cursor, 0) }
+        } else {
+            unsafe { (self.vt.clang_getCursorReferenced)(cursor) }
+        };
+        let tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(decl) };
+        if tpl.kind != 0 && tpl.kind < 70 {
+            decl = tpl;
+        }
+        if decl.kind != CX_CURSOR_FUNCTION_TEMPLATE && decl.kind != CX_CURSOR_FUNCTION_DECL {
+            return false;
+        }
+        if self.cursor_spelling(decl) != "exchange" {
+            return false;
+        }
+        let decl_loc = unsafe { (self.vt.clang_getCursorLocation)(decl) };
+        if unsafe { (self.vt.clang_Location_isInSystemHeader)(decl_loc) } == 0 {
+            return false;
+        }
+        let mut parents = Vec::new();
+        let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(decl) };
+        while parent.kind != 0 && parent.kind != CX_CURSOR_TRANSLATION_UNIT {
+            if parent.kind != CX_CURSOR_NAMESPACE {
+                return false;
+            }
+            parents.push(self.cursor_spelling(parent));
+            parent = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
+        }
+        if parent.kind != CX_CURSOR_TRANSLATION_UNIT {
+            return false;
+        }
+        matches!(
+            parents
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["std"] | ["__1", "std"] | ["__cxx11", "std"]
+        )
+    }
+
+    fn collect_std_exchange_sites(
+        &self,
+        func_cursor: CXCursor,
+        scope: &ScopeFilter,
+        out: &mut BTreeSet<(String, u64)>,
+    ) {
+        struct Ctx<'a> {
+            lib: &'a LibClang,
+            scope: &'a ScopeFilter,
+            out: &'a mut BTreeSet<(String, u64)>,
+        }
+        extern "C" fn visitor(
+            cur: CXCursor,
+            _parent: CXCursor,
+            client_data: *mut c_void,
+        ) -> c_uint {
+            const CX_CHILD_VISIT_RECURSE: c_uint = 2;
+            let ctx = unsafe { &mut *(client_data as *mut Ctx<'_>) };
+            if ctx.lib.is_system_std_exchange(cur) {
+                let loc = unsafe { (ctx.lib.vt.clang_getCursorLocation)(cur) };
+                if let (Some(spell), Some(exp)) = (
+                    ctx.lib.location_info(loc, true, ctx.scope),
+                    ctx.lib.location_info(loc, false, ctx.scope),
+                ) {
+                    if spell.file == exp.file && spell.offset == exp.offset {
+                        ctx.out.insert((spell.file, spell.offset as u64));
+                    }
+                }
+            }
+            CX_CHILD_VISIT_RECURSE
+        }
+        let mut ctx = Ctx {
+            lib: self,
+            scope,
+            out,
+        };
+        unsafe {
+            (self.vt.clang_visitChildren)(func_cursor, visitor, (&mut ctx as *mut Ctx<'_>).cast());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
