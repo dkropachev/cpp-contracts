@@ -566,6 +566,14 @@ and all contract clauses. A named Boolean requirement on `self` remains a
 caller obligation. The report records the type, field and operation under
 `primary_read`.
 
+A parameterless primary method can also return a fixed pointer field
+by value on a const or non-const receiver. The JSON AST must show
+only a direct load. A matching libclang cursor must confirm the
+canonical pointer result, method identity, template context and source
+location. This proves the returned pointer value for the selected body.
+It leaves the pointee lifetime and virtual dispatch to the caller.
+Dependent results and pointer conversions need separate proofs.
+
 For example, `size_t size() const { return count; }` can qualify when
 `count` is a `size_t` member independent of the template argument. A
 dependent conversion or an overloaded comparison cannot qualify. An

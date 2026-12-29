@@ -167,7 +167,7 @@ fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
     let resolve = |t: &TargetBlock, deps: &BTreeMap<String, String>| {
         let mut batch = extract_with_primary_methods(root, ast.stdout.as_slice(), &[t]).unwrap();
         assert!(batch.dispatch.is_empty());
-        batch.resolve_virtuals(&lib, &entry, &profile, &scope, deps)?;
+        batch.resolve_canonical_types(&lib, &entry, &profile, &scope, deps)?;
         Ok::<_, contracts_frontend_cpp::CppFrontendError>(batch.dispatch.remove(&t.bind.id))
     };
     let proof = serde_json::to_value(resolve(&block, &deps).unwrap().unwrap()).unwrap();
