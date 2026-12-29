@@ -747,3 +747,33 @@ pub(super) fn reference(
         inline,
     })
 }
+
+pub(super) fn inline_read<'a>(
+    t: &'a TargetBlock,
+    path: &'a Path,
+    unit: &'a Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::inline::Read<'a>> {
+    let d = resolve(t, path, roots)?;
+    method_symbol(t, d.definition)?;
+    let read = only(
+        only(read_body(d.definition)?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let pos = &read["range"]["begin"];
+    let offset = usize::try_from(pos["offset"].as_u64()?).ok()?;
+    let bytes = contracts_schema::read_regular_bytes(path).ok()?;
+    let prefix = bytes.get(..offset)?;
+    let line = 1 + prefix.iter().filter(|c| **c == b'\n').count() as u64;
+    let column = 1 + prefix.rsplit(|c| *c == b'\n').next()?.len() as u64;
+    if pos["col"] != column || pos["line"].as_u64().is_some_and(|n| n != line) {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::inline::Read {
+        source: path,
+        unit,
+        method: t.qualified_name.rsplit_once("::")?.1,
+        line,
+        column,
+    })
+}

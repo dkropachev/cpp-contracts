@@ -46,10 +46,20 @@ struct ConstantSpec {
     translation_unit: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InlineSpec {
+    target_id: String,
+    field: String,
+    translation_unit: String,
+    inline_site: contracts_exec::scalar_projection::inline::Site,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Selection {
     Nullable(Spec),
+    Inline(InlineSpec),
     Constant(ConstantSpec),
     Empty(EmptySpec),
     Reference(reference::Spec),
@@ -64,6 +74,7 @@ impl Selection {
     fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
         match self {
             Self::Nullable(_) => owner,
+            Self::Inline(spec) => &spec.translation_unit,
             Self::Reference(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
@@ -248,6 +259,45 @@ literal_result args frame = refl
     Ok(project)
 }
 
+// Instantiate the field model from the decoded base register and actual
+// displacement for each distinct address calculation in the selected copies.
+fn inline_bridge(item: &Value) -> Result<AnTTProjectInput> {
+    let b = &item["binding"]["backend"];
+    let offset = b["access"]["offset"]
+        .as_u64()
+        .ok_or("missing inline displacement")?;
+    let locations = b["linked_image"]["locations"]
+        .as_array()
+        .ok_or("missing inline locations")?;
+    let mut regs = std::collections::BTreeSet::new();
+    for loc in locations {
+        regs.insert(
+            loc["receiver_register"]
+                .as_u64()
+                .ok_or("missing inline base register")?,
+        );
+    }
+    if regs.is_empty() {
+        return Err("no inline addresses".into());
+    }
+    let mut project = AnTTProjectInput::new("inline_bridge");
+    let mut code = String::new();
+    for reg in regs {
+        code.push_str(&format!(
+            "
+pub load{reg} : (regs mem frame : ℕ → ℕ) →
+    let m = put (put frame 4 (mem ((regs {reg} + {offset}) % 18446744073709551616))) 0 0 in
+    run (finish 1 (cell (literal 4)) (literal 0)) regs m ≡
+    put (put (put m 0 1) 1 (mem ((regs {reg} + {offset}) % 18446744073709551616))) 3 0
+load{reg} regs mem frame = refl
+"
+        ));
+        project.show_theorem(format!("inline_bridge.load{reg}"));
+    }
+    project.add_file("src/Lib.antt", crate::members::source_text(item, &code)?);
+    Ok(project)
+}
+
 fn scalar_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let module = if bridge { "scalar_bridge" } else { "scalar" };
     let mut project = AnTTProjectInput::new(module);
@@ -400,6 +450,7 @@ pub fn verify(
     )?;
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
+        Selection::Inline(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
         Selection::Reference(s) => vec![&s.target_id],
         Selection::Empty(s) => vec![&s.target_id],
@@ -507,6 +558,7 @@ pub fn verify(
             receiver.rsplit("::").next().ok_or("missing local record")?
         }
         Selection::Scalar { .. }
+        | Selection::Inline(_)
         | Selection::Constant(_)
         | Selection::Reference(_)
         | Selection::Empty(_)
@@ -530,10 +582,11 @@ pub fn verify(
         ],
         None,
     )?;
-    let (layout, llvm_deps) = compile(
-        &["-S", "-emit-llvm", "-Xclang", "-fdump-record-layouts"],
-        Some(&ll),
-    )?;
+    let mut llvm_flags = vec!["-S", "-emit-llvm", "-Xclang", "-fdump-record-layouts"];
+    if matches!(selection, Selection::Inline(_)) {
+        llvm_flags.push("-gline-tables-only");
+    }
+    let (layout, llvm_deps) = compile(&llvm_flags, Some(&ll))?;
     let (_, obj_deps) = compile(&["-c"], Some(&rebuilt))?;
     if (unit != source && deps.get(&sc.source_relpath) != Some(&source_sha))
         || initial_deps != deps
@@ -546,6 +599,40 @@ pub fn verify(
     let layout = std::str::from_utf8(&layout)?;
     let ir = contracts_schema::read_regular_to_string(&ll)?;
     let (backends, premises) = match &selection {
+        Selection::Inline(spec) => {
+            use contracts_exec::scalar_projection::inline;
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let method = Method {
+                target_id: spec.target_id.clone(),
+                field: spec.field.clone(),
+                guard: None,
+            };
+            let field = source::scalar(&method, first, &source, &roots)
+                .ok_or("unsupported inline field or contract")?;
+            let read = source::inline_read(first, &source, &unit, &roots)
+                .ok_or("unsupported inline read position")?;
+            let annotated = work.path().join("annotated.o");
+            if compile(&["-c", "-gline-tables-only", "-gz=none"], Some(&annotated))?.1 != deps {
+                return Err("line-table dependencies changed".into());
+            }
+            let backend = inline::check(
+                &field,
+                &read,
+                &spec.inline_site,
+                inline::Artifacts {
+                    object: &rebuilt,
+                    annotated: &annotated,
+                    image,
+                    ir: &ir,
+                    layout,
+                },
+            )?;
+            (vec![backend],json!([
+                "Only the listed instructions are checked. Reaching each boundary with its base register pointing at the live receiver is a premise.",
+                "Slot 4 is the initialized stable Boolean byte (0 or 1). EAX receives its zero-extended value at this step.",
+                "Clang layout and inline locations, LLVM instruction boundaries and unchanged loaded code apply. No other copy, caller behavior or dispatch is proved."
+            ]))
+        }
         Selection::Nullable(spec) => {
             let projection = source::extract(spec, first, &source, &ast)
                 .ok_or("unsupported nullable source or contract")?;
@@ -628,6 +715,7 @@ pub fn verify(
         }
         let specification = match &selection {
             Selection::Nullable(spec) => json!(spec),
+            Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
@@ -652,6 +740,14 @@ pub fn verify(
             "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":sha256_bytes(&db),"arguments":args,
             "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
+            Selection::Inline(_) => {
+                let mut item = json!({"kind":"inline-field-read","binding":binding,
+                    "antt_receipt":run(scalar_project(&binding,false)?)?,
+                    "site_outcome":"conditional","symbol_outcome":"unproved","whole_project_complete":false});
+                item["bridge"] = run(inline_bridge(&item)?)?;
+                reports.push(item);
+                continue;
+            }
             Selection::Nullable(spec) => (
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
@@ -689,6 +785,7 @@ pub fn verify(
     }
     match selection {
         Selection::Nullable(_)
+        | Selection::Inline(_)
         | Selection::Constant(_)
         | Selection::Reference(_)
         | Selection::Empty(_)
@@ -753,6 +850,9 @@ impl Checked {
             &request.database,
             &request.image,
         )?;
+        if source["kind"] == "inline-field-read" {
+            return Err("inline site evidence cannot discharge a whole implementation".into());
+        }
         let reports = if source["kind"] == "scalar-projections" {
             // Each method has its own premise, source proof and bridge. Only the
             // normalized identity function and its verified build are shared.
@@ -880,6 +980,7 @@ impl Checked {
         let unit = strict_contained_path(&self.root, get("translation_unit")?)?;
         let expected = match selection {
             Selection::Nullable(spec) => json!(spec),
+            Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),

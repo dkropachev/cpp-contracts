@@ -75,6 +75,9 @@ pub fn restore(
             | super::Selection::Reference(_)
             | super::Selection::Pair(_) => 1,
             super::Selection::Scalar { methods, .. } => methods.len(),
+            super::Selection::Inline(_) => {
+                return Err("inline site evidence is not a production symbol".into())
+            }
         };
         if !(1..=128).contains(&count) {
             return Err("invalid projection count".into());

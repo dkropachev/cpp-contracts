@@ -859,3 +859,85 @@ int main(){return 0;}
         run(ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn inline_getter_checks_only_the_named_call_and_the_linked_instruction() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct view {
+ int pad;
+ bool flag;
+ bool active() const noexcept { return flag; }
+};
+}
+extern "C" bool inspect(demo::view* p) { return p->active(); }
+int main() { return 0; }
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("active()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":6,"column":7,"offset":offset},
+        "ownership":"definition","canonical_signature":"bool () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::view::active() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.flag\n//@ throws false\n//@ modifies nothing\nbool contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let rule = json!({"target_id":id,"field":"flag","translation_unit":"include/view.cc",
+        "inline_site":{"line":9,"column":52,"callers":["inspect"]}});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(proof["kind"], "inline-field-read");
+    assert_eq!(proof["site_outcome"], "conditional");
+    assert_eq!(
+        proof["bridge"]["dual_kernel"]["shown_theorems"],
+        json!(["inline_bridge.load7"])
+    );
+    assert_eq!(proof["symbol_outcome"], "unproved");
+    assert_eq!(proof["whole_project_complete"], false);
+    for k in ["antt_receipt", "bridge"] {
+        assert_eq!(proof[k]["dual_kernel"]["terminal_passed"], true);
+    }
+    assert!(contracts_verify::projection::check_record(&json!({"source":proof})).is_err());
+    let loc = &proof["binding"]["backend"]["linked_image"]["locations"][0];
+    assert_eq!(loc["receiver_register"], 7);
+    assert_eq!(loc["code"], "0fb64704");
+    for (key, bad) in [
+        ("line", json!(5)),
+        ("column", json!(51)),
+        ("callers", json!(["main"])),
+        ("callers", json!(["inspect", "inspect"])),
+    ] {
+        let mut altered = rule.clone();
+        altered["inline_site"][key] = bad;
+        fs::write(&spec, altered.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&spec, rule.to_string()).unwrap();
+    fs::write(&src, sidecar.replace("self.flag", "self.pad")).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&src, &sidecar).unwrap();
+    let image = root.join("app");
+    let mut data = fs::read(&image).unwrap();
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    assert_eq!(&data[off..off + 4], &[0x0f, 0xb6, 0x47, 4]);
+    // A matching load alone cannot identify an unrelated caller.
+    assert_eq!(data[off + 4], 0xc3);
+    data[off + 4] = 0x90;
+    fs::write(&image, &data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    data[off + 4] = 0xc3;
+    data[off + 3] = 5;
+    fs::write(&image, data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}
