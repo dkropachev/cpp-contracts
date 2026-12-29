@@ -1500,7 +1500,10 @@ The source report includes `deleted_overload_checks`. In each profile
 the pinned compiler must accept `return_exception_ptr(p)` and diagnose the
 call to `return_exception(p)` as deleted at the reviewed declaration for
 `std::exception_ptr p`. A changed binding or an unrelated diagnostic fails
-the check. Both replay bundles record the check digest against that target.
+the check. The review covers the header, the selected contract block,
+the sidecar preamble and all type declarations. Editing an unrelated
+target leaves this review intact. Both replay bundles still bind the
+complete sidecar digest, so any edit invalidates stale evidence.
 
 This overload has no executable body. Its false precondition would make
 any postcondition vacuous. The check establishes the call restriction only.

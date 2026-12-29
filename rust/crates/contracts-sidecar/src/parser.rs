@@ -247,6 +247,32 @@ pub struct SidecarFile {
 }
 
 impl SidecarFile {
+    /// Select a single target and hash its review inputs. An unrelated target
+    /// can change independently. Evidence and caches still bind the entire file.
+    pub fn target_review(
+        &self,
+        id: &str,
+        profile: &str,
+    ) -> Result<(&TargetBlock, String), SidecarError> {
+        let mut matches = self.target_blocks.iter().filter(|block| {
+            block.bind.id == id && block.effective_profiles.iter().any(|p| p == profile)
+        });
+        let (Some(block), None) = (matches.next(), matches.next()) else {
+            return Err(SidecarError::Integrity {
+                path: self.relpath.clone(),
+                message: format!("expected one target {id} in {profile}"),
+            });
+        };
+        let types: Vec<_> = self.type_blocks.iter().map(|ty| &ty.raw_text).collect();
+        let digest = contracts_schema::canonical_json_sha256(&(
+            &self.source_relpath,
+            &self.preamble.raw_preamble,
+            types,
+            &block.raw_text,
+        ))?;
+        Ok((block, digest))
+    }
+
     /// Lookup symbolic C++ type spelling for an alias (e.g. `type_0d947bc1096bd65c`).
     pub fn resolve_type_alias(&self, alias: &str) -> Option<&str> {
         self.preamble
