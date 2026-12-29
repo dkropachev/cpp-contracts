@@ -1,7 +1,10 @@
 //! Join the replayed results to the original scan. A pair of bundles that
 //! both omit the same binding must still fail reconciliation.
 use crate::{SeastarError, SEASTAR_DECLARED_PROFILES};
-use contracts_incremental::BundledTargetVerdict;
+use contracts_incremental::{
+    obligations::{Evidence, Kind},
+    BundledTargetVerdict,
+};
 use contracts_schema::AnnotationStatus;
 use contracts_sidecar::{subsystem_for_relpath, SidecarFile};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ pub struct SubsystemCoverage {
     pub targets_with_boundaries: usize,
     pub gate_method_checks: usize,
     pub deleted_call_checks: usize,
+    pub scoped_checks: BTreeMap<Kind, usize>,
 }
 
 /// Profile ID, then subsystem. The additional counters can overlap verdicts.
@@ -116,10 +120,16 @@ pub(crate) fn reconcile(
             .entry(t.outcome.to_string())
             .or_default() += 1;
         counts.targets_with_boundaries += usize::from(!t.matched_boundaries.is_empty());
-        counts.gate_method_checks +=
-            usize::from(t.generated_inputs.contains_key("gate_methods_sha256"));
-        counts.deleted_call_checks +=
-            usize::from(t.generated_inputs.contains_key("deleted_call_sha256"));
+        if let Some(e) = Evidence::from_row(t)? {
+            counts.gate_method_checks += usize::from(
+                t.source_file == "include/seastar/core/gate.hh"
+                    && e.facts.contains_key(&Kind::SourceSafety),
+            );
+            counts.deleted_call_checks += usize::from(e.facts.contains_key(&Kind::Declaration));
+            for kind in e.facts.keys() {
+                *counts.scoped_checks.entry(*kind).or_default() += 1;
+            }
+        }
     }
     complete(&expected)?;
     Ok(result)

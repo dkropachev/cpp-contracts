@@ -5,6 +5,7 @@ pub mod budgets;
 pub mod bundle;
 pub mod cache;
 pub mod error;
+pub mod obligations;
 pub mod runner;
 pub mod widening;
 

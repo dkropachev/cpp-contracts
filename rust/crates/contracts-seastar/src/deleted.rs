@@ -88,7 +88,7 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         )));
     }
     Ok(
-        json!({"profile":profile,"target_id":ID,"owner":block.bind.owner,
+        json!({"profile":profile,"target_id":ID,"name":block.qualified_name,"owner":block.bind.owner,
         "header_sha256":header_sha256,"sidecar_sha256":sidecar_sha256,"contract_sha256":block.block_sha256,
         "compiler_sha256":compiler.binary_sha256,"flags":args,"positive_probe":positive,"negative_probe":PROBE,
         "positive_control":"accepted","deleted_call":"rejected","diagnostics":diagnostics,

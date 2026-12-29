@@ -1285,6 +1285,7 @@ pub fn replay_bundle(
             )));
         }
 
+        crate::obligations::Evidence::from_row(t)?;
         // Required check receipts for Proved/Conditional outcomes!
         if matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
             validate_required_check_receipts(&t.checks, manifest.proof_scope, t.outcome)?;

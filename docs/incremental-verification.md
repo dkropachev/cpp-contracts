@@ -204,3 +204,29 @@ pre-edit and post-edit source failed. The other header operations,
 whole-library configurations, progress and executable correspondence
 remain unproved. Wall time includes extraction, checks and reporting.
 Linux peak RSS values refer to the process and its largest child separately.
+
+## Per-target evidence
+
+A project adapter can register the results of its own live checks with
+`contracts_incremental::obligations::Catalog`. Each entry identifies the
+profile, canonical target ID, qualified name, source, sidecar and contract
+block. Each fact records its claims, receipt digest and premises. Declaration
+evidence is exclusive. A progress fact requires explicit premises.
+
+The clean pass binds each entry to the full proof input key. The warm pass
+can reuse this binding only inside the same live catalog. Changed inputs
+require rebuilding the catalog. Independent replay checks the binding and
+the producer reconciles both bundles with its live results. Standalone
+bundle inspection cannot establish the truth of an adapter's claims.
+
+`scoped_obligations` in the Seastar verification report counts distinct
+targets with evidence, targets with none, and reused bindings. Counts by
+kind can overlap. These figures do not enter the full cache hit rate. An
+unproved target keeps its unresolved obligations even when a particular
+safety, progress or declaration check passes.
+
+For a full result, the adapter calls `Evidence::compose` with separate
+source-contract and preservation receipts. The source kernel and action
+graph log digests must match those facts. The IR translation receipt must
+retain the binding digest under `target_obligations`, alongside the usual
+checked artifacts. External premises limit the result to conditional.
