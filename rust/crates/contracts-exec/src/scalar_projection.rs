@@ -6,6 +6,7 @@ pub mod inline;
 pub mod pair;
 pub mod pointer;
 pub mod reference;
+pub mod unsigned;
 use crate::{
     linked::{check_executable, Body},
     target_x86_64::parse_elf64_object_bytes,

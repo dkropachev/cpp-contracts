@@ -91,7 +91,21 @@ fn llvm(f: &Function, layout: &str, ir: &str) -> Result<()> {
         ("hidden", "")
     };
     let head = format!("define {linkage} void @{}({}) #", f.symbol, args.join(", "));
-    let mut defs = ir.lines().filter_map(|l| l.strip_prefix(&head));
+    debug_leaf(
+        ir,
+        &head,
+        suffix,
+        &format!("{allocas}{stores}  ret void, !dbg !N"),
+    )
+}
+
+pub(in crate::scalar_projection) fn debug_leaf(
+    ir: &str,
+    head: &str,
+    suffix: &str,
+    ops: &str,
+) -> Result<()> {
+    let mut defs = ir.lines().filter_map(|l| l.strip_prefix(head));
     let tail = defs.next().ok_or_else(bad)?;
     let (attr, _) = tail.split_once(' ').ok_or_else(bad)?;
     if defs.next().is_some() || attr.parse::<u32>().is_err() {
@@ -104,7 +118,7 @@ fn llvm(f: &Function, layout: &str, ir: &str) -> Result<()> {
     let start = ir.split_once(&format!("\n{head}")).ok_or_else(bad)?.1;
     let (body, _) = start.split_once("\n}").ok_or_else(bad)?;
     let expected = format!(
-        "{attr}{suffix} !dbg !N !func_sanitize !N {{\nentry:\n{allocas}{stores}  ret void, !dbg !N"
+        "{attr}{suffix} !dbg !N !func_sanitize !N {{\nentry:\n{ops}"
     );
     // Normalize only numbered metadata references. All instructions,
     // debug records, operand identities and address spaces must match.

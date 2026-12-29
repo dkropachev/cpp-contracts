@@ -155,15 +155,14 @@ pub(crate) fn scalar(binding: String, work: &Path, cache: &Path) -> Result<Value
 
 pub(crate) fn constant(
     binding: String,
-    value: bool,
+    value: u8,
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
     build_bound(binding, Model::Constant(value), work, cache)
 }
 
-pub(super) fn constant_sources(binding: &str, value: bool) -> [(&'static str, String); 2] {
-    let bit = u8::from(value);
+pub(super) fn constant_sources(binding: &str, value: u8) -> [(&'static str, String); 2] {
     [
         (
             "src/main.rt",
@@ -174,7 +173,7 @@ pub(super) fn constant_sources(binding: &str, value: bool) -> [(&'static str, St
 pub fn verified() -> u8
     ensures {{ result ≡ specs.source }}
 {{
-    return {bit}u8;
+    return {value}u8;
 }}
 
 #[total]
@@ -192,7 +191,7 @@ fn main() -> u8
                 "from Prim.Native.Nat use ℕ
 
 abbrev pub source : ℕ
-source = {bit}
+source = {value}
 
 abbrev pub entry_status : ℕ
 entry_status = source
@@ -361,7 +360,7 @@ enum Model {
     Pointer(u32),
     Reference(u32),
     Pair([bool; 4]),
-    Constant(bool),
+    Constant(u8),
     Byte,
     Nullable(u8),
     Scalar,

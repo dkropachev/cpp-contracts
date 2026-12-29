@@ -160,6 +160,28 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["kind"] == "unsigned-constant-projection" {
+        for (path, value) in [
+            (
+                "/source/binding/specification/unsigned_constant",
+                json!(255),
+            ),
+            ("/source/binding/backend/projection/result", json!("int")),
+            ("/source/binding/backend/body/code", json!("c3")),
+            ("/source/binding/premises", json!([])),
+            (
+                "/bridge/dual_kernel/shown_theorems",
+                json!(["unsigned_bridge.literal_result"]),
+            ),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "reference-projection" {
         for (path, value) in [
             ("/source/binding/backend/address/offset", json!(7)),
@@ -1963,4 +1985,86 @@ void contract_aaaaaaaaaaaaaaaaaaaa(ptr arg0, ptr arg1);
     run(ExitCode::ToolOrIntegrityError);
     fs::write(&config, dev).unwrap();
     build_mode(root, true)(ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn debug_static_unsigned_return_binds_actual_literal_and_width() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let src = root.join("include/view.cc");
+    let side = root.join("include/view.cc.contracts.hpp");
+    let spec = root.join("spec.json");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct wire {
+    static constexpr unsigned short tag() noexcept { return 17; }
+};
+}
+auto keep = demo::wire::tag;
+int main() { return 0; }
+"#;
+    fs::write(&src, body).unwrap();
+    let offset = body.find("tag()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":4,"column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned short () noexcept",
+        "qualifiers":{"const":false,"static":true,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract = format!(
+        r#"//@ target demo::wire::tag() noexcept
+//@ bind {bind}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == 17
+//@ throws false
+//@ modifies nothing
+unsigned short contract_aaaaaaaaaaaaaaaaaaaa();
+"#
+    );
+    fs::write(&side, &contract).unwrap();
+    let rule = json!({"target_id":id,"unsigned_constant":17,"translation_unit":"include/view.cc"});
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build_mode(root, true);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(proof["kind"], "unsigned-constant-projection");
+    let b = &proof["binding"]["backend"];
+    assert_eq!(b["body"]["code"], "554889e566b811005dc3");
+    for (before, after) in [
+        ("result == 17", "result == 18"),
+        ("unsigned short ()", "unsigned long ()"),
+        ("requires true", "requires false"),
+        ("throws false", "throws true"),
+        ("throws false", "ensures extra()\n//@ throws false"),
+    ] {
+        fs::write(&side, contract.replace(before, after)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&side, &contract).unwrap();
+    let mut wrong = rule.clone();
+    wrong["unsigned_constant"] = json!(18);
+    fs::write(&spec, wrong.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let mut bytes = fs::read(&image).unwrap();
+    let start = b["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    bytes[start + 6] = 18;
+    fs::write(&image, bytes).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    for replacement in ["return 18;", "return 16 + 1;", "(void)1; return 17;"] {
+        fs::write(&src, body.replace("return 17;", replacement)).unwrap();
+        build_mode(root, true)(ExitCode::ToolOrIntegrityError);
+    }
 }

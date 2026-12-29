@@ -58,6 +58,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
             "scalar-field-projection"
                 | "pointer-return-projection"
                 | "constant-return-projection"
+                | "unsigned-constant-projection"
                 | "boolean-pair-projection"
                 | "empty-method-projection"
                 | "empty-function-projection"
