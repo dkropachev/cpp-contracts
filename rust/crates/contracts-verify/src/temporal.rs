@@ -137,7 +137,10 @@ impl FiniteModel {
     }
 
     pub fn outgoing(&self, state: StateId) -> Vec<&Transition> {
-        self.transitions.iter().filter(|t| t.from == state).collect()
+        self.transitions
+            .iter()
+            .filter(|t| t.from == state)
+            .collect()
     }
 }
 
@@ -184,6 +187,10 @@ where
     let mut parents: BTreeMap<StateId, Option<Transition>> = BTreeMap::new();
     let mut explored_edges = Vec::new();
 
+    let mut outgoing = BTreeMap::<StateId, Vec<&Transition>>::new();
+    for edge in &model.transitions {
+        outgoing.entry(edge.from).or_default().push(edge);
+    }
     todo.push_back(model.initial);
     parents.insert(model.initial, None);
 
@@ -202,7 +209,7 @@ where
                 trace,
             });
         }
-        for edge in model.outgoing(state) {
+        for &edge in outgoing.get(&state).into_iter().flatten() {
             if !parents.contains_key(&edge.to) {
                 if parents.len() >= state_limit {
                     return Ok(InvariantOutcome::Unsupported {
@@ -223,7 +230,7 @@ where
     })
 }
 
-fn bfs_reachable(
+pub(crate) fn bfs_reachable(
     starts: &[StateId],
     edges: &BTreeMap<StateId, Vec<Transition>>,
 ) -> BTreeMap<StateId, Option<Transition>> {
@@ -249,7 +256,10 @@ fn bfs_reachable(
     parents
 }
 
-fn reconstruct_path(parents: &BTreeMap<StateId, Option<Transition>>, end: StateId) -> Vec<Transition> {
+pub(crate) fn reconstruct_path(
+    parents: &BTreeMap<StateId, Option<Transition>>,
+    end: StateId,
+) -> Vec<Transition> {
     let mut path = Vec::new();
     let mut cur = end;
     while let Some(Some(edge)) = parents.get(&cur) {
@@ -260,72 +270,125 @@ fn reconstruct_path(parents: &BTreeMap<StateId, Option<Transition>>, end: StateI
     path
 }
 
-fn fair_cyclic_components(
-    starts: &[StateId],
-    edges: &BTreeMap<StateId, Vec<Transition>>,
-    full_edges: &BTreeMap<StateId, Vec<Transition>>,
-    premises: &[&FairnessPremise],
-    terminal_states: &BTreeSet<StateId>,
-) -> Vec<(StateId, BTreeSet<StateId>, Vec<Transition>)> {
-    let mut reverse: BTreeMap<StateId, Vec<Transition>> =
-        edges.keys().map(|&s| (s, Vec::new())).collect();
-    for outgoing in edges.values() {
-        for e in outgoing {
-            reverse.entry(e.to).or_default().push(Transition {
-                from: e.to,
-                event: e.event.clone(),
-                to: e.from,
-            });
+pub(crate) type Graph = BTreeMap<StateId, Vec<Transition>>;
+
+// Iterative Kosaraju. Both passes stay inside the selected subgraph, including
+// when unreachable states have edges into it. Components are in topological order.
+pub(crate) fn components(states: &[StateId], edges: &Graph) -> Vec<Vec<StateId>> {
+    let mut reverse: BTreeMap<_, Vec<_>> = states.iter().map(|&s| (s, vec![])).collect();
+    for s in states {
+        for edge in &edges[s] {
+            if let Some(pred) = reverse.get_mut(&edge.to) {
+                pred.push(*s);
+            }
         }
     }
-
-    let mut seen: BTreeSet<StateId> = BTreeSet::new();
-    let mut result = Vec::new();
-    for &start in starts {
-        if seen.contains(&start) {
+    let mut seen = BTreeSet::new();
+    let mut finish = Vec::with_capacity(states.len());
+    for &start in states {
+        if !seen.insert(start) {
             continue;
         }
-        let forward = bfs_reachable(&[start], edges);
-        let backward = bfs_reachable(&[start], &reverse);
-        let component: BTreeSet<StateId> = forward
-            .keys()
-            .copied()
-            .filter(|s| backward.contains_key(s))
-            .collect();
-        seen.extend(&component);
-
-        let internal: Vec<Transition> = component
-            .iter()
-            .flat_map(|s| edges.get(s).into_iter().flatten())
-            .filter(|e| component.contains(&e.to))
-            .cloned()
-            .collect();
-        if internal.is_empty() {
-            continue;
-        }
-
-        let mut witnesses = Vec::with_capacity(premises.len().max(1));
-        let mut all_matched = true;
-        for premise in premises {
-            if let Some(edge) = internal
-                .iter()
-                .find(|e| premise.matches_edge(e, full_edges, terminal_states))
-            {
-                witnesses.push(edge.clone());
+        let mut stack = vec![(start, edges[&start].iter())];
+        while let Some((s, remaining)) = stack.last_mut() {
+            if let Some(edge) = remaining.next() {
+                if reverse.contains_key(&edge.to) && seen.insert(edge.to) {
+                    stack.push((edge.to, edges[&edge.to].iter()));
+                }
             } else {
-                all_matched = false;
-                break;
+                finish.push(*s);
+                stack.pop();
             }
         }
-        if all_matched {
-            if witnesses.is_empty() {
-                witnesses.push(internal[0].clone());
+    }
+    let mut result = Vec::new();
+    for s in finish.into_iter().rev() {
+        if !seen.remove(&s) {
+            continue;
+        }
+        let mut component = vec![s];
+        let mut i = 0;
+        while i < component.len() {
+            for &prev in &reverse[&component[i]] {
+                if seen.remove(&prev) {
+                    component.push(prev);
+                }
             }
-            let back_set: BTreeSet<StateId> = backward.keys().copied().collect();
-            result.push((start, back_set, witnesses));
+            i += 1;
+        }
+        result.push(component);
+    }
+    result
+}
+
+pub(crate) fn fair_cyclic_components(
+    starts: &[StateId],
+    edges: &Graph,
+    full_edges: &Graph,
+    premises: &[&FairnessPremise],
+    terminal_states: &BTreeSet<StateId>,
+) -> Vec<(StateId, Vec<Transition>)> {
+    let mut result = Vec::new();
+    for component in components(starts, edges) {
+        let start = component[0];
+        if component.len() == 1 && !edges[&start].iter().any(|e| e.to == start) {
+            continue;
+        }
+        let members: BTreeSet<_> = component.into_iter().collect();
+        let internal = || {
+            members
+                .iter()
+                .flat_map(|s| &edges[s])
+                .filter(|e| members.contains(&e.to))
+        };
+        let mut witnesses = Vec::new();
+        for premise in premises {
+            // A weakly fair cycle either takes a service edge, or visits
+            // a state where this service isn't enabled in the full graph.
+            let disabled = members.iter().find(|s| {
+                !full_edges[s]
+                    .iter()
+                    .any(|e| premise.fair_events.contains(&e.event))
+            });
+            let witness = internal().find(|e| {
+                disabled == Some(&e.from)
+                    || premise.fair_events.contains(&e.event)
+                    || (e.from == e.to && terminal_states.contains(&e.from))
+            });
+            let Some(edge) = witness else {
+                break;
+            };
+            witnesses.push(edge.clone());
+        }
+        if witnesses.len() == premises.len() {
+            if witnesses.is_empty() {
+                witnesses.push(internal().next().unwrap().clone());
+            }
+            result.push((start, witnesses));
         }
     }
     result
+}
+
+/// Connect service witnesses within their strongly connected component.
+pub(crate) fn fair_cycle(
+    graph: &Graph,
+    start: StateId,
+    witnesses: &[Transition],
+) -> Vec<Transition> {
+    let mut cycle = Vec::new();
+    let mut current = start;
+    for w in witnesses {
+        if current != w.from {
+            cycle.extend(reconstruct_path(&bfs_reachable(&[current], graph), w.from));
+        }
+        cycle.push(w.clone());
+        current = w.to;
+    }
+    if current != start {
+        cycle.extend(reconstruct_path(&bfs_reachable(&[current], graph), start));
+    }
+    cycle
 }
 
 /// Concrete fair Büchi lasso counterexample `(prefix, trigger, suffix, cycle)`.
@@ -430,20 +493,32 @@ where
         .filter(|p| !omit_set.contains(p.name.as_str()))
         .collect();
     let active_names: Vec<String> = active_premises.iter().map(|p| p.name.clone()).collect();
-    let active_statements: Vec<String> =
-        active_premises.iter().map(|p| p.statement.clone()).collect();
+    let active_statements: Vec<String> = active_premises
+        .iter()
+        .map(|p| p.statement.clone())
+        .collect();
 
     // Check fairness viability: every reachable state must be able to reach some fair cycle.
     let all_states: Vec<StateId> = reachable.keys().copied().collect();
+    let mut predecessors = BTreeMap::<_, Vec<_>>::new();
+    for edge in edges.values().flatten() {
+        predecessors.entry(edge.to).or_default().push(edge.from);
+    }
     let mut viable = BTreeSet::new();
-    for (_, backward, _) in fair_cyclic_components(
+    let mut todo = Vec::new();
+    for (start, _) in fair_cyclic_components(
         &all_states,
         &edges,
         &edges,
         &active_premises,
         &model.terminal_states,
     ) {
-        viable.extend(backward);
+        todo.push(start);
+    }
+    while let Some(s) = todo.pop() {
+        if viable.insert(s) {
+            todo.extend(predecessors.get(&s).into_iter().flatten().copied());
+        }
     }
     if viable.len() != reachable.len() {
         let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
@@ -481,10 +556,7 @@ where
     let mut outside: BTreeMap<StateId, Vec<Transition>> = BTreeMap::new();
     for (&s, out) in &edges {
         if !target(s) {
-            outside.insert(
-                s,
-                out.iter().filter(|e| !target(e.to)).cloned().collect(),
-            );
+            outside.insert(s, out.iter().filter(|e| !target(e.to)).cloned().collect());
         }
     }
     let pending_starts: Vec<StateId> = triggers
@@ -495,7 +567,7 @@ where
     let pending = bfs_reachable(&pending_starts, &outside);
     let pending_states: Vec<StateId> = pending.keys().copied().collect();
 
-    if let Some((start, _, witnesses)) = fair_cyclic_components(
+    if let Some((start, witnesses)) = fair_cyclic_components(
         &pending_states,
         &outside,
         &edges,
@@ -505,17 +577,7 @@ where
     .into_iter()
     .next()
     {
-        let mut cycle = Vec::new();
-        let mut current = start;
-        for w in &witnesses {
-            let reach_from_cur = bfs_reachable(&[current], &outside);
-            cycle.extend(reconstruct_path(&reach_from_cur, w.from));
-            cycle.push(w.clone());
-            current = w.to;
-        }
-        let back_to_start = bfs_reachable(&[current], &outside);
-        cycle.extend(reconstruct_path(&back_to_start, start));
-
+        let cycle = fair_cycle(&outside, start, &witnesses);
         let suffix = reconstruct_path(&pending, start);
         let origin = suffix.first().map(|e| e.from).unwrap_or(start);
         let prefix = reconstruct_path(&reachable, origin);
@@ -543,7 +605,14 @@ where
     }
 
     // Discharged under explicit fairness premises -> max `Conditional`, NEVER unconditional `Proved`.
-    let progress = build_progress_record(ProofStatus::Conditional, active_statements)?;
+    // Finite paths may force completion even without a fairness premise.
+    // The closed model itself remains a premise of any such result.
+    let statements = if active_statements.is_empty() {
+        vec!["All executions follow paths in the supplied total transition system".into()]
+    } else {
+        active_statements
+    };
+    let progress = build_progress_record(ProofStatus::Conditional, statements)?;
     Ok(FairLeadsToReport {
         status: ProofStatus::Conditional,
         progress,

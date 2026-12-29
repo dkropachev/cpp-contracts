@@ -61,7 +61,21 @@ const CONTRACTS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-fn contracts(root: &Path, profile: &str) -> Result<Vec<Value>> {
+const GATE_PROBE: &str = "#include <seastar/core/gate.hh>\n\
+    static_assert(!__is_constructible(seastar::gate, const seastar::gate&));\n\
+    static_assert(__is_constructible(seastar::gate, seastar::gate&&));\n";
+
+const COPY: contracts_exec::declaration::DeletedMember<'static> =
+    contracts_exec::declaration::DeletedMember {
+        kind: "CXXConstructorDecl",
+        name: "gate",
+        signature: "void (const gate &)",
+        line: 90,
+        column: 5,
+        offset: 2849,
+    };
+
+fn contracts(root: &Path, profile: &str) -> Result<(Vec<Value>, Value)> {
     let spec = &GATE_PILOT_SPEC;
     let text = read_regular_to_string(&strict_contained_path(root, spec.sidecar_relpath)?)?;
     let parsed = parse_sidecar_str(spec.sidecar_relpath, &text, Some(spec.header_relpath))?;
@@ -90,7 +104,28 @@ fn contracts(root: &Path, profile: &str) -> Result<Vec<Value>> {
             "contract_sha256":digest,"theorems":theorems}),
         );
     }
-    Ok(targets)
+    let copy = parsed
+        .target_blocks
+        .iter()
+        .find(|t| {
+            t.bind.id == "clang:ff45228c28c8b0df0ac7d2143e2dbe84ac6eb2b679cc970369a5695d3121ae11"
+                && t.bind.owner.file == spec.header_relpath
+                && t.bind.owner.line == COPY.line
+                && t.bind.owner.column == Some(COPY.column)
+                && t.bind.owner.offset == Some(COPY.offset)
+                && t.bind.canonical_signature == "void (const seastar::gate &)"
+                && t.status == contracts_schema::AnnotationStatus::Ready
+                && t.effective_profiles.iter().any(|p| p == profile)
+        })
+        .ok_or_else(|| fail("missing deleted gate copy constructor binding"))?;
+    let restriction = json!({
+        "target_id":copy.bind.id, "name":copy.qualified_name,
+        "contract_sha256":copy.block_sha256, "owner":copy.bind.owner,
+        "probe":GATE_PROBE, "explicitly_deleted":true,
+        "copy_constructible":false, "move_constructible":true,
+        "scope":"declaration-only", "executable_outcome":"unproved"
+    });
+    Ok((targets, restriction))
 }
 
 // Replay the language, target, macros and mode flags from the six Seastar
@@ -126,7 +161,7 @@ fn capture(
     let tmp = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
     let probe = tmp.path().join("gate.cc");
     let depfile = tmp.path().join("gate.d");
-    std::fs::write(&probe, "#include <seastar/core/gate.hh>\n").map_err(|e| fail(e.to_string()))?;
+    std::fs::write(&probe, GATE_PROBE).map_err(|e| fail(e.to_string()))?;
     let output = compiler_command(compiler)
         .args(args)
         .arg("-I")
@@ -211,6 +246,17 @@ from native.Nat use mod-eq_of_lt, add-mod_right
     Ok(project)
 }
 
+// The five lowered methods do not cover holder duplication. Only the suffix
+// after the last copy admits the simple finite multiset argument.
+fn drain_model() -> Result<Value> {
+    let spec = serde_json::from_str(include_str!("progress.json"))?;
+    let report = contracts_verify::protocol::check_protocol(&spec)?;
+    if !report.passed {
+        return Err(fail("conditional gate drain model failed"));
+    }
+    Ok(json!({"model":spec,"report":report}))
+}
+
 pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
     contracts_schema::reject_symlink_ancestors(root, None)?;
     let root = root.canonicalize().map_err(|e| fail(e.to_string()))?;
@@ -232,7 +278,7 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
         return Err(fail("gate profile configuration drift"));
     }
     let anchors = verify_pilot_source_anchors(root, SeastarPilotKind::Gate)?;
-    let targets = contracts(root, profile)?;
+    let (targets, copy) = contracts(root, profile)?;
     crate::library::verify_embedded_seastar_manifest()?;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256
@@ -252,7 +298,8 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
         "profile":profile, "config_sha256":sha256_file(&config_path)?,
         "verifier_pin_sha256":sha256_file(&strict_contained_path(root,&cfg.toolchain.lock_file)?)?,
         "anchors":anchors,"compiler":compiler,"flags":args,"dependencies_sha256":dependency_sha256,
-        "targets":targets,"programs":programs,
+        "targets":targets,"programs":programs,"conditional_drain":drain_model()?,
+        "deleted_copy":copy,
         "assumptions":[
             "Clang and the restricted gate AST translation preserve the selected source operations",
             "live, exclusively borrowed gate on its owner shard, with a 64-bit count and a valid optional tag",
@@ -290,7 +337,8 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
         "schema_version":1, "kind":"seastar-gate-methods","status":"conditional",
         "evidence":evidence,"evidence_sha256":binding,"antt_receipt":receipt,
         "progress":{"outcome":"unproved","discharged_by_safety":false,
-            "premises":["All outstanding registrations must eventually leave"]},
+            "premises":["Only finitely many new registrations, including holder copies, occur after close",
+                        "All outstanding registrations must eventually leave"]},
         "executable_outcome":"unproved","whole_project_complete":false
     }))
 }
@@ -298,6 +346,22 @@ pub fn verify_gate_methods(root: &Path, profile: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_requires_both_release_and_finite_duplication() {
+        use contracts_verify::protocol::check_protocol;
+        let evidence = drain_model().unwrap();
+        assert_eq!(evidence["report"]["scope"], "model-only");
+        for (pointer, change) in [
+            ("/claims/0/services", json!([])),
+            ("/claims/1/jobs/0/outcomes/0/children", json!({"holder":1})),
+        ] {
+            let mut spec = evidence["model"].clone();
+            *spec.pointer_mut(pointer).unwrap() = change;
+            let report = check_protocol(&serde_json::from_value(spec).unwrap()).unwrap();
+            assert!(!report.passed);
+        }
+    }
 
     #[test]
     fn profiles_have_distinct_header_configurations() {
@@ -327,6 +391,14 @@ mod tests {
             assert_eq!(report["executable_outcome"], "unproved");
             assert_eq!(report["progress"]["discharged_by_safety"], false);
             assert_eq!(report["evidence"]["targets"].as_array().unwrap().len(), 5);
+            assert_eq!(
+                report["evidence"]["deleted_copy"]["copy_constructible"],
+                false
+            );
+            assert_eq!(
+                report["evidence"]["deleted_copy"]["move_constructible"],
+                true
+            );
             let checked = &report["antt_receipt"]["dual_kernel"];
             assert_eq!(checked["axioms_none_count"], 13);
             assert_eq!(checked["terminal_passed"], true);
@@ -408,6 +480,11 @@ mod tests {
                 "{err}"
             );
         }
+        let copyable = body.replace("gate(const gate&) = delete;", "gate(const gate&);");
+        assert_ne!(copyable, body);
+        std::fs::write(&header, copyable).unwrap();
+        let err = capture(dest, &compiler, &args).unwrap_err();
+        assert!(err.to_string().contains("static assertion failed"), "{err}");
         let sidecar = dest.join(GATE_PILOT_SPEC.sidecar_relpath);
         let text = std::fs::read_to_string(&sidecar).unwrap();
         let weak = text.replace("self.get_count() < 18446744073709551615", "true");

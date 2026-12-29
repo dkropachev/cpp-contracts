@@ -3,7 +3,7 @@
 //! and measured telemetry.
 
 use chrono::Utc;
-use contracts_boundaries::{load_registry, match_target_boundaries};
+use contracts_boundaries::{load_registry, BoundaryMatcher};
 use contracts_schema::{
     canonical_json_sha256, is_normalized_relpath, read_regular_bytes, sha256_bytes,
     strict_contained_path, AnnotationStatus, ProgressRecord, ProofStatus,
@@ -423,6 +423,7 @@ where
     let (registry, reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let boundary_registry_sha256 = reg_summary.registry_sha256;
+    let matcher = BoundaryMatcher::new(&registry);
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
     let pinned_sources =
@@ -498,8 +499,7 @@ where
                 })?;
 
             // Match target against #219 boundary registry.
-            let matched = match_target_boundaries(
-                &registry,
+            let matched = matcher.match_target(
                 std::slice::from_ref(&closure.qualified_name),
                 std::slice::from_ref(&closure.source_relpath),
                 None,
@@ -1033,6 +1033,7 @@ where
     let (registry, reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let boundary_registry_sha256 = reg_summary.registry_sha256;
+    let matcher = BoundaryMatcher::new(&registry);
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
     let pinned_sources =
@@ -1126,8 +1127,7 @@ where
                     ))
                 })?;
 
-            let matched = match_target_boundaries(
-                &registry,
+            let matched = matcher.match_target(
                 std::slice::from_ref(&closure.qualified_name),
                 std::slice::from_ref(&closure.source_relpath),
                 None,
@@ -1691,6 +1691,7 @@ where
     let (registry, reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let boundary_registry_sha256 = reg_summary.registry_sha256;
+    let matcher = BoundaryMatcher::new(&registry);
 
     // Validate unique target IDs and pin every target's source file fail-closed.
     let mut seen_tids = BTreeSet::new();
@@ -1798,8 +1799,7 @@ where
             let spec_rel = spec_rel_by_tid[&target.id].clone();
             let spec_sha = spec_sha_by_tid[&target.id].clone();
 
-            let matched = match_target_boundaries(
-                &registry,
+            let matched = matcher.match_target(
                 &[target.qualified_name.clone(), target.id.clone()],
                 std::slice::from_ref(&target.source_file),
                 None,

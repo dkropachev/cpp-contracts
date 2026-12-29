@@ -155,7 +155,11 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         } else {
             match self.executor.execute(&project) {
                 Ok(receipt) => {
-                    receipt.verify_integrity()?;
+                    if matches!(target.obligation, ObligationSpec::SharedScalarUnit { .. }) {
+                        crate::shared_scalar::check_scalar_receipt(&receipt, &project)?;
+                    } else {
+                        receipt.verify_integrity()?;
+                    }
                     match receipt.verdict {
                         DualKernelVerdict::Passed => (ProofStatus::Proved, Some(receipt), None),
                         DualKernelVerdict::Rejected => (

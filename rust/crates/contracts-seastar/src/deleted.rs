@@ -1,9 +1,8 @@
 //! A compile-time API restriction has no executable body. Keep the inventory
 //! row and its full proof obligation separate from this pair of call probes.
 use crate::SeastarError;
-use contracts_exec::llvm_ir::extract::{
-    compiler_command, discover_compiler, probe_compiler_identity,
-};
+use contracts_exec::declaration::{check_restrictions, Rejection, Restriction};
+use contracts_exec::llvm_ir::extract::{discover_compiler, probe_compiler_identity};
 use contracts_schema::{
     read_regular_to_string, sha256_file, strict_contained_path, AnnotationStatus,
 };
@@ -67,36 +66,25 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("exception call probes require pinned Clang"));
     }
-    let work = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
-    let compile = |source: &str| {
-        std::fs::write(work.path().join("probe.cc"), source).map_err(|e| fail(e.to_string()))?;
-        compiler_command(&compiler)
-            .current_dir(work.path())
-            .args(&args)
-            .arg("-I")
-            .arg(root.join("include"))
-            .args([
-                "-fsyntax-only",
-                "-fno-caret-diagnostics",
-                "-fno-color-diagnostics",
-                "probe.cc",
-            ])
-            .output()
-            .map_err(|e| fail(e.to_string()))
-    };
     let positive = PROBE.replace("return_exception(", "return_exception_ptr(");
-    let accepted = compile(&positive)?;
-    if !accepted.status.success() {
+    let diagnostics = check_restrictions(
+        &compiler,
+        &args,
+        &root.join("include"),
+        &positive,
+        PROBE,
+        &[Rejection {
+            call: (3, 12),
+            header: &header,
+            declaration: (127, 11),
+            error: "call to deleted function 'return_exception'",
+            restriction: Restriction::Deleted,
+        }],
+    )?;
+    // This reviewed overload set also pins the other candidate's location.
+    if !expected_rejection(&diagnostics, &header) {
         return Err(fail(format!(
-            "return_exception_ptr failed in {profile}: {}",
-            String::from_utf8_lossy(&accepted.stderr)
-        )));
-    }
-    let rejected = compile(PROBE)?;
-    let diagnostics = String::from_utf8_lossy(&rejected.stderr);
-    if rejected.status.code() != Some(1) || !expected_rejection(&diagnostics, &header) {
-        return Err(fail(format!(
-            "unexpected deleted-call result in {profile}: {diagnostics}"
+            "unexpected deleted-call candidates in {profile}: {diagnostics}"
         )));
     }
     Ok(

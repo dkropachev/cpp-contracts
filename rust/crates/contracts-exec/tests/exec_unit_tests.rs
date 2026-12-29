@@ -1347,3 +1347,43 @@ lpad:
     assert_eq!(mnems, vec!["xorps", "movups", "movaps", "ret"]);
     assert!(dec.required_features.contains(&"sse2".to_string()));
 }
+
+#[test]
+fn generic_matrix_binds_stage_semantics_and_replay_context() {
+    let spec = build_canonical_matrix_fixture(MatrixRepoKind::Generic, true);
+    let evaluate = |s: &contracts_exec::matrix::ExecutableMatrixSpec| {
+        evaluate_executable_matrix(s, Some(s))
+            .unwrap()
+            .overall_verdict
+    };
+    assert_eq!(evaluate(&spec), MatrixVerdict::CompleteConditional);
+    for kind in [
+        "model-only",
+        "declaration-only",
+        "checked-source-sidecar",
+        "unknown",
+    ] {
+        let mut invalid = spec.clone();
+        invalid.cells[0].stages[2].evidence_kind = kind.into();
+        assert_eq!(evaluate(&invalid), MatrixVerdict::Violated);
+    }
+    let mut unknown = spec.clone();
+    unknown.boundaries.clear();
+    assert_eq!(evaluate(&unknown), MatrixVerdict::Violated);
+    let mut missing = spec.clone();
+    missing.boundaries[0].assumptions.clear();
+    assert_eq!(evaluate(&missing), MatrixVerdict::Violated);
+    let mut changes = vec![spec.clone(); 4];
+    changes[0].matrix_id.push_str("-another");
+    changes[1].cells[0].stages[0]
+        .progress
+        .premises
+        .push("extra premise".into());
+    changes[2].cells[0].present_symbols_count += 1;
+    changes[3].cells[0].cell_id.push_str("-other");
+    for changed in changes {
+        let report = evaluate_executable_matrix(&spec, Some(&changed)).unwrap();
+        assert!(!report.clean_equals_incremental);
+        assert_eq!(report.overall_verdict, MatrixVerdict::Violated);
+    }
+}

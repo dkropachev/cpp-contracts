@@ -1654,3 +1654,68 @@ fn review1_finding7_exec_container_delegation_forwards_all_flags_and_fails_close
         panic!("expected Exec");
     }
 }
+
+#[test]
+fn protocol_cli_distinguishes_counterexamples_and_invalid_models() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let path = dir.path().join("model.json");
+    let mut spec: Value =
+        serde_json::from_str(include_str!("../../../../examples/protocol/request.json")).unwrap();
+    let invoke = |spec: &Value| {
+        fs::write(&path, spec.to_string()).unwrap();
+        run_args(&["contracts", "--root", root, "protocol", "model.json"])
+    };
+    let (code, out, _) = invoke(&spec);
+    assert_eq!(code, ExitCode::Pass);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["scope"],
+        "model-only"
+    );
+    spec["claims"][0]["deadline"] = json!(4);
+    assert_eq!(invoke(&spec).0, ExitCode::GateFailed);
+    spec["claims"][0]["bogus"] = json!(true);
+    assert_eq!(invoke(&spec).0, ExitCode::ToolOrIntegrityError);
+    assert_eq!(
+        run_args(&["contracts", "--root", root, "protocol", "../model.json"]).0,
+        ExitCode::ToolOrIntegrityError
+    );
+}
+
+#[test]
+fn check_includes_explicit_protocol_findings_without_promoting_source() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_str().unwrap();
+    fs::create_dir(dir.path().join("include")).unwrap();
+    let path = dir.path().join("callback.json");
+    let mut spec: Value =
+        serde_json::from_str(include_str!("../../../../examples/protocol/callback.json")).unwrap();
+    let run = |format: &str| {
+        run_args(&[
+            "contracts",
+            "--root",
+            root,
+            "check",
+            "--protocol",
+            "callback.json",
+            "--format",
+            format,
+        ])
+    };
+    fs::write(&path, spec.to_string()).unwrap();
+    let (code, out, err) = run("json");
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["protocols"]["callback.json"]["scope"], "model-only");
+    assert_eq!(report["proof_status"], "unproved");
+    spec["claims"][0]["deadline"] = json!(1);
+    fs::write(&path, spec.to_string()).unwrap();
+    for format in ["json", "human", "markdown", "sarif"] {
+        let (code, out, err) = run(format);
+        assert_eq!(code, ExitCode::GateFailed, "{err}");
+        assert!(
+            out.contains("protocol/claim") && out.contains("invoke"),
+            "{out}"
+        );
+    }
+}

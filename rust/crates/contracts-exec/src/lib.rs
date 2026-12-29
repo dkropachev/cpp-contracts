@@ -14,6 +14,7 @@
 //!      C++ and Rust profiles with clean-vs-incremental equivalence and `ExecutableMatrix.antt` replay.
 
 pub mod concurrency_lowering;
+pub mod declaration;
 pub mod error;
 pub mod library;
 pub mod llvm_ir;

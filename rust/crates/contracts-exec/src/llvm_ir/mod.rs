@@ -4,6 +4,7 @@
 pub mod datalayout;
 pub mod extract;
 pub mod parser;
+pub mod scalar;
 pub mod symbolic;
 
 pub use datalayout::{

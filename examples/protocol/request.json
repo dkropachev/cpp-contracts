@@ -1,0 +1,22 @@
+{
+  "name": "timeout followed by reconciliation",
+  "states": ["sent", "committed", "timeout after commit", "timeout without commit", "confirmed", "rejected", "restart"],
+  "initial": 0,
+  "terminal": [4,5],
+  "transitions": [
+    {"from": 0, "event": "commit", "to": 1, "cost": 2},
+    {"from": 0, "event": "timeout", "to": 3, "cost": 5},
+    {"from": 1, "event": "timeout", "to": 2, "cost": 3},
+    {"from": 2, "event": "lookup-ok", "to": 4, "cost": 3},
+    {"from": 2, "event": "crash", "to": 6, "cost": 1},
+    {"from": 6, "event": "lookup-ok", "to": 4, "cost": 4},
+    {"from": 3, "event": "lookup-absent", "to": 5, "cost": 3}
+  ],
+  "claims": [
+    {"kind": "response", "name": "local", "trigger": [0], "target": [2,3], "deadline": 5},
+    {"kind": "response", "name": "reconcile", "trigger": [0], "target": [4,5], "deadline": 10},
+    {"kind": "response", "name": "recover", "trigger": [6], "target": [4], "forbidden": [5], "deadline": 4},
+    {"kind": "knowledge", "name": "commit confirmed", "report": [4], "truth": [1,2,4,6], "hidden": ["commit"]},
+    {"kind": "fault", "name": "interruption after commit timeout", "event": "crash", "at": [2], "recovery": "recover"}
+  ]
+}

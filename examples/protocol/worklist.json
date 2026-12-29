@@ -1,0 +1,25 @@
+{
+  "name": "shutdown with bounded fan-out",
+  "states": ["running", "cancelled", "needs cleanup", "disposing", "released"],
+  "initial": 0,
+  "terminal": [1,4],
+  "transitions": [
+    {"from": 0, "event": "cancel", "to": 1},
+    {"from": 0, "event": "finish", "to": 2},
+    {"from": 2, "event": "dispatch", "to": 3},
+    {"from": 3, "event": "release", "to": 4}
+  ],
+  "claims": [
+    {"kind": "response", "name": "run", "trigger": [0], "target": [1,2]},
+    {"kind": "response", "name": "dispose", "trigger": [3], "target": [4]},
+    {"kind": "drain", "name": "shutdown", "jobs": [
+      {"name": "worker", "response": "run", "outcomes": [
+        {"state": 1, "children": {}},
+        {"state": 2, "children": {"cleanup": 2}}
+      ]},
+      {"name": "cleanup", "response": "dispose", "outcomes": [
+        {"state": 4, "children": {}}
+      ]}
+    ]}
+  ]
+}

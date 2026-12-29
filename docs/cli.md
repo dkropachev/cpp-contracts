@@ -24,6 +24,21 @@ All contract inventory, sidecar authoring, boundary auditing, dual-kernel AnTT v
 
 ---
 
+The coverage gate reads profiles from the project configuration. A missing
+profile list is an error for every project.
+
+## Protocol checks
+
+Run `contracts protocol examples/protocol/request.json` to check a finite model
+on the host. The [protocol guide](verification/protocol.md) explains progress,
+resource draining, fault coverage, deadlines and observation checks. This
+command emits a JSON model report on stdout. To run models alongside normal
+checks, use `contracts check --protocol <path>` once per model in the same
+invocation. To compare compiled C++ or Rust transitions with a model, use
+`contracts protocol examples/protocol/drain-build.json --build` or
+`contracts check --protocol-build examples/protocol/drain-build.json`.
+These options invoke local compilers on the manifest's source files.
+
 ## Exit Codes
 
 Every `contracts`, `cargo contracts`, and `xtask` command adheres strictly to these exit codes:

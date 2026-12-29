@@ -945,12 +945,13 @@ pub fn run<W1: Write, W2: Write>(
                 }
                 None => {
                     let rk = match repo.as_str() {
+                        "generic" => MatrixRepoKind::Generic,
                         "seastar" => MatrixRepoKind::Seastar,
                         "rust-driver" | "rust" => MatrixRepoKind::RustDriver,
                         other => {
                             let _ = writeln!(
                                 err,
-                                "contracts exec matrix: unknown --repo `{other}` (expected `seastar` or `rust-driver`)"
+                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `seastar` or `rust-driver`)"
                             );
                             return ExitCode::ToolOrIntegrityError;
                         }

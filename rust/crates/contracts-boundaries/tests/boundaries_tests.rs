@@ -463,3 +463,29 @@ fn seastar_toml_rejects_unknown_weakening_field_and_json_extension() {
     fs::write(&json_path, "{}").unwrap();
     assert!(load_registry(&json_path, tmp.path(), false).is_err());
 }
+
+#[test]
+fn prepared_registry_reuses_patterns_and_preserves_case_and_source_rules() {
+    let dir = TempDir::new().unwrap();
+    let registry = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let matcher = contracts_boundaries::BoundaryMatcher::new(&registry);
+    for (name, expected) in [
+        ("::DEMO :: TLS<int> :: send", true),
+        ("demo::ssl_handshake", true),
+        ("demo::SSL_handshake", false),
+        ("ffi/OPENSSL-tls", true),
+        ("demo::other", false),
+    ] {
+        let hits = matcher.match_target(&[name.into()], &[], None, dir.path());
+        assert_eq!(!hits.is_empty(), expected, "{name}");
+    }
+    let files = ["src/tls.cc".into()];
+    assert_eq!(matcher.match_target(&[], &files, None, dir.path()).len(), 1);
+    let all = matcher.match_target(
+        &["demo::tls::send".into()],
+        &files,
+        Some("ffi/openssl-tls"),
+        dir.path(),
+    );
+    assert_eq!(all.len(), 1);
+}

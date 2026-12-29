@@ -16,6 +16,7 @@ pub use diff::{diff_registries, DiffReport};
 pub use error::{BoundaryError, PolicyViolation};
 pub use matcher::{
     fnmatchcase, match_target_boundaries, normalize_target_source_path, strip_template_args,
+    BoundaryMatcher,
 };
 pub use model::{
     BoundaryEntry, BoundaryRegistry, CategoryDef, ProgressPolicy, RegistryScope,
