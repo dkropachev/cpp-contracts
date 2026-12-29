@@ -26,7 +26,7 @@ pub(super) fn compare(code: &[u8], offset: i32) -> Option<(u8, u8)> {
     Some((register(high, *mode, disp, offset)?, *value))
 }
 
-fn jump(code: &[u8]) -> Option<(bool, i32)> {
+pub(super) fn jump(code: &[u8]) -> Option<(bool, i32)> {
     match code {
         [op @ (0x74 | 0x75), delta] => Some((*op == 0x74, *delta as i8 as i32)),
         [0x0f, op @ (0x84 | 0x85), a, b, c, d] => {
@@ -295,6 +295,7 @@ mod tests {
             column: 8,
             fallthrough_call: None,
             string_choice: None,
+            and_pointer_or: None,
         };
         let rule = Call {
             symbol: "act".into(),

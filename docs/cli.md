@@ -713,6 +713,49 @@ mapped data and code. Both kernels check the result address for each
 field value in each caller. The claim ends at the conditional move.
 It leaves subsequent uses of the pointer and whole-function behavior open.
 
+#### Checking a compound condition
+
+Use `and_pointer_or` for a condition of the form
+`if (active() && (p || alt))`. Here the getter reads `flag` and the second
+Boolean field `alt` belongs to the same object. The following example
+checks a member function `demo::view::run(void*)` on x86-64.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "translation_unit": "include/view.cc",
+  "field": "flag",
+  "inline_site": {
+    "line": 12,
+    "column": 7,
+    "callers": ["_ZN4demo4view3runEPv"],
+    "and_pointer_or": {
+      "or_field": "alt",
+      "and_column": 16,
+      "pointer_column": 20,
+      "or_column": 22,
+      "when_true": [13, 5],
+      "when_false": [15, 7]
+    }
+  }
+}
+```
+
+Give one-based columns for the getter, `&&`, the pointer expression and
+`||` on the same line. Each exit specifies a line and column in the
+caller. Both false paths must reach the specified false location. The
+true paths must converge at one instruction. A single register address
+calculation without a source line may precede the true location.
+
+The checker binds the two fields to Clang declarations and offsets,
+checks the optimized LLVM branches and verifies the comparisons, pointer
+test and three forward jumps in the object and executable. Both kernels
+check the field addresses and all eight decisions for canonical Boolean
+inputs. The `inline-pointer-guard` result assumes a live receiver, stable
+fields, unchanged code and a register that represents the source pointer
+at the first comparison. It leaves the origin of that pointer and the
+behavior of successor blocks open. It contributes no whole-symbol proof.
+
 #### Checking a Boolean return or a method defined in a header
 
 For a pure method defined inside a class, select a single Boolean literal

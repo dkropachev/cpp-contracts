@@ -1142,3 +1142,105 @@ int main() { return 0; }
         run(ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn inline_guard_checks_two_fields_pointer_test_and_both_exits() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct view {
+  int pad;
+  bool flag;
+  bool alt;
+  bool active() const noexcept { return flag; }
+  __attribute__((noinline)) void run(void* p);
+};
+int count;
+void view::run(void* p) {
+  if (active() && (p || alt)) {
+    ++count;
+  }
+  alt = true;
+}
+}
+int main() { return 0; }
+"#;
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("active()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":7,"column":8,"offset":offset},
+        "ownership":"definition","canonical_signature":"bool () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::view::active() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.flag\n//@ throws false\n//@ modifies nothing\nbool contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let src = root.join("include/view.cc.contracts.hpp");
+    fs::write(&src, &sidecar).unwrap();
+    let rule = json!({"target_id":id,"field":"flag","translation_unit":"include/view.cc",
+        "inline_site":{"line":12,"column":7,"callers":["_ZN4demo4view3runEPv"],
+            "and_pointer_or":{"or_field":"alt","and_column":16,"pointer_column":20,"or_column":22,
+            "when_true":[13,5],"when_false":[15,7]}}});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    assert_eq!(proof["kind"], "inline-pointer-guard");
+    assert_eq!(proof["site_outcome"], "conditional");
+    assert_eq!(proof["symbol_outcome"], "unproved");
+    assert_eq!(proof["whole_project_complete"], false);
+    let mut names = vec![
+        "inline_bridge.load7".to_string(),
+        "inline_bridge.other_7_5".to_string(),
+    ];
+    for n in 0..8 {
+        names.push(format!(
+            "inline_bridge.guard_{}_{}_{}",
+            n >> 2,
+            (n >> 1) & 1,
+            n & 1
+        ));
+    }
+    assert_eq!(
+        proof["bridge"]["dual_kernel"]["shown_theorems"],
+        json!(names)
+    );
+    assert!(contracts_verify::projection::check_record(&json!({"source":proof})).is_err());
+    let loc = &proof["binding"]["backend"]["linked_image"]["locations"][0];
+    let g = &loc["guard"];
+    assert_eq!(g["pointer_register"], 6);
+    assert_eq!(g["other_offset"], 5);
+    assert_eq!(g["when_false_left"], g["when_false_right"]);
+    assert_ne!(g["when_true"], g["when_false_right"]);
+    assert_eq!(g["true_anchor"], g["when_true"]);
+    for (key, bad) in [
+        ("or_field", json!("flag")),
+        ("or_field", json!("pad")),
+        ("and_column", json!(17)),
+        ("pointer_column", json!(21)),
+        ("or_column", json!(23)),
+        ("when_true", json!([13, 6])),
+        ("when_false", json!([15, 8])),
+    ] {
+        let mut altered = rule.clone();
+        altered["inline_site"]["and_pointer_or"][key] = bad;
+        fs::write(&spec, altered.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&spec, rule.to_string()).unwrap();
+    let image = root.join("app");
+    let data = fs::read(&image).unwrap();
+    let off = loc["file_offset"].as_u64().unwrap() as usize;
+    assert_eq!(g["code"], "807f0401750b4885f6750b807f05007505");
+    for i in 0..17 {
+        let mut changed = data.clone();
+        changed[off + i] ^= 1;
+        fs::write(&image, changed).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+}

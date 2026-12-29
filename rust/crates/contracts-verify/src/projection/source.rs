@@ -777,3 +777,13 @@ pub(super) fn inline_read<'a>(
         column,
     })
 }
+
+pub(super) fn guard_field(name: &str, t: &TargetBlock, path: &Path, roots: &[Value]) -> Option<()> {
+    let d = resolve(t, path, roots)?;
+    let field = unique(
+        children(d.record)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == name),
+    )?;
+    (ty(field)? == "bool" && field["mutable"] != true && field["isBitfield"] != true).then_some(())
+}
