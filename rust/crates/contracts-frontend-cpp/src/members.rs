@@ -1662,17 +1662,32 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 }
                 return Some(Member::Getter(Read::RefField(member_path(expression)?)));
             }
-            if templated
-                && value_type(result_ty)
-                && !scalar(result_ty)
-                && strip_noop(expression)["kind"] == "MemberExpr"
-            {
-                let expr_ty = ty(strip_noop(expression))?;
-                if ast_result_ty.is_some_and(|art| same_pointer_return(expr_ty, art))
-                    && has_this(expression)
-                    && receiver_matches_mode(expression, record, true)
-                {
-                    return Some(Member::Getter(Read::Field(member_path(expression)?)));
+            if templated && value_type(result_ty) && !scalar(result_ty) {
+                let mut expr = strip_noop(expression);
+                if expr["kind"] == "ImplicitCastExpr" && expr["castKind"] == "NoOp" {
+                    if let (Some(inner), Some(outer_ty)) = (one(expr), ty(expr)) {
+                        if ty(inner).is_some_and(|it| same_pointer_return(it, outer_ty)) {
+                            expr = strip_noop(inner);
+                        }
+                    }
+                }
+                let ptr_field = if expr["kind"] == "MemberExpr" {
+                    ty(expr)
+                        .filter(|t| ast_result_ty.is_some_and(|art| same_pointer_return(t, art)))
+                        .and_then(|_| member_path(expr))
+                } else {
+                    load_with(expr, |t| value_type(t) && !scalar(t))
+                        .filter(|_| {
+                            ty(expr).is_some_and(|t| {
+                                ast_result_ty.is_some_and(|art| same_pointer_return(t, art))
+                            })
+                        })
+                        .and_then(member_path)
+                };
+                if let Some(field) = ptr_field {
+                    if has_this(expression) && receiver_matches_mode(expression, record, true) {
+                        return Some(Member::Getter(Read::Field(field)));
+                    }
                 }
             }
             if templated && result_ty == "bool" {

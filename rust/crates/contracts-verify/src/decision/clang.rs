@@ -24,6 +24,7 @@ struct Context<'a> {
     receiver: &'a str,
     field_id: &'a str,
     field_type: &'a str,
+    signed_octet: bool,
     constants: BTreeMap<&'a str, u8>,
 }
 
@@ -49,8 +50,10 @@ impl Context<'_> {
             "ImplicitCastExpr" => {
                 let v = one(n)?;
                 match (n["castKind"].as_str()?, ty(n)?) {
-                    ("IntegralCast", "int") => lower(v),
-                    ("IntegralToBoolean", "bool") => Expr::binary(Ne, lower(v)?, Expr::Value(0)),
+                    ("IntegralCast", "int") if !self.signed_octet => lower(v),
+                    ("IntegralToBoolean", "bool") if !self.signed_octet => {
+                        Expr::binary(Ne, lower(v)?, Expr::Value(0))
+                    }
                     ("LValueToRValue", t)
                         if t == self.field_type
                             && v["kind"] == "MemberExpr"
@@ -76,13 +79,13 @@ impl Context<'_> {
                 let op = match n["opcode"].as_str()? {
                     "==" => Eq,
                     "!=" => Ne,
-                    "<" => Lt,
-                    "<=" => Le,
-                    ">" => Gt,
-                    ">=" => Ge,
+                    "<" if !self.signed_octet => Lt,
+                    "<=" if !self.signed_octet => Le,
+                    ">" if !self.signed_octet => Gt,
+                    ">=" if !self.signed_octet => Ge,
                     "&&" => And,
                     "||" => Or,
-                    "&" if ty(n)? == "int" => BitAnd,
+                    "&" if !self.signed_octet && ty(n)? == "int" => BitAnd,
                     _ => return None,
                 };
                 Expr::binary(op, lower(a)?, lower(b)?)
@@ -96,13 +99,18 @@ fn collect_enums<'a>(
     nodes: &'a [Value],
     prefixes: &[String],
     constants: &mut BTreeMap<&'a str, u8>,
-    octet_enums: &mut BTreeMap<String, Option<()>>,
+    octet_enums: &mut BTreeMap<String, Option<bool>>,
 ) {
     for d in nodes.iter().filter(|d| d["kind"] == "EnumDecl") {
         let fixed_ty = d["fixedUnderlyingType"]["desugaredQualType"]
             .as_str()
             .or_else(|| d["fixedUnderlyingType"]["qualType"].as_str());
-        if fixed_ty == Some("unsigned char") {
+        let signed_octet = match fixed_ty {
+            Some("unsigned char") => Some(false),
+            Some("char") => Some(true),
+            _ => None,
+        };
+        if let Some(is_signed) = signed_octet {
             if let Some(name) = d["name"].as_str().filter(|s| !s.is_empty()) {
                 for key in std::iter::once(name.to_owned())
                     .chain(prefixes.iter().map(|p| format!("{p}::{name}")))
@@ -110,10 +118,15 @@ fn collect_enums<'a>(
                     octet_enums
                         .entry(key)
                         .and_modify(|slot| *slot = None)
-                        .or_insert(Some(()));
+                        .or_insert(Some(is_signed));
                 }
             }
         }
+        let max_val = if signed_octet == Some(true) {
+            i8::MAX as u8
+        } else {
+            u8::MAX
+        };
         let mut next: Option<u8> = Some(0);
         for enumerator in children(d)
             .iter()
@@ -135,12 +148,13 @@ fn collect_enums<'a>(
                         .and_then(literal)
                 }
                 _ => None,
-            };
+            }
+            .filter(|v| *v <= max_val);
             if let Some(v) = value {
                 if let Some(id) = enumerator["id"].as_str() {
                     constants.insert(id, v);
                 }
-                next = v.checked_add(1);
+                next = v.checked_add(1).filter(|n| *n <= max_val);
             } else {
                 next = None;
             }
@@ -179,15 +193,17 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
     }
     let field_ty = ty(field)?;
     let unqualified_field_ty = field_ty.trim_start_matches("const ");
-    let valid_field_ty = field_ty == "unsigned char"
-        || (!field_ty.contains("volatile")
-            && octet_enums
-                .get(unqualified_field_ty)
-                .is_some_and(Option::is_some));
-    if !valid_field_ty {
+    let signed_octet = if field_ty == "unsigned char" {
+        false
+    } else if !field_ty.contains("volatile") {
+        (*octet_enums.get(unqualified_field_ty)?)?
+    } else {
         return None;
-    }
+    };
     let bits = if field["isBitfield"] == true {
+        if signed_octet {
+            return None;
+        }
         let size = one(field)?;
         if size["kind"] != "ConstantExpr" {
             return None;
@@ -203,6 +219,7 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
         receiver,
         field_id: field["id"].as_str()?,
         field_type: unqualified_field_ty,
+        signed_octet,
         constants,
     };
     let loc = &t.bind.owner;
@@ -389,6 +406,20 @@ bool c1(const void* self) noexcept;
         // Enumerator value overflowing u8 (valid = 255 -> closed = 256) is rejected.
         let overflow = serde_json::to_string(&make_ast("unsigned char", Some(255), "state")).unwrap();
         assert!(check(rule.clone(), target, header, &overflow).is_err());
+
+        // Signed char scoped enum (`enum class ctclass : char`) passes equality checks
+        // when enumerator values fit in 0..=127, and rejects values > 127 or ordering ops.
+        let char_ast = serde_json::to_string(&make_ast("char", None, "state")).unwrap();
+        let char_checked = check(rule.clone(), target, header, &char_ast).unwrap();
+        assert_eq!(char_checked.cases, 256);
+        assert!(char_checked.counterexamples.is_empty());
+
+        let char_overflow = serde_json::to_string(&make_ast("char", Some(127), "state")).unwrap();
+        assert!(check(rule.clone(), target, header, &char_overflow).is_err());
+
+        let mut char_lt = make_ast("char", None, "state");
+        char_lt["inner"][0]["inner"][2]["inner"][0]["inner"][0]["inner"][0]["opcode"] = json!("<");
+        assert!(check(rule.clone(), target, header, &serde_json::to_string(&char_lt).unwrap()).is_err());
 
         // Unrelated namespace enum with matching short name is rejected.
         let foreign = serde_json::to_string(&make_ast("unsigned char", None, "other::state")).unwrap();
