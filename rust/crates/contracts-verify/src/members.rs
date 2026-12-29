@@ -1,13 +1,13 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
-use contracts_frontend_cpp::members::{scalar, Initial, Member, Predicate, Read};
+use contracts_frontend_cpp::members::{scalar, value_type, Initial, Member, Predicate, Read};
 use contracts_sidecar::TargetBlock;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Equation {
-    clause: String,
+    pub clause: String,
     code: String,
     result: String,
     fields: Vec<String>,
@@ -17,15 +17,27 @@ fn ident(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn uint_lit(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u128>().is_ok()
+}
+
 fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>> {
     let mut expected = std::collections::BTreeMap::new();
     for item in clause.split(" && ") {
         let (field, value) = item.strip_prefix("self.")?.split_once(" == ")?;
-        if !ident(field) || !ident(value) || expected.insert(field, value).is_some() {
+        if !ident(field)
+            || !(ident(value) || uint_lit(value))
+            || expected.insert(field, value).is_some()
+        {
             return None;
         }
     }
     Some(expected)
+}
+
+fn split_signature(sig: &str) -> Option<(&str, &str)> {
+    let idx = sig.find('(')?;
+    Some((sig[..idx].trim_end(), &sig[idx + 1..]))
 }
 
 pub fn candidate(t: &TargetBlock) -> bool {
@@ -37,37 +49,91 @@ pub fn candidate(t: &TargetBlock) -> bool {
             return c.text == "resources_released(self)";
         }
         if constructor {
-            // Non-scalar parameter initialization is outside this lowering.
             let args = t
                 .bind
                 .canonical_signature
                 .strip_prefix("void (")
                 .and_then(|s| s.split_once(')'));
-            return args.is_some_and(|(list, _)| list.is_empty() || list.split(", ").all(scalar))
-                && initial_values(&c.text).is_some();
+            return args.is_some_and(|(list, _)| {
+                list.is_empty() || list.split(", ").all(value_type)
+            }) && initial_values(&c.text).is_some();
         }
-        if !t
+        // Simple void setters: `void (value_type...)` ensuring `self.f == val`.
+        if let Some((list, _)) = t
             .bind
             .canonical_signature
-            .split_once(" ()")
-            .is_some_and(|(r, _)| scalar(r))
+            .strip_prefix("void (")
+            .and_then(|s| s.split_once(')'))
         {
-            return false;
+            if (list.is_empty() || list.split(", ").all(value_type))
+                && initial_values(&c.text).is_some()
+            {
+                return true;
+            }
         }
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
-        if rhs.contains("&&") || rhs.contains("||") {
-            return rhs
+        // Member or free scalar-field equality operators (`operator==` / `operator!=`).
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if ret == "bool" {
+                if let Some((param_ty, _)) = rest.split_once(')') {
+                    if !param_ty.is_empty() {
+                        let inner = rhs
+                            .strip_prefix('(')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .unwrap_or(rhs);
+                        let is_field_cmp = inner.split(" && ").all(|conj| {
+                            let words: Vec<_> = conj.split_whitespace().collect();
+                            matches!(words.as_slice(), [l, "==" | "!=", r]
+                                if l.split_once('.').is_some_and(|(a, b)| ident(a) && ident(b))
+                                && r.split_once('.').is_some_and(|(a, b)| ident(a) && ident(b)))
+                        });
+                        if is_field_cmp {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // 1-parameter scalar identity functions (e.g. `ntoh(unsigned char)`).
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if let Some((param_ty, _)) = rest.split_once(')') {
+                if !param_ty.is_empty()
+                    && !param_ty.contains(',')
+                    && scalar(ret)
+                    && param_ty == ret
+                    && ident(rhs)
+                {
+                    return true;
+                }
+            }
+        }
+        if !split_signature(&t.bind.canonical_signature)
+            .is_some_and(|(r, rest)| rest.starts_with(')') && value_type(r))
+        {
+            return false;
+        }
+        if matches!(rhs, "true" | "false") || uint_lit(rhs) {
+            return true;
+        }
+        let inner = rhs
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(rhs);
+        let field = |x: &str| x.strip_prefix("self.").is_some_and(ident);
+        if inner.contains("&&") || inner.contains("||") {
+            return inner
                 .split(['!', '(', ')', '&', '|', ' '])
                 .filter(|x| !x.is_empty())
-                .all(|x| x.strip_prefix("self.").is_some_and(ident));
+                .all(field);
         }
-        let words: Vec<_> = rhs.split_whitespace().collect();
-        let field = |x: &str| x.strip_prefix("self.").is_some_and(ident);
+        let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
             [x] => field(x.trim_start_matches('!')),
             [x, "+" | "-" | "*", y] => field(x) && field(y),
+            [x, "==" | "!=" | ">", "0"] => field(x),
+            [x, "%", m] => field(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
         }
     })
@@ -113,6 +179,47 @@ fn boolean(p: &Predicate, fields: &mut Vec<String>) -> (String, String, String) 
     }
 }
 
+fn write_sequence(
+    parameters: &[String],
+    writes: &std::collections::BTreeMap<String, Initial>,
+    clause: &str,
+) -> Option<(String, String, Vec<String>)> {
+    let mut expected = initial_values(clause)?;
+    let mut body = "skip".to_owned();
+    let mut result = "m".to_owned();
+    let mut names = Vec::new();
+    for (index, (key, value)) in writes.iter().enumerate() {
+        let slot = 4 * (index + 1);
+        names.push(key.clone());
+        let (name, expr, term) = match value {
+            Initial::Parameter(i) => (
+                parameters.get(*i)?.clone(),
+                format!("input {i}"),
+                format!("args {i}"),
+            ),
+            Initial::Zero => ("0".to_owned(), "literal 0".into(), "0".into()),
+            Initial::Bool(b) => (
+                if *b { "true" } else { "false" }.to_owned(),
+                format!("literal {}", u8::from(*b)),
+                u8::from(*b).to_string(),
+            ),
+            Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
+        };
+        if expected
+            .remove(key.as_str())
+            .is_some_and(|want| name != want)
+        {
+            return None;
+        }
+        body = format!("sequence ({body}) (write (literal {slot}) ({expr}))");
+        result = format!("put ({result}) {slot} ({term})");
+    }
+    if !expected.is_empty() {
+        return None;
+    }
+    Some((body, result, names))
+}
+
 pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
     let (code, result, fields) = match member {
         Member::Cleanup {
@@ -138,6 +245,118 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             let (expr, want, fields) = match read {
                 Read::Field(f) if clause == format!("result == self.{f}") => {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
+                }
+                Read::Constant { value, is_bool } => {
+                    let expected = if *is_bool {
+                        format!("result == {}", *value != 0)
+                    } else {
+                        format!("result == {value}")
+                    };
+                    if clause != expected {
+                        return None;
+                    }
+                    (format!("literal {value}"), value.to_string(), vec![])
+                }
+                Read::Parameter { name, index } if clause == format!("result == {name}") => (
+                    format!("input {index}"),
+                    format!("args {index}"),
+                    vec![],
+                ),
+                Read::CompareZero { field, op } => {
+                    let expected = match op.as_str() {
+                        "==" => format!("result == (self.{field} == 0)"),
+                        "!=" => format!("result == (self.{field} != 0)"),
+                        ">" => format!("result == (self.{field} > 0)"),
+                        _ => return None,
+                    };
+                    let alt_nonzero = op == ">" && clause == format!("result == (self.{field} != 0)");
+                    if clause != expected && !alt_nonzero {
+                        return None;
+                    }
+                    match op.as_str() {
+                        "==" => (
+                            "equal (cell (literal 4)) (literal 0)".into(),
+                            "bit (eqb (m 4) 0)".into(),
+                            vec![field.clone()],
+                        ),
+                        "!=" | ">" => (
+                            "nonzero (cell (literal 4))".into(),
+                            "bit (truth (m 4))".into(),
+                            vec![field.clone()],
+                        ),
+                        _ => return None,
+                    }
+                }
+                Read::MaskPowerOfTwo { field, modulus }
+                    if clause == format!("result == (self.{field} % {modulus})") =>
+                {
+                    (
+                        format!("convert {modulus} (cell (literal 4))"),
+                        format!("m 4 % {modulus}"),
+                        vec![field.clone()],
+                    )
+                }
+                Read::FieldCompareParam {
+                    field,
+                    param,
+                    param_field,
+                    negated,
+                } => {
+                    let op = if *negated { "!=" } else { "==" };
+                    if clause != format!("result == (self.{field} {op} {param}.{param_field})") {
+                        return None;
+                    }
+                    if *negated {
+                        (
+                            "negate (equal (cell (literal 4)) (input 0))".into(),
+                            "bit (not (truth (bit (eqb (m 4) (args 0)))))".into(),
+                            vec![field.clone()],
+                        )
+                    } else {
+                        (
+                            "equal (cell (literal 4)) (input 0)".into(),
+                            "bit (eqb (m 4) (args 0))".into(),
+                            vec![field.clone()],
+                        )
+                    }
+                }
+                Read::ParamFieldCompare {
+                    left_param,
+                    right_param,
+                    fields,
+                    negated,
+                } => {
+                    if fields.is_empty() || (*negated && fields.len() != 1) {
+                        return None;
+                    }
+                    let op = if *negated { "!=" } else { "==" };
+                    let expected_inner = fields
+                        .iter()
+                        .map(|f| format!("{left_param}.{f} {op} {right_param}.{f}"))
+                        .collect::<Vec<_>>()
+                        .join(" && ");
+                    if clause != format!("result == ({expected_inner})") {
+                        return None;
+                    }
+                    let n = fields.len();
+                    if *negated {
+                        (
+                            "negate (equal (input 0) (input 1))".into(),
+                            "bit (not (truth (bit (eqb (args 0) (args 1)))))".into(),
+                            fields.clone(),
+                        )
+                    } else {
+                        let mut code = format!("equal (input 0) (input {n})");
+                        let mut want = format!("bit (eqb (args 0) (args {n}))");
+                        for i in 1..n {
+                            let r = n + i;
+                            code = format!("both ({code}) (equal (input {i}) (input {r}))");
+                            want = format!(
+                                "bit (truth ({want}) && truth (bit (eqb (args {i}) (args {r}))))"
+                            );
+                        }
+                        (code, want, fields.clone())
+                    }
                 }
                 Read::Predicate(p) => {
                     let mut fields = Vec::new();
@@ -176,41 +395,11 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 fields,
             )
         }
-        Member::Constructor { parameters, fields } => {
-            let mut expected = initial_values(clause)?;
-            let mut body = "skip".to_owned();
-            let mut result = "m".to_owned();
-            let mut names = Vec::new();
-            for (index, (key, value)) in fields.iter().enumerate() {
-                let slot = 4 * (index + 1);
-                names.push(key.clone());
-                let (name, expr, term) = match value {
-                    Initial::Parameter(i) => (
-                        parameters.get(*i)?.as_str(),
-                        format!("input {i}"),
-                        format!("args {i}"),
-                    ),
-                    Initial::Zero => ("0", "literal 0".into(), "0".into()),
-                    Initial::Bool(b) => (
-                        if *b { "true" } else { "false" },
-                        format!("literal {}", u8::from(*b)),
-                        u8::from(*b).to_string(),
-                    ),
-                };
-                if expected
-                    .remove(key.as_str())
-                    .is_some_and(|want| name != want)
-                {
-                    return None;
-                }
-                body = format!("sequence ({body}) (write (literal {slot}) ({expr}))");
-                result = format!("put ({result}) {slot} ({term})");
-            }
-            if !expected.is_empty() {
-                return None;
-            }
-            (body, result, names)
-        }
+        Member::Constructor { parameters, fields } => write_sequence(parameters, fields, clause)?,
+        Member::Setter {
+            parameters,
+            assignments,
+        } => write_sequence(parameters, assignments, clause)?,
     };
     Some(Equation {
         clause: clause.into(),
@@ -230,17 +419,19 @@ pub fn source_text(evidence: &serde_json::Value, code: &str) -> Result<String, c
     ))
 }
 
-/// The complete direct-read fragment. In the Lifetime state, slots 0..=3
-/// are control, return and exception metadata. The theorem fixes the whole
-/// post-state and leaves every object and external slot unchanged.
+fn singleton(clauses: Vec<&contracts_sidecar::ContractClause>, expected: &str) -> bool {
+    matches!(clauses.as_slice(), [clause] if clause.text == expected)
+}
+
+/// The complete direct-read scalar fragment used by `getter_backend`.
+/// In the Lifetime state, slots 0..=3 are control, return and exception
+/// metadata. The theorem fixes the whole post-state and leaves every object
+/// and external slot unchanged.
 pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
     let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
         return false;
     };
     let q = &t.bind.qualifiers;
-    fn singleton(clauses: Vec<&contracts_sidecar::ContractClause>, expected: &str) -> bool {
-        matches!(clauses.as_slice(), [clause] if clause.text == expected)
-    }
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
     let signature_matches = matches!(
         (q.is_const, q.exception_specification, suffix),
@@ -263,6 +454,57 @@ pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
         && singleton(t.ensures(), &format!("result == self.{field}"))
         && singleton(t.throws(), "false")
         && singleton(t.modifies(), "nothing")
+}
+
+/// Pure, non-template, 4-clause side-effect-free definitions whose entire
+/// sidecar contract is discharged by the verified `Lifetime.antt` equation.
+pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
+    if !matches!(member, Member::Getter(_))
+        || t.bind.ownership.as_deref() != Some("definition")
+        || !t.bind.template_context.is_empty()
+        || !t.bind.template_parameters.is_empty()
+        || !t.is_pure
+        || !t.antt_decls.is_empty()
+        || t.clauses.len() != 4
+        || t.bind.qualifiers.ref_qualifier != "none"
+        || !singleton(t.requires(), "true")
+        || !singleton(t.ensures(), &eq.clause)
+        || !singleton(t.throws(), "false")
+        || !singleton(t.modifies(), "nothing")
+    {
+        return false;
+    }
+    let Some((result, rest)) = split_signature(&t.bind.canonical_signature) else {
+        return false;
+    };
+    let Some((params, suffix)) = rest.split_once(')') else {
+        return false;
+    };
+    let q = &t.bind.qualifiers;
+    let suffix_ok = matches!(
+        (q.is_const, q.exception_specification, suffix),
+        (false, 0, "")
+            | (true, 0, " const")
+            | (false, 4, " noexcept")
+            | (true, 4, " const noexcept")
+    );
+    if !suffix_ok {
+        return false;
+    }
+    match member {
+        Member::Getter(Read::Parameter { .. }) => {
+            !q.is_const && scalar(result) && params == result
+        }
+        Member::Getter(Read::Constant { .. }) => params.is_empty() && scalar(result),
+        Member::Getter(Read::FieldCompareParam { .. }) => {
+            !q.is_static && result == "bool" && !params.is_empty() && !params.contains(',')
+        }
+        Member::Getter(Read::ParamFieldCompare { .. }) => {
+            !q.is_const && result == "bool" && params.contains(", ")
+        }
+        Member::Getter(_) => params.is_empty() && !q.is_static && value_type(result),
+        _ => false,
+    }
 }
 
 impl Equation {
@@ -303,4 +545,39 @@ fn clause_and_order_must_match() {
     let eq = equation(&guard, "result == (self.ready && !self.ready)").unwrap();
     assert_eq!(eq.fields, ["ready"]);
     assert!(equation(&guard, "result == (self.ready || !self.ready)").is_none());
+
+    let c16 = Member::Getter(Read::Constant {
+        value: 16,
+        is_bool: false,
+    });
+    assert!(equation(&c16, "result == 16").is_some());
+    assert!(equation(&c16, "result == 17").is_none());
+
+    let id0 = Member::Getter(Read::Parameter {
+        name: "x".into(),
+        index: 0,
+    });
+    assert!(equation(&id0, "result == x").is_some());
+    assert!(equation(&id0, "result == y").is_none());
+
+    let cmp = Member::Getter(Read::CompareZero {
+        field: "ip".into(),
+        op: "==".into(),
+    });
+    assert!(equation(&cmp, "result == (self.ip == 0)").is_some());
+    assert!(equation(&cmp, "result == (self.ip != 0)").is_none());
+
+    let msk = Member::Getter(Read::MaskPowerOfTwo {
+        field: "_id".into(),
+        modulus: 65536,
+    });
+    assert!(equation(&msk, "result == (self._id % 65536)").is_some());
+    assert!(equation(&msk, "result == (self._id % 32768)").is_none());
+
+    let set = Member::Setter {
+        parameters: vec![],
+        assignments: std::collections::BTreeMap::from([("_skip".into(), Initial::Bool(true))]),
+    };
+    assert!(equation(&set, "self._skip == true").is_some());
+    assert!(equation(&set, "self._skip == false").is_none());
 }

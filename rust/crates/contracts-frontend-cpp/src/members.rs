@@ -1,9 +1,12 @@
-//! Restricted, side-effect-free member projections. Reject calls, unrelated
-//! receivers, volatile reads, implicit narrowing and ambiguous definitions.
+//! Restricted, side-effect-free member and pure function projections. Reject
+//! calls, unrelated receivers, volatile reads, implicit narrowing and ambiguous
+//! definitions.
 use contracts_sidecar::TargetBlock;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Predicate {
@@ -23,6 +26,34 @@ pub enum Read {
         right: String,
         width: u32,
     },
+    Constant {
+        value: u128,
+        is_bool: bool,
+    },
+    Parameter {
+        name: String,
+        index: usize,
+    },
+    CompareZero {
+        field: String,
+        op: String,
+    },
+    MaskPowerOfTwo {
+        field: String,
+        modulus: u128,
+    },
+    FieldCompareParam {
+        field: String,
+        param: String,
+        param_field: String,
+        negated: bool,
+    },
+    ParamFieldCompare {
+        left_param: String,
+        right_param: String,
+        fields: Vec<String>,
+        negated: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -30,6 +61,7 @@ pub enum Initial {
     Parameter(usize),
     Zero,
     Bool(bool),
+    Literal(u128),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -43,6 +75,10 @@ pub enum Member {
         parameters: Vec<String>,
         fields: BTreeMap<String, Initial>,
     },
+    Setter {
+        parameters: Vec<String>,
+        assignments: BTreeMap<String, Initial>,
+    },
 }
 
 pub fn scalar(ty: &str) -> bool {
@@ -50,6 +86,7 @@ pub fn scalar(ty: &str) -> bool {
         ty,
         "bool"
             | "char"
+            | "signed char"
             | "unsigned char"
             | "short"
             | "unsigned short"
@@ -60,6 +97,26 @@ pub fn scalar(ty: &str) -> bool {
             | "unsigned long long"
     )
 }
+
+pub fn unsigned_scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "unsigned char"
+            | "unsigned short"
+            | "unsigned int"
+            | "unsigned long"
+            | "unsigned long long"
+    )
+}
+
+pub fn value_type(ty: &str) -> bool {
+    scalar(ty)
+        || (ty.ends_with(" *")
+            && !ty.contains("volatile")
+            && !ty.contains("(*)")
+            && !ty.contains("::*"))
+}
+
 fn ty(n: &Value) -> Option<&str> {
     n["type"]["desugaredQualType"]
         .as_str()
@@ -72,15 +129,85 @@ fn one(n: &Value) -> Option<&Value> {
     let [x] = children(n) else { return None };
     Some(x)
 }
-fn load(n: &Value) -> Option<&Value> {
-    if n["kind"] != "ImplicitCastExpr" || n["castKind"] != "LValueToRValue" || !scalar(ty(n)?) {
+fn strip_noop(mut n: &Value) -> &Value {
+    loop {
+        if matches!(
+            n["kind"].as_str(),
+            Some("ImplicitCastExpr" | "CXXFunctionalCastExpr")
+        ) && n["castKind"] == "NoOp"
+        {
+            if let Some(inner) = one(n) {
+                if ty(inner).map(|t| t.trim_start_matches("const "))
+                    == ty(n).map(|t| t.trim_start_matches("const "))
+                {
+                    n = inner;
+                    continue;
+                }
+            }
+        }
+        if n["kind"] == "ParenExpr" {
+            if let Some(inner) = one(n) {
+                n = inner;
+                continue;
+            }
+        }
+        return n;
+    }
+}
+
+fn strip_top_const(t: &str) -> &str {
+    if let Some(prefix) = t.strip_suffix("const") {
+        let trimmed = prefix.trim_end();
+        if trimmed.ends_with('*') {
+            return trimmed;
+        }
+    }
+    t.trim_start_matches("const ")
+}
+
+fn same_value_type(ast_ty: &str, sig_ty: &str) -> bool {
+    if ast_ty == sig_ty {
+        return true;
+    }
+    if !(value_type(ast_ty) && value_type(sig_ty)) {
+        return false;
+    }
+    let Some(a_base) = ast_ty.strip_suffix(" *") else {
+        return false;
+    };
+    let Some(s_base) = sig_ty.strip_suffix(" *") else {
+        return false;
+    };
+    let (a_const, a_name) = match a_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, a_base),
+    };
+    let (s_const, s_name) = match s_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, s_base),
+    };
+    a_const == s_const
+        && (s_name == a_name || s_name.ends_with(&format!("::{a_name}")))
+}
+
+fn load_with(n: &Value, pred: fn(&str) -> bool) -> Option<&Value> {
+    if n["kind"] != "ImplicitCastExpr" || n["castKind"] != "LValueToRValue" || !pred(ty(n)?) {
         return None;
     }
-    let value = one(n)?;
-    (ty(value)?.trim_start_matches("const ") == ty(n)?).then_some(value)
+    let value = strip_noop(one(n)?);
+    let inner_ty = ty(value)?;
+    if inner_ty.contains("volatile") {
+        return None;
+    }
+    (strip_top_const(inner_ty) == ty(n)?).then_some(value)
 }
-fn field(n: &Value) -> Option<String> {
-    let member = load(n)?;
+
+fn load(n: &Value) -> Option<&Value> {
+    load_with(n, value_type)
+}
+
+fn field_with(n: &Value, pred: fn(&str) -> bool) -> Option<String> {
+    let member = load_with(n, pred)?;
     if member["kind"] != "MemberExpr"
         || member["isArrow"] != true
         || one(member)?["kind"] != "CXXThisExpr"
@@ -90,6 +217,53 @@ fn field(n: &Value) -> Option<String> {
     }
     Some(member["name"].as_str()?.into())
 }
+
+fn field(n: &Value) -> Option<String> {
+    field_with(n, value_type)
+}
+
+fn scalar_field(n: &Value) -> Option<String> {
+    field_with(n, scalar)
+}
+
+fn unsigned_field(n: &Value) -> Option<String> {
+    field_with(n, unsigned_scalar)
+}
+
+fn integer_literal(n: &Value) -> Option<u128> {
+    let n = strip_noop(n);
+    match n["kind"].as_str()? {
+        "IntegerLiteral" => n["value"].as_str()?.parse::<u128>().ok(),
+        "ImplicitCastExpr" if n["castKind"] == "IntegralCast" && scalar(ty(n)?) => {
+            let inner = strip_noop(one(n)?);
+            if inner["kind"] == "IntegerLiteral" {
+                inner["value"].as_str()?.parse::<u128>().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn constant(n: &Value) -> Option<Read> {
+    let n = strip_noop(n);
+    if n["kind"] == "CXXBoolLiteralExpr" {
+        return Some(Read::Constant {
+            value: u128::from(n["value"].as_bool()?),
+            is_bool: true,
+        });
+    }
+    let v = integer_literal(n)?;
+    if ty(n)? == "bool" {
+        return None;
+    }
+    Some(Read::Constant {
+        value: v,
+        is_bool: false,
+    })
+}
+
 // Restrict both operands to total reads of initialized booleans. This
 // allows short-circuiting to be erased without hiding effects or traps.
 fn predicate(n: &Value) -> Option<Predicate> {
@@ -97,7 +271,7 @@ fn predicate(n: &Value) -> Option<Predicate> {
         return None;
     }
     match n["kind"].as_str()? {
-        "ImplicitCastExpr" => Some(Predicate::Field(field(n)?)),
+        "ImplicitCastExpr" => Some(Predicate::Field(scalar_field(n)?)),
         "ParenExpr" => predicate(one(n)?),
         "UnaryOperator" if n["opcode"] == "!" => {
             Some(Predicate::Not(Box::new(predicate(one(n)?)?)))
@@ -116,29 +290,130 @@ fn predicate(n: &Value) -> Option<Predicate> {
         _ => None,
     }
 }
+
+fn compare_zero(n: &Value) -> Option<Read> {
+    let n = strip_noop(n);
+    if ty(n)? != "bool" {
+        return None;
+    }
+    if n["kind"] == "ImplicitCastExpr" && n["castKind"] == "IntegralToBoolean" {
+        let f = unsigned_field(one(n)?)?;
+        return Some(Read::CompareZero {
+            field: f,
+            op: ">".into(),
+        });
+    }
+    if n["kind"] == "BinaryOperator" {
+        let [a, b] = children(n) else { return None };
+        let op = n["opcode"].as_str()?;
+        if let (Some(f), Some(0)) = (unsigned_field(a), integer_literal(b)) {
+            if matches!(op, "==" | "!=" | ">") {
+                return Some(Read::CompareZero {
+                    field: f,
+                    op: op.into(),
+                });
+            }
+        }
+        if let (Some(0), Some(f)) = (integer_literal(a), unsigned_field(b)) {
+            let flipped = match op {
+                "==" => "==",
+                "!=" => "!=",
+                "<" => ">",
+                _ => return None,
+            };
+            return Some(Read::CompareZero {
+                field: f,
+                op: flipped.into(),
+            });
+        }
+    }
+    None
+}
+
+fn mask_pow2(n: &Value) -> Option<Read> {
+    let n = strip_noop(n);
+    if n["kind"] != "BinaryOperator" || n["opcode"] != "&" || !unsigned_scalar(ty(n)?) {
+        return None;
+    }
+    let [a, b] = children(n) else { return None };
+    let (f, mask) = match (unsigned_field(a), integer_literal(b)) {
+        (Some(f), Some(m)) => (f, m),
+        _ => match (integer_literal(a), unsigned_field(b)) {
+            (Some(m), Some(f)) => (f, m),
+            _ => return None,
+        },
+    };
+    let modulus = mask.checked_add(1)?;
+    if mask == 0 || !modulus.is_power_of_two() {
+        return None;
+    }
+    Some(Read::MaskPowerOfTwo { field: f, modulus })
+}
+
 fn read(n: &Value) -> Option<Read> {
-    match n["kind"].as_str()? {
-        "ImplicitCastExpr" => Some(Read::Field(field(n)?)),
-        _ if ty(n)? == "bool" => Some(Read::Predicate(predicate(n)?)),
+    let stripped = strip_noop(n);
+    if let Some(c) = constant(stripped) {
+        return Some(c);
+    }
+    if let Some(cmp) = compare_zero(stripped) {
+        return Some(cmp);
+    }
+    if let Some(m) = mask_pow2(stripped) {
+        return Some(m);
+    }
+    match stripped["kind"].as_str()? {
+        "ImplicitCastExpr" => Some(Read::Field(field(stripped)?)),
+        _ if ty(stripped)? == "bool" => Some(Read::Predicate(predicate(stripped)?)),
         "BinaryOperator" => {
-            let [a, b] = children(n) else { return None };
-            let op = n["opcode"].as_str()?;
-            if !matches!(op, "+" | "-" | "*") || ty(a)? != ty(n)? || ty(b)? != ty(n)? {
+            let [a, b] = children(stripped) else {
+                return None;
+            };
+            let op = stripped["opcode"].as_str()?;
+            if !matches!(op, "+" | "-" | "*")
+                || ty(a)? != ty(stripped)?
+                || ty(b)? != ty(stripped)?
+            {
                 return None;
             }
-            let width = match ty(n)? {
+            let width = match ty(stripped)? {
                 "unsigned int" => 32,
                 "unsigned long" | "unsigned long long" => 64,
                 _ => return None,
             };
             Some(Read::Arithmetic {
-                left: field(a)?,
+                left: scalar_field(a)?,
                 op: op.into(),
-                right: field(b)?,
+                right: scalar_field(b)?,
                 width,
             })
         }
         _ => None,
+    }
+}
+
+fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[&str]) -> Option<Initial> {
+    if ty(value)? != expected_ty {
+        return None;
+    }
+    let inner = strip_noop(value);
+    match inner["kind"].as_str()? {
+        "CXXBoolLiteralExpr" => Some(Initial::Bool(inner["value"].as_bool()?)),
+        _ if integer_literal(inner).is_some() && expected_ty != "bool" => {
+            let v = integer_literal(inner)?;
+            Some(if v == 0 {
+                Initial::Zero
+            } else {
+                Initial::Literal(v)
+            })
+        }
+        _ => {
+            let reference = load(value)?;
+            if reference["kind"] != "DeclRefExpr" {
+                return None;
+            }
+            let id = reference["referencedDecl"]["id"].as_str()?;
+            Some(Initial::Parameter(param_ids.iter().position(|x| *x == id)?))
+        }
     }
 }
 
@@ -152,35 +427,18 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
     let mut fields = BTreeMap::new();
     for n in initializers {
         match n["kind"].as_str()? {
-            "ParmVarDecl" if scalar(ty(n)?) => {
+            "ParmVarDecl" if value_type(ty(n)?) => {
                 parameters.push(n["name"].as_str()?.to_owned());
                 ids.push(n["id"].as_str()?);
             }
             "CXXCtorInitializer" if n["anyInit"]["kind"] == "FieldDecl" => {
                 let f = &n["anyInit"];
-                let value = one(n)?;
-                if !scalar(ty(f)?) || ty(f)? != ty(value)? {
+                let f_ty = ty(f)?;
+                if !value_type(f_ty) {
                     return None;
                 }
-                let initial = match value["kind"].as_str()? {
-                    "CXXBoolLiteralExpr" => Initial::Bool(value["value"].as_bool()?),
-                    "IntegerLiteral" if value["value"] == "0" => Initial::Zero,
-                    "ImplicitCastExpr"
-                        if value["castKind"] == "IntegralCast"
-                            && one(value)?["kind"] == "IntegerLiteral"
-                            && one(value)?["value"] == "0" =>
-                    {
-                        Initial::Zero
-                    }
-                    _ => {
-                        let reference = load(value)?;
-                        if reference["kind"] != "DeclRefExpr" {
-                            return None;
-                        }
-                        let id = reference["referencedDecl"]["id"].as_str()?;
-                        Initial::Parameter(ids.iter().position(|x| *x == id)?)
-                    }
-                };
+                let value = one(n)?;
+                let initial = parse_initial(value, f_ty, &ids)?;
                 if fields.insert(f["name"].as_str()?.into(), initial).is_some() {
                     return None;
                 }
@@ -189,6 +447,54 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
         }
     }
     (!fields.is_empty()).then_some(Member::Constructor { parameters, fields })
+}
+
+fn setter(nodes: &[Value], record: &str) -> Option<Member> {
+    let (body, params) = nodes.split_last()?;
+    if body["kind"] != "CompoundStmt" || children(body).is_empty() {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    let mut ids = Vec::new();
+    for p in params {
+        if p["kind"] != "ParmVarDecl" || !value_type(ty(p)?) {
+            return None;
+        }
+        parameters.push(p["name"].as_str()?.to_owned());
+        ids.push(p["id"].as_str()?);
+    }
+    let mut assignments = BTreeMap::new();
+    for stmt in children(body) {
+        if stmt["kind"] != "BinaryOperator" || stmt["opcode"] != "=" {
+            return None;
+        }
+        let [lhs, rhs] = children(stmt) else {
+            return None;
+        };
+        if lhs["kind"] != "MemberExpr"
+            || lhs["isArrow"] != true
+            || one(lhs)?["kind"] != "CXXThisExpr"
+            || !receiver_matches(lhs, record)
+            || lhs["referencedMemberDecl"].as_str()?.is_empty()
+        {
+            return None;
+        }
+        let lhs_ty = ty(lhs)?;
+        if !value_type(lhs_ty) || lhs_ty.contains("volatile") {
+            return None;
+        }
+        let initial = parse_initial(rhs, lhs_ty, &ids)?;
+        if assignments
+            .insert(lhs["name"].as_str()?.into(), initial)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    (!assignments.is_empty()).then_some(Member::Setter {
+        parameters,
+        assignments,
+    })
 }
 
 // Only the call event is checked. A destructor may also have implicit
@@ -244,14 +550,14 @@ fn cleanup(n: &Value) -> Option<Member> {
         || target["castKind"] != "FunctionToPointerDecay"
         || reference["kind"] != "DeclRefExpr"
         || reference["referencedDecl"]["kind"] != "FunctionDecl"
-        || field(left)? != field(arg)?
+        || scalar_field(left)? != scalar_field(arg)?
         || load(left)?["referencedMemberDecl"] != load(arg)?["referencedMemberDecl"]
     {
         return None;
     }
     Some(Member::Cleanup {
         callee: reference["referencedDecl"]["name"].as_str()?.into(),
-        unless_minus_one: Some(field(left)?),
+        unless_minus_one: Some(scalar_field(left)?),
     })
 }
 
@@ -260,61 +566,394 @@ fn receiver_matches(n: &Value, record: &str) -> bool {
         return ty(n)
             .is_some_and(|t| t.trim_start_matches("const ").strip_suffix(" *") == Some(record));
     }
+    if matches!(
+        n["kind"].as_str(),
+        Some("IntegerLiteral" | "CXXBoolLiteralExpr")
+    ) {
+        return true;
+    }
     !children(n).is_empty() && children(n).iter().all(|c| receiver_matches(c, record))
+}
+
+fn has_this(n: &Value) -> bool {
+    if n["kind"] == "CXXThisExpr" {
+        return true;
+    }
+    children(n).iter().any(has_this)
+}
+
+fn strip_promo_scalar(n: &Value) -> &Value {
+    let n = strip_noop(n);
+    if n["kind"] == "ImplicitCastExpr"
+        && n["castKind"] == "IntegralCast"
+        && ty(n) == Some("int")
+    {
+        if let Some(inner) = one(n) {
+            if matches!(
+                ty(inner),
+                Some("bool" | "char" | "signed char" | "unsigned char" | "short" | "unsigned short")
+            ) {
+                return inner;
+            }
+        }
+    }
+    n
+}
+
+fn param_scalar_field(n: &Value, param_id: &str) -> Option<(String, String)> {
+    let n = strip_promo_scalar(n);
+    let member = load_with(n, scalar)?;
+    if member["kind"] != "MemberExpr"
+        || member["isArrow"] != false
+        || member["referencedMemberDecl"].as_str()?.is_empty()
+    {
+        return None;
+    }
+    let base = strip_noop(one(member)?);
+    if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"].as_str()? != param_id {
+        return None;
+    }
+    Some((
+        member["name"].as_str()?.into(),
+        ty(n)?.to_string(),
+    ))
+}
+
+fn member_eq_param(n: &Value, param: &Value, record: &str) -> Option<Read> {
+    let n = strip_noop(n);
+    if n["kind"] != "BinaryOperator" || ty(n)? != "bool" {
+        return None;
+    }
+    let negated = match n["opcode"].as_str()? {
+        "==" => false,
+        "!=" => true,
+        _ => return None,
+    };
+    let [a, b] = children(n) else { return None };
+    let a = strip_promo_scalar(a);
+    let b = strip_promo_scalar(b);
+    let lhs_field = scalar_field(a)?;
+    if !receiver_matches(a, record) {
+        return None;
+    }
+    let param_id = param["id"].as_str()?;
+    let (rhs_field, rhs_ty) = param_scalar_field(b, param_id)?;
+    if ty(a)? != rhs_ty {
+        return None;
+    }
+    Some(Read::FieldCompareParam {
+        field: lhs_field,
+        param: param["name"].as_str()?.into(),
+        param_field: rhs_field,
+        negated,
+    })
+}
+
+fn collect_param_eq_fields(
+    n: &Value,
+    lhs_id: &str,
+    rhs_id: &str,
+    negated: bool,
+    out: &mut Vec<String>,
+) -> Option<()> {
+    let n = strip_noop(n);
+    if n["kind"] != "BinaryOperator" || ty(n)? != "bool" {
+        return None;
+    }
+    match n["opcode"].as_str()? {
+        "&&" if !negated => {
+            let [a, b] = children(n) else { return None };
+            collect_param_eq_fields(a, lhs_id, rhs_id, false, out)?;
+            collect_param_eq_fields(b, lhs_id, rhs_id, false, out)?;
+            Some(())
+        }
+        "==" if !negated => {
+            let [a, b] = children(n) else { return None };
+            let (lf, lt) = param_scalar_field(a, lhs_id)?;
+            let (rf, rt) = param_scalar_field(b, rhs_id)?;
+            if lf != rf || lt != rt || out.contains(&lf) {
+                return None;
+            }
+            out.push(lf);
+            Some(())
+        }
+        "!=" if negated => {
+            let [a, b] = children(n) else { return None };
+            let (lf, lt) = param_scalar_field(a, lhs_id)?;
+            let (rf, rt) = param_scalar_field(b, rhs_id)?;
+            if lf != rf || lt != rt || !out.is_empty() {
+                return None;
+            }
+            out.push(lf);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn split_signature(sig: &str) -> Option<(&str, &str)> {
+    let idx = sig.find('(')?;
+    Some((sig[..idx].trim_end(), &sig[idx + 1..]))
+}
+
+fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
+    let (body, params) = nodes.split_last()?;
+    if body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let ret = one(body)?;
+    if ret["kind"] != "ReturnStmt" {
+        return None;
+    }
+    let expression = one(ret)?;
+    let (result_ty, _) = split_signature(&block.bind.canonical_signature)?;
+    if !scalar(result_ty) || ty(expression)? != result_ty {
+        return None;
+    }
+    if params.is_empty() {
+        return Some(Member::Getter(constant(expression)?));
+    }
+    if params.len() == 1 {
+        let p = &params[0];
+        if p["kind"] != "ParmVarDecl" || ty(p)? != result_ty {
+            return None;
+        }
+        let reference = load_with(expression, scalar)?;
+        if reference["kind"] != "DeclRefExpr"
+            || reference["referencedDecl"]["id"] != p["id"]
+        {
+            return None;
+        }
+        return Some(Member::Getter(Read::Parameter {
+            name: p["name"].as_str()?.to_owned(),
+            index: 0,
+        }));
+    }
+    if params.len() == 2 && result_ty == "bool" {
+        let (p0, p1) = (&params[0], &params[1]);
+        if p0["kind"] != "ParmVarDecl" || p1["kind"] != "ParmVarDecl" {
+            return None;
+        }
+        let (id0, id1) = (p0["id"].as_str()?, p1["id"].as_str()?);
+        let (n0, n1) = (p0["name"].as_str()?, p1["name"].as_str()?);
+        for negated in [false, true] {
+            let mut fields = Vec::new();
+            if collect_param_eq_fields(expression, id0, id1, negated, &mut fields).is_some()
+                && !fields.is_empty()
+            {
+                return Some(Member::Getter(Read::ParamFieldCompare {
+                    left_param: n0.into(),
+                    right_param: n1.into(),
+                    fields,
+                    negated,
+                }));
+            }
+        }
+    }
+    None
+}
+
+fn strip_comments(nodes: &[Value]) -> Vec<Value> {
+    nodes
+        .iter()
+        .filter(|c| c["kind"] != "FullComment")
+        .cloned()
+        .collect()
 }
 
 pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
     if node["isImplicit"] == true
-        || (node["kind"] != "CXXMethodDecl" && node["mangledName"].as_str()?.is_empty())
+        || (!matches!(node["kind"].as_str(), Some("CXXMethodDecl" | "FunctionDecl"))
+            && node["mangledName"].as_str()?.is_empty())
         || node["name"].as_str()? != block.qualified_name.rsplit("::").next()?
-        || block.bind.qualifiers.is_static
     {
         return None;
     }
     match node["kind"].as_str()? {
+        "FunctionDecl" => {
+            let executable = strip_comments(children(node));
+            lower_stateless_return(block, &executable)
+        }
         "CXXMethodDecl" => {
-            let mut executable = children(node).iter().filter(|c| c["kind"] != "FullComment");
-            let body = executable.next()?;
-            if executable.next().is_some() {
+            let executable = strip_comments(children(node));
+            if block.bind.qualifiers.is_static {
+                return lower_stateless_return(block, &executable);
+            }
+            let (result_ty, signature) = split_signature(&block.bind.canonical_signature)?;
+            if result_ty == "void" {
+                let record = block.qualified_name.rsplit_once("::")?.0;
+                return setter(&executable, record);
+            }
+            if executable.len() == 2 && result_ty == "bool" && executable[0]["kind"] == "ParmVarDecl"
+            {
+                let body = &executable[1];
+                let ret = one(body)?;
+                let expression = one(ret)?;
+                let record = block.qualified_name.rsplit_once("::")?.0;
+                if body["kind"] == "CompoundStmt" && ret["kind"] == "ReturnStmt" {
+                    if let Some(cmp) = member_eq_param(expression, &executable[0], record) {
+                        return Some(Member::Getter(cmp));
+                    }
+                }
                 return None;
             }
+            if executable.len() != 1 || !signature.starts_with(')') {
+                return None;
+            }
+            let body = &executable[0];
             let ret = one(body)?;
             let expression = one(ret)?;
-            // Require the actual receiver even when a symbol is emitted.
-            // This also binds non-dependent reads in template definitions.
-            if !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
-            {
-                return None;
-            }
-            let (result, signature) = block.bind.canonical_signature.split_once(" (")?;
             if body["kind"] != "CompoundStmt"
                 || ret["kind"] != "ReturnStmt"
-                || !signature.starts_with(')')
-                || ty(expression)? != result
-                || !scalar(result)
+                || !same_value_type(ty(expression)?, result_ty)
             {
                 return None;
             }
-            Some(Member::Getter(read(expression)?))
+            let lowered = read(expression)?;
+            if matches!(lowered, Read::Constant { .. }) {
+                if has_this(expression) {
+                    return None;
+                }
+                return Some(Member::Getter(lowered));
+            }
+            // Require the actual receiver even when a symbol is emitted.
+            // This also binds non-dependent reads in template definitions.
+            if !has_this(expression)
+                || !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
+            {
+                return None;
+            }
+            Some(Member::Getter(lowered))
         }
         "CXXConstructorDecl" => {
-            let nodes = children(node);
-            let executable = if nodes.last().is_some_and(|n| n["kind"] == "FullComment") {
-                &nodes[..nodes.len() - 1]
-            } else {
-                nodes
-            };
-            constructor(executable)
+            if block.bind.qualifiers.is_static {
+                return None;
+            }
+            let executable = strip_comments(children(node));
+            constructor(&executable)
         }
-        "CXXDestructorDecl" => cleanup(node),
+        "CXXDestructorDecl" => {
+            if block.bind.qualifiers.is_static {
+                return None;
+            }
+            cleanup(node)
+        }
         _ => None,
     }
+}
+
+fn inspect_chunk(
+    root: &Path,
+    part: &str,
+    files: &BTreeMap<PathBuf, Vec<String>>,
+    wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
+    found: &mut BTreeMap<String, Member>,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), serde_json::Error> {
+    let Some((_, rest)) = part.split_once("\"file\": \"") else {
+        return Ok(());
+    };
+    let Some((f, _)) = rest.split_once('"') else {
+        return Ok(());
+    };
+    let Some(offsets) = files.get(Path::new(f)) else {
+        return Ok(());
+    };
+    if !offsets.iter().any(|s| part.contains(s)) {
+        return Ok(());
+    }
+    let decl: Value = serde_json::from_str(part)?;
+    let Some(file) = decl["loc"]["file"].as_str() else {
+        return Ok(());
+    };
+    let path = Path::new(file);
+    if !path.starts_with(root) {
+        return Ok(());
+    }
+    let mut stack = vec![&decl];
+    while let Some(n) = stack.pop() {
+        let loc = &n["loc"];
+        if loc["file"].as_str().is_some_and(|f| f != file) {
+            continue;
+        }
+        if matches!(
+            n["kind"].as_str(),
+            Some("CXXMethodDecl" | "CXXConstructorDecl" | "CXXDestructorDecl" | "FunctionDecl")
+        ) {
+            if let (Some(line), Some(col), Some(offset)) = (
+                loc["line"].as_u64(),
+                loc["col"].as_u64(),
+                loc["offset"].as_u64(),
+            ) {
+                if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
+                    let id = &block.bind.id;
+                    if !seen.insert(id.clone()) {
+                        found.remove(id);
+                    } else if let Some(member) = lower(block, n) {
+                        found.insert(id.clone(), member);
+                    }
+                }
+            }
+        } else {
+            stack.extend(children(n));
+        }
+    }
+    Ok(())
+}
+
+/// Stream Clang `-ast-dump=json` output one top-level declaration at a time
+/// without retaining the full dump in memory.
+pub fn extract_from_reader<R: BufRead>(
+    root: &Path,
+    mut reader: R,
+    targets: &[&TargetBlock],
+) -> Result<BTreeMap<String, Member>, std::io::Error> {
+    let mut wanted = BTreeMap::new();
+    for t in targets {
+        let loc = &t.bind.owner;
+        if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
+            wanted
+                .entry((root.join(&loc.file), loc.line as u64, col, offset))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(*t));
+        }
+    }
+    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
+    for ((path, _, _, offset), slot) in &wanted {
+        if slot.is_some() {
+            files
+                .entry(path.clone())
+                .or_default()
+                .push(format!("\"offset\": {offset}"));
+        }
+    }
+    let mut found = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut chunk = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        chunk.push_str(&line);
+        if line == "}\n" || line == "}" {
+            inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut seen)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            chunk.clear();
+        }
+    }
+    if !chunk.trim().is_empty() {
+        inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut seen)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    }
+    Ok(found)
 }
 
 /// The namespace filter produces a stream of separate JSON objects. Decode
 /// one declaration at a time and retain only selected source locations.
 pub fn extract(
-    root: &std::path::Path,
+    root: &Path,
     ast: &str,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, Member>, serde_json::Error> {
@@ -328,66 +967,19 @@ pub fn extract(
                 .or_insert(Some(*t));
         }
     }
-    // A cheap file prefilter avoids deserializing unrelated Clang trees.
-    // It may only exclude a candidate. Always check the parsed location.
-    let mut files = BTreeMap::<_, Vec<_>>::new();
-    for (path, _, _, offset) in wanted.keys() {
-        files
-            .entry(path.as_path())
-            .or_default()
-            .push(format!("\"offset\": {offset},"));
+    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
+    for ((path, _, _, offset), slot) in &wanted {
+        if slot.is_some() {
+            files
+                .entry(path.clone())
+                .or_default()
+                .push(format!("\"offset\": {offset}"));
+        }
     }
     let mut found = BTreeMap::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for part in ast.split_inclusive("\n}\n") {
-        let Some((_, rest)) = part.split_once("\"file\": \"") else {
-            continue;
-        };
-        let Some((f, _)) = rest.split_once('"') else {
-            continue;
-        };
-        let Some(offsets) = files.get(std::path::Path::new(f)) else {
-            continue;
-        };
-        if !offsets.iter().any(|s| part.contains(s)) {
-            continue;
-        }
-        let decl: Value = serde_json::from_str(part)?;
-        let Some(file) = decl["loc"]["file"].as_str() else {
-            continue;
-        };
-        let path = std::path::Path::new(file);
-        if !path.starts_with(root) {
-            continue;
-        }
-        let mut stack = vec![&decl];
-        while let Some(n) = stack.pop() {
-            let loc = &n["loc"];
-            if loc["file"].as_str().is_some_and(|f| f != file) {
-                continue;
-            }
-            if matches!(
-                n["kind"].as_str(),
-                Some("CXXMethodDecl" | "CXXConstructorDecl" | "CXXDestructorDecl")
-            ) {
-                if let (Some(line), Some(col), Some(offset)) = (
-                    loc["line"].as_u64(),
-                    loc["col"].as_u64(),
-                    loc["offset"].as_u64(),
-                ) {
-                    if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
-                        let id = &block.bind.id;
-                        if !seen.insert(id.clone()) {
-                            found.remove(id);
-                        } else if let Some(member) = lower(block, n) {
-                            found.insert(id.clone(), member);
-                        }
-                    }
-                }
-            } else {
-                stack.extend(children(n));
-            }
-        }
+        inspect_chunk(root, part, &files, &wanted, &mut found, &mut seen)?;
     }
     Ok(found)
 }
@@ -446,5 +1038,60 @@ mod tests {
             .unwrap()
             .push(json!({"kind":"ExprWithCleanups"}));
         assert!(read(&x).is_none());
+    }
+
+    #[test]
+    fn compares_masks_constants_and_setters_validate_types_and_receivers() {
+        let u_field = json!({"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":{"desugaredQualType":"unsigned long"},
+            "inner":[{"kind":"MemberExpr","name":"_id","referencedMemberDecl":"id","type":{"desugaredQualType":"const unsigned long"},"isArrow":true,
+            "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const conn *"}}]}]});
+        let eq0 = json!({"kind":"BinaryOperator","opcode":"==","type":{"qualType":"bool"},
+            "inner":[u_field, {"kind":"ImplicitCastExpr","castKind":"IntegralCast","type":{"desugaredQualType":"unsigned long"},
+                "inner":[{"kind":"IntegerLiteral","value":"0","type":{"qualType":"int"}}]}]});
+        assert_eq!(
+            read(&eq0),
+            Some(Read::CompareZero {
+                field: "_id".into(),
+                op: "==".into()
+            })
+        );
+        // Non-zero constant comparison is rejected.
+        let mut eq1 = eq0.clone();
+        eq1["inner"][1]["inner"][0]["value"] = json!("1");
+        assert!(read(&eq1).is_none());
+        // Signed field zero comparison is rejected so > 0 stays sound in Nat.
+        let mut signed_eq0 = eq0.clone();
+        signed_eq0["inner"][0]["type"]["desugaredQualType"] = json!("int");
+        signed_eq0["inner"][0]["inner"][0]["type"]["desugaredQualType"] = json!("const int");
+        assert!(read(&signed_eq0).is_none());
+
+        let mask = json!({"kind":"BinaryOperator","opcode":"&","type":{"desugaredQualType":"unsigned long"},
+            "inner":[u_field, {"kind":"ImplicitCastExpr","castKind":"IntegralCast","type":{"desugaredQualType":"unsigned long"},
+                "inner":[{"kind":"IntegerLiteral","value":"65535","type":{"qualType":"int"}}]}]});
+        assert_eq!(
+            read(&mask),
+            Some(Read::MaskPowerOfTwo {
+                field: "_id".into(),
+                modulus: 65536
+            })
+        );
+        // Non-(2^k - 1) mask is rejected.
+        let mut bad_mask = mask.clone();
+        bad_mask["inner"][1]["inner"][0]["value"] = json!("65534");
+        assert!(read(&bad_mask).is_none());
+
+        let set_nodes = vec![
+            json!({"kind":"ParmVarDecl","id":"p1","name":"v","type":{"qualType":"int *"}}),
+            json!({"kind":"CompoundStmt","inner":[
+                {"kind":"BinaryOperator","opcode":"=","type":{"qualType":"int *"},"inner":[
+                    {"kind":"MemberExpr","name":"_p","referencedMemberDecl":"f1","isArrow":true,"type":{"qualType":"int *"},
+                     "inner":[{"kind":"CXXThisExpr","type":{"qualType":"box *"}}]},
+                    {"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":{"qualType":"int *"},
+                     "inner":[{"kind":"DeclRefExpr","type":{"qualType":"int *"},"referencedDecl":{"id":"p1","name":"v"}}]}
+                ]}
+            ]}),
+        ];
+        assert!(matches!(setter(&set_nodes, "box"), Some(Member::Setter { .. })));
+        assert!(setter(&set_nodes, "other").is_none());
     }
 }
