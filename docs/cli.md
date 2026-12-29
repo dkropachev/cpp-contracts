@@ -372,9 +372,16 @@ checker verifies each direct call against the intended helper, including
 the two optional accessors. Both pilots use the same checker for the
 linked executable mappings. Instruction interpretation, normal entry
 and loader behavior remain assumptions. Whole-program preservation is
-still unproved. Without an independent incremental
-matrix, `clean_equals_incremental` is false and the incremental digest is
-empty. The generic `exec matrix` command without a spec uses sample inputs.
+still unproved.
+
+The incremental pass reloads the 12 saved pilot receipts in reverse
+order. For each one it checks the digest from the clean pass, rebuilds
+the expected configuration and validates the live inputs and artifacts
+again. It then reconstructs the cells and reloads the boundary policy.
+`replayed_receipts` records the digests in replay order.
+`clean_equals_incremental` covers these pilot cells. Reuse of their
+artifacts establishes neither reproducible compilation nor full-program
+preservation. The generic `exec matrix` command without a spec uses sample inputs.
 
 #### Automatic member equations
 

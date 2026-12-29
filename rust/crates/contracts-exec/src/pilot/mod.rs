@@ -308,6 +308,39 @@ impl<'de> Deserialize<'de> for PilotEvidenceReceipt {
 }
 
 impl PilotEvidenceReceipt {
+    /// Reload a receipt from the cache under a digest retained independently
+    /// by the producer. Always verify the live inputs and artifacts as well.
+    pub fn replay(
+        config: &PilotConfig,
+        expected: &str,
+        validate: impl FnOnce(&Self) -> InvalidationReport,
+    ) -> Result<Self, ExecError> {
+        let path = strict_contained_path(
+            &config.work_dir,
+            &format!("{}_{}_receipt.json", config.pilot_name, config.profile_id),
+        )?;
+        let receipt: Self = serde_json::from_str(&read_regular_to_string(&path)?)?;
+        if receipt.pilot_name != config.pilot_name
+            || receipt.profile_id != config.profile_id
+            || receipt.receipt_sha256 != expected
+            || receipt.compute_sha256()? != expected
+        {
+            return Err(ExecError::Pilot("unexpected cached pilot identity".into()));
+        }
+        let report = validate(&receipt);
+        if !report.valid
+            || !report.invalidated_axes.is_empty()
+            || report.receipt_sha256 != expected
+            || report.pilot_name != receipt.pilot_name
+            || report.profile_id != receipt.profile_id
+        {
+            return Err(ExecError::Pilot(format!(
+                "cached pilot failed live validation: {:?}", report.diagnostics
+            )));
+        }
+        Ok(receipt)
+    }
+
     pub fn compute_sha256(&self) -> Result<String, ExecError> {
         #[derive(Serialize)]
         struct Seal<'a> {
