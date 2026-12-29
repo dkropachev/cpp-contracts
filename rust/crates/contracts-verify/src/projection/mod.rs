@@ -1,10 +1,12 @@
 mod arguments;
 mod live;
 mod pointer;
+mod receiver;
 mod reference;
 pub mod snapshot;
 mod source;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
+use contracts_exec::scalar_projection::receiver as sanitized;
 use contracts_exec::{
     llvm_ir::{compiler_command, discover_compiler, probe_compiler_identity},
     optional::{check, Projection},
@@ -257,11 +259,13 @@ fn empty_project(input: &Value, bridge: bool, preserved: Preserved) -> Result<An
             "empty_method"
         }
     };
-    if backend["body"] != json!(expected)
-        || locations.len() != 1
-        || locations[0]["calls"] != json!({})
-        || locations[0]["symbol"] != symbol
-        || locations[0]["size"] != expected.code.len() / 2
+    let guarded = matches!(preserved, Preserved::Fields) && receiver::guarded(b)?;
+    if !guarded
+        && (backend["body"] != json!(expected)
+            || locations.len() != 1
+            || locations[0]["calls"] != json!({})
+            || locations[0]["symbol"] != symbol
+            || locations[0]["size"] != expected.code.len() / 2)
     {
         return Err("empty implementation mismatch".into());
     }
@@ -305,6 +309,9 @@ invariant args frame observe = refl
         );
         project.show_theorem(format!("{module}.invariant"));
     }
+    if guarded && bridge {
+        receiver::bridge(b, &mut project, &mut text, module);
+    }
     project.add_file("src/Lib.antt", crate::members::source_text(input, &text)?);
     Ok(project)
 }
@@ -325,11 +332,13 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let locations = backend["linked_image"]["locations"]
         .as_array()
         .ok_or("missing symbol locations")?;
+    let guarded = receiver::guarded(b)?;
     if projection.value != expected
-        || backend["body"] != json!(projection.body())
-        || locations.len() != 1
-        || locations[0]["symbol"] != projection.symbol
-        || locations[0]["size"] != 3
+        || (!guarded
+            && (backend["body"] != json!(projection.body())
+                || locations.len() != 1
+                || locations[0]["symbol"] != projection.symbol
+                || locations[0]["size"] != 3))
     {
         return Err("constant does not match the implementation".into());
     }
@@ -389,6 +398,9 @@ literal_result args frame = refl
     project.show_theorem(format!("{module}.literal_result"));
     if stack {
         arguments::prove_stack(&mut project, &mut theorem, &[], module);
+    }
+    if module == "constant_bridge" {
+        receiver::bridge(&binding["binding"], &mut project, &mut theorem, module);
     }
     project.add_file(
         "src/Lib.antt",
@@ -808,7 +820,16 @@ pub fn verify(
     if matches!(selection, Selection::Unsigned(_)) && !debug {
         return Err("unsigned constant requires the supported Debug ABI".into());
     }
-    if debug && !matches!(selection, Selection::Arguments(_) | Selection::Unsigned(_)) {
+    if debug
+        && !matches!(
+            selection,
+            Selection::Arguments(_)
+                | Selection::Unsigned(_)
+                | Selection::Empty(_)
+                | Selection::Pointer(_)
+                | Selection::Constant(_)
+        )
+    {
         return Err("unsupported Debug projection".into());
     }
     flags(
@@ -993,7 +1014,9 @@ pub fn verify(
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let empty = source::empty(spec, first, &source, &roots)
                 .ok_or("unsupported empty method or contract")?;
-            (vec![contracts_exec::scalar_projection::check_empty(&empty,layout,&ir,&rebuilt,image)?],json!([
+            (vec![if debug {
+             sanitized::check(sanitized::Method::Empty(empty),layout,&ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::check_empty(&empty,layout,&ir,&rebuilt,image)? }],json!([
                 "The receiver is live and aligned. Its selected fields have stable initialized model values and no interfering writer.",
                 "Only the selected implementation is checked. Callers establish the dispatch target and valid System V call and return state."
             ]))
@@ -1017,7 +1040,9 @@ pub fn verify(
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let f = source::pointer(spec, first, &source, &roots)
                 .ok_or("unsupported constant pointer definition or contract")?;
-            (vec![contracts_exec::scalar_projection::pointer::check(&f,layout,&ir,&rebuilt,image)?],json!([
+            (vec![if debug {
+             sanitized::check(sanitized::Method::Pointer(f),layout,&ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::pointer::check(&f,layout,&ir,&rebuilt,image)? }],json!([
                 "The specified symbol is entered with a live receiver and the System V ABI. The caller must establish the dispatch target.",
                 "Loaded code and any selected read-only string mapping remain unchanged. Only the returned pointer and its nullness are checked."
             ]))
@@ -1036,7 +1061,9 @@ pub fn verify(
             let literal =
                 source::constant(spec.constant, spec.guard.as_deref(), first, &source, &roots)
                     .ok_or("unsupported Boolean return or contract")?;
-            (vec![contracts_exec::scalar_projection::check_constant(&literal, layout, &ir, &rebuilt, image)?], json!([
+            (vec![if debug {
+             sanitized::check(sanitized::Method::Boolean(literal),layout,&ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, &ir, &rebuilt, image)? }], json!([
                 "A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply.",
                 "Only this exact implementation is checked. Callers must establish the dispatch target."
             ]))
@@ -1127,6 +1154,12 @@ pub fn verify(
                     .ok_or("missing projection premises")?
                     .push(json!(premise));
             }
+        }
+        if backend.get("receiver_guard").is_some() {
+            premises
+                .as_array_mut()
+                .ok_or("missing receiver premises")?
+                .push(json!(sanitized::PREMISE));
         }
         if debug && matches!(selection, Selection::Arguments(_)) {
             premises

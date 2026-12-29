@@ -1,10 +1,11 @@
-//! Exact x86-64 SysV leaf projections. A single compilation can supply many
-//! methods. Each is empty, returns a Boolean literal or accesses one field at its
-//! Clang layout offset, with no other instructions or relocations.
+//! Exact x86-64 SysV projections for small C++ functions. Each rule
+//! checks the full instruction stream. The receiver rule also binds the
+//! two relocations in Clang's conditional sanitizer call.
 pub mod arguments;
 pub mod inline;
 pub mod pair;
 pub mod pointer;
+pub mod receiver;
 pub mod reference;
 pub mod unsigned;
 use crate::{

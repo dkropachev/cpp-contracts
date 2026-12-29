@@ -37,6 +37,7 @@ pub(super) fn address(b: &Value) -> Result<u32> {
                 && !text.contains('\0')
         }
     };
+    let guarded = super::receiver::guarded(b)?;
     if !valid
         || spec.pointer_return != method.value
         || b["name"]
@@ -44,11 +45,12 @@ pub(super) fn address(b: &Value) -> Result<u32> {
             .and_then(|s| s.rsplit_once("::"))
             .map(|x| x.0)
             != Some(method.receiver.as_str())
-        || backend["body"] != json!(body)
-        || locs.len() != 1
-        || locs[0]["symbol"] != method.symbol
-        || locs[0]["size"] != body.code.len() / 2
-        || locs[0]["calls"] != json!({})
+        || (!guarded
+            && (backend["body"] != json!(body)
+                || locs.len() != 1
+                || locs[0]["symbol"] != method.symbol
+                || locs[0]["size"] != body.code.len() / 2
+                || locs[0]["calls"] != json!({})))
     {
         return Err("inconsistent pointer return".into());
     }
@@ -88,6 +90,7 @@ address args frame = refl
 "
         ));
         project.show_theorem("pointer_bridge.address".to_owned());
+        super::receiver::bridge(b, &mut project, &mut code, module);
     }
     project.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
     Ok(project)
