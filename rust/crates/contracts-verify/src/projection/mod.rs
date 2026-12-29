@@ -1,4 +1,5 @@
 mod arguments;
+mod codegen;
 mod live;
 mod plan;
 mod pointer;
@@ -744,6 +745,18 @@ pub fn verify(
     database: &Path,
     image: &Path,
 ) -> Result<Value> {
+    verify_in_plan(root, config, profile, spec_file, database, image, &codegen::Cache::default())
+}
+
+fn verify_in_plan(
+    root: &Path,
+    config: &Path,
+    profile: &str,
+    spec_file: &Path,
+    database: &Path,
+    image: &Path,
+    cache: &codegen::Cache,
+) -> Result<Value> {
     let root = root.canonicalize()?;
     let config_sha = sha256_file(config)?;
     let cfg = contracts_schema::load_config(config)?;
@@ -856,7 +869,6 @@ pub fn verify(
     let work = tempfile::tempdir()?;
     let dep = work.path().join("deps");
     let ll = work.path().join("unit.ll");
-    let rebuilt = work.path().join("unit.o");
     let compile = |extra: &[&str], dest: Option<&Path>| -> Result<_> {
         let mut cmd = compiler_command(&compiler);
         cmd.current_dir(build)
@@ -927,18 +939,41 @@ pub fn verify(
     if matches!(selection, Selection::Inline(_)) {
         llvm_flags.push("-gline-tables-only");
     }
-    let (layout, llvm_deps) = compile(&llvm_flags, Some(&ll))?;
-    let (_, obj_deps) = compile(&["-c"], Some(&rebuilt))?;
     if (unit != source && deps.get(&sc.source_relpath) != Some(&source_sha))
         || initial_deps != deps
-        || llvm_deps != deps
-        || obj_deps != deps
-        || sha256_file(&rebuilt)? != sha256_file(&object)?
     {
         return Err("build object or dependency mismatch".into());
     }
-    let layout = std::str::from_utf8(&layout)?;
-    let ir = contracts_schema::read_regular_to_string(&ll)?;
+    let expanded_sha = sha256_bytes(&expanded);
+    let deps_sha = canonical_json_sha256(&deps)?;
+    let db_sha = sha256_bytes(&db);
+    let object_sha = sha256_file(&object)?;
+    // The filter affects only the per-request AST. Every input to the two
+    // code generation commands must agree before their output can be shared.
+    let key = canonical_json_sha256(&(
+        &root, profile, &config_sha, &compiler, build, &args, &db_sha, &unit, &unit_sha,
+        &expanded_sha, &deps_sha, &llvm_flags, &object_sha,
+    ))?;
+    let generated = cache.get(key, || {
+        let files = tempfile::tempdir()?;
+        let rebuilt = files.path().join("unit.o");
+        let (layout, llvm_deps) = compile(&llvm_flags, Some(&ll))?;
+        let (_, obj_deps) = compile(&["-c"], Some(&rebuilt))?;
+        if llvm_deps != deps || obj_deps != deps || sha256_file(&rebuilt)? != object_sha {
+            return Err("build object or dependency mismatch".into());
+        }
+        Ok(codegen::Unit {
+            files,
+            layout: String::from_utf8(layout)?,
+            ir: contracts_schema::read_regular_to_string(&ll)?,
+        })
+    })?;
+    let rebuilt = generated.object();
+    if sha256_file(&rebuilt)? != object_sha {
+        return Err("rebuilt object changed".into());
+    }
+    let layout = generated.layout.as_str();
+    let ir = generated.ir.as_str();
     let (backends, premises) = match &selection {
         Selection::Inline(spec) => {
             use contracts_exec::scalar_projection::inline;
@@ -969,7 +1004,7 @@ pub fn verify(
                     object: &rebuilt,
                     annotated: &annotated,
                     image,
-                    ir: &ir,
+                    ir,
                     layout,
                 },
             )?;
@@ -1003,7 +1038,7 @@ pub fn verify(
         Selection::Nullable(spec) => {
             let projection = source::extract(spec, first, &source, &ast)
                 .ok_or("unsupported nullable source or contract")?;
-            (vec![check(&projection,layout,&ir,&rebuilt,image)?],json!([
+            (vec![check(&projection,layout,ir,&rebuilt,image)?],json!([
                 "The supplied relation defines the contract predicate for this build.",
                 "Slot 4 is pointer presence. Slot 8 is the initialized unsigned field when present.",
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
@@ -1014,7 +1049,7 @@ pub fn verify(
             let field = source::reference(spec, first, &source, &roots)
                 .ok_or("unsupported direct reference or contract")?;
             let backend = contracts_exec::scalar_projection::reference::check(
-                &field, layout, &ir, &rebuilt, image,
+                &field, layout, ir, &rebuilt, image,
             )?;
             (vec![backend], json!([
                 "Equality denotes reference identity. Slot 4 holds the address of the named direct field.",
@@ -1028,7 +1063,7 @@ pub fn verify(
                 .ok_or("unsupported empty function or argument contract")?;
             use contracts_exec::scalar_projection::arguments as abi;
             let check = if debug { abi::spill::check } else { abi::check };
-            let backend = check(&f, layout, &ir, &rebuilt, image)?;
+            let backend = check(&f, layout, ir, &rebuilt, image)?;
             (vec![backend], json!([
                 "Each slot represents an initialized parameter value or a live, stable referent. Equality is reflexive and there is no interference.",
                 "The caller enters the selected implementation with valid System V call and return state. Argument evaluation and dispatch are caller obligations."
@@ -1039,8 +1074,8 @@ pub fn verify(
             let empty = source::empty(spec, first, &source, &roots)
                 .ok_or("unsupported empty method or contract")?;
             (vec![if debug {
-             sanitized::check(sanitized::Method::Empty(empty),layout,&ir,&rebuilt,image)?
-            } else { contracts_exec::scalar_projection::check_empty(&empty,layout,&ir,&rebuilt,image)? }],json!([
+             sanitized::check(sanitized::Method::Empty(empty),layout,ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::check_empty(&empty,layout,ir,&rebuilt,image)? }],json!([
                 "The receiver is live and aligned. Its selected fields have stable initialized model values and no interfering writer.",
                 "Only the selected implementation is checked. Callers establish the dispatch target and valid System V call and return state."
             ]))
@@ -1050,7 +1085,7 @@ pub fn verify(
             let (pair, expression, clause) = source::pair(spec, first, &source, &roots)
                 .ok_or("unsupported two-field source or contract")?;
             let mut backend = contracts_exec::scalar_projection::pair::check(
-                &pair, layout, &ir, &rebuilt, image,
+                &pair, layout, ir, &rebuilt, image,
             )?;
             backend["expression"] = json!(expression);
             backend["clause"] = json!(clause);
@@ -1065,8 +1100,8 @@ pub fn verify(
             let f = source::pointer(spec, first, &source, &roots)
                 .ok_or("unsupported constant pointer definition or contract")?;
             (vec![if debug {
-             sanitized::check(sanitized::Method::Pointer(f),layout,&ir,&rebuilt,image)?
-            } else { contracts_exec::scalar_projection::pointer::check(&f,layout,&ir,&rebuilt,image)? }],json!([
+             sanitized::check(sanitized::Method::Pointer(f),layout,ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::pointer::check(&f,layout,ir,&rebuilt,image)? }],json!([
                 "The specified symbol is entered with a live receiver and the System V ABI. The caller must establish the dispatch target.",
                 "Loaded code and any selected read-only string mapping remain unchanged. Only the returned pointer and its nullness are checked."
             ]))
@@ -1076,7 +1111,7 @@ pub fn verify(
             let literal = source::unsigned(spec.unsigned_constant, debug, first, &source, &roots)
                 .ok_or("unsupported unsigned literal or contract")?;
             let proof = contracts_exec::scalar_projection::unsigned::check(
-                &literal, layout, &ir, &rebuilt, image,
+                &literal, layout, ir, &rebuilt, image,
             )?;
             (vec![proof], json!([unsigned_premise(literal.entry)]))
         }
@@ -1086,8 +1121,8 @@ pub fn verify(
                 source::constant(spec.constant, spec.guard.as_deref(), first, &source, &roots)
                     .ok_or("unsupported Boolean return or contract")?;
             (vec![if debug {
-             sanitized::check(sanitized::Method::Boolean(literal),layout,&ir,&rebuilt,image)?
-            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, &ir, &rebuilt, image)? }], json!([
+             sanitized::check(sanitized::Method::Boolean(literal),layout,ir,&rebuilt,image)?
+            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, ir, &rebuilt, image)? }], json!([
                 "A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply.",
                 "Only this exact implementation is checked. Callers must establish the dispatch target."
             ]))
@@ -1139,14 +1174,13 @@ pub fn verify(
                     .into());
                 }
             }
-            (contracts_exec::scalar_projection::check(&fields,layout,&ir,&rebuilt,image)?,json!([
+            (contracts_exec::scalar_projection::check(&fields,layout,ir,&rebuilt,image)?,json!([
                 "Only this exact implementation is checked. Callers must establish the dispatch target.",
                 "Slot 4 models the field. Reads require an initialized value. Writes require exclusive access and a writable receiver.",
                 "The value is the zero-extended integer bit pattern or a canonical Boolean byte (0 or 1).",
                 "A live aligned receiver, no interference, Clang layout, System V entry and unchanged loaded code apply."]))
         }
     };
-    let object_sha = sha256_file(&object)?;
     let image_sha = sha256_file(image)?;
     let mut reports = vec![];
     for (index, ((_, t), backend)) in targets.iter().zip(backends).enumerate() {
@@ -1220,8 +1254,8 @@ pub fn verify(
         }
         let binding = json!({"specification":specification,"spec_sha256":sha256_bytes(&spec_bytes),"profile":profile,"config_sha256":config_sha,"compiler":compiler,"source":sc.source_relpath,
             "source_sha256":source_sha,"translation_unit":unit_rel,"translation_unit_sha256":unit_sha,"sidecar_sha256":sc.sha256,"contract_sha256":t.block_sha256,"owner":t.bind.owner,
-            "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":sha256_bytes(&db),"arguments":args,
-            "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
+            "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":db_sha,"arguments":args,
+            "preprocessed_sha256":expanded_sha,"dependencies_sha256":deps_sha,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
             Selection::Inline(spec) => {
                 let kind = if spec.inline_site.and_pointer_or.is_some() {

@@ -1,6 +1,6 @@
 //! Compiler work can overlap. The backend owns one reusable Bazel workspace,
 //! and snapshot identities depend on plan order, including scalar groups.
-use super::{verify, Checked, Request, Result};
+use super::{codegen, verify_in_plan, Checked, Request, Result};
 use contracts_schema::strict_contained_path;
 use std::{collections::VecDeque, path::Path};
 
@@ -14,18 +14,20 @@ impl Checked {
     ) -> Result<Vec<Self>> {
         let root = root.canonicalize()?;
         let mut proofs = Vec::new();
+        let units = codegen::Cache::default();
         ordered(
             requests,
             workers,
             |request| {
                 let spec = strict_contained_path(&root, &request.spec)?;
-                let source = verify(
+                let source = verify_in_plan(
                     &root,
                     &root.join("contracts.toml"),
                     &request.profile,
                     &spec,
                     &request.database,
                     &request.image,
+                    &units,
                 )?;
                 if source.get("site_outcome").is_some() {
                     return Err(
