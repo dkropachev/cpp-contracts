@@ -470,6 +470,14 @@ the database digest and checks the preprocessed inputs and resolved
 dependencies of each batch. The build here supplies parser headers. Use
 `contracts projection` for checks against a production translation unit.
 
+For private headers that require prior declarations, the C++ frontend
+can check a header through an owning translation unit. The Seastar adapter
+selects `src/core/file.cc` for `src/core/syscall_result.hh` and
+`src/net/native-stack.cc` for `src/net/native-stack-impl.hh`. Both files
+must appear in the compiler's dependencies. Replay reconstructs the
+include from the adapter, checks the exact set of target files, and
+recomputes each digest. This covers the selected include context only.
+
 #### Deleted C++ declarations
 
 The verifier checks declarations in public headers, private headers and
