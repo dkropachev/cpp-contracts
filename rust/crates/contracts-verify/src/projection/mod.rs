@@ -294,6 +294,52 @@ load{reg} regs mem frame = refl
         ));
         project.show_theorem(format!("inline_bridge.load{reg}"));
     }
+    if item["kind"] == "inline-pointer-guard" {
+        let mut seen = std::collections::BTreeSet::new();
+        for loc in locations {
+            let reg = loc["receiver_register"]
+                .as_u64()
+                .ok_or("missing receiver")?;
+            let other = loc["guard"]["other_offset"]
+                .as_u64()
+                .ok_or("missing second field")?;
+            if !seen.insert((reg, other)) {
+                continue;
+            }
+            let name = format!("other_{reg}_{other}");
+            code.push_str(&format!(
+                "
+pub {name} : (regs mem frame : ℕ → ℕ) →
+    let m = put (put frame 8 (mem ((regs {reg} + {other}) % 18446744073709551616))) 0 0 in
+    run (finish 1 (cell (literal 8)) (literal 0)) regs m ≡
+    put (put (put m 0 1) 1 (mem ((regs {reg} + {other}) % 18446744073709551616))) 3 0
+{name} regs mem frame = refl
+"
+            ));
+            project.show_theorem(format!("inline_bridge.{name}"));
+        }
+        // Every admitted site has the same three JNEs with this exact polarity.
+        for mask in 0..8 {
+            let (a, b, c) = (mask >> 2, (mask >> 1) & 1, mask & 1);
+            let result = u8::from(a == 1 && (b == 1 || c == 1));
+            let name = format!("guard_{a}_{b}_{c}");
+            code.push_str(&format!(
+                "
+pub {name} : (args frame : ℕ → ℕ) →
+    let m = put (put (put (put frame 4 {a}) 6 {b}) 8 {c}) 0 0 in
+    run (branch (negate (equal (cell (literal 4)) (literal 1)))
+                (finish 1 (literal 0) (literal 0))
+                (branch (cell (literal 6)) (finish 1 (literal 1) (literal 0))
+                        (branch (negate (equal (cell (literal 8)) (literal 0)))
+                                (finish 1 (literal 1) (literal 0))
+                                (finish 1 (literal 0) (literal 0))))) args m ≡
+    put (put (put m 0 1) 1 {result}) 3 0
+{name} args frame = refl
+"
+            ));
+            project.show_theorem(format!("inline_bridge.{name}"));
+        }
+    }
     if item["kind"] == "inline-field-branch" {
         let when = item["binding"]["specification"]["inline_site"]["fallthrough_call"]["when"]
             .as_bool()
@@ -681,6 +727,10 @@ pub fn verify(
                 .ok_or("unsupported inline field or contract")?;
             let read = source::inline_read(first, &source, &unit, &roots)
                 .ok_or("unsupported inline read position")?;
+            if let Some(rule) = &spec.inline_site.and_pointer_or {
+                source::guard_field(&rule.or_field, first, &source, &roots)
+                    .ok_or("expected direct second Boolean field")?;
+            }
             let annotated = work.path().join("annotated.o");
             if compile(&["-c", "-gline-tables-only", "-gz=none"], Some(&annotated))?.1 != deps {
                 return Err("line-table dependencies changed".into());
@@ -697,7 +747,13 @@ pub fn verify(
                     layout,
                 },
             )?;
-            let premises = if spec.inline_site.string_choice.is_some() {
+            let premises = if spec.inline_site.and_pointer_or.is_some() {
+                json!([
+                    "Execution reaches the first comparison with a live receiver in the base register. Slots 4 and 8 hold the stable canonical Boolean bytes at the two offsets.",
+                    "The tested register represents the source pointer. Slot 6 is its non-null bit. Clang layout and locations, instruction boundaries and unchanged code apply.",
+                    "The proof covers the Boolean decision up to the checked successor addresses. Pointer provenance, successor bodies, other copies and the continuation remain open."
+                ])
+            } else if spec.inline_site.string_choice.is_some() {
                 json!([
                     "Execution reaches the first literal move with a live receiver in the comparison base register. Slot 4 holds its stable canonical Boolean byte.",
                     "The Clang layout and locations, instruction boundaries, fixed executable addresses and unchanged read-only data and code apply.",
@@ -826,7 +882,9 @@ pub fn verify(
             "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
             Selection::Inline(spec) => {
-                let kind = if spec.inline_site.string_choice.is_some() {
+                let kind = if spec.inline_site.and_pointer_or.is_some() {
+                    "inline-pointer-guard"
+                } else if spec.inline_site.string_choice.is_some() {
                     "inline-string-choice"
                 } else if spec.inline_site.fallthrough_call.is_some() {
                     "inline-field-branch"

@@ -1,7 +1,8 @@
 //! Evidence for a direct Boolean getter at a named caller position.
-//! Claims cover a load, a conditional call or a conditional pointer selection.
+//! Claims cover a load, a conditional call, a pointer selection or a compound condition.
 pub mod branch;
 pub mod choice;
+pub mod guard;
 use super::{access, bad, target, Field};
 use crate::{
     linked::mapped_function,
@@ -27,13 +28,23 @@ pub struct Site {
     pub fallthrough_call: Option<branch::Call>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub string_choice: Option<choice::Strings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub and_pointer_or: Option<guard::Guard>,
 }
 
 impl Site {
     fn folded(&self) -> bool {
-        self.fallthrough_call.is_some() || self.string_choice.is_some()
+        self.actions() != 0
+    }
+    fn actions(&self) -> u8 {
+        u8::from(self.fallthrough_call.is_some())
+            + u8::from(self.string_choice.is_some())
+            + u8::from(self.and_pointer_or.is_some())
     }
     fn column_in_caller(&self) -> u64 {
+        if let Some(g) = &self.and_pointer_or {
+            return g.and_column;
+        }
         self.string_choice
             .as_ref()
             .map_or(self.column, |x| x.expression_column)
@@ -323,6 +334,7 @@ fn llvm(
     read: &Read<'_>,
     site: &Site,
     offset: i32,
+    predicate: Option<&guard::Predicate<'_>>,
 ) -> Result<(String, Option<u8>)> {
     let meta: BTreeMap<_, _> = ir
         .lines()
@@ -379,6 +391,9 @@ fn llvm(
         } else if let Some(rule) = &site.string_choice {
             code.push('\n');
             code.push_str(&choice::llvm(ir, body, line, &meta, read, site, rule)?);
+        } else if let Some(pred) = predicate {
+            code.push('\n');
+            code.push_str(&pred.llvm(body, line, &meta, read, site, base)?);
         }
         reads.push((code, argument));
     }
@@ -391,13 +406,38 @@ fn llvm(
 pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> Result<Value> {
     use crate::target_x86_64::elf_obj::{ET_DYN, ET_EXEC};
     target(files.ir)?;
+    let predicate = if let Some(rule) = &site.and_pointer_or {
+        let other = Field {
+            name: rule.or_field.clone(),
+            spelling: "bool".into(),
+            ..f.clone()
+        };
+        let offset = access(files.layout, &other)?.offset;
+        if offset <= 0
+            || rule.or_field == f.name
+            || rule.when_false == rule.when_true
+            || rule.when_true.contains(&0)
+            || rule.when_false.contains(&0)
+            || !(site.column < rule.and_column
+                && rule.and_column < rule.pointer_column
+                && rule.pointer_column < rule.or_column)
+        {
+            return Err("invalid guard fields or locations".into());
+        }
+        Some(guard::Predicate { rule, offset })
+    } else {
+        None
+    };
     let access = access(files.layout, f)?;
     if !f.inline
         || f.write
         || !f.boolean
         || f.local_file.is_some()
         || access.offset <= 0
-        || (site.fallthrough_call.is_some() && site.string_choice.is_some())
+        || site.actions() > 1
+        || predicate
+            .as_ref()
+            .is_some_and(|p| p.offset == access.offset)
         || site.line == 0
         || site.column == 0
         || site.callers.is_empty()
@@ -449,7 +489,14 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
     let mut locations = vec![];
     for name in &site.callers {
         let symbol = object.get_function(name)?;
-        let (ir, argument) = llvm(files.ir, name, read, site, access.offset)?;
+        let (ir, argument) = llvm(
+            files.ir,
+            name,
+            read,
+            site,
+            access.offset,
+            predicate.as_ref(),
+        )?;
         let (start, segment, bytes) = mapped_function(&data, &envelope, &tables, name)?;
         let base = tables.text_symbols[name].0;
         if bytes.len() != symbol.size {
@@ -540,6 +587,24 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
                 )?;
             }
             (reg, Some(("choice", result)))
+        } else if let Some(pred) = &predicate {
+            let (reg, imm) = branch::compare(code, access.offset).ok_or_else(bad)?;
+            if imm != 1 {
+                return Err("expected first comparison against one".into());
+            }
+            let machine = guard::Machine {
+                symbol,
+                original: &original,
+                image: &linked,
+                bytes,
+                base,
+                tool: &lines,
+                annotated: files.annotated,
+            };
+            (
+                reg,
+                Some(("guard", machine.check(pc, reg, read, site, pred)?)),
+            )
         } else {
             (decode(code, access.offset).ok_or_else(bad)?, None)
         };
