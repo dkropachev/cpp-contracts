@@ -537,6 +537,22 @@ state. Only control, return and exception metadata may change. The
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
 
+A const getter in a primary class template can also establish its source
+contract when Clang resolves the entire operation before substitution.
+The header probe requires a direct load of one fixed scalar field, optionally
+compared with literal zero using built-in `==` or `!=`. It matches the
+field declaration in the primary record, the receiver, the result type
+and all contract clauses. A named Boolean requirement on `self` remains a
+caller obligation. The report records the type, field and operation under
+`primary_read`.
+
+For example, `size_t size() const { return count; }` can qualify when
+`count` is a `size_t` member independent of the template argument. A
+dependent conversion or an overloaded comparison cannot qualify. An
+observed specialization alone provides no evidence for the primary
+definition. Specializations, overrides and generated code still need
+separate checks.
+
 A non-template `void` setter can also satisfy the complete source
 contract. It must assign a single field from its only scalar or pointer
 parameter, or assign a Boolean literal without parameters. It must

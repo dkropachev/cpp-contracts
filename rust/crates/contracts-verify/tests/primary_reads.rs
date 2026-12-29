@@ -1,0 +1,215 @@
+//! Only the resolved read in a primary template can establish the source
+//! contract. A concrete specialization with the right bytes is insufficient.
+use contracts_frontend_cpp::members::{extract_with_primary_reads, Member, Read};
+use contracts_sidecar::TargetBlock;
+use contracts_verify::members::{equation, primary_read_contract, pure_source_contract};
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn target() -> String {
+    let bind = json!({"canonical_signature":"unsigned long () const noexcept",
+        "id":"clang:box_size","owner":{"column":5,"file":"box.hh","line":10,"offset":100},
+        "ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},
+        "template_context":[{"constraints":[],"display_name":"box<T>","kind":"ClassTemplate","name":"box","usr":"c:@N@demo@ST>1#T@box"}],
+        "template_parameters":[],"toolchain":"tc"});
+    format!("//@ target demo::box::size() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.count\n//@ throws false\n//@ modifies nothing\nunsigned long c1(const void* self) noexcept;\n")
+}
+
+fn parse(source: &str) -> TargetBlock {
+    contracts_sidecar::parse_sidecar_str("box.hh.contracts.hpp", source, Some("box.hh"))
+        .unwrap()
+        .target_blocks
+        .remove(0)
+}
+
+fn declaration() -> Value {
+    let field = json!({"kind":"FieldDecl","id":"field","name":"count","type":{"qualType":"size_t","desugaredQualType":"unsigned long"}});
+    let member = json!({"kind":"MemberExpr","name":"count","isArrow":true,"referencedMemberDecl":"field","valueCategory":"lvalue",
+        "type":{"qualType":"const size_t","desugaredQualType":"const unsigned long"},
+        "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const demo::box<T> *"}}]});
+    let cast = json!({"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":field["type"],"inner":[member]});
+    let body = json!({"kind":"CompoundStmt","inner":[{"kind":"ReturnStmt","inner":[cast]}]});
+    let method = json!({"kind":"CXXMethodDecl","name":"size","type":{"qualType":"size_t () const noexcept"},
+        "loc":{"line":10,"col":5,"offset":100},"inner":[body]});
+    json!({"kind":"ClassTemplateDecl","name":"box","loc":{"file":"/repo/box.hh","line":1},
+        "inner":[{"kind":"CXXRecordDecl","name":"box","completeDefinition":true,"tagUsed":"struct","inner":[field,method]}]})
+}
+
+fn complete(source: &str, ast: &Value) -> bool {
+    let block = parse(source);
+    let stream = serde_json::to_string_pretty(ast).unwrap();
+    let batch =
+        extract_with_primary_reads(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
+    let Some(read) = batch.primary.get(&block.bind.id) else {
+        return false;
+    };
+    let member = &batch.members[&block.bind.id];
+    let Some(eq) = equation(member, &block.ensures()[0].text) else {
+        return false;
+    };
+    assert!(!pure_source_contract(&block, member, &eq));
+    primary_read_contract(&block, member, &eq, read)
+}
+
+#[test]
+fn requires_resolved_scalar_field_in_primary_definition() {
+    let source = target();
+    let ast = declaration();
+    assert!(complete(&source, &ast));
+    let mut duplicate = ast.clone();
+    duplicate["inner"]
+        .as_array_mut()
+        .unwrap()
+        .push(ast["inner"][0].clone());
+    assert!(!complete(&source, &duplicate));
+    let mut specialized = ast["inner"][0].clone();
+    specialized["kind"] = json!("ClassTemplateSpecializationDecl");
+    specialized["inner"][1]["mangledName"] = json!("concrete");
+    let mut both = ast.clone();
+    both["inner"]
+        .as_array_mut()
+        .unwrap()
+        .push(specialized.clone());
+    assert!(complete(&source, &both));
+    both["inner"][1]["inner"][1]["inner"][0]["inner"][0]["inner"][0] = json!({"kind":"CallExpr"});
+    assert!(!complete(&source, &both));
+    let mut single = ast.clone();
+    single["inner"][0] = specialized;
+    assert!(!complete(&source, &single));
+    for (path, value) in [
+        ("/inner/0/tagUsed", json!("union")),
+        ("/inner/0/inner/0/id", json!("another")),
+        (
+            "/inner/0/inner/0/type/desugaredQualType",
+            json!("type-parameter-0-0"),
+        ),
+        ("/inner/0/inner/0/isBitfield", json!(true)),
+        ("/inner/0/inner/0/mutable", json!(true)),
+        ("/inner/0/inner/1/virtual", json!(true)),
+        (
+            "/inner/0/inner/1/inner/0/inner/0/inner/0/castKind",
+            json!("IntegralCast"),
+        ),
+    ] {
+        let mut other = ast.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        other.pointer_mut(parent).unwrap()[field] = value;
+        assert!(!complete(&source, &other), "{path}");
+    }
+}
+
+#[test]
+fn complete_contract_checks_every_clause_and_equation() {
+    let source = target();
+    let ast = declaration();
+    let guarded = source.replace(
+        "//@ requires true",
+        "//@ antt live(self) -> bool\n//@ requires live(self)",
+    );
+    assert!(complete(&guarded, &ast));
+    for (from, to) in [
+        ("requires live(self)", "requires true"),
+        ("self.count", "self.other"),
+        ("throws false", "throws true"),
+        ("modifies nothing", "modifies self"),
+        ("//@ pure\n", ""),
+        (
+            "//@ throws false",
+            "//@ ensures live(self)\n//@ throws false",
+        ),
+    ] {
+        assert!(!complete(&guarded.replace(from, to), &ast), "{from}");
+    }
+    let block = parse(&source);
+    let stream = serde_json::to_string_pretty(&ast).unwrap();
+    let batch =
+        extract_with_primary_reads(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
+    let member = &batch.members[&block.bind.id];
+    let read = &batch.primary[&block.bind.id];
+    let eq = equation(member, "result == self.count").unwrap();
+    assert!(!primary_read_contract(
+        &block,
+        &Member::Getter(Read::Field("wrong".into())),
+        &eq,
+        read
+    ));
+    assert!(!primary_read_contract(&parse(&guarded), member, &eq, read));
+}
+
+#[test]
+fn comparison_requires_builtin_zero_test_on_the_same_field() {
+    let source = target()
+        .replace("unsigned long () const", "bool () const")
+        .replace("unsigned long c1", "bool c1")
+        .replace("result == self.count", "result == (self.count == 0)");
+    let mut ast = declaration();
+    let method = &mut ast["inner"][0]["inner"][1];
+    method["type"]["qualType"] = json!("bool () const noexcept");
+    let expr = &mut method["inner"][0]["inner"][0]["inner"][0];
+    let read = expr.take();
+    *expr = json!({"kind":"BinaryOperator","opcode":"==","type":{"qualType":"bool"},
+        "inner":[read,{"kind":"ImplicitCastExpr","castKind":"IntegralCast","type":{"qualType":"unsigned long"},
+            "inner":[{"kind":"IntegerLiteral","type":{"qualType":"int"},"value":"0"}]}]});
+    assert!(complete(&source, &ast));
+    assert!(!complete(&source.replace("count == 0", "count != 0"), &ast));
+    let expr = &mut ast["inner"][0]["inner"][1]["inner"][0]["inner"][0]["inner"][0];
+    expr["inner"][1]["inner"][0]["value"] = json!("1");
+    assert!(!complete(&source, &ast));
+    let expr = &mut ast["inner"][0]["inner"][1]["inner"][0]["inner"][0]["inner"][0];
+    expr["inner"][1]["inner"][0]["value"] = json!("0");
+    expr["kind"] = json!("CXXOperatorCallExpr");
+    assert!(!complete(&source, &ast));
+}
+
+#[test]
+fn clang_checks_the_primary_body_even_with_instantiations() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("box.hh");
+    for (ty, expr, expect) in [
+        ("word", "count", true),
+        ("word", "this->count", true),
+        ("volatile word", "count", false),
+        ("T", "count", false),
+        ("unsigned int", "count", false),
+        ("word", "count + 0", false),
+    ] {
+        let unit=format!("namespace demo {{\nusing word = unsigned long;\ntemplate<class T> struct box {{\n {ty} count;\n word size() const noexcept {{ return {expr}; }}\n}};\ntemplate struct box<word>;\n}}\n");
+        std::fs::write(&file, &unit).unwrap();
+        let out = std::process::Command::new(&compiler)
+            .args([
+                "-x",
+                "c++",
+                "-std=c++23",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=demo::box",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut block = parse(&target());
+        let pos = unit.find("size()").unwrap();
+        block.bind.owner.offset = Some(pos as u64);
+        block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
+        block.bind.owner.line = unit[..pos].lines().count();
+        let batch =
+            extract_with_primary_reads(tmp.path(), out.stdout.as_slice(), &[&block]).unwrap();
+        let result = batch.primary.get(&block.bind.id).is_some_and(|read| {
+            let member = &batch.members[&block.bind.id];
+            let eq = equation(member, "result == self.count").unwrap();
+            primary_read_contract(&block, member, &eq, read)
+        });
+        assert_eq!(result, expect, "{unit}");
+    }
+}
