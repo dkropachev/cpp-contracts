@@ -38,6 +38,10 @@ pub enum Read {
         field: String,
         op: String,
     },
+    CompareNullPtr {
+        field: String,
+        is_not_null: bool,
+    },
     MaskPowerOfTwo {
         field: String,
         modulus: u128,
@@ -81,6 +85,10 @@ pub enum Member {
     Setter {
         parameters: Vec<String>,
         assignments: BTreeMap<String, Initial>,
+    },
+    ConditionalSet {
+        zero_field: String,
+        bool_field: String,
     },
     NoOp,
 }
@@ -226,6 +234,19 @@ fn unsigned_field(n: &Value) -> Option<String> {
     field_with(n, unsigned_scalar)
 }
 
+fn pointer_field(n: &Value) -> Option<String> {
+    field_with(n, |t| value_type(t) && !scalar(t))
+}
+
+fn is_nullptr_literal(n: &Value) -> bool {
+    let mut cur = strip_noop(n);
+    while cur["kind"] == "ImplicitCastExpr" && cur["castKind"] == "NullToPointer" {
+        let Some(inner) = one(cur) else { return false };
+        cur = strip_noop(inner);
+    }
+    cur["kind"] == "CXXNullPtrLiteralExpr"
+}
+
 fn integer_literal(n: &Value) -> Option<u128> {
     let n = strip_noop(n);
     match n["kind"].as_str()? {
@@ -306,16 +327,56 @@ fn compare_zero(n: &Value) -> Option<Read> {
     if ty(n)? != "bool" {
         return None;
     }
-    if n["kind"] == "ImplicitCastExpr" && n["castKind"] == "IntegralToBoolean" {
-        let f = unsigned_field(one(n)?)?;
-        return Some(Read::CompareZero {
-            field: f,
-            op: ">".into(),
-        });
+    if matches!(
+        n["kind"].as_str(),
+        Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+    ) {
+        if n["castKind"] == "IntegralToBoolean" {
+            let f = unsigned_field(one(n)?)?;
+            return Some(Read::CompareZero {
+                field: f,
+                op: ">".into(),
+            });
+        }
+        if n["castKind"] == "PointerToBoolean" {
+            let f = pointer_field(one(n)?)?;
+            return Some(Read::CompareNullPtr {
+                field: f,
+                is_not_null: true,
+            });
+        }
+    }
+    if n["kind"] == "UnaryOperator" && n["opcode"] == "!" {
+        let inner = strip_noop(one(n)?);
+        if matches!(
+            inner["kind"].as_str(),
+            Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+        ) && inner["castKind"] == "PointerToBoolean"
+        {
+            let f = pointer_field(one(inner)?)?;
+            return Some(Read::CompareNullPtr {
+                field: f,
+                is_not_null: false,
+            });
+        }
     }
     if n["kind"] == "BinaryOperator" {
         let [a, b] = children(n) else { return None };
         let op = n["opcode"].as_str()?;
+        if matches!(op, "==" | "!=") {
+            if let Some(f) = pointer_field(a).filter(|_| is_nullptr_literal(b)) {
+                return Some(Read::CompareNullPtr {
+                    field: f,
+                    is_not_null: op == "!=",
+                });
+            }
+            if let Some(f) = pointer_field(b).filter(|_| is_nullptr_literal(a)) {
+                return Some(Read::CompareNullPtr {
+                    field: f,
+                    is_not_null: op == "!=",
+                });
+            }
+        }
         if let (Some(f), Some(0)) = (unsigned_field(a), integer_literal(b)) {
             if matches!(op, "==" | "!=" | ">") {
                 return Some(Read::CompareZero {
@@ -1003,6 +1064,7 @@ fn strip_comments(nodes: &[Value]) -> Vec<Value> {
                         | "FinalAttr"
                         | "AlwaysInlineAttr"
                         | "WarnUnusedResultAttr"
+                        | "DeprecatedAttr"
                 )
             )
         })
@@ -1010,26 +1072,148 @@ fn strip_comments(nodes: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
-    if node["isImplicit"] == true
-        || (!matches!(node["kind"].as_str(), Some("CXXMethodDecl" | "FunctionDecl"))
-            && node["mangledName"].as_str()?.is_empty())
-        || node["name"].as_str()? != block.qualified_name.rsplit("::").next()?
+fn negated_unsigned_field(n: &Value, record: &str) -> Option<(String, String)> {
+    let n = strip_noop(n);
+    if ty(n)? != "bool" {
+        return None;
+    }
+    if n["kind"] == "UnaryOperator" && n["opcode"] == "!" {
+        let cast = strip_noop(one(n)?);
+        if cast["kind"] == "ImplicitCastExpr" && cast["castKind"] == "IntegralToBoolean" {
+            let member = load_with(one(cast)?, unsigned_scalar)?;
+            if member["kind"] == "MemberExpr"
+                && member["isArrow"] == true
+                && one(member)?["kind"] == "CXXThisExpr"
+                && receiver_matches(member, record)
+            {
+                let decl_id = member["referencedMemberDecl"].as_str()?.to_owned();
+                if !decl_id.is_empty() {
+                    return Some((member["name"].as_str()?.to_owned(), decl_id));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn negated_bool_field(n: &Value, record: &str) -> Option<(String, String)> {
+    let n = strip_noop(n);
+    if ty(n)? != "bool" || n["kind"] != "UnaryOperator" || n["opcode"] != "!" {
+        return None;
+    }
+    let member = load_with(one(n)?, |t| t == "bool")?;
+    if member["kind"] == "MemberExpr"
+        && member["isArrow"] == true
+        && one(member)?["kind"] == "CXXThisExpr"
+        && receiver_matches(member, record)
+    {
+        let decl_id = member["referencedMemberDecl"].as_str()?.to_owned();
+        if !decl_id.is_empty() {
+            return Some((member["name"].as_str()?.to_owned(), decl_id));
+        }
+    }
+    None
+}
+
+fn conditional_set(body: &Value, record: &str) -> Option<Member> {
+    if body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let [if_stmt, else_ret] = children(body) else {
+        return None;
+    };
+    if if_stmt["kind"] != "IfStmt" || else_ret["kind"] != "ReturnStmt" {
+        return None;
+    }
+    let else_val = strip_noop(one(else_ret)?);
+    if else_val["kind"] != "CXXBoolLiteralExpr" || else_val["value"] != false {
+        return None;
+    }
+    let [cond, then_block] = children(if_stmt) else {
+        return None;
+    };
+    let cond = strip_noop(cond);
+    if cond["kind"] != "BinaryOperator" || cond["opcode"] != "&&" || ty(cond)? != "bool" {
+        return None;
+    }
+    let [c1, c2] = children(cond) else {
+        return None;
+    };
+    let ((zero_field, zero_id), (bool_field, bool_id)) =
+        match (negated_unsigned_field(c1, record), negated_bool_field(c2, record)) {
+            (Some(z), Some(b)) => (z, b),
+            _ => match (negated_bool_field(c1, record), negated_unsigned_field(c2, record)) {
+                (Some(b), Some(z)) => (z, b),
+                _ => return None,
+            },
+        };
+    if zero_field == bool_field || zero_id == bool_id || then_block["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let [assign, then_ret] = children(then_block) else {
+        return None;
+    };
+    if assign["kind"] != "BinaryOperator" || assign["opcode"] != "=" {
+        return None;
+    }
+    let [lhs, rhs] = children(assign) else {
+        return None;
+    };
+    if lhs["kind"] != "MemberExpr"
+        || lhs["isArrow"] != true
+        || one(lhs)?["kind"] != "CXXThisExpr"
+        || !receiver_matches(lhs, record)
+        || lhs["name"].as_str()? != bool_field
+        || lhs["referencedMemberDecl"].as_str()? != bool_id
+        || ty(lhs)? != "bool"
     {
         return None;
     }
-    match node["kind"].as_str()? {
+    let rhs = strip_noop(rhs);
+    if rhs["kind"] != "CXXBoolLiteralExpr" || rhs["value"] != true {
+        return None;
+    }
+    if then_ret["kind"] != "ReturnStmt" {
+        return None;
+    }
+    let then_val = strip_noop(one(then_ret)?);
+    if then_val["kind"] != "CXXBoolLiteralExpr" || then_val["value"] != true {
+        return None;
+    }
+    Some(Member::ConditionalSet {
+        zero_field,
+        bool_field,
+    })
+}
+
+pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
+    let kind = node["kind"].as_str()?;
+    let node_name = node["name"].as_str()?;
+    let block_name = block.qualified_name.rsplit("::").next()?;
+    let name_matches = if kind == "CXXConversionDecl" {
+        node_name.starts_with("operator ") && block_name.starts_with("operator ")
+    } else {
+        node_name == block_name
+    };
+    if node["isImplicit"] == true
+        || (!matches!(kind, "CXXMethodDecl" | "CXXConversionDecl" | "FunctionDecl")
+            && node["mangledName"].as_str()?.is_empty())
+        || !name_matches
+    {
+        return None;
+    }
+    match kind {
         "FunctionDecl" => {
             let executable = strip_comments(children(node));
             lower_stateless_return(block, &executable)
         }
-        "CXXMethodDecl" => {
+        "CXXMethodDecl" | "CXXConversionDecl" => {
             let executable = strip_comments(children(node));
             if block.bind.qualifiers.is_static {
                 return lower_stateless_return(block, &executable);
             }
             let (result_ty, signature) = split_signature(&block.bind.canonical_signature)?;
-            if result_ty == "void" {
+            if kind == "CXXMethodDecl" && result_ty == "void" {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if let Some((body, params)) = executable.split_last() {
                     if body["kind"] == "CompoundStmt"
@@ -1041,7 +1225,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 }
                 return setter(&executable, record, false);
             }
-            if lvalue_ref_type(result_ty) {
+            if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
                 if same_ref_target_type(record, result_ty) {
                     if let Some(fluent) = setter(&executable, record, true) {
@@ -1049,7 +1233,10 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                     }
                 }
             }
-            if executable.len() == 2 && result_ty == "bool" && executable[0]["kind"] == "ParmVarDecl"
+            if kind == "CXXMethodDecl"
+                && executable.len() == 2
+                && result_ty == "bool"
+                && executable[0]["kind"] == "ParmVarDecl"
             {
                 let body = &executable[1];
                 let ret = one(body)?;
@@ -1066,10 +1253,20 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 return None;
             }
             let body = &executable[0];
-            let ret = single_return_stmt(body)?;
-            let expression = one(ret)?;
             let record = block.qualified_name.rsplit_once("::")?.0;
             let templated = !block.bind.template_context.is_empty();
+            if kind == "CXXMethodDecl"
+                && result_ty == "bool"
+                && !templated
+                && !block.bind.qualifiers.is_const
+                && node["virtual"] != true
+            {
+                if let Some(cs) = conditional_set(body, record) {
+                    return Some(cs);
+                }
+            }
+            let ret = single_return_stmt(body)?;
+            let expression = one(ret)?;
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
                 if !same_ref_target_type(expr_ty, result_ty)
@@ -1166,7 +1363,13 @@ fn inspect_chunk(
         }
         if matches!(
             n["kind"].as_str(),
-            Some("CXXMethodDecl" | "CXXConstructorDecl" | "CXXDestructorDecl" | "FunctionDecl")
+            Some(
+                "CXXMethodDecl"
+                    | "CXXConversionDecl"
+                    | "CXXConstructorDecl"
+                    | "CXXDestructorDecl"
+                    | "FunctionDecl"
+            )
         ) {
             if let (Some(line), Some(col), Some(offset)) = (
                 loc["line"].as_u64(),
@@ -1695,5 +1898,151 @@ unsigned long c2(const void* self) noexcept;
         });
         let found = extract(root, &serde_json::to_string_pretty(&dup_plain).unwrap(), &[plain_block]).unwrap();
         assert!(!found.contains_key("clang:plain_size"));
+    }
+
+    #[test]
+    fn conversion_ops_nullptr_checks_and_conditional_set_validate_ast() {
+        let ptr_to_bool = json!({
+            "kind": "CXXFunctionalCastExpr",
+            "castKind": "PointerToBoolean",
+            "type": {"qualType": "bool"},
+            "inner": [{
+                "kind": "ImplicitCastExpr",
+                "castKind": "LValueToRValue",
+                "type": {"qualType": "void *"},
+                "inner": [{
+                    "kind": "MemberExpr",
+                    "name": "_impl",
+                    "isArrow": true,
+                    "referencedMemberDecl": "f_impl",
+                    "type": {"qualType": "void *const"},
+                    "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const seastar::deleter *"}}]
+                }]
+            }]
+        });
+        assert_eq!(
+            compare_zero(&ptr_to_bool),
+            Some(Read::CompareNullPtr {
+                field: "_impl".into(),
+                is_not_null: true
+            })
+        );
+        let neg_ptr = json!({
+            "kind": "UnaryOperator",
+            "opcode": "!",
+            "type": {"qualType": "bool"},
+            "inner": [ptr_to_bool]
+        });
+        assert_eq!(
+            compare_zero(&neg_ptr),
+            Some(Read::CompareNullPtr {
+                field: "_impl".into(),
+                is_not_null: false
+            })
+        );
+
+        let readers_zero = json!({
+            "kind": "UnaryOperator",
+            "opcode": "!",
+            "type": {"qualType": "bool"},
+            "inner": [{
+                "kind": "ImplicitCastExpr",
+                "castKind": "IntegralToBoolean",
+                "type": {"qualType": "bool"},
+                "inner": [{
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "unsigned int"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_readers",
+                        "isArrow": true,
+                        "referencedMemberDecl": "f_readers",
+                        "type": {"qualType": "unsigned int"},
+                        "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "seastar::shared_mutex *"}}]
+                    }]
+                }]
+            }]
+        });
+        let writer_false = json!({
+            "kind": "UnaryOperator",
+            "opcode": "!",
+            "type": {"qualType": "bool"},
+            "inner": [{
+                "kind": "ImplicitCastExpr",
+                "castKind": "LValueToRValue",
+                "type": {"qualType": "bool"},
+                "inner": [{
+                    "kind": "MemberExpr",
+                    "name": "_writer",
+                    "isArrow": true,
+                    "referencedMemberDecl": "f_writer",
+                    "type": {"qualType": "bool"},
+                    "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "seastar::shared_mutex *"}}]
+                }]
+            }]
+        });
+        let then_block = json!({
+            "kind": "CompoundStmt",
+            "inner": [
+                {
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": {"qualType": "bool"},
+                    "inner": [
+                        {
+                            "kind": "MemberExpr",
+                            "name": "_writer",
+                            "isArrow": true,
+                            "referencedMemberDecl": "f_writer",
+                            "type": {"qualType": "bool"},
+                            "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "seastar::shared_mutex *"}}]
+                        },
+                        {"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": true}
+                    ]
+                },
+                {
+                    "kind": "ReturnStmt",
+                    "inner": [{"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": true}]
+                }
+            ]
+        });
+        let try_lock_body = json!({
+            "kind": "CompoundStmt",
+            "inner": [
+                {
+                    "kind": "IfStmt",
+                    "inner": [
+                        {
+                            "kind": "BinaryOperator",
+                            "opcode": "&&",
+                            "type": {"qualType": "bool"},
+                            "inner": [readers_zero, writer_false]
+                        },
+                        then_block
+                    ]
+                },
+                {
+                    "kind": "ReturnStmt",
+                    "inner": [{"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": false}]
+                }
+            ]
+        });
+        assert_eq!(
+            conditional_set(&try_lock_body, "seastar::shared_mutex"),
+            Some(Member::ConditionalSet {
+                zero_field: "_readers".into(),
+                bool_field: "_writer".into(),
+            })
+        );
+        // Writing the wrong field (different decl id) must be rejected.
+        let mut wrong_decl = try_lock_body.clone();
+        wrong_decl["inner"][0]["inner"][1]["inner"][0]["inner"][0]["referencedMemberDecl"] =
+            json!("f_other");
+        assert!(conditional_set(&wrong_decl, "seastar::shared_mutex").is_none());
+        // Returning true on failure must be rejected.
+        let mut bad_ret = try_lock_body.clone();
+        bad_ret["inner"][1]["inner"][0]["value"] = json!(true);
+        assert!(conditional_set(&bad_ret, "seastar::shared_mutex").is_none());
     }
 }

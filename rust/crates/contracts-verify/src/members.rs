@@ -106,6 +106,20 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
+        // Conditional exclusive acquisition: `result == (old(self.z) == 0 && !old(self.b))`.
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if ret == "bool" && rest.starts_with(')') && !t.bind.qualifiers.is_static {
+                if let Some((lhs, rhs)) = rhs
+                    .strip_prefix("(old(self.")
+                    .and_then(|s| s.strip_suffix("))"))
+                    .and_then(|s| s.split_once(") == 0 && !old(self."))
+                {
+                    if ident(lhs) && ident(rhs) && lhs != rhs {
+                        return true;
+                    }
+                }
+            }
+        }
         // Member or free scalar-field equality operators (`operator==` / `operator!=`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "bool" {
@@ -169,6 +183,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
             [x] => field(x.trim_start_matches('!')) || field_path(x),
             [x, "+" | "-" | "*", y] => field(x) && field(y),
             [x, "==" | "!=" | ">", "0"] => field(x),
+            [x, "==" | "!=", "nullptr"] => field(x),
             [x, "%", m] => field(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
         }
@@ -328,6 +343,29 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         _ => return None,
                     }
                 }
+                Read::CompareNullPtr { field, is_not_null } => {
+                    let expected = if *is_not_null {
+                        format!("result == (self.{field} != nullptr)")
+                    } else {
+                        format!("result == (self.{field} == nullptr)")
+                    };
+                    if clause != expected {
+                        return None;
+                    }
+                    if *is_not_null {
+                        (
+                            "nonzero (cell (literal 4))".into(),
+                            "bit (truth (m 4))".into(),
+                            vec![field.clone()],
+                        )
+                    } else {
+                        (
+                            "equal (cell (literal 4)) (literal 0)".into(),
+                            "bit (eqb (m 4) 0)".into(),
+                            vec![field.clone()],
+                        )
+                    }
+                }
                 Read::MaskPowerOfTwo { field, modulus }
                     if clause == format!("result == (self.{field} % {modulus})") =>
                 {
@@ -441,6 +479,26 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             parameters,
             assignments,
         } => write_sequence(parameters, assignments, clause)?,
+        Member::ConditionalSet {
+            zero_field,
+            bool_field,
+        } => {
+            if clause != format!("result == (old(self.{zero_field}) == 0 && !old(self.{bool_field}))")
+            {
+                return None;
+            }
+            (
+                "branch (both (negate (cell (literal 4))) (negate (cell (literal 8)))) \
+                 (sequence (write (literal 8) (literal 1)) (finish 1 (literal 1) (literal 0))) \
+                 (finish 1 (literal 0) (literal 0))"
+                    .into(),
+                "cond (truth (bit (truth (bit (not (truth (m 4)))) && truth (bit (not (truth (m 8))))))) \
+                 (put (put (put (put m 8 1) 0 1) 1 1) 3 0) \
+                 (put (put (put m 0 1) 1 0) 3 0)"
+                    .into(),
+                vec![zero_field.clone(), bool_field.clone()],
+            )
+        }
         Member::NoOp => ("skip".into(), "m".into(), preserved_fields(clause)?),
     };
     Some(Equation {
@@ -507,10 +565,46 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         || !t.bind.template_parameters.is_empty()
         || !t.antt_decls.is_empty()
         || t.bind.qualifiers.ref_qualifier != "none"
-        || !singleton(t.requires(), "true")
         || !singleton(t.throws(), "false")
-        || !singleton(t.modifies(), "nothing")
     {
+        return false;
+    }
+    if let Member::ConditionalSet {
+        zero_field,
+        bool_field,
+    } = member
+    {
+        let q = &t.bind.qualifiers;
+        if q.is_static
+            || q.is_const
+            || !matches!(
+                (q.exception_specification, t.bind.canonical_signature.as_str()),
+                (0, "bool ()") | (4, "bool () noexcept")
+            )
+            || !singleton(
+                t.requires(),
+                &format!("!(self.{bool_field} && self.{zero_field} > 0)"),
+            )
+            || !singleton(t.modifies(), &format!("self.{bool_field}"))
+            || t.clauses.len() != 7
+        {
+            return false;
+        }
+        let expected: std::collections::BTreeSet<String> = [
+            format!("!(self.{bool_field} && self.{zero_field} > 0)"),
+            format!("result == (old(self.{zero_field}) == 0 && !old(self.{bool_field}))"),
+            format!("result ==> (self.{bool_field} && self.{zero_field} == 0)"),
+            format!(
+                "!result ==> (self.{bool_field} == old(self.{bool_field}) && self.{zero_field} == old(self.{zero_field}))"
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<String> =
+            t.ensures().into_iter().map(|c| c.text.clone()).collect();
+        return t.ensures().len() == 4 && actual == expected;
+    }
+    if !singleton(t.requires(), "true") || !singleton(t.modifies(), "nothing") {
         return false;
     }
     if matches!(member, Member::NoOp) {
@@ -668,4 +762,61 @@ fn clause_and_order_must_match() {
     let copy = Member::Getter(Read::CopyField("_info.addr".into()));
     assert!(equation(&copy, "result == self._info.addr").is_some());
     assert!(equation(&copy, "result == self._info.server").is_none());
+
+    let ptr_nn = Member::Getter(Read::CompareNullPtr {
+        field: "_impl".into(),
+        is_not_null: true,
+    });
+    assert!(equation(&ptr_nn, "result == (self._impl != nullptr)").is_some());
+    assert!(equation(&ptr_nn, "result == (self._impl == nullptr)").is_none());
+    let ptr_eq = Member::Getter(Read::CompareNullPtr {
+        field: "_impl".into(),
+        is_not_null: false,
+    });
+    assert!(equation(&ptr_eq, "result == (self._impl == nullptr)").is_some());
+    assert!(equation(&ptr_eq, "result == (self._impl != nullptr)").is_none());
+
+    let cs = Member::ConditionalSet {
+        zero_field: "_readers".into(),
+        bool_field: "_writer".into(),
+    };
+    let cs_eq = equation(
+        &cs,
+        "result == (old(self._readers) == 0 && !old(self._writer))",
+    )
+    .unwrap();
+    assert!(equation(
+        &cs,
+        "result == (old(self._writer) == 0 && !old(self._readers))"
+    )
+    .is_none());
+    let sm_sidecar = r#"
+//@ target seastar::shared_mutex::try_lock() noexcept
+//@ bind {"canonical_signature": "bool () noexcept", "id": "clang:sm_try_lock", "owner": {"column": 10, "file": "include/sm.hh", "line": 10, "offset": 100}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires !(self._writer && self._readers > 0)
+//@ ensures !(self._writer && self._readers > 0)
+//@ ensures result == (old(self._readers) == 0 && !old(self._writer))
+//@ ensures result ==> (self._writer && self._readers == 0)
+//@ ensures !result ==> (self._writer == old(self._writer) && self._readers == old(self._readers))
+//@ throws false
+//@ modifies self._writer
+bool c_sm(void* self) noexcept;
+"#;
+    let parsed_sm = contracts_sidecar::parse_sidecar_str(
+        "include/sm.hh.contracts.hpp",
+        sm_sidecar,
+        Some("include/sm.hh"),
+    )
+    .unwrap();
+    let sm_block = &parsed_sm.target_blocks[0];
+    assert!(candidate(sm_block));
+    assert!(pure_source_contract(sm_block, &cs, &cs_eq));
+    for i in 0..sm_block.clauses.len() {
+        let mut mutated = sm_block.clone();
+        mutated.clauses[i].text = "true".into();
+        assert!(!pure_source_contract(&mutated, &cs, &cs_eq));
+        mutated.clauses.remove(i);
+        assert!(!pure_source_contract(&mutated, &cs, &cs_eq));
+    }
 }
