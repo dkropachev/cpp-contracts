@@ -107,6 +107,7 @@ pub enum Read {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub enum Initial {
     Parameter(usize),
+    AddressOfParameter(usize),
     Zero,
     Bool(bool),
     Literal(u128),
@@ -236,6 +237,9 @@ fn strip_top_const(t: &str) -> &str {
         if trimmed.ends_with('*') {
             return trimmed;
         }
+    }
+    if t.ends_with('*') {
+        return t;
     }
     t.trim_start_matches("const ")
 }
@@ -945,6 +949,137 @@ fn parse_initial(value: &Value, expected_ty: &str, param_ids: &[Option<&str>]) -
     ))
 }
 
+fn same_ref_bind(param_ref_ty: &str, field_ref_ty: &str) -> bool {
+    if !lvalue_ref_type(param_ref_ty) || !lvalue_ref_type(field_ref_ty) {
+        return false;
+    }
+    let (Some(p_base), Some(f_base)) = (
+        param_ref_ty.strip_suffix(" &"),
+        field_ref_ty.strip_suffix(" &"),
+    ) else {
+        return false;
+    };
+    let (p_const, p_name) = match p_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, p_base),
+    };
+    let (f_const, f_name) = match f_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, f_base),
+    };
+    (!p_const || f_const)
+        && (same_qualified_name(p_name, f_name) || same_qualified_name(f_name, p_name))
+}
+
+fn unwrap_noop_lvalue(mut n: &Value) -> &Value {
+    loop {
+        if n["kind"] == "ParenExpr" {
+            if let Some(inner) = one(n) {
+                n = inner;
+                continue;
+            }
+        }
+        if n["kind"] == "ImplicitCastExpr" && n["castKind"] == "NoOp" {
+            if let Some(inner) = one(n) {
+                if let (Some(it), Some(ot)) = (ty(inner), ty(n)) {
+                    let it_nc = it.trim_start_matches("const ");
+                    let ot_nc = ot.trim_start_matches("const ");
+                    if !it.contains("volatile")
+                        && !ot.contains("volatile")
+                        && (it_nc == ot_nc
+                            || same_qualified_name(it_nc, ot_nc)
+                            || same_qualified_name(ot_nc, it_nc))
+                    {
+                        n = inner;
+                        continue;
+                    }
+                }
+            }
+        }
+        return n;
+    }
+}
+
+fn parse_ref_initial(
+    value: &Value,
+    field_ref_ty: &str,
+    ref_params: &[Option<(&str, &str)>],
+) -> Option<Initial> {
+    let value = if value["kind"] == "InitListExpr" {
+        one(value)?
+    } else {
+        value
+    };
+    let inner = unwrap_noop_lvalue(value);
+    if inner["kind"] != "DeclRefExpr" {
+        return None;
+    }
+    let id = inner["referencedDecl"]["id"].as_str()?;
+    let (idx, param_ty) = ref_params.iter().enumerate().find_map(|(i, slot)| {
+        let (pid, pty) = (*slot)?;
+        (pid == id).then_some((i, pty))
+    })?;
+    same_ref_bind(param_ty, field_ref_ty).then_some(Initial::Parameter(idx))
+}
+
+fn same_ptr_from_ref(param_ref_ty: &str, field_ptr_ty: &str) -> bool {
+    if !lvalue_ref_type(param_ref_ty) || !value_type(field_ptr_ty) || scalar(field_ptr_ty) {
+        return false;
+    }
+    let (Some(p_base), Some(f_base)) = (
+        param_ref_ty.strip_suffix(" &"),
+        field_ptr_ty.strip_suffix(" *"),
+    ) else {
+        return false;
+    };
+    let (p_const, p_name) = match p_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, p_base),
+    };
+    let (f_const, f_name) = match f_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, f_base),
+    };
+    (!p_const || f_const)
+        && (same_qualified_name(p_name, f_name) || same_qualified_name(f_name, p_name))
+}
+
+fn parse_addr_of_ref_initial(
+    value: &Value,
+    field_ptr_ty: &str,
+    ref_params: &[Option<(&str, &str)>],
+) -> Option<Initial> {
+    let value = if value["kind"] == "InitListExpr" && ty(value) == Some(field_ptr_ty) {
+        one(value)?
+    } else {
+        value
+    };
+    let mut cur = strip_noop(value);
+    while cur["kind"] == "ImplicitCastExpr" && cur["castKind"] == "NoOp" {
+        let inner = one(cur)?;
+        if ty(inner).is_some_and(|t| t.contains("volatile"))
+            || ty(cur).is_some_and(|t| t.contains("volatile"))
+        {
+            return None;
+        }
+        cur = strip_noop(inner);
+    }
+    // Overloaded operator& is CXXOperatorCallExpr; UnaryOperator "&" is built-in address-of.
+    if cur["kind"] != "UnaryOperator" || cur["opcode"] != "&" {
+        return None;
+    }
+    let arg = unwrap_noop_lvalue(one(cur)?);
+    if arg["kind"] != "DeclRefExpr" {
+        return None;
+    }
+    let id = arg["referencedDecl"]["id"].as_str()?;
+    let (idx, param_ty) = ref_params.iter().enumerate().find_map(|(i, slot)| {
+        let (pid, pty) = (*slot)?;
+        (pid == id).then_some((i, pty))
+    })?;
+    same_ptr_from_ref(param_ty, field_ptr_ty).then_some(Initial::AddressOfParameter(idx))
+}
+
 fn constructor(nodes: &[Value]) -> Option<Member> {
     let (body, initializers) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" || !children(body).is_empty() {
@@ -952,6 +1087,7 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
     }
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
+    let mut ref_ids: Vec<Option<(&str, &str)>> = Vec::new();
     let mut fields = BTreeMap::new();
     let mut seen_fields = BTreeSet::new();
     for n in initializers {
@@ -963,6 +1099,11 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
                     ids.push(n["id"].as_str());
                 } else {
                     ids.push(None);
+                }
+                if lvalue_ref_type(param_ty) {
+                    ref_ids.push(n["id"].as_str().map(|id| (id, param_ty)));
+                } else {
+                    ref_ids.push(None);
                 }
             }
             "CXXCtorInitializer" => {
@@ -977,13 +1118,28 @@ fn constructor(nodes: &[Value]) -> Option<Member> {
                     }
                     let raw_f_ty = ty(f)?;
                     if !raw_f_ty.contains("volatile") {
-                        let f_ty = strip_top_const(raw_f_ty);
-                        if assignable_type(f_ty) {
-                            if let Some(initial) =
-                                one(n).and_then(|value| parse_initial(value, f_ty, &ids))
+                        if lvalue_ref_type(raw_f_ty) {
+                            if let Some(initial) = one(n)
+                                .and_then(|value| parse_ref_initial(value, raw_f_ty, &ref_ids))
                             {
                                 fields.insert(fname, initial);
                                 continue;
+                            }
+                        } else {
+                            let f_ty = strip_top_const(raw_f_ty);
+                            if assignable_type(f_ty) {
+                                if let Some(initial) = one(n).and_then(|value| {
+                                    parse_initial(value, f_ty, &ids).or_else(|| {
+                                        (value_type(f_ty) && !scalar(f_ty))
+                                            .then(|| {
+                                                parse_addr_of_ref_initial(value, f_ty, &ref_ids)
+                                            })
+                                            .flatten()
+                                    })
+                                }) {
+                                    fields.insert(fname, initial);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -1027,7 +1183,7 @@ fn index_trivial_assignments(node: &Value, ids: &mut BTreeSet<String>) {
         for method in children(node) {
             if method["kind"] == "CXXMethodDecl"
                 && method["name"] == "operator="
-                && method["explicitlyDefaulted"] == "default"
+                && (method["explicitlyDefaulted"] == "default" || method["isImplicit"] == true)
             {
                 if let Some(id) = method["id"].as_str().filter(|id| !id.is_empty()) {
                     ids.insert(id.to_owned());
@@ -1074,8 +1230,8 @@ fn parse_copy_assign_stmt(
         .or_else(|| op_decl["type"]["qualType"].as_str())?;
     let (ret_part, rest) = op_ty.split_once(" &(")?;
     let (param_part, suffix) = rest.strip_prefix("const ")?.split_once(" &)")?;
-    if !same_qualified_name(ret_part, lhs_ty)
-        || !same_qualified_name(param_part, lhs_ty)
+    if !(same_qualified_name(ret_part, lhs_ty) || same_qualified_name(lhs_ty, ret_part))
+        || !(same_qualified_name(param_part, lhs_ty) || same_qualified_name(lhs_ty, param_part))
         || !matches!(suffix, " noexcept" | " noexcept(true)")
     {
         return None;
@@ -1086,7 +1242,11 @@ fn parse_copy_assign_stmt(
     }
     let arg = strip_noop(rhs);
     if arg["kind"] != "DeclRefExpr"
-        || ty(arg).is_none_or(|t| t.contains("volatile") || !same_qualified_name(strip_top_const(t), lhs_ty))
+        || ty(arg).is_none_or(|t| {
+            let base = strip_top_const(t);
+            t.contains("volatile")
+                || !(same_qualified_name(base, lhs_ty) || same_qualified_name(lhs_ty, base))
+        })
     {
         return None;
     }
@@ -1108,12 +1268,19 @@ fn setter(
     }
     let mut parameters = Vec::new();
     let mut ids = Vec::new();
+    let mut assign_ids = Vec::new();
     for p in params {
-        if p["kind"] != "ParmVarDecl" || !assignable_type(ty(p)?) {
+        if p["kind"] != "ParmVarDecl" {
             return None;
         }
+        let p_ty = ty(p)?;
+        if !assignable_type(p_ty) && !lvalue_ref_type(p_ty) {
+            return None;
+        }
+        let pid = p["id"].as_str()?;
         parameters.push(p["name"].as_str()?.to_owned());
-        ids.push(Some(p["id"].as_str()?));
+        ids.push(assignable_type(p_ty).then_some(pid));
+        assign_ids.push(Some(pid));
     }
     let stmts = children(body);
     let assign_stmts = if fluent {
@@ -1128,7 +1295,7 @@ fn setter(
     let mut assignments = BTreeMap::new();
     for stmt in assign_stmts {
         if let Some((lhs_name, initial)) =
-            parse_copy_assign_stmt(trivial, stmt, record, templated, &ids)
+            parse_copy_assign_stmt(trivial, stmt, record, templated, &assign_ids)
         {
             if assignments.insert(lhs_name, initial).is_some() {
                 return None;
@@ -1243,7 +1410,10 @@ fn update_fields(nodes: &[Value], record: &str, templated: bool) -> Option<Membe
             };
             let (field, lhs_ty, width) = check_lhs(lhs)?;
             let delta = parse_initial(rhs, &lhs_ty, &ids)?;
-            if matches!(delta, Initial::Bool(_) | Initial::Field(_)) {
+            if matches!(
+                delta,
+                Initial::Bool(_) | Initial::Field(_) | Initial::AddressOfParameter(_)
+            ) {
                 return None;
             }
             FieldUpdate {
@@ -1829,6 +1999,62 @@ fn empty_void_noop(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
     .then_some(Member::NoOp)
 }
 
+fn param_ref_field(expression: &Value, param: &Value, result_ty: &str) -> Option<Read> {
+    if !lvalue_ref_type(result_ty)
+        || param["kind"] != "ParmVarDecl"
+        || !lvalue_ref_type(ty(param)?)
+        || !same_ref_target_type(ty(expression)?, result_ty)
+    {
+        return None;
+    }
+    let member = unwrap_noop_lvalue(expression);
+    if member["kind"] != "MemberExpr"
+        || member["isArrow"] != false
+        || member["referencedMemberDecl"].as_str()?.is_empty()
+        || ty(member)?.contains("volatile")
+    {
+        return None;
+    }
+    let base = unwrap_noop_lvalue(one(member)?);
+    if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"] != param["id"] {
+        return None;
+    }
+    Some(Read::ParamField {
+        param: param["name"].as_str()?.to_owned(),
+        field: member["name"].as_str()?.to_owned(),
+    })
+}
+
+fn void_ptr_static_cast(expression: &Value, param: &Value, result_ty: &str) -> Option<Read> {
+    if !value_type(result_ty) || scalar(result_ty) || param["kind"] != "ParmVarDecl" {
+        return None;
+    }
+    let param_ty = ty(param)?;
+    if param_ty != "void *" && !(param_ty == "const void *" && result_ty.starts_with("const ")) {
+        return None;
+    }
+    let expr = strip_noop(expression);
+    if expr["kind"] != "CXXStaticCastExpr" || expr["castKind"] != "BitCast" {
+        return None;
+    }
+    let expr_ty = ty(expr)?;
+    if !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty)) {
+        return None;
+    }
+    let inner = one(expr)?;
+    if ty(inner) != Some(param_ty) {
+        return None;
+    }
+    let reference = load_with(inner, |t| t == "void *" || t == "const void *")?;
+    if reference["kind"] != "DeclRefExpr" || reference["referencedDecl"]["id"] != param["id"] {
+        return None;
+    }
+    Some(Read::Parameter {
+        name: param["name"].as_str()?.to_owned(),
+        index: 0,
+    })
+}
+
 fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member> {
     if let Some(noop) = empty_void_noop(block, nodes) {
         return Some(noop);
@@ -1837,7 +2063,21 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
     let ret = single_return_stmt(body)?;
     let expression = one(ret)?;
     let (result_ty, _) = split_signature(&block.bind.canonical_signature)?;
-    if !value_type(result_ty) || ty(expression)? != result_ty || has_this(expression) {
+    if has_this(expression) {
+        return None;
+    }
+    if lvalue_ref_type(result_ty) {
+        if let [p] = params {
+            if let Some(rf) = param_ref_field(expression, p, result_ty) {
+                return Some(Member::Getter(rf));
+            }
+        }
+        return None;
+    }
+    let expr_ty = ty(expression)?;
+    if !value_type(result_ty)
+        || !(same_value_type(expr_ty, result_ty) || same_value_type(result_ty, expr_ty))
+    {
         return None;
     }
     if scalar(result_ty) && params.iter().all(inert_parameter) {
@@ -1863,6 +2103,9 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
         }
         if let Some(shl) = param_shift_left(expression, p, result_ty) {
             return Some(Member::Getter(shl));
+        }
+        if let Some(cast) = void_ptr_static_cast(expression, p, result_ty) {
+            return Some(Member::Getter(cast));
         }
         if inert_parameter(p) {
             if let Some((field, field_ty)) = param_value_field(expression, p["id"].as_str()?) {
@@ -2098,7 +2341,8 @@ fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
         Some(rest) => (true, rest),
         None => (false, sig_base),
     };
-    a_const == s_const && same_qualified_name(a_name, s_name)
+    a_const == s_const
+        && (same_qualified_name(a_name, s_name) || same_qualified_name(s_name, a_name))
 }
 
 fn is_this_receiver(n: &Value, member: &Value) -> bool {
@@ -2693,7 +2937,8 @@ fn inspect_chunk(
     let has_default = path.starts_with(root)
         && part.contains(r#""copyAssign": {"#)
         && part.contains(r#""name": "operator=""#)
-        && part.contains(r#""explicitlyDefaulted": "default""#);
+        && (part.contains(r#""explicitlyDefaulted": "default""#)
+            || part.contains(r#""isImplicit": true"#));
     let has_enum = path.starts_with(root) && part.contains(r#""kind": "EnumDecl""#);
     if !selected && !has_default && !has_enum {
         return Ok(());
@@ -3356,6 +3601,11 @@ unsigned long c2(const void* self) noexcept;
     #[test]
     fn compare_const_and_compare_fields_lower_and_reject_mismatches() {
         let field_node = |name: &str, ty_name: &str| {
+            let member_ty = if ty_name.ends_with('*') {
+                format!("{ty_name}const")
+            } else {
+                format!("const {ty_name}")
+            };
             json!({
                 "kind": "ImplicitCastExpr",
                 "castKind": "LValueToRValue",
@@ -3365,7 +3615,7 @@ unsigned long c2(const void* self) noexcept;
                     "name": name,
                     "isArrow": true,
                     "referencedMemberDecl": format!("f_{name}"),
-                    "type": {"qualType": format!("const {ty_name}")},
+                    "type": {"qualType": member_ty},
                     "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::S *"}}]
                 }]
             })
@@ -5575,6 +5825,330 @@ bool c8(const void* self, int r);
                     op: "==".into(),
                 }))
             );
+
+            // Real Clang E2E test for PR #429: reference-member ctor binding,
+            // built-in `&ref_param` pointer binding, reference-returning ParamField,
+            // void* static_cast<T*>, and implicitly-defaulted trivial copyAssign setters.
+            let src5 = dir.path().join("ref_cast_triv_e2e.cc");
+            let cpp5 = r#"namespace pr429 {
+struct payload { int x; };
+struct derived_payload : payload { int y; };
+struct weird_addr {
+    weird_addr* operator&() { return nullptr; }
+};
+struct triv { int id; };
+struct non_triv {
+    int id;
+    non_triv& operator=(const non_triv& o) noexcept { id = o.id + 1; return *this; }
+};
+struct host {
+    payload& _ref;
+    const payload& _cref;
+    payload* _ptr;
+    const payload* _cptr;
+    host(payload& p, const payload& cp) noexcept : _ref(p), _cref(cp), _ptr(&p), _cptr(&cp) {}
+    explicit host(payload& p) noexcept : _ref(p), _cref(p), _ptr(&p), _cptr(&p) {}
+};
+struct bad_dangling {
+    const payload& _cref;
+    bad_dangling(payload p) noexcept : _cref(p) {}
+};
+struct bad_base_bind {
+    payload& _ref;
+    bad_base_bind(derived_payload& d) noexcept : _ref(d) {}
+};
+struct bad_addr {
+    weird_addr* _w;
+    bad_addr(weird_addr& w) noexcept : _w(&w) {}
+};
+struct box {
+    payload item;
+    triv _t;
+    non_triv _nt;
+    void set_t(triv t) { _t = t; }
+    void set_t_cref(const triv& t) { _t = t; }
+    void set_nt(non_triv nt) { _nt = nt; }
+};
+inline payload& ref_item(box& b) noexcept { return b.item; }
+inline const payload& cref_item(const box& b) noexcept { return b.item; }
+inline const payload& cref_from_mut(box& b) noexcept { return b.item; }
+inline payload& bad_by_val_ref(box b) noexcept { return b.item; }
+inline box* unwrap_box(void* p) noexcept { return static_cast<box*>(p); }
+inline const box* unwrap_cbox(const void* p) noexcept { return static_cast<const box*>(p); }
+inline box* bad_reinterp(long* p) noexcept { return reinterpret_cast<box*>(p); }
+}
+"#;
+            std::fs::write(&src5, cpp5).unwrap();
+            let out5 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr429::",
+                ])
+                .arg(&src5)
+                .output()
+                .unwrap();
+            assert!(out5.status.success(), "{}", String::from_utf8_lossy(&out5.stderr));
+            let json5 = String::from_utf8(out5.stdout).unwrap();
+            let loc5 = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp5.find(needle).unwrap();
+                let prefix = &cpp5[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (h1l, h1c, h1o) = loc5("host(payload& p, const payload& cp)");
+            let (h2l, h2c, h2o) = loc5("host(payload& p) noexcept");
+            let (bdl, bdc, bdo) = loc5("bad_dangling(payload p)");
+            let (bbl, bbc, bbo) = loc5("bad_base_bind(derived_payload& d)");
+            let (bal, bac, bao) = loc5("bad_addr(weird_addr& w)");
+            let (stl, stc, sto) = loc5("set_t(triv t)");
+            let (scl, scc, sco) = loc5("set_t_cref(const triv& t)");
+            let (snl, snc, sno) = loc5("set_nt(non_triv nt)");
+            let (r1l, r1c, r1o) = loc5("ref_item(box& b)");
+            let (r2l, r2c, r2o) = loc5("cref_item(const box& b)");
+            let (r3l, r3c, r3o) = loc5("cref_from_mut(box& b)");
+            let (r4l, r4c, r4o) = loc5("bad_by_val_ref(box b)");
+            let (u1l, u1c, u1o) = loc5("unwrap_box(void* p)");
+            let (u2l, u2c, u2o) = loc5("unwrap_cbox(const void* p)");
+            let (u3l, u3c, u3o) = loc5("bad_reinterp(long* p)");
+            let sc5 = format!(
+                r#"
+//@ target pr429::host::host(pr429::payload &, const pr429::payload &) noexcept
+//@ bind {{"canonical_signature":"void (pr429::payload &, const pr429::payload &) noexcept","id":"clang:p429_h1","owner":{{"column":{h1c},"file":"ref_cast_triv_e2e.cc","line":{h1l},"offset":{h1o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._ref == p && self._cref == cp && self._ptr == &p && self._cptr == &cp
+//@ throws false
+//@ modifies self
+void c1(void* self, void* p, const void* cp) noexcept;
+
+//@ target pr429::host::host(pr429::payload &) noexcept
+//@ bind {{"canonical_signature":"void (pr429::payload &) noexcept","id":"clang:p429_h2","owner":{{"column":{h2c},"file":"ref_cast_triv_e2e.cc","line":{h2l},"offset":{h2o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._ref == p && self._cref == p && self._ptr == &p && self._cptr == &p
+//@ throws false
+//@ modifies self
+void c2(void* self, void* p) noexcept;
+
+//@ target pr429::bad_dangling::bad_dangling(pr429::payload) noexcept
+//@ bind {{"canonical_signature":"void (pr429::payload) noexcept","id":"clang:p429_bd","owner":{{"column":{bdc},"file":"ref_cast_triv_e2e.cc","line":{bdl},"offset":{bdo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._cref == p
+//@ throws false
+//@ modifies self
+void c3(void* self, void* p) noexcept;
+
+//@ target pr429::bad_base_bind::bad_base_bind(pr429::derived_payload &) noexcept
+//@ bind {{"canonical_signature":"void (pr429::derived_payload &) noexcept","id":"clang:p429_bb","owner":{{"column":{bbc},"file":"ref_cast_triv_e2e.cc","line":{bbl},"offset":{bbo}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._ref == d
+//@ throws false
+//@ modifies self
+void c4(void* self, void* d) noexcept;
+
+//@ target pr429::bad_addr::bad_addr(pr429::weird_addr &) noexcept
+//@ bind {{"canonical_signature":"void (pr429::weird_addr &) noexcept","id":"clang:p429_ba","owner":{{"column":{bac},"file":"ref_cast_triv_e2e.cc","line":{bal},"offset":{bao}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._w == &w
+//@ throws false
+//@ modifies self
+void c5(void* self, void* w) noexcept;
+
+//@ target pr429::box::set_t(pr429::triv)
+//@ bind {{"canonical_signature":"void (pr429::triv)","id":"clang:p429_st","owner":{{"column":{stc},"file":"ref_cast_triv_e2e.cc","line":{stl},"offset":{sto}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._t == t
+//@ throws false
+//@ modifies self._t
+void c6(void* self, void* t);
+
+//@ target pr429::box::set_t_cref(const pr429::triv &)
+//@ bind {{"canonical_signature":"void (const pr429::triv &)","id":"clang:p429_sc","owner":{{"column":{scc},"file":"ref_cast_triv_e2e.cc","line":{scl},"offset":{sco}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._t == t
+//@ throws false
+//@ modifies self._t
+void c7(void* self, const void* t);
+
+//@ target pr429::box::set_nt(pr429::non_triv)
+//@ bind {{"canonical_signature":"void (pr429::non_triv)","id":"clang:p429_sn","owner":{{"column":{snc},"file":"ref_cast_triv_e2e.cc","line":{snl},"offset":{sno}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._nt == nt
+//@ throws false
+//@ modifies self._nt
+void c8(void* self, void* nt);
+
+//@ target pr429::ref_item(pr429::box &) noexcept
+//@ bind {{"canonical_signature":"pr429::payload &(pr429::box &) noexcept","id":"clang:p429_r1","owner":{{"column":{r1c},"file":"ref_cast_triv_e2e.cc","line":{r1l},"offset":{r1o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == b.item
+//@ throws false
+//@ modifies nothing
+void* c9(void* b) noexcept;
+
+//@ target pr429::cref_item(const pr429::box &) noexcept
+//@ bind {{"canonical_signature":"const pr429::payload &(const pr429::box &) noexcept","id":"clang:p429_r2","owner":{{"column":{r2c},"file":"ref_cast_triv_e2e.cc","line":{r2l},"offset":{r2o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == b.item
+//@ throws false
+//@ modifies nothing
+const void* c10(const void* b) noexcept;
+
+//@ target pr429::cref_from_mut(pr429::box &) noexcept
+//@ bind {{"canonical_signature":"const pr429::payload &(pr429::box &) noexcept","id":"clang:p429_r3","owner":{{"column":{r3c},"file":"ref_cast_triv_e2e.cc","line":{r3l},"offset":{r3o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == b.item
+//@ throws false
+//@ modifies nothing
+const void* c11(void* b) noexcept;
+
+//@ target pr429::bad_by_val_ref(pr429::box) noexcept
+//@ bind {{"canonical_signature":"pr429::payload &(pr429::box) noexcept","id":"clang:p429_r4","owner":{{"column":{r4c},"file":"ref_cast_triv_e2e.cc","line":{r4l},"offset":{r4o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == b.item
+//@ throws false
+//@ modifies nothing
+void* c12(void* b) noexcept;
+
+//@ target pr429::unwrap_box(void *) noexcept
+//@ bind {{"canonical_signature":"pr429::box *(void *) noexcept","id":"clang:p429_u1","owner":{{"column":{u1c},"file":"ref_cast_triv_e2e.cc","line":{u1l},"offset":{u1o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == p
+//@ throws false
+//@ modifies nothing
+void* c13(void* p) noexcept;
+
+//@ target pr429::unwrap_cbox(const void *) noexcept
+//@ bind {{"canonical_signature":"const pr429::box *(const void *) noexcept","id":"clang:p429_u2","owner":{{"column":{u2c},"file":"ref_cast_triv_e2e.cc","line":{u2l},"offset":{u2o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == p
+//@ throws false
+//@ modifies nothing
+const void* c14(const void* p) noexcept;
+
+//@ target pr429::bad_reinterp(long *) noexcept
+//@ bind {{"canonical_signature":"pr429::box *(long *) noexcept","id":"clang:p429_u3","owner":{{"column":{u3c},"file":"ref_cast_triv_e2e.cc","line":{u3l},"offset":{u3o}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == p
+//@ throws false
+//@ modifies nothing
+void* c15(long* p) noexcept;
+"#
+            );
+            let parsed5 = contracts_sidecar::parse_sidecar_str(
+                "ref_cast_triv_e2e.cc.contracts.hpp",
+                &sc5,
+                Some("ref_cast_triv_e2e.cc"),
+            )
+            .unwrap();
+            let refs5: Vec<&TargetBlock> = parsed5.target_blocks.iter().collect();
+            let ext5 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json5.as_bytes()), &refs5)
+                    .unwrap();
+            assert_eq!(
+                ext5.get("clang:p429_h1"),
+                Some(&Member::Constructor {
+                    parameters: vec!["p".into(), "cp".into()],
+                    fields: BTreeMap::from([
+                        ("_cptr".into(), Initial::AddressOfParameter(1)),
+                        ("_cref".into(), Initial::Parameter(1)),
+                        ("_ptr".into(), Initial::AddressOfParameter(0)),
+                        ("_ref".into(), Initial::Parameter(0)),
+                    ]),
+                })
+            );
+            assert_eq!(
+                ext5.get("clang:p429_h2"),
+                Some(&Member::Constructor {
+                    parameters: vec!["p".into()],
+                    fields: BTreeMap::from([
+                        ("_cptr".into(), Initial::AddressOfParameter(0)),
+                        ("_cref".into(), Initial::Parameter(0)),
+                        ("_ptr".into(), Initial::AddressOfParameter(0)),
+                        ("_ref".into(), Initial::Parameter(0)),
+                    ]),
+                })
+            );
+            assert!(!ext5.contains_key("clang:p429_bd"));
+            assert!(!ext5.contains_key("clang:p429_bb"));
+            assert!(!ext5.contains_key("clang:p429_ba"));
+            assert_eq!(
+                ext5.get("clang:p429_st"),
+                Some(&Member::Setter {
+                    parameters: vec!["t".into()],
+                    assignments: BTreeMap::from([("_t".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                ext5.get("clang:p429_sc"),
+                Some(&Member::Setter {
+                    parameters: vec!["t".into()],
+                    assignments: BTreeMap::from([("_t".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert!(!ext5.contains_key("clang:p429_sn"));
+            assert_eq!(
+                ext5.get("clang:p429_r1"),
+                Some(&Member::Getter(Read::ParamField {
+                    param: "b".into(),
+                    field: "item".into(),
+                }))
+            );
+            assert_eq!(
+                ext5.get("clang:p429_r2"),
+                Some(&Member::Getter(Read::ParamField {
+                    param: "b".into(),
+                    field: "item".into(),
+                }))
+            );
+            assert_eq!(
+                ext5.get("clang:p429_r3"),
+                Some(&Member::Getter(Read::ParamField {
+                    param: "b".into(),
+                    field: "item".into(),
+                }))
+            );
+            assert!(!ext5.contains_key("clang:p429_r4"));
+            assert_eq!(
+                ext5.get("clang:p429_u1"),
+                Some(&Member::Getter(Read::Parameter {
+                    name: "p".into(),
+                    index: 0,
+                }))
+            );
+            assert_eq!(
+                ext5.get("clang:p429_u2"),
+                Some(&Member::Getter(Read::Parameter {
+                    name: "p".into(),
+                    index: 0,
+                }))
+            );
+            assert!(!ext5.contains_key("clang:p429_u3"));
         }
     }
 }
