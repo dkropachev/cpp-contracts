@@ -97,10 +97,16 @@ impl Probe<'_> {
         lowering: Option<&CompilerIdentity>,
     ) -> Result<Value, VerifyError> {
         let proof = check(rule, t, header, ast)?;
-        binding["premises"] = json!([
+        let mut premises = vec![
             "The selected Clang definition and field layout apply to this call.",
-            "The receiver is live with initialized storage and no interfering writes."
-        ]);
+            "The receiver is live with initialized storage and no interfering writes.",
+        ];
+        if proof.rule.field.contains('.') {
+            premises.push(
+                "A live variant of the anonymous union is active and its common first field is initialized.",
+            );
+        }
+        binding["premises"] = json!(premises);
         let mut report = json!({"binding":binding,"check":proof,"status":"violated","executable_outcome":"unproved"});
         if proof.counterexamples.is_empty() {
             let project = proof.project(&binding)?;

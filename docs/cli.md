@@ -1035,6 +1035,13 @@ with Clang and both AnTT kernels available. For Seastar, use
 `contracts seastar decisions --profile c++23-dev` for the pinned compiler,
 kernel identities and build flags.
 
+A two-part field name such as `read.op` selects the common first field
+of the variants of an anonymous union. Clang must report standard layout
+for the union and every variant. All variants need the same first field
+name and octet type. The checker rejects bit-fields, explicit alignment,
+packing and `[[no_unique_address]]` on that field. The caller must
+establish that one variant is active and its first field is initialized.
+
 To extend a standalone decision to an optimized probe, add
 `--check-lowering`. This selects `-O2 -fvisibility=hidden` and requires
 a two-byte record, a one-to-seven-bit field, and a supported mask and

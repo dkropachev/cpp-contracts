@@ -337,36 +337,23 @@ fn collect_enums<'a>(
     }
 }
 
-fn is_standard_layout_variant_record(rec: &Value) -> bool {
-    if rec["kind"] != "CXXRecordDecl"
-        || rec["completeDefinition"] != true
-        || !matches!(rec["tagUsed"].as_str(), Some("struct" | "class"))
-    {
-        return false;
-    }
-    if rec["bases"].as_array().is_some_and(|b| !b.is_empty()) {
-        return false;
-    }
-    let mut seen_field = false;
-    let mut access_changed_after_field = false;
-    for c in children(rec) {
-        if c["virtual"] == true {
-            return false;
-        }
-        match c["kind"].as_str() {
-            Some("FieldDecl") => {
-                if access_changed_after_field {
-                    return false;
-                }
-                seen_field = true;
-            }
-            Some("AccessSpecDecl") if seen_field => {
-                access_changed_after_field = true;
-            }
-            _ => {}
-        }
-    }
-    seen_field
+// Clang accounts for properties such as reference members and non-standard
+// subobjects that cannot be inferred from just access labels and bases.
+fn plain_layout(rec: &Value) -> bool {
+    rec["kind"] == "CXXRecordDecl"
+        && rec["completeDefinition"] == true
+        && rec["definitionData"]["isStandardLayout"] == true
+        && rec["bases"].as_array().is_none_or(Vec::is_empty)
+        && !has_layout_attribute(rec)
+}
+
+fn has_layout_attribute(node: &Value) -> bool {
+    children(node).iter().any(|c| {
+        matches!(
+            c["kind"].as_str(),
+            Some("AlignedAttr" | "MaxFieldAlignmentAttr" | "PackedAttr" | "NoUniqueAddressAttr")
+        )
+    })
 }
 
 fn resolve_variant_record<'a>(r: &'a Value, receiver: &str, variant_ty: &str) -> Option<&'a Value> {
@@ -425,6 +412,9 @@ fn resolve_anon_union_common_initial<'a>(
     let [(union_idx, union_decl)] = matching_unions.as_slice() else {
         return None;
     };
+    if !plain_layout(union_decl) {
+        return None;
+    }
     // Locate the implicit anonymous-union FieldDecl immediately following the union record.
     let anon_field = rec_children.get(union_idx + 1).filter(|f| {
         f["kind"] == "FieldDecl"
@@ -451,13 +441,19 @@ fn resolve_anon_union_common_initial<'a>(
             return None;
         }
         let variant_rec = resolve_variant_record(r, receiver, uf_ty)?;
-        if !is_standard_layout_variant_record(variant_rec) {
+        if !plain_layout(variant_rec)
+            || !matches!(variant_rec["tagUsed"].as_str(), Some("struct" | "class"))
+            || has_layout_attribute(uf)
+        {
             return None;
         }
         let first_field = children(variant_rec)
             .iter()
             .find(|c| c["kind"] == "FieldDecl")?;
-        if first_field["name"] != leaf_name || first_field["isBitfield"] == true {
+        if first_field["name"] != leaf_name
+            || first_field["isBitfield"] == true
+            || has_layout_attribute(first_field)
+        {
             return None;
         }
         let first_ty = ty(first_field)?;
@@ -838,6 +834,42 @@ bool c1(const void* self) noexcept;
     }
 
     #[test]
+    fn common_initial_field_needs_clang_layout_evidence() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("layout.cc");
+        for (variant, expected) in [
+            ("unsigned char tag; long data;", true),
+            ("unsigned char tag; int& data;", false),
+            ("alignas(8) unsigned char tag;", false),
+            ("[[no_unique_address]] unsigned char tag;", false),
+        ] {
+            let program = format!(
+                "struct Packet {{
+                    struct A {{ unsigned char tag; }};
+                    struct B {{ {variant} }};
+                    union {{ A a; B b; }};
+                }};"
+            );
+            std::fs::write(&src, program).unwrap();
+            let out = std::process::Command::new("clang++")
+                .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json",
+                       "-Xclang", "-ast-dump-filter=Packet"])
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let ast: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let field = resolve_anon_union_common_initial(
+                &ast, "Packet", "a", "tag", &BTreeMap::new(),
+            );
+            assert_eq!(field.is_some(), expected, "{variant}");
+        }
+    }
+
+    #[test]
     fn switch_over_common_initial_sequence_anon_union_and_helper_method() {
         let sidecar = r#"
 //@ target seastar::internal::io_request::is_read() const
@@ -872,6 +904,7 @@ bool c1(const void* self);
                 "name": "write_op",
                 "tagUsed": "struct",
                 "completeDefinition": true,
+                "definitionData": {"isStandardLayout": true},
                 "inner": [
                     {"kind": "FieldDecl", "id": "f_w_op", "name": write_first_field, "type": {"qualType": "operation"}},
                     {"kind": "FieldDecl", "id": "f_w_fd", "name": "fd", "type": {"qualType": "int"}}
@@ -994,6 +1027,7 @@ bool c1(const void* self);
                     "kind": "CXXRecordDecl",
                     "name": "io_request",
                     "completeDefinition": true,
+                    "definitionData": {"isStandardLayout": true},
                     "inner": [
                         {
                             "kind": "EnumDecl",
@@ -1014,6 +1048,7 @@ bool c1(const void* self);
                             "name": "read_op",
                             "tagUsed": "struct",
                             "completeDefinition": true,
+                            "definitionData": {"isStandardLayout": true},
                             "inner": [
                                 {"kind": "FieldDecl", "id": "f_r_op", "name": "op", "type": {"qualType": "operation"}},
                                 {"kind": "FieldDecl", "id": "f_r_fd", "name": "fd", "type": {"qualType": "int"}}
@@ -1024,6 +1059,7 @@ bool c1(const void* self);
                             "kind": "CXXRecordDecl",
                             "tagUsed": "union",
                             "completeDefinition": true,
+                            "definitionData": {"isStandardLayout": true},
                             "inner": [
                                 {"kind": "FieldDecl", "id": "f_u_read", "name": "_read", "type": {"qualType": "read_op"}},
                                 {"kind": "FieldDecl", "id": "f_u_write", "name": "_write", "type": {"qualType": "write_op"}}
@@ -1046,6 +1082,19 @@ bool c1(const void* self);
         let checked = check(rule.clone(), target, header, &ok_ast).unwrap();
         assert_eq!(checked.cases, 256);
         assert!(checked.counterexamples.is_empty());
+
+        // The variant names and field types alone do not establish a common
+        // initial sequence. Exercise the non-selected variant as well.
+        for index in [1, 2, 3] {
+            let mut ast = make_ast("op", true, false, false, false);
+            ast["inner"][0]["inner"][index]["definitionData"] = json!({});
+            assert!(check(rule.clone(), target, header, &ast.to_string()).is_err());
+        }
+        for attr in ["AlignedAttr", "NoUniqueAddressAttr", "PackedAttr", "MaxFieldAlignmentAttr"] {
+            let mut ast = make_ast("op", true, false, false, false);
+            ast["inner"][0]["inner"][2]["inner"][0]["inner"] = json!([{"kind": attr}]);
+            assert!(check(rule.clone(), target, header, &ast.to_string()).is_err());
+        }
 
         // Mismatched first field across union variants breaks common-initial-sequence.
         let bad_cis = serde_json::to_string(&make_ast("tag", true, false, false, false)).unwrap();
