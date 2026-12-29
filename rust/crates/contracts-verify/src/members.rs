@@ -151,11 +151,25 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 .and_then(|s| s.split_once(')'));
             return args.is_some() && initial_values(&c.text).is_some();
         }
-        // Empty-body void no-op methods ensuring `self.f == old(self.f)`.
-        if t.bind.canonical_signature.starts_with("void (")
-            && preserved_fields(&c.text).is_some()
-        {
-            return true;
+        let inert_params = |list: &str| {
+            split_top_level_params(list).is_some_and(|params| {
+                params
+                    .into_iter()
+                    .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+            })
+        };
+        // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)` or `true`.
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if ret == "void"
+                && rest
+                    .split_once(')')
+                    .is_some_and(|(list, _)| inert_params(list))
+                && (preserved_fields(&c.text).is_some()
+                    || (c.text == "true"
+                        && matches!(t.modifies().as_slice(), [m] if m.text == "nothing")))
+            {
+                return true;
+            }
         }
         // Simple void or fluent setters ensuring `self.f == val`, or unsigned field updates.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
@@ -178,13 +192,6 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
-        let inert_params = |list: &str| {
-            split_top_level_params(list).is_some_and(|params| {
-                params
-                    .into_iter()
-                    .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
-            })
-        };
         if matches!(c.text.as_str(), "result" | "!result") {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
                 if ret == "bool"
@@ -967,7 +974,14 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 vec![zero_field.clone(), bool_field.clone()],
             )
         }
-        Member::NoOp => ("skip".into(), "m".into(), preserved_fields(clause)?),
+        Member::NoOp => {
+            let fields = if clause == "true" {
+                vec![]
+            } else {
+                preserved_fields(clause)?
+            };
+            ("skip".into(), "m".into(), fields)
+        }
     };
     Some(Equation {
         clause: clause.into(),
@@ -1095,12 +1109,25 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     if !singleton(t.requires(), "true") || !singleton(t.modifies(), "nothing") {
         return false;
     }
+    let inert_params = |list: &str| {
+        split_top_level_params(list).is_some_and(|ps| {
+            ps.into_iter()
+                .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
+        })
+    };
     if matches!(member, Member::NoOp) {
         let ensures = t.ensures();
         return !ensures.is_empty()
             && t.clauses.len() == 3 + ensures.len()
-            && ensures.iter().all(|c| preserved_fields(&c.text).is_some())
-            && t.bind.canonical_signature.starts_with("void (");
+            && ensures
+                .iter()
+                .all(|c| c.text == "true" || preserved_fields(&c.text).is_some())
+            && split_signature(&t.bind.canonical_signature).is_some_and(|(ret, rest)| {
+                ret == "void"
+                    && rest
+                        .split_once(')')
+                        .is_some_and(|(list, _)| inert_params(list))
+            });
     }
     if !matches!(member, Member::Getter(_))
         || !t.is_pure
@@ -1126,12 +1153,6 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     if !suffix_ok {
         return false;
     }
-    let inert_params = |list: &str| {
-        split_top_level_params(list).is_some_and(|ps| {
-            ps.into_iter()
-                .all(|p| value_type(p) || p.ends_with(" &") || p.ends_with(" &&"))
-        })
-    };
     match member {
         Member::Getter(Read::Parameter { index, .. }) => {
             scalar(result)
@@ -1622,6 +1643,9 @@ void c3(const void* self) noexcept;
     });
     let p2_res = equation(&p2_m, "result == used").unwrap();
 
+    let noop_true_res = equation(&Member::NoOp, "true").unwrap();
+    assert!(equation(&Member::NoOp, "false").is_none());
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1647,6 +1671,7 @@ void c3(const void* self) noexcept;
             &any_res,
             &pfield_res,
             &p2_res,
+            &noop_true_res,
         ]
         .into_iter()
         .enumerate()
@@ -1661,6 +1686,6 @@ void c3(const void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 21);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 22);
     }
 }
