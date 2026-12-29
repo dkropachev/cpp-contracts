@@ -1212,7 +1212,10 @@ share a preprocessor run when the source root, translation unit, working
 directory and ordered compiler options match. Every report must agree
 with both the expanded text and dependency hashes. For a batch the verifier
 checks the tools, build inputs and headers again before finishing. These
-measurements expire at the end of the pass. Keep the source, include
+measurements expire at the end of the pass. Snapshot checks and live
+replay apply the same worker limit to independent preprocessor runs.
+They reject conflicting digests for one invocation before launching it
+and compare shared headers across workers before returning. Keep the source, include
 search paths and build tree stable throughout verification.
 The C++ instruction checks relate the loaded symbol to the same function
 under explicit ABI, layout, input and environment assumptions. Rattle

@@ -368,8 +368,8 @@ impl Catalog {
         Ok(replaced)
     }
 
-    pub fn recheck_projections(&self) -> Result<()> {
-        contracts_verify::projection::recheck_all(self.projections.values())
+    pub fn recheck_projections(&self, workers: usize) -> Result<()> {
+        contracts_verify::projection::recheck_all(self.projections.values(), workers)
             .map_err(|error| IncrementalError::Integrity(error.to_string()))
     }
 

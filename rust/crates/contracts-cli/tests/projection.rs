@@ -83,14 +83,14 @@ fn parallel_projection_plan_replays_in_request_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.json");
     let context = json!({"policy":"ordered"});
-    let pin = snapshot::save(&path, &proofs, &context).unwrap();
-    let restored = snapshot::restore(&root, &requests, &context, &path, &pin).unwrap();
+    let pin = snapshot::save(&path, &proofs, &context, 3).unwrap();
+    let restored = snapshot::restore(&root, &requests, &context, &path, &pin, 3).unwrap();
     assert_eq!(restored.len(), proofs.len());
     for (before, after) in proofs.iter().zip(restored) {
         assert_eq!(before.report(), after.report());
     }
     requests.swap(0, 1);
-    assert!(snapshot::restore(&root, &requests, &context, &path, &pin).is_err());
+    assert!(snapshot::restore(&root, &requests, &context, &path, &pin, 3).is_err());
 }
 
 /// Opt in with an offline Bazel root in the pinned build environment.
@@ -118,7 +118,7 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snapshot.json");
     let context = json!({"policy":"test"});
-    let pin = snapshot::save(&file, &proofs, &context).unwrap();
+    let pin = snapshot::save(&file, &proofs, &context, 1).unwrap();
     let restore =
         |digest: &str, request: &contracts_verify::projection::Request, context: &Value| {
             snapshot::restore(
@@ -127,6 +127,7 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
                 context,
                 &file,
                 digest,
+                1,
             )
         };
     assert!(restore(&"0".repeat(64), &request, &context).is_err());

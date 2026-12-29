@@ -50,7 +50,15 @@ pub(crate) fn verify(
         .reuse_projections_sha256
         .as_ref()
         .map(|pin| {
-            snapshot::restore(root, &plan.requests, &context, &snapshot_path, pin).map_err(fail)
+            snapshot::restore(
+                root,
+                &plan.requests,
+                &context,
+                &snapshot_path,
+                pin,
+                opts.max_workers,
+            )
+            .map_err(fail)
         })
         .transpose()?;
     for r in &plan.requests {
@@ -105,7 +113,9 @@ pub(crate) fn verify(
     }
     let pin = match &opts.reuse_projections_sha256 {
         Some(pin) => pin.clone(),
-        None => snapshot::save(&snapshot_path, &checked, &context).map_err(fail)?,
+        None => {
+            snapshot::save(&snapshot_path, &checked, &context, opts.max_workers).map_err(fail)?
+        }
     };
     Ok((checked, Some(pin)))
 }
