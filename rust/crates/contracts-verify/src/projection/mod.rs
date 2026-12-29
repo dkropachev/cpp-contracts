@@ -1,5 +1,6 @@
 mod arguments;
 mod live;
+mod plan;
 mod pointer;
 mod receiver;
 mod reference;
@@ -1318,20 +1319,13 @@ pub {name} : (args frame : ℕ → ℕ) →
 }
 
 impl Checked {
-    pub fn build(root: &Path, request: Request, work: &Path, cache: &Path) -> Result<Vec<Self>> {
-        let root = root.canonicalize()?;
-        let spec = strict_contained_path(&root, &request.spec)?;
-        let source = verify(
-            &root,
-            &root.join("contracts.toml"),
-            &request.profile,
-            &spec,
-            &request.database,
-            &request.image,
-        )?;
-        if source.get("site_outcome").is_some() {
-            return Err("inline site evidence cannot discharge a whole implementation".into());
-        }
+    fn finish(
+        root: &Path,
+        request: &Request,
+        source: Value,
+        work: &Path,
+        cache: &Path,
+    ) -> Result<Vec<Self>> {
         let reports = if source["kind"] == "scalar-projections" {
             // Each method has its own premise, source proof and bridge. Only the
             // normalized identity function and its verified build are shared.
@@ -1448,7 +1442,7 @@ impl Checked {
             .map(|mut report| {
                 report["retained_project"] = json!(project);
                 Self {
-                    root: root.clone(),
+                    root: root.to_owned(),
                     request: request.clone(),
                     project: project.clone(),
                     report,

@@ -1171,6 +1171,13 @@ contracts --root /source --container never seastar verify --workers 4 \
   --output /out/verify --projection-plan /out/plan.json --json
 ```
 
+The `--workers` limit also applies when building production proofs.
+One worker runs the backend in plan order in the shared Bazel workspace.
+The remaining workers can check independent compilations concurrently.
+Use `--workers 1` to run both stages serially. The verifier waits for
+outstanding compiler checks on error and saves a snapshot only after
+every request passes.
+
 Each request repeats the source and linked checks above. For a nullable
 getter the verifier proves both branches of the translation to a function
 of pointer presence and field value. For scalar methods it proves a

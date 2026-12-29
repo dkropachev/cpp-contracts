@@ -208,7 +208,7 @@ pub struct VerifyArgs {
     /// Output directory for incremental cache, replay bundles, and consolidated gate report.
     #[arg(long)]
     pub output: PathBuf,
-    /// Bounded parallel worker count for incremental passes.
+    /// Worker limit for production compiler checks and incremental passes.
     #[arg(long, default_value_t = 4)]
     pub workers: usize,
     /// Optional directory containing configured 6-profile CMake builds (`<dir>/<profile>/compile_commands.json`).

@@ -53,8 +53,7 @@ pub(crate) fn verify(
             snapshot::restore(root, &plan.requests, &context, &snapshot_path, pin).map_err(fail)
         })
         .transpose()?;
-    let mut checked = restored.unwrap_or_default();
-    for r in plan.requests {
+    for r in &plan.requests {
         let config = profiles
             .get(&r.profile)
             .ok_or_else(|| fail("unknown production profile"))?;
@@ -63,14 +62,34 @@ pub(crate) fn verify(
                 return Err(fail("different production compilation database"));
             }
         }
-        if opts.reuse_projections_sha256.is_none() {
-            checked
-                .extend(Checked::build(root, r, &plan.workspace, &plan.bazel_root).map_err(fail)?);
-        }
     }
+    let checked = match restored {
+        Some(checked) => checked,
+        None => Checked::build(
+            root,
+            &plan.requests,
+            &plan.workspace,
+            &plan.bazel_root,
+            opts.max_workers,
+        )
+        .map_err(fail)?,
+    };
     for proof in &checked {
         let report = proof.report();
-        if report["source"]["binding"]["compiler"]["binary_sha256"] != crate::CLANG_SHA256 {
+        // Preflight precedes concurrent compilation. Also compare the
+        // database each compiler check actually consumed with its profile.
+        let binding = &report["source"]["binding"];
+        let profile = binding["profile"]
+            .as_str()
+            .and_then(|name| profiles.get(name))
+            .ok_or_else(|| fail("unknown checked production profile"))?;
+        if profile
+            .get("compile_commands_sha256")
+            .is_some_and(|digest| *digest != binding["database_sha256"])
+        {
+            return Err(fail("checked production compilation database changed"));
+        }
+        if binding["compiler"]["binary_sha256"] != crate::CLANG_SHA256 {
             return Err(fail("unreviewed production compiler"));
         }
         for receipt in [&report["source"]["antt_receipt"], &report["bridge"]] {

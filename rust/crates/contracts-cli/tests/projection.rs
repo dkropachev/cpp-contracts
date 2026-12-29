@@ -66,6 +66,33 @@ int main() { return 0; }
     run(ExitCode::ToolOrIntegrityError);
 }
 
+/// Use distinct requests so a reordered snapshot must be rejected.
+#[test]
+fn parallel_projection_plan_replays_in_request_order() {
+    use contracts_verify::projection::{snapshot, Checked, Request};
+    let Ok(inputs) = std::env::var("CONTRACTS_TEST_PROJECTION_PLAN") else {
+        return;
+    };
+    let mut requests: Vec<Request> = serde_json::from_str(&inputs).unwrap();
+    assert!(requests.len() >= 2);
+    let cache =
+        std::path::PathBuf::from(std::env::var_os("CONTRACTS_TEST_PROJECTION_BAZEL_ROOT").unwrap());
+    let root = std::path::PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+    let work = cache.parent().unwrap().join("example");
+    let proofs = Checked::build(&root, &requests, &work, &cache, 3).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let context = json!({"policy":"ordered"});
+    let pin = snapshot::save(&path, &proofs, &context).unwrap();
+    let restored = snapshot::restore(&root, &requests, &context, &path, &pin).unwrap();
+    assert_eq!(restored.len(), proofs.len());
+    for (before, after) in proofs.iter().zip(restored) {
+        assert_eq!(before.report(), after.report());
+    }
+    requests.swap(0, 1);
+    assert!(snapshot::restore(&root, &requests, &context, &path, &pin).is_err());
+}
+
 /// Opt in with an offline Bazel root in the pinned build environment.
 /// Every file mutated below lives in the temporary test project.
 #[test]
@@ -80,9 +107,10 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
         serde_json::from_str(&std::env::var("CONTRACTS_TEST_PROJECTION").unwrap()).unwrap();
     let proofs = contracts_verify::projection::Checked::build(
         &source,
-        request.clone(),
+        std::slice::from_ref(&request),
         &work,
         std::path::Path::new(&cache),
+        1,
     )
     .unwrap();
     let proof = &proofs[0];
