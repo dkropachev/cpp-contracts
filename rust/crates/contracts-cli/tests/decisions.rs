@@ -233,3 +233,80 @@ fn scoped_uint8_enum_decision_proves_all_256_states_and_catches_mismatch() {
         );
     }
 }
+
+#[test]
+fn zero_count_binds_the_specialization_positive_domain_and_adjustment() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    configure(root);
+    let id = format!("clang:{}", "b".repeat(64));
+    let header = root.join("include/zeros.hh");
+    let side = root.join("include/zeros.hh.contracts.hpp");
+    let spec = root.join("contracts/decisions.json");
+    let source="namespace demo {\ntemplate<class T> unsigned long zeros(T) noexcept;\ntemplate<> inline unsigned long zeros<long>(long x) noexcept { return __builtin_clzl((unsigned long)x) - 1; }\n}\n";
+    let offset = source.find("zeros<long>").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/zeros.hh","line":3,"column":offset-source[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned long (long) noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::zeros(long) noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires x > 0\n//@ ensures 0 <= result && result < 63\n//@ throws false\n//@ modifies nothing\nunsigned long contract_bbbbbbbbbbbbbbbbbbbb(long x) noexcept;\n");
+    let rule = json!([{"target_id":id,"zero_count":"leading","argument":"long"}]).to_string();
+    fs::write(&spec, &rule).unwrap();
+    fs::write(&header, source).unwrap();
+    fs::write(&side, &contract).unwrap();
+    let run = |expected| {
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "decisions",
+                "--profile",
+                "demo",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        if expected == ExitCode::Pass {
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            let item = &report["checks"][&id];
+            assert_eq!(item["executable_outcome"], "unproved");
+            assert_eq!(item["check"]["cases"], 63);
+            assert_eq!(item["antt_receipt"]["dual_kernel"]["axioms_none_count"], 63);
+        }
+    };
+    run(ExitCode::Pass);
+    let fail = ExitCode::ToolOrIntegrityError;
+    for (a, b) in [
+        ("x > 0", "x >= 0"),
+        ("< 63", "< 64"),
+        ("throws false", "throws true"),
+        ("modifies nothing", "modifies x"),
+    ] {
+        fs::write(&side, contract.replace(a, b)).unwrap();
+        run(fail);
+    }
+    fs::write(side, contract).unwrap();
+    for (a, b) in [
+        (" - 1", ""),
+        (" - 1", " - 2"),
+        ("clzl", "ctzl"),
+        ("(unsigned long)x", "(unsigned long)(x+1)"),
+        ("return ", "++x; return "),
+    ] {
+        fs::write(&header, source.replace(a, b)).unwrap();
+        run(fail);
+    }
+    fs::write(header, source).unwrap();
+    for (a, b) in [("leading", "trailing"), ("long", "unsigned long")] {
+        fs::write(&spec, rule.replace(a, b)).unwrap();
+        run(fail);
+    }
+}

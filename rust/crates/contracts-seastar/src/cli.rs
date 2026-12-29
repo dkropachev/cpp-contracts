@@ -69,7 +69,7 @@ pub enum Command {
         json: bool,
     },
 
-    /// Compare pure Boolean methods and their contracts with contracts/decisions.json.
+    /// Check finite decision tables and zero-count bounds from contracts/decisions.json.
     Decisions {
         #[arg(long)]
         profile: String,

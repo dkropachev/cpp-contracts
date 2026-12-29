@@ -15,6 +15,13 @@ use contracts_sidecar::{scan_and_parse, ScanOptions, SidecarFile, TargetBlock};
 use serde_json::{json, Value};
 use std::{path::Path, process::Command};
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Boolean(Rule),
+    Count(super::zeros::Rule),
+}
+
 pub struct Probe<'a> {
     pub root: &'a Path,
     pub include: &'a Path,
@@ -31,7 +38,7 @@ impl Probe<'_> {
     ) -> Result<Value, VerifyError> {
         let spec = strict_contained_path(self.root, "contracts/decisions.json")?;
         let text = read_regular_to_string(&spec)?;
-        let rules: Vec<Rule> = serde_json::from_str(&text)?;
+        let rules: Vec<Request> = serde_json::from_str(&text)?;
         if rules.is_empty() {
             return Err(bad("empty decisions file"));
         }
@@ -45,20 +52,44 @@ impl Probe<'_> {
         )?;
         let mut reports = std::collections::BTreeMap::new();
         for rule in rules {
+            let id = match &rule {
+                Request::Boolean(r) => &r.target_id,
+                Request::Count(r) => &r.target_id,
+            };
             let mut targets = sidecars
                 .iter()
                 .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)))
                 .filter(|(_, t)| {
-                    t.bind.id == rule.target_id
-                        && t.effective_profiles.iter().any(|p| p == self.profile)
+                    &t.bind.id == id && t.effective_profiles.iter().any(|p| p == self.profile)
                 });
             let (sc, t) = targets
                 .next()
                 .ok_or_else(|| bad("missing decision target"))?;
-            if targets.next().is_some() || reports.contains_key(&rule.target_id) {
+            if targets.next().is_some() || reports.contains_key(id) {
                 return Err(bad("ambiguous or duplicate decision target"));
             }
-            let report = self.run(&command, sc, t, rule, lowering)?;
+            let report = match rule {
+                Request::Boolean(rule) => self.run(&command, sc, t, rule, lowering)?,
+                Request::Count(rule) => {
+                    if lowering.is_some() {
+                        return Err(bad("zero count lowering is not supported"));
+                    }
+                    let target = command()
+                        .args(self.flags)
+                        .arg("-print-target-triple")
+                        .output()?;
+                    if !target.status.success() || target.stdout != b"x86_64-unknown-linux-gnu\n" {
+                        return Err(bad("zero count needs the x86-64 Linux LP64 target"));
+                    }
+                    let (scope, _) = t
+                        .qualified_name
+                        .rsplit_once("::")
+                        .ok_or_else(|| bad("missing count namespace"))?;
+                    self.inspect(&command, sc, t, scope, |header, ast, binding| {
+                        rule.prove(t, header, ast, binding)
+                    })?
+                }
+            };
             reports.insert(t.bind.id.clone(), report);
         }
         if read_regular_to_string(&spec)? != text {
