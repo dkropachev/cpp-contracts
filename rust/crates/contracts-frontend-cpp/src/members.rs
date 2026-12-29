@@ -1122,6 +1122,7 @@ fn inspect_chunk(
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
     found: &mut BTreeMap<String, Member>,
     seen: &mut BTreeSet<String>,
+    poisoned: &mut BTreeSet<String>,
 ) -> Result<(), serde_json::Error> {
     let Some((_, rest)) = part.split_once("\"file\": \"") else {
         return Ok(());
@@ -1143,8 +1144,8 @@ fn inspect_chunk(
     if !path.starts_with(root) {
         return Ok(());
     }
-    let mut stack = vec![&decl];
-    while let Some(n) = stack.pop() {
+    let mut stack = vec![(&decl, false)];
+    while let Some((n, in_specialization)) = stack.pop() {
         let loc = &n["loc"];
         if loc["file"].as_str().is_some_and(|f| f != file) {
             continue;
@@ -1160,15 +1161,41 @@ fn inspect_chunk(
             ) {
                 if let Some(Some(block)) = wanted.get(&(path.to_owned(), line, col, offset)) {
                     let id = &block.bind.id;
-                    if !seen.insert(id.clone()) {
+                    if poisoned.contains(id) {
+                        continue;
+                    }
+                    let has_body = children(n).iter().any(|c| c["kind"] == "CompoundStmt");
+                    if in_specialization && !block.bind.template_context.is_empty() && !has_body {
+                        continue;
+                    }
+                    let lowered = lower(block, n);
+                    if seen.insert(id.clone()) {
+                        match lowered {
+                            Some(member) => {
+                                found.insert(id.clone(), member);
+                            }
+                            None => {
+                                poisoned.insert(id.clone());
+                            }
+                        }
+                    } else if block.bind.template_context.is_empty()
+                        || lowered.as_ref() != found.get(id)
+                    {
+                        poisoned.insert(id.clone());
                         found.remove(id);
-                    } else if let Some(member) = lower(block, n) {
-                        found.insert(id.clone(), member);
                     }
                 }
             }
         } else {
-            stack.extend(children(n));
+            let child_spec = in_specialization
+                || matches!(
+                    n["kind"].as_str(),
+                    Some(
+                        "ClassTemplateSpecializationDecl"
+                            | "ClassTemplatePartialSpecializationDecl"
+                    )
+                );
+            stack.extend(children(n).iter().map(|c| (c, child_spec)));
         }
     }
     Ok(())
@@ -1202,6 +1229,7 @@ pub fn extract_from_reader<R: BufRead>(
     }
     let mut found = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut poisoned = BTreeSet::new();
     let mut chunk = String::new();
     let mut line = String::new();
     loop {
@@ -1211,14 +1239,30 @@ pub fn extract_from_reader<R: BufRead>(
         }
         chunk.push_str(&line);
         if line == "}\n" || line == "}" {
-            inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut seen)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            inspect_chunk(
+                root,
+                &chunk,
+                &files,
+                &wanted,
+                &mut found,
+                &mut seen,
+                &mut poisoned,
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             chunk.clear();
         }
     }
     if !chunk.trim().is_empty() {
-        inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut seen)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        inspect_chunk(
+            root,
+            &chunk,
+            &files,
+            &wanted,
+            &mut found,
+            &mut seen,
+            &mut poisoned,
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
     Ok(found)
 }
@@ -1251,8 +1295,17 @@ pub fn extract(
     }
     let mut found = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut poisoned = BTreeSet::new();
     for part in ast.split_inclusive("\n}\n") {
-        inspect_chunk(root, part, &files, &wanted, &mut found, &mut seen)?;
+        inspect_chunk(
+            root,
+            part,
+            &files,
+            &wanted,
+            &mut found,
+            &mut seen,
+            &mut poisoned,
+        )?;
     }
     Ok(found)
 }
@@ -1484,5 +1537,129 @@ mod tests {
                 "inner":[{"kind":"MemberExpr","name":"_info","isArrow":true,"referencedMemberDecl":"f1","type":{"qualType":"const info"},
                     "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const metric *"}}]}]}]});
         assert_eq!(field(&bool_sub), Some("_info.enabled".into()));
+    }
+
+    #[test]
+    fn template_specializations_require_agreement_and_ignore_uninstantiated_stubs() {
+        let sidecar_src = r#"
+//@ target seastar::box::size() const noexcept
+//@ bind {"canonical_signature": "unsigned long () const noexcept", "id": "clang:box_size", "owner": {"column": 5, "file": "include/box.hh", "line": 10, "offset": 100}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [{"constraints": [], "display_name": "box<T>", "kind": "ClassTemplate", "name": "box", "usr": "c:@ST>1#T@box"}], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._size
+//@ throws false
+//@ modifies nothing
+unsigned long c1(const void* self) noexcept;
+
+//@ target seastar::plain::size() const noexcept
+//@ bind {"canonical_signature": "unsigned long () const noexcept", "id": "clang:plain_size", "owner": {"column": 5, "file": "include/box.hh", "line": 20, "offset": 200}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._size
+//@ throws false
+//@ modifies nothing
+unsigned long c2(const void* self) noexcept;
+"#;
+        let parsed = contracts_sidecar::parse_sidecar_str(
+            "include/box.hh.contracts.hpp",
+            sidecar_src,
+            Some("include/box.hh"),
+        )
+        .unwrap();
+        let tmpl_block = &parsed.target_blocks[0];
+        let plain_block = &parsed.target_blocks[1];
+        let mk_method = |line: u64, offset: u64, recv: &str, field_name: Option<&str>| {
+            let inner = match field_name {
+                Some(f) => json!([{
+                    "kind": "CompoundStmt",
+                    "inner": [{
+                        "kind": "ReturnStmt",
+                        "inner": [{
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "unsigned long"},
+                            "inner": [{
+                                "kind": "MemberExpr",
+                                "name": f,
+                                "isArrow": true,
+                                "referencedMemberDecl": "f1",
+                                "type": {"qualType": "const unsigned long"},
+                                "inner": [{
+                                    "kind": "CXXThisExpr",
+                                    "type": {"qualType": recv}
+                                }]
+                            }]
+                        }]
+                    }]
+                }]),
+                None => json!([]),
+            };
+            json!({
+                "kind": "CXXMethodDecl",
+                "name": "size",
+                "loc": {"line": line, "col": 5, "offset": offset},
+                "inner": inner
+            })
+        };
+
+        let root = Path::new("/repo");
+        // Primary template + agreeing instantiated specialization + uninstantiated bodiless stub -> kept.
+        let agreeing = json!({
+            "kind": "ClassTemplateDecl",
+            "loc": {"file": "/repo/include/box.hh", "line": 1, "col": 1, "offset": 1},
+            "inner": [
+                {"kind": "CXXRecordDecl", "inner": [mk_method(10, 100, "const seastar::box<T> *", Some("_size"))]},
+                {"kind": "ClassTemplateSpecializationDecl", "inner": [mk_method(10, 100, "const seastar::box<int> *", Some("_size"))]},
+                {"kind": "ClassTemplateSpecializationDecl", "inner": [mk_method(10, 100, "const seastar::box<long> *", None)]}
+            ]
+        });
+        let found = extract(root, &serde_json::to_string_pretty(&agreeing).unwrap(), &[tmpl_block]).unwrap();
+        assert_eq!(
+            found.get("clang:box_size"),
+            Some(&Member::Getter(Read::Field("_size".into())))
+        );
+
+        // Disagreeing instantiated specialization -> poisoned.
+        let disagreeing = json!({
+            "kind": "ClassTemplateDecl",
+            "loc": {"file": "/repo/include/box.hh", "line": 1, "col": 1, "offset": 1},
+            "inner": [
+                {"kind": "CXXRecordDecl", "inner": [mk_method(10, 100, "const seastar::box<T> *", Some("_size"))]},
+                {"kind": "ClassTemplateSpecializationDecl", "inner": [mk_method(10, 100, "const seastar::box<int> *", Some("_other"))]}
+            ]
+        });
+        let found = extract(root, &serde_json::to_string_pretty(&disagreeing).unwrap(), &[tmpl_block]).unwrap();
+        assert!(!found.contains_key("clang:box_size"));
+
+        // Instantiated specialization whose body fails to lower (e.g. effectful call) -> poisoned.
+        let failing_spec = json!({
+            "kind": "ClassTemplateDecl",
+            "loc": {"file": "/repo/include/box.hh", "line": 1, "col": 1, "offset": 1},
+            "inner": [
+                {"kind": "CXXRecordDecl", "inner": [mk_method(10, 100, "const seastar::box<T> *", Some("_size"))]},
+                {"kind": "ClassTemplateSpecializationDecl", "inner": [{
+                    "kind": "CXXMethodDecl",
+                    "name": "size",
+                    "loc": {"line": 10, "col": 5, "offset": 100},
+                    "inner": [{"kind": "CompoundStmt", "inner": [{"kind": "CallExpr"}]}]
+                }]}
+            ]
+        });
+        let found = extract(root, &serde_json::to_string_pretty(&failing_spec).unwrap(), &[tmpl_block]).unwrap();
+        assert!(!found.contains_key("clang:box_size"));
+
+        // Duplicate non-template declaration at the same location is still poisoned.
+        let dup_plain = json!({
+            "kind": "NamespaceDecl",
+            "loc": {"file": "/repo/include/box.hh", "line": 1, "col": 1, "offset": 1},
+            "inner": [
+                mk_method(20, 200, "const seastar::plain *", Some("_size")),
+                mk_method(20, 200, "const seastar::plain *", Some("_size"))
+            ]
+        });
+        let found = extract(root, &serde_json::to_string_pretty(&dup_plain).unwrap(), &[plain_block]).unwrap();
+        assert!(!found.contains_key("clang:plain_size"));
     }
 }
