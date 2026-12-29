@@ -129,8 +129,9 @@ pub fn verify(
     let mut rows = Vec::new();
     let mut project = AnTTProjectInput::new("member_equations");
     let mut code = String::new();
-    let premises=BTreeSet::from([
+    let premises = BTreeSet::from([
         "The include probe, Clang field identities and selected scalar translations represent the bound definition in this profile.".to_string(),
+        "The selected definition applies. The equation covers neither an overriding body nor an unchecked template substitution.".to_string(),
         "Initialized scalar fields of a live object, or distinct writable fields during construction, with no interference.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
         "For constructors, initialized fields are distinct non-bitfields and all stored values fit.".to_string(),
@@ -219,6 +220,10 @@ pub fn getter_backend(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, SeastarError> {
+    let flags = crate::gate::flags(profile)?;
+    if flags.iter().any(|arg| arg.starts_with("-fsanitize=")) {
+        return Err(fail("unsupported getter probe: sanitizer callbacks and shadow memory require additional instruction and runtime checks"));
+    }
     let root = root.canonicalize().map_err(fail)?;
     let (sidecars, _) = contracts_sidecar::scan_and_parse(
         &root,
@@ -261,7 +266,7 @@ pub fn getter_backend(
     let image = contracts_exec::bitfield::compile(
         work,
         &compiler,
-        &crate::gate::flags(profile)?,
+        &flags,
         &root.join("include"),
         header,
         &t.qualified_name,
@@ -308,6 +313,13 @@ fn real_member_batch() {
     );
     let proofs = r["evidence"]["targets"].as_array().unwrap();
     assert!(entries.len() >= 10);
+    for name in [
+        "seastar::http::client::connections_nr",
+        "seastar::json::json_base_element::is_verify",
+        "seastar::coroutine::experimental::internal::buffered::generator_promise_base::yield_awaiter::await_ready",
+    ] {
+        assert!(entries.iter().any(|e| e.qualified_name == name), "missing {name}");
+    }
     let target = sidecars
         .iter()
         .flat_map(|sc| sc.target_blocks.iter())
@@ -323,5 +335,14 @@ fn real_member_batch() {
             proofs.iter().any(|p| !p["member"][kind].is_null()),
             "missing {kind}"
         );
+    }
+}
+
+#[test]
+fn instrumented_getters_do_not_start_a_standalone_backend() {
+    let absent = Path::new("unused");
+    for profile in ["c++23-debug", "c++26-debug"] {
+        let error = getter_backend(absent, profile, "getter", absent, absent).unwrap_err();
+        assert!(error.to_string().contains("sanitizer callbacks"));
     }
 }

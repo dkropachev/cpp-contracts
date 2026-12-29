@@ -1,6 +1,6 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
-use contracts_frontend_cpp::members::{scalar, Initial, Member, Read};
+use contracts_frontend_cpp::members::{scalar, Initial, Member, Predicate, Read};
 use contracts_sidecar::TargetBlock;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,17 @@ fn ident(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>> {
+    let mut expected = std::collections::BTreeMap::new();
+    for item in clause.split(" && ") {
+        let (field, value) = item.strip_prefix("self.")?.split_once(" == ")?;
+        if !ident(field) || !ident(value) || expected.insert(field, value).is_some() {
+            return None;
+        }
+    }
+    Some(expected)
+}
+
 pub fn candidate(t: &TargetBlock) -> bool {
     let mut parts = t.qualified_name.rsplit("::");
     let name = parts.next();
@@ -26,11 +37,14 @@ pub fn candidate(t: &TargetBlock) -> bool {
             return c.text == "resources_released(self)";
         }
         if constructor {
-            return c
-                .text
-                .strip_prefix("self.")
-                .and_then(|s| s.split_once(" == "))
-                .is_some_and(|(field, value)| ident(field) && ident(value));
+            // Non-scalar parameter initialization is outside this lowering.
+            let args = t
+                .bind
+                .canonical_signature
+                .strip_prefix("void (")
+                .and_then(|s| s.split_once(')'));
+            return args.is_some_and(|(list, _)| list.is_empty() || list.split(", ").all(scalar))
+                && initial_values(&c.text).is_some();
         }
         if !t
             .bind
@@ -43,6 +57,12 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
+        if rhs.contains("&&") || rhs.contains("||") {
+            return rhs
+                .split(['!', '(', ')', '&', '|', ' '])
+                .filter(|x| !x.is_empty())
+                .all(|x| x.strip_prefix("self.").is_some_and(ident));
+        }
         let words: Vec<_> = rhs.split_whitespace().collect();
         let field = |x: &str| x.strip_prefix("self.").is_some_and(ident);
         match words.as_slice() {
@@ -51,6 +71,46 @@ pub fn candidate(t: &TargetBlock) -> bool {
             _ => false,
         }
     })
+}
+
+// Each field gets one stable slot even when referenced more than once.
+fn boolean(p: &Predicate, fields: &mut Vec<String>) -> (String, String, String) {
+    match p {
+        Predicate::Field(f) => {
+            let slot = 4
+                * (1 + fields.iter().position(|x| x == f).unwrap_or_else(|| {
+                    fields.push(f.clone());
+                    fields.len() - 1
+                }));
+            (
+                format!("self.{f}"),
+                format!("cell (literal {slot})"),
+                format!("m {slot}"),
+            )
+        }
+        Predicate::Not(x) => {
+            let (clause, term, value) = boolean(x, fields);
+            (
+                format!("!{clause}"),
+                format!("negate ({term})"),
+                format!("bit (not (truth ({value})))"),
+            )
+        }
+        Predicate::And(l, r) | Predicate::Or(l, r) => {
+            let (a, x, u) = boolean(l, fields);
+            let (b, y, v) = boolean(r, fields);
+            let (op, term) = if matches!(p, Predicate::And(..)) {
+                ("&&", "both")
+            } else {
+                ("||", "either")
+            };
+            (
+                format!("({a} {op} {b})"),
+                format!("{term} ({x}) ({y})"),
+                format!("bit (truth ({u}) {op} truth ({v}))"),
+            )
+        }
+    }
 }
 
 pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
@@ -79,11 +139,14 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 Read::Field(f) if clause == format!("result == self.{f}") => {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
                 }
-                Read::Not(f) if clause == format!("result == !self.{f}") => (
-                    "negate (cell (literal 4))".into(),
-                    "bit (not (truth (m 4)))".into(),
-                    vec![f.clone()],
-                ),
+                Read::Predicate(p) => {
+                    let mut fields = Vec::new();
+                    let (rhs, term, value) = boolean(p, &mut fields);
+                    if clause != format!("result == {rhs}") {
+                        return None;
+                    }
+                    (term, value, fields)
+                }
                 Read::Arithmetic {
                     left,
                     op,
@@ -114,7 +177,7 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             )
         }
         Member::Constructor { parameters, fields } => {
-            let (field, want) = clause.strip_prefix("self.")?.split_once(" == ")?;
+            let mut expected = initial_values(clause)?;
             let mut body = "skip".to_owned();
             let mut result = "m".to_owned();
             let mut names = Vec::new();
@@ -134,13 +197,16 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         u8::from(*b).to_string(),
                     ),
                 };
-                if field == key && name != want {
+                if expected
+                    .remove(key.as_str())
+                    .is_some_and(|want| name != want)
+                {
                     return None;
                 }
                 body = format!("sequence ({body}) (write (literal {slot}) ({expr}))");
                 result = format!("put ({result}) {slot} ({term})");
             }
-            if !fields.contains_key(field) {
+            if !expected.is_empty() {
                 return None;
             }
             (body, result, names)
@@ -187,7 +253,19 @@ fn clause_and_order_must_match() {
     };
     assert!(equation(&ctor, "self.x == value").is_some());
     assert!(equation(&ctor, "self.x == 0").is_none());
-    let negation = Member::Getter(Read::Not("ready".into()));
+    assert!(equation(&ctor, "self.x == value && self.missing == false").is_none());
+    assert!(equation(&ctor, "self.x == value && self.x == value").is_none());
+    let negation = Member::Getter(Read::Predicate(Predicate::Not(Box::new(Predicate::Field(
+        "ready".into(),
+    )))));
     assert!(equation(&negation, "result == !self.ready").is_some());
     assert!(equation(&negation, "result == self.ready").is_none());
+    let f = Box::new(Predicate::Field("ready".into()));
+    let guard = Member::Getter(Read::Predicate(Predicate::And(
+        f.clone(),
+        Box::new(Predicate::Not(f)),
+    )));
+    let eq = equation(&guard, "result == (self.ready && !self.ready)").unwrap();
+    assert_eq!(eq.fields, ["ready"]);
+    assert!(equation(&guard, "result == (self.ready || !self.ready)").is_none());
 }

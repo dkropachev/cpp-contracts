@@ -388,8 +388,11 @@ preservation. The generic `exec matrix` command without a spec uses sample input
 Each profile in `member_reports` records one batched header probe, its
 dependency digest, the selected Clang definitions, and a dual-kernel
 receipt. The generic extractor handles direct scalar reads, Boolean
-negation, same-width unsigned arithmetic, scalar constructor initializers
-and simple destructor calls. It requires an unambiguous source location
+negation and conjunctions or disjunctions of initialized Boolean fields,
+same-width unsigned arithmetic, scalar constructor initializers and
+simple destructor calls. Short-circuit operands must be total and free
+of effects. For a virtual call or template this covers only the selected
+definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
 The proof covers the selected equation in this include context. For
@@ -404,7 +407,10 @@ full-contract cache hits and executable preservation.
 
 The optional `getter-backend` command builds a Rattle model and an
 isolated C++ probe for a direct unsigned-byte bitfield getter in a
-two-byte record. Use the pinned image, a fresh output directory and
+two-byte record. The supported builds are C++23 and C++26 development
+and release. Debug builds add sanitizer calls and shadow-memory checks
+outside this instruction model. They remain enabled for source checks
+and the main pilot matrix. Use the pinned image, a fresh output directory and
 a writable Bazel output root. Prime the Bazel repository downloads
 before an offline run. The lockfile ships with the verifier. This
 separate experiment can use several GiB of build storage.
