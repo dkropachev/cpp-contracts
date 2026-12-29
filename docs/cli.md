@@ -497,6 +497,12 @@ of effects. For a virtual call or template this covers only the selected
 definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
+For a setter that assigns a record parameter to a field, Clang must
+identify the exact defaulted copy assignment in the same AST stream.
+The assignment and destructor must be trivial. A user-defined
+`noexcept` operator can change the value being copied. An unknown
+operator or a missing record definition leaves the equation unproved.
+
 The proof covers the selected equation in this include context. For
 destructors it checks when the cleanup call occurs. The report names the
 callee and assumes it releases the resource. Fields must be live and
