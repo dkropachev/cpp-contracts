@@ -1,3 +1,4 @@
+mod pointer;
 mod reference;
 pub mod snapshot;
 mod source;
@@ -61,6 +62,7 @@ enum Selection {
     Nullable(Spec),
     Inline(InlineSpec),
     Constant(ConstantSpec),
+    Pointer(pointer::Spec),
     Empty(EmptySpec),
     Reference(reference::Spec),
     Pair(PairSpec),
@@ -79,6 +81,7 @@ impl Selection {
             Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
+            Self::Pointer(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Scalar {
                 translation_unit, ..
             } => translation_unit.as_deref().unwrap_or(owner),
@@ -568,6 +571,7 @@ pub fn verify(
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Inline(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
+        Selection::Pointer(s) => vec![&s.target_id],
         Selection::Reference(s) => vec![&s.target_id],
         Selection::Empty(s) => vec![&s.target_id],
         Selection::Pair(s) => vec![&s.target_id],
@@ -676,6 +680,7 @@ pub fn verify(
         Selection::Scalar { .. }
         | Selection::Inline(_)
         | Selection::Constant(_)
+        | Selection::Pointer(_)
         | Selection::Reference(_)
         | Selection::Empty(_)
         | Selection::Pair(_) => receiver,
@@ -820,6 +825,15 @@ pub fn verify(
                 "A live aligned receiver, Clang layout, System V entry and unchanged code apply. Callers must establish the dispatch target."
             ]))
         }
+        Selection::Pointer(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let f = source::pointer(spec, first, &source, &roots)
+                .ok_or("unsupported constant pointer definition or contract")?;
+            (vec![contracts_exec::scalar_projection::pointer::check(&f,layout,&ir,&rebuilt,image)?],json!([
+                "The specified symbol is entered with a live receiver and the System V ABI. The caller must establish the dispatch target.",
+                "Loaded code and any selected read-only string mapping remain unchanged. Only the returned pointer and its nullness are checked."
+            ]))
+        }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let literal = source::constant(spec.constant, first, &source, &roots)
@@ -858,6 +872,7 @@ pub fn verify(
             Selection::Nullable(spec) => json!(spec),
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
@@ -907,6 +922,10 @@ pub fn verify(
             }
             Selection::Empty(_) => ("empty-method-projection", empty_project(&binding, false)?),
             Selection::Pair(_) => ("boolean-pair-projection", pair_project(&binding, false)?),
+            Selection::Pointer(_) => (
+                "pointer-return-projection",
+                pointer::project(&binding, false)?,
+            ),
             Selection::Constant(_) => (
                 "constant-return-projection",
                 constant_project(&binding, false)?,
@@ -937,6 +956,7 @@ pub fn verify(
         Selection::Nullable(_)
         | Selection::Inline(_)
         | Selection::Constant(_)
+        | Selection::Pointer(_)
         | Selection::Reference(_)
         | Selection::Empty(_)
         | Selection::Pair(_) => Ok(reports.remove(0)),
@@ -1049,6 +1069,18 @@ impl Checked {
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
                 "assumptions":["The exact symbol is entered in the supplied image. Virtual dispatch is a caller obligation.",
                 "The two inputs are initialized, stable canonical Boolean bytes. The Rattle theorem covers the four normalized results."]})]
+        } else if source["kind"] == "pointer-return-projection" {
+            let bridge = run(pointer::project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::pointer(
+                binding,
+                pointer::address(&source["binding"])?,
+                work,
+                cache,
+            )?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":["The specified implementation is entered in the supplied immutable image. Virtual dispatch and inlined copies are caller obligations.",
+                    "Rattle checks the numeric address. The checked image mapping and the System V calling convention supply its pointer interpretation."]})]
         } else if source["kind"] == "constant-return-projection" {
             let value =
                 serde_json::from_value(source["binding"]["specification"]["constant"].clone())?;
@@ -1132,6 +1164,7 @@ impl Checked {
             Selection::Nullable(spec) => json!(spec),
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
@@ -1326,6 +1359,16 @@ pub fn check_record(report: &Value) -> Result<()> {
                 "generated-boolean-pair",
                 pair_project(b, false)?,
                 pair_project(source, true)?,
+                files,
+            )
+        }
+        Some("pointer-return-projection") => {
+            let files = crate::getter_backend::pointer_sources(&pair, pointer::address(b)?);
+            (
+                pair,
+                "generated-pointer-projection",
+                pointer::project(b, false)?,
+                pointer::project(source, true)?,
                 files,
             )
         }

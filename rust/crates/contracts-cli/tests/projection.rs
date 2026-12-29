@@ -139,6 +139,24 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["kind"] == "pointer-return-projection" {
+        for (path, value) in [
+            ("/source/binding/backend/returned_address", json!(1)),
+            ("/source/binding/backend/body/code", json!("b801000000c3")),
+            (
+                "/source/binding/specification/pointer_return",
+                json!({"literal":"other"}),
+            ),
+            ("/backend/scope", json!("generated-constant-projection")),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "constant-return-projection" {
         for key in ["constant", "code", "translation_unit"] {
             let mut changed = proof.report().clone();
@@ -1241,6 +1259,106 @@ int main() { return 0; }
         let mut changed = data.clone();
         changed[off + i] ^= 1;
         fs::write(&image, changed).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+}
+
+#[test]
+fn pointer_return_checks_exact_address_storage_and_nullness() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    for null in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("contracts")).unwrap();
+        fs::create_dir(root.join("include")).unwrap();
+        configure(root);
+        let body = r#"#include <cstddef>
+namespace demo {
+struct base { virtual const char* message() const noexcept = 0; };
+struct view : base {
+ virtual const char* missing() const noexcept { return nullptr; }
+ const char* message() const noexcept override;
+};
+const char* view::message() const noexcept {
+ return "waiting";
+}
+}
+int main() { return 0; }
+"#;
+        fs::write(root.join("include/view.cc"), body).unwrap();
+        let id = format!("clang:{}", "a".repeat(64));
+        let (line, name, op, value) = if null {
+            (5, "missing", "==", json!("null"))
+        } else {
+            (8, "message", "!=", json!({"literal":"waiting"}))
+        };
+        let offset = body.rfind(&format!("{name}()")).unwrap();
+        let col = 1 + body[..offset].rsplit('\n').next().unwrap().len();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":col,"offset":offset},
+          "ownership":"definition","canonical_signature":"const char *() const noexcept",
+          "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+          "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let sidecar=format!("//@ target demo::view::{name}() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result {op} nullptr\n//@ throws false\n//@ modifies nothing\nconst char* contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+        let side = root.join("include/view.cc.contracts.hpp");
+        fs::write(&side, &sidecar).unwrap();
+        let spec = root.join("spec.json");
+        let rule = json!({"target_id":id,"pointer_return":value});
+        fs::write(&spec, rule.to_string()).unwrap();
+        let run = build(root);
+        let report = run(ExitCode::Pass);
+        assert_eq!(report["kind"], "pointer-return-projection");
+        assert_eq!(report["symbol_outcome"], "conditional");
+        assert_eq!(
+            report["antt_receipt"]["dual_kernel"]["shown_theorems"],
+            json!(["pointer_source.present"])
+        );
+        let b = &report["binding"]["backend"];
+        let addr = b["returned_address"].as_u64().unwrap();
+        assert_eq!(addr == 0, null);
+        let off = b["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let image = root.join("app");
+        let data = fs::read(&image).unwrap();
+        let mut bytes: Vec<_> = (off..off + if null { 3 } else { 6 }).collect();
+        if null {
+            assert_eq!(b["body"]["code"], "31c0c3");
+            assert!(b["literal"].is_null());
+        } else {
+            assert_eq!(
+                addr,
+                u32::from_le_bytes(data[off + 1..off + 5].try_into().unwrap()) as u64
+            );
+            let at = b["literal"]["file_offset"].as_u64().unwrap() as usize;
+            assert_eq!(&data[at..at + 8], b"waiting\0");
+            bytes.extend(at..at + 8);
+        }
+        for pos in bytes {
+            let mut altered = data.clone();
+            altered[pos] ^= 1;
+            fs::write(&image, altered).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&image, data).unwrap();
+        for bad in [json!({"literal":"wait"}), json!({"literal":"waiting\0"})] {
+            fs::write(
+                &spec,
+                json!({"target_id":id,"pointer_return":bad}).to_string(),
+            )
+            .unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&spec, rule.to_string()).unwrap();
+        fs::write(
+            &side,
+            sidecar.replace(
+                &format!("{op} nullptr"),
+                if null { "!= nullptr" } else { "== nullptr" },
+            ),
+        )
+        .unwrap();
         run(ExitCode::ToolOrIntegrityError);
     }
 }

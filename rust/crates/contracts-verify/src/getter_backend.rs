@@ -305,7 +305,60 @@ entry_status = (source 1) % 256
     ]
 }
 
+pub(crate) fn pointer(
+    binding: String,
+    address: u32,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Pointer(address), work, cache)
+}
+
+pub(super) fn pointer_sources(binding: &str, address: u32) -> [(&'static str, String); 2] {
+    let present = u8::from(address != 0);
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound pointer return {binding}
+#[total]
+pub fn verified() -> u64
+    ensures {{ result ≡ specs.source }}
+{{
+    return {address}u64;
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    if verified() == 0u64 {{
+        return 0u8;
+    }}
+    return 1u8;
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ
+
+abbrev pub source : ℕ
+source = {address}
+
+abbrev pub entry_status : ℕ
+entry_status = {present}
+"
+            ),
+        ),
+    ]
+}
+
 enum Model {
+    Pointer(u32),
     Reference(u32),
     Pair([bool; 4]),
     Constant(bool),
@@ -362,6 +415,10 @@ fn build_bound(
         Model::Nullable(value) => {
             files.extend(nullable_sources(&binding, value));
             "generated-nullable-projection"
+        }
+        Model::Pointer(address) => {
+            files.extend(pointer_sources(&binding, address));
+            "generated-pointer-projection"
         }
         Model::Reference(offset) => {
             files.extend(reference_sources(&binding, offset));

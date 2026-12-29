@@ -306,7 +306,7 @@ fn resolve<'a>(t: &TargetBlock, path: &Path, roots: &'a [Value]) -> Option<Defin
                 && d["name"] == method
         }))?;
         if !t.bind.canonical_signature.starts_with("void (")
-            && children(prev).iter().any(|n| n["kind"] != "FullComment")
+            && children(prev).iter().any(|n| !method_annotation(n))
         {
             return None;
         }
@@ -325,13 +325,18 @@ fn resolve<'a>(t: &TargetBlock, path: &Path, roots: &'a [Value]) -> Option<Defin
 // Only the selected implementation is proved. Virtual dispatch and thunks
 // require separate call-site evidence. Attributes that can affect evaluation
 // or code generation are not ignored.
+fn method_annotation(n: &Value) -> bool {
+    matches!(
+        n["kind"].as_str(),
+        Some("FullComment" | "OverrideAttr" | "FinalAttr")
+    )
+}
 fn read_body(definition: &Value) -> Option<&Value> {
-    let body = unique(children(definition).iter().filter(|n| {
-        !matches!(
-            n["kind"].as_str(),
-            Some("FullComment" | "OverrideAttr" | "FinalAttr")
-        )
-    }))?;
+    let body = unique(
+        children(definition)
+            .iter()
+            .filter(|n| !method_annotation(n)),
+    )?;
     (body["kind"] == "CompoundStmt").then_some(body)
 }
 
@@ -786,4 +791,65 @@ pub(super) fn guard_field(name: &str, t: &TargetBlock, path: &Path, roots: &[Val
             .filter(|n| n["kind"] == "FieldDecl" && n["name"] == name),
     )?;
     (ty(field)? == "bool" && field["mutable"] != true && field["isBitfield"] != true).then_some(())
+}
+
+pub(super) fn pointer(
+    rule: &super::pointer::Spec,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::pointer::Method> {
+    use contracts_exec::scalar_projection::pointer::{Method, Returned};
+    use contracts_frontend_cpp::members::{lower, Member, Read};
+    let Definition {
+        definition,
+        decl,
+        inline,
+        ..
+    } = resolve(t, path, roots)?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    if t.status != contracts_schema::AnnotationStatus::Ready
+        || decl["storageClass"] == "static"
+        || definition["isImplicit"] == true
+        || !t.bind.canonical_signature.contains(" *()")
+    {
+        return None;
+    }
+    let cast = only(
+        only(read_body(definition)?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let (read, post) = match &rule.pointer_return {
+        Returned::Null => {
+            if cast["castKind"] != "NullToPointer"
+                || !children(only(cast, "CXXNullPtrLiteralExpr")?).is_empty()
+            {
+                return None;
+            }
+            (Read::NullPtr, "result == nullptr")
+        }
+        Returned::Literal(text) => {
+            let lit = only(cast, "StringLiteral")?;
+            if cast["castKind"] != "ArrayToPointerDecay"
+                || ty(cast)? != "const char *"
+                || ty(lit)? != format!("const char[{}]", text.len() + 1)
+                || !children(lit).is_empty()
+                || lit["value"] != serde_json::to_string(text).ok()?
+            {
+                return None;
+            }
+            (Read::NonNullStringLiteral, "result != nullptr")
+        }
+    };
+    let member = Member::Getter(read);
+    let eq = crate::members::equation(&member, post)?;
+    if lower(t, definition)? != member || !crate::members::pure_source_contract(t, &member, &eq) {
+        return None;
+    }
+    Some(Method {
+        symbol: method_symbol(t, definition)?,
+        receiver: receiver.to_owned(),
+        inline,
+        value: rule.pointer_return.clone(),
+    })
 }

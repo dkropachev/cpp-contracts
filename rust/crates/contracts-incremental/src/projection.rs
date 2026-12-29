@@ -56,6 +56,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
         p["source"]["kind"].as_str(),
         Some(
             "scalar-field-projection"
+                | "pointer-return-projection"
                 | "constant-return-projection"
                 | "boolean-pair-projection"
                 | "empty-method-projection"

@@ -687,6 +687,40 @@ the System V calling convention. It establishes which edge reaches this
 call instruction. The callee body, later control flow, other copies and
 whole-symbol coverage remain open.
 
+#### Checking a constant pointer return
+
+Use `pointer_return` to check a complete zero-argument method that
+returns `nullptr` or a single string literal. For example, a method
+whose body is `return "waiting";` can use this rule.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "pointer_return": {"literal": "waiting"}
+}
+```
+
+For `return nullptr;` use `"pointer_return": "null"`. If the definition
+is in a header, also specify `translation_unit` with the path of the
+source file that emits the method. The contract must be pure, require
+`true`, modify nothing, forbid exceptions and ensure `result != nullptr`
+for a literal or `result == nullptr` for a null return.
+
+The checker matches the Clang return expression, optimized LLVM body,
+build object and complete linked function. A null return must clear EAX
+and return. A string return must load EAX with a nonzero address and
+return. The latter requires a fixed-address executable, a single
+absolute 32-bit relocation and the same immutable bytes, including the
+terminating zero, in the object and the read-only linked mapping.
+The literal must match Clang's quoted spelling and contain at most
+4,096 bytes with no embedded zero.
+
+The source theorem checks pointer presence. The production bridge checks
+the zero-extended return address and its nullness. Rattle checks the
+numeric result. The claim assumes entry into the selected implementation
+under the System V ABI with unchanged code and data. It leaves virtual
+dispatch, inline copies and subsequent uses of the pointer open.
+
 #### Checking a conditional string selection
 
 Use `string_choice` when an inlined Boolean getter selects a pointer to

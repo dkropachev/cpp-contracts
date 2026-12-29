@@ -3,6 +3,7 @@
 //! Clang layout offset, with no other instructions or relocations.
 pub mod inline;
 pub mod pair;
+pub mod pointer;
 pub mod reference;
 use crate::{
     linked::{check_executable, Body},
