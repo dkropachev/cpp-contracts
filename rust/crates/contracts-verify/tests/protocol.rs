@@ -65,7 +65,12 @@ fn weak_fairness_does_not_imply_any_finite_delay_bound() {
     for step in spec["transitions"].as_array_mut().unwrap() {
         step["cost"] = json!(1);
     }
-    assert!(!check(spec.clone()).passed);
+    let report = check(spec.clone());
+    assert!(!report.passed);
+    assert_eq!(
+        report.claims["drain"].traces[0].last().unwrap().event,
+        "wait"
+    );
     for step in spec["transitions"].as_array_mut().unwrap() {
         if step["event"] == "wait" {
             step["cost"] = json!(0);
@@ -74,6 +79,37 @@ fn weak_fairness_does_not_imply_any_finite_delay_bound() {
     let report = check(spec);
     assert!(report.passed);
     assert_eq!(report.claims["drain"].maximum_cost, Some(3));
+}
+
+#[test]
+fn deadline_trace_reaches_the_trigger_and_returns_without_responding() {
+    let report = check(json!({
+        "name":"fair service with unbounded latency",
+        "states":["idle","requested","waiting","preempted","done"],
+        "initial":0, "terminal":[4],
+        "transitions":[
+            {"from":0,"event":"request","to":1},
+            {"from":1,"event":"enqueue","to":2,"cost":0},
+            {"from":2,"event":"pause","to":3,"cost":1},
+            {"from":3,"event":"resume","to":2,"cost":0},
+            {"from":2,"event":"finish","to":4,"cost":1},
+            {"from":3,"event":"finish","to":4,"cost":1}
+        ],
+        "services":[{"name":"executor","events":["finish"],
+            "provider":{"kind":"environment","assumption":"Ready work eventually runs."}}],
+        "claims":[{"name":"finish","kind":"response","trigger":[1],"target":[4],
+            "services":["executor"],"deadline":u64::MAX}]
+    }));
+    let f = &report.claims["finish"];
+    assert_eq!(f.outcome, ProofStatus::Violated);
+    assert!(f.diagnostic.as_ref().unwrap().contains("unbounded cost"));
+    assert_eq!(
+        f.traces[0]
+            .iter()
+            .map(|e| e.event.as_str())
+            .collect::<Vec<_>>(),
+        ["request", "enqueue", "pause", "resume"]
+    );
 }
 
 #[test]
