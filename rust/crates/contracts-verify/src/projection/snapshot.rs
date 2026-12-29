@@ -70,6 +70,7 @@ pub fn restore(
         let path = contracts_schema::strict_contained_path(&root, &request.spec)?;
         let count = match serde_json::from_slice::<super::Selection>(&read_regular_bytes(&path)?)? {
             super::Selection::Nullable(_)
+            | super::Selection::Pointer(_)
             | super::Selection::Constant(_)
             | super::Selection::Empty(_)
             | super::Selection::Reference(_)
