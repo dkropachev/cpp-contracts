@@ -26,6 +26,12 @@ pub enum Read {
         right: String,
         width: u32,
     },
+    ArithmeticConst {
+        field: String,
+        op: String,
+        value: u128,
+        width: u32,
+    },
     Constant {
         value: u128,
         is_bool: bool,
@@ -504,12 +510,23 @@ fn read(n: &Value) -> Option<Read> {
                 "unsigned long" | "unsigned long long" => 64,
                 _ => return None,
             };
-            Some(Read::Arithmetic {
-                left: scalar_field(a)?,
-                op: op.into(),
-                right: scalar_field(b)?,
-                width,
-            })
+            if let (Some(left), Some(right)) = (scalar_field(a), scalar_field(b)) {
+                return Some(Read::Arithmetic {
+                    left,
+                    op: op.into(),
+                    right,
+                    width,
+                });
+            }
+            if let (Some(field), Some(value)) = (scalar_field(a), integer_literal(b)) {
+                return Some(Read::ArithmeticConst {
+                    field,
+                    op: op.into(),
+                    value,
+                    width,
+                });
+            }
+            None
         }
         _ => None,
     }
@@ -1190,6 +1207,26 @@ fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
     a_const == s_const && same_qualified_name(a_name, s_name)
 }
 
+fn is_this_receiver(n: &Value) -> bool {
+    let mut cur = strip_noop(n);
+    while cur["kind"] == "ImplicitCastExpr"
+        && matches!(
+            cur["castKind"].as_str(),
+            Some("UncheckedDerivedToBase" | "DerivedToBase")
+        )
+    {
+        if cur["path"]
+            .as_array()
+            .is_none_or(|p| p.iter().any(|e| e["isVirtual"] == true))
+        {
+            return false;
+        }
+        let Some(inner) = one(cur) else { return false };
+        cur = strip_noop(inner);
+    }
+    cur["kind"] == "CXXThisExpr"
+}
+
 fn member_path(n: &Value) -> Option<String> {
     let n = strip_noop(n);
     if n["kind"] != "MemberExpr" || n["referencedMemberDecl"].as_str()?.is_empty() {
@@ -1201,7 +1238,7 @@ fn member_path(n: &Value) -> Option<String> {
     let name = n["name"].as_str()?;
     let base = strip_noop(one(n)?);
     if n["isArrow"] == true {
-        if base["kind"] == "CXXThisExpr" {
+        if is_this_receiver(base) {
             return Some(name.to_string());
         }
         return None;
@@ -1222,14 +1259,7 @@ fn enum_field(n: &Value) -> Option<String> {
     if inner_ty.contains("volatile") || strip_top_const(inner_ty) != ty(n)? {
         return None;
     }
-    if value["kind"] != "MemberExpr"
-        || value["isArrow"] != true
-        || one(value)?["kind"] != "CXXThisExpr"
-        || value["referencedMemberDecl"].as_str()?.is_empty()
-    {
-        return None;
-    }
-    Some(value["name"].as_str()?.into())
+    member_path(value)
 }
 
 // A class parameter passed by value can modify the receiver or throw on
@@ -2745,6 +2775,83 @@ unsigned long c2(const void* self) noexcept;
             Some(Member::Setter {
                 parameters: vec!["v".into()],
                 assignments: BTreeMap::from([("_cfg.strict".into(), Initial::Parameter(0))]),
+            })
+        );
+
+        // Non-virtual inherited base field access lowers; virtual base is rejected.
+        let derived_this = |is_virtual: bool| {
+            json!({
+                "kind": "ImplicitCastExpr",
+                "castKind": "UncheckedDerivedToBase",
+                "type": {"qualType": "demo::Base *"},
+                "path": [if is_virtual { json!({"name": "Base", "isVirtual": true}) } else { json!({"name": "Base"}) }],
+                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::Derived *"}}]
+            })
+        };
+        let inherited_setter = |is_virtual: bool| {
+            vec![json!({
+                "kind": "CompoundStmt",
+                "inner": [{
+                    "kind": "BinaryOperator",
+                    "opcode": "=",
+                    "type": {"qualType": "bool"},
+                    "inner": [
+                        {
+                            "kind": "MemberExpr",
+                            "name": "_set",
+                            "isArrow": true,
+                            "referencedMemberDecl": "f_set",
+                            "type": {"qualType": "bool"},
+                            "inner": [derived_this(is_virtual)]
+                        },
+                        {"kind": "CXXBoolLiteralExpr", "type": {"qualType": "bool"}, "value": true}
+                    ]
+                }]
+            })]
+        };
+        assert_eq!(
+            setter(&inherited_setter(false), "demo::Derived", false, false),
+            Some(Member::Setter {
+                parameters: vec![],
+                assignments: BTreeMap::from([("_set".into(), Initial::Bool(true))]),
+            })
+        );
+        assert!(setter(&inherited_setter(true), "demo::Derived", false, false).is_none());
+
+        // Unsigned field-constant arithmetic (`self._id - 1`).
+        let sub_const = json!({
+            "kind": "BinaryOperator",
+            "opcode": "-",
+            "type": {"qualType": "unsigned int"},
+            "inner": [
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "unsigned int"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_id",
+                        "isArrow": true,
+                        "referencedMemberDecl": "f_id",
+                        "type": {"qualType": "const unsigned int"},
+                        "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Sub *"}}]
+                    }]
+                },
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "IntegralCast",
+                    "type": {"qualType": "unsigned int"},
+                    "inner": [{"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "1"}]
+                }
+            ]
+        });
+        assert_eq!(
+            read(&sub_const),
+            Some(Read::ArithmeticConst {
+                field: "_id".into(),
+                op: "-".into(),
+                value: 1,
+                width: 32,
             })
         );
     }
