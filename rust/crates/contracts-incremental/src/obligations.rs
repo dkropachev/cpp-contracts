@@ -196,8 +196,17 @@ impl Evidence {
     /// Check structural binding during ordinary replay. Reconciliation below
     /// additionally requires exact equality to the live adapter's evidence.
     pub fn from_row(row: &BundledTargetVerdict) -> Result<Option<Self>> {
+        let projection = row.generated_inputs.get("production_projection");
+        let bound = row.checks.values().any(|c| {
+            c.retained_artifacts
+                .as_ref()
+                .is_some_and(|a| a.contains_key("production_projection"))
+        });
+        if bound != projection.is_some() {
+            return Err(invalid("unbound production projection"));
+        }
         let Some(value) = row.generated_inputs.get(KEY) else {
-            if row.checks.contains_key(KEY) {
+            if row.checks.contains_key(KEY) || bound {
                 return Err(invalid("missing target obligations"));
             }
             return Ok(None);
@@ -222,6 +231,26 @@ impl Evidence {
         if matches!(row.outcome, ProofStatus::Conditional | ProofStatus::Proved) {
             e.check_handoff(&row.checks, &row.proof_input_key)?;
         }
+        if let Some(p) = projection {
+            let binding = e.receipt(&row.proof_input_key)?;
+            let mut checks = crate::projection::checks(
+                p,
+                binding
+                    .log_sha256
+                    .clone()
+                    .ok_or_else(|| invalid("missing projection receipt"))?,
+            )?;
+            checks.insert(KEY.into(), binding);
+            let mut inputs = crate::projection::inputs(p)?;
+            inputs.insert(KEY.into(), serde_json::to_value(&e)?);
+            if crate::projection::evidence(p)? != e
+                || row.outcome != ProofStatus::Conditional
+                || row.checks != checks
+                || row.generated_inputs != inputs
+            {
+                return Err(invalid("invalid projection binding"));
+            }
+        }
         Ok(Some(e))
     }
 }
@@ -245,6 +274,7 @@ struct Reuse {
 pub struct Catalog {
     profiles: BTreeMap<String, BTreeMap<String, Evidence>>,
     reuse: Mutex<Reuse>,
+    projections: BTreeMap<(String, String), contracts_verify::projection::Checked>,
 }
 
 impl Catalog {
@@ -271,7 +301,32 @@ impl Catalog {
         Ok(Self {
             profiles,
             reuse: Mutex::default(),
+            projections: BTreeMap::new(),
         })
+    }
+
+    pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<()> {
+        let e = crate::projection::evidence(proof.report())?;
+        e.validate()?;
+        let key = (e.profile_id.clone(), e.target_id.clone());
+        if self.get(&key.0, &key.1).is_some() {
+            return Err(invalid("ambiguous production projection"));
+        }
+        self.profiles
+            .entry(key.0.clone())
+            .or_default()
+            .insert(key.1.clone(), e);
+        self.projections.insert(key, proof);
+        Ok(())
+    }
+
+    pub fn recheck_projections(&self) -> Result<()> {
+        for proof in self.projections.values() {
+            proof
+                .recheck()
+                .map_err(|error| IncrementalError::Integrity(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn get(&self, profile: &str, id: &str) -> Option<&Evidence> {
@@ -313,6 +368,14 @@ impl Catalog {
             cache.hits += 1;
             return Ok(out);
         }
+        if let Some(proof) = self.projections.get(&target) {
+            // Only CacheStore can count full reuse. No in-memory shortcut.
+            let checks = crate::projection::checks(proof.report(), e.binding_digest(inputs)?)?;
+            let mut out = e.compose(closure, inputs, checks)?;
+            out.generated_inputs
+                .extend(crate::projection::inputs(proof.report())?);
+            return Ok(out);
+        }
         let out = e.compose(closure, inputs, BTreeMap::new())?;
         cache.by_target.insert(target, (pik, out.clone()));
         Ok(out)
@@ -330,6 +393,15 @@ impl Catalog {
                 if !seen.insert((&row.profile_id, &row.target_id)) {
                     return Err(invalid("duplicate scoped result"));
                 }
+                if let Some(proof) = self
+                    .projections
+                    .get(&(row.profile_id.clone(), row.target_id.clone()))
+                {
+                    if row.generated_inputs.get("production_projection") != Some(proof.report()) {
+                        return Err(invalid("projection differs from live proof"));
+                    }
+                    stats.reused_targets += usize::from(row.cache_hit);
+                }
                 for kind in e.facts.keys() {
                     *stats.by_kind.entry(*kind).or_default() += 1;
                 }
@@ -341,7 +413,7 @@ impl Catalog {
         if stats.checked_targets != self.profiles.values().map(BTreeMap::len).sum::<usize>() {
             return Err(invalid("missing scoped results"));
         }
-        stats.reused_targets = self
+        stats.reused_targets += self
             .reuse
             .lock()
             .map_err(|_| invalid("obligation cache poisoned"))?

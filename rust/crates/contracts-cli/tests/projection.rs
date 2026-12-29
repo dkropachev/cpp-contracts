@@ -139,3 +139,38 @@ int main() { return 0; }
     fs::write(&spec, rule.to_string()).unwrap();
     run(ExitCode::ToolOrIntegrityError);
 }
+
+/// Opt in with an offline Bazel root in the pinned build environment.
+/// Every file mutated below lives in the temporary test project.
+#[test]
+fn checked_build_rejects_changed_artifacts_and_receipts() {
+    let Some(cache) = std::env::var_os("CONTRACTS_TEST_PROJECTION_BAZEL_ROOT") else {
+        return;
+    };
+    let root = std::path::Path::new(&cache).parent().unwrap();
+    let work = root.join("example");
+    let source = std::path::PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+    let request =
+        serde_json::from_str(&std::env::var("CONTRACTS_TEST_PROJECTION").unwrap()).unwrap();
+    let proof = contracts_verify::projection::Checked::build(
+        &source,
+        request,
+        &work,
+        std::path::Path::new(&cache),
+    )
+    .unwrap();
+    let mut changed = proof.report().clone();
+    changed["source"]["binding"]["specification"]["absent"] = json!(0);
+    assert!(contracts_verify::projection::check_record(&changed).is_err());
+    let mut changed = proof.report().clone();
+    changed["bridge"] = changed["source"]["antt_receipt"].clone();
+    assert!(contracts_verify::projection::check_record(&changed).is_err());
+    let path = std::path::Path::new(proof.report()["retained_project"].as_str().unwrap());
+    assert!(path.starts_with(root));
+    let theorem = path.join("checked-artifacts/checked.theorem");
+    let original = fs::read(&theorem).unwrap();
+    fs::write(&theorem, b"stale").unwrap();
+    assert!(proof.recheck().is_err());
+    fs::write(&theorem, original).unwrap();
+    proof.recheck().unwrap();
+}

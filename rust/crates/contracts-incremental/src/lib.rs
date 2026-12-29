@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod cache;
 pub mod error;
 pub mod obligations;
+mod projection;
 pub mod runner;
 pub mod snapshot;
 pub mod widening;

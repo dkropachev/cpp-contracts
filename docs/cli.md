@@ -361,7 +361,7 @@ Measuring reuse after an edit requires a separate run.
 Unproved full-scope targets remain
 outside the proof cache. `seastar matrix --output <DIR>` reports the 12
 pilot builds and their missing preservation proofs. Both commands return
-exit 1 when coverage is incomplete. Matrix schema 3 includes an
+exit 1 when coverage is incomplete. Matrix schema 4 includes an
 `align_return_bits` report on each alignment cell. Its profile and pilot
 receipt digest identify the exact IR and object checked in that cell.
 Each gate cell instead includes `gate_observation`. Its proof binds the
@@ -487,6 +487,44 @@ and the libstdc++ pointer layout. Other instruction forms, including debug
 sanitizer paths, fail closed. The conditional result covers that symbol
 in that image under the reported assumptions. It gives no full proof
 cache credit. Other callers, other builds and startup remain separate.
+
+#### Including a linked method in the six-profile gate
+
+Run the following in the pinned container with the production checkout
+mounted read-only. Supply a trusted local plan, a fresh Bazel workspace
+and a separate writable Bazel root with its repository downloads available.
+Each request identifies one profile and one linked image.
+
+```json
+{
+  "workspace": "/out/backend/example",
+  "bazel_root": "/out/backend/scratch",
+  "requests": [{
+    "profile": "c++23-dev",
+    "spec": "contracts/opcode-projection.json",
+    "database": "/build/c++23-dev/compile_commands.json",
+    "image": "/build/c++23-dev/tests/unit/websocket_test"
+  }]
+}
+```
+
+```sh
+contracts --root /source --container never seastar verify --workers 4 \
+  --output /out/verify --projection-plan /out/plan.json --json
+```
+
+Each request repeats the source and linked checks above. It also proves
+both cases of the translation to a function of pointer presence and field
+value. Rattle builds that function and checks the generated theorem.
+The C++ instruction checks relate the loaded symbol to the same function
+under explicit ABI, layout, input and environment assumptions. Rattle
+does not compile the C++ executable. Only the composed evidence qualifies
+for a conditional verdict on that profile and target.
+
+Inspect `production_projections` for the evidence and retained project
+directories. Keep the checked files available throughout both passes.
+Omit the plan to skip this step. The ordinary coverage and cache thresholds
+apply in either case.
 
 #### Checking a byte getter through code generation
 

@@ -121,7 +121,24 @@ pub fn build(
     work: &Path,
     cache: &Path,
 ) -> Result<Value, VerifyError> {
-    let binding = binding(target, source_report)?;
+    build_bound(binding(target, source_report)?, None, work, cache)
+}
+
+pub(crate) fn nullable(
+    binding: String,
+    fallback: u8,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Some(fallback), work, cache)
+}
+
+fn build_bound(
+    binding: String,
+    fallback: Option<u8>,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
     reject_symlink_ancestors(work, None)?;
     reject_symlink_ancestors(cache, None)?;
     let bazel = sha256_file(Path::new(BAZEL))?;
@@ -132,7 +149,13 @@ pub fn build(
         return Err(fail("unreviewed Rattle or Bazel executable"));
     }
     let config = BackendConfig::default();
-    let files = project(&binding, &config)?;
+    let mut files = project(&binding, &config)?;
+    let scope = if let Some(value) = fallback {
+        files.extend(nullable_sources(&binding, value));
+        "generated-nullable-projection"
+    } else {
+        "generated-byte-getter"
+    };
     fs::create_dir_all(cache)?;
     fs::create_dir(work)?;
     let cache = cache.canonicalize()?;
@@ -206,7 +229,48 @@ pub fn build(
         "compiler_sha256":compiler,"bazel_sha256":bazel,"action":action,"actions_sha256":sha256_bytes(&graph),
         "artifacts":retained,"build_log_sha256":sha256_file(&work.join("build.log"))?});
     Ok(
-        json!({"scope":"generated-byte-getter","evidence_sha256":canonical_json_sha256(&evidence)?,
+        json!({"scope":scope,"evidence_sha256":canonical_json_sha256(&evidence)?,
         "evidence":evidence,"whole_project_complete":false,"executable_outcome":"unproved"}),
     )
+}
+
+pub(super) fn nullable_sources(binding: &str, value: u8) -> [(&'static str, String); 2] {
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound nullable projection {binding}
+#[total]
+pub fn verified(p0: u8, p1: u8) -> u8
+    ensures {{ result ≡ specs.source p0 p1 }}
+{{
+    if p0 == 0u8 {{ {value}u8 }} else {{ p1 }}
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return verified(1u8, 1u8);
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use cond
+
+abbrev pub source : ℕ → ℕ → ℕ
+source p0 p1 = cond (eqb p0 0) {value} p1
+
+abbrev pub entry_status : ℕ
+entry_status = source 1 1
+"
+            ),
+        ),
+    ]
 }

@@ -70,6 +70,7 @@ pub struct SeastarFullVerificationReport {
     pub lint_files_checked: usize,
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
+    pub production_projections: Vec<Value>,
     pub scoped_snapshot_sha256: String,
     pub restored_scoped_targets: usize,
     pub scoped_preparation_ms: u64,
@@ -106,6 +107,7 @@ pub struct SeastarVerifyOptions {
     pub cmake_build_dir: Option<PathBuf>,
     pub source_revision: Option<String>,
     pub allow_dirty: bool,
+    pub projection_plan: Option<PathBuf>,
     pub reuse_scoped_sha256: Option<String>,
 }
 
@@ -392,7 +394,12 @@ pub fn run_seastar_full_verification(
         profiles_map.insert(pid.to_string(), prof_obj);
     }
 
+    let projections = crate::production::verify(
+        seastar_root, opts.projection_plan.as_deref(), &profiles_map,
+    )?;
+    let production_projections: Vec<_> = projections.iter().map(|p|p.report().clone()).collect();
     let toolkit_digest = canonical_json_sha256(&(
+        &production_projections,
         embedded_seastar_manifest_sha256(),
         &verified_domains,
         &core_suite_report.report_sha256,
@@ -461,7 +468,11 @@ pub fn run_seastar_full_verification(
         crate::scoped::Scoped::extract(&root, &sidecars, builds)?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
-    let catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
+    let mut catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
+    for proof in projections {
+        catalog.add_projection(proof)?;
+    }
+    catalog.recheck_projections()?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
          inputs: &contracts_incremental::CacheKeyInputs| catalog.check(closure, inputs);
@@ -481,7 +492,10 @@ pub fn run_seastar_full_verification(
         let warm_res = contracts_incremental::run_incremental_pass_parallel_with_preflight(
             &warm_cfg,
             opts.max_workers,
-            || scoped.replay(&root, builds),
+            || {
+                scoped.replay(&root, builds)?;
+                catalog.recheck_projections()
+            },
             check_target,
         )?;
         (
@@ -527,6 +541,7 @@ pub fn run_seastar_full_verification(
             }
         }
     }
+    catalog.recheck_projections()?;
     if before != context()? {
         return Err(SeastarError::FullVerify("scoped inputs changed during replay".into()));
     }
@@ -575,6 +590,7 @@ pub fn run_seastar_full_verification(
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,
+        production_projections,
         scoped_snapshot_sha256,
         restored_scoped_targets: if opts.reuse_scoped_sha256.is_some() {
             scoped.entries.len()

@@ -226,7 +226,7 @@ include paths as extraction. The caller must hold those inputs stable during
 the run. The parallel runner's preflight callback runs before cache lookup
 and its time is included in the pass budget.
 
-Seastar report version 5 records these digests in `probe_inputs` for gate
+Seastar verification records these digests in `probe_inputs` for gate
 and member checks and in `positive_inputs` and `negative_inputs` for the
 declaration controls. The warm pass repeats all four preprocessing steps
 in each profile. A changed expansion, include resolution or file digest
@@ -244,3 +244,21 @@ source-contract and preservation receipts. The source kernel and action
 graph log digests must match those facts. The IR translation receipt must
 retain the binding digest under `target_obligations`, alongside the usual
 checked artifacts. External premises limit the result to conditional.
+
+## Replaying a checked production method
+
+`Catalog::add_projection` takes a live `contracts_verify::projection::Checked`
+result. A JSON report alone cannot create one. The verifier reconstructs
+the source and correspondence programs and compares their digests and
+theorem names with the dual-kernel receipts. It checks the generated
+Rattle program and specification against the same input binding. The
+action graph, checked artifact digests, linked symbol and assumptions
+are part of the result. Replay validates these bindings without opening
+paths taken from a bundle.
+
+Before cache lookup on the warm pass the adapter reprocesses the translation
+unit, checks the dependency set, and hashes the live build inputs, image,
+retained generated project and checked outputs. Reconciliation requires each
+bundle to agree with this live evidence. The warm count credits a full
+result only when the proof store returned it. A scoped snapshot cannot
+supply a production result.
