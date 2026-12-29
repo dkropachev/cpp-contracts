@@ -47,6 +47,13 @@ const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
     "src/websocket/server.cc",
 ];
 
+// Private headers that rely on prior includes from their owning `.cc` file and
+// cannot be probed standalone via `#include "<rel>"`.
+const NON_STANDALONE_PRIVATE_HEADERS: &[&str] = &[
+    "src/core/syscall_result.hh",
+    "src/net/native-stack-impl.hh",
+];
+
 pub(crate) fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
     line.checked_sub(1)
         .and_then(|i| lines.get(i..))
@@ -248,7 +255,11 @@ pub(crate) fn verify(
             if contracts_frontend_cpp::deleted::candidate(lines) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if rel.ends_with(".cc") && likely_member_candidate(t, lines) {
+            } else if (rel.ends_with(".cc")
+                || (rel.ends_with(".hh")
+                    && !NON_STANDALONE_PRIVATE_HEADERS.contains(&rel.as_str())))
+                && likely_member_candidate(t, lines)
+            {
                 mem_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
             }

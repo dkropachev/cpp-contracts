@@ -114,8 +114,36 @@ fn preserved_values_for_target(t: &TargetBlock, clause: &str) -> bool {
 }
 
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
-    let idx = sig.find('(')?;
-    Some((sig[..idx].trim_end(), &sig[idx + 1..]))
+    let mut angle = 0usize;
+    for (i, b) in sig.bytes().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' if angle == 0 => return Some((sig[..i].trim_end(), &sig[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_params_and_suffix(rest: &str) -> Option<(&str, &str)> {
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    for (i, b) in rest.bytes().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => {
+                if angle == 0 && paren == 0 {
+                    return Some((&rest[..i], &rest[i + 1..]));
+                }
+                paren = paren.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_top_level_params(list: &str) -> Option<Vec<&str>> {
@@ -170,7 +198,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 .bind
                 .canonical_signature
                 .strip_prefix("void (")
-                .and_then(|s| s.split_once(')'));
+                .and_then(split_params_and_suffix);
             return args.is_some() && initial_values(&c.text).is_some();
         }
         let inert_params = |list: &str| {
@@ -184,9 +212,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // or whole receiver/parameter preservation `x == old(x)` with `modifies nothing`.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void"
-                && rest
-                    .split_once(')')
-                    .is_some_and(|(list, _)| inert_params(list))
+                && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
                 && (preserved_fields(&c.text).is_some()
                     || preserved_values_for_target(t, &c.text))
             {
@@ -196,7 +222,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // Simple void or fluent setters ensuring `self.f == val`, or unsigned field updates.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void" || lvalue_ref_type(ret) {
-                if let Some((list, _)) = rest.split_once(')') {
+                if let Some((list, _)) = split_params_and_suffix(rest) {
                     let params_ok = split_top_level_params(list).is_some_and(|params| {
                         params.into_iter().all(|p| {
                             value_type(p)
@@ -217,7 +243,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         if matches!(c.text.as_str(), "result" | "!result") {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
                 if ret == "bool"
-                    && rest.split_once(')').is_some_and(|(list, _)| inert_params(list))
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
                 {
                     return true;
                 }
@@ -230,7 +256,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         if matches!(rhs, "true" | "false") || uint_lit(rhs) {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
                 if scalar(ret)
-                    && rest.split_once(')').is_some_and(|(list, _)| inert_params(list))
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
                 {
                     return true;
                 }
@@ -253,7 +279,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // Member or free scalar-field equality operators (`operator==` / `operator!=`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "bool" {
-                if let Some((param_ty, _)) = rest.split_once(')') {
+                if let Some((param_ty, _)) = split_params_and_suffix(rest) {
                     if !param_ty.is_empty() {
                         let inner = rhs
                             .strip_prefix('(')
@@ -276,7 +302,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // or `param == k1 || param == k2`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "bool" {
-                if let Some((param_ty, _)) = rest.split_once(')') {
+                if let Some((param_ty, _)) = split_params_and_suffix(rest) {
                     if !param_ty.is_empty() && !param_ty.contains(',') && scalar(param_ty) {
                         let inner = rhs
                             .strip_prefix('(')
@@ -304,7 +330,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }
         // 1-parameter unsigned left-shift / power-of-two scaling (`n << 10` / `n * 1024`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
-            if let Some((param_ty, _)) = rest.split_once(')') {
+            if let Some((param_ty, _)) = split_params_and_suffix(rest) {
                 if !param_ty.is_empty()
                     && !param_ty.contains(',')
                     && unsigned_scalar(ret)
@@ -324,7 +350,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // 1-parameter value-field projection (`result == lk.hash`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if value_type(ret) {
-                if let Some((list, _)) = rest.split_once(')') {
+                if let Some((list, _)) = split_params_and_suffix(rest) {
                     if let Some(params) = split_top_level_params(list) {
                         if params.len() == 1 && inert_params(list) {
                             if let Some((p, f)) = rhs.split_once('.') {
@@ -340,7 +366,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         // Scalar parameter projection with inert parameters (`ntoh(x)`, `visit_group_start(name, used)`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if scalar(ret) && ident(rhs) {
-                if let Some((list, _)) = rest.split_once(')') {
+                if let Some((list, _)) = split_params_and_suffix(rest) {
                     if let Some(params) = split_top_level_params(list) {
                         if !params.is_empty()
                             && inert_params(list)
@@ -1149,9 +1175,7 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
             })
             && split_signature(&t.bind.canonical_signature).is_some_and(|(ret, rest)| {
                 ret == "void"
-                    && rest
-                        .split_once(')')
-                        .is_some_and(|(list, _)| inert_params(list))
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
             });
     }
     if !matches!(member, Member::Getter(_))
@@ -1164,7 +1188,7 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     let Some((result, rest)) = split_signature(&t.bind.canonical_signature) else {
         return false;
     };
-    let Some((params, suffix)) = rest.split_once(')') else {
+    let Some((params, suffix)) = split_params_and_suffix(rest) else {
         return false;
     };
     let q = &t.bind.qualifiers;
@@ -1733,6 +1757,41 @@ bool c1(...);
     .unwrap();
     assert!(candidate(&parsed_sfinae.target_blocks[0]));
 
+    // Template-aware split_signature & split_params_and_suffix handle `()` inside `<...>`.
+    let fn_ref_sc = r#"
+//@ target demo::reg::get_fn() const
+//@ bind {"canonical_signature": "const std::function<demo::val ()> &() const", "id": "clang:fn_ref", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 0, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._f
+//@ throws false
+//@ modifies nothing
+const void* c1(const void* self);
+"#;
+    let parsed_fn_ref = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        fn_ref_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let fn_ref_m = Member::Getter(Read::RefField("_f".into()));
+    let fn_ref_eq = equation(&fn_ref_m, "result == self._f").unwrap();
+    assert!(candidate(&parsed_fn_ref.target_blocks[0]));
+    assert!(pure_source_contract(
+        &parsed_fn_ref.target_blocks[0],
+        &fn_ref_m,
+        &fn_ref_eq,
+    ));
+
+    let u16_shift_m = Member::Getter(Read::ArithmeticConst {
+        field: "frag".into(),
+        op: "*".into(),
+        value: 8,
+        width: 16,
+    });
+    let u16_shift_res = equation(&u16_shift_m, "result == self.frag * 8").unwrap();
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -1760,6 +1819,7 @@ bool c1(...);
             &p2_res,
             &noop_self_res,
             &noop_param_res,
+            &u16_shift_res,
         ]
         .into_iter()
         .enumerate()
@@ -1774,6 +1834,6 @@ bool c1(...);
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 23);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 24);
     }
 }

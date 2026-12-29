@@ -441,7 +441,96 @@ fn flip_cmp(op: &str) -> Option<&'static str> {
     }
 }
 
+fn enum_const_direct(n: &Value, enums: &BTreeMap<String, u128>) -> Option<u128> {
+    let n = strip_noop(n);
+    if n["kind"] != "DeclRefExpr" {
+        return None;
+    }
+    let decl = &n["referencedDecl"];
+    if decl["kind"] != "EnumConstantDecl" {
+        return None;
+    }
+    enums.get(decl["id"].as_str()?).copied()
+}
+
+fn enum_const_int(n: &Value, enums: &BTreeMap<String, u128>) -> Option<u128> {
+    let mut cur = strip_noop(n);
+    loop {
+        if let Some(v) = integer_literal(cur) {
+            return Some(v);
+        }
+        if let Some(v) = enum_const_direct(cur, enums) {
+            return Some(v);
+        }
+        if matches!(
+            cur["kind"].as_str(),
+            Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+        ) && matches!(cur["castKind"].as_str(), Some("IntegralCast" | "NoOp"))
+        {
+            cur = strip_noop(one(cur)?);
+            continue;
+        }
+        return None;
+    }
+}
+
+fn index_enum_constants(node: &Value, out: &mut BTreeMap<String, u128>) {
+    if node["kind"] == "EnumDecl" {
+        let mut next: u128 = 0;
+        let mut entries = Vec::new();
+        let mut ok = true;
+        for child in children(node) {
+            if child["kind"] != "EnumConstantDecl" {
+                continue;
+            }
+            let Some(id) = child["id"].as_str() else {
+                ok = false;
+                break;
+            };
+            let val = if children(child).is_empty() {
+                next
+            } else {
+                let Some(expr) = one(child) else {
+                    ok = false;
+                    break;
+                };
+                let parsed = if expr["kind"] == "ConstantExpr" {
+                    expr["value"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .or_else(|| one(expr).and_then(integer_literal))
+                } else {
+                    integer_literal(expr)
+                };
+                let Some(v) = parsed else {
+                    ok = false;
+                    break;
+                };
+                v
+            };
+            entries.push((id.to_owned(), val));
+            let Some(n) = val.checked_add(1) else {
+                ok = false;
+                break;
+            };
+            next = n;
+        }
+        if ok {
+            for (id, val) in entries {
+                out.insert(id, val);
+            }
+        }
+    }
+    for child in children(node) {
+        index_enum_constants(child, out);
+    }
+}
+
 fn compare_zero(n: &Value) -> Option<Read> {
+    compare_zero_with_enums(n, &BTreeMap::new())
+}
+
+fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<Read> {
     let n = strip_noop(n);
     if ty(n)? != "bool" {
         return None;
@@ -502,6 +591,40 @@ fn compare_zero(n: &Value) -> Option<Read> {
                     field: f,
                     is_not_null: op == "!=",
                 });
+            }
+        }
+        if matches!(op, "==" | "!=") {
+            if let (Some(f), Some(v)) = (enum_field(a), enum_const_direct(b, enums)) {
+                if ty(a) == ty(b) {
+                    return Some(if v == 0 {
+                        Read::CompareZero {
+                            field: f,
+                            op: op.into(),
+                        }
+                    } else {
+                        Read::CompareConst {
+                            field: f,
+                            value: v,
+                            op: op.into(),
+                        }
+                    });
+                }
+            }
+            if let (Some(v), Some(f)) = (enum_const_direct(a, enums), enum_field(b)) {
+                if ty(a) == ty(b) {
+                    return Some(if v == 0 {
+                        Read::CompareZero {
+                            field: f,
+                            op: op.into(),
+                        }
+                    } else {
+                        Read::CompareConst {
+                            field: f,
+                            value: v,
+                            op: op.into(),
+                        }
+                    });
+                }
             }
         }
         if let (Some(f), Some(v)) = (unsigned_field(strip_promo_scalar(a)), integer_literal(b)) {
@@ -604,16 +727,75 @@ fn mask_pow2(n: &Value) -> Option<Read> {
     Some(Read::MaskPowerOfTwo { field: f, modulus })
 }
 
+fn field_shift_left(n: &Value, enums: &BTreeMap<String, u128>) -> Option<Read> {
+    let n = strip_noop(n);
+    let ret_ty = ty(n)?;
+    let (width, max_shift, op_node) = match ret_ty {
+        "unsigned short" => {
+            if n["kind"] != "ImplicitCastExpr" || n["castKind"] != "IntegralCast" {
+                return None;
+            }
+            let inner = strip_noop(one(n)?);
+            if ty(inner) != Some("int") {
+                return None;
+            }
+            // uint16_t promoted to signed 32-bit int: 65535 << s < 2^31 iff s <= 14.
+            (16u32, 15u32, inner)
+        }
+        "unsigned int" => (32u32, 32u32, n),
+        "unsigned long" | "unsigned long long" => (64u32, 64u32, n),
+        _ => return None,
+    };
+    if op_node["kind"] != "BinaryOperator" || op_node["opcode"] != "<<" {
+        return None;
+    }
+    let [a, b] = children(op_node) else {
+        return None;
+    };
+    let lhs = if width == 16 {
+        let a = strip_noop(a);
+        if a["kind"] != "ImplicitCastExpr" || a["castKind"] != "IntegralCast" {
+            return None;
+        }
+        one(a)?
+    } else {
+        a
+    };
+    if ty(lhs) != Some(ret_ty) {
+        return None;
+    }
+    let field = unsigned_field(lhs)?;
+    let shift = u32::try_from(enum_const_int(b, enums)?).ok()?;
+    if shift == 0 || shift >= max_shift {
+        return None;
+    }
+    let factor = 1u128.checked_shl(shift)?;
+    Some(Read::ArithmeticConst {
+        field,
+        op: "*".into(),
+        value: factor,
+        width,
+    })
+}
+
+#[cfg(test)]
 fn read(n: &Value) -> Option<Read> {
+    read_with_enums(n, &BTreeMap::new())
+}
+
+fn read_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<Read> {
     let stripped = strip_noop(n);
     if let Some(c) = constant(stripped) {
         return Some(c);
     }
-    if let Some(cmp) = compare_zero(stripped) {
+    if let Some(cmp) = compare_zero_with_enums(stripped, enums) {
         return Some(cmp);
     }
     if let Some(m) = mask_pow2(stripped) {
         return Some(m);
+    }
+    if let Some(shl) = field_shift_left(stripped, enums) {
+        return Some(shl);
     }
     match stripped["kind"].as_str()? {
         "ImplicitCastExpr" => Some(Read::Field(field(stripped)?)),
@@ -1219,7 +1401,8 @@ fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> 
     if matches!(
         n["kind"].as_str(),
         Some("IntegerLiteral" | "CXXBoolLiteralExpr" | "CXXNullPtrLiteralExpr")
-    ) {
+    ) || (n["kind"] == "DeclRefExpr" && n["referencedDecl"]["kind"] == "EnumConstantDecl")
+    {
         return true;
     }
     !children(n).is_empty()
@@ -1485,8 +1668,16 @@ fn collect_param_eq_fields(
 }
 
 fn split_signature(sig: &str) -> Option<(&str, &str)> {
-    let idx = sig.find('(')?;
-    Some((sig[..idx].trim_end(), &sig[idx + 1..]))
+    let mut angle = 0usize;
+    for (i, b) in sig.bytes().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' if angle == 0 => return Some((sig[..i].trim_end(), &sig[i + 1..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_static_assert_stmt(stmt: &Value) -> bool {
@@ -2150,13 +2341,14 @@ fn conditional_set(body: &Value, record: &str) -> Option<Member> {
 }
 
 pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
-    lower_with_assignments(block, node, &BTreeSet::new())
+    lower_with_assignments(block, node, &BTreeSet::new(), &BTreeMap::new())
 }
 
 fn lower_with_assignments(
     block: &TargetBlock,
     node: &Value,
     trivial: &BTreeSet<String>,
+    enums: &BTreeMap<String, u128>,
 ) -> Option<Member> {
     let kind = node["kind"].as_str()?;
     let node_name = node["name"].as_str()?;
@@ -2335,7 +2527,7 @@ fn lower_with_assignments(
             if !same_value_type(ty(expression)?, result_ty) {
                 return None;
             }
-            let lowered = read(expression)?;
+            let lowered = read_with_enums(expression, enums)?;
             if matches!(lowered, Read::Constant { .. }) {
                 if has_this(expression) {
                     return None;
@@ -2382,12 +2574,15 @@ struct Extraction {
     seen: BTreeSet<String>,
     poisoned: BTreeSet<String>,
     trivial: BTreeSet<String>,
+    enums: BTreeMap<String, u128>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_decl(
     n: &Value,
     root: &Path,
     in_specialization: bool,
+    skip_decls: bool,
     cur_file: &mut String,
     cur_line: &mut Option<u64>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
@@ -2395,7 +2590,8 @@ fn walk_decl(
 ) {
     let loc = &n["loc"];
     update_loc(loc, cur_file, cur_line);
-    if n["isImplicit"] != true
+    if !skip_decls
+        && n["isImplicit"] != true
         && matches!(
             n["kind"].as_str(),
             Some(
@@ -2422,7 +2618,8 @@ fn walk_decl(
                             && !block.bind.template_context.is_empty()
                             && !has_body)
                         {
-                            let lowered = lower_with_assignments(block, n, &state.trivial);
+                            let lowered =
+                                lower_with_assignments(block, n, &state.trivial, &state.enums);
                             if state.seen.insert(id.clone()) {
                                 match lowered {
                                     Some(member) => {
@@ -2451,8 +2648,23 @@ fn walk_decl(
             n["kind"].as_str(),
             Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
         );
+    let is_lambda_expr = n["kind"] == "LambdaExpr";
     for child in children(n) {
-        walk_decl(child, root, child_spec, cur_file, cur_line, wanted, state);
+        // Clang dumps a LambdaExpr's body both under its CXXRecordDecl's operator()
+        // CXXMethodDecl and again as a direct CompoundStmt child. Still walk locations
+        // so Clang's delta-encoded file/line cursor stays exact, without re-visiting
+        // duplicate nested declarations.
+        let child_skip = skip_decls || (is_lambda_expr && child["kind"] == "CompoundStmt");
+        walk_decl(
+            child,
+            root,
+            child_spec,
+            child_skip,
+            cur_file,
+            cur_line,
+            wanted,
+            state,
+        );
     }
 }
 
@@ -2473,13 +2685,14 @@ fn inspect_chunk(
     let selected = files
         .get(path)
         .is_some_and(|offsets| offsets.iter().any(|s| part.contains(s)));
-    // The copied record may live in another header with no target of its own.
+    // The copied record or enum may live in another header with no target of its own.
     // Ignore unsupported unrelated declarations and leave their IDs unknown.
     let has_default = path.starts_with(root)
         && part.contains(r#""copyAssign": {"#)
         && part.contains(r#""name": "operator=""#)
         && part.contains(r#""explicitlyDefaulted": "default""#);
-    if !selected && !has_default {
+    let has_enum = path.starts_with(root) && part.contains(r#""kind": "EnumDecl""#);
+    if !selected && !has_default && !has_enum {
         return Ok(());
     }
     let decl = match crate::ast_json::declaration(part) {
@@ -2488,6 +2701,9 @@ fn inspect_chunk(
     };
     if has_default {
         index_trivial_assignments(&decl, &mut state.trivial);
+    }
+    if has_enum {
+        index_enum_constants(&decl, &mut state.enums);
     }
     if !selected {
         return Ok(());
@@ -2503,6 +2719,7 @@ fn inspect_chunk(
     walk_decl(
         &decl,
         root,
+        false,
         false,
         &mut cur_file,
         &mut cur_line,
@@ -5157,6 +5374,204 @@ void c5(const void* self, const void* arg0);
             assert!(!receiver_matches_mode(&foreign_qual, "loc::make_local::local_iface", false));
             let lambda_this = json!({"kind": "CXXThisExpr", "type": {"qualType": "const (lambda at a.cc:1:1) *"}});
             assert!(!receiver_matches_mode(&lambda_this, "loc::make_local::(lambda at b.cc:2:2)", false));
+
+            // Real Clang E2E test for nested lambdas (without LambdaExpr double-visit
+            // poisoning), template-aware split_signature (const std::function<int ()> &),
+            // enum-field equality against EnumConstantDecl, and uint16_t field left-shift.
+            let src4 = dir.path().join("nested_enum_shift_e2e.cc");
+            let cpp4 = r#"#include <cstdint>
+namespace pr426 {
+template <typename Sig>
+struct fn_wrap { int tag; };
+struct err {};
+struct ip_addr {
+    enum class family : int { INET = 2, INET6 = 10 };
+    enum class bad_neg : int { NEG = -1, ZERO = 0 };
+    enum class frag_bits : uint8_t { offset_shift = 3, too_big = 15 };
+    family _in_family;
+    bad_neg _neg;
+    uint16_t frag;
+    fn_wrap<int ()> _cb;
+    bool is_ipv4() const noexcept { return _in_family == family::INET; }
+    bool is_ipv6() const noexcept { return _in_family == family::INET6; }
+    bool is_neg_zero() const noexcept { return _neg == bad_neg::ZERO; }
+    uint16_t offset() const noexcept { return frag << uint8_t(frag_bits::offset_shift); }
+    uint16_t bad_offset() const noexcept { return frag << uint8_t(frag_bits::too_big); }
+    const fn_wrap<int ()>& get_cb() const { return _cb; }
+};
+inline void outer_fn() {
+    auto outer = []() {
+        auto inner = [](const err&) {};
+        auto inner_ret = [](int r) { return r == 1; };
+        inner(err{});
+        (void)inner_ret(1);
+    };
+    outer();
+}
+}
+"#;
+            std::fs::write(&src4, cpp4).unwrap();
+            let out4 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr426::",
+                ])
+                .arg(&src4)
+                .output()
+                .unwrap();
+            assert!(out4.status.success(), "{}", String::from_utf8_lossy(&out4.stderr));
+            let json4 = String::from_utf8(out4.stdout).unwrap();
+            let loc4 = |needle: &str| -> (u64, u64, u64) {
+                let off = cpp4.find(needle).unwrap();
+                let prefix = &cpp4[..off];
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = (off - prefix.rfind('\n').map_or(0, |i| i + 1)) + 1;
+                (line as u64, col as u64, off as u64)
+            };
+            let (l1, c1, o1) = loc4("is_ipv4()");
+            let (l2, c2, o2) = loc4("is_ipv6()");
+            let (l3, c3, o3) = loc4("is_neg_zero()");
+            let (l4, c4, o4) = loc4("offset() const");
+            let (l5, c5, o5) = loc4("bad_offset()");
+            let (l6, c6, o6) = loc4("get_cb()");
+            let (l7, c7, o7) = loc4("[](const err&)");
+            let (l8, c8, o8) = loc4("[](int r)");
+            let sc4 = format!(
+                r#"
+//@ target pr426::ip_addr::is_ipv4() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p426_v4","owner":{{"column":{c1},"file":"nested_enum_shift_e2e.cc","line":{l1},"offset":{o1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._in_family == 2)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self) noexcept;
+
+//@ target pr426::ip_addr::is_ipv6() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p426_v6","owner":{{"column":{c2},"file":"nested_enum_shift_e2e.cc","line":{l2},"offset":{o2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._in_family == 10)
+//@ throws false
+//@ modifies nothing
+bool c2(const void* self) noexcept;
+
+//@ target pr426::ip_addr::is_neg_zero() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p426_neg","owner":{{"column":{c3},"file":"nested_enum_shift_e2e.cc","line":{l3},"offset":{o3}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._neg == 0)
+//@ throws false
+//@ modifies nothing
+bool c3(const void* self) noexcept;
+
+//@ target pr426::ip_addr::offset() const noexcept
+//@ bind {{"canonical_signature":"unsigned short () const noexcept","id":"clang:p426_off","owner":{{"column":{c4},"file":"nested_enum_shift_e2e.cc","line":{l4},"offset":{o4}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self.frag * 8
+//@ throws false
+//@ modifies nothing
+unsigned short c4(const void* self) noexcept;
+
+//@ target pr426::ip_addr::bad_offset() const noexcept
+//@ bind {{"canonical_signature":"unsigned short () const noexcept","id":"clang:p426_bad_off","owner":{{"column":{c5},"file":"nested_enum_shift_e2e.cc","line":{l5},"offset":{o5}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self.frag * 32768
+//@ throws false
+//@ modifies nothing
+unsigned short c5(const void* self) noexcept;
+
+//@ target pr426::ip_addr::get_cb() const
+//@ bind {{"canonical_signature":"const pr426::fn_wrap<int ()> &() const","id":"clang:p426_cb","owner":{{"column":{c6},"file":"nested_enum_shift_e2e.cc","line":{l6},"offset":{o6}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._cb
+//@ throws false
+//@ modifies nothing
+const void* c6(const void* self);
+
+//@ target pr426::outer_fn::(lambda at nested_enum_shift_e2e.cc:22:18)::operator()::(lambda at nested_enum_shift_e2e.cc:{l7}:{c7})::operator()(const pr426::err &) const
+//@ bind {{"canonical_signature":"void (const pr426::err &) const","id":"clang:p426_nlam","owner":{{"column":{c7},"file":"nested_enum_shift_e2e.cc","line":{l7},"offset":{o7}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self == old(self)
+//@ throws false
+//@ modifies nothing
+void c7(const void* self, const void* arg0);
+
+//@ target pr426::outer_fn::(lambda at nested_enum_shift_e2e.cc:22:18)::operator()::(lambda at nested_enum_shift_e2e.cc:{l8}:{c8})::operator()(int) const
+//@ bind {{"canonical_signature":"bool (int) const","id":"clang:p426_nret","owner":{{"column":{c8},"file":"nested_enum_shift_e2e.cc","line":{l8},"offset":{o8}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (r == 1)
+//@ throws false
+//@ modifies nothing
+bool c8(const void* self, int r);
+"#
+            );
+            let parsed4 = contracts_sidecar::parse_sidecar_str(
+                "nested_enum_shift_e2e.cc.contracts.hpp",
+                &sc4,
+                Some("nested_enum_shift_e2e.cc"),
+            )
+            .unwrap();
+            let refs4: Vec<&TargetBlock> = parsed4.target_blocks.iter().collect();
+            let ext4 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json4.as_bytes()), &refs4)
+                    .unwrap();
+            assert_eq!(
+                ext4.get("clang:p426_v4"),
+                Some(&Member::Getter(Read::CompareConst {
+                    field: "_in_family".into(),
+                    value: 2,
+                    op: "==".into(),
+                }))
+            );
+            assert_eq!(
+                ext4.get("clang:p426_v6"),
+                Some(&Member::Getter(Read::CompareConst {
+                    field: "_in_family".into(),
+                    value: 10,
+                    op: "==".into(),
+                }))
+            );
+            assert!(!ext4.contains_key("clang:p426_neg"));
+            assert_eq!(
+                ext4.get("clang:p426_off"),
+                Some(&Member::Getter(Read::ArithmeticConst {
+                    field: "frag".into(),
+                    op: "*".into(),
+                    value: 8,
+                    width: 16,
+                }))
+            );
+            assert!(!ext4.contains_key("clang:p426_bad_off"));
+            assert_eq!(
+                ext4.get("clang:p426_cb"),
+                Some(&Member::Getter(Read::RefField("_cb".into())))
+            );
+            assert_eq!(ext4.get("clang:p426_nlam"), Some(&Member::NoOp));
+            assert_eq!(
+                ext4.get("clang:p426_nret"),
+                Some(&Member::Getter(Read::ParamCompareConst {
+                    name: "r".into(),
+                    index: 0,
+                    value: 1,
+                    op: "==".into(),
+                }))
+            );
         }
     }
 }
