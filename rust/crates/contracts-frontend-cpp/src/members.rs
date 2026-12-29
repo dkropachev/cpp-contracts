@@ -211,15 +211,7 @@ fn load(n: &Value) -> Option<&Value> {
 }
 
 fn field_with(n: &Value, pred: fn(&str) -> bool) -> Option<String> {
-    let member = load_with(n, pred)?;
-    if member["kind"] != "MemberExpr"
-        || member["isArrow"] != true
-        || one(member)?["kind"] != "CXXThisExpr"
-        || member["referencedMemberDecl"].as_str()?.is_empty()
-    {
-        return None;
-    }
-    Some(member["name"].as_str()?.into())
+    member_path(load_with(n, pred)?)
 }
 
 fn field(n: &Value) -> Option<String> {
@@ -626,12 +618,39 @@ fn normalize_anon(s: &str) -> String {
     s.replace("(anonymous namespace)", "(anonymous)")
 }
 
-fn receiver_matches(n: &Value, record: &str) -> bool {
+fn strip_template_args(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.checked_sub(1)?;
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(out)
+}
+
+fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> bool {
     if n["kind"] == "CXXThisExpr" {
         return ty(n).is_some_and(|t| {
             t.trim_start_matches("const ")
                 .strip_suffix(" *")
-                .is_some_and(|r| r == record || normalize_anon(r) == normalize_anon(record))
+                .is_some_and(|r| {
+                    if r == record {
+                        return true;
+                    }
+                    let nr = normalize_anon(r);
+                    let ne = normalize_anon(record);
+                    if nr == ne {
+                        return true;
+                    }
+                    allow_template_args
+                        && strip_template_args(&nr).is_some_and(|stripped| stripped == ne)
+                })
         });
     }
     if matches!(
@@ -640,7 +659,14 @@ fn receiver_matches(n: &Value, record: &str) -> bool {
     ) {
         return true;
     }
-    !children(n).is_empty() && children(n).iter().all(|c| receiver_matches(c, record))
+    !children(n).is_empty()
+        && children(n)
+            .iter()
+            .all(|c| receiver_matches_mode(c, record, allow_template_args))
+}
+
+fn receiver_matches(n: &Value, record: &str) -> bool {
+    receiver_matches_mode(n, record, false)
 }
 
 fn has_this(n: &Value) -> bool {
@@ -794,8 +820,15 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
     if !scalar(result_ty) || ty(expression)? != result_ty {
         return None;
     }
+    if params.iter().all(inert_parameter) {
+        if let Some(c) = constant(expression) {
+            if !has_this(expression) {
+                return Some(Member::Getter(c));
+            }
+        }
+    }
     if params.is_empty() {
-        return Some(Member::Getter(constant(expression)?));
+        return None;
     }
     if params.len() == 1 {
         let p = &params[0];
@@ -1022,11 +1055,12 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             let ret = single_return_stmt(body)?;
             let expression = one(ret)?;
             let record = block.qualified_name.rsplit_once("::")?.0;
+            let templated = !block.bind.template_context.is_empty();
             if lvalue_ref_type(result_ty) {
                 let expr_ty = ty(expression)?;
                 if !same_ref_target_type(expr_ty, result_ty)
                     || !has_this(expression)
-                    || !receiver_matches(expression, record)
+                    || !receiver_matches_mode(expression, record, templated)
                 {
                     return None;
                 }
@@ -1036,7 +1070,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 let expr_ty = ty(expression)?;
                 if !same_qualified_name(expr_ty, result_ty)
                     || !has_this(expression)
-                    || !receiver_matches(expression, record)
+                    || !receiver_matches_mode(expression, record, templated)
                 {
                     return None;
                 }
@@ -1059,7 +1093,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             }
             // Require the actual receiver even when a symbol is emitted.
             // This also binds non-dependent reads in template definitions.
-            if !has_this(expression) || !receiver_matches(expression, record) {
+            if !has_this(expression) || !receiver_matches_mode(expression, record, templated) {
                 return None;
             }
             Some(Member::Getter(lowered))
@@ -1435,5 +1469,20 @@ mod tests {
             "inner":[{"kind":"MemberExpr","name":"_status","isArrow":true,"referencedMemberDecl":"f3","type":{"qualType":"const http::reply::status_type"},
                 "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const seastar::httpd::base_exception *"}}]}]});
         assert_eq!(enum_field(&enum_read), Some("_status".into()));
+
+        // Template receiver stripping only applies when explicitly enabled and balanced.
+        let tmpl_this = json!({"kind":"CXXThisExpr","type":{"qualType":"const seastar::queue<T, Alloc<T>> *"}});
+        assert!(!receiver_matches_mode(&tmpl_this, "seastar::queue", false));
+        assert!(receiver_matches_mode(&tmpl_this, "seastar::queue", true));
+        assert!(!receiver_matches_mode(&tmpl_this, "seastar::other", true));
+        assert_eq!(strip_template_args("a<b<c>>::d<e>"), Some("a::d".into()));
+        assert_eq!(strip_template_args("a<b"), None);
+
+        // Scalar subfield read.
+        let bool_sub = json!({"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":{"qualType":"bool"},
+            "inner":[{"kind":"MemberExpr","name":"enabled","isArrow":false,"referencedMemberDecl":"f4","type":{"qualType":"const bool"},
+                "inner":[{"kind":"MemberExpr","name":"_info","isArrow":true,"referencedMemberDecl":"f1","type":{"qualType":"const info"},
+                    "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const metric *"}}]}]}]});
+        assert_eq!(field(&bool_sub), Some("_info.enabled".into()));
     }
 }

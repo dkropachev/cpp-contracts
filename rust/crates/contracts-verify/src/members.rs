@@ -96,6 +96,13 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
+        if matches!(c.text.as_str(), "result" | "!result") {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if ret == "bool" && (rest.starts_with(')') || t.bind.qualifiers.is_static) {
+                    return true;
+                }
+            }
+        }
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
@@ -278,12 +285,15 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
                 }
                 Read::Constant { value, is_bool } => {
-                    let expected = if *is_bool {
-                        format!("result == {}", *value != 0)
+                    let matches_clause = if *is_bool {
+                        let b = *value != 0;
+                        clause == format!("result == {b}")
+                            || (b && clause == "result")
+                            || (!b && clause == "!result")
                     } else {
-                        format!("result == {value}")
+                        clause == format!("result == {value}")
                     };
-                    if clause != expected {
+                    if !matches_clause {
                         return None;
                     }
                     (format!("literal {value}"), value.to_string(), vec![])
@@ -472,7 +482,8 @@ pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
             | (false, 4, " noexcept")
             | (true, 4, " const noexcept")
     );
-    scalar(result)
+    !field.contains('.')
+        && scalar(result)
         && signature_matches
         && !q.is_static
         && q.ref_qualifier == "none"
@@ -637,6 +648,22 @@ fn clause_and_order_must_match() {
     .is_some());
     assert!(equation(&Member::NoOp, "self._a == old(self._b)").is_none());
     assert!(equation(&Member::NoOp, "self._a == 0").is_none());
+
+    let c_false = Member::Getter(Read::Constant {
+        value: 0,
+        is_bool: true,
+    });
+    assert!(equation(&c_false, "!result").is_some());
+    assert!(equation(&c_false, "result == false").is_some());
+    assert!(equation(&c_false, "result").is_none());
+
+    let c_true = Member::Getter(Read::Constant {
+        value: 1,
+        is_bool: true,
+    });
+    assert!(equation(&c_true, "result").is_some());
+    assert!(equation(&c_true, "result == true").is_some());
+    assert!(equation(&c_true, "!result").is_none());
 
     let copy = Member::Getter(Read::CopyField("_info.addr".into()));
     assert!(equation(&copy, "result == self._info.addr").is_some());
