@@ -750,9 +750,13 @@ instructions and linked symbol bytes. A mismatch rejects the group. Each element
 
 #### Reading a record or pointer field
 
-For an out-of-line const getter that returns the field by value, set
-`value_type` to the qualified C++ result type. Use one space before a
-pointer star. The same `guard` option applies.
+For a getter that returns a field by value, set `value_type` to the
+qualified C++ result type. Use one space before a pointer star.
+The same `guard` option applies. Record copies require an out-of-line
+const getter. A pointer load can also use a non-const receiver or an
+in-class definition. For a header definition, set `translation_unit`
+beside `methods` to the source that emits the symbol. For a virtual
+method, the caller must establish that dispatch reaches this body.
 
 ```json
 {

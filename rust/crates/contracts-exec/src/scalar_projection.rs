@@ -176,7 +176,7 @@ impl Field {
             || self.nested_record.is_some()
             || self.boolean
             || self.signed
-            || self.inline
+            || (self.inline && !ty.ends_with(" *"))
             || self.local_file.is_some()
             || !base.split("::").all(|part| {
                 !part.is_empty()
@@ -527,7 +527,7 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
     let mut lines = if f.nested_record.is_some() {
         read_header(ir, &f.symbol, "i64", true, false, &record)?
     } else if pointer {
-        read_header(ir, &f.symbol, "ptr", false, false, &record)?
+        read_header(ir, &f.symbol, "ptr", f.inline, false, &record)?
     } else if f.value_type.is_some() {
         abi_header(ir, &f.symbol, &result, false, false, &record)?
     } else {
@@ -968,6 +968,27 @@ mod tests {
         ] {
             assert!(llvm(&ir.replace(from, to), &f, &a).is_err());
         }
+        let mut in_class = f.clone();
+        in_class.inline = true;
+        let inline_ir = ir
+            .replace("define hidden", "define linkonce_odr hidden")
+            .replace("readonly ", "")
+            .replace("captures(none) ", "")
+            .replace(
+                "local_unnamed_addr #0 align",
+                "unnamed_addr #0 comdat align",
+            );
+        let inline_access = access(layout, &in_class).unwrap();
+        llvm(&inline_ir, &in_class, &inline_access).unwrap();
+        assert!(llvm(ir, &in_class, &inline_access).is_err());
+        assert!(llvm(&inline_ir, &f, &a).is_err());
+        assert!(llvm(
+            &inline_ir.replace("load ptr", "load i64"),
+            &in_class,
+            &inline_access
+        )
+        .is_err());
+
         let ty = "demo::item *";
         let mut backend = json!({"access":a,"body":Body::leaf("get",&[0x48,0x8b,0x47,8,0xc3]),
             "linked_image":{"locations":[{"symbol":"get","size":5}]}});
