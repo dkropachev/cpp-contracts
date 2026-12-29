@@ -280,10 +280,9 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             }
             let ret = one(body)?;
             let expression = one(ret)?;
-            // A non-dependent read in a template definition need not have
-            // an emitted symbol. Require the exact qualified receiver there.
-            if node["mangledName"].as_str().is_none_or(str::is_empty)
-                && !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
+            // Require the actual receiver even when a symbol is emitted.
+            // This also binds non-dependent reads in template definitions.
+            if !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
             {
                 return None;
             }

@@ -94,7 +94,8 @@ pub fn binding(target: &TargetBlock, source_report: &Value) -> Result<String, Ve
         .bind
         .canonical_signature
         .starts_with("unsigned char ()")
-        || !target.ensures().iter().any(|c| c.text == clause)
+        || !crate::members::pure_projection(target, field)
+        || equation["pure_projection"] != true
         || equation["contract_sha256"] != target.block_sha256
         || equation["equation"]["clause"] != clause
         || equation["equation"]["code"] != "finish 1 (cell (literal 4)) (literal 0)"

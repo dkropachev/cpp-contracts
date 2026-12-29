@@ -230,6 +230,41 @@ pub fn source_text(evidence: &serde_json::Value, code: &str) -> Result<String, c
     ))
 }
 
+/// The complete direct-read fragment. In the Lifetime state, slots 0..=3
+/// are control, return and exception metadata. The theorem fixes the whole
+/// post-state and leaves every object and external slot unchanged.
+pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
+    let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
+        return false;
+    };
+    let q = &t.bind.qualifiers;
+    fn singleton(clauses: Vec<&contracts_sidecar::ContractClause>, expected: &str) -> bool {
+        matches!(clauses.as_slice(), [clause] if clause.text == expected)
+    }
+    // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
+    let signature_matches = matches!(
+        (q.is_const, q.exception_specification, suffix),
+        (false, 0, "")
+            | (true, 0, " const")
+            | (false, 4, " noexcept")
+            | (true, 4, " const noexcept")
+    );
+    scalar(result)
+        && signature_matches
+        && !q.is_static
+        && q.ref_qualifier == "none"
+        && t.bind.ownership.as_deref() == Some("definition")
+        && t.bind.template_context.is_empty()
+        && t.bind.template_parameters.is_empty()
+        && t.is_pure
+        && t.antt_decls.is_empty()
+        && t.clauses.len() == 4
+        && singleton(t.requires(), "true")
+        && singleton(t.ensures(), &format!("result == self.{field}"))
+        && singleton(t.throws(), "false")
+        && singleton(t.modifies(), "nothing")
+}
+
 impl Equation {
     pub fn theorem(&self, index: usize) -> String {
         format!("\npub member_{index} : (args frame : ℕ → ℕ) →\n    let m = put frame 0 0 in\n    run ({}) args m ≡ {}\nmember_{index} args frame = refl\n",self.code,self.result)
