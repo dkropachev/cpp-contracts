@@ -61,7 +61,9 @@ pub(super) fn project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let b = if bridge { &input["binding"] } else { input };
     let addr = address(b)?;
     let present = u8::from(b["specification"]["pointer_return"] != "null");
-    // Both accepted instructions define EAX and clear the upper half of RAX.
+    // Optimized returns and Debug null returns clear the upper half
+    // through EAX. The Debug MOVABS rule checks all 64 bits and
+    // requires the immediate to fit the same 32-bit address model.
     let word = format!("convert 4294967296 (literal {addr})");
     let (module, expr) = if bridge {
         ("pointer_bridge", format!("nonzero ({word})"))

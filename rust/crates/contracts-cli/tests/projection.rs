@@ -1854,6 +1854,41 @@ int main() { return 0; }
             run(ExitCode::ToolOrIntegrityError);
         }
         fs::write(&image, data).unwrap();
+        if !null {
+            let config = root.join("contracts.toml");
+            let dev = fs::read_to_string(&config).unwrap();
+            fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+            let debug = build_mode(root, true);
+            let proof = debug(ExitCode::Pass);
+            let b = &proof["binding"]["backend"];
+            let code = b["linked_image"]["locations"][0]["file_offset"]
+                .as_u64()
+                .unwrap() as usize;
+            let literal = b["literal"]["file_offset"].as_u64().unwrap() as usize;
+            let mut bytes = fs::read(&image).unwrap();
+            assert_eq!(
+                b["returned_address"],
+                u64::from_le_bytes(bytes[code + 65..code + 73].try_into().unwrap())
+            );
+            assert_eq!(&bytes[literal..literal + 8], b"waiting\0");
+            // MOVABS, both halves of the address, text, terminator and red zone.
+            for pos in [
+                code + 63,
+                code + 65,
+                code + 72,
+                literal,
+                literal + 7,
+                literal + 31,
+            ] {
+                bytes[pos] ^= 1;
+                fs::write(&image, &bytes).unwrap();
+                debug(ExitCode::ToolOrIntegrityError);
+                bytes[pos] ^= 1;
+            }
+            fs::write(&config, dev).unwrap();
+            let run = build(root);
+            run(ExitCode::Pass);
+        }
         for bad in [json!({"literal":"wait"}), json!({"literal":"waiting\0"})] {
             fs::write(
                 &spec,

@@ -31,8 +31,8 @@ impl Method {
     fn definition(&self) -> Result<(&str, &str, bool)> {
         match self {
             Self::Boolean(f) => Ok((&f.symbol, &f.receiver, true)),
-            Self::Pointer(f) if f.inline && f.value == pointer::Returned::Null => {
-                Ok((&f.symbol, &f.receiver, true))
+            Self::Pointer(f) if f.inline || matches!(f.value, pointer::Returned::Literal(_)) => {
+                Ok((&f.symbol, &f.receiver, f.inline))
             }
             Self::Empty(f)
                 if !(f.entry_conditions.is_empty() || f.inline && f.parameter.is_some()) =>
@@ -40,6 +40,15 @@ impl Method {
                 Ok((&f.symbol, &f.receiver, f.inline))
             }
             _ => Err(bad()),
+        }
+    }
+    fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Pointer(pointer::Method {
+                value: pointer::Returned::Literal(text),
+                ..
+            }) => Some(text),
+            _ => None,
         }
     }
     fn parameter(&self) -> Option<&super::arguments::Parameter> {
@@ -50,9 +59,9 @@ impl Method {
         }
     }
 
-    fn llvm(&self, layout: &str, record: &Record, ir: &str) -> Result<()> {
+    fn llvm(&self, layout: &str, record: &Record, ir: &str) -> Result<Option<(String, usize)>> {
         let (symbol, _, inline) = self.definition()?;
-        let (result, ret) = match self {
+        let (result, mut ret) = match self {
             Self::Boolean(f) => ("noundef zeroext i1", format!("i1 {}", f.value)),
             Self::Pointer(_) => ("noundef ptr", "ptr null".into()),
             Self::Empty(_) => ("void", "void".into()),
@@ -102,6 +111,17 @@ impl Method {
         }
         let tail = ir.split_once(&format!("\n{head}")).ok_or_else(bad)?.1;
         let (body, _) = tail.split_once("\n}").ok_or_else(bad)?;
+        let storage = if let Some(text) = self.literal() {
+            let global = body
+                .lines()
+                .find_map(|l| l.strip_prefix("  ret ptr ")?.split_once(", ").map(|p| p.0))
+                .ok_or_else(bad)?;
+            let storage = padded_literal(ir, global, text)?;
+            ret = format!("ptr {global}");
+            Some(storage)
+        } else {
+            None
+        };
         let want = format!(
             "{id}{comdat} align 2 !dbg !N {{
 entry:
@@ -127,7 +147,7 @@ cont:                                             ; preds = %handler.type_mismat
         {
             return Err(bad());
         }
-        Ok(())
+        Ok(storage)
     }
 
     // Both encodings save RBP, allocate the frame, store the receiver
@@ -157,12 +177,50 @@ cont:                                             ; preds = %handler.type_mismat
                 bytes.extend(if c.value { [0xb0, 1] } else { [0x31, 0xc0] });
                 bytes.extend([0x24, 1]);
             }
+            Self::Pointer(_) if self.literal().is_some() => {
+                bytes.extend([0x48, 0xb8]);
+                bytes.extend([0; 8]);
+            }
             Self::Pointer(_) => bytes.extend([0x31, 0xc0]),
             Self::Empty(_) => (),
         }
         bytes.extend([0x48, 0x83, 0xc4, stack, 0x5d, 0xc3]);
         Ok((bytes, data))
     }
+}
+
+// ASan wraps a short constant in a zero-padded COMDAT. Require the
+// exact LLVM initializer, including its terminator and red zone.
+fn padded_literal(ir: &str, global: &str, text: &str) -> Result<(String, usize)> {
+    let len = text.len() + 1;
+    if len > 32
+        || text.contains('\0')
+        || !Regex::new(r"^@\.str(?:\.[0-9]+)?$")
+            .unwrap()
+            .is_match(global)
+    {
+        return Err(bad());
+    }
+    let total = if len <= 16 { 32 } else { 64 };
+    let pad = total - len;
+    let init = pointer::initializer(text);
+    let name = &global[1..];
+    let prefix = format!("{global} = internal constant {{ [{len} x i8], [{pad} x i8] }} {{ [{len} x i8] {init}, [{pad} x i8] zeroinitializer }}, comdat(${name}.");
+    let definition = format!("{global} = ");
+    let mut defs = ir.lines().filter(|l| l.starts_with(&definition));
+    let (hash, dbg) = defs
+        .next()
+        .and_then(|l| l.strip_prefix(&prefix))
+        .and_then(|tail| tail.split_once("), align 32, !dbg !"))
+        .ok_or_else(bad)?;
+    if defs.next().is_some()
+        || hash.len() != 32
+        || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+        || dbg.parse::<u32>().is_err()
+    {
+        return Err(bad());
+    }
+    Ok((format!(".rodata.{name}"), total))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,7 +235,7 @@ struct Guard {
 }
 
 impl Guard {
-    fn bind(&self, method: &Method, address: u64) -> Result<Body> {
+    fn bind(&self, method: &Method, address: u64, literal: Option<u32>) -> Result<Body> {
         let (symbol, _, _) = method.definition()?;
         let (mut code, data) = method.encoding()?;
         let call = data + 9;
@@ -189,6 +247,13 @@ impl Guard {
             || self.stack_bytes != if method.parameter().is_some() { 40 } else { 24 }
         {
             return Err(bad());
+        }
+        match (method.literal(), literal) {
+            (Some(_), Some(ptr)) if ptr != 0 => {
+                code[call + 6..call + 14].copy_from_slice(&u64::from(ptr).to_le_bytes())
+            }
+            (None, None) => (),
+            _ => return Err(bad()),
         }
         let next = address
             .checked_add(self.continuation as u64)
@@ -216,7 +281,25 @@ pub fn validate(backend: &Value) -> Result<()> {
     else {
         return Err(bad());
     };
-    let body = guard.bind(&method, loc["address"].as_u64().ok_or_else(bad)?)?;
+    let literal = method
+        .literal()
+        .map(|_| serde_json::from_value(backend["returned_address"].clone()))
+        .transpose()
+        .map_err(|_| bad())?;
+    if let Some(address) = literal {
+        let data = &backend["literal"];
+        if address & 31 != 0
+            || data["address"] != address
+            || data["addend"] != 0
+            || data["text"] != method.literal().ok_or_else(bad)?
+            || !data["section"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(".rodata..str"))
+        {
+            return Err(bad());
+        }
+    }
+    let body = guard.bind(&method, loc["address"].as_u64().ok_or_else(bad)?, literal)?;
     if backend["body"] != json!(body)
         || loc["symbol"] != body.symbol
         || loc["calls"] != json!(body.calls)
@@ -235,16 +318,17 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     if r.record_align != 8 {
         return Err(bad());
     }
-    method.llvm(layout, &r, ir)?;
+    let storage = method.llvm(layout, &r, ir)?;
     let raw = read_regular_bytes(object)?;
     let obj = parse_elf64_object_bytes(&raw, "guarded object")?;
     let function = obj.get_function(symbol)?;
     let (bytes, data) = method.encoding()?;
     let call = data + 9;
-    let [location, runtime] = function.relocations.as_slice() else {
+    let [location, runtime, more @ ..] = function.relocations.as_slice() else {
         return Err(bad());
     };
-    if function.binding != if inline { "WEAK" } else { "GLOBAL" }
+    if more.len() != usize::from(storage.is_some())
+        || function.binding != if inline { "WEAK" } else { "GLOBAL" }
         || function.raw_bytes != bytes
         || location.r_type != 1
         || location.patch_width != 8
@@ -303,7 +387,28 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
         continuation: call + 4,
         stack_bytes: if method.parameter().is_some() { 40 } else { 24 },
     };
-    let body = guard.bind(&method, address)?;
+    let (literal, record) = if let (Some((name, size)), Some(text)) = (storage, method.literal()) {
+        let bytes = linked.get(call + 6..call + 14).ok_or_else(bad)?;
+        // Match the complete 64-bit immediate before using the existing
+        // bounded-address bridge. High bits must be zero.
+        let ptr =
+            u32::try_from(u64::from_le_bytes(bytes.try_into().unwrap())).map_err(|_| bad())?;
+        let map = pointer::LiteralMap {
+            symbol: function,
+            object: &obj,
+            raw: &raw,
+            image: &image,
+            envelope: &elf,
+        };
+        (
+            Some(ptr),
+            map.storage(call + 6, ptr, text, Some((&name, size)))
+                .map_err(|_| bad())?,
+        )
+    } else {
+        (None, Value::Null)
+    };
+    let body = guard.bind(&method, address, literal)?;
     if body.code != hex::encode(linked) {
         return Err(bad());
     }
@@ -312,8 +417,8 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
         "object_sha256":obj.object_sha256,"layout_sha256":sha256_bytes(layout.as_bytes()),
         "llvm_sha256":sha256_bytes(ir.as_bytes()),"linked_image":{"sha256":elf.sha256,"locations":[loc]}});
     if matches!(method, Method::Pointer(_)) {
-        report["returned_address"] = json!(0);
-        report["literal"] = Value::Null;
+        report["returned_address"] = json!(literal.unwrap_or_default());
+        report["literal"] = record;
     }
     validate(&report)?;
     Ok(report)
@@ -322,6 +427,25 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitized_string_needs_unique_initializer_and_zero_padding() {
+        let line = r#"@.str.5 = internal constant { [4 x i8], [28 x i8] } { [4 x i8] c"abc\00", [28 x i8] zeroinitializer }, comdat($.str.5.031a24bb59000d79b69199720373d433), align 32, !dbg !7"#;
+        assert_eq!(
+            padded_literal(line, "@.str.5", "abc").unwrap(),
+            (".rodata..str.5".to_owned(), 32)
+        );
+        for bad in [
+            line.replace("abc", "abd"),
+            line.replace("zeroinitializer", "undef"),
+            line.replace("28 x", "27 x"),
+            line.replace("align 32", "align 1"),
+            format!("{line}\n{line}"),
+        ] {
+            assert!(padded_literal(&bad, "@.str.5", "abc").is_err());
+        }
+        assert!(padded_literal(line, "@.str.6", "abc").is_err());
+    }
 
     #[test]
     fn llvm_requires_exact_guard_and_continuation() {
