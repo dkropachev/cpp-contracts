@@ -1,6 +1,7 @@
 //! Exact x86-64 SysV leaf projections. A single compilation can supply many
 //! methods. Each returns a Boolean literal or accesses one field at its
 //! Clang layout offset, with no other instructions or relocations.
+pub mod pair;
 use crate::{
     linked::{check_executable, Body},
     target_x86_64::parse_elf64_object_bytes,

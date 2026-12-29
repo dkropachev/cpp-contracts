@@ -335,6 +335,93 @@ fn read_body(definition: &Value) -> Option<&Value> {
     (body["kind"] == "CompoundStmt").then_some(body)
 }
 
+pub(super) fn pair(
+    spec: &super::PairSpec,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<(
+    contracts_exec::scalar_projection::pair::Pair,
+    contracts_frontend_cpp::members::Predicate,
+    String,
+)> {
+    use contracts_frontend_cpp::members::{lower, Member, Read};
+    let Definition {
+        record,
+        definition,
+        inline,
+        ..
+    } = resolve(t, path, roots)?;
+    let (receiver, _) = t.qualified_name.rsplit_once("::")?;
+    let signature = &t.bind.canonical_signature;
+    if !inline
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || !signature.starts_with("bool ()")
+        || ty(definition)? != signature
+        || definition["storageClass"] == "static"
+        || definition["isImplicit"] == true
+        || spec.fields[0] == spec.fields[1]
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for name in &spec.fields {
+        let field = unique(
+            children(record)
+                .iter()
+                .filter(|d| d["kind"] == "FieldDecl" && d["name"] == *name),
+        )?;
+        if ty(field)? != "bool" || field["isBitfield"] == true || field["mutable"] == true {
+            return None;
+        }
+        fields.push((name.as_str(), field["id"].as_str()?));
+    }
+    // Do not infer receiver identity from spelling. Check each actual
+    // member reference in the same AST against its direct declaration.
+    fn direct(n: &Value, fields: &[(&str, &str)], this_ty: &str) -> bool {
+        if n["kind"] == "MemberExpr" {
+            return fields
+                .iter()
+                .any(|&(name, id)| n["name"] == name && n["referencedMemberDecl"] == id)
+                && n["isArrow"] == true
+                && only(n, "CXXThisExpr").and_then(ty) == Some(this_ty);
+        }
+        children(n).iter().all(|c| direct(c, fields, this_ty))
+    }
+    let cv = if t.bind.qualifiers.is_const {
+        "const "
+    } else {
+        ""
+    };
+    if !direct(
+        read_body(definition)?,
+        &fields,
+        &format!("{cv}{receiver} *"),
+    ) {
+        return None;
+    }
+    let Member::Getter(Read::Predicate(predicate)) = lower(t, definition)? else {
+        return None;
+    };
+    let ensures = t.ensures();
+    let [post] = ensures.as_slice() else {
+        return None;
+    };
+    if !crate::members::getter_contract(t, &post.text, None) {
+        return None;
+    }
+    Some((
+        contracts_exec::scalar_projection::pair::Pair {
+            receiver: receiver.to_owned(),
+            symbol: definition["mangledName"].as_str()?.to_owned(),
+            fields: spec.fields.clone(),
+            table: spec.truth_table,
+        },
+        predicate,
+        post.text.clone(),
+    ))
+}
+
 pub(super) fn constant(
     expected: bool,
     t: &TargetBlock,

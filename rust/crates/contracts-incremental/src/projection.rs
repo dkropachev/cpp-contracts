@@ -54,7 +54,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
     };
     if matches!(
         p["source"]["kind"].as_str(),
-        Some("scalar-field-projection" | "constant-return-projection")
+        Some("scalar-field-projection" | "constant-return-projection" | "boolean-pair-projection")
     ) {
         evidence.facts.insert(
             Kind::MemberEquation,

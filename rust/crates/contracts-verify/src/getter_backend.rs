@@ -202,7 +202,63 @@ entry_status = source
     ]
 }
 
+pub(crate) fn pair(
+    binding: String,
+    table: [bool; 4],
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Pair(table), work, cache)
+}
+
+pub(super) fn pair_sources(binding: &str, table: [bool; 4]) -> [(&'static str, String); 2] {
+    let [a, b, c, d] = table.map(u8::from);
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound Boolean pair {binding}
+#[total]
+pub fn verified(p0: u8, p1: u8) -> u8
+    ensures {{ result ≡ specs.source p0 p1 }}
+{{
+    if p0 == 0u8 {{
+        if p1 == 0u8 {{ {a}u8 }} else {{ {b}u8 }}
+    }} else {{
+        if p1 == 0u8 {{ {c}u8 }} else {{ {d}u8 }}
+    }}
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return verified(1u8, 1u8);
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use cond
+
+abbrev pub source : ℕ → ℕ → ℕ
+source p0 p1 = cond (eqb p0 0) (cond (eqb p1 0) {a} {b}) (cond (eqb p1 0) {c} {d})
+
+abbrev pub entry_status : ℕ
+entry_status = source 1 1
+"
+            ),
+        ),
+    ]
+}
+
 enum Model {
+    Pair([bool; 4]),
     Constant(bool),
     Byte,
     Nullable(u8),
@@ -261,6 +317,10 @@ fn build_bound(
         Model::Scalar => {
             files.extend(scalar_sources(&binding));
             "generated-scalar-projection"
+        }
+        Model::Pair(table) => {
+            files.extend(pair_sources(&binding, table));
+            "generated-boolean-pair"
         }
         Model::Constant(value) => {
             files.extend(constant_sources(&binding, value));

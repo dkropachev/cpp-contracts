@@ -536,3 +536,71 @@ struct flags : base {
         build(root)(ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn pair_checks_the_declared_order_and_the_complete_truth_table() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let header = root.join("include/flags.hh");
+    let body = r#"#include <cstddef>
+namespace demo {
+struct flags {
+ bool required = false, present = false;
+ virtual bool ready() noexcept {return !(required && !present);}
+};
+}
+"#;
+    fs::write(&header, body).unwrap();
+    fs::write(
+        root.join("include/view.cc"),
+        "#include \"flags.hh\"\ndemo::flags instance;\nint main(){return 0;}\n",
+    )
+    .unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("ready()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/flags.hh","line":5,"column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"bool () noexcept",
+        "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::flags::ready() noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == !(self.required && !self.present)\n//@ throws false\n//@ modifies nothing\nbool contract_aaaaaaaaaaaaaaaaaaaa(flags& self);\n");
+    let side = root.join("include/flags.hh.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let rule = json!({"target_id":id,"fields":["required","present"],"truth_table":[true,true,false,true],"translation_unit":"include/view.cc"});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let result = run(ExitCode::Pass);
+    let backend = &result["binding"]["backend"];
+    assert_eq!(backend["llvm_table"], rule["truth_table"]);
+    assert_eq!(backend["machine_table"], rule["truth_table"]);
+    assert_eq!(backend["access"][0]["offset"], 8);
+    assert_eq!(backend["access"][1]["offset"], 9);
+    for i in 0..4 {
+        let mut wrong = rule.clone();
+        wrong["truth_table"][i] = json!(!rule["truth_table"][i].as_bool().unwrap());
+        fs::write(&spec, wrong.to_string()).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    let mut reversed = rule.clone();
+    reversed["fields"] = json!(["present", "required"]);
+    fs::write(&spec, reversed.to_string()).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&spec, rule.to_string()).unwrap();
+    fs::write(&side, contract.replace("&&", "||")).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    fs::write(&side, contract).unwrap();
+    let path = root.join("app");
+    let mut bytes = fs::read(&path).unwrap();
+    let offset = backend["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    bytes[offset + 3] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+}
