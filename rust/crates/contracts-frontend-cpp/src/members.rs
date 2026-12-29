@@ -54,6 +54,8 @@ pub enum Read {
         fields: Vec<String>,
         negated: bool,
     },
+    EnumField(String),
+    RefField(String),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -753,10 +755,100 @@ fn lower_stateless_return(block: &TargetBlock, nodes: &[Value]) -> Option<Member
     None
 }
 
+pub fn lvalue_ref_type(ty: &str) -> bool {
+    ty.ends_with(" &") && !ty.ends_with("&&") && !ty.contains("volatile")
+}
+
+pub fn enum_like_type(ty: &str) -> bool {
+    !ty.is_empty()
+        && !value_type(ty)
+        && !ty.contains('*')
+        && !ty.contains('&')
+        && !ty.contains("volatile")
+        && !ty.contains('(')
+        && !ty.contains('<')
+        && ty != "void"
+}
+
+fn same_qualified_name(ast_name: &str, sig_name: &str) -> bool {
+    ast_name == sig_name || sig_name.ends_with(&format!("::{ast_name}"))
+}
+
+fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
+    if ast_ty.contains("volatile") || sig_ref_ty.contains("volatile") {
+        return false;
+    }
+    let Some(sig_base) = sig_ref_ty.strip_suffix(" &") else {
+        return false;
+    };
+    let (a_const, a_name) = match ast_ty.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, ast_ty),
+    };
+    let (s_const, s_name) = match sig_base.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, sig_base),
+    };
+    a_const == s_const && same_qualified_name(a_name, s_name)
+}
+
+fn member_path(n: &Value) -> Option<String> {
+    let n = strip_noop(n);
+    if n["kind"] != "MemberExpr" || n["referencedMemberDecl"].as_str()?.is_empty() {
+        return None;
+    }
+    if ty(n)?.contains("volatile") {
+        return None;
+    }
+    let name = n["name"].as_str()?;
+    let base = strip_noop(one(n)?);
+    if n["isArrow"] == true {
+        if base["kind"] == "CXXThisExpr" {
+            return Some(name.to_string());
+        }
+        return None;
+    }
+    let prefix = member_path(base)?;
+    Some(format!("{prefix}.{name}"))
+}
+
+fn enum_field(n: &Value) -> Option<String> {
+    if n["kind"] != "ImplicitCastExpr"
+        || n["castKind"] != "LValueToRValue"
+        || !enum_like_type(ty(n)?)
+    {
+        return None;
+    }
+    let value = strip_noop(one(n)?);
+    let inner_ty = ty(value)?;
+    if inner_ty.contains("volatile") || strip_top_const(inner_ty) != ty(n)? {
+        return None;
+    }
+    if value["kind"] != "MemberExpr"
+        || value["isArrow"] != true
+        || one(value)?["kind"] != "CXXThisExpr"
+        || value["referencedMemberDecl"].as_str()?.is_empty()
+    {
+        return None;
+    }
+    Some(value["name"].as_str()?.into())
+}
+
 fn strip_comments(nodes: &[Value]) -> Vec<Value> {
     nodes
         .iter()
-        .filter(|c| c["kind"] != "FullComment")
+        .filter(|c| {
+            !matches!(
+                c["kind"].as_str(),
+                Some(
+                    "FullComment"
+                        | "OverrideAttr"
+                        | "FinalAttr"
+                        | "AlwaysInlineAttr"
+                        | "WarnUnusedResultAttr"
+                )
+            )
+        })
         .cloned()
         .collect()
 }
@@ -803,10 +895,31 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             let body = &executable[0];
             let ret = one(body)?;
             let expression = one(ret)?;
-            if body["kind"] != "CompoundStmt"
-                || ret["kind"] != "ReturnStmt"
-                || !same_value_type(ty(expression)?, result_ty)
-            {
+            if body["kind"] != "CompoundStmt" || ret["kind"] != "ReturnStmt" {
+                return None;
+            }
+            let record = block.qualified_name.rsplit_once("::")?.0;
+            if lvalue_ref_type(result_ty) {
+                let expr_ty = ty(expression)?;
+                if !same_ref_target_type(expr_ty, result_ty)
+                    || !has_this(expression)
+                    || !receiver_matches(expression, record)
+                {
+                    return None;
+                }
+                return Some(Member::Getter(Read::RefField(member_path(expression)?)));
+            }
+            if enum_like_type(result_ty) {
+                let expr_ty = ty(expression)?;
+                if !same_qualified_name(expr_ty, result_ty)
+                    || !has_this(expression)
+                    || !receiver_matches(expression, record)
+                {
+                    return None;
+                }
+                return Some(Member::Getter(Read::EnumField(enum_field(expression)?)));
+            }
+            if !same_value_type(ty(expression)?, result_ty) {
                 return None;
             }
             let lowered = read(expression)?;
@@ -818,9 +931,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
             }
             // Require the actual receiver even when a symbol is emitted.
             // This also binds non-dependent reads in template definitions.
-            if !has_this(expression)
-                || !receiver_matches(expression, block.qualified_name.rsplit_once("::")?.0)
-            {
+            if !has_this(expression) || !receiver_matches(expression, record) {
                 return None;
             }
             Some(Member::Getter(lowered))
@@ -1093,5 +1204,28 @@ mod tests {
         ];
         assert!(matches!(setter(&set_nodes, "box"), Some(Member::Setter { .. })));
         assert!(setter(&set_nodes, "other").is_none());
+    }
+
+    #[test]
+    fn reference_and_enum_getters_check_constness_path_and_volatility() {
+        assert!(lvalue_ref_type("const seastar::rpc::logger &"));
+        assert!(!lvalue_ref_type("seastar::rpc::logger &&"));
+        assert!(!lvalue_ref_type("volatile int &"));
+        assert!(same_ref_target_type("const logger", "const seastar::rpc::logger &"));
+        assert!(!same_ref_target_type("logger", "const seastar::rpc::logger &"));
+        assert!(!same_ref_target_type("const other", "const seastar::rpc::logger &"));
+
+        let subfield = json!({"kind":"MemberExpr","name":"server","isArrow":false,"referencedMemberDecl":"f2","type":{"qualType":"rpc::server"},
+            "inner":[{"kind":"MemberExpr","name":"_info","isArrow":true,"referencedMemberDecl":"f1","type":{"qualType":"client_info"},
+                "inner":[{"kind":"CXXThisExpr","type":{"qualType":"seastar::rpc::server::connection *"}}]}]});
+        assert_eq!(member_path(&subfield), Some("_info.server".into()));
+        let mut volatile_sub = subfield.clone();
+        volatile_sub["type"]["qualType"] = json!("volatile rpc::server");
+        assert!(member_path(&volatile_sub).is_none());
+
+        let enum_read = json!({"kind":"ImplicitCastExpr","castKind":"LValueToRValue","type":{"qualType":"http::reply::status_type"},
+            "inner":[{"kind":"MemberExpr","name":"_status","isArrow":true,"referencedMemberDecl":"f3","type":{"qualType":"const http::reply::status_type"},
+                "inner":[{"kind":"CXXThisExpr","type":{"qualType":"const seastar::httpd::base_exception *"}}]}]});
+        assert_eq!(enum_field(&enum_read), Some("_status".into()));
     }
 }

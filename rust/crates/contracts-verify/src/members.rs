@@ -1,6 +1,8 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
-use contracts_frontend_cpp::members::{scalar, value_type, Initial, Member, Predicate, Read};
+use contracts_frontend_cpp::members::{
+    enum_like_type, lvalue_ref_type, scalar, value_type, Initial, Member, Predicate, Read,
+};
 use contracts_sidecar::TargetBlock;
 use serde::{Deserialize, Serialize};
 
@@ -109,9 +111,9 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
-        if !split_signature(&t.bind.canonical_signature)
-            .is_some_and(|(r, rest)| rest.starts_with(')') && value_type(r))
-        {
+        if !split_signature(&t.bind.canonical_signature).is_some_and(|(r, rest)| {
+            rest.starts_with(')') && (value_type(r) || lvalue_ref_type(r) || enum_like_type(r))
+        }) {
             return false;
         }
         if matches!(rhs, "true" | "false") || uint_lit(rhs) {
@@ -122,6 +124,10 @@ pub fn candidate(t: &TargetBlock) -> bool {
             .and_then(|s| s.strip_suffix(')'))
             .unwrap_or(rhs);
         let field = |x: &str| x.strip_prefix("self.").is_some_and(ident);
+        let field_path = |x: &str| {
+            x.strip_prefix("self.")
+                .is_some_and(|p| !p.is_empty() && p.split('.').all(ident))
+        };
         if inner.contains("&&") || inner.contains("||") {
             return inner
                 .split(['!', '(', ')', '&', '|', ' '])
@@ -130,7 +136,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
-            [x] => field(x.trim_start_matches('!')),
+            [x] => field(x.trim_start_matches('!')) || field_path(x),
             [x, "+" | "-" | "*", y] => field(x) && field(y),
             [x, "==" | "!=" | ">", "0"] => field(x),
             [x, "%", m] => field(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
@@ -243,7 +249,9 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
         }
         Member::Getter(read) => {
             let (expr, want, fields) = match read {
-                Read::Field(f) if clause == format!("result == self.{f}") => {
+                Read::Field(f) | Read::EnumField(f) | Read::RefField(f)
+                    if clause == format!("result == self.{f}") =>
+                {
                     ("cell (literal 4)".into(), "m 4".into(), vec![f.clone()])
                 }
                 Read::Constant { value, is_bool } => {
@@ -501,6 +509,12 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         }
         Member::Getter(Read::ParamFieldCompare { .. }) => {
             !q.is_const && result == "bool" && params.contains(", ")
+        }
+        Member::Getter(Read::EnumField(_)) => {
+            params.is_empty() && !q.is_static && enum_like_type(result)
+        }
+        Member::Getter(Read::RefField(_)) => {
+            params.is_empty() && !q.is_static && lvalue_ref_type(result)
         }
         Member::Getter(_) => params.is_empty() && !q.is_static && value_type(result),
         _ => false,
