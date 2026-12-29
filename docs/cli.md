@@ -553,6 +553,14 @@ observed specialization alone provides no evidence for the primary
 definition. Specializations, overrides and generated code still need
 separate checks.
 
+For an empty, parameterless `void` method in the primary class or a
+directly nested class, the probe records `primary_empty`. Clang must
+show an empty compound statement in that definition. The frame proof
+preserves the receiver or named fields declared directly in its record.
+A required state predicate may be repeated as a postcondition under
+the same entry assumption. Overrides, specializations and executable
+preservation still need their own evidence.
+
 A non-template `void` setter can also satisfy the complete source
 contract. It must assign a single field from its only scalar or pointer
 parameter, or assign a Boolean literal without parameters. It must

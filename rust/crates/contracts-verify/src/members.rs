@@ -1243,6 +1243,36 @@ pub fn primary_read_contract(
         })
 }
 
+/// The whole modeled frame is unchanged. Only named fields declared on
+/// the primary receiver may occur in a field preservation clause.
+pub fn primary_empty_contract(
+    t: &TargetBlock,
+    member: &Member,
+    eq: &Equation,
+    method: &contracts_frontend_cpp::members::PrimaryEmpty,
+) -> bool {
+    if !matches!(member, Member::NoOp)
+        || !method.matches(t, &eq.fields)
+        || t.bind.ownership.as_deref() != Some("definition")
+        || t.bind.template_context.is_empty()
+        || !matches!(t.stub.params.as_slice(), [p] if p.name == "self")
+        || !singleton(t.throws(), "false")
+        || !equation(member, &eq.clause).is_some_and(|a| {
+            a.fields == eq.fields && a.code == eq.code && a.result == eq.result
+        })
+    {
+        return false;
+    }
+    if !t.antt_decls.is_empty() {
+        return empty::guarded(t, eq);
+    }
+    t.clauses.len() == 4
+        && singleton(t.requires(), "true")
+        && singleton(t.modifies(), "nothing")
+        && singleton(t.ensures(), &eq.clause)
+        && (!eq.fields.is_empty() || eq.clause == "self == old(self)")
+}
+
 fn getter_clauses(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
     let precondition = direct::precondition(t, guard);
     let q = &t.bind.qualifiers;
