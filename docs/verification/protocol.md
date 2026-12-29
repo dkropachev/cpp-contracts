@@ -138,7 +138,12 @@ independently so an infinite constant-rank wait cannot pass.
 For `deadline`, supply a nonnegative integer `cost` on every edge from a
 pending state, including the final edge. Use one unit throughout. The model
 charges that cost each time the edge runs. Positive-cost cycles permit
-arbitrarily long delays even under weak fairness. The checker collapses
+arbitrarily long delays even under weak fairness. For such a cycle the
+first trace runs from the initial state through a trigger to the cycle,
+then traverses the cycle once, starting with a positive-cost edge. Repeat
+that final loop a finite number of times to exceed any proposed bound.
+An infinite execution of the loop might violate fairness.
+The checker collapses
 zero-cost cycles and computes the longest remaining path. Missing costs are
 unsupported. Overflow exceeds any representable deadline. To interpret
 this bound as wall time, justify costs for all work, scheduling, clock error

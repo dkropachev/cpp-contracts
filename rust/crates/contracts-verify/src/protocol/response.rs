@@ -73,23 +73,36 @@ impl System {
         .into_iter()
         .next()
         {
-            let roots = trigger.iter().copied().collect::<Vec<_>>();
-            let suffix = reconstruct_path(&bfs_reachable(&roots, &pending), start);
-            let origin = suffix.first().map_or(start, |edge| edge.from);
-            let prefix =
-                reconstruct_path(&bfs_reachable(&[self.model.initial], &self.graph), origin);
-            let cycle = fair_cycle(&pending, start, &witnesses);
             let mut finding = Finding::violation(format!(
                 "fair cycle through {} avoids the response",
                 self.model.state_names[&start]
             ));
-            finding.traces.push([prefix, suffix, cycle].concat());
+            finding
+                .traces
+                .push(self.pending_trace(trigger, &pending, start, &witnesses));
             return Ok(finding);
         }
         Ok(match deadline {
             Some(limit) => self.deadline(&pending, trigger, limit),
             None => Finding::checked(),
         })
+    }
+
+    // Reach a trigger in the full graph, then stay inside the pending
+    // interval, including on the return path to the start of the cycle.
+    fn pending_trace(
+        &self,
+        trigger: &States,
+        pending: &Graph,
+        start: StateId,
+        witnesses: &[Transition],
+    ) -> Vec<Transition> {
+        let roots = trigger.iter().copied().collect::<Vec<_>>();
+        let suffix = reconstruct_path(&bfs_reachable(&roots, pending), start);
+        let origin = suffix.first().map_or(start, |edge| edge.from);
+        let prefix = reconstruct_path(&bfs_reachable(&[self.model.initial], &self.graph), origin);
+        let cycle = fair_cycle(pending, start, witnesses);
+        [prefix, suffix, cycle].concat()
     }
 
     // Weak fairness cannot bound the finite number of times around a
@@ -113,10 +126,19 @@ impl System {
                     let rest = match component.get(&e.to) {
                         Some(&j) if i == j => {
                             if *cost > 0 {
-                                return Finding::violation(format!(
+                                // The cycle need only repeat finitely many times.
+                                // Infinite repetition could violate weak fairness.
+                                let mut finding = Finding::violation(format!(
                                     "unbounded cost on cycle through {}",
                                     e.event
                                 ));
+                                finding.traces.push(self.pending_trace(
+                                    trigger,
+                                    pending,
+                                    *s,
+                                    std::slice::from_ref(e),
+                                ));
+                                return finding;
                             }
                             continue;
                         }
