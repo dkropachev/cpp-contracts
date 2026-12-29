@@ -29,6 +29,7 @@ pub(crate) fn replay(
     gate: &Value,
     member: &Value,
     deleted: &Value,
+    deleted_batch: &Value,
     decisions: Option<&Value>,
 ) -> Result<(), SeastarError> {
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
@@ -54,6 +55,11 @@ pub(crate) fn replay(
         ),
         (deleted, "positive_probe", &deleted["positive_inputs"]),
         (deleted, "negative_probe", &deleted["negative_inputs"]),
+        (
+            &deleted_batch["evidence"],
+            "probe",
+            &deleted_batch["evidence"]["probe_inputs"],
+        ),
     ] {
         let source = report[key].as_str().ok_or_else(fail)?;
         let fresh = inputs(root, &compiler, &flags, source)?;

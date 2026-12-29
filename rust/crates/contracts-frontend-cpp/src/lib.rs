@@ -11,6 +11,7 @@
 pub mod compile_commands;
 pub mod coverage_policy;
 pub mod cpp191;
+pub mod deleted;
 pub mod durable;
 pub mod error;
 pub mod ir;
