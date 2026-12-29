@@ -6,7 +6,7 @@ use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity,
 };
 use contracts_frontend_cpp::{
-    members::{extract_with_primary_reads, Member, Read},
+    members::{extract_with_primary_methods, Member, Read},
     probe::dependencies,
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
@@ -123,7 +123,7 @@ pub fn verify(
         .stdout
         .take()
         .ok_or_else(|| fail("failed to capture Clang member AST stdout"))?;
-    let found = extract_with_primary_reads(
+    let found = extract_with_primary_methods(
         root,
         BufReader::new(stdout),
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
@@ -173,13 +173,21 @@ pub fn verify(
             .primary
             .get(&id)
             .filter(|read| contracts_verify::members::primary_read_contract(t, &member, &eq, read));
-        let full_source = pure || pure_source_contract(t, &member, &eq) || primary.is_some();
+        let empty = found
+            .empty
+            .get(&id)
+            .filter(|method| contracts_verify::members::primary_empty_contract(t, &member, &eq, method));
+        let template = primary.is_some() || empty.is_some();
+        let full_source = pure || pure_source_contract(t, &member, &eq) || template;
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
             "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"caller_precondition":caller_precondition(t, full_source),"equation":eq,"theorem":theorem}));
         if let Some(read) = primary {
             proofs[index]["primary_read"] = json!(read);
         }
-        rows.push((t, sc, sha, theorem, full_source, primary.is_some()));
+        if let Some(method) = empty {
+            proofs[index]["primary_empty"] = json!(method);
+        }
+        rows.push((t, sc, sha, theorem, full_source, template));
     }
     if proofs.is_empty() {
         return Err(fail(format!(

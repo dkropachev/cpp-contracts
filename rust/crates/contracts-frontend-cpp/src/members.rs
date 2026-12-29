@@ -3,7 +3,7 @@
 //! definitions.
 mod primary;
 use contracts_sidecar::TargetBlock;
-pub use primary::PrimaryRead;
+pub use primary::{PrimaryEmpty, PrimaryRead};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -3812,7 +3812,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
-    primary: BTreeMap<String, Option<PrimaryRead>>,
+    primary: BTreeMap<String, Option<primary::Operation>>,
     found: BTreeMap<String, Member>,
     seen: BTreeSet<String>,
     poisoned: BTreeSet<String>,
@@ -3884,7 +3884,7 @@ fn walk_decl(
                                     .or_insert_with(|| {
                                         lowered
                                             .as_ref()
-                                            .and_then(|m| PrimaryRead::check(parent, block, n, m))
+                                            .and_then(|m| primary::Operation::check(parent, block, n, m))
                                     });
                             }
                             if state.seen.insert(id.clone()) {
@@ -4015,17 +4015,18 @@ pub fn extract_from_reader<R: BufRead>(
     reader: R,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, Member>, std::io::Error> {
-    Ok(extract_with_primary_reads(root, reader, targets)?.members)
+    Ok(extract_with_primary_methods(root, reader, targets)?.members)
 }
 
 pub struct MemberBatch {
     pub members: BTreeMap<String, Member>,
     pub primary: BTreeMap<String, PrimaryRead>,
+    pub empty: BTreeMap<String, PrimaryEmpty>,
 }
 
 /// Retain template evidence only for declarations that survived the full
 /// stream's ambiguity and specialization checks.
-pub fn extract_with_primary_reads<R: BufRead>(
+pub fn extract_with_primary_methods<R: BufRead>(
     root: &Path,
     mut reader: R,
     targets: &[&TargetBlock],
@@ -4068,15 +4069,26 @@ pub fn extract_with_primary_reads<R: BufRead>(
         inspect_chunk(root, &chunk, &files, &wanted, &mut state)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
-    let primary = state
-        .primary
-        .into_iter()
-        .filter(|(id, _)| state.found.contains_key(id))
-        .filter_map(|(id, read)| Some((id, read?)))
-        .collect();
+    let mut primary = BTreeMap::new();
+    let mut empty = BTreeMap::new();
+    for (id, op) in state.primary {
+        if !state.found.contains_key(&id) {
+            continue;
+        }
+        match op {
+            Some(primary::Operation::Read(read)) => {
+                primary.insert(id, read);
+            }
+            Some(primary::Operation::Empty(method)) => {
+                empty.insert(id, method);
+            }
+            None => {}
+        }
+    }
     Ok(MemberBatch {
         members: state.found,
         primary,
+        empty,
     })
 }
 

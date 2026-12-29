@@ -1,6 +1,6 @@
 //! Only the resolved read in a primary template can establish the source
 //! contract. A concrete specialization with the right bytes is insufficient.
-use contracts_frontend_cpp::members::{extract_with_primary_reads, Member, Read};
+use contracts_frontend_cpp::members::{extract_with_primary_methods, Member, Read};
 use contracts_sidecar::TargetBlock;
 use contracts_verify::members::{equation, primary_read_contract, pure_source_contract};
 use serde_json::{json, Value};
@@ -39,7 +39,7 @@ fn complete(source: &str, ast: &Value) -> bool {
     let block = parse(source);
     let stream = serde_json::to_string_pretty(ast).unwrap();
     let batch =
-        extract_with_primary_reads(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
+        extract_with_primary_methods(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
     let Some(read) = batch.primary.get(&block.bind.id) else {
         return false;
     };
@@ -123,7 +123,7 @@ fn complete_contract_checks_every_clause_and_equation() {
     let block = parse(&source);
     let stream = serde_json::to_string_pretty(&ast).unwrap();
     let batch =
-        extract_with_primary_reads(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
+        extract_with_primary_methods(Path::new("/repo"), stream.as_bytes(), &[&block]).unwrap();
     let member = &batch.members[&block.bind.id];
     let read = &batch.primary[&block.bind.id];
     let eq = equation(member, "result == self.count").unwrap();
@@ -204,12 +204,125 @@ fn clang_checks_the_primary_body_even_with_instantiations() {
         block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
         block.bind.owner.line = unit[..pos].lines().count();
         let batch =
-            extract_with_primary_reads(tmp.path(), out.stdout.as_slice(), &[&block]).unwrap();
+            extract_with_primary_methods(tmp.path(), out.stdout.as_slice(), &[&block]).unwrap();
         let result = batch.primary.get(&block.bind.id).is_some_and(|read| {
             let member = &batch.members[&block.bind.id];
             let eq = equation(member, "result == self.count").unwrap();
             primary_read_contract(&block, member, &eq, read)
         });
         assert_eq!(result, expect, "{unit}");
+    }
+}
+
+fn empty_block() -> String {
+    target()
+        .replace("unsigned long", "void")
+        .replace("//@ pure\n", "")
+        .replace("result == self.count", "self.count == old(self.count)")
+}
+
+fn complete_empty(root: &Path, block: &TargetBlock, stream: &[u8]) -> bool {
+    let batch = extract_with_primary_methods(root, stream, &[block]).unwrap();
+    let Some(method) = batch.empty.get(&block.bind.id) else {
+        return false;
+    };
+    let member = &batch.members[&block.bind.id];
+    let Some(eq) = equation(member, &block.ensures()[0].text) else {
+        return false;
+    };
+    contracts_verify::members::primary_empty_contract(block, member, &eq, method)
+}
+
+#[test]
+fn empty_primary_rejects_another_record_or_a_stronger_postcondition() {
+    let mut ast = declaration();
+    let method = &mut ast["inner"][0]["inner"][1];
+    method["type"]["qualType"] = json!("void () const noexcept");
+    method["inner"] = json!([{"kind":"CompoundStmt"}]);
+    let check = |contract: String, node: &Value| {
+        complete_empty(
+            Path::new("/repo"),
+            &parse(&contract),
+            &serde_json::to_vec_pretty(node).unwrap(),
+        )
+    };
+    assert!(check(empty_block(), &ast));
+    for changed in [
+        empty_block().replace("self.count", "self.other"),
+        empty_block().replace("old(self.count)", "0"),
+        empty_block().replace("modifies nothing", "modifies self"),
+        empty_block().replace("throws false", "throws true"),
+        empty_block().replace("requires true", "requires self.count != 0"),
+        empty_block().replace("//@ throws", "//@ ensures self == old(self)\n//@ throws"),
+    ] {
+        assert!(!check(changed, &ast));
+    }
+    let stream = serde_json::to_string_pretty(&ast).unwrap();
+    assert!(!complete_empty(
+        Path::new("/repo"),
+        &parse(&empty_block()),
+        format!("{stream}\n{stream}").as_bytes()
+    ));
+    for (path, value) in [
+        ("/inner/0/name", json!("other")),
+        ("/inner/0/tagUsed", json!("union")),
+        (
+            "/inner/0/inner/1/inner/0",
+            json!({"kind":"CompoundStmt","inner":[{"kind":"NullStmt"}]}),
+        ),
+        ("/inner/0/inner/1/type/qualType", json!("void () noexcept")),
+        ("/inner/0/kind", json!("ClassTemplateSpecializationDecl")),
+    ] {
+        let mut changed = ast.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!check(empty_block(), &changed), "{path}");
+    }
+}
+
+#[test]
+fn clang_binds_empty_nested_method_to_its_own_fields() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("box.hh");
+    for (field, body, expected) in [
+        ("count", "", true),
+        ("other", "", false),
+        ("count", "++count;", false),
+        ("count", "if constexpr (sizeof(T)>4) ++count;", false),
+    ] {
+        let unit=format!("namespace demo {{\ntemplate<class T> struct box {{\n int count;\n struct child {{\n mutable int {field};\n void size() const noexcept {{ {body} }}\n }};\n}};\ntemplate struct box<int>;\n}}\n");
+        std::fs::write(&file, &unit).unwrap();
+        let out = std::process::Command::new(&compiler)
+            .args([
+                "-x",
+                "c++",
+                "-std=c++23",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=demo::box",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut block = parse(&empty_block().replace("box::size", "box::child::size"));
+        let pos = unit.find("size()").unwrap();
+        block.bind.owner.offset = Some(pos as u64);
+        block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
+        block.bind.owner.line = unit[..pos].lines().count();
+        assert_eq!(
+            complete_empty(tmp.path(), &block, &out.stdout),
+            expected,
+            "{unit}"
+        );
     }
 }
