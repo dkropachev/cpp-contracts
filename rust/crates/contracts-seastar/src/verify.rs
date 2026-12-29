@@ -377,10 +377,6 @@ pub fn run_seastar_full_verification(
             .target_triple
             .clone()
             .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_string());
-        let compile_db_sha = opts.cmake_build_dir.as_ref().and_then(|dir| {
-            let db = dir.join(pid).join("compile_commands.json");
-            sha256_file(&db).ok()
-        });
         let mut prof_obj = json!({
             "profile_id": pid,
             "std": std_val,
@@ -388,7 +384,9 @@ pub fn run_seastar_full_verification(
             "target_triple": triple,
             "dpdk": false,
         });
-        if let Some(sha) = compile_db_sha {
+        if let Some(dir) = &opts.cmake_build_dir {
+            let db = strict_contained_path(dir, &format!("{pid}/compile_commands.json"))?;
+            let sha = sha256_file(&db)?;
             prof_obj["compile_commands_sha256"] = json!(sha);
         }
         profiles_map.insert(pid.to_string(), prof_obj);
@@ -448,6 +446,7 @@ pub fn run_seastar_full_verification(
     let root = seastar_root
         .canonicalize()
         .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
+    let builds = opts.cmake_build_dir.as_deref();
     let snapshot_path = opts.work_dir.join("scoped-evidence.json");
     let context = || crate::scoped::context(
         &root, &sidecars, &profiles_map, runner, &boundary_path, &toolchain.lock_sha256,
@@ -456,10 +455,10 @@ pub fn run_seastar_full_verification(
     let before = context()?;
     let scoped = if let Some(pin) = &opts.reuse_scoped_sha256 {
         contracts_incremental::snapshot::restore(
-            &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root),
+            &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root, builds),
         )?
     } else {
-        crate::scoped::Scoped::extract(&root, &sidecars)?
+        crate::scoped::Scoped::extract(&root, &sidecars, builds)?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
     let catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
@@ -482,7 +481,7 @@ pub fn run_seastar_full_verification(
         let warm_res = contracts_incremental::run_incremental_pass_parallel_with_preflight(
             &warm_cfg,
             opts.max_workers,
-            || scoped.replay(&root),
+            || scoped.replay(&root, builds),
             check_target,
         )?;
         (
@@ -520,6 +519,14 @@ pub fn run_seastar_full_verification(
             stats,
         )
     };
+    if let Some(dir) = builds {
+        for (profile, info) in &profiles_map {
+            let db = strict_contained_path(dir, &format!("{profile}/compile_commands.json"))?;
+            if info["compile_commands_sha256"] != sha256_file(&db)? {
+                return Err(SeastarError::FullVerify(format!("compile database changed for {profile}")));
+            }
+        }
+    }
     if before != context()? {
         return Err(SeastarError::FullVerify("scoped inputs changed during replay".into()));
     }

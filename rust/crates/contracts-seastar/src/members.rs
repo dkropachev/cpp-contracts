@@ -33,13 +33,15 @@ pub fn verify(
     sidecars: &[SidecarFile],
     profile: &str,
     entries: &mut Vec<Evidence>,
+    builds: Option<&Path>,
 ) -> Result<Value, SeastarError> {
+    let batch = crate::probes::Batch::new(profile, builds)?;
     let known: BTreeSet<_> = entries
         .iter()
         .filter(|e| e.profile_id == profile)
         .map(|e| e.target_id.clone())
         .collect();
-    let mut headers = BTreeSet::new();
+    let mut headers = batch.headers();
     let mut targets = BTreeMap::new();
     for sc in sidecars {
         let Some(header) = sc.source_relpath.strip_prefix("include/") else {
@@ -48,7 +50,7 @@ pub fn verify(
         if !header.ends_with(".hh") || header.contains(['>', '\n', '\r']) {
             continue;
         }
-        let Some(header) = crate::probes::batch_header(header) else {
+        let Some(header) = crate::probes::batch_header(header, batch.generated) else {
             continue;
         };
         let mut text = None;
@@ -90,7 +92,7 @@ pub fn verify(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("member compiler changed"));
     }
-    let flags = crate::gate::flags(profile)?;
+    let flags = batch.flags;
     let probe_inputs = crate::probes::inputs(root, &compiler, &flags, &source)?;
     let stderr_path = tmp.path().join("members.stderr");
     let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
@@ -258,7 +260,7 @@ pub fn getter_backend(
         return Err(fail("ambiguous target"));
     }
     let mut entries = Vec::new();
-    let source = verify(&root, &sidecars, profile, &mut entries)?;
+    let source = verify(&root, &sidecars, profile, &mut entries, None)?;
     let entry = entries
         .iter()
         .find(|e| e.target_id == id)
@@ -319,7 +321,7 @@ fn real_member_batch() {
     )
     .unwrap();
     let mut entries = Vec::new();
-    let r = verify(&root, &sidecars, "c++23-dev", &mut entries).unwrap();
+    let r = verify(&root, &sidecars, "c++23-dev", &mut entries, None).unwrap();
     eprintln!(
         "{} candidates, {} member equations",
         r["evidence"]["candidates"],
