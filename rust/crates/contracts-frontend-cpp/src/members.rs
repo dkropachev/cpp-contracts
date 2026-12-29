@@ -239,12 +239,26 @@ fn integer_literal(n: &Value) -> Option<u128> {
     match n["kind"].as_str()? {
         "IntegerLiteral" => n["value"].as_str()?.parse::<u128>().ok(),
         "ConstantExpr" => n["value"].as_str()?.parse::<u128>().ok(),
-        "ImplicitCastExpr" if n["castKind"] == "IntegralCast" && scalar(ty(n)?) => {
+        "ImplicitCastExpr" if n["castKind"] == "IntegralCast" => {
+            // Clang records the pre-conversion value on the child. A
+            // narrow return or initializer may truncate it or change sign.
+            // Use portable minimum widths until the selected ABI is bound.
+            let max = match ty(n)? {
+                "char" | "signed char" => i8::MAX as u128,
+                "unsigned char" => u8::MAX as u128,
+                "short" | "int" => i16::MAX as u128,
+                "unsigned short" | "unsigned int" => u16::MAX as u128,
+                "long" => i32::MAX as u128,
+                "unsigned long" => u32::MAX as u128,
+                "unsigned long long" => u64::MAX as u128,
+                _ => return None,
+            };
             let inner = strip_noop(one(n)?);
-            match inner["kind"].as_str()? {
-                "IntegerLiteral" | "ConstantExpr" => inner["value"].as_str()?.parse::<u128>().ok(),
-                _ => None,
+            if !matches!(inner["kind"].as_str(), Some("IntegerLiteral" | "ConstantExpr")) {
+                return None;
             }
+            let value = inner["value"].as_str()?.parse::<u128>().ok()?;
+            (value <= max).then_some(value)
         }
         _ => None,
     }
@@ -1277,6 +1291,26 @@ mod tests {
             .unwrap()
             .push(json!({"kind":"ExprWithCleanups"}));
         assert!(read(&x).is_none());
+    }
+
+    #[test]
+    fn converted_literals_require_a_value_preserving_cast() {
+        for (ty, max) in [
+            ("char", 127u128), ("signed char", 127), ("unsigned char", 255),
+            ("short", 32767), ("unsigned short", 65535),
+            ("unsigned int", 65535), ("unsigned long", 4294967295),
+        ] {
+            let mut cast = json!({"kind":"ImplicitCastExpr","castKind":"IntegralCast",
+                "type":{"qualType":ty},"inner":[{"kind":"IntegerLiteral",
+                "type":{"qualType":"unsigned long long"},"value":max.to_string()}]});
+            assert_eq!(integer_literal(&cast), Some(max));
+            assert_eq!(parse_initial(&cast, ty, &[]), Some(Initial::Literal(max)));
+            cast["inner"][0]["value"] = json!((max + 1).to_string());
+            assert!(read(&cast).is_none());
+            assert!(parse_initial(&cast, ty, &[]).is_none());
+            cast["inner"][0]["kind"] = json!("ConstantExpr");
+            assert!(integer_literal(&cast).is_none());
+        }
     }
 
     #[test]
