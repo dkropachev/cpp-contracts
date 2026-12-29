@@ -8,7 +8,7 @@ mod reference;
 pub mod snapshot;
 mod source;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
-use contracts_exec::scalar_projection::receiver as sanitized;
+use contracts_exec::scalar_projection::{receiver as sanitized, unsigned};
 use contracts_exec::{
     llvm_ir::{compiler_command, discover_compiler, probe_compiler_identity},
     optional::{check, Projection},
@@ -51,6 +51,10 @@ struct Method {
 struct UnsignedSpec {
     target_id: String,
     unsigned_constant: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guards: Vec<String>,
     translation_unit: String,
 }
 
@@ -324,7 +328,7 @@ fn guard_premise(name: &str) -> Value {
     json!(format!("The caller must establish {name}(self). This check does not establish the predicate or its satisfiability."))
 }
 
-fn constant_premises(spec: &ConstantSpec, debug: bool) -> Result<Value> {
+fn constant_premises(guards: &[String], debug: bool) -> Result<Value> {
     let mut premises = vec![
         json!("A live aligned receiver, Clang layout, System V entry and unchanged loaded code apply."),
         json!("Only this exact implementation is checked. Callers must establish the dispatch target."),
@@ -333,9 +337,9 @@ fn constant_premises(spec: &ConstantSpec, debug: bool) -> Result<Value> {
         premises.push(json!(sanitized::PREMISE));
     }
     let mut seen = std::collections::BTreeSet::new();
-    for name in &spec.guards {
+    for name in guards {
         if !crate::members::guard_name(name) || !seen.insert(name) {
-            return Err("invalid Boolean precondition".into());
+            return Err("invalid constant precondition".into());
         }
         premises.push(guard_premise(name));
     }
@@ -359,7 +363,7 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
         .ok_or("missing symbol locations")?;
     let guarded = receiver::guarded(b)?;
     if projection.value != expected
-        || b["premises"] != constant_premises(&spec, guarded)?
+        || b["premises"] != constant_premises(&spec.guards, guarded)?
         || (!guarded
             && (backend["body"] != json!(projection.body())
                 || locations.len() != 1
@@ -375,32 +379,49 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
 
 const LITERAL_STACK: &str = "A valid System V call supplies a stable return address and eight bytes of private writable stack immediately below the entry stack pointer.";
 
-fn unsigned_premise(entry: contracts_exec::scalar_projection::unsigned::Entry) -> &'static str {
-    if entry.uses_frame() {
+fn unsigned_premises(spec: &UnsignedSpec, entry: &unsigned::Entry, debug: bool) -> Result<Value> {
+    if let unsigned::Entry::Method(name) = entry {
+        if name.is_empty() || spec.receiver.as_ref() != Some(name) {
+            return Err("wrong unsigned receiver".into());
+        }
+        return constant_premises(&spec.guards, debug);
+    }
+    if spec.receiver.is_some() || !spec.guards.is_empty() || entry.uses_frame() != debug {
+        return Err("wrong unsigned entry".into());
+    }
+    let premise = if entry.uses_frame() {
         LITERAL_STACK
     } else {
         "A valid System V call supplies a stable return address."
-    }
+    };
+    Ok(json!([premise]))
 }
 
 fn unsigned_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     let b = if bridge { &input["binding"] } else { input };
     let spec: UnsignedSpec = serde_json::from_value(b["specification"].clone())?;
     let backend = &b["backend"];
-    let literal: contracts_exec::scalar_projection::unsigned::Literal =
-        serde_json::from_value(backend["projection"].clone())?;
+    let literal: unsigned::Literal = serde_json::from_value(backend["projection"].clone())?;
+    let guarded = spec.receiver.is_some() && receiver::guarded(b)?;
+    let debug = if spec.receiver.is_some() {
+        guarded
+    } else {
+        receiver::sanitized(b)?
+    };
     let body = literal.body()?;
     let locations = backend["linked_image"]["locations"]
         .as_array()
         .ok_or("missing unsigned function")?;
     if spec.unsigned_constant != literal.value
         || b["translation_unit"] != spec.translation_unit
-        || b["premises"] != json!([unsigned_premise(literal.entry)])
-        || backend["body"] != json!(body)
-        || locations.len() != 1
-        || locations[0]["symbol"] != literal.symbol
-        || locations[0]["calls"] != json!({})
-        || locations[0]["size"] != body.code.len() / 2
+        || b["premises"] != unsigned_premises(&spec, &literal.entry, debug)?
+        || (!guarded
+            && (backend.get("receiver_guard").is_some()
+                || backend["body"] != json!(body)
+                || locations.len() != 1
+                || locations[0]["symbol"] != literal.symbol
+                || locations[0]["calls"] != json!({})
+                || locations[0]["size"] != body.code.len() / 2))
     {
         return Err("unsigned constant does not match the implementation".into());
     }
@@ -439,7 +460,7 @@ literal_result args frame = refl
     if stack {
         arguments::prove_stack(&mut project, &mut theorem, &[], module);
     }
-    if module == "constant_bridge" {
+    if matches!(module, "constant_bridge" | "unsigned_bridge") {
         receiver::bridge(&binding["binding"], &mut project, &mut theorem, module);
     }
     project.add_file(
@@ -915,6 +936,7 @@ fn verify_in_plan(
             receiver.rsplit("::").next().ok_or("missing local record")?
         }
         Selection::Reference(spec) if spec.parameter.is_some() => &first.qualified_name,
+        Selection::Unsigned(spec) if spec.receiver.is_some() => receiver,
         Selection::Arguments(_) | Selection::Unsigned(_) if !first.bind.qualifiers.is_static => {
             &first.qualified_name
         }
@@ -1130,21 +1152,32 @@ fn verify_in_plan(
         }
         Selection::Unsigned(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let literal = source::unsigned(spec.unsigned_constant, debug, first, &source, &roots)
+            let literal = source::unsigned(spec, debug, first, &source, &roots)
                 .ok_or("unsupported unsigned literal or contract")?;
-            let proof = contracts_exec::scalar_projection::unsigned::check(
-                &literal, layout, ir, &rebuilt, image,
-            )?;
-            (vec![proof], json!([unsigned_premise(literal.entry)]))
+            let premises = unsigned_premises(spec, &literal.entry, debug)?;
+            let proof = unsigned::check(literal, debug, layout, ir, &rebuilt, image)?;
+            (vec![proof], premises)
         }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let literal =
-                source::constant(spec.constant, &spec.guards, first, &source, &roots)
-                    .ok_or("unsupported Boolean return or contract")?;
-            (vec![if debug {
-             sanitized::check(sanitized::Method::Boolean(literal),layout,ir,&rebuilt,image)?
-            } else { contracts_exec::scalar_projection::check_constant(&literal, layout, ir, &rebuilt, image)? }], constant_premises(spec, debug)?)
+            let literal = source::constant(spec.constant, &spec.guards, first, &source, &roots)
+                .ok_or("unsupported Boolean return or contract")?;
+            (
+                vec![if debug {
+                    sanitized::check(
+                        sanitized::Method::Boolean(literal),
+                        layout,
+                        ir,
+                        &rebuilt,
+                        image,
+                    )?
+                } else {
+                    contracts_exec::scalar_projection::check_constant(
+                        &literal, layout, ir, &rebuilt, image,
+                    )?
+                }],
+                constant_premises(&spec.guards, debug)?,
+            )
         }
         Selection::Scalar {
             methods,
@@ -1238,7 +1271,9 @@ fn verify_in_plan(
                     .push(json!(premise));
             }
         }
-        if backend.get("receiver_guard").is_some() && !matches!(selection, Selection::Constant(_)) {
+        if backend.get("receiver_guard").is_some()
+            && !matches!(selection, Selection::Constant(_) | Selection::Unsigned(_))
+        {
             premises
                 .as_array_mut()
                 .ok_or("missing receiver premises")?
@@ -1474,10 +1509,13 @@ impl Checked {
             let bridge = run(unsigned_project(&source, true)?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
             let backend = crate::getter_backend::constant(binding, value, work, cache)?;
-            let premise = &source["binding"]["premises"][0];
-            vec![json!({"source":source,"bridge":bridge,"backend":backend,
-                "assumptions":[premise,"The supplied immutable image enters the selected definition directly. Inlined callers are outside this proof.",
-                "Rattle checks the unsigned byte. The checked System V return instructions preserve this value at the declared result width."]})]
+            let mut assumptions: Vec<String> =
+                serde_json::from_value(source["binding"]["premises"].clone())?;
+            assumptions.push("The supplied immutable image enters the selected definition directly. Inlined callers are outside this proof.".into());
+            assumptions.push("Rattle checks the unsigned byte. The checked System V return instructions preserve this value at the declared result width.".into());
+            vec![
+                json!({"source":source,"bridge":bridge,"backend":backend,"assumptions":assumptions}),
+            ]
         } else if source["kind"] == "constant-return-projection" {
             let value = u8::from(serde_json::from_value::<bool>(
                 source["binding"]["specification"]["constant"].clone(),

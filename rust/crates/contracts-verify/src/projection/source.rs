@@ -1354,7 +1354,7 @@ pub(super) fn pointer(
 }
 
 pub(super) fn unsigned(
-    expected: u8,
+    spec: &super::UnsignedSpec,
     debug: bool,
     t: &TargetBlock,
     path: &Path,
@@ -1362,8 +1362,20 @@ pub(super) fn unsigned(
 ) -> Option<contracts_exec::scalar_projection::unsigned::Literal> {
     use contracts_exec::scalar_projection::unsigned::Entry;
     use contracts_frontend_cpp::members::{Member, Read};
+    let expected = spec.unsigned_constant;
     let q = &t.bind.qualifiers;
-    let (definition, entry) = if q.is_static {
+    let (definition, entry) = if let Some(name) = &spec.receiver {
+        let d = resolve(t, path, roots)?;
+        if q.is_static
+            || !d.inline
+            || d.definition["storageClass"] == "static"
+            || t.qualified_name.rsplit_once("::")?.0 != name
+            || !t.antt_decls.iter().map(|decl| &decl.name).eq(&spec.guards)
+        {
+            return None;
+        }
+        (d.definition, Entry::Method(name.clone()))
+    } else if q.is_static {
         let d = resolve(t, path, roots)?;
         if !debug
             || !d.inline
@@ -1383,15 +1395,14 @@ pub(super) fn unsigned(
         };
         (function, entry)
     };
-    let suffix = match q.exception_specification {
-        0 => "",
-        4 => " noexcept",
+    let suffix = match (q.is_const, q.exception_specification) {
+        (false, 0) => "",
+        (false, 4) => " noexcept",
+        (true, 0) if spec.receiver.is_some() => " const",
+        (true, 4) if spec.receiver.is_some() => " const noexcept",
         _ => return None,
     };
-    if q.is_const
-        || definition["isImplicit"] == true
-        || t.status != contracts_schema::AnnotationStatus::Ready
-    {
+    if definition["isImplicit"] == true || t.status != contracts_schema::AnnotationStatus::Ready {
         return None;
     }
     let cast = only(

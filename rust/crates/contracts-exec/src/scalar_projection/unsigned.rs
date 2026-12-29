@@ -1,23 +1,26 @@
 //! Small unsigned constants from parameterless methods and namespace
 //! functions. The caller observes the declared
 //! result width, independently of the byte used for the proof model.
-use super::{arguments::spill, bad, check_leaf, target, Body, Result};
+use super::{
+    arguments::spill, bad, check_leaf, read_header, receiver, record_layout, target, Body, Result,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Entry {
     StaticDebug,
     InlineDebug,
     FunctionDebug,
     FunctionOptimized,
+    Method(String),
 }
 
 impl Entry {
-    pub fn uses_frame(self) -> bool {
-        self != Self::FunctionOptimized
+    pub fn uses_frame(&self) -> bool {
+        !matches!(self, Self::FunctionOptimized | Self::Method(_))
     }
 }
 
@@ -31,7 +34,7 @@ pub struct Literal {
 }
 
 impl Literal {
-    fn abi(&self) -> Result<(&'static str, &'static str)> {
+    pub(super) fn abi(&self) -> Result<(&'static str, &'static str)> {
         match self.result.as_str() {
             "unsigned short" => Ok(("zeroext ", "i16")),
             "unsigned int" => Ok(("", "i32")),
@@ -40,22 +43,25 @@ impl Literal {
         }
     }
 
-    pub fn body(&self) -> Result<Body> {
+    pub(super) fn return_bytes(&self) -> Result<Vec<u8>> {
         let (_, width) = self.abi()?;
-        // Save RBP and set up the frame. MOV AX defines the low 16 bits,
-        // MOV EAX clears the high 32 bits of RAX for a 64-bit result.
+        // MOV AX defines the low 16 bits. Writing EAX clears the high
+        // 32 bits of RAX for a 64-bit result.
+        Ok(if width == "i16" {
+            vec![0x66, 0xb8, self.value, 0]
+        } else if self.value == 0 {
+            vec![0x31, 0xc0]
+        } else {
+            vec![0xb8, self.value, 0, 0, 0]
+        })
+    }
+
+    pub fn body(&self) -> Result<Body> {
         let mut code = Vec::new();
         if self.entry.uses_frame() {
             code.extend([0x55, 0x48, 0x89, 0xe5]);
         }
-        if self.value == 0 && width != "i16" {
-            // XOR EAX, EAX clears the entire return register.
-            code.extend([0x31, 0xc0]);
-        } else if width == "i16" {
-            code.extend([0x66, 0xb8, self.value, 0]);
-        } else {
-            code.extend([0xb8, self.value, 0, 0, 0]);
-        }
+        code.extend(self.return_bytes()?);
         if self.entry.uses_frame() {
             code.push(0x5d);
         }
@@ -66,6 +72,7 @@ impl Literal {
     fn llvm(&self, ir: &str) -> Result<()> {
         let (ext, width) = self.abi()?;
         let (linkage, suffix) = match self.entry {
+            Entry::Method(_) => return Err(bad()),
             Entry::StaticDebug => ("linkonce_odr hidden", " comdat align 2"),
             Entry::InlineDebug => ("linkonce_odr hidden", " comdat"),
             Entry::FunctionDebug => ("hidden", ""),
@@ -100,13 +107,55 @@ impl Literal {
 }
 
 pub fn check(
-    literal: &Literal,
+    literal: Literal,
+    debug: bool,
     layout: &str,
     ir: &str,
     object: &Path,
     image: &Path,
 ) -> Result<Value> {
     target(ir)?;
+    if let Entry::Method(name) = &literal.entry {
+        if debug {
+            return receiver::check(
+                receiver::Method::Unsigned(literal),
+                layout,
+                ir,
+                object,
+                image,
+            );
+        }
+        let (record, _) = record_layout(layout, name, None)?;
+        let (ext, width) = literal.abi()?;
+        let mut lines = read_header(
+            ir,
+            &literal.symbol,
+            &format!("{ext}{width}"),
+            true,
+            false,
+            &record,
+        )?;
+        if lines.next() != Some(&format!("  ret {width} {}", literal.value))
+            || lines.next() != Some("}")
+            || lines.any(|line| {
+                line.starts_with("define ") && line.contains(&format!("@{}(", literal.symbol))
+            })
+        {
+            return Err(bad());
+        }
+        return check_leaf(
+            json!(literal),
+            record,
+            literal.body()?,
+            layout,
+            ir,
+            object,
+            image,
+        );
+    }
+    if literal.entry.uses_frame() != debug {
+        return Err(bad());
+    }
     literal.llvm(ir)?;
     check_leaf(
         json!(literal),

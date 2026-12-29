@@ -223,8 +223,8 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             ("/source/binding/premises", json!([])),
             (
                 "/bridge/dual_kernel/shown_theorems",
-                if proof.report()["source"]["binding"]["backend"]["projection"]["entry"]
-                    == "function-optimized"
+                if proof.report()["bridge"]["dual_kernel"]["shown_theorems"]
+                    == json!(["unsigned_bridge.literal_result"])
                 {
                     json!([])
                 } else {
@@ -2432,5 +2432,101 @@ fn namespace_unsigned_constant_checks_frame_and_optimized_return_bytes() {
         data[offset + if debug { 5 } else { 1 }] ^= 1;
         fs::write(app, data).unwrap();
         run(ExitCode::ToolOrIntegrityError);
+    }
+}
+
+#[test]
+fn unsigned_method_binds_receiver_guards_and_return_width() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstdint>
+namespace demo {
+struct channel {
+ virtual uint16_t count() const noexcept { return 17; }
+};
+}
+demo::channel instance;
+int main() { return 0; }
+"#;
+    let offset = body.find("count()").unwrap();
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":4,
+        "column":offset - body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned short () const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let side = root.join("include/view.cc.contracts.hpp");
+    let contract = format!("//@ target demo::channel::count() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt ready(self) -> bool\n//@ antt live(self) -> bool\n//@ requires ready(self)\n//@ requires live(self)\n//@ ensures result == 17\n//@ throws false\n//@ modifies nothing\nunsigned short contract_aaaaaaaaaaaaaaaaaaaa(const channel& self);\n");
+    fs::write(&side, &contract).unwrap();
+    let spec = root.join("spec.json");
+    let rule = json!({"target_id":id,"translation_unit":"include/view.cc",
+        "receiver":"demo::channel","guards":["ready","live"],"unsigned_constant":17});
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    for debug in [false, true] {
+        if debug {
+            fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+        }
+        let run = build_mode(root, debug);
+        fs::write(&spec, rule.to_string()).unwrap();
+        let proof = run(ExitCode::Pass);
+        let b = &proof["binding"];
+        assert_eq!(
+            b["backend"]["projection"]["entry"]["method"],
+            "demo::channel"
+        );
+        assert_eq!(
+            b["premises"].as_array().unwrap().len(),
+            if debug { 5 } else { 4 }
+        );
+        let code = b["backend"]["body"]["code"].as_str().unwrap();
+        if debug {
+            assert_eq!(b["backend"]["receiver_guard"]["continuation"], 63);
+            assert!(code.ends_with("66b811004883c4105dc3"));
+        } else {
+            assert_eq!(code, "66b81100c3");
+        }
+        let off = b["backend"]["linked_image"]["locations"][0]["file_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let image = root.join("app");
+        let mut data = fs::read(&image).unwrap();
+        for n in [0, 2, 3] {
+            let at = off + if debug { 63 } else { 0 } + n;
+            data[at] ^= 1;
+            fs::write(&image, &data).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+            data[at] ^= 1;
+        }
+        fs::write(&image, &data).unwrap();
+        for (key, wrong) in [
+            ("unsigned_constant", json!(18)),
+            ("receiver", json!("demo::other")),
+            ("receiver", Value::Null),
+            ("guards", json!(["live", "ready"])),
+            ("guards", json!(["ready"])),
+        ] {
+            let mut changed = rule.clone();
+            changed[key] = wrong;
+            fs::write(&spec, changed.to_string()).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&spec, rule.to_string()).unwrap();
+        for change in [
+            contract.replace("unsigned short ()", "unsigned int ()"),
+            contract.replace("throws false", "throws true"),
+            contract.replace("requires live(self)", "requires true"),
+        ] {
+            fs::write(&side, change).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&side, &contract).unwrap();
     }
 }

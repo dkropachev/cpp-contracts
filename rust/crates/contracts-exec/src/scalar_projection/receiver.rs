@@ -1,7 +1,7 @@
 //! Debug non-static leaves with one Clang UBSan receiver check. Only a
 //! live, aligned receiver skips the external call. The invalid path is
 //! identified and bound, without assuming any behavior for its handler.
-use super::{bad, pointer, record_layout, target, Body, Constant, Empty, Record, Result};
+use super::{bad, pointer, record_layout, target, unsigned, Body, Constant, Empty, Record, Result};
 use crate::{
     linked::mapped_function,
     rust_m2::linkage::{inspect_elf64_envelope, parse_linked_with_owners},
@@ -23,6 +23,7 @@ pub const PREMISE: &str = "The selected Debug symbol receives a live non-null re
 #[serde(untagged)]
 pub enum Method {
     Boolean(Constant),
+    Unsigned(unsigned::Literal),
     Pointer(pointer::Method),
     Empty(Empty),
 }
@@ -30,6 +31,11 @@ pub enum Method {
 impl Method {
     fn definition(&self) -> Result<(&str, &str, bool)> {
         match self {
+            Self::Unsigned(unsigned::Literal {
+                symbol,
+                entry: unsigned::Entry::Method(name),
+                ..
+            }) => Ok((symbol, name, true)),
             Self::Boolean(f) => Ok((&f.symbol, &f.receiver, true)),
             Self::Pointer(f) if f.inline || matches!(f.value, pointer::Returned::Literal(_)) => {
                 Ok((&f.symbol, &f.receiver, f.inline))
@@ -61,8 +67,14 @@ impl Method {
 
     fn llvm(&self, layout: &str, record: &Record, ir: &str) -> Result<Option<(String, usize)>> {
         let (symbol, _, inline) = self.definition()?;
+        let integer;
         let (result, mut ret) = match self {
             Self::Boolean(f) => ("noundef zeroext i1", format!("i1 {}", f.value)),
+            Self::Unsigned(f) => {
+                let (ext, width) = f.abi()?;
+                integer = format!("noundef {ext}{width}");
+                (integer.as_str(), format!("{width} {}", f.value))
+            }
             Self::Pointer(_) => ("noundef ptr", "ptr null".into()),
             Self::Empty(_) => ("void", "void".into()),
         };
@@ -173,6 +185,7 @@ cont:                                             ; preds = %handler.type_mismat
         bytes.push(0xe8);
         bytes.extend([0; 4]);
         match self {
+            Self::Unsigned(f) => bytes.extend(f.return_bytes()?),
             Self::Boolean(c) => {
                 bytes.extend(if c.value { [0xb0, 1] } else { [0x31, 0xc0] });
                 bytes.extend([0x24, 1]);

@@ -43,7 +43,7 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
         return false;
     };
     let guard = t.antt_decls.first().map(|decl| decl.name.as_str());
-    let constant = matches!(member, Member::Getter(Read::Constant { is_bool: true, .. }));
+    let constant = matches!(member, Member::Getter(Read::Constant { .. }));
     if (!constant && (t.clauses.len() != 4 || !precondition(t, guard)))
         || !singleton(t.ensures(), &eq.clause)
     {
@@ -57,9 +57,15 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
         return false;
     }
     match member {
-        Member::Getter(_) if constant => {
+        Member::Getter(Read::Constant { is_bool, .. }) => {
             let guards: Vec<_> = t.antt_decls.iter().map(|d| d.name.as_str()).collect();
-            super::bool_constant_contract(t, &eq.clause, &guards)
+            if *is_bool {
+                super::bool_constant_contract(t, &eq.clause, &guards)
+            } else {
+                params.is_empty()
+                    && scalar(result)
+                    && super::getter_requirements(t, &eq.clause, &guards, suffix)
+            }
         }
         Member::Getter(read) => {
             guard.is_some()
@@ -69,7 +75,6 @@ pub(super) fn complete(t: &TargetBlock, member: &Member, eq: &Equation) -> bool 
                     Read::Field(name) => ident(name) && value_type(result),
                     Read::RefField(name) => ident(name) && lvalue_ref_type(result),
                     Read::CopyField(name) => ident(name) && copyable_value_type(result),
-                    Read::Constant { .. } => scalar(result),
                     _ => false,
                 }
         }
