@@ -23,6 +23,7 @@ fn literal(n: &Value) -> Option<u8> {
 struct Context<'a> {
     receiver: &'a str,
     field_id: &'a str,
+    field_type: &'a str,
     constants: BTreeMap<&'a str, u8>,
 }
 
@@ -50,11 +51,12 @@ impl Context<'_> {
                 match (n["castKind"].as_str()?, ty(n)?) {
                     ("IntegralCast", "int") => lower(v),
                     ("IntegralToBoolean", "bool") => Expr::binary(Ne, lower(v)?, Expr::Value(0)),
-                    ("LValueToRValue", "unsigned char")
-                        if v["kind"] == "MemberExpr"
+                    ("LValueToRValue", t)
+                        if t == self.field_type
+                            && v["kind"] == "MemberExpr"
                             && v["referencedMemberDecl"] == self.field_id
                             && v["isArrow"] == true
-                            && ty(v)?.trim_start_matches("const ") == "unsigned char"
+                            && ty(v)?.trim_start_matches("const ") == self.field_type
                             && one(v)?["kind"] == "CXXThisExpr"
                             && ty(one(v)?)?
                                 .trim_start_matches("const ")
@@ -90,6 +92,62 @@ impl Context<'_> {
     }
 }
 
+fn collect_enums<'a>(
+    nodes: &'a [Value],
+    prefixes: &[String],
+    constants: &mut BTreeMap<&'a str, u8>,
+    octet_enums: &mut BTreeMap<String, Option<()>>,
+) {
+    for d in nodes.iter().filter(|d| d["kind"] == "EnumDecl") {
+        let fixed_ty = d["fixedUnderlyingType"]["desugaredQualType"]
+            .as_str()
+            .or_else(|| d["fixedUnderlyingType"]["qualType"].as_str());
+        if fixed_ty == Some("unsigned char") {
+            if let Some(name) = d["name"].as_str().filter(|s| !s.is_empty()) {
+                for key in std::iter::once(name.to_owned())
+                    .chain(prefixes.iter().map(|p| format!("{p}::{name}")))
+                {
+                    octet_enums
+                        .entry(key)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(()));
+                }
+            }
+        }
+        let mut next: Option<u8> = Some(0);
+        for enumerator in children(d)
+            .iter()
+            .filter(|e| e["kind"] == "EnumConstantDecl")
+        {
+            let inits: Vec<_> = children(enumerator)
+                .iter()
+                .filter(|c| c["kind"] != "FullComment")
+                .collect();
+            let value = match inits.as_slice() {
+                [] => next,
+                [init] => {
+                    let init = if init["castKind"] == "IntegralCast" {
+                        one(init)
+                    } else {
+                        Some(*init)
+                    };
+                    init.filter(|n| n["kind"] == "ConstantExpr")
+                        .and_then(literal)
+                }
+                _ => None,
+            };
+            if let Some(v) = value {
+                if let Some(id) = enumerator["id"].as_str() {
+                    constants.insert(id, v);
+                }
+                next = v.checked_add(1);
+            } else {
+                next = None;
+            }
+        }
+    }
+}
+
 fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<Expr> {
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
     let (namespace, record) = receiver.rsplit_once("::")?;
@@ -100,26 +158,9 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
         return None;
     }
     let mut constants = BTreeMap::new();
-    for d in children(n).iter().filter(|d| d["kind"] == "EnumDecl") {
-        for enumerator in children(d)
-            .iter()
-            .filter(|e| e["kind"] == "EnumConstantDecl")
-        {
-            let Some(init) = one(enumerator) else {
-                continue;
-            };
-            let init = if init["castKind"] == "IntegralCast" {
-                one(init)?
-            } else {
-                init
-            };
-            if init["kind"] == "ConstantExpr" {
-                if let Some(value) = literal(init) {
-                    constants.insert(enumerator["id"].as_str()?, value);
-                }
-            }
-        }
-    }
+    let mut octet_enums = BTreeMap::new();
+    let ns_prefixes = [namespace.to_owned()];
+    collect_enums(children(n), &ns_prefixes, &mut constants, &mut octet_enums);
     let mut records = children(n).iter().filter(|d| {
         d["kind"] == "CXXRecordDecl" && d["name"] == record && d["completeDefinition"] == true
     });
@@ -127,11 +168,23 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
     if records.next().is_some() || r["tagUsed"] == "union" {
         return None;
     }
+    let rec_prefixes = [record.to_owned(), receiver.to_owned()];
+    collect_enums(children(r), &rec_prefixes, &mut constants, &mut octet_enums);
     let mut fields = children(r)
         .iter()
         .filter(|f| f["kind"] == "FieldDecl" && f["name"] == rule.field);
     let field = fields.next()?;
-    if fields.next().is_some() || ty(field) != Some("unsigned char") {
+    if fields.next().is_some() {
+        return None;
+    }
+    let field_ty = ty(field)?;
+    let unqualified_field_ty = field_ty.trim_start_matches("const ");
+    let valid_field_ty = field_ty == "unsigned char"
+        || (!field_ty.contains("volatile")
+            && octet_enums
+                .get(unqualified_field_ty)
+                .is_some_and(Option::is_some));
+    if !valid_field_ty {
         return None;
     }
     let bits = if field["isBitfield"] == true {
@@ -149,6 +202,7 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
     let ctx = Context {
         receiver,
         field_id: field["id"].as_str()?,
+        field_type: unqualified_field_ty,
         constants,
     };
     let loc = &t.bind.owner;
@@ -181,7 +235,13 @@ fn namespace(n: &Value, header: &Path, t: &TargetBlock, rule: &Rule) -> Option<E
             }
         }
     }
-    let body = one(m)?;
+    let body_nodes: Vec<_> = children(m)
+        .iter()
+        .filter(|c| c["kind"] != "FullComment")
+        .collect();
+    let [body] = body_nodes.as_slice() else {
+        return None;
+    };
     let ret = one(body)?;
     if body["kind"] != "CompoundStmt" || ret["kind"] != "ReturnStmt" || ty(one(ret)?)? != "bool" {
         return None;
@@ -205,4 +265,133 @@ pub(super) fn lower(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decision::check;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_uint8_enum_decisions_lower_and_reject_wider_or_overflowing_enums() {
+        let sidecar = r#"
+//@ target seastar::ws::parser::is_closed() const noexcept
+//@ bind {"canonical_signature": "bool () const noexcept", "id": "clang:parser_closed", "owner": {"column": 10, "file": "include/parser.hh", "line": 20, "offset": 400}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == (self._cstate == 1)
+//@ throws false
+//@ modifies nothing
+bool c1(const void* self) noexcept;
+"#;
+        let parsed = contracts_sidecar::parse_sidecar_str(
+            "include/parser.hh.contracts.hpp",
+            sidecar,
+            Some("include/parser.hh"),
+        )
+        .unwrap();
+        let target = &parsed.target_blocks[0];
+        let rule = Rule {
+            authority: "Parser connection state machine".into(),
+            target_id: "clang:parser_closed".into(),
+            field: "_cstate".into(),
+            bits: 8,
+            accepted: vec![1],
+        };
+        let header = Path::new("/repo/include/parser.hh");
+        let make_ast = |underlying: &str, valid_val: Option<u64>, field_ty: &str| {
+            let valid_inner = match valid_val {
+                Some(v) => json!([{"kind": "ConstantExpr", "value": v.to_string()}]),
+                None => json!([]),
+            };
+            let lhs = json!({
+                "kind": "ImplicitCastExpr",
+                "castKind": "LValueToRValue",
+                "type": {"qualType": field_ty},
+                "inner": [{
+                    "kind": "MemberExpr",
+                    "name": "_cstate",
+                    "isArrow": true,
+                    "referencedMemberDecl": "f_cstate",
+                    "type": {"qualType": format!("const {field_ty}")},
+                    "inner": [{
+                        "kind": "CXXThisExpr",
+                        "type": {"qualType": "const seastar::ws::parser *"}
+                    }]
+                }]
+            });
+            let method = json!({
+                "kind": "CXXMethodDecl",
+                "name": "is_closed",
+                "loc": {"line": 20, "col": 10, "offset": 400},
+                "type": {"qualType": "bool () const noexcept"},
+                "inner": [{
+                    "kind": "CompoundStmt",
+                    "inner": [{
+                        "kind": "ReturnStmt",
+                        "inner": [{
+                            "kind": "BinaryOperator",
+                            "type": {"qualType": "bool"},
+                            "opcode": "==",
+                            "inner": [
+                                lhs,
+                                {
+                                    "kind": "DeclRefExpr",
+                                    "referencedDecl": {"id": "e_closed", "kind": "EnumConstantDecl"}
+                                }
+                            ]
+                        }]
+                    }]
+                }]
+            });
+            json!({
+                "kind": "NamespaceDecl",
+                "name": "ws",
+                "loc": {"file": "/repo/include/parser.hh", "line": 1, "col": 1, "offset": 1},
+                "inner": [{
+                    "kind": "CXXRecordDecl",
+                    "name": "parser",
+                    "completeDefinition": true,
+                    "inner": [
+                        {
+                            "kind": "EnumDecl",
+                            "name": "state",
+                            "fixedUnderlyingType": {"desugaredQualType": underlying, "qualType": "uint8_t"},
+                            "inner": [
+                                {"kind": "EnumConstantDecl", "id": "e_valid", "name": "valid", "inner": valid_inner},
+                                {"kind": "EnumConstantDecl", "id": "e_closed", "name": "closed"}
+                            ]
+                        },
+                        {
+                            "kind": "FieldDecl",
+                            "id": "f_cstate",
+                            "name": "_cstate",
+                            "type": {"qualType": field_ty}
+                        },
+                        method
+                    ]
+                }]
+            })
+        };
+
+        // Valid uint8_t scoped enum with implicit 0, 1 enumerators passes all 256 cases.
+        let ast = serde_json::to_string(&make_ast("unsigned char", None, "state")).unwrap();
+        let checked = check(rule.clone(), target, header, &ast).unwrap();
+        assert_eq!(checked.cases, 256);
+        assert!(checked.counterexamples.is_empty());
+
+        // Wider underlying type (unsigned short) is rejected.
+        let wider = serde_json::to_string(&make_ast("unsigned short", None, "state")).unwrap();
+        assert!(check(rule.clone(), target, header, &wider).is_err());
+
+        // Enumerator value overflowing u8 (valid = 255 -> closed = 256) is rejected.
+        let overflow = serde_json::to_string(&make_ast("unsigned char", Some(255), "state")).unwrap();
+        assert!(check(rule.clone(), target, header, &overflow).is_err());
+
+        // Unrelated namespace enum with matching short name is rejected.
+        let foreign = serde_json::to_string(&make_ast("unsigned char", None, "other::state")).unwrap();
+        assert!(check(rule, target, header, &foreign).is_err());
+    }
 }
