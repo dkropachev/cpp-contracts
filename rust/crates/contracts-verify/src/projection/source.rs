@@ -634,6 +634,7 @@ pub(super) fn empty(
 
 pub(super) fn constant(
     expected: bool,
+    guard: Option<&str>,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
@@ -649,7 +650,7 @@ pub(super) fn constant(
         || ty(definition)? != signature
         || definition["storageClass"] == "static"
         || definition["isImplicit"] == true
-        || !crate::members::getter_contract(t, &format!("result == {expected}"), None)
+        || !crate::members::getter_contract(t, &format!("result == {expected}"), guard)
     {
         return None;
     }
@@ -665,6 +666,146 @@ pub(super) fn constant(
         symbol,
         receiver: receiver.to_owned(),
         value: expected,
+    })
+}
+
+// Clang's JSON can omit qualification of both the result and the field.
+// Check their resolved type in the exact preprocessed translation unit.
+// Only simple identifiers may enter the generated, unevaluated assertions.
+pub(super) fn stored(
+    spec: &super::Method,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+    layout: &str,
+    checks: &mut String,
+) -> Option<contracts_exec::scalar_projection::Field> {
+    use contracts_exec::scalar_projection::{word_layout, Field};
+    let result = spec.value_type.as_deref()?;
+    let pointer = result.ends_with(" *");
+    let name = result.strip_suffix(" *").unwrap_or(result);
+    let (receiver, method) = t.qualified_name.rsplit_once("::")?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.as_bytes()[0].is_ascii_digit()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !name.split("::").all(valid)
+        || !receiver.split("::").all(valid)
+        || !valid(method)
+        || !valid(&spec.field)
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || !t.bind.qualifiers.is_const
+    {
+        return None;
+    }
+    let separator = if pointer { "" } else { " " };
+    let suffix = t
+        .bind
+        .canonical_signature
+        .strip_prefix(result)?
+        .strip_prefix(separator)?
+        .strip_prefix("()")?;
+    if !crate::members::pure_getter(
+        t,
+        &format!("result == self.{}", spec.field),
+        spec.guard.as_deref(),
+        suffix,
+    ) {
+        return None;
+    }
+    let Definition {
+        record,
+        definition,
+        decl,
+        inline,
+    } = resolve(t, path, roots)?;
+    let symbol = method_symbol(t, definition)?;
+    let field = unique(
+        children(record)
+            .iter()
+            .filter(|n| n["kind"] == "FieldDecl" && n["name"] == spec.field),
+    )?;
+    let spelled = field["type"]["qualType"].as_str()?;
+    let short = result.rsplit("::").next()?;
+    if inline
+        || decl["mangledName"] != symbol
+        || decl["type"] != definition["type"]
+        || decl["virtual"] == true
+        || decl["storageClass"] == "static"
+        || decl["isImplicit"] == true
+        || definition["isImplicit"] == true
+        || field["isBitfield"] == true
+        || field["mutable"] == true
+        || (spelled != result && spelled != short)
+        || definition["type"]["qualType"] != format!("{spelled}{separator}(){suffix}")
+    {
+        return None;
+    }
+    let stmt = only(read_body(definition)?, "ReturnStmt")?;
+    let (member, spelling, bits, member_ty) = if pointer {
+        let read = only(stmt, "ImplicitCastExpr")?;
+        if read["castKind"] != "LValueToRValue" || read["type"]["qualType"] != spelled {
+            return None;
+        }
+        (
+            only(read, "MemberExpr")?,
+            spelled.to_owned(),
+            64,
+            format!("{spelled}const"),
+        )
+    } else {
+        let copy = only(stmt, "CXXConstructExpr")?;
+        if copy["type"]["qualType"] != spelled
+            || copy["constructionKind"] != "complete"
+            || copy["ctorType"]["qualType"] != format!("void (const {spelled} &) noexcept")
+        {
+            return None;
+        }
+        let (spelling, bits) = word_layout(layout, result).ok()?;
+        (
+            only(copy, "MemberExpr")?,
+            spelling,
+            bits,
+            format!("const {spelled}"),
+        )
+    };
+    let this = only(member, "CXXThisExpr")?;
+    if member["referencedMemberDecl"] != field["id"]
+        || field["id"].as_str()?.is_empty()
+        || member["name"] != spec.field
+        || member["isArrow"] != true
+        || member["type"]["qualType"] != member_ty
+        || ty(this)? != format!("const {receiver} *")
+    {
+        return None;
+    }
+    checks.push_str(&format!(
+        "\nstatic_assert(__is_same(decltype(((const ::{receiver}*)nullptr)->{method}()), ::{result}));\n"
+    ));
+    if !pointer {
+        checks.push_str(&format!(
+            "static_assert(__is_trivially_constructible(::{name}, const ::{name} &));\n\
+             static_assert(__is_trivially_destructible(::{name}));\n\
+             static_assert(__is_trivially_copyable(::{name}));\n\
+             static_assert(__is_standard_layout(::{name}));\n\
+             static_assert(__has_unique_object_representations(::{name}));\n\
+             static_assert(sizeof(::{name}) == {});\n",
+            bits / 8
+        ));
+    }
+    Some(Field {
+        symbol,
+        receiver: receiver.to_owned(),
+        name: spec.field.clone(),
+        spelling,
+        value_type: Some(result.to_owned()),
+        boolean: false,
+        bits,
+        signed: false,
+        inline,
+        local_file: None,
+        write: false,
     })
 }
 
@@ -782,6 +923,7 @@ pub(super) fn scalar(
         local_file,
         name: spec.field.clone(),
         spelling: spelling.into(),
+        value_type: None,
         boolean,
         bits,
         signed,

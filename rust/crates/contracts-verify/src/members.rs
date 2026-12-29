@@ -1217,7 +1217,7 @@ pub(crate) fn reference_contract(t: &TargetBlock, field: &str, suffix: &str) -> 
     ident(field) && pure_getter(t, &format!("result == self.{field}"), None, suffix)
 }
 
-fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
+pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
     let precondition = direct::precondition(t, guard);
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
