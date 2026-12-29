@@ -129,6 +129,14 @@ pub enum Commands {
         define: Vec<String>,
     },
 
+    /// Verify detachment, one-shot dispatch, reentry and the immediate caller's loop.
+    Callbacks {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        define: Vec<String>,
+    },
+
     /// Check a finite protocol model and emit JSON (no source proof)
     Protocol {
         model: PathBuf,

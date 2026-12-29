@@ -14,6 +14,7 @@ pub mod align;
 pub mod cli;
 pub mod coverage;
 mod deleted;
+mod callbacks;
 mod decisions;
 pub mod error;
 pub mod gate;

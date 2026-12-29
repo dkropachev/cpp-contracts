@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scoped {
     pub entries: Vec<Evidence>,
+    pub callback_reports: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
     pub deleted_declaration_reports: BTreeMap<String, Value>,
@@ -59,6 +60,7 @@ impl Scoped {
         for &profile in SEASTAR_DECLARED_PROFILES {
             let batch = crate::probes::Batch::new(profile, builds)
                 .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
+            crate::callbacks::replay(root, profile, self.callback_reports.get(profile))?;
             crate::probes::replay(
                 root,
                 &batch,
@@ -122,7 +124,21 @@ impl Scoped {
                 decision_reports.insert(profile.to_string(), report);
             }
         }
+        let mut callback_reports = BTreeMap::new();
+        if root
+            .join("contracts/callbacks.json")
+            .try_exists()
+            .map_err(|e| SeastarError::FullVerify(e.to_string()))?
+        {
+            for &profile in SEASTAR_DECLARED_PROFILES {
+                callback_reports.insert(
+                    profile.into(),
+                    crate::callbacks::register(root, sidecars, profile, &mut entries)?,
+                );
+            }
+        }
         Ok(Self {
+            callback_reports,
             entries,
             gate_method_reports,
             deleted_overload_checks,
