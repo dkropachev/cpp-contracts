@@ -6,6 +6,10 @@
 //! `noexcept` EST `{1, 4, 9}` vs `{5, 6, 7, 8}`), source locations (`owner`),
 //! macro owners, class/record layouts, and diagnostics in parallel via `rayon`.
 
+mod constraints;
+use constraints::CXToken;
+pub use constraints::Constraint;
+
 use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file, strict_contained_path};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -176,7 +180,7 @@ pub struct ContextEntry {
     pub name: String,
     pub usr: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constraints: Vec<String>,
+    pub constraints: Vec<Constraint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymous_anchor: Option<SourceLoc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,7 +242,7 @@ pub struct ExtractedFunction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_template_usr: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constraints: Vec<String>,
+    pub constraints: Vec<Constraint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<String>,
 }
@@ -359,6 +363,12 @@ struct ClangVtable {
         *mut CXTranslationUnit,
     ) -> c_int,
     clang_disposeTranslationUnit: unsafe extern "C" fn(CXTranslationUnit),
+    clang_Cursor_getTranslationUnit: unsafe extern "C" fn(CXCursor) -> CXTranslationUnit,
+    clang_tokenize: unsafe extern "C" fn(CXTranslationUnit, CXSourceRange, *mut *mut CXToken, *mut c_uint),
+    clang_disposeTokens: unsafe extern "C" fn(CXTranslationUnit, *mut CXToken, c_uint),
+    clang_getTokenSpelling: unsafe extern "C" fn(CXTranslationUnit, CXToken) -> CXString,
+    clang_getTokenLocation: unsafe extern "C" fn(CXTranslationUnit, CXToken) -> CXSourceLocation,
+    clang_annotateTokens: unsafe extern "C" fn(CXTranslationUnit, *mut CXToken, c_uint, *mut CXCursor),
     clang_getTranslationUnitCursor: unsafe extern "C" fn(CXTranslationUnit) -> CXCursor,
     clang_visitChildren: unsafe extern "C" fn(CXCursor, CXCursorVisitor, *mut c_void) -> c_uint,
     clang_getCursorKindSpelling: unsafe extern "C" fn(c_uint) -> CXString,
@@ -550,6 +560,12 @@ impl LibClang {
                 clang_disposeIndex: load_sym(handle, "clang_disposeIndex")?,
                 clang_parseTranslationUnit2: load_sym(handle, "clang_parseTranslationUnit2")?,
                 clang_disposeTranslationUnit: load_sym(handle, "clang_disposeTranslationUnit")?,
+                clang_Cursor_getTranslationUnit: load_sym(handle, "clang_Cursor_getTranslationUnit")?,
+                clang_tokenize: load_sym(handle, "clang_tokenize")?,
+                clang_disposeTokens: load_sym(handle, "clang_disposeTokens")?,
+                clang_getTokenSpelling: load_sym(handle, "clang_getTokenSpelling")?,
+                clang_getTokenLocation: load_sym(handle, "clang_getTokenLocation")?,
+                clang_annotateTokens: load_sym(handle, "clang_annotateTokens")?,
                 clang_getTranslationUnitCursor: load_sym(handle, "clang_getTranslationUnitCursor")?,
                 clang_visitChildren: load_sym(handle, "clang_visitChildren")?,
                 clang_getCursorKindSpelling: load_sym(handle, "clang_getCursorKindSpelling")?,
@@ -1263,7 +1279,7 @@ impl LibClang {
             .collect())
     }
 
-    fn semantic_contexts(&self, cursor: CXCursor, scope: &ScopeFilter) -> Vec<ContextEntry> {
+    fn semantic_contexts(&self, cursor: CXCursor, scope: &ScopeFilter) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
         while parent.kind != 0 {
@@ -1279,7 +1295,7 @@ impl LibClang {
             let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope);
             let constraints = if is_template_kind(&kind) {
                 let canon_parent = unsafe { (self.vt.clang_getCanonicalCursor)(parent) };
-                self.extract_constraint_tokens(canon_parent)
+                self.extract_constraint_tokens(canon_parent)?
             } else {
                 Vec::new()
             };
@@ -1311,10 +1327,10 @@ impl LibClang {
             parent = next;
         }
         contexts.reverse();
-        contexts
+        Ok(contexts)
     }
 
-    fn extract_constraint_tokens(&self, cursor: CXCursor) -> Vec<String> {
+    fn extract_constraint_tokens(&self, cursor: CXCursor) -> Result<Vec<Constraint>, CppFrontendError> {
         let printed = self.cursor_pretty_printed(cursor);
         let mut param_map: BTreeMap<String, String> = BTreeMap::new();
         let mut idx = 0usize;
@@ -1398,42 +1414,13 @@ impl LibClang {
                         }
                     })
                     .collect();
-                out.push(normalized.join(" "));
+                out.push(Constraint::RequiresClause { tokens: normalized });
                 continue;
             }
             i += 1;
         }
-        for child in self.cursor_children(cursor) {
-            let ck = self.cursor_kind_spelling(child);
-            if matches!(
-                ck.as_str(),
-                "TemplateTypeParameter"
-                    | "NonTypeTemplateParameter"
-                    | "TemplateTemplateParameter"
-                    | "ParmDecl"
-            ) {
-                let mut concepts = Vec::new();
-                let mut stack = self.cursor_children(child);
-                while let Some(node) = stack.pop() {
-                    let referenced = unsafe { (self.vt.clang_getCursorReferenced)(node) };
-                    if referenced.kind != 0
-                        && self.cursor_kind_spelling(referenced) == "ConceptDecl"
-                    {
-                        let canon_c = unsafe { (self.vt.clang_getCanonicalCursor)(referenced) };
-                        let usr = self.cursor_usr(canon_c);
-                        if !usr.is_empty() && !concepts.contains(&usr) {
-                            concepts.push(usr);
-                        }
-                    }
-                    stack.extend(self.cursor_children(node));
-                }
-                if !concepts.is_empty() {
-                    concepts.sort();
-                    out.push(format!("concept:{}", concepts.join(",")));
-                }
-            }
-        }
-        out
+        out.extend(self.type_constraints(cursor)?);
+        Ok(out)
     }
 
     fn extract_body_references(&self, cursor: CXCursor) -> Vec<String> {
@@ -1663,7 +1650,7 @@ impl LibClang {
             .location_info(loc, true, scope)
             .unwrap_or_else(|| owner.clone());
 
-        let contexts = self.semantic_contexts(canonical, scope);
+        let contexts = self.semantic_contexts(canonical, scope)?;
         let template_context: Vec<ContextEntry> = contexts
             .iter()
             .filter(|c| is_template_kind(&c.kind))
@@ -1774,7 +1761,7 @@ impl LibClang {
             raw_kind.to_string()
         };
 
-        let constraints = self.extract_constraint_tokens(canonical);
+        let constraints = self.extract_constraint_tokens(canonical)?;
         // Empty constraint lists still identify enclosing template levels.
         let template_constraints: Vec<_> = template_context
             .iter()
@@ -1903,7 +1890,7 @@ impl LibClang {
             return Ok(None);
         };
 
-        let contexts = self.semantic_contexts(cursor, scope);
+        let contexts = self.semantic_contexts(cursor, scope)?;
         let name = self.cursor_spelling(cursor);
         let mut qparts: Vec<String> = contexts
             .iter()
