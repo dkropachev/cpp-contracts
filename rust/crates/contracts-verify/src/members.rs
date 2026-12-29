@@ -1,5 +1,6 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
+mod direct;
 use contracts_frontend_cpp::members::{
     copyable_value_type, enum_like_type, lvalue_ref_type, scalar, unsigned_scalar, value_type,
     Initial, Member, Predicate, Read,
@@ -1217,18 +1218,7 @@ pub(crate) fn reference_contract(t: &TargetBlock, field: &str, suffix: &str) -> 
 }
 
 fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
-    let precondition = match (guard, t.antt_decls.as_slice()) {
-        (None, []) => singleton(t.requires(), "true"),
-        (Some(name), [decl]) => {
-            ident(name)
-                && !matches!(name, "true" | "false" | "self" | "result" | "exception")
-                && decl.name == name
-                && decl.params == ["self"]
-                && decl.return_type == "bool"
-                && singleton(t.requires(), &format!("{name}(self)"))
-        }
-        _ => false,
-    };
+    let precondition = direct::precondition(t, guard);
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
     let signature_matches = matches!(
@@ -1252,17 +1242,19 @@ fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -
         && singleton(t.modifies(), "nothing")
 }
 
-/// Pure, non-template, 4-clause side-effect-free definitions whose entire
-/// sidecar contract is discharged by the verified `Lifetime.antt` equation.
+/// Check the entire sidecar against the selected Lifetime equation.
+/// Caller preconditions remain obligations at each call site.
 pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
     if t.bind.ownership.as_deref() != Some("definition")
         || !t.bind.template_context.is_empty()
         || !t.bind.template_parameters.is_empty()
-        || !t.antt_decls.is_empty()
         || t.bind.qualifiers.ref_qualifier != "none"
         || !singleton(t.throws(), "false")
     {
         return false;
+    }
+    if matches!(member, Member::Setter { .. }) || !t.antt_decls.is_empty() {
+        return direct::complete(t, member, eq);
     }
     if let Member::ConditionalSet {
         zero_field,

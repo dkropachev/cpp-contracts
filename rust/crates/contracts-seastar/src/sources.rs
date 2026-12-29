@@ -358,6 +358,7 @@ pub(crate) fn verify(
                 "member": member,
                 "pure_projection": pure_proj,
                 "pure_source_contract": full_source,
+                "caller_precondition": crate::members::caller_precondition(t, full_source),
                 "equation": eq,
                 "theorem": theorem,
             }));
@@ -481,10 +482,14 @@ pub(crate) fn verify(
         {
             return Err(fail("source TU file or sidecar changed during verification"));
         }
+        let mut premises = mem_premises.clone();
+        if let Some(condition) = crate::members::caller_precondition(t, full_source) {
+            premises.insert(format!("The caller must establish {condition} at entry."));
+        }
         let fact = Fact {
             receipt_sha256: receipt_sha256.clone(),
             claims: BTreeSet::from([theorem]),
-            premises: mem_premises.clone(),
+            premises,
         };
         let mut facts = BTreeMap::from([(Kind::MemberEquation, fact.clone())]);
         if full_source {
