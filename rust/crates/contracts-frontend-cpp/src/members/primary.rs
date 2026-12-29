@@ -249,7 +249,7 @@ pub(super) struct PointerCandidate {
     spelling: String,
     signature: String,
     context_usr: String,
-    file: String,
+    pub(super) file: String,
     line: usize,
     column: u64,
     offset: u64,

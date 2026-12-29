@@ -693,6 +693,19 @@ impl LibClang {
         profile: &ProfileSpec,
         scope: &ScopeFilter,
     ) -> Result<TuExtractionResult, CppFrontendError> {
+        self.extract_with_selected_headers(entry, profile, scope, &BTreeSet::new())
+    }
+
+    /// Clang propagates system status to a project header included from a
+    /// system header. A second lookup can request the exact file that owns
+    /// an already selected declaration. Normal inventory scope is unchanged.
+    pub(crate) fn extract_with_selected_headers(
+        &self,
+        entry: &CompileCommandEntry,
+        profile: &ProfileSpec,
+        scope: &ScopeFilter,
+        selected: &BTreeSet<&str>,
+    ) -> Result<TuExtractionResult, CppFrontendError> {
         let rel_display = entry
             .rel_path
             .clone()
@@ -856,6 +869,7 @@ impl LibClang {
             self.walk_cursor(
                 child,
                 scope,
+                selected,
                 &entry.context_id,
                 &macros_by_file,
                 &dep_hashes,
@@ -1512,6 +1526,7 @@ impl LibClang {
         &self,
         cursor: CXCursor,
         scope: &ScopeFilter,
+        selected: &BTreeSet<&str>,
         context_id: &str,
         macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
         dep_hashes: &BTreeMap<String, String>,
@@ -1525,16 +1540,18 @@ impl LibClang {
         is_lambda: bool,
     ) -> Result<(), CppFrontendError> {
         let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
-        if unsafe { (self.vt.clang_Location_isInSystemHeader)(loc) } != 0 {
+        let system = unsafe { (self.vt.clang_Location_isInSystemHeader)(loc) } != 0;
+        if system && selected.is_empty() {
             return Ok(());
         }
-
+        let owner = self.location_info(loc, false, scope);
+        let in_scope = owner.as_ref().is_some_and(|l| scope.is_rel_in_scope(&l.file));
+        if system && !owner.as_ref().is_some_and(|l| {
+            in_scope && selected.contains(l.file.as_str()) && dep_hashes.contains_key(&l.file)
+        }) {
+            return Ok(());
+        }
         let kind = self.cursor_kind_spelling(cursor);
-        let in_scope = self
-            .location_info(loc, false, scope)
-            .map(|l| scope.is_rel_in_scope(&l.file))
-            .unwrap_or(false);
-
         if is_function_kind(&kind) {
             if visited_functions.insert(cursor) && in_scope {
                 if let Some((func, canon_cursor)) = self.extract_function(
@@ -1575,6 +1592,7 @@ impl LibClang {
                     self.walk_cursor(
                         child,
                         scope,
+                        selected,
                         context_id,
                         macros_by_file,
                         dep_hashes,
@@ -1602,6 +1620,7 @@ impl LibClang {
             self.walk_cursor(
                 child,
                 scope,
+                selected,
                 context_id,
                 macros_by_file,
                 dep_hashes,

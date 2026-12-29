@@ -184,3 +184,110 @@ fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
     std::fs::write(file, unit.replace("flag = bool", "flag = int")).unwrap();
     assert!(resolve(&block, &deps).is_err());
 }
+
+#[test]
+fn canonical_member_lookup_respects_owner_scope_under_system_includes() {
+    use contracts_frontend_cpp::{
+        libclang::LibClang, CompileCommandEntry, ProfileSpec, ScopeFilter,
+    };
+    use std::collections::BTreeMap;
+
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let lib = LibClang::load(None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("iface.hh");
+    let system = tempfile::tempdir().unwrap();
+    let wrapper = system.path().join("wrapper.hh");
+    let probe = root.join("probe.cc");
+    std::fs::write(
+        &file,
+        r#"namespace demo {
+        using flag = bool;
+        struct base { virtual bool ready() const = 0; };
+        struct iface : base {
+            virtual flag ready() const override = 0;
+        };
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(&wrapper, "#include <iface.hh>\n").unwrap();
+    std::fs::write(&probe, "#include <iface.hh>\n").unwrap();
+    let entry = CompileCommandEntry {
+        directory: root.to_owned(),
+        file: probe.clone(),
+        rel_path: None,
+        cleaned_args: vec![
+            "-I".into(),
+            root.display().to_string(),
+            "-isystem".into(),
+            system.path().display().to_string(),
+        ],
+        is_header_probe: false,
+        exclusion_reason: None,
+        context_id: "test".into(),
+    };
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let profile = ProfileSpec::new("test", "c++23", "", vec![]);
+    let inventory = lib
+        .extract_translation_unit(&entry, &profile, &scope)
+        .unwrap();
+    let f = inventory
+        .functions
+        .iter()
+        .find(|f| f.qualified_name == "demo::iface::ready")
+        .unwrap();
+    let mut block = target();
+    block.bind.id = f.id.clone();
+    block.bind.owner.column = Some(u64::from(f.owner.column));
+    block.bind.owner.offset = Some(u64::from(f.owner.offset));
+    block.bind.owner.line = f.owner.line as usize;
+
+    std::fs::write(&probe, "#include <wrapper.hh>\n").unwrap();
+    let inherited = lib
+        .extract_translation_unit(&entry, &profile, &scope)
+        .unwrap();
+    assert_eq!(inherited.status, "parsed");
+    assert!(inherited.functions.is_empty());
+    let ast = std::process::Command::new(compiler)
+        .args(&entry.cleaned_args)
+        .args([
+            "-std=c++23",
+            "-fsyntax-only",
+            "-Xclang",
+            "-ast-dump=json",
+            "-Xclang",
+            "-ast-dump-filter=demo::iface",
+        ])
+        .arg(&probe)
+        .output()
+        .unwrap();
+    assert!(ast.status.success());
+    let mut deps = BTreeMap::from([
+        (
+            "iface.hh".to_string(),
+            contracts_schema::sha256_file(&file).unwrap(),
+        ),
+        (
+            wrapper.display().to_string(),
+            contracts_schema::sha256_file(&wrapper).unwrap(),
+        ),
+    ]);
+    let check = |scope: &ScopeFilter, deps: &BTreeMap<String, String>| {
+        let mut batch =
+            extract_with_primary_methods(root, ast.stdout.as_slice(), &[&block]).unwrap();
+        assert!(batch.needs_canonical_types());
+        batch.resolve_canonical_types(&lib, &entry, &profile, scope, deps)?;
+        Ok::<_, contracts_frontend_cpp::CppFrontendError>(
+            batch.dispatch.contains_key(&block.bind.id),
+        )
+    };
+    assert!(check(&scope, &deps).unwrap());
+    let excluded = ScopeFilter::new(root, vec![".".into()], vec!["iface.hh".into()]).unwrap();
+    assert!(!check(&excluded, &deps).unwrap());
+    deps.remove(&wrapper.display().to_string());
+    assert!(check(&scope, &deps).is_err());
+}

@@ -55,9 +55,12 @@ impl Candidate {
             || !node["explicitlyDefaulted"].is_null()
             || node["storageClass"] == "static"
             || node["type"]["qualType"].as_str()?.is_empty()
-            || children(node)
-                .iter()
-                .any(|item| !matches!(item["kind"].as_str(), Some("ParmVarDecl" | "FullComment")))
+            || children(node).iter().any(|item| {
+                !matches!(
+                    item["kind"].as_str(),
+                    Some("ParmVarDecl" | "FullComment" | "OverrideAttr")
+                )
+            })
         {
             return None;
         }
@@ -168,7 +171,13 @@ impl super::MemberBatch {
             .sha256
             .as_deref()
             .ok_or_else(|| fail("unidentified libclang"))?;
-        let inventory = lib.extract_translation_unit(entry, profile, scope)?;
+        let owners = self
+            .aliases
+            .values()
+            .map(|c| c.declaration.owner_file.as_str())
+            .chain(self.pointer_reads.values().map(|c| c.file.as_str()))
+            .collect();
+        let inventory = lib.extract_with_selected_headers(entry, profile, scope, &owners)?;
         if inventory.status != "parsed" {
             return Err(fail(format!(
                 "libclang rejected {}: {:?}",
