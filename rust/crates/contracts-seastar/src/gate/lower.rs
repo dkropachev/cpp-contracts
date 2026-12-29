@@ -149,8 +149,18 @@ fn translate(shape: &str) -> Result<String> {
 
 pub(super) fn lower(ast: &[u8], header: &Path) -> Result<BTreeMap<String, String>> {
     let mut record = None;
+    let mut templates = Vec::new();
     for item in serde_json::Deserializer::from_slice(ast).into_iter::<Value>() {
         let node = item?;
+        if node["kind"] == "FunctionTemplateDecl"
+            && matches!(
+                node["name"].as_str(),
+                Some("invoke_func_with_gate" | "with_gate" | "try_with_gate")
+            )
+        {
+            templates.push(node);
+            continue;
+        }
         if node["kind"] == "CXXRecordDecl"
             && node["completeDefinition"] == true
             && node["name"] == "gate"
@@ -212,5 +222,6 @@ pub(super) fn lower(ast: &[u8], header: &Path) -> Result<BTreeMap<String, String
             .ok_or_else(|| fail("empty gate method"))?;
         terms.insert(anchor.name.to_owned(), term);
     }
+    super::owner::lower(&gate, &templates, header, &mut terms)?;
     Ok(terms)
 }

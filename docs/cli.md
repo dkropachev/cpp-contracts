@@ -346,7 +346,7 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 | --- | --- |
 | `seastar pilot` | Inspects Seastar header/sidecar anchors, runs the 4-stage axiom-clean `align`/`gate` executable pilots using models and harnesses embedded in `contracts-seastar`, and re-verifies sealed receipts across all 10 invalidation axes. |
 | `seastar align-values` | Checks the return bits of two unsigned alignment specializations in six pilot builds. |
-| `seastar gate-methods` | Extracts five gate methods from the live header with Clang and checks 13 accounting and finite drain theorems in both AnTT kernels. |
+| `seastar gate-methods` | Checks 31 accounting, ownership, finalization and finite drain theorems in both AnTT kernels. |
 | `seastar suite` | Validates Seastar's 7-area core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
 | `seastar coverage` | Audits Seastar's 6 declared profiles and 5 known unlisted headers natively. |
 | `seastar verify-assets` | Verifies embedded `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
@@ -444,7 +444,7 @@ for profile in c++{23,26}-{dev,debug,release}; do
 done
 ```
 
-The checker uses the reviewed `gate.hh` and five sidecar blocks from Seastar
+The checker uses the reviewed `gate.hh`, `future.hh` and adjacent sidecars from Seastar
 `cf526c151ff71c1bd3d4cdc623c03359ca00ce62`. It compiles an isolated include
 with the CMake header probe's target, language, macros and mode flags.
 The restricted Clang translation recognizes reads, the entry branch,
@@ -455,6 +455,19 @@ changes to the reviewed header or selected contracts stop the check.
 The report binds the programs, dependency digest, profile, tool identities,
 contracts and assumptions to the AnTT input. Replay regenerates the report
 from the checkout and compares every field.
+
+The holder translation matches the selected Clang trees against reviewed
+operations in the pinned headers. It checks the returned, released and
+acquired resource identities for null, equal and distinct gates, including
+self-assignment. It assumes that debug hooks preserve ownership. A closed
+gate prevents new admission but permits copying an existing holder.
+
+The finalizer checks distinguish returning the original result from
+calling the nested-exception handler. The [resource protocol](verification/protocol.md)
+tracks registration ownership across success, failure and cancellation
+reported as a failed future. Dispatch, eventual callback settlement and
+the behavior of the external primitives are explicit premises. Abrupt
+process termination remains outside this model.
 
 The result is conditional on exclusive owner-shard access, the documented
 capacity and balanced-release preconditions, and the optional and promise

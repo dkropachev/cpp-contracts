@@ -121,6 +121,7 @@ both wait loops allows the owner to discharge its promise without the executor.
 | `response` | Every visit to a trigger eventually reaches a target under the listed services. A failing trace can end in a repeating cycle. |
 | `dispatch` | Every outgoing call at each named site resolves to a checked response satisfying the caller’s exit and effect restrictions. |
 | `invariant` | No reachable state is forbidden. Failure includes a shortest path. |
+| `resource` | No duplicate acquisition, use without ownership, unmatched release or terminal leak for one handle. |
 | `drain` | A closed finite collection of jobs eventually empties under the dispatch and replacement rules below. |
 | `knowledge` | Whenever the observer reports a fact, every execution with the same visible event history satisfies it. |
 | `fault` | The named fault is modeled at every declared interruption point and every possible destination is covered by the specified recovery response. |
@@ -153,6 +154,16 @@ each forbidden state required by the caller. If the caller specifies a
 deadline, the checker adds the dispatch cost to each callee's worst-case
 bound. An unresolved target or absent proof leaves the call unsupported.
 The adapter must include every possible target, including external extensions.
+
+### Ownership through asynchronous completion
+
+[finally.json](../../examples/protocol/finally.json) starts with an empty
+handle. Each `acquire` event creates ownership and each `release` event
+consumes it. The states in `held` require ownership. States in `empty` and
+all terminals require absence. The checker explores at most two copies of
+each reachable state and returns a trace on failure. An infinite wait with
+ownership can satisfy safety. The separate response claims require callback
+settlement and fair dispatch.
 
 ### Work created during shutdown
 

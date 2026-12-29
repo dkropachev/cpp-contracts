@@ -69,7 +69,7 @@ pub enum Command {
         json: bool,
     },
 
-    /// Prove the five gate methods and finite drain theorem for an isolated header profile.
+    /// Check gate accounting, holder transfers and finalizers in an isolated header profile.
     GateMethods {
         #[arg(long)]
         profile: String,
