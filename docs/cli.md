@@ -408,6 +408,27 @@ rechecks the probes independently.
 `scoped_preparation_ms` measures extraction or restoration before the two
 target passes. Neither measure contributes to the full proof hit rate.
 
+#### Using generated parser headers
+
+For a checkout with six configured CMake builds, pass
+`--cmake-build-dir /build` to `seastar verify`. Each
+`/build/<profile>` must contain `compile_commands.json` and the generated
+HTTP parser headers. Generate them without compiling the full library.
+
+```sh
+for profile in c++{23,26}-{debug,dev,release}; do
+  ninja -C "/build/$profile" \
+    gen/include/seastar/http/{request_parser,response_parser,chunk_parsers}.hh
+done
+```
+
+This enables the member and deleted declaration probes to include the
+HTTP, Prometheus and WebSocket headers that depend on generated files.
+They still use the verifier's declared profile flags. The report binds
+the database digest and checks the preprocessed inputs and resolved
+dependencies of each batch. The build here supplies parser headers. Use
+`contracts projection` for checks against a production translation unit.
+
 #### Automatic member equations
 
 Each profile in `member_reports` records one batched header probe, its

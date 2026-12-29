@@ -114,13 +114,15 @@ pub(crate) fn verify_batch(
     sidecars: &[SidecarFile],
     profile: &str,
     entries: &mut Vec<Evidence>,
+    builds: Option<&Path>,
 ) -> Result<Value, SeastarError> {
+    let batch = crate::probes::Batch::new(profile, builds)?;
     let known: BTreeSet<_> = entries
         .iter()
         .filter(|e| e.profile_id == profile)
         .map(|e| e.target_id.clone())
         .collect();
-    let mut headers = BTreeSet::new();
+    let mut headers = batch.headers();
     let mut targets = BTreeMap::new();
     for sc in sidecars {
         let Some(header) = sc.source_relpath.strip_prefix("include/") else {
@@ -129,7 +131,7 @@ pub(crate) fn verify_batch(
         if !header.ends_with(".hh") || header.contains(['>', '\n', '\r']) {
             continue;
         }
-        let Some(header) = crate::probes::batch_header(header) else {
+        let Some(header) = crate::probes::batch_header(header, batch.generated) else {
             continue;
         };
         let mut lines_cache: Option<Vec<String>> = None;
@@ -172,7 +174,7 @@ pub(crate) fn verify_batch(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("deleted declaration extraction requires pinned Clang"));
     }
-    let flags = crate::gate::flags(profile)?;
+    let flags = batch.flags;
     let probe_inputs = crate::probes::inputs(root, &compiler, &flags, &source)?;
     let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| fail(e.to_string()))?;
 
@@ -349,7 +351,7 @@ mod tests {
         )
         .unwrap();
         let mut entries = Vec::new();
-        let report = verify_batch(&root, &sidecars, "c++23-dev", &mut entries).unwrap();
+        let report = verify_batch(&root, &sidecars, "c++23-dev", &mut entries, None).unwrap();
         assert_eq!(report["status"], "checked");
         assert_eq!(report["executable_outcome"], "unproved");
         assert_eq!(report["whole_project_complete"], false);
@@ -400,7 +402,7 @@ mod tests {
         )
         .unwrap();
         let mut mut_entries = Vec::new();
-        let _ = verify_batch(dest, &mut_sidecars, "c++23-dev", &mut mut_entries).unwrap();
+        let _ = verify_batch(dest, &mut_sidecars, "c++23-dev", &mut mut_entries, None).unwrap();
         assert!(
             !mut_entries.iter().any(|e| e.target_id == waiter_id),
             "mutated non-deleted declaration must not be admitted"

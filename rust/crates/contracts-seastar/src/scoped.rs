@@ -54,12 +54,14 @@ pub(crate) fn context(
 }
 
 impl Scoped {
-    pub fn replay(&self, root: &Path) -> Result<(), IncrementalError> {
+    pub fn replay(&self, root: &Path, builds: Option<&Path>) -> Result<(), IncrementalError> {
         let missing = || IncrementalError::Integrity("missing scoped profile".into());
         for &profile in SEASTAR_DECLARED_PROFILES {
+            let batch = crate::probes::Batch::new(profile, builds)
+                .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::probes::replay(
                 root,
-                profile,
+                &batch,
                 self.gate_method_reports.get(profile).ok_or_else(missing)?,
                 self.member_reports.get(profile).ok_or_else(missing)?,
                 self.deleted_overload_checks
@@ -74,7 +76,11 @@ impl Scoped {
         }
         Ok(())
     }
-    pub fn extract(root: &Path, sidecars: &[SidecarFile]) -> Result<Self, SeastarError> {
+    pub fn extract(
+        root: &Path,
+        sidecars: &[SidecarFile],
+        builds: Option<&Path>,
+    ) -> Result<Self, SeastarError> {
         let mut deleted_overload_checks = BTreeMap::new();
         let mut gate_method_reports = BTreeMap::new();
         for &profile in SEASTAR_DECLARED_PROFILES {
@@ -95,14 +101,14 @@ impl Scoped {
         for &profile in SEASTAR_DECLARED_PROFILES {
             deleted_declaration_reports.insert(
                 profile.to_owned(),
-                crate::deleted::verify_batch(root, sidecars, profile, &mut entries)?,
+                crate::deleted::verify_batch(root, sidecars, profile, &mut entries, builds)?,
             );
         }
         let mut member_reports = BTreeMap::new();
         for &profile in SEASTAR_DECLARED_PROFILES {
             member_reports.insert(
                 profile.to_owned(),
-                crate::members::verify(root, sidecars, profile, &mut entries)?,
+                crate::members::verify(root, sidecars, profile, &mut entries, builds)?,
             );
         }
         let mut decision_reports = BTreeMap::new();

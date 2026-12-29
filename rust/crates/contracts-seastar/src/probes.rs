@@ -10,14 +10,68 @@ use std::path::Path;
 // Generated HTTP parser headers are absent in a source-only checkout.
 // Include the implementation fragment through its owning public header.
 // Other headers can depend on the surrounding batch for declarations.
-pub(crate) fn batch_header(header: &str) -> Option<&str> {
+const GENERATED_DEPENDENTS: &[&str] = &[
+    "seastar/core/prometheus.hh",
+    "seastar/http/httpd.hh",
+    "seastar/http/internal/content_source.hh",
+    "seastar/websocket/server.hh",
+];
+
+pub(crate) fn batch_header(header: &str, generated: bool) -> Option<&str> {
     match header {
-        "seastar/core/prometheus.hh"
-        | "seastar/http/httpd.hh"
-        | "seastar/http/internal/content_source.hh"
-        | "seastar/websocket/server.hh" => None,
+        h if !generated && GENERATED_DEPENDENTS.contains(&h) => None,
         "seastar/core/iostream-impl.hh" => Some("seastar/core/iostream.hh"),
         _ => Some(header),
+    }
+}
+
+pub(crate) struct Batch<'a> {
+    pub profile: &'a str,
+    pub flags: Vec<String>,
+    pub generated: bool,
+}
+
+impl<'a> Batch<'a> {
+    // Include the generated context even if no supported equation was
+    // selected in one of those headers. That makes the real dependencies
+    // part of the replay fingerprint without adding any target credit.
+    pub fn headers(&self) -> std::collections::BTreeSet<String> {
+        GENERATED_DEPENDENTS
+            .iter()
+            .filter(|_| self.generated)
+            .map(|h| format!("#include <{h}>\n"))
+            .collect()
+    }
+    pub fn new(profile: &'a str, builds: Option<&Path>) -> Result<Self, SeastarError> {
+        let mut flags = crate::gate::flags(profile)?;
+        if let Some(path) = builds {
+            let generated =
+                contracts_schema::strict_contained_path(path, &format!("{profile}/gen/include"))?;
+            let generated = generated
+                .canonicalize()
+                .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
+            for name in ["chunk_parsers", "request_parser", "response_parser"] {
+                let header = contracts_schema::strict_contained_path(
+                    &generated,
+                    &format!("seastar/http/{name}.hh"),
+                )?;
+                contracts_schema::sha256_file(&header)?;
+            }
+            flags.push("-idirafter".into());
+            flags.push(
+                generated
+                    .to_str()
+                    .ok_or_else(|| {
+                        SeastarError::FullVerify("non-UTF8 generated include path".into())
+                    })?
+                    .to_string(),
+            );
+        }
+        Ok(Self {
+            profile,
+            flags,
+            generated: builds.is_some(),
+        })
     }
 }
 
@@ -39,13 +93,14 @@ pub(crate) fn inputs(
 
 pub(crate) fn replay(
     root: &Path,
-    profile: &str,
+    batch: &Batch<'_>,
     gate: &Value,
     member: &Value,
     deleted: &Value,
     deleted_batch: &Value,
     decisions: Option<&Value>,
 ) -> Result<(), SeastarError> {
+    let profile = batch.profile;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     let flags = crate::gate::flags(profile)?;
     let fail = || {
@@ -56,24 +111,23 @@ pub(crate) fn replay(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail());
     }
+    for evidence in [&member["evidence"], &deleted_batch["evidence"]] {
+        let source = evidence["probe"].as_str().ok_or_else(fail)?;
+        if evidence["flags"] != serde_json::json!(batch.flags)
+            || serde_json::to_value(inputs(root, &compiler, &batch.flags, source)?)?
+                != evidence["probe_inputs"]
+        {
+            return Err(fail());
+        }
+    }
     for (report, key, saved) in [
         (
             &gate["evidence"]["deleted_copy"],
             "probe",
             &gate["evidence"]["probe_inputs"],
         ),
-        (
-            &member["evidence"],
-            "probe",
-            &member["evidence"]["probe_inputs"],
-        ),
         (deleted, "positive_probe", &deleted["positive_inputs"]),
         (deleted, "negative_probe", &deleted["negative_inputs"]),
-        (
-            &deleted_batch["evidence"],
-            "probe",
-            &deleted_batch["evidence"]["probe_inputs"],
-        ),
     ] {
         let source = report[key].as_str().ok_or_else(fail)?;
         let fresh = inputs(root, &compiler, &flags, source)?;
@@ -100,4 +154,30 @@ pub(crate) fn replay(
         }
     }
     Ok(())
+}
+
+#[test]
+fn generated_batch_needs_the_selected_profile_and_all_parser_headers() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let generated = root.join("c++23-dev/gen/include/seastar/http");
+    std::fs::create_dir_all(&generated).unwrap();
+    for name in ["chunk_parsers", "response_parser", "request_parser"] {
+        assert!(Batch::new("c++23-dev", Some(root)).is_err());
+        std::fs::write(generated.join(format!("{name}.hh")), "// generated").unwrap();
+    }
+    let batch = Batch::new("c++23-dev", Some(root)).unwrap();
+    assert!(batch.generated);
+    assert_eq!(batch.headers().len(), 4);
+    assert!(Batch::new("c++23-dev", None).unwrap().headers().is_empty());
+    assert!(Batch::new("c++26-dev", Some(root)).is_err());
+    assert_eq!(batch_header("seastar/http/httpd.hh", false), None);
+    assert_eq!(
+        batch_header("seastar/http/httpd.hh", true),
+        Some("seastar/http/httpd.hh")
+    );
+    assert_eq!(
+        batch_header("seastar/core/iostream-impl.hh", true),
+        Some("seastar/core/iostream.hh")
+    );
 }
