@@ -1,0 +1,47 @@
+entry:
+%this.addr = alloca ptr, align 8, !annotation !N
+store ptr %this, ptr %this.addr, align 8
+%this1 = load ptr, ptr %this.addr, align 8
+%0 = icmp ne ptr %this1, null, !nosanitize !N
+br i1 %0, label %cont, label %handler.type_mismatch, !prof !N, !nosanitize !N
+handler.type_mismatch:
+%1 = ptrtoint ptr %this1 to i64, !nosanitize !N
+call void @__ubsan_handle_type_mismatch_v1(ptr @N, i64 %1) #N, !nosanitize !N
+br label %cont, !nosanitize !N
+cont:
+%2 = ptrtoint ptr %this1 to i64
+%3 = add i64 %2, 1
+%4 = inttoptr i64 %3 to ptr
+%5 = ptrtoint ptr %this1 to i64
+%6 = lshr i64 %5, 3
+%7 = add i64 %6, 2147450880
+%8 = inttoptr i64 %7 to ptr
+%9 = load i8, ptr %8, align 1
+%10 = icmp ne i8 %9, 0
+br i1 %10, label %11, label %16, !prof !N
+11:
+%12 = and i64 %5, 7
+%13 = trunc i64 %12 to i8
+%14 = icmp sge i8 %13, %9
+br i1 %14, label %15, label %16
+15:
+call void @__asan_report_load_n(i64 %5, i64 2) #N
+unreachable
+16:
+%17 = ptrtoint ptr %4 to i64
+%18 = lshr i64 %17, 3
+%19 = add i64 %18, 2147450880
+%20 = inttoptr i64 %19 to ptr
+%21 = load i8, ptr %20, align 1
+%22 = icmp ne i8 %21, 0
+br i1 %22, label %23, label %28, !prof !N
+23:
+%24 = and i64 %17, 7
+%25 = trunc i64 %24 to i8
+%26 = icmp sge i8 %25, %21
+br i1 %26, label %27, label %28
+27:
+call void @__asan_report_load_n(i64 %17, i64 2) #N
+unreachable
+28:
+%bf.load = load i16, ptr %this1, align 1

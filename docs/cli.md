@@ -506,6 +506,21 @@ action graph, artifact hashes and assumptions. Neither whole-program
 preservation nor other callers are covered. This experiment provides
 no full-contract cache credit.
 
+#### Instrumented bitfield checks in the executable matrix
+
+`bitfield_getter_checks` covers seven two-byte record projections in
+each profile. Both debug profiles retain AddressSanitizer and undefined
+behavior checks. Their PIE includes the compiler runtime. The checker
+matches the wrapper call, getter, null check, two shadow reads and
+relative calls to the diagnostic functions in the linked image. It
+compares the guard conditions for eight offsets and all 256 byte
+encodings and checks each field against all 65,536 input words.
+
+The result assumes initialized, addressable storage, accurate sanitizer
+metadata and normal System V entry. Runtime initialization and handler
+behavior are outside the claim. This checks the getter probe in each
+profile. Whole-library preservation still needs independent evidence.
+
 #### Source coverage by subsystem
 
 Source report schema 4 groups the full verdicts in `subsystem_coverage`
