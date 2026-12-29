@@ -1,7 +1,8 @@
 //! Emit a clause-specific equality over the finite Lifetime semantics.
 //! Member names are used only for matching and never enter AnTT source.
 use contracts_frontend_cpp::members::{
-    enum_like_type, lvalue_ref_type, scalar, value_type, Initial, Member, Predicate, Read,
+    copyable_value_type, enum_like_type, lvalue_ref_type, scalar, value_type, Initial, Member,
+    Predicate, Read,
 };
 use contracts_sidecar::TargetBlock;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,42 @@ fn split_signature(sig: &str) -> Option<(&str, &str)> {
     Some((sig[..idx].trim_end(), &sig[idx + 1..]))
 }
 
+fn split_top_level_params(list: &str) -> Option<Vec<&str>> {
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut start = 0usize;
+    let bytes = list.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.checked_sub(1)?,
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b',' if angle == 0 && paren == 0 => {
+                out.push(list[start..i].trim());
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if angle != 0 || paren != 0 {
+        return None;
+    }
+    out.push(list[start..].trim());
+    Some(out)
+}
+
 pub fn candidate(t: &TargetBlock) -> bool {
     let mut parts = t.qualified_name.rsplit("::");
     let name = parts.next();
@@ -124,13 +161,14 @@ pub fn candidate(t: &TargetBlock) -> bool {
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void" || lvalue_ref_type(ret) {
                 if let Some((list, _)) = rest.split_once(')') {
-                    let params_ok = list.is_empty()
-                        || list.split(", ").all(|p| {
+                    let params_ok = split_top_level_params(list).is_some_and(|params| {
+                        params.into_iter().all(|p| {
                             value_type(p)
-                                || enum_like_type(p)
+                                || copyable_value_type(p)
                                 || p.ends_with(" &")
                                 || p.ends_with(" &&")
-                        });
+                        })
+                    });
                     if params_ok
                         && (initial_values(&c.text).is_some()
                             || update_clauses(&c.text).is_some())
@@ -221,7 +259,7 @@ pub fn candidate(t: &TargetBlock) -> bool {
             }
         }
         if !split_signature(&t.bind.canonical_signature).is_some_and(|(r, rest)| {
-            rest.starts_with(')') && (value_type(r) || lvalue_ref_type(r) || enum_like_type(r))
+            rest.starts_with(')') && (value_type(r) || lvalue_ref_type(r) || copyable_value_type(r))
         }) {
             return false;
         }
@@ -984,8 +1022,11 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         Member::Getter(Read::ParamFieldCompare { .. }) => {
             !q.is_const && result == "bool" && params.contains(", ")
         }
-        Member::Getter(Read::EnumField(_) | Read::CopyField(_)) => {
+        Member::Getter(Read::EnumField(_)) => {
             params.is_empty() && !q.is_static && enum_like_type(result)
+        }
+        Member::Getter(Read::CopyField(_)) => {
+            params.is_empty() && !q.is_static && copyable_value_type(result)
         }
         Member::Getter(Read::RefField(_)) => {
             params.is_empty() && !q.is_static && lvalue_ref_type(result)
@@ -1361,6 +1402,55 @@ bool c_sm(void* self) noexcept;
     let arith_const_res = equation(&arith_const, "result == self._id - 1").unwrap();
     assert!(equation(&arith_const, "result == self._id + 1").is_none());
     assert!(equation(&arith_const, "result == self._id - 2").is_none());
+
+    // Concrete templated value types (including commas inside `<...>`) are accepted
+    // by `candidate` and `pure_source_contract`, while dependent parameters are rejected.
+    let dur_getter_sc = r#"
+//@ target seastar::disk_config_params::latency_goal() const noexcept
+//@ bind {"canonical_signature": "std::chrono::duration<double, std::ratio<1, 1>> () const noexcept", "id": "clang:dur_get", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._latency_goal
+//@ throws false
+//@ modifies nothing
+void c1(const void* self) noexcept;
+
+//@ target seastar::reactor::mark_idle(std::chrono::time_point<seastar::lowres_clock, std::chrono::duration<long, std::ratio<1, 1000>>>) noexcept
+//@ bind {"canonical_signature": "void (std::chrono::time_point<seastar::lowres_clock, std::chrono::duration<long, std::ratio<1, 1000>>>) noexcept", "id": "clang:tp_set", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._idle == tp
+//@ throws false
+//@ modifies self._idle
+void c2(void* self, int tp) noexcept;
+
+//@ target seastar::box::dep() const noexcept
+//@ bind {"canonical_signature": "type-parameter-0-0 () const noexcept", "id": "clang:dep_get", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._x
+//@ throws false
+//@ modifies nothing
+void c3(const void* self) noexcept;
+"#;
+    let parsed_tv = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        dur_getter_sc,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let dur_blk = &parsed_tv.target_blocks[0];
+    let tp_set_blk = &parsed_tv.target_blocks[1];
+    let dep_blk = &parsed_tv.target_blocks[2];
+    assert!(candidate(dur_blk));
+    assert!(candidate(tp_set_blk));
+    assert!(!candidate(dep_blk));
+    let copy_m = Member::Getter(Read::CopyField("_latency_goal".into()));
+    let copy_eq = equation(&copy_m, "result == self._latency_goal").unwrap();
+    assert!(pure_source_contract(dur_blk, &copy_m, &copy_eq));
+    assert!(!pure_source_contract(dep_blk, &copy_m, &copy_eq));
 
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
