@@ -383,6 +383,31 @@ again. It then reconstructs the cells and reloads the boundary policy.
 artifacts establishes neither reproducible compilation nor full-program
 preservation. The generic `exec matrix` command without a spec uses sample inputs.
 
+#### Reusing scoped evidence across processes
+
+A fresh run writes `scoped-evidence.json` under the output directory after
+both bundles pass replay and reconciliation. Retain the report's
+`scoped_snapshot_sha256` separately in a trusted location. A second process
+can use the same directory and the digest from that trusted run.
+
+```sh
+contracts --root /source --container never seastar verify --output /out/verify \
+  --reuse-scoped-sha256 "$TRUSTED_DIGEST" --json
+```
+
+Never obtain the digest from the cache being checked. Possession of a
+matching digest establishes identity with a prior run. The caller still
+has to trust how that run was produced. Omit the option to repeat the
+initial extraction and kernel checks. A pin mismatch or stale input fails
+the request. The adapter checks the verifier, source files, sidecars,
+configuration, tools and profile flags, then reprocesses every probe before
+using its results. Both passes still evaluate all targets. The warm pass
+rechecks the probes independently.
+
+`restored_scoped_targets` counts checks loaded from the prior invocation.
+`scoped_preparation_ms` measures extraction or restoration before the two
+target passes. Neither measure contributes to the full proof hit rate.
+
 #### Automatic member equations
 
 Each profile in `member_reports` records one batched header probe, its

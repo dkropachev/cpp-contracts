@@ -7,6 +7,7 @@ pub mod cache;
 pub mod error;
 pub mod obligations;
 pub mod runner;
+pub mod snapshot;
 pub mod widening;
 
 pub use contracts_verify;
