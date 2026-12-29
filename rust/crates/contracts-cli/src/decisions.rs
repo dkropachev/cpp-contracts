@@ -32,6 +32,16 @@ pub fn run(
         }
         flags.push(format!("-D{d}"));
     }
+    let lowering = matches!(
+        cli.command,
+        crate::cli::Commands::Decisions {
+            check_lowering: true,
+            ..
+        }
+    );
+    if lowering {
+        flags.extend(["-O2".to_string(), "-fvisibility=hidden".to_string()]);
+    }
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     let probe = Probe {
         root: &root,
@@ -55,7 +65,10 @@ pub fn run(
         writeln!(out)?;
         return Ok(report["status"] == "conditional");
     }
-    let result = probe.verify_file(|| compiler_command(&compiler))?;
+    let result = probe.verify_file(
+        || compiler_command(&compiler),
+        lowering.then_some(&compiler),
+    )?;
     serde_json::to_writer_pretty(&mut *out, &result)?;
     writeln!(out)?;
     Ok(result["checks"]

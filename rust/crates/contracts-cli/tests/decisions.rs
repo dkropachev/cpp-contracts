@@ -16,28 +16,7 @@ fn independent_policy_detects_a_shared_bug_and_an_underconstrained_clause() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::create_dir(root.join("contracts")).unwrap();
-    fs::create_dir(root.join("include")).unwrap();
-    fs::write(root.join("contracts.toml"),r#"schema_version = 1
-[project]
-name = "decision-test"
-language = "cpp"
-source_roots = ["include"]
-[toolchain]
-image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
-lock_file = "environment/toolchain.lock.json"
-antt_kernel = "both"
-allow_axioms = false
-allow_holes = false
-[boundaries]
-registry = "contracts/boundaries.toml"
-require_canonical = true
-[profiles.demo]
-std = "c++23"
-mode = "dev"
-target_triple = "x86_64-unknown-linux-gnu"
-compile_commands = "build/compile_commands.json"
-"#).unwrap();
+    configure(root);
     let id = format!("clang:{}", "a".repeat(64));
     let spec = json!([{"authority":"Demo wire format, section 1","target_id":id,"field":"tag","bits":3,"accepted":[1,3,5,7]}]);
     fs::write(root.join("contracts/decisions.json"), spec.to_string()).unwrap();
@@ -110,4 +89,73 @@ compile_commands = "build/compile_commands.json"
         );
         assert_eq!(proof["status"], "conditional");
     }
+}
+
+fn configure(root: &std::path::Path) {
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    fs::write(root.join("contracts.toml"),r#"schema_version = 1
+[project]
+name = "decision-test"
+language = "cpp"
+source_roots = ["include"]
+[toolchain]
+image = "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
+lock_file = "environment/toolchain.lock.json"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+require_canonical = true
+[profiles.demo]
+std = "c++23"
+mode = "dev"
+target_triple = "x86_64-unknown-linux-gnu"
+compile_commands = "build/compile_commands.json"
+"#).unwrap();
+}
+
+#[test]
+fn independent_three_bit_rule_survives_optimized_lowering() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    configure(root);
+    let id = format!("clang:{}", "b".repeat(64));
+    let rule = json!([{"authority":"demo record","target_id":id,"field":"tag","bits":3,"accepted":[0,1,2]}]);
+    fs::write(root.join("contracts/decisions.json"), rule.to_string()).unwrap();
+    let body="namespace demo {\nstruct token {\nunsigned char pad:4; unsigned char tag:3; unsigned char spare:1; unsigned char rest:8;\nbool allowed() const { return tag <= 2; }\n};\n}\n";
+    let bind = json!({"id":id,"owner":{"file":"include/token.hh","line":4,"column":6,"offset":body.find("allowed").unwrap()},
+        "ownership":"definition","canonical_signature":"bool () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},"profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let sidecar=format!("//@ target demo::token::allowed() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == (self.tag <= 2)\n//@ throws false\n//@ modifies nothing\nbool contract_bbbbbbbbbbbbbbbbbbbb(const token& self);\n");
+    fs::write(root.join("include/token.hh"), body).unwrap();
+    fs::write(root.join("include/token.hh.contracts.hpp"), sidecar).unwrap();
+    let (mut out, mut err) = (vec![], vec![]);
+    let code = contracts_cli::run_with_io(
+        [
+            "contracts",
+            "--root",
+            root.to_str().unwrap(),
+            "--container",
+            "never",
+            "decisions",
+            "--profile",
+            "demo",
+            "--check-lowering",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::Pass, "{}", String::from_utf8_lossy(&err));
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    let check = &report["checks"][&id];
+    assert_eq!(check["linked_probe"]["projection"]["inputs"], 65536);
+    assert_eq!(
+        check["linked_probe"]["projection"]["decision"]["accepted"],
+        json!([0, 1, 2])
+    );
+    assert_eq!(check["executable_outcome"], "unproved");
 }

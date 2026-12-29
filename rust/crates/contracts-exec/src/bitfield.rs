@@ -1,6 +1,9 @@
 //! Exhaustive return-bit correspondence for a two-byte little-endian
 //! record. Only the complete, side-effect-free instruction forms below are
 //! admitted. The caller supplies a fresh Clang record layout and IR module.
+mod decision;
+pub use decision::Decision;
+mod methods;
 mod sanitized;
 use crate::{
     linked::{check_pie, Body},
@@ -8,6 +11,7 @@ use crate::{
     ExecError,
 };
 use contracts_schema::{read_regular_bytes, read_regular_to_string, sha256_bytes};
+pub use methods::{compile_record_methods, LengthPolicy, RecordMethods};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -183,19 +187,46 @@ fn compare(bits: (u32, u32), ir: &[Op], x86: &[Op]) -> Result<()> {
 }
 
 pub fn verify(work: &Path, dump: &str, record: &str, field: &str) -> Result<Value> {
+    verify_output(work, dump, record, Output::Getter(field))
+}
+
+enum Output<'a> {
+    Getter(&'a str),
+    Predicate(Decision<'a>),
+}
+
+fn verify_output(work: &Path, dump: &str, record: &str, kind: Output<'_>) -> Result<Value> {
+    let field = match &kind {
+        Output::Getter(f) => *f,
+        Output::Predicate(d) => d.field,
+    };
     let bits = layout(dump, record, field)?;
     let ir = read_regular_to_string(&work.join("getter.ll"))?;
     let obj = parse_elf64_object(&work.join("getter.o"))?;
     let symbol = obj.get_function("read_value")?;
     let body = Body::leaf("read_value", &symbol.raw_bytes);
     body.check_object(&obj)?;
-    compare(bits, &llvm(&ir, bits.1)?, &machine(&symbol.raw_bytes)?)?;
+    let predicate = match kind {
+        Output::Getter(_) => {
+            compare(bits, &llvm(&ir, bits.1)?, &machine(&symbol.raw_bytes)?)?;
+            None
+        }
+        Output::Predicate(rule) => Some(decision::verify(
+            "read_value",
+            &rule,
+            bits,
+            &ir,
+            &symbol.raw_bytes,
+        )?),
+    };
     let data = read_regular_bytes(&work.join("getter.pie"))?;
     let image = check_pie(&data, &sha256_bytes(&data), &[body])?;
-    Ok(
-        json!({"record":record,"field":field,"offset":bits.0,"width":bits.1,"inputs":65536,
-        "llvm_ir_sha256":sha256_bytes(ir.as_bytes()),"object_sha256":obj.object_sha256,"linked_image":image}),
-    )
+    let mut report = json!({"record":record,"field":field,"offset":bits.0,"width":bits.1,"inputs":65536,
+        "llvm_ir_sha256":sha256_bytes(ir.as_bytes()),"object_sha256":obj.object_sha256,"linked_image":image});
+    if let Some(check) = predicate {
+        report["decision"] = check;
+    }
+    Ok(report)
 }
 
 /// Compile the public getter on a borrowed record in a separate translation
@@ -208,6 +239,48 @@ pub fn compile(
     header: &str,
     method: &str,
     field: &str,
+) -> Result<Value> {
+    compile_probe(
+        work,
+        compiler,
+        flags,
+        include,
+        header,
+        method,
+        Output::Getter(field),
+    )
+}
+
+/// Compile the public Boolean classifier and compare both representations
+/// against the supplied field policy for every possible two-byte input.
+pub fn compile_decision(
+    work: &Path,
+    compiler: &crate::llvm_ir::CompilerIdentity,
+    flags: &[String],
+    include: &Path,
+    header: &str,
+    method: &str,
+    rule: Decision<'_>,
+) -> Result<Value> {
+    compile_probe(
+        work,
+        compiler,
+        flags,
+        include,
+        header,
+        method,
+        Output::Predicate(rule),
+    )
+}
+
+fn compile_probe(
+    work: &Path,
+    compiler: &crate::llvm_ir::CompilerIdentity,
+    flags: &[String],
+    include: &Path,
+    header: &str,
+    method: &str,
+    kind: Output<'_>,
 ) -> Result<Value> {
     let (record, member) = method.rsplit_once("::").ok_or_else(invalid)?;
     if !header
@@ -222,7 +295,11 @@ pub fn compile(
     {
         return Err(invalid());
     }
-    let source=format!("#include <{header}>\nextern \"C\" unsigned char read_value({record} &x) {{ return x.{member}(); }}\n");
+    let result_type = match &kind {
+        Output::Getter(_) => "unsigned char",
+        Output::Predicate(_) => "bool",
+    };
+    let source=format!("#include <{header}>\nextern \"C\" {result_type} read_value({record} &x) {{ return x.{member}(); }}\n");
     contracts_schema::atomic_write_bytes(&work.join("getter.cc"), source.as_bytes())?;
     let invoke = |args: &[&str], initial: bool| -> Result<String> {
         let mut cmd = crate::llvm_ir::compiler_command(compiler);
@@ -266,7 +343,7 @@ pub fn compile(
         ],
         false,
     )?;
-    let result = verify(work, &dump, record, field)?;
+    let result = verify_output(work, &dump, record, kind)?;
     if read_regular_to_string(&work.join("getter.cc"))? != source {
         return Err(invalid());
     }

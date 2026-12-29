@@ -361,7 +361,7 @@ Measuring reuse after an edit requires a separate run.
 Unproved full-scope targets remain
 outside the proof cache. `seastar matrix --output <DIR>` reports the 12
 pilot builds and their missing preservation proofs. Both commands return
-exit 1 when coverage is incomplete. Matrix schema 4 includes an
+exit 1 when coverage is incomplete. Matrix schema 5 includes an
 `align_return_bits` report on each alignment cell. Its profile and pilot
 receipt digest identify the exact IR and object checked in that cell.
 Each gate cell instead includes `gate_observation`. Its proof binds the
@@ -621,6 +621,21 @@ action graph, artifact hashes and assumptions. Neither whole-program
 preservation nor other callers are covered. This experiment provides
 no full-contract cache credit.
 
+#### Checking two-byte record methods
+
+`contracts_exec::bitfield::compile_record_methods` accepts the header,
+record and method names, a finite accepted set, and a length calculation.
+A flag contributes a fixed number of bytes and two distinguished tag
+values can each select an additional size. The generic checker compares
+all 65,536 words with the decoded LLVM and machine operations. It also
+checks the linked bytes and rejects unsupported operations or branches.
+
+The Seastar adapter selects the WebSocket opcode and header length
+methods in the four optimized profiles. Their results are in
+`frame_header_method_checks`. These checks apply to the generated
+callable probes. Use the production plan for evidence about a particular
+CMake executable.
+
 #### Instrumented bitfield checks in the executable matrix
 
 `bitfield_getter_checks` covers seven two-byte record projections in
@@ -846,6 +861,15 @@ accepts repeated `--define NAME=VALUE` arguments. Run it in the proof image
 with Clang and both AnTT kernels available. For Seastar, use
 `contracts seastar decisions --profile c++23-dev` for the pinned compiler,
 kernel identities and build flags.
+
+To extend a standalone decision to an optimized probe, add
+`--check-lowering`. This selects `-O2 -fvisibility=hidden` and requires
+a two-byte record, a one-to-seven-bit field, and a supported mask and
+unsigned comparison. The verifier checks all neighboring bit patterns,
+the LLVM signedness promises, the complete x86-64 function and its linked
+PIE mapping. Inspect `linked_probe` for the machine and LLVM predicates
+and the source receipt digest. Unsupported instruction shapes fail the
+request. An isolated probe earns no production cache credit.
 
 Put an independently reviewed table in `contracts/decisions.json`. For
 example, replace the target ID below with the binding of a pure method
