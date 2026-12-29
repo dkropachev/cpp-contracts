@@ -1296,3 +1296,62 @@ pub(super) fn pointer(
         value: rule.pointer_return.clone(),
     })
 }
+
+pub(super) fn unsigned(
+    expected: u8,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::unsigned::Literal> {
+    use contracts_frontend_cpp::members::{Member, Read};
+    let Definition {
+        definition, inline, ..
+    } = resolve(t, path, roots)?;
+    let q = &t.bind.qualifiers;
+    let suffix = match q.exception_specification {
+        0 => "",
+        4 => " noexcept",
+        _ => return None,
+    };
+    if !inline
+        || !q.is_static
+        || q.is_const
+        || definition["storageClass"] != "static"
+        || definition["isImplicit"] == true
+        || definition["constexpr"] != true
+        || t.status != contracts_schema::AnnotationStatus::Ready
+    {
+        return None;
+    }
+    let cast = only(
+        only(read_body(definition)?, "ReturnStmt")?,
+        "ImplicitCastExpr",
+    )?;
+    let literal = only(cast, "IntegerLiteral")?;
+    let result = ty(cast)?;
+    let spelling = cast["type"]["qualType"].as_str()?;
+    // Resolve aliases through the return conversion, then compare the
+    // declared spelling and the canonical signature independently.
+    if cast["castKind"] != "IntegralCast"
+        || ty(literal)? != "int"
+        || literal["value"].as_str()?.parse::<u8>().ok()? != expected
+        || !children(literal).is_empty()
+        || ty(definition)? != format!("{spelling} (){suffix}")
+        || t.bind.canonical_signature != format!("{result} (){suffix}")
+    {
+        return None;
+    }
+    let member = Member::Getter(Read::Constant {
+        is_bool: false,
+        value: expected.into(),
+    });
+    let eq = crate::members::equation(&member, &format!("result == {expected}"))?;
+    if !crate::members::pure_source_contract(t, &member, &eq) {
+        return None;
+    }
+    Some(contracts_exec::scalar_projection::unsigned::Literal {
+        symbol: method_symbol(t, definition)?,
+        result: result.into(),
+        value: expected,
+    })
+}

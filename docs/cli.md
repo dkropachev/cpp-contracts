@@ -974,6 +974,33 @@ addition on 64-bit words. The receiver and subobject must be live,
 aligned and contained in a non-wrapping address range. Callers remain
 responsible for dispatch and the lifetime of the returned reference.
 
+#### Checking a static unsigned constant in Debug
+
+For a parameterless in-class static `constexpr` method that returns an
+integer literal, specify the value and the translation unit that emitted it.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "unsigned_constant": 17,
+  "translation_unit": "src/wire.cc"
+}
+```
+
+The supported literal is an `int` from 0 through 255 converted to
+`unsigned short`, `unsigned int`, `unsigned long` or `unsigned long long`.
+The postcondition must be exactly `result == 17` for this example, with
+`pure`, `requires true`, `throws false` and `modifies nothing`. The verifier
+checks the cast and result type, the LLVM integer width, and every byte
+of the selected object and linked function. A write to AX determines the
+16-bit result. A write to EAX also clears the high 32 bits of RAX.
+
+Rattle checks the byte value shared by the source and the machine result.
+Both kernels check that the stack operations restore the saved frame
+pointer and preserve the return address. The call must supply a valid
+return address and eight bytes of private stack below it. Inlined copies
+and other instruction sequences need separate checks.
+
 #### Checking an empty implementation
 
 For an in-class `void` method with no arguments and an empty body,

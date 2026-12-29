@@ -44,6 +44,14 @@ struct Method {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct UnsignedSpec {
+    target_id: String,
+    unsigned_constant: u8,
+    translation_unit: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConstantSpec {
     target_id: String,
     constant: bool,
@@ -68,6 +76,7 @@ enum Selection {
     Nullable(Spec),
     Inline(InlineSpec),
     Constant(ConstantSpec),
+    Unsigned(UnsignedSpec),
     Pointer(pointer::Spec),
     Empty(EmptySpec),
     Arguments(arguments::Spec),
@@ -89,6 +98,7 @@ impl Selection {
             Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
+            Self::Unsigned(spec) => &spec.translation_unit,
             Self::Pointer(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Scalar {
                 translation_unit, ..
@@ -280,7 +290,7 @@ preserve args frame = refl
     project.show_theorem(format!("{module}.{name}"));
     let mut text = code.to_owned();
     if let (true, Some(frame)) = (bridge, stack) {
-        arguments::prove_stack(&mut project, &mut text, &frame);
+        arguments::prove_stack(&mut project, &mut text, &frame.argument_offsets, module);
     }
     if matches!(preserved, Preserved::Fields)
         && b["specification"].get("entry_conditions").is_some()
@@ -325,7 +335,48 @@ fn constant_project(binding: &Value, bridge: bool) -> Result<AnTTProjectInput> {
     }
     let value = u8::from(projection.value);
     let want = u8::from(expected);
-    let theorem = format!(
+    literal_project(binding, module, value, want, false)
+}
+
+const LITERAL_STACK: &str = "A valid System V call supplies a stable return address and eight bytes of private writable stack immediately below the entry stack pointer.";
+
+fn unsigned_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+    let b = if bridge { &input["binding"] } else { input };
+    let spec: UnsignedSpec = serde_json::from_value(b["specification"].clone())?;
+    let backend = &b["backend"];
+    let literal: contracts_exec::scalar_projection::unsigned::Literal =
+        serde_json::from_value(backend["projection"].clone())?;
+    let body = literal.body()?;
+    let locations = backend["linked_image"]["locations"]
+        .as_array()
+        .ok_or("missing static function")?;
+    if spec.unsigned_constant != literal.value
+        || b["translation_unit"] != spec.translation_unit
+        || b["premises"] != json!([LITERAL_STACK])
+        || backend["body"] != json!(body)
+        || locations.len() != 1
+        || locations[0]["symbol"] != literal.symbol
+        || locations[0]["calls"] != json!({})
+        || locations[0]["size"] != body.code.len() / 2
+    {
+        return Err("unsigned constant does not match the implementation".into());
+    }
+    let module = if bridge {
+        "unsigned_bridge"
+    } else {
+        "unsigned_return"
+    };
+    literal_project(input, module, literal.value, spec.unsigned_constant, bridge)
+}
+
+fn literal_project(
+    binding: &Value,
+    module: &str,
+    value: u8,
+    want: u8,
+    stack: bool,
+) -> Result<AnTTProjectInput> {
+    let mut theorem = format!(
         "
 pub literal_result : (args frame : ℕ → ℕ) →
     let m = put frame 0 0 in
@@ -335,11 +386,14 @@ literal_result args frame = refl
 "
     );
     let mut project = AnTTProjectInput::new(module);
+    project.show_theorem(format!("{module}.literal_result"));
+    if stack {
+        arguments::prove_stack(&mut project, &mut theorem, &[], module);
+    }
     project.add_file(
         "src/Lib.antt",
         crate::members::source_text(binding, &theorem)?,
     );
-    project.show_theorem(format!("{module}.literal_result"));
     Ok(project)
 }
 
@@ -679,6 +733,7 @@ pub fn verify(
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Inline(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
+        Selection::Unsigned(s) => vec![&s.target_id],
         Selection::Pointer(s) => vec![&s.target_id],
         Selection::Reference(s) => vec![&s.target_id],
         Selection::Arguments(s) => vec![&s.target_id],
@@ -750,7 +805,10 @@ pub fn verify(
         return Err("compiler, target or source mismatch".into());
     }
     let debug = p.mode.as_deref() == Some("debug");
-    if debug && !matches!(selection, Selection::Arguments(_)) {
+    if matches!(selection, Selection::Unsigned(_)) && !debug {
+        return Err("unsigned constant requires the supported Debug ABI".into());
+    }
+    if debug && !matches!(selection, Selection::Arguments(_) | Selection::Unsigned(_)) {
         return Err("unsupported Debug projection".into());
     }
     flags(
@@ -795,6 +853,7 @@ pub fn verify(
         }
         Selection::Scalar { .. }
         | Selection::Inline(_)
+        | Selection::Unsigned(_)
         | Selection::Constant(_)
         | Selection::Pointer(_)
         | Selection::Reference(_)
@@ -963,6 +1022,15 @@ pub fn verify(
                 "Loaded code and any selected read-only string mapping remain unchanged. Only the returned pointer and its nullness are checked."
             ]))
         }
+        Selection::Unsigned(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let literal = source::unsigned(spec.unsigned_constant, first, &source, &roots)
+                .ok_or("unsupported unsigned literal or contract")?;
+            let proof = contracts_exec::scalar_projection::unsigned::check(
+                &literal, layout, &ir, &rebuilt, image,
+            )?;
+            (vec![proof], json!([LITERAL_STACK]))
+        }
         Selection::Constant(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let literal =
@@ -1033,6 +1101,7 @@ pub fn verify(
             Selection::Nullable(spec) => json!(spec),
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Unsigned(spec) => json!(spec),
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
@@ -1059,7 +1128,7 @@ pub fn verify(
                     .push(json!(premise));
             }
         }
-        if debug {
+        if debug && matches!(selection, Selection::Arguments(_)) {
             premises
                 .as_array_mut()
                 .ok_or("missing stack premises")?
@@ -1127,6 +1196,10 @@ pub fn verify(
                 "pointer-return-projection",
                 pointer::project(&binding, false)?,
             ),
+            Selection::Unsigned(_) => (
+                "unsigned-constant-projection",
+                unsigned_project(&binding, false)?,
+            ),
             Selection::Constant(_) => (
                 "constant-return-projection",
                 constant_project(&binding, false)?,
@@ -1156,6 +1229,7 @@ pub fn verify(
     match selection {
         Selection::Nullable(_)
         | Selection::Inline(_)
+        | Selection::Unsigned(_)
         | Selection::Constant(_)
         | Selection::Pointer(_)
         | Selection::Reference(_)
@@ -1286,9 +1360,20 @@ impl Checked {
             vec![json!({"source":source,"bridge":bridge,"backend":backend,
                 "assumptions":["The specified implementation is entered in the supplied immutable image. Virtual dispatch and inlined copies are caller obligations.",
                     "Rattle checks the numeric address. The checked image mapping and the System V calling convention supply its pointer interpretation."]})]
+        } else if source["kind"] == "unsigned-constant-projection" {
+            let value = serde_json::from_value(
+                source["binding"]["specification"]["unsigned_constant"].clone(),
+            )?;
+            let bridge = run(unsigned_project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::constant(binding, value, work, cache)?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":[LITERAL_STACK,"The supplied immutable image enters the selected static definition directly. Inlined callers are outside this proof.",
+                "Rattle checks the unsigned byte. The checked System V return instructions preserve this value at the declared result width."]})]
         } else if source["kind"] == "constant-return-projection" {
-            let value =
-                serde_json::from_value(source["binding"]["specification"]["constant"].clone())?;
+            let value = u8::from(serde_json::from_value::<bool>(
+                source["binding"]["specification"]["constant"].clone(),
+            )?);
             let bridge = run(constant_project(&source, true)?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
             let backend = crate::getter_backend::constant(binding, value, work, cache)?;
@@ -1369,6 +1454,7 @@ impl Checked {
             Selection::Nullable(spec) => json!(spec),
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
+            Selection::Unsigned(spec) => json!(spec),
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
             Selection::Reference(spec) => json!(spec),
@@ -1543,8 +1629,21 @@ pub fn check_record(report: &Value) -> Result<()> {
                 files,
             )
         }
+        Some("unsigned-constant-projection") => {
+            let value = serde_json::from_value(b["specification"]["unsigned_constant"].clone())?;
+            let files = crate::getter_backend::constant_sources(&pair, value);
+            (
+                pair,
+                "generated-constant-projection",
+                unsigned_project(b, false)?,
+                unsigned_project(source, true)?,
+                files,
+            )
+        }
         Some("constant-return-projection") => {
-            let value = serde_json::from_value(b["specification"]["constant"].clone())?;
+            let value = u8::from(serde_json::from_value::<bool>(
+                b["specification"]["constant"].clone(),
+            )?);
             let files = crate::getter_backend::constant_sources(&pair, value);
             (
                 pair,

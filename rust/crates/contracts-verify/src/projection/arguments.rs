@@ -147,9 +147,14 @@ pub(super) fn validate(b: &Value) -> Result<Option<Frame>> {
 // Stack slots count downwards in aligned words from the incoming return
 // address. The decoder admits only push rbp, frame setup, one or two
 // stores, pop rbp and ret. The two loads must recover these exact words.
-pub(super) fn prove_stack(project: &mut AnTTProjectInput, text: &mut String, frame: &Frame) {
+pub(super) fn prove_stack(
+    project: &mut AnTTProjectInput,
+    text: &mut String,
+    offsets: &[i32],
+    module: &str,
+) {
     let mut stack = "put memory 1 base".to_owned();
-    for (i, offset) in frame.argument_offsets.iter().enumerate() {
+    for (i, offset) in offsets.iter().enumerate() {
         stack = format!("put ({stack}) {} (args {i})", -offset / 8);
     }
     for (name, slot, value) in [
@@ -163,7 +168,7 @@ pub {name} : (memory args : ℕ → ℕ) (base : ℕ) →
 {name} memory args base = refl
 "
         ));
-        project.show_theorem(format!("empty_bridge.{name}"));
+        project.show_theorem(format!("{module}.{name}"));
     }
 }
 
