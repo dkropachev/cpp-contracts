@@ -197,6 +197,7 @@ void view::toggle(bool x) {flag=x;}
 void view::reset(unsigned int x) {serial=x;}
 void view::adjust(short x) {delta=x;}
 auto retained = &view::number;
+auto retained_size = &view::size;
 unsigned char view::code() const {return tag;}
 short view::difference() const noexcept {return delta;}
 }

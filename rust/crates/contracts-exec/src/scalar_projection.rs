@@ -226,7 +226,12 @@ fn llvm(ir: &str, f: &Field, a: &Access) -> Result<()> {
         .and_then(|s| s.strip_prefix(&head))
         .and_then(|s| s.strip_suffix(end))
         .ok_or_else(bad)?;
-    let (span, attrs) = header.split_once(separator).ok_or_else(bad)?;
+    // Clang can omit local_unnamed_addr when a method address is
+    // significant. The ABI, instruction sequence and symbol still match.
+    let (span, attrs) = header
+        .split_once(separator)
+        .or_else(|| header.split_once(") %0) #"))
+        .ok_or_else(bad)?;
     number(attrs)?;
     if ![a.size, a.dsize].contains(&number(span)?) {
         return Err(bad());
@@ -347,6 +352,8 @@ mod tests {
 !3 = !{i8 0, i8 2}
 !4 = !{}";
         llvm(ir, &field, &a).unwrap();
+        llvm(&ir.replace(" local_unnamed_addr", ""), &field, &a).unwrap();
+        assert!(llvm(&ir.replace("local_unnamed_addr", "unexpected"), &field, &a).is_err());
         for (from, to) in [
             ("i64 8", "i64 0"),
             ("i8 2", "i8 3"),
