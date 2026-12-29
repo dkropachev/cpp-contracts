@@ -184,6 +184,8 @@ pub fn candidate(t: &TargetBlock) -> bool {
             [x, "+" | "-" | "*", y] => field(x) && field(y),
             [x, "==" | "!=" | ">", "0"] => field(x),
             [x, "==" | "!=", "nullptr"] => field(x),
+            [x, "==" | "!=", k] if uint_lit(k) => field(x),
+            [x, "==" | "!=", y] => field(x) && field(y),
             [x, "%", m] => field(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
         }
@@ -341,6 +343,52 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                             vec![field.clone()],
                         ),
                         _ => return None,
+                    }
+                }
+                Read::CompareConst {
+                    field,
+                    value,
+                    negated,
+                } => {
+                    let op = if *negated { "!=" } else { "==" };
+                    if clause != format!("result == (self.{field} {op} {value})") {
+                        return None;
+                    }
+                    if *negated {
+                        (
+                            format!("negate (equal (cell (literal 4)) (literal {value}))"),
+                            format!("bit (not (truth (bit (eqb (m 4) {value}))))"),
+                            vec![field.clone()],
+                        )
+                    } else {
+                        (
+                            format!("equal (cell (literal 4)) (literal {value})"),
+                            format!("bit (eqb (m 4) {value})"),
+                            vec![field.clone()],
+                        )
+                    }
+                }
+                Read::CompareFields {
+                    left,
+                    right,
+                    negated,
+                } if left != right => {
+                    let op = if *negated { "!=" } else { "==" };
+                    if clause != format!("result == (self.{left} {op} self.{right})") {
+                        return None;
+                    }
+                    if *negated {
+                        (
+                            "negate (equal (cell (literal 4)) (cell (literal 8)))".into(),
+                            "bit (not (truth (bit (eqb (m 4) (m 8)))))".into(),
+                            vec![left.clone(), right.clone()],
+                        )
+                    } else {
+                        (
+                            "equal (cell (literal 4)) (cell (literal 8))".into(),
+                            "bit (eqb (m 4) (m 8))".into(),
+                            vec![left.clone(), right.clone()],
+                        )
                     }
                 }
                 Read::CompareNullPtr { field, is_not_null } => {
@@ -818,5 +866,59 @@ bool c_sm(void* self) noexcept;
         assert!(!pure_source_contract(&mutated, &cs, &cs_eq));
         mutated.clauses.remove(i);
         assert!(!pure_source_contract(&mutated, &cs, &cs_eq));
+    }
+
+    let cc_eq = Member::Getter(Read::CompareConst {
+        field: "_id".into(),
+        value: 1,
+        negated: false,
+    });
+    let cc_eq_res = equation(&cc_eq, "result == (self._id == 1)").unwrap();
+    assert!(equation(&cc_eq, "result == (self._id != 1)").is_none());
+    assert!(equation(&cc_eq, "result == (self._id == 2)").is_none());
+
+    let cc_ne = Member::Getter(Read::CompareConst {
+        field: "_id".into(),
+        value: 3,
+        negated: true,
+    });
+    let cc_ne_res = equation(&cc_ne, "result == (self._id != 3)").unwrap();
+    assert!(equation(&cc_ne, "result == (self._id == 3)").is_none());
+
+    let cf_eq = Member::Getter(Read::CompareFields {
+        left: "_begin".into(),
+        right: "_end".into(),
+        negated: false,
+    });
+    let cf_eq_res = equation(&cf_eq, "result == (self._begin == self._end)").unwrap();
+    assert!(equation(&cf_eq, "result == (self._end == self._begin)").is_none());
+    assert!(equation(&cf_eq, "result == (self._begin != self._end)").is_none());
+
+    let cf_ne = Member::Getter(Read::CompareFields {
+        left: "_head".into(),
+        right: "_tail".into(),
+        negated: true,
+    });
+    let cf_ne_res = equation(&cf_ne, "result == (self._head != self._tail)").unwrap();
+    assert!(equation(&cf_ne, "result == (self._head == self._tail)").is_none());
+
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+        let mut code = String::new();
+        let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
+        for (i, eq) in [&cc_eq_res, &cc_ne_res, &cf_eq_res, &cf_ne_res]
+            .into_iter()
+            .enumerate()
+        {
+            code.push_str(&eq.theorem(i));
+            project.show_theorem(format!("member_cmp_test.member_{i}"));
+        }
+        let lib = source_text(&serde_json::json!({"test": "cmp"}), &code).unwrap();
+        project.add_file("src/Lib.antt", lib);
+        let receipt = contracts_antt::AnTTRunner::discover()
+            .unwrap()
+            .verify_project(&project)
+            .unwrap();
+        assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 4);
     }
 }

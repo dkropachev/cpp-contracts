@@ -38,6 +38,16 @@ pub enum Read {
         field: String,
         op: String,
     },
+    CompareConst {
+        field: String,
+        value: u128,
+        negated: bool,
+    },
+    CompareFields {
+        left: String,
+        right: String,
+        negated: bool,
+    },
     CompareNullPtr {
         field: String,
         is_not_null: bool,
@@ -377,25 +387,56 @@ fn compare_zero(n: &Value) -> Option<Read> {
                 });
             }
         }
-        if let (Some(f), Some(0)) = (unsigned_field(a), integer_literal(b)) {
-            if matches!(op, "==" | "!=" | ">") {
+        if let (Some(f), Some(v)) = (unsigned_field(strip_promo_scalar(a)), integer_literal(b)) {
+            if v == 0 && matches!(op, "==" | "!=" | ">") {
                 return Some(Read::CompareZero {
                     field: f,
                     op: op.into(),
                 });
             }
+            if v > 0 && matches!(op, "==" | "!=") {
+                return Some(Read::CompareConst {
+                    field: f,
+                    value: v,
+                    negated: op == "!=",
+                });
+            }
         }
-        if let (Some(0), Some(f)) = (integer_literal(a), unsigned_field(b)) {
-            let flipped = match op {
-                "==" => "==",
-                "!=" => "!=",
-                "<" => ">",
-                _ => return None,
-            };
-            return Some(Read::CompareZero {
-                field: f,
-                op: flipped.into(),
-            });
+        if let (Some(v), Some(f)) = (integer_literal(a), unsigned_field(strip_promo_scalar(b))) {
+            if v == 0 {
+                let flipped = match op {
+                    "==" => "==",
+                    "!=" => "!=",
+                    "<" => ">",
+                    _ => return None,
+                };
+                return Some(Read::CompareZero {
+                    field: f,
+                    op: flipped.into(),
+                });
+            }
+            if v > 0 && matches!(op, "==" | "!=") {
+                return Some(Read::CompareConst {
+                    field: f,
+                    value: v,
+                    negated: op == "!=",
+                });
+            }
+        }
+        if matches!(op, "==" | "!=") {
+            let la = strip_promo_scalar(a);
+            let rb = strip_promo_scalar(b);
+            if ty(la) == ty(rb) {
+                if let (Some(left), Some(right)) = (field(la), field(rb)) {
+                    if left != right {
+                        return Some(Read::CompareFields {
+                            left,
+                            right,
+                            negated: op == "!=",
+                        });
+                    }
+                }
+            }
         }
     }
     None
@@ -1618,10 +1659,20 @@ mod tests {
                 op: "==".into()
             })
         );
-        // Non-zero constant comparison is rejected.
+        // Non-zero constant equality lowers to CompareConst; ordering against non-zero is rejected.
         let mut eq1 = eq0.clone();
         eq1["inner"][1]["inner"][0]["value"] = json!("1");
-        assert!(read(&eq1).is_none());
+        assert_eq!(
+            read(&eq1),
+            Some(Read::CompareConst {
+                field: "_id".into(),
+                value: 1,
+                negated: false,
+            })
+        );
+        let mut gt1 = eq1.clone();
+        gt1["opcode"] = json!(">");
+        assert!(read(&gt1).is_none());
         // Signed field zero comparison is rejected so > 0 stays sound in Nat.
         let mut signed_eq0 = eq0.clone();
         signed_eq0["inner"][0]["type"]["desugaredQualType"] = json!("int");
@@ -2044,5 +2095,118 @@ unsigned long c2(const void* self) noexcept;
         let mut bad_ret = try_lock_body.clone();
         bad_ret["inner"][1]["inner"][0]["value"] = json!(true);
         assert!(conditional_set(&bad_ret, "seastar::shared_mutex").is_none());
+    }
+
+    #[test]
+    fn compare_const_and_compare_fields_lower_and_reject_mismatches() {
+        let field_node = |name: &str, ty_name: &str| {
+            json!({
+                "kind": "ImplicitCastExpr",
+                "castKind": "LValueToRValue",
+                "type": {"qualType": ty_name},
+                "inner": [{
+                    "kind": "MemberExpr",
+                    "name": name,
+                    "isArrow": true,
+                    "referencedMemberDecl": format!("f_{name}"),
+                    "type": {"qualType": format!("const {ty_name}")},
+                    "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::S *"}}]
+                }]
+            })
+        };
+        let eq_one = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_id", "unsigned int"),
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "IntegralCast",
+                    "type": {"qualType": "unsigned int"},
+                    "inner": [{"kind": "IntegerLiteral", "type": {"qualType": "int"}, "value": "1"}]
+                }
+            ]
+        });
+        assert_eq!(
+            read(&eq_one),
+            Some(Read::CompareConst {
+                field: "_id".into(),
+                value: 1,
+                negated: false,
+            })
+        );
+        let ne_seven = json!({
+            "kind": "BinaryOperator",
+            "opcode": "!=",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {"kind": "IntegerLiteral", "type": {"qualType": "unsigned int"}, "value": "7"},
+                field_node("_state", "unsigned int")
+            ]
+        });
+        assert_eq!(
+            read(&ne_seven),
+            Some(Read::CompareConst {
+                field: "_state".into(),
+                value: 7,
+                negated: true,
+            })
+        );
+        let cmp_fields = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_begin", "unsigned long"),
+                field_node("_end", "unsigned long")
+            ]
+        });
+        assert_eq!(
+            read(&cmp_fields),
+            Some(Read::CompareFields {
+                left: "_begin".into(),
+                right: "_end".into(),
+                negated: false,
+            })
+        );
+        let cmp_ptrs_ne = json!({
+            "kind": "BinaryOperator",
+            "opcode": "!=",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_head", "char *"),
+                field_node("_tail", "char *")
+            ]
+        });
+        assert_eq!(
+            read(&cmp_ptrs_ne),
+            Some(Read::CompareFields {
+                left: "_head".into(),
+                right: "_tail".into(),
+                negated: true,
+            })
+        );
+        // Same field on both sides or mismatched types must be rejected.
+        let same_field = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_begin", "unsigned long"),
+                field_node("_begin", "unsigned long")
+            ]
+        });
+        assert!(read(&same_field).is_none());
+        let diff_type = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                field_node("_a", "unsigned int"),
+                field_node("_b", "unsigned long")
+            ]
+        });
+        assert!(read(&diff_type).is_none());
     }
 }
