@@ -27,14 +27,38 @@ fn initial_values(clause: &str) -> Option<std::collections::BTreeMap<&str, &str>
     let mut expected = std::collections::BTreeMap::new();
     for item in clause.split(" && ") {
         let (field, value) = item.strip_prefix("self.")?.split_once(" == ")?;
+        let is_old_field = value
+            .strip_prefix("old(self.")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(ident);
         if !ident(field)
-            || !(ident(value) || uint_lit(value))
+            || !(ident(value) || uint_lit(value) || is_old_field)
             || expected.insert(field, value).is_some()
         {
             return None;
         }
     }
     Some(expected)
+}
+
+fn update_clause(clause: &str) -> Option<(&str, char, &str)> {
+    let (lhs, rhs) = clause.strip_prefix("self.")?.split_once(" == ")?;
+    if !ident(lhs) {
+        return None;
+    }
+    let rest = rhs.strip_prefix(&format!("old(self.{lhs}) "))?;
+    let (op, delta) = if let Some(d) = rest.strip_prefix("+ ") {
+        ('+', d)
+    } else if let Some(d) = rest.strip_prefix("- ") {
+        ('-', d)
+    } else {
+        return None;
+    };
+    if ident(delta) || uint_lit(delta) {
+        Some((lhs, op, delta))
+    } else {
+        None
+    }
 }
 
 fn field_path(s: &str) -> bool {
@@ -84,13 +108,15 @@ pub fn candidate(t: &TargetBlock) -> bool {
         {
             return true;
         }
-        // Simple void or fluent setters ensuring `self.f == val`.
+        // Simple void or fluent setters ensuring `self.f == val`, or unsigned field updates.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void" || lvalue_ref_type(ret) {
                 if let Some((list, _)) = rest.split_once(')') {
-                    if (list.is_empty() || list.split(", ").all(value_type))
-                        && initial_values(&c.text).is_some()
-                    {
+                    let params_ok = list.is_empty()
+                        || list.split(", ").all(|p| {
+                            value_type(p) || p.ends_with(" &") || p.ends_with(" &&")
+                        });
+                    if params_ok && (initial_values(&c.text).is_some() || update_clause(&c.text).is_some()) {
                         return true;
                     }
                 }
@@ -181,12 +207,12 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
             [x] => field(x.trim_start_matches('!')) || field_path(x),
-            [x, "+" | "-" | "*", y] => field(x) && field(y),
-            [x, "==" | "!=" | ">", "0"] => field(x),
-            [x, "==" | "!=", "nullptr"] => field(x),
-            [x, "==" | "!=", k] if uint_lit(k) => field(x),
-            [x, "==" | "!=", y] => field(x) && field(y),
-            [x, "%", m] => field(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
+            [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
+            [x, "==" | "!=" | ">", "0"] => field_path(x),
+            [x, "==" | "!=", "nullptr"] => field_path(x),
+            [x, "==" | "!=", k] if uint_lit(k) => field_path(x),
+            [x, "==" | "!=", y] => field_path(x) && field_path(y),
+            [x, "%", m] => field_path(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
         }
     })
@@ -257,6 +283,17 @@ fn write_sequence(
                 u8::from(*b).to_string(),
             ),
             Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
+            Initial::Field(src) => {
+                if writes.len() != 1 || src == key {
+                    return None;
+                }
+                names.push(src.clone());
+                (
+                    format!("old(self.{src})"),
+                    "cell (literal 8)".into(),
+                    "m 8".into(),
+                )
+            }
         };
         if expected
             .remove(key.as_str())
@@ -424,27 +461,40 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                     )
                 }
                 Read::FieldCompareParam {
-                    field,
                     param,
-                    param_field,
+                    pairs,
                     negated,
                 } => {
-                    let op = if *negated { "!=" } else { "==" };
-                    if clause != format!("result == (self.{field} {op} {param}.{param_field})") {
+                    if pairs.is_empty() || (*negated && pairs.len() != 1) {
                         return None;
                     }
+                    let op = if *negated { "!=" } else { "==" };
+                    let expected_inner = pairs
+                        .iter()
+                        .map(|(lf, rf)| format!("self.{lf} {op} {param}.{rf}"))
+                        .collect::<Vec<_>>()
+                        .join(" && ");
+                    if clause != format!("result == ({expected_inner})") {
+                        return None;
+                    }
+                    let fields: Vec<String> = pairs.iter().map(|(lf, _)| lf.clone()).collect();
                     if *negated {
                         (
                             "negate (equal (cell (literal 4)) (input 0))".into(),
                             "bit (not (truth (bit (eqb (m 4) (args 0)))))".into(),
-                            vec![field.clone()],
+                            fields,
                         )
                     } else {
-                        (
-                            "equal (cell (literal 4)) (input 0)".into(),
-                            "bit (eqb (m 4) (args 0))".into(),
-                            vec![field.clone()],
-                        )
+                        let mut code = "equal (cell (literal 4)) (input 0)".to_owned();
+                        let mut want = "bit (eqb (m 4) (args 0))".to_owned();
+                        for i in 1..pairs.len() {
+                            let slot = 4 * (i + 1);
+                            code = format!("both ({code}) (equal (cell (literal {slot})) (input {i}))");
+                            want = format!(
+                                "bit (truth ({want}) && truth (bit (eqb (m {slot}) (args {i}))))"
+                            );
+                        }
+                        (code, want, fields)
                     }
                 }
                 Read::ParamFieldCompare {
@@ -527,6 +577,42 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             parameters,
             assignments,
         } => write_sequence(parameters, assignments, clause)?,
+        Member::UpdateField {
+            field,
+            parameters,
+            delta,
+            subtract,
+            width,
+        } => {
+            let (lhs, op, want_delta) = update_clause(clause)?;
+            if lhs != field || (*subtract != (op == '-')) {
+                return None;
+            }
+            let (delta_name, expr, term) = match delta {
+                Initial::Parameter(i) => (
+                    parameters.get(*i)?.clone(),
+                    format!("input {i}"),
+                    format!("args {i}"),
+                ),
+                Initial::Zero => ("0".to_owned(), "literal 0".into(), "0".into()),
+                Initial::Literal(v) => (v.to_string(), format!("literal {v}"), v.to_string()),
+                Initial::Bool(_) | Initial::Field(_) => return None,
+            };
+            if want_delta != delta_name {
+                return None;
+            }
+            let modulus = 1u128.checked_shl(*width)?;
+            let (op_name, calc) = if *subtract {
+                ("subtract", format!("m 4 + {modulus} - {term}"))
+            } else {
+                ("add", format!("m 4 + {term}"))
+            };
+            (
+                format!("write (literal 4) ({op_name} {modulus} (cell (literal 4)) ({expr}))"),
+                format!("put m 4 (({calc}) % {modulus})"),
+                vec![field.clone()],
+            )
+        }
         Member::ConditionalSet {
             zero_field,
             bool_field,
@@ -902,12 +988,66 @@ bool c_sm(void* self) noexcept;
     let cf_ne_res = equation(&cf_ne, "result == (self._head != self._tail)").unwrap();
     assert!(equation(&cf_ne, "result == (self._head == self._tail)").is_none());
 
+    let upd_add = Member::UpdateField {
+        field: "_size".into(),
+        parameters: vec!["data".into(), "size".into()],
+        delta: Initial::Parameter(1),
+        subtract: false,
+        width: 64,
+    };
+    let upd_add_res = equation(&upd_add, "self._size == old(self._size) + size").unwrap();
+    assert!(equation(&upd_add, "self._size == old(self._size) - size").is_none());
+
+    let upd_dec = Member::UpdateField {
+        field: "_pending".into(),
+        parameters: vec![],
+        delta: Initial::Literal(1),
+        subtract: true,
+        width: 32,
+    };
+    let upd_dec_res = equation(&upd_dec, "self._pending == old(self._pending) - 1").unwrap();
+    assert!(equation(&upd_dec, "self._pending == old(self._pending) + 1").is_none());
+
+    let copy_set = Member::Setter {
+        parameters: vec![],
+        assignments: std::collections::BTreeMap::from([(
+            "_tail".into(),
+            Initial::Field("_head".into()),
+        )]),
+    };
+    let copy_set_res = equation(&copy_set, "self._tail == old(self._head)").unwrap();
+    assert!(equation(&copy_set, "self._tail == old(self._tail)").is_none());
+
+    let multi_cmp = Member::Getter(Read::FieldCompareParam {
+        param: "o".into(),
+        pairs: vec![
+            ("_chunk".into(), "_chunk".into()),
+            ("_item_index".into(), "_item_index".into()),
+        ],
+        negated: false,
+    });
+    let multi_cmp_res = equation(
+        &multi_cmp,
+        "result == (self._chunk == o._chunk && self._item_index == o._item_index)",
+    )
+    .unwrap();
+    assert!(equation(&multi_cmp, "result == (self._chunk == o._chunk)").is_none());
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
-        for (i, eq) in [&cc_eq_res, &cc_ne_res, &cf_eq_res, &cf_ne_res]
-            .into_iter()
-            .enumerate()
+        for (i, eq) in [
+            &cc_eq_res,
+            &cc_ne_res,
+            &cf_eq_res,
+            &cf_ne_res,
+            &upd_add_res,
+            &upd_dec_res,
+            &copy_set_res,
+            &multi_cmp_res,
+        ]
+        .into_iter()
+        .enumerate()
         {
             code.push_str(&eq.theorem(i));
             project.show_theorem(format!("member_cmp_test.member_{i}"));
@@ -919,6 +1059,6 @@ bool c_sm(void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 4);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 8);
     }
 }

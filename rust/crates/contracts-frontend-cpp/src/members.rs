@@ -57,9 +57,8 @@ pub enum Read {
         modulus: u128,
     },
     FieldCompareParam {
-        field: String,
         param: String,
-        param_field: String,
+        pairs: Vec<(String, String)>,
         negated: bool,
     },
     ParamFieldCompare {
@@ -79,6 +78,7 @@ pub enum Initial {
     Zero,
     Bool(bool),
     Literal(u128),
+    Field(String),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -95,6 +95,13 @@ pub enum Member {
     Setter {
         parameters: Vec<String>,
         assignments: BTreeMap<String, Initial>,
+    },
+    UpdateField {
+        field: String,
+        parameters: Vec<String>,
+        delta: Initial,
+        subtract: bool,
+        width: u32,
     },
     ConditionalSet {
         zero_field: String,
@@ -652,11 +659,31 @@ fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
         if !value_type(lhs_ty) || lhs_ty.contains("volatile") {
             return None;
         }
-        let initial = parse_initial(rhs, lhs_ty, &ids)?;
-        if assignments
-            .insert(lhs["name"].as_str()?.into(), initial)
-            .is_some()
-        {
+        let lhs_name = lhs["name"].as_str()?;
+        let initial = match parse_initial(rhs, lhs_ty, &ids) {
+            Some(init) => init,
+            None => {
+                // Allow direct single-statement copy from another distinct same-typed field of self.
+                if assign_stmts.len() != 1 || ty(rhs) != Some(lhs_ty) {
+                    return None;
+                }
+                let src = load_with(rhs, value_type)?;
+                if src["kind"] != "MemberExpr"
+                    || src["isArrow"] != true
+                    || one(src)?["kind"] != "CXXThisExpr"
+                    || !receiver_matches(src, record)
+                    || src["referencedMemberDecl"].as_str()?.is_empty()
+                {
+                    return None;
+                }
+                let src_name = src["name"].as_str()?;
+                if src_name == lhs_name {
+                    return None;
+                }
+                Initial::Field(src_name.into())
+            }
+        };
+        if assignments.insert(lhs_name.into(), initial).is_some() {
             return None;
         }
     }
@@ -664,6 +691,92 @@ fn setter(nodes: &[Value], record: &str, fluent: bool) -> Option<Member> {
         parameters,
         assignments,
     })
+}
+
+fn unsigned_width(t: &str) -> Option<u32> {
+    match t {
+        "unsigned int" => Some(32),
+        "unsigned long" | "unsigned long long" => Some(64),
+        _ => None,
+    }
+}
+
+fn update_field(nodes: &[Value], record: &str) -> Option<Member> {
+    let (body, params) = nodes.split_last()?;
+    if body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let [stmt] = children(body) else {
+        return None;
+    };
+    let mut parameters = Vec::new();
+    let mut ids = Vec::new();
+    for p in params {
+        if !inert_parameter(p) {
+            return None;
+        }
+        parameters.push(p["name"].as_str().unwrap_or_default().to_owned());
+        if value_type(ty(p)?) {
+            ids.push(p["id"].as_str());
+        } else {
+            ids.push(None);
+        }
+    }
+    let check_lhs = |lhs: &Value| -> Option<(String, String, u32)> {
+        if lhs["kind"] != "MemberExpr"
+            || lhs["isArrow"] != true
+            || one(lhs)?["kind"] != "CXXThisExpr"
+            || !receiver_matches(lhs, record)
+            || lhs["referencedMemberDecl"].as_str()?.is_empty()
+        {
+            return None;
+        }
+        let lhs_ty = ty(lhs)?;
+        if lhs_ty.contains("volatile") {
+            return None;
+        }
+        let width = unsigned_width(lhs_ty)?;
+        Some((lhs["name"].as_str()?.into(), lhs_ty.to_owned(), width))
+    };
+    if stmt["kind"] == "UnaryOperator" {
+        let subtract = match stmt["opcode"].as_str()? {
+            "++" => false,
+            "--" => true,
+            _ => return None,
+        };
+        let lhs = one(stmt)?;
+        let (field, _, width) = check_lhs(lhs)?;
+        return Some(Member::UpdateField {
+            field,
+            parameters,
+            delta: Initial::Literal(1),
+            subtract,
+            width,
+        });
+    }
+    if stmt["kind"] == "CompoundAssignOperator" {
+        let subtract = match stmt["opcode"].as_str()? {
+            "+=" => false,
+            "-=" => true,
+            _ => return None,
+        };
+        let [lhs, rhs] = children(stmt) else {
+            return None;
+        };
+        let (field, lhs_ty, width) = check_lhs(lhs)?;
+        let delta = parse_initial(rhs, &lhs_ty, &ids)?;
+        if matches!(delta, Initial::Bool(_) | Initial::Field(_)) {
+            return None;
+        }
+        return Some(Member::UpdateField {
+            field,
+            parameters,
+            delta,
+            subtract,
+            width,
+        });
+    }
+    None
 }
 
 // Only the call event is checked. A destructor may also have implicit
@@ -810,9 +923,9 @@ fn strip_promo_scalar(n: &Value) -> &Value {
     n
 }
 
-fn param_scalar_field(n: &Value, param_id: &str) -> Option<(String, String)> {
+fn param_value_field(n: &Value, param_id: &str) -> Option<(String, String)> {
     let n = strip_promo_scalar(n);
-    let member = load_with(n, scalar)?;
+    let member = load_with(n, value_type)?;
     if member["kind"] != "MemberExpr"
         || member["isArrow"] != false
         || member["referencedMemberDecl"].as_str()?.is_empty()
@@ -823,40 +936,78 @@ fn param_scalar_field(n: &Value, param_id: &str) -> Option<(String, String)> {
     if base["kind"] != "DeclRefExpr" || base["referencedDecl"]["id"].as_str()? != param_id {
         return None;
     }
-    Some((
-        member["name"].as_str()?.into(),
-        ty(n)?.to_string(),
-    ))
+    Some((member["name"].as_str()?.into(), ty(n)?.to_string()))
 }
 
-fn member_eq_param(n: &Value, param: &Value, record: &str) -> Option<Read> {
+fn collect_member_eq_param(
+    n: &Value,
+    param_id: &str,
+    record: &str,
+    templated: bool,
+    negated: bool,
+    out: &mut Vec<(String, String)>,
+) -> Option<()> {
     let n = strip_noop(n);
     if n["kind"] != "BinaryOperator" || ty(n)? != "bool" {
         return None;
     }
-    let negated = match n["opcode"].as_str()? {
-        "==" => false,
-        "!=" => true,
-        _ => return None,
-    };
-    let [a, b] = children(n) else { return None };
-    let a = strip_promo_scalar(a);
-    let b = strip_promo_scalar(b);
-    let lhs_field = scalar_field(a)?;
-    if !receiver_matches(a, record) {
-        return None;
+    match n["opcode"].as_str()? {
+        "&&" if !negated => {
+            let [a, b] = children(n) else { return None };
+            collect_member_eq_param(a, param_id, record, templated, false, out)?;
+            collect_member_eq_param(b, param_id, record, templated, false, out)?;
+            Some(())
+        }
+        "==" if !negated => {
+            let [a, b] = children(n) else { return None };
+            let a = strip_promo_scalar(a);
+            let b = strip_promo_scalar(b);
+            let lhs_field = field_with(a, value_type)?;
+            if !receiver_matches_mode(a, record, templated) {
+                return None;
+            }
+            let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
+            if ty(a)? != rhs_ty || out.iter().any(|(l, _)| l == &lhs_field) {
+                return None;
+            }
+            out.push((lhs_field, rhs_field));
+            Some(())
+        }
+        "!=" if negated => {
+            let [a, b] = children(n) else { return None };
+            let a = strip_promo_scalar(a);
+            let b = strip_promo_scalar(b);
+            let lhs_field = field_with(a, value_type)?;
+            if !receiver_matches_mode(a, record, templated) {
+                return None;
+            }
+            let (rhs_field, rhs_ty) = param_value_field(b, param_id)?;
+            if ty(a)? != rhs_ty || !out.is_empty() {
+                return None;
+            }
+            out.push((lhs_field, rhs_field));
+            Some(())
+        }
+        _ => None,
     }
+}
+
+fn member_eq_param(n: &Value, param: &Value, record: &str, templated: bool) -> Option<Read> {
     let param_id = param["id"].as_str()?;
-    let (rhs_field, rhs_ty) = param_scalar_field(b, param_id)?;
-    if ty(a)? != rhs_ty {
-        return None;
+    let param_name = param["name"].as_str()?;
+    for negated in [false, true] {
+        let mut pairs = Vec::new();
+        if collect_member_eq_param(n, param_id, record, templated, negated, &mut pairs).is_some()
+            && !pairs.is_empty()
+        {
+            return Some(Read::FieldCompareParam {
+                param: param_name.into(),
+                pairs,
+                negated,
+            });
+        }
     }
-    Some(Read::FieldCompareParam {
-        field: lhs_field,
-        param: param["name"].as_str()?.into(),
-        param_field: rhs_field,
-        negated,
-    })
+    None
 }
 
 fn collect_param_eq_fields(
@@ -879,8 +1030,8 @@ fn collect_param_eq_fields(
         }
         "==" if !negated => {
             let [a, b] = children(n) else { return None };
-            let (lf, lt) = param_scalar_field(a, lhs_id)?;
-            let (rf, rt) = param_scalar_field(b, rhs_id)?;
+            let (lf, lt) = param_value_field(a, lhs_id)?;
+            let (rf, rt) = param_value_field(b, rhs_id)?;
             if lf != rf || lt != rt || out.contains(&lf) {
                 return None;
             }
@@ -889,8 +1040,8 @@ fn collect_param_eq_fields(
         }
         "!=" if negated => {
             let [a, b] = children(n) else { return None };
-            let (lf, lt) = param_scalar_field(a, lhs_id)?;
-            let (rf, rt) = param_scalar_field(b, rhs_id)?;
+            let (lf, lt) = param_value_field(a, lhs_id)?;
+            let (rf, rt) = param_value_field(b, rhs_id)?;
             if lf != rf || lt != rt || !out.is_empty() {
                 return None;
             }
@@ -1264,7 +1415,8 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                         return Some(Member::NoOp);
                     }
                 }
-                return setter(&executable, record, false);
+                return setter(&executable, record, false)
+                    .or_else(|| update_field(&executable, record));
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
@@ -1283,8 +1435,11 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
                 let ret = one(body)?;
                 let expression = one(ret)?;
                 let record = block.qualified_name.rsplit_once("::")?.0;
+                let templated = !block.bind.template_context.is_empty();
                 if body["kind"] == "CompoundStmt" && ret["kind"] == "ReturnStmt" {
-                    if let Some(cmp) = member_eq_param(expression, &executable[0], record) {
+                    if let Some(cmp) =
+                        member_eq_param(expression, &executable[0], record, templated)
+                    {
                         return Some(Member::Getter(cmp));
                     }
                 }
@@ -2208,5 +2363,174 @@ unsigned long c2(const void* self) noexcept;
             ]
         });
         assert!(read(&diff_type).is_none());
+    }
+
+    #[test]
+    fn update_field_copy_field_setter_and_multi_field_member_eq_lower() {
+        let u64_member = |name: &str| {
+            json!({
+                "kind": "MemberExpr",
+                "name": name,
+                "isArrow": true,
+                "referencedMemberDecl": format!("f_{name}"),
+                "type": {"qualType": "unsigned long"},
+                "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "demo::S *"}}]
+            })
+        };
+        let inc_nodes = vec![json!({
+            "kind": "CompoundStmt",
+            "inner": [{
+                "kind": "UnaryOperator",
+                "opcode": "++",
+                "type": {"qualType": "unsigned long"},
+                "inner": [u64_member("_pending")]
+            }]
+        })];
+        assert_eq!(
+            update_field(&inc_nodes, "demo::S"),
+            Some(Member::UpdateField {
+                field: "_pending".into(),
+                parameters: vec![],
+                delta: Initial::Literal(1),
+                subtract: false,
+                width: 64,
+            })
+        );
+        let add_nodes = vec![
+            json!({"kind": "ParmVarDecl", "id": "p0", "name": "data", "type": {"qualType": "const char *"}}),
+            json!({"kind": "ParmVarDecl", "id": "p1", "name": "size", "type": {"qualType": "unsigned long"}}),
+            json!({
+                "kind": "CompoundStmt",
+                "inner": [{
+                    "kind": "CompoundAssignOperator",
+                    "opcode": "+=",
+                    "type": {"qualType": "unsigned long"},
+                    "inner": [
+                        u64_member("_size"),
+                        {
+                            "kind": "ImplicitCastExpr",
+                            "castKind": "LValueToRValue",
+                            "type": {"qualType": "unsigned long"},
+                            "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "unsigned long"}, "referencedDecl": {"id": "p1", "name": "size"}}]
+                        }
+                    ]
+                }]
+            }),
+        ];
+        assert_eq!(
+            update_field(&add_nodes, "demo::S"),
+            Some(Member::UpdateField {
+                field: "_size".into(),
+                parameters: vec!["data".into(), "size".into()],
+                delta: Initial::Parameter(1),
+                subtract: false,
+                width: 64,
+            })
+        );
+        let copy_setter_nodes = vec![json!({
+            "kind": "CompoundStmt",
+            "inner": [{
+                "kind": "BinaryOperator",
+                "opcode": "=",
+                "type": {"qualType": "unsigned long"},
+                "inner": [
+                    u64_member("_tail"),
+                    {
+                        "kind": "ImplicitCastExpr",
+                        "castKind": "LValueToRValue",
+                        "type": {"qualType": "unsigned long"},
+                        "inner": [u64_member("_head")]
+                    }
+                ]
+            }]
+        })];
+        assert_eq!(
+            setter(&copy_setter_nodes, "demo::S", false),
+            Some(Member::Setter {
+                parameters: vec![],
+                assignments: BTreeMap::from([("_tail".into(), Initial::Field("_head".into()))]),
+            })
+        );
+        // Multi-field pointer + scalar equality on a templated receiver.
+        let param = json!({"kind": "ParmVarDecl", "id": "po", "name": "o", "type": {"qualType": "const demo::Iter<true> &"}});
+        let eq_chunk = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "void *"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_chunk",
+                        "isArrow": true,
+                        "referencedMemberDecl": "f_chunk",
+                        "type": {"qualType": "void *const"},
+                        "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Iter<true> *"}}]
+                    }]
+                },
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "void *"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_chunk",
+                        "isArrow": false,
+                        "referencedMemberDecl": "f_chunk",
+                        "type": {"qualType": "void *const"},
+                        "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "const demo::Iter<true>"}, "referencedDecl": {"id": "po", "name": "o"}}]
+                    }]
+                }
+            ]
+        });
+        let eq_idx = json!({
+            "kind": "BinaryOperator",
+            "opcode": "==",
+            "type": {"qualType": "bool"},
+            "inner": [
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "unsigned long"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_item_index",
+                        "isArrow": true,
+                        "referencedMemberDecl": "f_idx",
+                        "type": {"qualType": "const unsigned long"},
+                        "inner": [{"kind": "CXXThisExpr", "type": {"qualType": "const demo::Iter<true> *"}}]
+                    }]
+                },
+                {
+                    "kind": "ImplicitCastExpr",
+                    "castKind": "LValueToRValue",
+                    "type": {"qualType": "unsigned long"},
+                    "inner": [{
+                        "kind": "MemberExpr",
+                        "name": "_item_index",
+                        "isArrow": false,
+                        "referencedMemberDecl": "f_idx",
+                        "type": {"qualType": "const unsigned long"},
+                        "inner": [{"kind": "DeclRefExpr", "type": {"qualType": "const demo::Iter<true>"}, "referencedDecl": {"id": "po", "name": "o"}}]
+                    }]
+                }
+            ]
+        });
+        let both = json!({"kind": "BinaryOperator", "opcode": "&&", "type": {"qualType": "bool"}, "inner": [eq_chunk, eq_idx]});
+        assert_eq!(
+            member_eq_param(&both, &param, "demo::Iter", true),
+            Some(Read::FieldCompareParam {
+                param: "o".into(),
+                pairs: vec![
+                    ("_chunk".into(), "_chunk".into()),
+                    ("_item_index".into(), "_item_index".into()),
+                ],
+                negated: false,
+            })
+        );
+        assert!(member_eq_param(&both, &param, "demo::Iter", false).is_none());
     }
 }
