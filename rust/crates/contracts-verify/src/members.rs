@@ -186,6 +186,27 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
+        // 1-parameter scalar comparison against a constant (`param == k`, `param < k`, ...).
+        if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+            if ret == "bool" {
+                if let Some((param_ty, _)) = rest.split_once(')') {
+                    if !param_ty.is_empty() && !param_ty.contains(',') && scalar(param_ty) {
+                        let inner = rhs
+                            .strip_prefix('(')
+                            .and_then(|s| s.strip_suffix(')'))
+                            .unwrap_or(rhs);
+                        let words: Vec<_> = inner.split_whitespace().collect();
+                        if matches!(
+                            words.as_slice(),
+                            [p, "==" | "!=" | "<" | "<=" | ">" | ">=", k]
+                                if ident(p) && uint_lit(k)
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         // 1-parameter scalar identity functions (e.g. `ntoh(unsigned char)`).
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if let Some((param_ty, _)) = rest.split_once(')') {
@@ -218,9 +239,17 @@ pub fn candidate(t: &TargetBlock) -> bool {
         };
         if inner.contains("&&") || inner.contains("||") {
             return inner
-                .split(['!', '(', ')', '&', '|', ' '])
-                .filter(|x| !x.is_empty())
-                .all(field);
+                .split(" && ")
+                .flat_map(|s| s.split(" || "))
+                .map(|part| part.trim().trim_start_matches(['!', '(']).trim_end_matches(')').trim())
+                .all(|atom| {
+                    let words: Vec<_> = atom.split_whitespace().collect();
+                    match words.as_slice() {
+                        [x] => field(x),
+                        [x, "==" | "!=", "0" | "nullptr"] => field_path(x),
+                        _ => false,
+                    }
+                });
         }
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
@@ -229,8 +258,8 @@ pub fn candidate(t: &TargetBlock) -> bool {
             [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
             [x, "==" | "!=" | ">", "0"] => field_path(x),
             [x, "==" | "!=", "nullptr"] => field_path(x),
-            [x, "==" | "!=", k] if uint_lit(k) => field_path(x),
-            [x, "==" | "!=", y] => field_path(x) && field_path(y),
+            [x, "==" | "!=" | "<" | "<=" | ">" | ">=", k] if uint_lit(k) => field_path(x),
+            [x, "==" | "!=" | "<" | "<=" | ">" | ">=", y] => field_path(x) && field_path(y),
             [x, "%", m] => field_path(x) && m.parse::<u128>().is_ok_and(|v| v > 1 && v.is_power_of_two()),
             _ => false,
         }
@@ -238,18 +267,53 @@ pub fn candidate(t: &TargetBlock) -> bool {
 }
 
 // Each field gets one stable slot even when referenced more than once.
+fn field_slot(f: &str, fields: &mut Vec<String>) -> usize {
+    4 * (1 + fields.iter().position(|x| x == f).unwrap_or_else(|| {
+        fields.push(f.to_owned());
+        fields.len() - 1
+    }))
+}
+
 fn boolean(p: &Predicate, fields: &mut Vec<String>) -> (String, String, String) {
     match p {
         Predicate::Field(f) => {
-            let slot = 4
-                * (1 + fields.iter().position(|x| x == f).unwrap_or_else(|| {
-                    fields.push(f.clone());
-                    fields.len() - 1
-                }));
+            let slot = field_slot(f, fields);
             (
                 format!("self.{f}"),
                 format!("cell (literal {slot})"),
                 format!("m {slot}"),
+            )
+        }
+        Predicate::Null(f) => {
+            let slot = field_slot(f, fields);
+            (
+                format!("self.{f} == nullptr"),
+                format!("equal (cell (literal {slot})) (literal 0)"),
+                format!("bit (eqb (m {slot}) 0)"),
+            )
+        }
+        Predicate::NonNull(f) => {
+            let slot = field_slot(f, fields);
+            (
+                format!("self.{f} != nullptr"),
+                format!("nonzero (cell (literal {slot}))"),
+                format!("bit (truth (m {slot}))"),
+            )
+        }
+        Predicate::Zero(f) => {
+            let slot = field_slot(f, fields);
+            (
+                format!("self.{f} == 0"),
+                format!("equal (cell (literal {slot})) (literal 0)"),
+                format!("bit (eqb (m {slot}) 0)"),
+            )
+        }
+        Predicate::NonZero(f) => {
+            let slot = field_slot(f, fields);
+            (
+                format!("self.{f} != 0"),
+                format!("nonzero (cell (literal {slot}))"),
+                format!("bit (truth (m {slot}))"),
             )
         }
         Predicate::Not(x) => {
@@ -401,51 +465,109 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         _ => return None,
                     }
                 }
-                Read::CompareConst {
-                    field,
-                    value,
-                    negated,
-                } => {
-                    let op = if *negated { "!=" } else { "==" };
+                Read::CompareConst { field, value, op } => {
                     if clause != format!("result == (self.{field} {op} {value})") {
                         return None;
                     }
-                    if *negated {
-                        (
-                            format!("negate (equal (cell (literal 4)) (literal {value}))"),
-                            format!("bit (not (truth (bit (eqb (m 4) {value}))))"),
-                            vec![field.clone()],
-                        )
-                    } else {
-                        (
+                    let (expr, want) = match op.as_str() {
+                        "==" => (
                             format!("equal (cell (literal 4)) (literal {value})"),
                             format!("bit (eqb (m 4) {value})"),
-                            vec![field.clone()],
-                        )
-                    }
+                        ),
+                        "!=" => (
+                            format!("negate (equal (cell (literal 4)) (literal {value}))"),
+                            format!("bit (not (truth (bit (eqb (m 4) {value}))))"),
+                        ),
+                        "<" => (
+                            format!("less (cell (literal 4)) (literal {value})"),
+                            format!("bit (ltb (m 4) {value})"),
+                        ),
+                        "<=" => (
+                            format!("less_equal (cell (literal 4)) (literal {value})"),
+                            format!("bit (leb (m 4) {value})"),
+                        ),
+                        ">" => (
+                            format!("less (literal {value}) (cell (literal 4))"),
+                            format!("bit (ltb {value} (m 4))"),
+                        ),
+                        ">=" => (
+                            format!("less_equal (literal {value}) (cell (literal 4))"),
+                            format!("bit (leb {value} (m 4))"),
+                        ),
+                        _ => return None,
+                    };
+                    (expr, want, vec![field.clone()])
                 }
-                Read::CompareFields {
-                    left,
-                    right,
-                    negated,
-                } if left != right => {
-                    let op = if *negated { "!=" } else { "==" };
+                Read::CompareFields { left, right, op } if left != right => {
                     if clause != format!("result == (self.{left} {op} self.{right})") {
                         return None;
                     }
-                    if *negated {
-                        (
-                            "negate (equal (cell (literal 4)) (cell (literal 8)))".into(),
-                            "bit (not (truth (bit (eqb (m 4) (m 8)))))".into(),
-                            vec![left.clone(), right.clone()],
-                        )
-                    } else {
-                        (
+                    let (expr, want) = match op.as_str() {
+                        "==" => (
                             "equal (cell (literal 4)) (cell (literal 8))".into(),
                             "bit (eqb (m 4) (m 8))".into(),
-                            vec![left.clone(), right.clone()],
-                        )
+                        ),
+                        "!=" => (
+                            "negate (equal (cell (literal 4)) (cell (literal 8)))".into(),
+                            "bit (not (truth (bit (eqb (m 4) (m 8)))))".into(),
+                        ),
+                        "<" => (
+                            "less (cell (literal 4)) (cell (literal 8))".into(),
+                            "bit (ltb (m 4) (m 8))".into(),
+                        ),
+                        "<=" => (
+                            "less_equal (cell (literal 4)) (cell (literal 8))".into(),
+                            "bit (leb (m 4) (m 8))".into(),
+                        ),
+                        ">" => (
+                            "less (cell (literal 8)) (cell (literal 4))".into(),
+                            "bit (ltb (m 8) (m 4))".into(),
+                        ),
+                        ">=" => (
+                            "less_equal (cell (literal 8)) (cell (literal 4))".into(),
+                            "bit (leb (m 8) (m 4))".into(),
+                        ),
+                        _ => return None,
+                    };
+                    (expr, want, vec![left.clone(), right.clone()])
+                }
+                Read::ParamCompareConst {
+                    name,
+                    index,
+                    value,
+                    op,
+                } => {
+                    if clause != format!("result == ({name} {op} {value})") {
+                        return None;
                     }
+                    let (expr, want) = match op.as_str() {
+                        "==" => (
+                            format!("equal (input {index}) (literal {value})"),
+                            format!("bit (eqb (args {index}) {value})"),
+                        ),
+                        "!=" => (
+                            format!("negate (equal (input {index}) (literal {value}))"),
+                            format!("bit (not (truth (bit (eqb (args {index}) {value}))))"),
+                        ),
+                        "<" => (
+                            format!("less (input {index}) (literal {value})"),
+                            format!("bit (ltb (args {index}) {value})"),
+                        ),
+                        "<=" => (
+                            format!("less_equal (input {index}) (literal {value})"),
+                            format!("bit (leb (args {index}) {value})"),
+                        ),
+                        ">" => (
+                            format!("less (literal {value}) (input {index})"),
+                            format!("bit (ltb {value} (args {index}))"),
+                        ),
+                        ">=" => (
+                            format!("less_equal (literal {value}) (input {index})"),
+                            format!("bit (leb {value} (args {index}))"),
+                        ),
+                        _ => return None,
+                    };
+                    (expr, want, vec![])
                 }
                 Read::CompareNullPtr { field, is_not_null } => {
                     let expected = if *is_not_null {
@@ -840,6 +962,9 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
         Member::Getter(Read::Parameter { .. }) => {
             !q.is_const && scalar(result) && params == result
         }
+        Member::Getter(Read::ParamCompareConst { .. }) => {
+            result == "bool" && !params.is_empty() && !params.contains(',') && scalar(params)
+        }
         Member::Getter(Read::Constant { .. }) => params.is_empty() && scalar(result),
         Member::Getter(Read::FieldCompareParam { .. }) => {
             !q.is_static && result == "bool" && !params.is_empty() && !params.contains(',')
@@ -1009,6 +1134,18 @@ bool c_sm(void* self) noexcept;
     .unwrap();
     let sm_block = &parsed_sm.target_blocks[0];
     assert!(candidate(sm_block));
+    // A leading negation may wrap a group, not just a field. Retain
+    // the candidate for exact comparison with the extracted equation.
+    for (rhs, expected) in [
+        ("!(self.required && !self.present)", true),
+        ("!(self.count == 0 || self.ptr != nullptr)", true),
+        ("!(self.required && !other.present)", false),
+    ] {
+        let mut block = sm_block.clone();
+        block.clauses.retain(|c| c.text.starts_with("result == (old("));
+        block.clauses[0].text = format!("result == {rhs}");
+        assert_eq!(candidate(&block), expected, "{rhs}");
+    }
     assert!(pure_source_contract(sm_block, &cs, &cs_eq));
     for i in 0..sm_block.clauses.len() {
         let mut mutated = sm_block.clone();
@@ -1021,7 +1158,7 @@ bool c_sm(void* self) noexcept;
     let cc_eq = Member::Getter(Read::CompareConst {
         field: "_id".into(),
         value: 1,
-        negated: false,
+        op: "==".into(),
     });
     let cc_eq_res = equation(&cc_eq, "result == (self._id == 1)").unwrap();
     assert!(equation(&cc_eq, "result == (self._id != 1)").is_none());
@@ -1030,15 +1167,23 @@ bool c_sm(void* self) noexcept;
     let cc_ne = Member::Getter(Read::CompareConst {
         field: "_id".into(),
         value: 3,
-        negated: true,
+        op: "!=".into(),
     });
     let cc_ne_res = equation(&cc_ne, "result == (self._id != 3)").unwrap();
     assert!(equation(&cc_ne, "result == (self._id == 3)").is_none());
 
+    let cc_lt = Member::Getter(Read::CompareConst {
+        field: "_id".into(),
+        value: 5,
+        op: "<".into(),
+    });
+    let cc_lt_res = equation(&cc_lt, "result == (self._id < 5)").unwrap();
+    assert!(equation(&cc_lt, "result == (self._id <= 5)").is_none());
+
     let cf_eq = Member::Getter(Read::CompareFields {
         left: "_begin".into(),
         right: "_end".into(),
-        negated: false,
+        op: "==".into(),
     });
     let cf_eq_res = equation(&cf_eq, "result == (self._begin == self._end)").unwrap();
     assert!(equation(&cf_eq, "result == (self._end == self._begin)").is_none());
@@ -1047,10 +1192,58 @@ bool c_sm(void* self) noexcept;
     let cf_ne = Member::Getter(Read::CompareFields {
         left: "_head".into(),
         right: "_tail".into(),
-        negated: true,
+        op: "!=".into(),
     });
     let cf_ne_res = equation(&cf_ne, "result == (self._head != self._tail)").unwrap();
     assert!(equation(&cf_ne, "result == (self._head == self._tail)").is_none());
+
+    let cf_ge = Member::Getter(Read::CompareFields {
+        left: "_available".into(),
+        right: "_burst_limit".into(),
+        op: ">=".into(),
+    });
+    let cf_ge_res = equation(&cf_ge, "result == (self._available >= self._burst_limit)").unwrap();
+    assert!(equation(&cf_ge, "result == (self._available > self._burst_limit)").is_none());
+
+    let pcc_eq = Member::Getter(Read::ParamCompareConst {
+        name: "b".into(),
+        index: 0,
+        value: 0,
+        op: "==".into(),
+    });
+    let pcc_eq_res = equation(&pcc_eq, "result == (b == 0)").unwrap();
+    assert!(equation(&pcc_eq, "result == (b != 0)").is_none());
+
+    let pcc_lt = Member::Getter(Read::ParamCompareConst {
+        name: "n".into(),
+        index: 0,
+        value: 8,
+        op: "<".into(),
+    });
+    let pcc_lt_res = equation(&pcc_lt, "result == (n < 8)").unwrap();
+    assert!(equation(&pcc_lt, "result == (n <= 8)").is_none());
+
+    let null_or = Member::Getter(Read::Predicate(Predicate::Or(
+        Box::new(Predicate::Null("_name".into())),
+        Box::new(Predicate::Null("_info".into())),
+    )));
+    let null_or_res = equation(
+        &null_or,
+        "result == (self._name == nullptr || self._info == nullptr)",
+    )
+    .unwrap();
+    assert!(equation(
+        &null_or,
+        "result == (self._name != nullptr || self._info == nullptr)",
+    )
+    .is_none());
+
+    let zero_and = Member::Getter(Read::Predicate(Predicate::And(
+        Box::new(Predicate::Zero("_a".into())),
+        Box::new(Predicate::Zero("_b".into())),
+    )));
+    let zero_and_res = equation(&zero_and, "result == (self._a == 0 && self._b == 0)").unwrap();
+    assert!(equation(&zero_and, "result == (self._a != 0 && self._b == 0)").is_none());
 
     let upd_add = Member::UpdateFields {
         parameters: vec!["data".into(), "size".into()],
@@ -1155,8 +1348,14 @@ bool c_sm(void* self) noexcept;
         for (i, eq) in [
             &cc_eq_res,
             &cc_ne_res,
+            &cc_lt_res,
             &cf_eq_res,
             &cf_ne_res,
+            &cf_ge_res,
+            &pcc_eq_res,
+            &pcc_lt_res,
+            &null_or_res,
+            &zero_and_res,
             &upd_add_res,
             &upd_dec_res,
             &upd_multi_res,
@@ -1177,6 +1376,6 @@ bool c_sm(void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 10);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 16);
     }
 }
