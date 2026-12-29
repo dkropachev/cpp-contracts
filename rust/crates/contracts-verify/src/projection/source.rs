@@ -210,6 +210,52 @@ fn scalar_width_and_bool(ret_ty: &str) -> Option<(u32, bool)> {
     }
 }
 
+fn parse_ast_roots(ast: &[u8]) -> Option<Vec<Value>> {
+    const MAX_NESTING: usize = 256;
+    let mut depth = 0usize;
+    let mut peak = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in ast {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => (),
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return None;
+                }
+                peak = peak.max(depth);
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+            }
+            _ => (),
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let parse = || -> Option<Vec<Value>> {
+        let mut de = serde_json::Deserializer::from_slice(ast);
+        de.disable_recursion_limit();
+        de.into_iter::<Value>().collect::<Result<Vec<_>, _>>().ok()
+    };
+    if peak < 100 {
+        return parse();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, parse)
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
 pub fn extract_direct(
     spec: &DirectSpec,
     t: &TargetBlock,
@@ -217,7 +263,7 @@ pub fn extract_direct(
     ast: &[u8],
 ) -> Option<DirectProjection> {
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
-    let (ns, class) = receiver.rsplit_once("::")?;
+    let (_, class) = receiver.rsplit_once("::")?;
     let (result_ty, suffix) = t.bind.canonical_signature.split_once(" ()")?;
     let (bits, is_bool) = scalar_width_and_bool(result_ty)?;
     if bits != spec.bits {
@@ -249,18 +295,8 @@ pub fn extract_direct(
     {
         return None;
     }
-    let roots = serde_json::Deserializer::from_slice(ast)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let tail = ns.rsplit("::").next()?;
-    let namespaces = || {
-        roots
-            .iter()
-            .filter(|n| n["kind"] == "NamespaceDecl" && n["name"] == tail)
-    };
-    let items = || namespaces().flat_map(children);
-    let cls = unique(items().filter(|d| {
+    let roots = parse_ast_roots(ast)?;
+    let cls = unique(roots.iter().filter(|d| {
         d["kind"] == "CXXRecordDecl"
             && d["completeDefinition"] == true
             && d["name"] == class
@@ -285,12 +321,9 @@ pub fn extract_direct(
             && n["loc"]["line"] == owner.line
             && n["loc"]["col"] == owner.column.unwrap_or(u64::MAX)
     };
-    let out_of_line = unique(
-        namespaces()
-            .filter(|n| n["loc"]["file"] == path_str)
-            .flat_map(children)
-            .filter(|n| matches_loc(n) && n["parentDeclContextId"] == cls["id"]),
-    );
+    let out_of_line = unique(roots.iter().filter(|n| {
+        n["loc"]["file"] == path_str && matches_loc(n) && n["parentDeclContextId"] == cls["id"]
+    }));
     let definition = if let Some(def) = out_of_line {
         let previous = unique(
             children(cls)

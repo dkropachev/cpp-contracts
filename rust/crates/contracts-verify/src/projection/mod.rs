@@ -257,22 +257,20 @@ pub fn verify(
         }
         Ok((output.stdout, dependencies(&root, &source, &dep, "unit:")?))
     };
-    let ns = match &spec {
+    let ast_filter = match &spec {
         Spec::Nullable(s) => s.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
-        Spec::Direct(_) => {
-            t.qualified_name
-                .rsplit_once("::")
-                .and_then(|(owner, _)| owner.rsplit_once("::"))
-                .ok_or("missing namespace")?
-                .0
-        }
+        Spec::Direct(_) => t
+            .qualified_name
+            .rsplit_once("::")
+            .ok_or("missing receiver")?
+            .0,
     };
-    if ns.is_empty()
-        || !ns
+    if ast_filter.is_empty()
+        || !ast_filter
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b':' || c == b'_')
     {
-        return Err("invalid namespace".into());
+        return Err("invalid ast filter".into());
     }
     let (expanded, initial_deps) = compile(&["-E"], None)?;
     let (ast, deps) = compile(
@@ -281,7 +279,7 @@ pub fn verify(
             "-Xclang",
             "-ast-dump=json",
             "-Xclang",
-            &format!("-ast-dump-filter={ns}"),
+            &format!("-ast-dump-filter={ast_filter}"),
         ],
         None,
     )?;
