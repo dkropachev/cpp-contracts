@@ -123,7 +123,7 @@ pub fn verify(
         .stdout
         .take()
         .ok_or_else(|| fail("failed to capture Clang member AST stdout"))?;
-    let found = extract_with_primary_methods(
+    let mut found = extract_with_primary_methods(
         root,
         BufReader::new(stdout),
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
@@ -138,6 +138,7 @@ pub fn verify(
     if probe_inputs.dependencies_sha256 != canonical_json_sha256(&deps)? {
         return Err(fail("member probe dependencies changed during extraction"));
     }
+    crate::dispatch::resolve(&mut found, root, &probe, profile, &flags, &["include"], &deps)?;
     let mut proofs = Vec::new();
     let mut rows = Vec::new();
     let mut project = AnTTProjectInput::new("member_equations");

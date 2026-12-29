@@ -543,6 +543,15 @@ and `source_tu_reports`. Replay checks the source and dependencies even
 for a private header that contributed only a declaration. For a
 non-template method it checks the declaration location, exact Clang type,
 qualified name, abstract record and Clang's virtual and pure flags.
+When the written type differs from the bound signature, a second probe
+uses the pinned libclang library to resolve aliases. The compiler must
+reproduce the same inventory ID, source location, qualified name, written
+type and canonical signature. Each input read by libclang must match a
+measured compiler dependency or the generated probe itself. The driver
+can also track files checked for existence. Replay retains that larger
+set and checks the library digest. The `declaration.canonicalization`
+record contains the written type, compiler USR and library digest.
+
 The declaration has no body at that location. These compiler observations
 count only toward declaration evidence. Each reachable override and any
 out-of-line definition used by a qualified call still require source and
