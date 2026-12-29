@@ -595,8 +595,18 @@ preserves the receiver or named fields declared directly in its record.
 For a nested record defined outside the class, both the previous
 declaration and the parent context must match the original record
 in the same Clang invocation. A required state predicate may be
-repeated as a postcondition under the same entry assumption. Overrides,
-specializations and executable preservation still need their own evidence.
+repeated as a postcondition under the same entry assumption. An empty
+virtual override qualifies for its own definition, including when marked
+`final`. Callers must establish the dispatch target. Specializations and
+executable preservation still need their own evidence.
+
+For an empty method with `ensures self == old(self)`, a guarded contract
+can list Boolean entry predicates on `self` or without arguments. Each
+must match a distinct declaration in order. The method must take no
+explicit arguments, modify nothing and throw no exceptions. A repeated
+receiver predicate must match the first requirement and depend only on
+the unchanged modeled state. A nullary condition such as scheduler
+availability is an entry assumption and cannot be inferred on exit.
 
 A non-template constructor can establish the whole source contract when
 Clang identifies every field and an explicit, independent initializer for

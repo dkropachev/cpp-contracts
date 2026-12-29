@@ -13,11 +13,15 @@ pub(super) fn guarded(t: &TargetBlock, eq: &Equation) -> bool {
         return false;
     };
     let q = &t.bind.qualifiers;
+    let whole = eq.clause == "self == old(self)";
     if q.is_static
-        || q.is_const
+        || (q.is_const && !whole)
         || !matches!(
-            (q.exception_specification, suffix),
-            (0, "") | (4, " noexcept")
+            (q.is_const, q.exception_specification, suffix),
+            (false, 0, "")
+                | (false, 4, " noexcept")
+                | (true, 0, " const")
+                | (true, 4, " const noexcept")
         )
     {
         return false;
@@ -25,7 +29,8 @@ pub(super) fn guarded(t: &TargetBlock, eq: &Equation) -> bool {
     let receiver = match t.stub.params.as_slice() {
         [receiver] if params.is_empty() => receiver,
         [receiver, arg]
-            if lvalue_ref_type(params)
+            if !whole
+                && lvalue_ref_type(params)
                 && !params.contains(',')
                 && ident(&arg.name)
                 && !matches!(arg.name.as_str(), "self" | "result" | "exception") =>
@@ -34,14 +39,17 @@ pub(super) fn guarded(t: &TargetBlock, eq: &Equation) -> bool {
         }
         _ => return false,
     };
-    if receiver.name != "self" || t.is_pure {
+    if receiver.name != "self"
+        || t.is_pure
+        || (whole && (!receiver.is_ref || receiver.is_const != q.is_const))
+    {
         return false;
     }
     // The modifies set is an upper bound. This implementation writes
     // neither the receiver nor the optional reference argument.
     let modifies = t.modifies();
     match modifies.as_slice() {
-        [m] if matches!(m.text.as_str(), "self" | "nothing") => (),
+        [m] if m.text == "nothing" || (!whole && m.text == "self") => (),
         [m, n]
             if m.text == "self" && t.stub.params.get(1).is_some_and(|arg| n.text == arg.name) => {}
         _ => return false,
@@ -50,32 +58,30 @@ pub(super) fn guarded(t: &TargetBlock, eq: &Equation) -> bool {
     let posts = t.ensures();
     if requires.is_empty()
         || requires.len() != t.antt_decls.len()
-        || posts.len() != 2
-        || t.clauses.len() != requires.len() + 3 + modifies.len()
-        || posts[0].text != requires[0].text
-        || posts[1].text != eq.clause
-        || eq.fields.is_empty()
-        || !eq.fields.iter().all(|name| ident(name))
+        || t.clauses.len() != requires.len() + posts.len() + 1 + modifies.len()
+        || (!whole && (eq.fields.is_empty() || !eq.fields.iter().all(|name| ident(name))))
     {
         return false;
     }
+    let repeat = match posts.as_slice() {
+        [post] if whole && post.text == eq.clause => false,
+        [first, post] if first.text == requires[0].text && post.text == eq.clause => true,
+        _ => return false,
+    };
     let mut names = std::collections::BTreeSet::new();
     for (i, (decl, clause)) in t.antt_decls.iter().zip(requires).enumerate() {
         let name = decl.name.as_str();
-        let args = if i == 0 { "self" } else { "" };
-        if !ident(name)
-            || name.as_bytes()[0].is_ascii_digit()
-            || matches!(
-                name,
-                "self" | "result" | "exception" | "true" | "false" | "old"
-            )
+        // Only a predicate on the stable receiver can be repeated on exit.
+        // Nullary environmental facts are entry assumptions only.
+        let args = match decl.params.as_slice() {
+            [arg] if arg == "self" && (whole || i == 0) => "self",
+            [] if (whole && !repeat) || i != 0 => "",
+            _ => return false,
+        };
+        if !super::guard_name(name)
+            || name == "old"
             || !names.insert(name)
             || decl.return_type != "bool"
-            || (if i == 0 {
-                decl.params != ["self"]
-            } else {
-                !decl.params.is_empty()
-            })
             || clause.text != format!("{name}({args})")
         {
             return false;
@@ -109,6 +115,41 @@ void c_wait(item& self);
             contracts_sidecar::parse_sidecar_str("item.hh.contracts.hpp", text, Some("item.hh"))
                 .unwrap();
         pure_source_contract(&sidecar.target_blocks[0], &Member::NoOp, eq)
+    }
+
+    #[test]
+    fn whole_receiver_accepts_entry_facts_without_promoting_them_to_invariants() {
+        let eq = equation(&Member::NoOp, "self == old(self)").unwrap();
+        let whole = BLOCK
+            .replace("self.x", "self")
+            .replace("modifies self", "modifies nothing");
+        let entry = whole
+            .replace("//@ ensures ready(self)\n", "")
+            .replace("ready(self)", "ready()");
+        let shared = entry
+            .replace("void ()", "void () const")
+            .replace("\"const\":false", "\"const\":true")
+            .replace("item& self", "const item& self");
+        let paired = shared.replace("ready()", "ready(self)").replace(
+            "//@ requires ready(self)",
+            "//@ antt active(self) -> bool\n//@ requires ready(self)\n//@ requires active(self)",
+        );
+        for valid in [&whole, &entry, &shared, &paired] {
+            assert!(check(valid, &eq), "{valid}");
+        }
+        for bad in [
+            whole.replace("ready(self)", "ready()"),
+            entry.replace("requires ready()", "requires ready(self)"),
+            entry.replace("modifies nothing", "modifies self"),
+            shared.replace("const item&", "item&"),
+            shared.replace("const item&", "const item"),
+            paired.replace("active(self)", "ready(self)"),
+            paired.replace("ensures self", "ensures extra(self)\n//@ ensures self"),
+            paired.replace("self == old(self)", "self == old(other)"),
+            paired.replace("throws false", "throws true"),
+        ] {
+            assert!(!check(&bad, &eq), "{bad}");
+        }
     }
 
     #[test]

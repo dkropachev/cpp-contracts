@@ -247,6 +247,14 @@ fn empty_primary_rejects_another_record_or_a_stronger_postcondition() {
         )
     };
     assert!(check(empty_block(), &ast));
+    let mut implementation = ast.clone();
+    let method = &mut implementation["inner"][0]["inner"][1];
+    method["virtual"] = json!(true);
+    method["inner"] = json!([{"kind":"CompoundStmt"},{"kind":"OverrideAttr"},{"kind":"FinalAttr"}]);
+    assert!(check(empty_block(), &implementation));
+    implementation["inner"][0]["inner"][1]["pure"] = json!(true);
+    assert!(!check(empty_block(), &implementation));
+
     for changed in [
         empty_block().replace("self.count", "self.other"),
         empty_block().replace("old(self.count)", "0"),
@@ -287,13 +295,16 @@ fn clang_binds_empty_nested_method_to_its_own_fields() {
     let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("box.hh");
-    for (field, body, expected) in [
-        ("count", "", true),
-        ("other", "", false),
-        ("count", "++count;", false),
-        ("count", "if constexpr (sizeof(T)>4) ++count;", false),
+    for (field, body, marker, expected) in [
+        ("count", "", "", true),
+        ("count", "", "override final", true),
+        ("other", "", "", false),
+        ("count", "++count;", "override final", false),
+        ("count", "++count;", "", false),
+        ("count", "if constexpr (sizeof(T)>4) ++count;", "", false),
     ] {
-        let unit=format!("namespace demo {{\ntemplate<class T> struct box {{\n int count;\n struct child {{\n mutable int {field};\n void size() const noexcept {{ {body} }}\n }};\n}};\ntemplate struct box<int>;\n}}\n");
+        let base = if marker.is_empty() { "" } else { ": base" };
+        let unit = format!("namespace demo {{\nstruct base {{ virtual void size() const noexcept = 0; }};\ntemplate<class T> struct box {{\n int count;\n struct child {base} {{\n mutable int {field};\n void size() const noexcept {marker} {{ {body} }}\n }};\n}};\ntemplate struct box<int>;\n}}\n");
         std::fs::write(&file, &unit).unwrap();
         let out = std::process::Command::new(&compiler)
             .args([
@@ -315,7 +326,7 @@ fn clang_binds_empty_nested_method_to_its_own_fields() {
             String::from_utf8_lossy(&out.stderr)
         );
         let mut block = parse(&empty_block().replace("box::size", "box::child::size"));
-        let pos = unit.find("size()").unwrap();
+        let pos = unit.rfind("size()").unwrap();
         block.bind.owner.offset = Some(pos as u64);
         block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
         block.bind.owner.line = unit[..pos].lines().count();

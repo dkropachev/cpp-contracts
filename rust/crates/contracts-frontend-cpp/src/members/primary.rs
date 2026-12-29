@@ -381,14 +381,19 @@ impl PrimaryEmpty {
             || method["name"] != name
             || method["mangledName"].is_string()
             || method["storageClass"] == "static"
-            || method["virtual"] == true
+            || method["pure"] == true
             || method["isImplicit"] == true
         {
             return None;
         }
-        let mut parts = children(method)
-            .iter()
-            .filter(|c| c["kind"] != "FullComment");
+        // Dispatch remains a separate obligation. Neither override nor
+        // final adds a statement to the selected implementation.
+        let mut parts = children(method).iter().filter(|c| {
+            !matches!(
+                c["kind"].as_str(),
+                Some("FullComment" | "FinalAttr" | "OverrideAttr")
+            )
+        });
         let body = parts.next()?;
         if parts.next().is_some() || body["kind"] != "CompoundStmt" || !children(body).is_empty() {
             return None;
