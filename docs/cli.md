@@ -1045,6 +1045,20 @@ the full Itanium symbol, the selected Clang definition, LLVM parameters
 and the complete return instruction in both binaries. Pass-by-value
 objects, templates and unknown calling conventions stay unproved.
 
+In Debug mode, the supported Clang build uses `-g` with address, undefined
+behavior and vptr sanitizers enabled. The checker accepts an empty static
+method with one or two unnamed record pointers, or an empty free function
+with one named record reference. It checks every LLVM instruction and
+requires the exact x86-64 prologue, argument stores, frame restoration and
+return. Any runtime call or access through an argument fails the check.
+
+The caller supplies a valid return slot and 24 bytes of writable private
+stack below the entry stack pointer, disjoint from caller-visible storage.
+The proof checks recovery of the saved frame pointer and the original
+return address. Private stack contents may change. For compressed DWARF
+relocations, the ELF reader validates the zlib stream and bounds each
+patch against the actual uncompressed length.
+
 The frame models the parameter values and live referents at entry.
 Preservation assumes stable values and reflexive equality. Callers must
 establish valid arguments, lifetimes and entry into this implementation.

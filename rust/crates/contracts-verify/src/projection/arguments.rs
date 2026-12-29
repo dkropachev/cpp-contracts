@@ -1,5 +1,7 @@
 //! Connect a whole-argument preservation clause to the selected ABI parameters.
 use super::Result;
+use contracts_antt::AnTTProjectInput;
+use contracts_exec::scalar_projection::arguments::spill::{frame, Frame};
 use contracts_exec::scalar_projection::arguments::{Function, Parameter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,7 +101,9 @@ pub(super) fn symbol(name: &str, parameters: &[Parameter]) -> Option<String> {
     Some(result)
 }
 
-pub(super) fn validate(b: &Value) -> Result<()> {
+pub(super) const STACK: &str = "The System V return slot is valid. The 24 bytes below entry RSP are writable private stack space, disjoint from caller-visible storage and stable through return.";
+
+pub(super) fn validate(b: &Value) -> Result<Option<Frame>> {
     let spec: Spec = serde_json::from_value(b["specification"].clone())?;
     let f: Function = serde_json::from_value(b["backend"]["projection"].clone())?;
     let name = b["name"].as_str().ok_or("missing function name")?;
@@ -111,7 +115,56 @@ pub(super) fn validate(b: &Value) -> Result<()> {
     {
         return Err("inconsistent argument preservation".into());
     }
-    Ok(())
+    let args: Vec<String> = serde_json::from_value(b["arguments"].clone())?;
+    let spill = b["backend"].get("spill_frame");
+    if args.iter().any(|a| a.starts_with("-fsanitize=")) {
+        let [_, options @ .., _, _, _, _] = args.as_slice() else {
+            return Err("incomplete stack compilation".into());
+        };
+        let dialect = options
+            .iter()
+            .find_map(|a| a.strip_prefix("-std=gnu++"))
+            .ok_or("missing dialect")?;
+        super::flags(options, &format!("c++{dialect}"), "debug")?;
+        let checked = frame(&f)?;
+        if spill != Some(&serde_json::to_value(&checked)?)
+            || b["premises"]
+                .as_array()
+                .and_then(|p| p.last())
+                .and_then(Value::as_str)
+                != Some(STACK)
+        {
+            return Err("unbound stack writes".into());
+        }
+        return Ok(Some(checked));
+    }
+    if spill.is_some() {
+        return Err("unexpected stack writes".into());
+    }
+    Ok(None)
+}
+
+// Stack slots count downwards in aligned words from the incoming return
+// address. The decoder admits only push rbp, frame setup, one or two
+// stores, pop rbp and ret. The two loads must recover these exact words.
+pub(super) fn prove_stack(project: &mut AnTTProjectInput, text: &mut String, frame: &Frame) {
+    let mut stack = "put memory 1 base".to_owned();
+    for (i, offset) in frame.argument_offsets.iter().enumerate() {
+        stack = format!("put ({stack}) {} (args {i})", -offset / 8);
+    }
+    for (name, slot, value) in [
+        ("restore_base", 1, "base"),
+        ("return_address", 0, "memory 0"),
+    ] {
+        text.push_str(&format!(
+            "
+pub {name} : (memory args : ℕ → ℕ) (base : ℕ) →
+    ({stack}) {slot} ≡ {value}
+{name} memory args base = refl
+"
+        ));
+        project.show_theorem(format!("empty_bridge.{name}"));
+    }
 }
 
 #[cfg(test)]

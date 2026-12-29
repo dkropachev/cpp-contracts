@@ -151,6 +151,66 @@ impl ElfSection {
     }
 }
 
+// ELF relocations into a compressed debug section use offsets in the
+// uncompressed section. Never interpret compressed bytes as machine code.
+const SHF_COMPRESSED: u64 = 0x800;
+fn debug_metadata(section: &ElfSection) -> bool {
+    section.sh_type == SHT_PROGBITS
+        && section.sh_flags & (SHF_EXECINSTR | SHF_ALLOC | SHF_WRITE) == 0
+        && section.name.starts_with(".debug_")
+}
+
+fn relocation_extent(section: &ElfSection, data: &[u8]) -> Result<usize, ExecError> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    if section.sh_flags & SHF_COMPRESSED == 0 {
+        return Ok(section.sh_size);
+    }
+    let invalid = || {
+        ExecError::Elf(format!(
+            "invalid compressed debug section `{}`",
+            section.name
+        ))
+    };
+    let start = section.sh_offset;
+    let raw = data
+        .get(start..start.checked_add(section.sh_size).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    // Elf64_Chdr with ELFCOMPRESS_ZLIB, zero reserved word and valid alignment.
+    if !debug_metadata(section) || raw.len() < 24 || read_u64(raw, 0)? != 1 {
+        return Err(invalid());
+    }
+    let len = read_u64(raw, 8)?;
+    let align = read_u64(raw, 16)?;
+    if len > 512 * 1024 * 1024 || (align != 0 && !align.is_power_of_two()) {
+        return Err(invalid());
+    }
+    // Check the entire stream including its checksum without allocating
+    // the advertised uncompressed size or retaining any DWARF contents.
+    let mut decoder = Decompress::new(true);
+    let mut buffer = [0; 16384];
+    let payload = &raw[24..];
+    loop {
+        let start = decoder.total_in() as usize;
+        let before = decoder.total_out();
+        let status = decoder
+            .decompress(&payload[start..], &mut buffer, FlushDecompress::None)
+            .map_err(|_| invalid())?;
+        if decoder.total_out() > len {
+            return Err(invalid());
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if decoder.total_in() as usize == start && decoder.total_out() == before {
+            return Err(invalid());
+        }
+    }
+    if decoder.total_out() != len || decoder.total_in() != payload.len() as u64 {
+        return Err(invalid());
+    }
+    Ok(len as usize)
+}
+
 /// Parsed ELF64 `SHT_RELA` relocation bound to a function symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -614,6 +674,7 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
             )));
         }
         let target_sec = &sections[target_idx];
+        let extent = relocation_extent(target_sec, data)?;
         let mut pos = sec.sh_offset;
         let end = sec.sh_offset + sec.sh_size;
         while pos < end {
@@ -630,7 +691,12 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
                     sec.name
                 )));
             }
-            let Some((_, patch_w)) = reloc_info(r_type) else {
+            let info = if r_type == 17 && debug_metadata(target_sec) {
+                Some(("R_X86_64_DTPOFF64", 8))
+            } else {
+                reloc_info(r_type)
+            };
+            let Some((_, patch_w)) = info else {
                 return Err(ExecError::Elf(format!(
                     "unsupported x86-64 relocation type {r_type} in `{}`",
                     sec.name
@@ -639,10 +705,10 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
             let rel_end = r_offset
                 .checked_add(patch_w)
                 .ok_or_else(|| ExecError::Elf("relocation offset overflow".to_string()))?;
-            if rel_end > target_sec.sh_size {
+            if rel_end > extent {
                 return Err(ExecError::Elf(format!(
                     "relocation [{r_offset:#x}, {rel_end:#x}) extends past target section `{}` (size={:#x})",
-                    target_sec.name, target_sec.sh_size
+                    target_sec.name, extent
                 )));
             }
             relas_by_target
@@ -889,4 +955,53 @@ pub fn inspect_elf64_executable_bytes(
 pub fn inspect_elf64_executable(path: &Path) -> Result<ElfExecutableInspection, ExecError> {
     let bytes = read_regular_bytes(path)?;
     inspect_elf64_executable_bytes(&bytes, &path.display().to_string())
+}
+
+#[cfg(test)]
+mod compressed_debug_tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn relocation_extent_requires_complete_non_loaded_dwarf() {
+        let len = 100_000u64;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![7; len as usize]).unwrap();
+        let mut data = [1u64, len, 8]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        data.extend(encoder.finish().unwrap());
+        let mut section = ElfSection {
+            index: 1,
+            name: ".debug_info".into(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_COMPRESSED,
+            sh_addr: 0,
+            sh_offset: 0,
+            sh_size: data.len(),
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 8,
+            sh_entsize: 0,
+        };
+        assert!(section.sh_size < len as usize);
+        assert_eq!(relocation_extent(&section, &data).unwrap(), len as usize);
+        for flag in [SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE] {
+            section.sh_flags = SHF_COMPRESSED | flag;
+            assert!(relocation_extent(&section, &data).is_err());
+        }
+        section.sh_flags = SHF_COMPRESSED;
+        for index in [0, 4, 8, 16, data.len() - 1] {
+            let mut bad = data.clone();
+            bad[index] ^= 1;
+            assert!(relocation_extent(&section, &bad).is_err());
+        }
+        section.sh_size -= 1;
+        assert!(relocation_extent(&section, &data).is_err());
+        section.sh_size += 2;
+        data.push(0);
+        assert!(relocation_extent(&section, &data).is_err());
+    }
 }
