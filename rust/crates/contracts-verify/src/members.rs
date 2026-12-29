@@ -241,11 +241,11 @@ pub fn candidate(t: &TargetBlock) -> bool {
             return inner
                 .split(" && ")
                 .flat_map(|s| s.split(" || "))
-                .map(|part| part.trim().trim_matches(|c| c == '(' || c == ')').trim())
+                .map(|part| part.trim().trim_start_matches(['!', '(']).trim_end_matches(')').trim())
                 .all(|atom| {
                     let words: Vec<_> = atom.split_whitespace().collect();
                     match words.as_slice() {
-                        [x] => field(x.trim_start_matches('!')),
+                        [x] => field(x),
                         [x, "==" | "!=", "0" | "nullptr"] => field_path(x),
                         _ => false,
                     }
@@ -1134,6 +1134,18 @@ bool c_sm(void* self) noexcept;
     .unwrap();
     let sm_block = &parsed_sm.target_blocks[0];
     assert!(candidate(sm_block));
+    // A leading negation may wrap a group, not just a field. Retain
+    // the candidate for exact comparison with the extracted equation.
+    for (rhs, expected) in [
+        ("!(self.required && !self.present)", true),
+        ("!(self.count == 0 || self.ptr != nullptr)", true),
+        ("!(self.required && !other.present)", false),
+    ] {
+        let mut block = sm_block.clone();
+        block.clauses.retain(|c| c.text.starts_with("result == (old("));
+        block.clauses[0].text = format!("result == {rhs}");
+        assert_eq!(candidate(&block), expected, "{rhs}");
+    }
     assert!(pure_source_contract(sm_block, &cs, &cs_eq));
     for i in 0..sm_block.clauses.len() {
         let mut mutated = sm_block.clone();
