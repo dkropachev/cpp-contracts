@@ -630,6 +630,46 @@ The result has `kind: inline-field-read`, `site_outcome: conditional` and
 projection plan. The verifier rejects site results as whole-symbol evidence
 in both fresh and restored builds.
 
+#### Checking a conditional call after inlining
+
+If the optimizer folds the getter into a comparison, add a
+`fallthrough_call` to `inline_site`. In this example, `choose` calls
+`selected` on the same receiver when the getter returns true.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "translation_unit": "src/feature.cc",
+  "field": "enabled",
+  "inline_site": {
+    "line": 13,
+    "column": 10,
+    "callers": ["choose"],
+    "fallthrough_call": {"when": true, "symbol": "selected"}
+  }
+}
+```
+
+The optimized LLVM byte load must feed a Boolean truncation and a direct
+conditional branch. The selected successor must start with a call or
+invoke of the named function. The sole argument is the receiver pointer,
+optionally preceded by a hidden result pointer. The caller and callee
+must be defined in the selected object.
+
+The branch and comparison may carry only the caller location in the line
+tables. The LLVM read and truncation must still carry the nested getter
+location. The machine code must compare the field with 0 or 1, then
+immediately use JE or JNE to skip a direct call. The verifier checks the
+jump boundary, the receiver register through straight-line setup, the call
+relocation and its linked destination. The address and decision theorems
+cover each selected copy and both canonical field values.
+
+The result has `kind: inline-field-branch`. Like the load check, it requires
+a live receiver at the selected instruction. It assumes a valid stack and
+the System V calling convention. It establishes which edge reaches this
+call instruction. The callee body, later control flow, other copies and
+whole-symbol coverage remain open.
+
 #### Checking a Boolean return or a method defined in a header
 
 For a pure method defined inside a class, select a single Boolean literal

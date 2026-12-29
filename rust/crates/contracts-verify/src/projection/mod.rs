@@ -294,6 +294,35 @@ load{reg} regs mem frame = refl
         ));
         project.show_theorem(format!("inline_bridge.load{reg}"));
     }
+    if item["kind"] == "inline-field-branch" {
+        let when = item["binding"]["specification"]["inline_site"]["fallthrough_call"]["when"]
+            .as_bool()
+            .ok_or("missing conditional call value")?;
+        for (i, loc) in locations.iter().enumerate() {
+            let imm = loc["branch"]["immediate"]
+                .as_u64()
+                .filter(|v| *v <= 1)
+                .ok_or("missing comparison operand")?;
+            let eq = loc["branch"]["jump_if_equal"]
+                .as_bool()
+                .ok_or("missing jump direction")?;
+            let zf = format!("equal (cell (literal 4)) (literal {imm})");
+            let jump = if eq { zf } else { format!("negate ({zf})") };
+            for value in [0, 1] {
+                let calls = u8::from((value == 1) == when);
+                let name = format!("edge_{i}_{value}");
+                // Slot 1 describes only whether this call instruction is reached.
+                code.push_str(&format!("
+pub {name} : (args frame : ℕ → ℕ) →
+    let m = put (put frame 4 {value}) 0 0 in
+    run (branch ({jump}) (finish 1 (literal 0) (literal 0)) (finish 1 (literal 1) (literal 0))) args m ≡
+    put (put (put m 0 1) 1 {calls}) 3 0
+{name} args frame = refl
+"));
+                project.show_theorem(format!("inline_bridge.{name}"));
+            }
+        }
+    }
     project.add_file("src/Lib.antt", crate::members::source_text(item, &code)?);
     Ok(project)
 }
@@ -627,11 +656,20 @@ pub fn verify(
                     layout,
                 },
             )?;
-            (vec![backend],json!([
-                "Only the listed instructions are checked. Reaching each boundary with its base register pointing at the live receiver is a premise.",
-                "Slot 4 is the initialized stable Boolean byte (0 or 1). EAX receives its zero-extended value at this step.",
-                "Clang layout and inline locations, LLVM instruction boundaries and unchanged loaded code apply. No other copy, caller behavior or dispatch is proved."
-            ]))
+            let premises = if spec.inline_site.fallthrough_call.is_some() {
+                json!([
+                    "Each comparison is reached with its base register pointing at the live receiver. Slot 4 holds a stable canonical Boolean byte.",
+                    "Clang layout and locations, LLVM instruction boundaries, unchanged code and valid stack space for argument setup and the call are assumed.",
+                    "The call receives the getter receiver under the System V ABI. The proof covers reaching or skipping this call, leaving the callee body, continuation and other copies open."
+                ])
+            } else {
+                json!([
+                    "Only the listed instructions are checked. Reaching each boundary with its base register pointing at the live receiver is a premise.",
+                    "Slot 4 is the initialized stable Boolean byte (0 or 1). EAX receives its zero-extended value at this step.",
+                    "Clang layout and inline locations, LLVM instruction boundaries and unchanged loaded code apply. No other copy, caller behavior or dispatch is proved."
+                ])
+            };
+            (vec![backend], premises)
         }
         Selection::Nullable(spec) => {
             let projection = source::extract(spec, first, &source, &ast)
@@ -740,8 +778,13 @@ pub fn verify(
             "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":sha256_bytes(&db),"arguments":args,
             "preprocessed_sha256":sha256_bytes(&expanded),"dependencies_sha256":canonical_json_sha256(&deps)?,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
-            Selection::Inline(_) => {
-                let mut item = json!({"kind":"inline-field-read","binding":binding,
+            Selection::Inline(spec) => {
+                let kind = if spec.inline_site.fallthrough_call.is_some() {
+                    "inline-field-branch"
+                } else {
+                    "inline-field-read"
+                };
+                let mut item = json!({"kind":kind,"binding":binding,
                     "antt_receipt":run(scalar_project(&binding,false)?)?,
                     "site_outcome":"conditional","symbol_outcome":"unproved","whole_project_complete":false});
                 item["bridge"] = run(inline_bridge(&item)?)?;
@@ -850,7 +893,7 @@ impl Checked {
             &request.database,
             &request.image,
         )?;
-        if source["kind"] == "inline-field-read" {
+        if source.get("site_outcome").is_some() {
             return Err("inline site evidence cannot discharge a whole implementation".into());
         }
         let reports = if source["kind"] == "scalar-projections" {
