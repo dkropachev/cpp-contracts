@@ -552,6 +552,13 @@ can also track files checked for existence. Replay retains that larger
 set and checks the library digest. The `declaration.canonicalization`
 record contains the written type, compiler USR and library digest.
 
+Clang can mark a project file as a system header when a generated
+system header includes it. The canonical type lookup can visit that
+file if it owns a selected declaration, the project scope includes it
+and the dependency hashes match. Ordinary inventory still skips system
+headers. A pure virtual method can explicitly override a base method.
+The override attribute does not supply an implementation.
+
 The declaration has no body at that location. These compiler observations
 count only toward declaration evidence. Each reachable override and any
 out-of-line definition used by a qualified call still require source and
