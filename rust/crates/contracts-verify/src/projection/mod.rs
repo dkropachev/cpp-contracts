@@ -717,6 +717,7 @@ pub fn verify(
         Ok((output.stdout, dependencies(&root, &unit, &dep, "unit:")?))
     };
     let ns = match &selection {
+        Selection::Reference(spec) if spec.parameter.is_some() => &first.qualified_name,
         Selection::Arguments(_) if !first.bind.qualifiers.is_static => &first.qualified_name,
         Selection::Arguments(_) => receiver,
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
@@ -842,7 +843,7 @@ pub fn verify(
         }
         Selection::Reference(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
-            let field = source::reference(&spec.reference, first, &source, &roots)
+            let field = source::reference(spec, first, &source, &roots)
                 .ok_or("unsupported direct reference or contract")?;
             let backend = contracts_exec::scalar_projection::reference::check(
                 &field, layout, &ir, &rebuilt, image,

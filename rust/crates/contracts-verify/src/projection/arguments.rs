@@ -13,7 +13,7 @@ pub(super) struct Spec {
     pub translation_unit: Option<String>,
 }
 
-fn ident(name: &str) -> bool {
+pub(super) fn ident(name: &str) -> bool {
     !name.is_empty()
         && !name.as_bytes()[0].is_ascii_digit()
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')

@@ -15,6 +15,8 @@ pub struct Reference {
     pub referent: String,
     pub spelling: String,
     pub inline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<super::arguments::Parameter>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +43,33 @@ impl Address {
     }
 }
 
+// Clang emits elaborated class names and separates nested closing
+// brackets in a layout dump. Keep the exact row for the offset lookup.
+fn layout_type<'a>(layout: &'a str, canonical: &str) -> Result<&'a str> {
+    let base = canonical.split('<').next();
+    let mut matching = layout.lines().filter_map(|line| {
+        let tag = line.trim().strip_prefix("0 | ")?;
+        let name = tag
+            .strip_prefix("struct ")
+            .or_else(|| tag.strip_prefix("class "))?;
+        if name.split('<').next() != base {
+            return None;
+        }
+        let normalized = name
+            .replace("<class ", "<")
+            .replace("<struct ", "<")
+            .replace(", class ", ", ")
+            .replace(", struct ", ", ")
+            .replace("> >", ">>");
+        (normalized == canonical).then_some(name)
+    });
+    let name = matching.next().ok_or_else(bad)?;
+    if matching.next().is_some() {
+        return Err(bad());
+    }
+    Ok(name)
+}
+
 fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
     let ty = f.referent.as_str();
     let scalar = match ty {
@@ -58,6 +87,11 @@ fn location(f: &Reference, layout: &str) -> Result<(Record, Address)> {
         };
         (bytes, bytes, spelling.to_owned())
     } else {
+        let ty = if f.parameter.is_some() && ty.contains('<') {
+            layout_type(layout, ty)?
+        } else {
+            ty
+        };
         let (sub, _) = record_layout(layout, ty, None)?;
         let class = format!("0 | class {ty}");
         let tag = if layout.lines().any(|s| s.trim() == class) {
@@ -106,7 +140,11 @@ fn llvm(f: &Reference, rec: &Record, addr: &Address, ir: &str) -> Result<()> {
             effects,
             "captures(ret: address, provenance) ",
             " local_unnamed_addr",
-            " align 2 {",
+            if f.parameter.is_some() {
+                " {"
+            } else {
+                " align 2 {"
+            },
         )
     };
     let head = format!(
@@ -172,6 +210,23 @@ mod tests {
 }";
 
     #[test]
+    fn template_layout_must_uniquely_match_all_arguments() {
+        let layout = "0 | class demo::pair<struct demo::left, class demo::box<int> >";
+        let ty = "demo::pair<demo::left, demo::box<int>>";
+        assert_eq!(
+            layout_type(layout, ty).unwrap(),
+            "demo::pair<struct demo::left, class demo::box<int> >"
+        );
+        assert!(layout_type(layout, "demo::pair<demo::left, demo::box<long>>").is_err());
+        assert!(layout_type(&format!("{layout}\n0 | struct {ty}"), ty).is_err());
+        assert!(layout_type(
+            "0 |   class demo::pair<struct demo::left, class demo::box<int> > field",
+            ty
+        )
+        .is_err());
+    }
+
+    #[test]
     fn reference_requires_exact_subobject_and_no_load() {
         let f = Reference {
             symbol: "get".into(),
@@ -180,6 +235,7 @@ mod tests {
             referent: "demo::data".into(),
             spelling: "data".into(),
             inline: true,
+            parameter: None,
         };
         let (record, mut addr) = location(&f, LAYOUT).unwrap();
         llvm(&f, &record, &addr, IR).unwrap();

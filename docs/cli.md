@@ -929,6 +929,26 @@ declaration, its size and alignment, and the byte displacement within
 the receiver. It rejects conversions, reference members, temporaries and
 loads of the field value.
 
+For a namespace function such as
+`const info& select(const view& item) noexcept { return item.second; }`,
+supply the parameter name as well.
+
+```json
+{
+  "target_id": "clang:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "reference": "second",
+  "parameter": "item"
+}
+```
+
+This form requires exactly one named lvalue reference to a record and
+the postcondition `result == item.second`. The result and argument must
+agree on const qualification. Each overload needs its own target ID.
+The verifier checks the argument declaration, the direct field expression,
+the full linker name and the field type in the receiver layout. The first
+System V argument supplies the receiver address. The caller must keep the
+argument and its selected field alive while using the returned reference.
+
 The source theorem puts the field address in the return slot while
 preserving the modeled frame. The bridge relates it to the receiver
 address plus the layout displacement. LLVM must return the matching

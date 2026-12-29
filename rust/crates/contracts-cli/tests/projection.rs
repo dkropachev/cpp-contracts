@@ -146,6 +146,20 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["binding"]["specification"]["parameter"].is_string() {
+        for path in [
+            "/source/binding/backend/projection/parameter/name",
+            "/source/binding/backend/projection/parameter/ty",
+            "/source/binding/specification/parameter",
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = json!("other");
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "reference-projection" {
         for (path, value) in [
             ("/source/binding/backend/address/offset", json!(7)),
@@ -986,6 +1000,84 @@ struct deferred : callback {
             body.replace("override {}", &format!("override {{ {stmt} }}")),
         )
         .unwrap();
+        build(root)(ExitCode::ToolOrIntegrityError);
+    }
+}
+
+#[test]
+fn free_references_bind_the_parameter_and_exact_overload() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct view { unsigned long padding[49], first, second; };
+namespace detail {
+const unsigned long& select(const view& item) noexcept { return item.second; }
+unsigned long& select(view& item) noexcept { return item.second; }
+}
+}
+int main(){return 0;}
+"#;
+    let src = root.join("include/view.cc");
+    fs::write(&src, body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let spec = root.join("spec.json");
+    let side = root.join("include/view.cc.contracts.hpp");
+    let rule = json!({"target_id":id,"reference":"second","parameter":"item"});
+    let run = build(root);
+    for (cv, expected) in [
+        ("const ", "_ZN4demo6detail6selectERKNS_4viewE"),
+        ("", "_ZN4demo6detail6selectERNS_4viewE"),
+    ] {
+        let offset = body.find(&format!("select({cv}view&")).unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":body[..offset].lines().count(),
+            "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":format!("{cv}unsigned long &({cv}demo::view &) noexcept"),
+            "qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let contract=format!("//@ target demo::detail::select({cv}demo::view &) noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == item.second\n//@ throws false\n//@ modifies nothing\n{cv}unsigned long& contract_aaaaaaaaaaaaaaaaaaaa({cv}view& item) noexcept;\n");
+        fs::write(&side, &contract).unwrap();
+        fs::write(&spec, rule.to_string()).unwrap();
+        let proof = run(ExitCode::Pass);
+        let b = &proof["binding"]["backend"];
+        assert_eq!(b["body"]["symbol"], expected);
+        assert_eq!(b["address"]["offset"], 400);
+        assert_eq!(b["body"]["code"], "488d8790010000c3");
+        assert_eq!(
+            b["projection"]["parameter"]["ty"],
+            format!("{cv}demo::view &")
+        );
+        for (from, to) in [
+            ("demo::detail::select", "other::detail::select"),
+            ("item.second", "item.first"),
+            ("demo::view &", "other::view &"),
+            ("modifies nothing", "modifies item"),
+            ("unsigned long &(", "long &("),
+        ] {
+            fs::write(&side, contract.replace(from, to)).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+        fs::write(&side, &contract).unwrap();
+        for field in ["parameter", "reference"] {
+            let mut wrong = rule.clone();
+            wrong[field] = json!("other");
+            fs::write(&spec, wrong.to_string()).unwrap();
+            run(ExitCode::ToolOrIntegrityError);
+        }
+    }
+    fs::write(&spec, rule.to_string()).unwrap();
+    for statement in [
+        "return item.first;",
+        "return (item.second);",
+        "return *&item.second;",
+    ] {
+        fs::write(&src, body.replace("return item.second;", statement)).unwrap();
         build(root)(ExitCode::ToolOrIntegrityError);
     }
 }

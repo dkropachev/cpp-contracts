@@ -454,6 +454,30 @@ fn method_symbol(t: &TargetBlock, definition: &Value) -> Option<String> {
     Some(symbol)
 }
 
+fn free_definition<'a>(t: &TargetBlock, path: &Path, roots: &'a [Value]) -> Option<&'a Value> {
+    let owner = &t.bind.owner;
+    let (_, name) = t.qualified_name.rsplit_once("::")?;
+    owner.column?;
+    owner.offset?;
+    let file = path.to_str()?;
+    let decl = unique(roots.iter().filter(|n| {
+        n["kind"] == "FunctionDecl"
+            && n["name"] == name
+            && n["loc"]["file"] == file
+            && n["loc"]["line"] == owner.line
+            && n["loc"]["col"].as_u64() == owner.column
+            && n["loc"]["offset"].as_u64() == owner.offset
+    }))?;
+    if decl.get("storageClass").is_some()
+        || decl["inline"] == true
+        || decl["isImplicit"] == true
+        || decl["variadic"] == true
+    {
+        return None;
+    }
+    Some(decl)
+}
+
 pub(super) fn arguments(
     spec: &super::arguments::Spec,
     t: &TargetBlock,
@@ -464,7 +488,6 @@ pub(super) fn arguments(
     use contracts_frontend_cpp::members::Member;
     let q = &t.bind.qualifiers;
     let owner = &t.bind.owner;
-    let (_, name) = t.qualified_name.rsplit_once("::")?;
     let definition = if q.is_static {
         let d = resolve(t, path, roots)?;
         if !d.inline || d.definition["storageClass"] != "static" {
@@ -472,19 +495,7 @@ pub(super) fn arguments(
         }
         d.definition
     } else {
-        let file = path.to_str()?;
-        let decl = unique(roots.iter().filter(|n| {
-            n["kind"] == "FunctionDecl"
-                && n["name"] == name
-                && n["loc"]["file"] == file
-                && n["loc"]["line"] == owner.line
-                && n["loc"]["col"].as_u64() == owner.column
-                && n["loc"]["offset"].as_u64() == owner.offset
-        }))?;
-        if decl.get("storageClass").is_some() || decl["inline"] == true {
-            return None;
-        }
-        decl
+        free_definition(t, path, roots)?
     };
     let suffix = match q.exception_specification {
         0 => "",
@@ -932,14 +943,124 @@ pub(super) fn scalar(
     })
 }
 
-/// Bind a direct reference return without stripping conversions. A reference
-/// member, adjusted base, temporary or second receiver is a different operation.
-pub(super) fn reference(
+fn parameter_reference(
     name: &str,
+    parameter: &str,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::reference::Reference> {
+    use contracts_exec::scalar_projection::{arguments::Parameter, reference::Reference};
+    use contracts_frontend_cpp::members::{Member, Read};
+    let q = &t.bind.qualifiers;
+    let suffix = match q.exception_specification {
+        0 => "",
+        4 => " noexcept",
+        _ => return None,
+    };
+    let (result, input) = t
+        .bind
+        .canonical_signature
+        .strip_suffix(suffix)?
+        .strip_suffix(')')?
+        .split_once(" &(")?;
+    let cv = if input.starts_with("const ") {
+        "const "
+    } else {
+        ""
+    };
+    let receiver = input.strip_prefix(cv)?.strip_suffix(" &")?;
+    let referent = result.strip_prefix(cv)?;
+    let [stub] = t.stub.params.as_slice() else {
+        return None;
+    };
+    if !super::arguments::ident(name)
+        || !super::arguments::ident(parameter)
+        || matches!(parameter, "self" | "result" | "exception")
+        || stub.name != parameter
+        || t.stub.return_type == "void"
+        || t.status != contracts_schema::AnnotationStatus::Ready
+        || q.is_static
+        || q.is_const
+        || !t.is_pure
+        || referent.is_empty()
+        || referent.contains(['*', '&', '[', ']', '(', ')'])
+        || referent.starts_with("const ")
+        || referent.contains("volatile")
+    {
+        return None;
+    }
+    let definition = free_definition(t, path, roots)?;
+    let [arg, body] = children(definition) else {
+        return None;
+    };
+    let member = only(only(body, "ReturnStmt")?, "MemberExpr")?;
+    let base = only(member, "DeclRefExpr")?;
+    let decl = &base["referencedDecl"];
+    let spelling = member["type"]["qualType"].as_str()?.strip_prefix(cv)?;
+    let input_spelling = arg["type"]["qualType"].as_str()?;
+    let record = input_spelling.strip_prefix(cv)?.strip_suffix(" &")?;
+    if (record != receiver && Some(record) != receiver.rsplit("::").next())
+        || arg["kind"] != "ParmVarDecl"
+        || arg["name"] != parameter
+        || !children(arg).is_empty()
+        || arg["id"].as_str()?.is_empty()
+        || decl["id"] != arg["id"]
+        || decl["kind"] != "ParmVarDecl"
+        || decl["name"] != parameter
+        || decl["type"] != arg["type"]
+        || base["valueCategory"] != "lvalue"
+        || !children(base).is_empty()
+        || base["type"]["qualType"] != format!("{cv}{record}")
+        || body["kind"] != "CompoundStmt"
+        || member["name"] != name
+        || member["valueCategory"] != "lvalue"
+        || member["isArrow"] != false
+        || member["referencedMemberDecl"].as_str()?.is_empty()
+        || ty(member)? != result
+        || definition["type"]["qualType"] != format!("{cv}{spelling} &({input_spelling}){suffix}")
+    {
+        return None;
+    }
+    let read = Member::Getter(Read::ParamField {
+        param: parameter.into(),
+        field: name.into(),
+    });
+    let eq = crate::members::equation(&read, &format!("result == {parameter}.{name}"))?;
+    if !crate::members::pure_source_contract(t, &read, &eq) {
+        return None;
+    }
+    let param = Parameter {
+        name: parameter.into(),
+        ty: input.into(),
+    };
+    let symbol = super::arguments::symbol(&t.qualified_name, std::slice::from_ref(&param))?;
+    if definition["mangledName"] != symbol {
+        return None;
+    }
+    Some(Reference {
+        symbol,
+        receiver: receiver.into(),
+        name: name.into(),
+        referent: referent.into(),
+        spelling: spelling.into(),
+        inline: false,
+        parameter: Some(param),
+    })
+}
+
+/// Bind a direct reference return without stripping conversions. A reference
+/// member, adjusted base, temporary or second receiver is a different operation.
+pub(super) fn reference(
+    spec: &super::reference::Spec,
+    t: &TargetBlock,
+    path: &Path,
+    roots: &[Value],
+) -> Option<contracts_exec::scalar_projection::reference::Reference> {
+    let name = spec.reference.as_str();
+    if let Some(parameter) = &spec.parameter {
+        return parameter_reference(name, parameter, t, path, roots);
+    }
     let Definition {
         record,
         definition,
@@ -1005,6 +1126,7 @@ pub(super) fn reference(
         receiver: receiver.to_owned(),
         name: name.to_owned(),
         referent: referent.to_owned(),
+        parameter: None,
         spelling: spelling.to_owned(),
         inline,
     })

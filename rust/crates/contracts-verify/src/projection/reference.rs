@@ -11,6 +11,8 @@ pub(super) struct Spec {
     pub target_id: String,
     pub reference: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub translation_unit: Option<String>,
 }
 
@@ -28,13 +30,22 @@ pub(super) fn offset(binding: &Value) -> Result<u32> {
         .as_u64()
         .ok_or("missing receiver alignment")?;
     let body = json!(a.body(&f.symbol)?);
+    let name = binding["name"].as_str().ok_or("missing function name")?;
+    let owner_matches = match (&spec.parameter, &f.parameter) {
+        (None, None) => name.rsplit_once("::").map(|(r, _)| r) == Some(f.receiver.as_str()),
+        (Some(parameter), Some(arg)) => {
+            !f.inline
+                && parameter == &arg.name
+                && super::arguments::ident(parameter)
+                && arg.ty.strip_prefix("const ").unwrap_or(&arg.ty) == format!("{} &", f.receiver)
+                && super::arguments::symbol(name, std::slice::from_ref(arg)).as_deref()
+                    == Some(f.symbol.as_str())
+        }
+        _ => false,
+    };
     if f.name != spec.reference
         || f.referent.is_empty()
-        || binding["name"]
-            .as_str()
-            .and_then(|s| s.rsplit_once("::"))
-            .map(|(r, _)| r)
-            != Some(f.receiver.as_str())
+        || !owner_matches
         || !align.is_power_of_two()
         || !a.align.is_power_of_two()
         || a.align as u64 > align
