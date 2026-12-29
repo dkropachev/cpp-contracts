@@ -22,6 +22,7 @@ pub mod linked;
 pub mod llvm_ir;
 pub mod matrix;
 pub mod optional;
+pub mod scalar_projection;
 pub mod pilot;
 pub mod rust_m2;
 pub mod target_x86_64;

@@ -68,6 +68,8 @@ fn reloc_info(r_type: u32) -> Option<(&'static str, usize)> {
         10 => Some(("R_X86_64_32", 4)),
         11 => Some(("R_X86_64_32S", 4)),
         19 => Some(("R_X86_64_TLSGD", 4)),
+        22 => Some(("R_X86_64_GOTTPOFF", 4)),
+        23 => Some(("R_X86_64_TPOFF32", 4)),
         24 => Some(("R_X86_64_PC64", 8)),
         26 => Some(("R_X86_64_GOTPC32", 4)),
         41 => Some(("R_X86_64_GOTPCRELX", 4)),
