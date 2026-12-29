@@ -34,8 +34,25 @@ fn nesting(text: &str) -> Result<usize, Error> {
 }
 
 pub(super) fn declaration(text: &str) -> Result<Value, Error> {
+    bounded(text, |mut reader| {
+        let value = Value::deserialize(&mut reader)?;
+        reader.end()?;
+        Ok(value)
+    })
+}
+
+/// Read the stream of JSON roots emitted by a filtered Clang AST dump.
+/// Apply the depth limit independently of how many roots were returned.
+pub fn declarations(text: &str) -> Result<Vec<Value>, Error> {
+    bounded(text, |reader| reader.into_iter().collect())
+}
+
+fn bounded<T: Send>(
+    text: &str,
+    parse: impl FnOnce(Deserializer<serde_json::de::StrRead<'_>>) -> Result<T, Error> + Send,
+) -> Result<T, Error> {
     if nesting(text)? < 100 {
-        return serde_json::from_str(text);
+        return parse(Deserializer::from_str(text));
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -43,9 +60,7 @@ pub(super) fn declaration(text: &str) -> Result<Value, Error> {
             .spawn_scoped(scope, || {
                 let mut reader = Deserializer::from_str(text);
                 reader.disable_recursion_limit();
-                let value = Value::deserialize(&mut reader)?;
-                reader.end()?;
-                Ok(value)
+                parse(reader)
             })
             .map_err(Error::custom)?
             .join()
@@ -58,7 +73,11 @@ fn accepts_deep_clang_records_but_keeps_a_bound() {
     let record = |n: usize| format!("{}null{}", r#"{"inner":["#.repeat(n), "]}".repeat(n));
     assert!(declaration(&record(128)).is_ok());
     assert!(declaration(&record(129)).is_err());
-    assert!(declaration(&(record(80) + " []")).is_err());
+    let stream = record(80) + " []";
+    assert!(declaration(&stream).is_err());
+    assert_eq!(declarations(&stream).unwrap().len(), 2);
+    assert!(declarations(&("[] ".to_string() + &record(129))).is_err());
+    assert!(declarations(&(stream + " {")).is_err());
     assert!(declaration(&record(80).replace("null", "]")).is_err());
     let quoted = serde_json::json!({"text":"\\\"[]{}\\\\".repeat(512)}).to_string();
     assert_eq!(nesting(&quoted).unwrap(), 1);

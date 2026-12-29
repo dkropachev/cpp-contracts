@@ -173,14 +173,24 @@ fn direct_getters_require_exact_equations_and_linked_bytes() {
     let body = "#include <cstddef>
 namespace demo {
 struct view {
- unsigned long pad, count;
+ unsigned int serial, padding;
+ unsigned long count;
  bool flag;
+ unsigned char tag;
+ short delta;
+ unsigned long pad;
+ unsigned int number() const {return serial;}
+ unsigned char code() const;
+ short difference() const noexcept;
  /// Current counter.
  unsigned long size() const;
  bool enabled() const;
 };
 unsigned long view::size() const {return count;}
 bool view::enabled() const {return flag;}
+auto retained = &view::number;
+unsigned char view::code() const {return tag;}
+short view::difference() const noexcept {return delta;}
 }
 int main(){return 0;}
 ";
@@ -191,15 +201,23 @@ int main(){return 0;}
     for (prefix, name, ty, field) in [
         ("a", "size", "unsigned long", "count"),
         ("b", "enabled", "bool", "flag"),
+        ("c", "number", "unsigned int", "serial"),
+        ("d", "code", "unsigned char", "tag"),
+        ("e", "difference", "short", "delta"),
     ] {
+        let (ex, specifier) = if name == "difference" {
+            (4, " noexcept")
+        } else {
+            (0, "")
+        };
         let id = format!("clang:{}", prefix.repeat(64));
         let offset = body.rfind(&format!("{name}()")).unwrap();
         let line = body[..offset].lines().count();
         let column = offset - body[..offset].rfind('\n').unwrap();
         let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":column,"offset":offset},
-            "ownership":"definition","canonical_signature":format!("{ty} () const"),"qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+            "ownership":"definition","canonical_signature":format!("{ty} () const{specifier}"),"qualifiers":{"const":true,"static":false,"exception_specification":ex,"ref":"none"},
             "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
-        sidecar.push_str(&format!("//@ target demo::view::{name}() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\n{ty} contract_{}(const view& self);\n\n",prefix.repeat(20)));
+        sidecar.push_str(&format!("//@ target demo::view::{name}() const{specifier}\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\n{ty} contract_{}(const view& self);\n\n",prefix.repeat(20)));
         getters.push(json!({"target_id":id,"field":field}));
     }
     fs::write(root.join("include/view.cc.contracts.hpp"), &sidecar).unwrap();
@@ -211,7 +229,14 @@ int main(){return 0;}
     let report = run(ExitCode::Pass);
 
     let reports = report["projections"].as_array().unwrap();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 5);
+    for (r, (offset, bits)) in reports
+        .iter()
+        .zip([(8, 64), (16, 8), (0, 32), (17, 8), (18, 16)])
+    {
+        assert_eq!(r["binding"]["backend"]["access"]["bits"], bits);
+        assert_eq!(r["binding"]["backend"]["access"]["offset"], offset);
+    }
     assert_eq!(reports[0]["binding"]["backend"]["access"]["offset"], 8);
     assert_eq!(reports[1]["binding"]["backend"]["access"]["offset"], 16);
     let off = reports[1]["binding"]["backend"]["linked_image"]["locations"][1]["file_offset"]

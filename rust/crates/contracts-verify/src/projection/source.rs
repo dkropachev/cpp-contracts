@@ -51,10 +51,7 @@ pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<
     {
         return None;
     }
-    let roots = serde_json::Deserializer::from_slice(ast)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+    let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(ast).ok()?).ok()?;
     let tail = ns.rsplit("::").next()?;
     let namespaces = || {
         roots
@@ -194,7 +191,7 @@ pub fn extract(spec: &Spec, t: &TargetBlock, path: &Path, ast: &[u8]) -> Option<
     })
 }
 
-/// Match an out-of-line getter with its declaration and the field in the
+/// Match a getter with its declaration and the field in the
 /// same record. Clang spells aliases on method types but desugars the read.
 pub(super) fn scalar(
     getter: &super::Getter,
@@ -205,66 +202,102 @@ pub(super) fn scalar(
     let (receiver, method) = t.qualified_name.rsplit_once("::")?;
     let class = receiver.rsplit("::").next()?;
     if t.status != contracts_schema::AnnotationStatus::Ready
-        || !t.bind.qualifiers.is_const
         || !crate::members::pure_projection(t, &getter.field)
     {
         return None;
     }
-    let boolean = match t.bind.canonical_signature.as_str() {
-        "bool () const" => true,
-        "unsigned long () const" | "unsigned long long () const" => false,
+    let (ret, suffix) = t.bind.canonical_signature.split_once(" ()")?;
+    let (bits, signed) = match ret {
+        "bool" | "unsigned char" => (8, false),
+        "signed char" | "char" => (8, true),
+        "unsigned short" => (16, false),
+        "short" => (16, true),
+        "unsigned int" => (32, false),
+        "int" => (32, true),
+        "unsigned long" | "unsigned long long" => (64, false),
+        "long" | "long long" => (64, true),
         _ => return None,
     };
+    let boolean = ret == "bool";
     let owner = &t.bind.owner;
-    let definition = unique(roots.iter().filter(|n| {
-        n["kind"] == "CXXMethodDecl"
-            && n["name"] == method
-            && n["loc"]["file"] == path.to_str().unwrap_or_default()
-            && n["loc"]["line"] == owner.line
-            && n["loc"]["col"].as_u64() == owner.column
-            && n["loc"]["offset"].as_u64() == owner.offset
-    }))?;
     let record = unique(roots.iter().filter(|n| {
-        n["kind"] == "CXXRecordDecl"
-            && n["name"] == class
-            && n["completeDefinition"] == true
-            && n["id"] == definition["parentDeclContextId"]
+        n["kind"] == "CXXRecordDecl" && n["name"] == class && n["completeDefinition"] == true
     }))?;
     if owner.column.is_none() || owner.offset.is_none() || record["tagUsed"] == "union" {
         return None;
     }
-    let prev = unique(children(record).iter().filter(|d| {
-        d["kind"] == "CXXMethodDecl" && d["id"] == definition["previousDecl"] && d["name"] == method
-    }))?;
+    let path = path.to_str()?;
+    let matches = |n: &Value| {
+        n["kind"] == "CXXMethodDecl"
+            && n["name"] == method
+            && n["loc"]["line"] == owner.line
+            && n["loc"]["col"].as_u64() == owner.column
+            && n["loc"]["offset"].as_u64() == owner.offset
+    };
+    // The class filter emits out-of-line methods as independent AST roots.
+    // In-class methods must be in the translation unit itself.
+    let outside = roots.iter().filter(|n| {
+        matches(n) && n["loc"]["file"] == path && n["parentDeclContextId"] == record["id"]
+    });
+    let inside = children(record).iter().filter(|n| {
+        matches(n)
+            && record["loc"]["file"] == path
+            && n["loc"]["file"].as_str().is_none_or(|file| file == path)
+    });
+    let definition = unique(outside.chain(inside))?;
+    let inline = definition.get("parentDeclContextId").is_none();
+    let decl = if !inline {
+        let prev = unique(children(record).iter().filter(|d| {
+            d["kind"] == "CXXMethodDecl"
+                && d["id"] == definition["previousDecl"]
+                && d["name"] == method
+        }))?;
+        if children(prev).iter().any(|n| n["kind"] != "FullComment") {
+            return None;
+        }
+        prev
+    } else {
+        definition
+    };
     let field = unique(
         children(record)
             .iter()
             .filter(|d| d["kind"] == "FieldDecl" && d["name"] == getter.field),
     )?;
     let symbol = definition["mangledName"].as_str()?;
-    let read = only(
-        only(only(definition, "CompoundStmt")?, "ReturnStmt")?,
-        "ImplicitCastExpr",
+    let body = unique(
+        children(definition)
+            .iter()
+            .filter(|n| n["kind"] != "FullComment"),
     )?;
+    if body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let read = only(only(body, "ReturnStmt")?, "ImplicitCastExpr")?;
     let member = only(read, "MemberExpr")?;
     let this = only(member, "CXXThisExpr")?;
     let spelling = field["type"]["qualType"].as_str()?;
-    if prev["mangledName"] != symbol
-        || prev["virtual"] == true
-        || prev["storageClass"] == "static"
-        || children(prev).iter().any(|n| n["kind"] != "FullComment")
-        || prev["type"] != definition["type"]
+    let cv = if t.bind.qualifiers.is_const {
+        "const "
+    } else {
+        ""
+    };
+    if decl["mangledName"] != symbol
+        || decl["virtual"] == true
+        || decl["storageClass"] == "static"
+        || decl["isImplicit"] == true
+        || decl["type"] != definition["type"]
         || field["isBitfield"] == true
         || field["mutable"] == true
-        || ty(definition)? != format!("{spelling} () const")
-        || format!("{} () const", ty(field)?) != t.bind.canonical_signature
+        || ty(definition)? != format!("{spelling} (){suffix}")
+        || ty(field)? != ret
         || read["castKind"] != "LValueToRValue"
         || ty(read)? != ty(field)?
         || member["referencedMemberDecl"] != field["id"]
         || member["isArrow"] != true
         || member["name"] != getter.field
-        || ty(member)? != format!("const {}", ty(field)?)
-        || ty(this)? != format!("const {receiver} *")
+        || ty(member)? != format!("{cv}{}", ty(field)?)
+        || ty(this)? != format!("{cv}{receiver} *")
     {
         return None;
     }
@@ -274,5 +307,8 @@ pub(super) fn scalar(
         name: getter.field.clone(),
         spelling: spelling.into(),
         boolean,
+        bits,
+        signed,
+        inline,
     })
 }

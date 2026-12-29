@@ -548,14 +548,18 @@ cache credit. Other callers, other builds and startup remain separate.
 
 The same command accepts a JSON object with a `getters` array. Each entry
 contains a `target_id` from the sidecar and a `field` such as `count`. Select
-1 to 128 distinct out-of-line methods on one class in one translation unit.
+1 to 128 distinct methods on one class in one translation unit.
 Each must be pure, take no arguments and return the named field directly.
 The four contract clauses must require `true`, ensure `result == self.count`
 for that field, throw `false` and modify `nothing`.
 
-The supported forms return an unsigned 64-bit integer or a Boolean stored
-as 0 or 1. The receiver has eight-byte alignment and each selected field
-has a positive eight-byte-aligned offset. The verifier checks the exact
+The supported methods return an 8-, 16-, 32- or 64-bit integer of the
+same type as the field or a Boolean stored as 0 or 1. The field must be
+naturally aligned. Its offset can be zero. The normalized input holds
+the low bits of the field, including for signed values. An inline method
+must be defined in the selected translation unit and retained as a symbol.
+The verdict covers this symbol only. Each inlined copy in a caller needs
+separate evidence. The verifier checks the exact
 optimized LLVM load, Boolean range when applicable, object instructions
 and linked symbol bytes. A mismatch rejects the group. Each element of
 `projections` has its own source proof and conditional symbol result.
