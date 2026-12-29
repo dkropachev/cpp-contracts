@@ -1,3 +1,4 @@
+mod reference;
 pub mod snapshot;
 mod source;
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
@@ -51,6 +52,7 @@ enum Selection {
     Nullable(Spec),
     Constant(ConstantSpec),
     Empty(EmptySpec),
+    Reference(reference::Spec),
     Pair(PairSpec),
     Scalar {
         methods: Vec<Method>,
@@ -62,6 +64,7 @@ impl Selection {
     fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
         match self {
             Self::Nullable(_) => owner,
+            Self::Reference(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
@@ -398,6 +401,7 @@ pub fn verify(
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
+        Selection::Reference(s) => vec![&s.target_id],
         Selection::Empty(s) => vec![&s.target_id],
         Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
@@ -496,6 +500,7 @@ pub fn verify(
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
         Selection::Scalar { .. }
         | Selection::Constant(_)
+        | Selection::Reference(_)
         | Selection::Empty(_)
         | Selection::Pair(_) => receiver,
     };
@@ -541,6 +546,19 @@ pub fn verify(
                 "Slot 4 is pointer presence. Slot 8 is the initialized unsigned field when present.",
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
+        }
+        Selection::Reference(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let field = source::reference(&spec.reference, first, &source, &roots)
+                .ok_or("unsupported direct reference or contract")?;
+            let backend = contracts_exec::scalar_projection::reference::check(
+                &field, layout, &ir, &rebuilt, image,
+            )?;
+            (vec![backend], json!([
+                "Equality denotes reference identity. Slot 4 holds the address of the named direct field.",
+                "The aligned receiver and subobject are live and their address range does not wrap. Future use requires a live referent.",
+                "The caller establishes the dispatch target. Clang layout, System V entry and unchanged loaded code apply."
+            ]))
         }
         Selection::Empty(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
@@ -604,6 +622,7 @@ pub fn verify(
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
+            Selection::Reference(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => json!(methods[index]),
         };
@@ -624,6 +643,9 @@ pub fn verify(
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
             ),
+            Selection::Reference(_) => {
+                ("reference-projection", reference::project(&binding, false)?)
+            }
             Selection::Empty(_) => ("empty-method-projection", empty_project(&binding, false)?),
             Selection::Pair(_) => ("boolean-pair-projection", pair_project(&binding, false)?),
             Selection::Constant(_) => (
@@ -655,6 +677,7 @@ pub fn verify(
     match selection {
         Selection::Nullable(_)
         | Selection::Constant(_)
+        | Selection::Reference(_)
         | Selection::Empty(_)
         | Selection::Pair(_) => Ok(reports.remove(0)),
         Selection::Scalar { .. } => Ok(
@@ -739,6 +762,14 @@ impl Checked {
                 "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
+        } else if source["kind"] == "reference-projection" {
+            let bridge = run(reference::project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let offset = reference::offset(&source["binding"])?;
+            let backend = crate::getter_backend::reference(binding, offset, work, cache)?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":["The supplied image enters this exact implementation with the receiver address in RDI.",
+                    "Rattle checks the 64-bit address calculation. Pointer provenance, lifetime and caller dispatch remain external."]})]
         } else if source["kind"] == "empty-method-projection" {
             let bridge = run(empty_project(&source, true)?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
@@ -838,6 +869,7 @@ impl Checked {
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
+            Selection::Reference(spec) => json!(spec),
             Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
@@ -999,6 +1031,16 @@ pub fn check_record(report: &Value) -> Result<()> {
                 "generated-scalar-projection",
                 scalar_project(b, false)?,
                 scalar_project(source, true)?,
+                files,
+            )
+        }
+        Some("reference-projection") => {
+            let files = crate::getter_backend::reference_sources(&pair, reference::offset(b)?);
+            (
+                pair,
+                "generated-reference-projection",
+                reference::project(b, false)?,
+                reference::project(source, true)?,
                 files,
             )
         }

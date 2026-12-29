@@ -124,6 +124,21 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
     let mut changed = proof.report().clone();
     changed["bridge"] = changed["source"]["antt_receipt"].clone();
     assert!(contracts_verify::projection::check_record(&changed).is_err());
+    if proof.report()["source"]["kind"] == "reference-projection" {
+        for (path, value) in [
+            ("/source/binding/backend/address/offset", json!(7)),
+            ("/source/binding/backend/body/code", json!("488b4720c3")),
+            ("/source/binding/specification/reference", json!("absent")),
+            ("/backend/scope", json!("generated-scalar-projection")),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "constant-return-projection" {
         for key in ["constant", "code", "translation_unit"] {
             let mut changed = proof.report().clone();
@@ -681,4 +696,86 @@ struct deferred : callback {
         .unwrap();
         build(root)(ExitCode::ToolOrIntegrityError);
     }
+}
+
+#[test]
+fn direct_reference_retains_identity_and_rejects_wrong_field_and_adjustments() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let body = r#"#include <cstddef>
+namespace demo {
+struct info { unsigned long value; };
+struct view {
+ info first, second;
+ const info& selected() const noexcept { return second; }
+};
+auto keep = &view::selected;
+}
+int main(){return 0;}
+"#;
+    let src = root.join("include/view.cc");
+    fs::write(&src, body).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    let offset = body.find("selected()").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":6,
+        "column":offset-body[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"const demo::info &() const noexcept",
+        "qualifiers":{"const":true,"static":false,"exception_specification":4,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::view::selected() const noexcept\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.second\n//@ throws false\n//@ modifies nothing\nconst info& contract_aaaaaaaaaaaaaaaaaaaa(const view& self);\n");
+    let side = root.join("include/view.cc.contracts.hpp");
+    fs::write(&side, &contract).unwrap();
+    let rule = json!({"target_id":id,"reference":"second"});
+    let spec = root.join("spec.json");
+    fs::write(&spec, rule.to_string()).unwrap();
+    let run = build(root);
+    let proof = run(ExitCode::Pass);
+    let backend = &proof["binding"]["backend"];
+    assert_eq!(backend["address"], json!({"offset":8,"size":8,"align":8}));
+    assert_eq!(backend["body"]["code"], "488d4708c3");
+    assert_eq!(
+        proof["antt_receipt"]["dual_kernel"]["shown_theorems"],
+        json!(["reference_source.field"])
+    );
+    for (before, after) in [
+        ("requires true", "requires false"),
+        ("modifies nothing", "modifies self.first"),
+        ("self.second", "self.first"),
+        ("const demo::info &()", "const demo::other &()"),
+    ] {
+        fs::write(&side, contract.replace(before, after)).unwrap();
+        run(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&side, &contract).unwrap();
+    let image = root.join("app");
+    let mut data = fs::read(&image).unwrap();
+    let off = backend["linked_image"]["locations"][0]["file_offset"]
+        .as_u64()
+        .unwrap() as usize;
+    data[off + 1] = 0x8b; // MOV reads the field instead of forming its address.
+    fs::write(&image, data).unwrap();
+    run(ExitCode::ToolOrIntegrityError);
+    for expr in [
+        "first",
+        "*(first.value ? &first : &second)",
+        "static_cast<const info&>(second)",
+    ] {
+        fs::write(
+            &src,
+            body.replace("return second;", &format!("return {expr};")),
+        )
+        .unwrap();
+        build(root)(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&src, body.replace("return second;", "return first;")).unwrap();
+    fs::write(&spec, rule.to_string().replace("second", "first")).unwrap();
+    fs::write(&side, contract.replace("second", "first")).unwrap();
+    let zero = build(root)(ExitCode::Pass);
+    assert_eq!(zero["binding"]["backend"]["body"]["code"], "4889f8c3");
 }

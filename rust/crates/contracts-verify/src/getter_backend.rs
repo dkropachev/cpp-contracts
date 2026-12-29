@@ -1,5 +1,5 @@
-//! Build a closed scalar field projection with Rattle. The projection
-//! receives the field value, never an address or a modeled object layout.
+//! Build closed Rattle projections. Reference getters receive an integer
+//! address and compute the checked displacement without accessing memory.
 use crate::VerifyError;
 use contracts_antt::{rattle_module_file, validate_verdict_action_graph, BackendConfig};
 use contracts_schema::{
@@ -257,7 +257,56 @@ entry_status = source 1 1
     ]
 }
 
+pub(crate) fn reference(
+    binding: String,
+    offset: u32,
+    work: &Path,
+    cache: &Path,
+) -> Result<Value, VerifyError> {
+    build_bound(binding, Model::Reference(offset), work, cache)
+}
+
+pub(super) fn reference_sources(binding: &str, offset: u32) -> [(&'static str, String); 2] {
+    [
+        (
+            "src/main.rt",
+            format!(
+                r#"#![targets("x86_64-linux")]
+// Bound subobject address {binding}
+#[total]
+pub fn verified(p0: u64) -> u64
+    ensures {{ result ≡ specs.source p0 }}
+{{
+    return p0.wrapping_add({offset}u64);
+}}
+
+#[total]
+fn main() -> u8
+    ensures {{ result ≡ specs.entry_status }}
+{{
+    return verified(1u64) as u8;
+}}
+"#
+            ),
+        ),
+        (
+            "specs/Lib.antt",
+            format!(
+                "from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌
+
+abbrev pub source : ℕ → ℕ
+source p0 = (p0 + {offset}) % 18446744073709551616
+
+abbrev pub entry_status : ℕ
+entry_status = (source 1) % 256
+"
+            ),
+        ),
+    ]
+}
+
 enum Model {
+    Reference(u32),
     Pair([bool; 4]),
     Constant(bool),
     Byte,
@@ -313,6 +362,10 @@ fn build_bound(
         Model::Nullable(value) => {
             files.extend(nullable_sources(&binding, value));
             "generated-nullable-projection"
+        }
+        Model::Reference(offset) => {
+            files.extend(reference_sources(&binding, offset));
+            "generated-reference-projection"
         }
         Model::Scalar => {
             files.extend(scalar_sources(&binding));
