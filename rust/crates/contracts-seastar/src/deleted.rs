@@ -102,6 +102,7 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         "header_sha256":header_sha256,"sidecar_sha256":sidecar_sha256,"contract_sha256":block.block_sha256,
         "compiler_sha256":compiler.binary_sha256,"flags":args,"positive_probe":positive,"negative_probe":PROBE,
         "positive_inputs":positive_inputs,"negative_inputs":negative_inputs,
+        "contract_excludes_call":contracts_frontend_cpp::deleted::contract_excludes_call(block),
         "positive_control":"accepted","deleted_call":"rejected","diagnostics":diagnostics,
         "executable_outcome":"unproved"}),
     )
@@ -149,9 +150,8 @@ pub(crate) fn verify_batch(
                 lines_cache = Some(raw.lines().map(ToString::to_string).collect());
             }
             let lines = lines_cache.as_deref().unwrap_or_default();
-            let start = t.bind.owner.line.saturating_sub(1);
-            let end = (start + 4).min(lines.len());
-            if lines[start..end].iter().any(|l| l.contains("= delete")) {
+            let tail = crate::sources::definition_lines(lines, t.bind.owner.line)?;
+            if contracts_frontend_cpp::deleted::candidate(tail) {
                 headers.insert(format!("#include <{header}>\n"));
                 targets.insert(t.bind.id.clone(), (t, sc));
             }
@@ -237,18 +237,18 @@ pub(crate) fn verify_batch(
         let header_sha = deps
             .get(&sc.source_relpath)
             .ok_or_else(|| fail("deleted declaration header missing from probe dependencies"))?;
-        let ensures_false = matches!(t.ensures().as_slice(), [c] if c.text == "false");
+        let excludes_call = contracts_frontend_cpp::deleted::contract_excludes_call(t);
         verified_targets.push(json!({
             "target_id": id,
             "name": t.qualified_name,
             "owner": t.bind.owner,
             "declaration": decl,
-            "contract_ensures_false": ensures_false,
+            "contract_excludes_call": excludes_call,
             "contract_sha256": t.block_sha256,
             "sidecar_sha256": sc.sha256,
             "header_sha256": header_sha,
         }));
-        rows.push((t, sc, header_sha.clone(), ensures_false));
+        rows.push((t, sc, header_sha.clone(), excludes_call));
     }
 
     let evidence = json!({
@@ -269,15 +269,15 @@ pub(crate) fn verify_batch(
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    for (t, sc, header_sha, ensures_false) in rows {
+    for (t, sc, header_sha, excludes_call) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != header_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("deleted declaration source or sidecar changed"));
         }
         let mut claims = BTreeSet::from(["explicitly deleted C++ declaration".to_string()]);
-        if ensures_false {
-            claims.insert("contract ensures false".to_string());
+        if excludes_call {
+            claims.insert("contract excludes calls and runtime effects".to_string());
         }
         entries.push(Evidence {
             profile_id: profile.to_owned(),

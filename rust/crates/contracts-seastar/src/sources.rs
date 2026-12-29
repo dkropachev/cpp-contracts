@@ -1,6 +1,6 @@
-//! Source-linked verification of Seastar C++ implementation files (`src/**/*.cc`).
+//! Source-linked verification of Seastar C++ implementation files and private headers.
 //!
-//! Each candidate `.cc` translation unit is parsed independently with the pinned
+//! Each candidate translation unit is parsed independently with the pinned
 //! Clang profile flags (`-I <root> -I <root>/include -I <root>/src`), streaming
 //! its AST into the existing `deleted` and `members` extractors. All extracted
 //! member/function equations for a profile are discharged together in a single
@@ -47,7 +47,7 @@ const GENERATED_DEPENDENT_SOURCE_TUS: &[&str] = &[
     "src/websocket/server.cc",
 ];
 
-fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
+pub(crate) fn definition_lines(lines: &[String], line: usize) -> Result<&[String], SeastarError> {
     line.checked_sub(1)
         .and_then(|i| lines.get(i..))
         .filter(|tail| !tail.is_empty())
@@ -222,7 +222,7 @@ pub(crate) fn verify(
     for sc in sidecars {
         let rel = &sc.source_relpath;
         if !rel.starts_with("src/")
-            || !rel.ends_with(".cc")
+            || !(rel.ends_with(".cc") || rel.ends_with(".hh"))
             || rel.contains(['"', '\n', '\r'])
             || (!batch.generated && GENERATED_DEPENDENT_SOURCE_TUS.contains(&rel.as_str()))
         {
@@ -245,10 +245,10 @@ pub(crate) fn verify(
             }
             let lines =
                 definition_lines(lines_cache.as_deref().unwrap_or_default(), t.bind.owner.line)?;
-            if lines.iter().take(4).any(|l| l.contains("= delete")) {
+            if contracts_frontend_cpp::deleted::candidate(lines) {
                 del_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
-            } else if likely_member_candidate(t, lines) {
+            } else if rel.ends_with(".cc") && likely_member_candidate(t, lines) {
                 mem_targets.push(t);
                 target_index.insert(t.bind.id.clone(), (t, sc));
             }
@@ -307,18 +307,18 @@ pub(crate) fn verify(
         let before_mem = mem_proofs.len();
         for (id, decl) in &out.deleted {
             let (t, sc) = target_index[id];
-            let ensures_false = matches!(t.ensures().as_slice(), [c] if c.text == "false");
+            let excludes_call = contracts_frontend_cpp::deleted::contract_excludes_call(t);
             del_verified.push(json!({
                 "target_id": id,
                 "name": t.qualified_name,
                 "owner": t.bind.owner,
                 "declaration": decl,
-                "contract_ensures_false": ensures_false,
+                "contract_excludes_call": excludes_call,
                 "contract_sha256": t.block_sha256,
                 "sidecar_sha256": sc.sha256,
                 "source_sha256": out.source_sha256,
             }));
-            del_rows.push((t, sc, out.source_sha256.clone(), ensures_false));
+            del_rows.push((t, sc, out.source_sha256.clone(), excludes_call));
         }
         for (id, member) in &out.members {
             let (t, sc) = target_index[id];
@@ -433,15 +433,15 @@ pub(crate) fn verify(
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    for (t, sc, src_sha, ensures_false) in del_rows {
+    for (t, sc, src_sha, excludes_call) in del_rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != src_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("source TU file or sidecar changed during verification"));
         }
         let mut claims = BTreeSet::from(["explicitly deleted C++ declaration".to_string()]);
-        if ensures_false {
-            claims.insert("contract ensures false".to_string());
+        if excludes_call {
+            claims.insert("contract excludes calls and runtime effects".to_string());
         }
         entries.push(Evidence {
             profile_id: profile.to_owned(),
@@ -618,7 +618,8 @@ mod tests {
         )
         .unwrap();
         let mut entries = Vec::new();
-        let report = verify(&root, &sidecars, "c++23-dev", &mut entries, None).unwrap();
+        let builds = std::env::var_os("CONTRACTS_TEST_CMAKE_DIR").map(std::path::PathBuf::from);
+        let report = verify(&root, &sidecars, "c++23-dev", &mut entries, builds.as_deref()).unwrap();
         let del_n = report["evidence"]["deleted_targets"]
             .as_array()
             .unwrap()
@@ -631,10 +632,15 @@ mod tests {
             "source TUs c++23-dev: {del_n} deleted declarations, {mem_n} member equations, {} total entries",
             entries.len()
         );
-        assert!(del_n >= 14, "expected >=14 .cc deleted decls, got {del_n}");
+        let deleted = report["evidence"]["deleted_targets"].as_array().unwrap();
+        assert!(del_n >= 16, "missing deleted declarations, got {del_n}");
+        assert_eq!(deleted.iter().filter(|t| t["owner"]["file"] == "src/core/file-impl.hh").count(), 2);
+        if builds.is_some() {
+            assert_eq!(deleted.iter().filter(|t| t["owner"]["file"] == "src/core/prometheus.cc").count(), 7);
+        }
         assert!(mem_n >= 1, "expected >=1 .cc member equations, got {mem_n}");
         assert_eq!(entries.len(), del_n + mem_n);
-        let batch = crate::probes::Batch::new("c++23-dev", None).unwrap();
+        let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
         // Negative control: altering a saved probe input digest must fail replay.
         let mut tampered = report.clone();

@@ -27,6 +27,44 @@ pub struct DeletedDeclaration {
     pub offset: u64,
 }
 
+/// A source hint only. The bound Clang declaration must still be explicitly
+/// deleted. Accept compact and multiline spelling without consuming a body
+/// or a neighboring declaration.
+pub fn candidate(lines: &[String]) -> bool {
+    let mut after_eq = false;
+    for line in lines.iter().take(12) {
+        let text = line.split_once("//").map_or(line.as_str(), |(prefix, _)| prefix);
+        for (i, c) in text.char_indices() {
+            if matches!(c, ';' | '{' | '}') {
+                return false;
+            }
+            if after_eq && !c.is_whitespace() {
+                let rest = &text[i..];
+                if let Some(tail) = rest.strip_prefix("delete") {
+                    if !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        return true;
+                    }
+                }
+                after_eq = false;
+            }
+            if c == '=' {
+                after_eq = true;
+            }
+        }
+    }
+    false
+}
+
+/// Check the entire no-call contract independently of the Clang observation.
+/// A false postcondition alone says nothing about permitted calls.
+pub fn contract_excludes_call(t: &TargetBlock) -> bool {
+    t.clauses.len() == 4
+        && matches!(t.requires().as_slice(), [c] if c.text == "false")
+        && matches!(t.ensures().as_slice(), [c] if c.text == "false")
+        && matches!(t.throws().as_slice(), [c] if c.text == "false")
+        && matches!(t.modifies().as_slice(), [c] if c.text == "nothing")
+}
+
 fn normalize_decl_name(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.starts_with("operator") {
@@ -36,14 +74,11 @@ fn normalize_decl_name(raw: &str) -> &str {
     }
 }
 
-fn target_tail_name(qualified_name: &str) -> &str {
-    let without_params = qualified_name.split('(').next().unwrap_or(qualified_name);
-    let tail = without_params.rsplit("::").next().unwrap_or(without_params);
-    normalize_decl_name(tail)
-}
-
 fn decl_name_matches(block: &TargetBlock, node_name: &str) -> bool {
-    let expected = target_tail_name(&block.qualified_name);
+    // qualified_name already omits the argument list. Parentheses may
+    // identify an anonymous scope or be part of operator().
+    let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(&block.qualified_name);
+    let expected = normalize_decl_name(&tail);
     let actual = normalize_decl_name(node_name);
     !expected.is_empty() && actual == expected
 }
@@ -227,6 +262,45 @@ pub fn extract(
 mod tests {
     use super::*;
     use contracts_sidecar::parse_sidecar_str;
+
+    #[test]
+    fn deletion_hint_stops_before_neighbors() {
+        for signature in ["void f()=delete;", "void f() = // reason\n delete;", "T& operator=(T&&) = delete;"] {
+            assert!(candidate(&signature.lines().map(String::from).collect::<Vec<_>>()));
+        }
+        for signature in ["void f(); void g()= delete;", "void f() {} void g()=delete;",
+                          "void f() = deleted_alias;", "void f() // = delete"] {
+            assert!(!candidate(&[signature.to_string()]));
+        }
+    }
+
+    #[test]
+    fn false_postcondition_does_not_exclude_a_call() {
+        let mut block = make_block("clang:test", "demo::f()", "a.hh", 4, 2, 30);
+        assert!(!contract_excludes_call(&block));
+        block.clauses[0].text = "false".into();
+        assert!(contract_excludes_call(&block));
+        for index in 0..4 {
+            let mut changed = block.clone();
+            changed.clauses[index].text = "other".into();
+            assert!(!contract_excludes_call(&changed));
+        }
+        block.clauses.push(block.clauses[1].clone());
+        assert!(!contract_excludes_call(&block));
+    }
+
+    #[test]
+    fn anonymous_scopes_and_call_operators_preserve_the_leaf_name() {
+        for (name, expected) in [
+            ("lib::(anonymous)::box::box(const box&)", "box"),
+            ("lib::(anonymous)::box::operator=(box&&)", "operator="),
+            ("lib::box::operator()(int)", "operator()"),
+        ] {
+            let block = make_block("clang:test", name, "a.hh", 4, 2, 30);
+            assert!(decl_name_matches(&block, expected));
+            assert!(!decl_name_matches(&block, "lib"));
+        }
+    }
 
     fn make_block(id: &str, qname: &str, file: &str, line: usize, col: u64, offset: u64) -> TargetBlock {
         let sidecar_src = format!(
