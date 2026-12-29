@@ -1,7 +1,9 @@
 //! Restricted, side-effect-free member and pure function projections. Reject
 //! calls, unrelated receivers, volatile reads, implicit narrowing and ambiguous
 //! definitions.
+mod primary;
 use contracts_sidecar::TargetBlock;
+pub use primary::PrimaryRead;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -3810,6 +3812,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
+    primary: BTreeMap<String, Option<PrimaryRead>>,
     found: BTreeMap<String, Member>,
     seen: BTreeSet<String>,
     poisoned: BTreeSet<String>,
@@ -3822,6 +3825,7 @@ struct Extraction {
 #[allow(clippy::too_many_arguments)]
 fn walk_decl(
     n: &Value,
+    parent: primary::Parent<'_>,
     root: &Path,
     in_specialization: bool,
     skip_decls: bool,
@@ -3870,6 +3874,19 @@ fn walk_decl(
                                 &state.nested_fields,
                                 empty_teardown,
                             );
+                            if !in_specialization && !block.bind.template_context.is_empty() {
+                                // Even agreeing duplicate primary declarations are
+                                // ambiguous. Continue walking location deltas.
+                                state
+                                    .primary
+                                    .entry(id.clone())
+                                    .and_modify(|read| *read = None)
+                                    .or_insert_with(|| {
+                                        lowered
+                                            .as_ref()
+                                            .and_then(|m| PrimaryRead::check(parent, block, n, m))
+                                    });
+                            }
                             if state.seen.insert(id.clone()) {
                                 match lowered {
                                     Some(member) => {
@@ -3898,6 +3915,7 @@ fn walk_decl(
             n["kind"].as_str(),
             Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
         );
+    let child_parent = parent.descend(n);
     let child_empty_teardown = has_empty_teardown(n);
     let is_lambda_expr = n["kind"] == "LambdaExpr";
     for child in children(n) {
@@ -3908,6 +3926,7 @@ fn walk_decl(
         let child_skip = skip_decls || (is_lambda_expr && child["kind"] == "CompoundStmt");
         walk_decl(
             child,
+            child_parent,
             root,
             child_spec,
             child_skip,
@@ -3976,6 +3995,7 @@ fn inspect_chunk(
     let mut cur_line = decl["loc"]["line"].as_u64();
     walk_decl(
         &decl,
+        primary::Parent::Other,
         root,
         false,
         false,
@@ -3992,9 +4012,24 @@ fn inspect_chunk(
 /// without retaining the full dump in memory.
 pub fn extract_from_reader<R: BufRead>(
     root: &Path,
-    mut reader: R,
+    reader: R,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, Member>, std::io::Error> {
+    Ok(extract_with_primary_reads(root, reader, targets)?.members)
+}
+
+pub struct MemberBatch {
+    pub members: BTreeMap<String, Member>,
+    pub primary: BTreeMap<String, PrimaryRead>,
+}
+
+/// Retain template evidence only for declarations that survived the full
+/// stream's ambiguity and specialization checks.
+pub fn extract_with_primary_reads<R: BufRead>(
+    root: &Path,
+    mut reader: R,
+    targets: &[&TargetBlock],
+) -> std::io::Result<MemberBatch> {
     let mut wanted = BTreeMap::new();
     for t in targets {
         let loc = &t.bind.owner;
@@ -4033,7 +4068,16 @@ pub fn extract_from_reader<R: BufRead>(
         inspect_chunk(root, &chunk, &files, &wanted, &mut state)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     }
-    Ok(state.found)
+    let primary = state
+        .primary
+        .into_iter()
+        .filter(|(id, _)| state.found.contains_key(id))
+        .filter_map(|(id, read)| Some((id, read?)))
+        .collect();
+    Ok(MemberBatch {
+        members: state.found,
+        primary,
+    })
 }
 
 /// The namespace filter produces a stream of separate JSON objects. Decode

@@ -6,7 +6,7 @@ use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity,
 };
 use contracts_frontend_cpp::{
-    members::{extract_from_reader, Member, Read},
+    members::{extract_with_primary_reads, Member, Read},
     probe::dependencies,
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
@@ -123,7 +123,7 @@ pub fn verify(
         .stdout
         .take()
         .ok_or_else(|| fail("failed to capture Clang member AST stdout"))?;
-    let found = extract_from_reader(
+    let found = extract_with_primary_reads(
         root,
         BufReader::new(stdout),
         &targets.values().map(|v| v.0).collect::<Vec<_>>(),
@@ -151,7 +151,7 @@ pub fn verify(
         MEMBER_EFFECTS.to_string(),
         "Arithmetic, zero-comparisons and power-of-two bitmasks use the unsigned LP64 word width. Mathematical interpretations require no wraparound.".to_string()
     ]);
-    for (id, member) in found {
+    for (id, member) in found.members {
         let (t, sc) = targets[&id];
         let Some(eq) = t
             .ensures()
@@ -169,10 +169,17 @@ pub fn verify(
             .ok_or_else(|| fail("member dependency missing"))?;
         let pure = matches!(&member, Member::Getter(Read::Field(field))
             if contracts_verify::members::pure_projection(t, field));
-        let full_source = pure || pure_source_contract(t, &member, &eq);
+        let primary = found
+            .primary
+            .get(&id)
+            .filter(|read| contracts_verify::members::primary_read_contract(t, &member, &eq, read));
+        let full_source = pure || pure_source_contract(t, &member, &eq) || primary.is_some();
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
             "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"caller_precondition":caller_precondition(t, full_source),"equation":eq,"theorem":theorem}));
-        rows.push((t, sc, sha, theorem, full_source));
+        if let Some(read) = primary {
+            proofs[index]["primary_read"] = json!(read);
+        }
+        rows.push((t, sc, sha, theorem, full_source, primary.is_some()));
     }
     if proofs.is_empty() {
         return Err(fail(format!(
@@ -203,13 +210,16 @@ pub fn verify(
     }
     let report = json!({"status":"conditional","evidence":evidence,"antt_receipt":receipt});
     let receipt_sha256 = canonical_json_sha256(&report)?;
-    for (t, sc, source_sha, theorem, pure) in rows {
+    for (t, sc, source_sha, theorem, pure, primary) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != *source_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("member source or sidecar changed"));
         }
         let mut premises = premises.clone();
+        if primary {
+            premises.insert("The selected primary template definition applies. Explicit or partial specializations and overrides require separate checks.".into());
+        }
         if let Some(condition) = caller_precondition(t, pure) {
             premises.insert(format!("The caller must establish {condition} at entry."));
         }

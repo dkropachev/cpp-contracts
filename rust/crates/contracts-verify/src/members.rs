@@ -1218,6 +1218,31 @@ pub(crate) fn reference_contract(t: &TargetBlock, field: &str, suffix: &str) -> 
 }
 
 pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
+    t.bind.template_context.is_empty() && getter_clauses(t, post, guard, suffix)
+}
+
+/// The primary definition has a fixed scalar read independent of all
+/// template arguments. Specializations with different bodies are separate
+/// definitions and need their own evidence.
+pub fn primary_read_contract(
+    t: &TargetBlock,
+    member: &Member,
+    eq: &Equation,
+    read: &contracts_frontend_cpp::members::PrimaryRead,
+) -> bool {
+    let Some((_, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
+        return false;
+    };
+    let guard = t.antt_decls.first().map(|decl| decl.name.as_str());
+    read.matches(t, member)
+        && !t.bind.template_context.is_empty()
+        && getter_clauses(t, &eq.clause, guard, suffix)
+        && equation(member, &eq.clause).is_some_and(|actual| {
+            actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields
+        })
+}
+
+fn getter_clauses(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str) -> bool {
     let precondition = direct::precondition(t, guard);
     let q = &t.bind.qualifiers;
     // Clang CXCursor_ExceptionSpecificationKind None and BasicNoexcept.
@@ -1232,7 +1257,6 @@ pub(crate) fn pure_getter(t: &TargetBlock, post: &str, guard: Option<&str>, suff
         && !q.is_static
         && q.ref_qualifier == "none"
         && t.bind.ownership.as_deref() == Some("definition")
-        && t.bind.template_context.is_empty()
         && t.bind.template_parameters.is_empty()
         && t.is_pure
         && precondition
