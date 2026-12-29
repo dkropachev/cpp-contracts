@@ -178,9 +178,15 @@ pub fn verify(
             .get(&id)
             .filter(|method| contracts_verify::members::primary_empty_contract(t, &member, &eq, method));
         let template = primary.is_some() || empty.is_some();
-        let full_source = pure || pure_source_contract(t, &member, &eq) || template;
+        let constructor = found.constructors.get(&id).filter(|c| {
+            contracts_verify::members::constructor_contract(t, &member, &eq, c)
+        });
+        let full_source = pure || pure_source_contract(t, &member, &eq) || template || constructor.is_some();
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
             "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"caller_precondition":caller_precondition(t, full_source),"equation":eq,"theorem":theorem}));
+        if let Some(c) = constructor {
+            proofs[index]["complete_constructor"] = json!(c);
+        }
         if let Some(read) = primary {
             proofs[index]["primary_read"] = json!(read);
         }

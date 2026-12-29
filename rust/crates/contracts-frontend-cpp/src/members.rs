@@ -1,8 +1,10 @@
 //! Restricted, side-effect-free member and pure function projections. Reject
 //! calls, unrelated receivers, volatile reads, implicit narrowing and ambiguous
 //! definitions.
+mod constructor;
 mod dispatch;
 mod primary;
+pub use constructor::CompleteConstructor;
 pub use dispatch::PureVirtual;
 use contracts_sidecar::TargetBlock;
 pub use primary::{PrimaryEmpty, PrimaryRead};
@@ -3814,6 +3816,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
+    constructors: BTreeMap<String, CompleteConstructor>,
     forwards: primary::Forwards,
     dispatch: BTreeMap<String, Option<PureVirtual>>,
     primary: BTreeMap<String, Option<primary::Operation>>,
@@ -3905,6 +3908,11 @@ fn walk_decl(
                             if state.seen.insert(id.clone()) {
                                 match lowered {
                                     Some(member) => {
+                                        if !in_specialization && matches!(member, Member::Constructor { .. }) {
+                                            if let Some(proof) = CompleteConstructor::check(parent, block, n, &member) {
+                                                state.constructors.insert(id.clone(), proof);
+                                            }
+                                        }
                                         state.found.insert(id.clone(), member);
                                     }
                                     None => {
@@ -4040,6 +4048,7 @@ pub fn extract_from_reader<R: BufRead>(
 }
 
 pub struct MemberBatch {
+    pub constructors: BTreeMap<String, CompleteConstructor>,
     pub dispatch: BTreeMap<String, PureVirtual>,
     pub members: BTreeMap<String, Member>,
     pub primary: BTreeMap<String, PrimaryRead>,
@@ -4107,7 +4116,9 @@ pub fn extract_with_primary_methods<R: BufRead>(
             None => {}
         }
     }
+    state.constructors.retain(|id, _| state.found.contains_key(id));
     Ok(MemberBatch {
+        constructors: state.constructors,
         dispatch: state.dispatch.into_iter().filter_map(|(id, d)| Some((id, d?))).collect(),
         members: state.found,
         primary,

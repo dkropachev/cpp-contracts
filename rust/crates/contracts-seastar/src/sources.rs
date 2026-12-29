@@ -116,6 +116,7 @@ struct TuOutput {
     include: IncludeProbe,
     deleted: BTreeMap<String, DeletedDeclaration>,
     members: BTreeMap<String, Member>,
+    constructors: BTreeMap<String, contracts_frontend_cpp::members::CompleteConstructor>,
     dispatch: BTreeMap<String, PureVirtual>,
 }
 
@@ -187,6 +188,7 @@ fn run_tu(
 
     let mut deleted = BTreeMap::new();
     let mut members = BTreeMap::new();
+    let mut constructors = BTreeMap::new();
     let mut dispatch = BTreeMap::new();
 
     if !task.del_targets.is_empty() {
@@ -200,6 +202,7 @@ fn run_tu(
             let extracted = extract_members(root, BufReader::new(stdout), &task.mem_targets)
                 .map_err(fail)?;
             members = extracted.members;
+            constructors = extracted.constructors;
             dispatch = extracted.dispatch;
             Ok(())
         })?;
@@ -210,6 +213,7 @@ fn run_tu(
         include,
         deleted,
         members,
+        constructors,
         dispatch,
     })
 }
@@ -349,7 +353,10 @@ pub(crate) fn verify(
             code.push_str(&eq.theorem(index));
             project.show_theorem(&theorem);
             let pure_proj = matches!(member, Member::Getter(Read::Field(field)) if pure_projection(t, field));
-            let full_source = pure_proj || pure_source_contract(t, member, &eq);
+            let constructor = out.constructors.get(id).filter(|c| {
+                contracts_verify::members::constructor_contract(t, member, &eq, c)
+            });
+            let full_source = pure_proj || pure_source_contract(t, member, &eq) || constructor.is_some();
             mem_proofs.push(json!({
                 "target_id": id,
                 "name": t.qualified_name,
@@ -364,6 +371,9 @@ pub(crate) fn verify(
                 "equation": eq,
                 "theorem": theorem,
             }));
+            if let Some(c) = constructor {
+                mem_proofs[index]["complete_constructor"] = json!(c);
+            }
             mem_rows.push((t, sc, out.include.source_sha256.clone(), theorem, full_source));
         }
         for (id, method) in &out.dispatch {
