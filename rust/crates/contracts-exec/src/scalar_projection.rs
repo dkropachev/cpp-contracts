@@ -558,11 +558,55 @@ pub fn check_constant(
     check_leaf(json!(f), record, body, layout, ir, object, image)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Empty {
+    pub inline: bool,
+    pub entry_conditions: Vec<String>,
+    pub parameter: Option<arguments::Parameter>,
     pub symbol: String,
     pub receiver: String,
     pub preserves: Vec<String>,
+}
+
+fn empty_llvm(f: &Empty, layout: &str, ir: &str, record: &Record) -> Result<()> {
+    let mut lines = if f.inline {
+        if f.parameter.is_some() {
+            return Err(bad());
+        }
+        read_header(ir, &f.symbol, "void", true, false, record)?
+    } else {
+        // Clang infers readnone on both pointers. An address-significant
+        // virtual receiver may lack noundef and dereferenceable attributes.
+        let ptr = |r: &Record, index| {
+            format!(
+                "ptr noundef nonnull readnone align {} captures(none) dereferenceable({}) %{index}",
+                r.record_align, r.dsize
+            )
+        };
+        let params = if let Some(param) = &f.parameter {
+            let name = param.ty.strip_suffix(" &").ok_or_else(bad)?;
+            let (arg, _) = record_layout(layout, name, None)?;
+            format!("{}, {}) local_unnamed_addr", ptr(record, 0), ptr(&arg, 1))
+        } else {
+            format!(
+                "ptr nonnull readnone align {} captures(none) %0) unnamed_addr",
+                record.record_align
+            )
+        };
+        let head = format!("define hidden void @{}({params} #", f.symbol);
+        let mut lines = ir.lines();
+        lines
+            .find_map(|line| line.strip_prefix(&head))
+            .and_then(|tail| tail.strip_suffix(" align 2 {"))
+            .and_then(|attr| attr.parse::<usize>().ok())
+            .ok_or_else(bad)?;
+        lines
+    };
+    if lines.next() != Some("  ret void") || lines.next() != Some("}") {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 pub fn check_empty(
@@ -574,10 +618,7 @@ pub fn check_empty(
 ) -> Result<Value> {
     target(ir)?;
     let (record, _) = record_layout(layout, &f.receiver, None)?;
-    let mut lines = read_header(ir, &f.symbol, "void", true, false, &record)?;
-    if lines.next() != Some("  ret void") || lines.next() != Some("}") {
-        return Err(bad());
-    }
+    empty_llvm(f, layout, ir, &record)?;
     check_leaf(
         json!(f),
         record,
@@ -909,5 +950,50 @@ mod tests {
             bytes(&a, false).unwrap(),
             [0x48, 0x8b, 0x87, 0x20, 1, 0, 0, 0xc3]
         );
+    }
+}
+
+#[cfg(test)]
+mod empty_tests {
+    use super::*;
+
+    #[test]
+    fn require_the_complete_receiver_and_reference_abi() {
+        let mut method = Empty {
+            inline: false,
+            entry_conditions: vec!["valid(self)".into()],
+            receiver: "lib::Q".into(),
+            symbol: "_ZN3lib1Q4stopERNS_1RE".into(),
+            preserves: vec!["x".into()],
+            parameter: Some(arguments::Parameter {
+                name: "arg".into(),
+                ty: "lib::R &".into(),
+            }),
+        };
+        let layout = "0 | struct lib::R\n  | [sizeof=8, dsize=5, align=4,\n";
+        let record = Record {
+            size: 16,
+            dsize: 16,
+            record_align: 8,
+        };
+        let ir = "define hidden void @_ZN3lib1Q4stopERNS_1RE(ptr noundef nonnull readnone align 8 captures(none) dereferenceable(16) %0, ptr noundef nonnull readnone align 4 captures(none) dereferenceable(5) %1) local_unnamed_addr #1 align 2 {\n  ret void\n}";
+        empty_llvm(&method, layout, ir, &record).unwrap();
+        for changed in [
+            ir.replace("align 4", "align 8"),
+            ir.replace("(16)", "(15)"),
+            ir.replace("(5)", "(8)"),
+            ir.replace("%1", "%2"),
+            ir.replace("readnone", "readonly"),
+            ir.replace("  ret", "  call void @other()\n  ret"),
+        ] {
+            assert!(empty_llvm(&method, layout, &changed, &record).is_err());
+        }
+        method.parameter = None;
+        assert!(empty_llvm(&method, layout, ir, &record).is_err());
+        let ir = "define hidden void @_ZN3lib1Q4stopEv(ptr nonnull readnone align 8 captures(none) %0) unnamed_addr #6 align 2 {\n  ret void\n}";
+        method.symbol = "_ZN3lib1Q4stopEv".into();
+        empty_llvm(&method, layout, ir, &record).unwrap();
+        method.inline = true;
+        assert!(empty_llvm(&method, layout, ir, &record).is_err());
     }
 }

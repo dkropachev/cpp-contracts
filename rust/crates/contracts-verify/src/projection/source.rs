@@ -581,46 +581,107 @@ pub(super) fn arguments(
 }
 
 pub(super) fn empty(
-    preserves: &[String],
+    spec: &super::EmptySpec,
     t: &TargetBlock,
     path: &Path,
     roots: &[Value],
 ) -> Option<contracts_exec::scalar_projection::Empty> {
+    use contracts_exec::scalar_projection::arguments::Parameter;
     use contracts_frontend_cpp::members::Member;
     let Definition {
         record,
         definition,
         inline,
-        ..
+        decl,
     } = resolve(t, path, roots)?;
     let (receiver, _) = t.qualified_name.rsplit_once("::")?;
     let q = &t.bind.qualifiers;
     let signature = t.bind.canonical_signature.as_str();
-    if !inline
-        || t.status != contracts_schema::AnnotationStatus::Ready
+    if t.status != contracts_schema::AnnotationStatus::Ready
         || q.is_static
         || definition["storageClass"] == "static"
+        || decl["storageClass"] == "static"
         || definition["isImplicit"] == true
-        || ty(definition)? != signature
-        || !matches!(
-            (q.is_const, q.exception_specification, signature),
-            (false, 0, "void ()")
-                | (true, 0, "void () const")
-                | (false, 4, "void () noexcept")
-                | (true, 4, "void () const noexcept")
-        )
-        || !children(read_body(definition)?).is_empty()
+        || decl["mangledName"] != definition["mangledName"]
+        || ty(decl)? != ty(definition)?
     {
         return None;
     }
+    let preserves = &spec.preserves;
     let clauses = t.ensures();
-    let [post] = clauses.as_slice() else {
-        return None;
+    let post = match clauses.as_slice() {
+        [post] if spec.entry_conditions.is_empty() && inline => post,
+        [_, post]
+            if !spec.entry_conditions.is_empty()
+                && !t.antt_decls.is_empty()
+                && t.requires()
+                    .iter()
+                    .map(|c| &c.text)
+                    .eq(&spec.entry_conditions) =>
+        {
+            post
+        }
+        _ => return None,
     };
     let eq = crate::members::equation(&Member::NoOp, &post.text)?;
-    if !crate::members::pure_source_contract(t, &Member::NoOp, &eq) || eq.fields != preserves {
+    if !crate::members::pure_source_contract(t, &Member::NoOp, &eq) || &eq.fields != preserves {
         return None;
     }
+    let nodes: Vec<_> = children(definition)
+        .iter()
+        .filter(|n| !method_annotation(n))
+        .collect();
+    let (body, params) = nodes.split_last()?;
+    if body["kind"] != "CompoundStmt" || !children(body).is_empty() {
+        return None;
+    }
+    let (symbol, parameter) = match params {
+        [] => {
+            if ty(definition)? != signature
+                || (!inline && !children(decl).iter().all(method_annotation))
+                || !matches!(
+                    (q.is_const, q.exception_specification, signature),
+                    (false, 0, "void ()")
+                        | (true, 0, "void () const")
+                        | (false, 4, "void () noexcept")
+                        | (true, 4, "void () const noexcept")
+                )
+            {
+                return None;
+            }
+            (method_symbol(t, definition)?, None)
+        }
+        [arg] if !inline && !spec.entry_conditions.is_empty() => {
+            let [prev] = children(decl) else {
+                return None;
+            };
+            let (canonical, suffix) = signature.strip_prefix("void (")?.split_once(')')?;
+            let spelling = ty(arg)?;
+            let name = arg["name"].as_str()?;
+            let parameter = Parameter {
+                name: name.to_owned(),
+                ty: canonical.to_owned(),
+            };
+            let symbol =
+                super::arguments::symbol(&t.qualified_name, std::slice::from_ref(&parameter))?;
+            if !canonical.ends_with(" &")
+                || canonical.contains("const ")
+                || !(canonical == spelling || canonical.ends_with(&format!("::{spelling}")))
+                || !super::arguments::ident(name)
+                || name != t.stub.params.get(1)?.name
+                || [*arg, prev].iter().any(|n| {
+                    n["kind"] != "ParmVarDecl" || n.get("init").is_some() || !children(n).is_empty()
+                })
+                || ty(prev)? != spelling
+                || ty(definition)? != format!("void ({spelling}){suffix}")
+                || definition["mangledName"] != symbol
+            {
+                return None;
+            }
+            (symbol, Some(parameter))
+        }
+        _ => return None,
+    };
     // The empty frame equation is valid for all slots. Require each
     // named slot to be a real direct member of this class nonetheless.
     for name in preserves {
@@ -637,7 +698,10 @@ pub(super) fn empty(
         }
     }
     Some(contracts_exec::scalar_projection::Empty {
-        symbol: method_symbol(t, definition)?,
+        symbol,
+        parameter,
+        inline,
+        entry_conditions: spec.entry_conditions.clone(),
         receiver: receiver.to_owned(),
         preserves: preserves.to_owned(),
     })
