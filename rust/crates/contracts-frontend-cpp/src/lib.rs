@@ -12,6 +12,7 @@ pub mod compile_commands;
 pub mod coverage_policy;
 pub mod cpp191;
 mod ast_json;
+pub use ast_json::declarations as parse_ast_roots;
 pub mod deleted;
 pub mod durable;
 pub mod error;

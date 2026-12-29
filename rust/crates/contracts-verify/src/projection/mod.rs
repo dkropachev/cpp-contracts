@@ -298,9 +298,7 @@ pub fn verify(
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
         }
         Selection::Scalar { getters } => {
-            let roots = serde_json::Deserializer::from_slice(&ast)
-                .into_iter::<Value>()
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
             let fields = getters
                 .iter()
                 .zip(&targets)
@@ -310,7 +308,7 @@ pub fn verify(
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             (contracts_exec::scalar_projection::check(&fields,layout,&ir,&rebuilt,image)?,json!([
-                "Slot 4 holds the initialized unsigned 64-bit value or canonical Boolean byte (0 or 1).",
+                "Slot 4 holds the initialized integer bit pattern, zero-extended to 64 bits, or canonical Boolean byte (0 or 1).",
                 "A live aligned receiver, no interfering writes, Clang layout, System V entry and unchanged loaded code apply."]))
         }
     };
@@ -438,7 +436,7 @@ impl Checked {
                 "source":item,"bridge":bridge,"backend":backend,
                 "scalar_bindings":bindings,"scalar_index":index,
                 "assumptions":["The supplied build and linked image define the deployment being checked.",
-                "The unsigned field value or canonical Boolean byte is the normalized input.",
+                "The input represents the low return bits of the same integer type or a canonical Boolean byte.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
         } else {
