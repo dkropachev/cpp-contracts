@@ -574,6 +574,24 @@ in the same Clang invocation. A required state predicate may be
 repeated as a postcondition under the same entry assumption. Overrides,
 specializations and executable preservation still need their own evidence.
 
+A non-template constructor can establish the whole source contract when
+Clang identifies every field and an explicit, independent initializer for
+each one. The rule covers scalar parameters of the same type, Boolean
+literals, integer zero and direct addresses of lvalue reference parameters.
+The receiver must have no base classes or virtual dispatch. The body must
+be empty. An unused default member initializer is harmless. A selected
+default initializer, an untracked field, a call or a narrowing conversion
+leaves the check partial.
+
+The contract must require `true`, throw `false`, and specify every
+initialized field once in a single conjunction. Its frame is `self` or
+the sole field when the class has only one. For example, a constructor
+that sets `count(n)` and `owner(&item)` can use
+`ensures self.count == n && self.owner == &item`. The report records
+the field types under `complete_constructor`. Stored addresses preserve
+identity. The lifetime of a referenced object remains a caller obligation.
+Executable preservation requires a separate check.
+
 A non-template `void` setter can also satisfy the complete source
 contract. It must assign a single field from its only scalar or pointer
 parameter, or assign a Boolean literal without parameters. It must

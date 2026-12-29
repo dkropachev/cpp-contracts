@@ -1302,6 +1302,50 @@ fn getter_clauses(t: &TargetBlock, post: &str, guard: Option<&str>, suffix: &str
         && singleton(t.modifies(), "nothing")
 }
 
+/// Unlike a projected constructor equation, the contract must describe
+/// every initialized slot of a receiver with no unmodeled subobjects.
+pub fn constructor_contract(
+    t: &TargetBlock,
+    member: &Member,
+    eq: &Equation,
+    evidence: &contracts_frontend_cpp::members::CompleteConstructor,
+) -> bool {
+    let Member::Constructor { parameters, fields } = member else {
+        return false;
+    };
+    let q = &t.bind.qualifiers;
+    if !evidence.matches(t, member)
+        || q.is_static
+        || q.is_const
+        || q.ref_qualifier != "none"
+        || t.bind.ownership.as_deref() != Some("definition")
+        || t.is_pure
+        || !t.antt_decls.is_empty()
+        || t.clauses.len() != 4
+        || !singleton(t.requires(), "true")
+        || !singleton(t.throws(), "false")
+        || !singleton(t.ensures(), &eq.clause)
+        || !t
+            .stub
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .eq(std::iter::once("self").chain(parameters.iter().map(String::as_str)))
+        || initial_values(&eq.clause).is_none_or(|v| v.len() != fields.len())
+    {
+        return false;
+    }
+    let frame = singleton(t.modifies(), "self")
+        || (fields.len() == 1
+            && fields
+                .keys()
+                .any(|f| singleton(t.modifies(), &format!("self.{f}"))));
+    frame
+        && equation(member, &eq.clause).is_some_and(|actual| {
+            actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields
+        })
+}
+
 /// Check the entire sidecar against the selected Lifetime equation.
 /// Caller preconditions remain obligations at each call site.
 pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
