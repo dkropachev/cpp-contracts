@@ -284,7 +284,7 @@ pub fn verified(p0: u64) -> u64
 fn main() -> u8
     ensures {{ result ≡ specs.entry_status }}
 {{
-    return verified(1u64) as u8;
+    return (verified(1u64) % 256u64) as u8;
 }}
 "#
             ),
