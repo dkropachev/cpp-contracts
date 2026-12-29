@@ -837,6 +837,10 @@ pub fn pure_projection(t: &TargetBlock, field: &str) -> bool {
 /// A named guard restricts callers only. The read theorem must still
 /// establish the result for every initialized field value.
 pub(crate) fn read_contract(t: &TargetBlock, field: &str, guard: Option<&str>) -> bool {
+    !field.contains('.') && getter_contract(t, &format!("result == self.{field}"), guard)
+}
+
+pub(crate) fn getter_contract(t: &TargetBlock, post: &str, guard: Option<&str>) -> bool {
     let precondition = match (guard, t.antt_decls.as_slice()) {
         (None, []) => singleton(t.requires(), "true"),
         (Some(name), [decl]) => {
@@ -861,8 +865,7 @@ pub(crate) fn read_contract(t: &TargetBlock, field: &str, guard: Option<&str>) -
             | (false, 4, " noexcept")
             | (true, 4, " const noexcept")
     );
-    !field.contains('.')
-        && scalar(result)
+    scalar(result)
         && signature_matches
         && !q.is_static
         && q.ref_qualifier == "none"
@@ -872,7 +875,7 @@ pub(crate) fn read_contract(t: &TargetBlock, field: &str, guard: Option<&str>) -
         && t.is_pure
         && precondition
         && t.clauses.len() == 4
-        && singleton(t.ensures(), &format!("result == self.{field}"))
+        && singleton(t.ensures(), post)
         && singleton(t.throws(), "false")
         && singleton(t.modifies(), "nothing")
 }
