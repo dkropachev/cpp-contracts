@@ -231,6 +231,46 @@ fn exchange_field_clause(clause: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn swap_field_clause(clause: &str) -> Option<(&str, &str)> {
+    let (p1, p2) = clause.split_once(" && ")?;
+    let (l1, r1) = p1.trim().split_once(" == ")?;
+    let field = l1.trim().strip_prefix("self.")?;
+    if !ident(field) {
+        return None;
+    }
+    let inner1 = r1.trim().strip_prefix("old(")?.strip_suffix(')')?;
+    let (param, f1) = inner1.split_once('.')?;
+    if !ident(param) || param == "self" || param == "result" || f1 != field {
+        return None;
+    }
+    let (l2, r2) = p2.trim().split_once(" == ")?;
+    let (p2_name, f2) = l2.trim().split_once('.')?;
+    if p2_name != param || f2 != field || r2.trim() != format!("old(self.{field})") {
+        return None;
+    }
+    Some((param, field))
+}
+
+fn if_nonnull_deref_clause(rhs: &str) -> Option<(&str, &str, &str)> {
+    let inner = rhs.strip_prefix('(')?.strip_suffix(')')?;
+    let (cond, branches) = inner.split_once(" ? ")?;
+    let ptr = cond.trim().strip_prefix("self.")?.strip_suffix(" != nullptr")?;
+    if !field_path(ptr) {
+        return None;
+    }
+    let (then_b, else_b) = branches.split_once(" : ")?;
+    let (t_ptr, member) = then_b.trim().strip_prefix("self.")?.split_once("->")?;
+    if t_ptr != ptr || !ident(member) {
+        return None;
+    }
+    let else_s = else_b.trim();
+    if matches!(else_s, "0" | "nullptr" | "true" | "false") || uint_lit(else_s) {
+        Some((ptr, member, else_s))
+    } else {
+        None
+    }
+}
+
 fn split_top_level_params(list: &str) -> Option<Vec<&str>> {
     if list.is_empty() {
         return Some(Vec::new());
@@ -305,15 +345,39 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 })
             })
         };
-        // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)`
-        // or whole receiver/parameter preservation `x == old(x)` with `modifies nothing`.
+        // Empty-body void no-op methods/functions ensuring `self.f == old(self.f)`,
+        // whole receiver/parameter preservation `x == old(x)`, or `true` on a
+        // 0-argument free function (`t.stub.params.is_empty()`) with `modifies nothing`.
         if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
             if ret == "void"
                 && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
                 && (preserved_fields(&c.text).is_some()
-                    || preserved_values_for_target(t, &c.text))
+                    || preserved_values_for_target(t, &c.text)
+                    || (c.text == "true"
+                        && t.stub.params.is_empty()
+                        && rest.starts_with(')')
+                        && matches!(t.modifies().as_slice(), [m] if m.text == "nothing")))
             {
                 return true;
+            }
+        }
+        // `std::swap(self.f, other.f)` swap or fluent move-assignment methods.
+        if !t.bind.qualifiers.is_static
+            && !t.bind.qualifiers.is_const
+            && swap_field_clause(&c.text).is_some()
+        {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if (ret == "void" || lvalue_ref_type(ret))
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| {
+                        split_top_level_params(list).is_some_and(|ps| {
+                            ps.len() == 1
+                                && !ps[0].starts_with("const ")
+                                && (ps[0].ends_with(" &") || ps[0].ends_with(" &&"))
+                        })
+                    })
+                {
+                    return true;
+                }
             }
         }
         // `return std::exchange(self.f, val)` ensuring `result == old(self.f) && self.f == val`.
@@ -541,6 +605,9 @@ pub fn candidate(t: &TargetBlock) -> bool {
         if matches!(rhs, "true" | "false") || uint_lit(rhs) {
             return true;
         }
+        if if_nonnull_deref_clause(rhs).is_some() {
+            return true;
+        }
         let inner = rhs
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
@@ -755,6 +822,21 @@ fn write_sequence(
 }
 
 pub fn equation_for_target(t: &TargetBlock, member: &Member, clause: &str) -> Option<Equation> {
+    if matches!(member, Member::NoOp) && clause == "true" {
+        if t.stub.params.is_empty()
+            && split_signature(&t.bind.canonical_signature)
+                .is_some_and(|(ret, rest)| ret == "void" && rest.starts_with(')'))
+            && matches!(t.modifies().as_slice(), [m] if m.text == "nothing")
+        {
+            return Some(Equation {
+                clause: clause.into(),
+                code: "skip".into(),
+                result: "m".into(),
+                fields: vec![],
+            });
+        }
+        return None;
+    }
     let required_nonnull = match member {
         Member::Getter(Read::DerefField(f)) => Some(f.as_str()),
         Member::Getter(Read::DerefMemberField { ptr, .. })
@@ -871,6 +953,35 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                         ),
                         result: format!(
                             "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 ({want})) 3 0) (put m 0 6)"
+                        ),
+                        fields: vec![ptr.clone()],
+                    });
+                }
+                Read::IfNonNullDerefMember {
+                    ptr,
+                    member,
+                    else_val,
+                } => {
+                    let rhs = clause.strip_prefix("result == ")?;
+                    let (want_ptr, want_member, want_else) = if_nonnull_deref_clause(rhs)?;
+                    if want_ptr != ptr || want_member != member {
+                        return None;
+                    }
+                    let else_ok = match want_else {
+                        "0" | "nullptr" | "false" => *else_val == 0,
+                        "true" => *else_val == 1,
+                        other => other.parse::<u128>().ok() == Some(*else_val),
+                    };
+                    if !else_ok {
+                        return None;
+                    }
+                    return Some(Equation {
+                        clause: clause.into(),
+                        code: format!(
+                            "branch (nonzero (cell (literal 4))) (finish 1 (cell (cell (literal 4))) (literal 0)) (finish 1 (literal {else_val}) (literal 0))"
+                        ),
+                        result: format!(
+                            "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 (m (m 4))) 3 0) (put (put (put m 0 1) 1 {else_val}) 3 0)"
                         ),
                         fields: vec![ptr.clone()],
                     });
@@ -1317,6 +1428,17 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             (
                 format!("cleanup (finish 1 (cell (literal 4)) (literal 0)) (write (literal 4) ({expr}))"),
                 format!("put (put (put (put (put (put (put (put (put m 0 1) 1 (m 4)) 3 0) 0 0) 4 ({term})) 0 1) 1 (m 4)) 2 (m 2)) 3 0"),
+                vec![field.clone()],
+            )
+        }
+        Member::SwapField { param, field } => {
+            let (want_param, want_field) = swap_field_clause(clause)?;
+            if want_param != param || want_field != field {
+                return None;
+            }
+            (
+                "sequence (sequence (write (literal 12) (cell (literal 4))) (write (literal 4) (cell (literal 8)))) (write (literal 8) (cell (literal 12)))".into(),
+                "put (put (put m 12 (m 4)) 4 (m 8)) 8 (m 4)".into(),
                 vec![field.clone()],
             )
         }
@@ -2725,6 +2847,80 @@ int e5(const void* self) noexcept;
     assert!(!pure_source_contract(&parsed_pr481.target_blocks[2], &dm_cmp, &dm_cmp_res));
     assert!(!pure_source_contract(&parsed_pr481.target_blocks[4], &dm_field, &dm_field_res));
 
+    // IfNonNullDerefMember, SwapField, and zero-param NoOp (`ensures true`).
+    let sc_pr485 = r#"
+//@ target demo::lwp::use_count() const noexcept
+//@ bind {"canonical_signature": "long () const noexcept", "id": "clang:pr485_uc", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._p != nullptr ? self._p->_count : 0)
+//@ throws false
+//@ modifies nothing
+long p1(const void* self) noexcept;
+
+//@ target demo::pipe_r::operator=(demo::pipe_r &&) noexcept
+//@ bind {"canonical_signature": "demo::pipe_r &(demo::pipe_r &&) noexcept", "id": "clang:pr485_sw", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._bufp == old(other._bufp) && other._bufp == old(self._bufp)
+//@ throws false
+//@ modifies self
+//@ modifies other
+void* p2(void* self, void* other) noexcept;
+
+//@ target demo::ntoh()
+//@ bind {"canonical_signature": "void ()", "id": "clang:pr485_nt", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies nothing
+void p3();
+
+//@ target demo::ntoh_mod()
+//@ bind {"canonical_signature": "void ()", "id": "clang:pr485_nt_bad", "owner": {"column": 1, "file": "include/a.hh", "line": 4, "offset": 30}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 0, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies self
+void p4(void* self);
+"#;
+    let parsed_pr485 = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        sc_pr485,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let cond_deref = Member::Getter(Read::IfNonNullDerefMember {
+        ptr: "_p".into(),
+        member: "_count".into(),
+        else_val: 0,
+    });
+    let swap_m = Member::SwapField {
+        param: "other".into(),
+        field: "_bufp".into(),
+    };
+    assert!(candidate(&parsed_pr485.target_blocks[0]));
+    assert!(candidate(&parsed_pr485.target_blocks[1]));
+    assert!(candidate(&parsed_pr485.target_blocks[2]));
+    assert!(!candidate(&parsed_pr485.target_blocks[3]));
+    let cond_deref_res = equation_for_target(
+        &parsed_pr485.target_blocks[0],
+        &cond_deref,
+        "result == (self._p != nullptr ? self._p->_count : 0)",
+    )
+    .unwrap();
+    assert!(equation(&cond_deref, "result == (self._p != nullptr ? self._p->_count : 1)").is_none());
+    let swap_res = equation_for_target(
+        &parsed_pr485.target_blocks[1],
+        &swap_m,
+        "self._bufp == old(other._bufp) && other._bufp == old(self._bufp)",
+    )
+    .unwrap();
+    assert!(equation(&swap_m, "self._bufp == old(x._bufp) && x._bufp == old(self._bufp)").is_none());
+    let noop_true_res = equation_for_target(&parsed_pr485.target_blocks[2], &Member::NoOp, "true").unwrap();
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -2769,6 +2965,9 @@ int e5(const void* self) noexcept;
             &ex_param_res,
             &dm_cmp_res,
             &dm_field_res,
+            &cond_deref_res,
+            &swap_res,
+            &noop_true_res,
         ]
         .into_iter()
         .enumerate()
@@ -2783,6 +2982,6 @@ int e5(const void* self) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 40);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 43);
     }
 }

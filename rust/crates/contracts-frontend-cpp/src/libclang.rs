@@ -1679,29 +1679,13 @@ impl LibClang {
         Ok(())
     }
 
-    fn is_system_std_exchange(&self, cursor: CXCursor) -> bool {
+    fn is_system_std_decl(&self, mut decl: CXCursor, expected_name: &str) -> bool {
         const CX_CURSOR_FUNCTION_DECL: c_uint = 8;
         const CX_CURSOR_NAMESPACE: c_uint = 22;
+        const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
         const CX_CURSOR_FUNCTION_TEMPLATE: c_uint = 30;
-        const CX_CURSOR_OVERLOADED_DECL_REF: c_uint = 49;
-        const CX_CURSOR_DECL_REF_EXPR: c_uint = 101;
         const CX_CURSOR_TRANSLATION_UNIT: c_uint = 350;
 
-        if cursor.kind != CX_CURSOR_DECL_REF_EXPR && cursor.kind != CX_CURSOR_OVERLOADED_DECL_REF {
-            return false;
-        }
-        if self.cursor_spelling(cursor) != "exchange" {
-            return false;
-        }
-        let mut decl = if cursor.kind == CX_CURSOR_OVERLOADED_DECL_REF {
-            let count = unsafe { (self.vt.clang_getNumOverloadedDecls)(cursor) };
-            if count != 1 {
-                return false;
-            }
-            unsafe { (self.vt.clang_getOverloadedDecl)(cursor, 0) }
-        } else {
-            unsafe { (self.vt.clang_getCursorReferenced)(cursor) }
-        };
         let tpl = unsafe { (self.vt.clang_getSpecializedCursorTemplate)(decl) };
         if tpl.kind != 0 && tpl.kind < 70 {
             decl = tpl;
@@ -1709,7 +1693,7 @@ impl LibClang {
         if decl.kind != CX_CURSOR_FUNCTION_TEMPLATE && decl.kind != CX_CURSOR_FUNCTION_DECL {
             return false;
         }
-        if self.cursor_spelling(decl) != "exchange" {
+        if self.cursor_spelling(decl) != expected_name {
             return false;
         }
         let decl_loc = unsafe { (self.vt.clang_getCursorLocation)(decl) };
@@ -1719,6 +1703,10 @@ impl LibClang {
         let mut parents = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(decl) };
         while parent.kind != 0 && parent.kind != CX_CURSOR_TRANSLATION_UNIT {
+            if parent.kind == CX_CURSOR_LINKAGE_SPEC {
+                parent = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
+                continue;
+            }
             if parent.kind != CX_CURSOR_NAMESPACE {
                 return false;
             }
@@ -1736,6 +1724,35 @@ impl LibClang {
                 .as_slice(),
             ["std"] | ["__1", "std"] | ["__cxx11", "std"]
         )
+    }
+
+    fn is_system_std_exchange(&self, cursor: CXCursor) -> bool {
+        const CX_CURSOR_OVERLOADED_DECL_REF: c_uint = 49;
+        const CX_CURSOR_DECL_REF_EXPR: c_uint = 101;
+
+        if cursor.kind != CX_CURSOR_DECL_REF_EXPR && cursor.kind != CX_CURSOR_OVERLOADED_DECL_REF {
+            return false;
+        }
+        let spell = self.cursor_spelling(cursor);
+        if !matches!(spell.as_str(), "exchange" | "swap") {
+            return false;
+        }
+        if cursor.kind == CX_CURSOR_OVERLOADED_DECL_REF {
+            let count = unsafe { (self.vt.clang_getNumOverloadedDecls)(cursor) };
+            if count == 0 {
+                return false;
+            }
+            for i in 0..count {
+                let decl = unsafe { (self.vt.clang_getOverloadedDecl)(cursor, i) };
+                if !self.is_system_std_decl(decl, &spell) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let decl = unsafe { (self.vt.clang_getCursorReferenced)(cursor) };
+            self.is_system_std_decl(decl, &spell)
+        }
     }
 
     fn collect_std_exchange_sites(
