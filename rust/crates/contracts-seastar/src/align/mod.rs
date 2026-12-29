@@ -274,6 +274,26 @@ mod tests {
             contracts_exec::matrix::MatrixVerdict::Incomplete
         );
         assert_eq!(matrix.pilot_runs.len(), crate::PILOT_PROFILES.len() * 2);
+        assert_eq!(matrix.bitfield_getter_checks.len(), crate::PILOT_PROFILES.len());
+        for &prof in crate::PILOT_PROFILES {
+            let entry = &matrix.bitfield_getter_checks[prof];
+            assert_eq!(entry["profile"], prof);
+            assert_eq!(entry["executable_outcome"], "unproved");
+            assert_eq!(entry["whole_project_complete"], false);
+            if prof.ends_with("-debug") {
+                assert_eq!(entry["status"], "unsupported");
+            } else {
+                assert_eq!(entry["status"], "conditional");
+                assert_eq!(entry["batch"]["projections"].as_array().unwrap().len(), 7);
+                assert_eq!(
+                    entry["batch"]["linked_image"]["locations"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    7
+                );
+            }
+        }
         assert!(matrix.matrix_report.clean_equals_incremental);
         assert_eq!(matrix.replayed_receipts.len(), matrix.pilot_runs.len());
         for (cell, hash) in matrix.pilot_runs.iter().rev().zip(&matrix.replayed_receipts) {

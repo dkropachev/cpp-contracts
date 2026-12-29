@@ -107,6 +107,10 @@ fn machine(mut code: &[u8]) -> Result<Vec<Op>> {
 }
 
 fn llvm(module: &str, width: u32) -> Result<Vec<Op>> {
+    llvm_named(module, "read_value", width)
+}
+
+fn llvm_named(module: &str, symbol: &str, width: u32) -> Result<Vec<Op>> {
     if !module
         .lines()
         .any(|s| s == "target triple = \"x86_64-unknown-linux-gnu\"")
@@ -116,7 +120,10 @@ fn llvm(module: &str, width: u32) -> Result<Vec<Op>> {
     {
         return Err(invalid());
     }
-    let header=format!("define hidden zeroext range(i8 0, {}) i8 @read_value(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {{",(1u16<<width) as i8);
+    let header = format!(
+        "define hidden zeroext range(i8 0, {}) i8 @{symbol}(ptr noundef nonnull readonly align 1 captures(none) dereferenceable(2) %0) local_unnamed_addr #0 {{",
+        (1u16 << width) as i8
+    );
     let mut lines = module.lines().skip_while(|s| *s != header);
     if lines.next().is_none() || lines.next() != Some("  %2 = load i16, ptr %0, align 1") {
         return Err(invalid());
@@ -272,6 +279,151 @@ pub fn compile(
     )
 }
 
+/// Batched specification of one public byte bitfield getter on a two-byte record.
+#[derive(Debug, Clone)]
+pub struct GetterSpec<'a> {
+    pub symbol: &'a str,
+    pub method: &'a str,
+    pub field: &'a str,
+}
+
+fn valid_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Compile and exhaustively verify a batch of public byte getters on the same
+/// two-byte record in a single translation unit and linked PIE image.
+pub fn compile_batch(
+    work: &Path,
+    compiler: &crate::llvm_ir::CompilerIdentity,
+    flags: &[String],
+    include: &Path,
+    header: &str,
+    record: &str,
+    specs: &[GetterSpec<'_>],
+) -> Result<Value> {
+    if specs.is_empty()
+        || !header
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
+        || header
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        || record.split("::").any(|part| !valid_ident(part))
+    {
+        return Err(invalid());
+    }
+    let mut source = format!("#include <{header}>\n");
+    let mut seen_symbols = std::collections::BTreeSet::new();
+    for spec in specs {
+        if !valid_ident(spec.symbol)
+            || !valid_ident(spec.method)
+            || !valid_ident(spec.field)
+            || !seen_symbols.insert(spec.symbol)
+        {
+            return Err(invalid());
+        }
+        source.push_str(&format!(
+            "extern \"C\" unsigned char {}({record} &x) {{ return x.{}(); }}\n",
+            spec.symbol, spec.method
+        ));
+    }
+    std::fs::create_dir_all(work).map_err(|e| ExecError::Extraction(e.to_string()))?;
+    contracts_schema::atomic_write_bytes(&work.join("getters.cc"), source.as_bytes())?;
+    let invoke = |args: &[String], initial: bool| -> Result<String> {
+        let mut cmd = crate::llvm_ir::compiler_command(compiler);
+        if initial {
+            cmd.args(flags).arg("-I").arg(include);
+        }
+        let out = cmd
+            .current_dir(work)
+            .args(args)
+            .output()
+            .map_err(|e| ExecError::Extraction(e.to_string()))?;
+        if !out.status.success() {
+            return Err(ExecError::Extraction(
+                String::from_utf8_lossy(&out.stderr).into(),
+            ));
+        }
+        String::from_utf8(out.stdout).map_err(|_| invalid())
+    };
+    let dump = invoke(
+        &[
+            "-g0",
+            "-Xclang",
+            "-fdump-record-layouts",
+            "-S",
+            "-emit-llvm",
+            "getters.cc",
+            "-o",
+            "getters.ll",
+        ]
+        .map(String::from),
+        true,
+    )?;
+    invoke(
+        &["-c", "-O2", "getters.ll", "-o", "getters.o"].map(String::from),
+        false,
+    )?;
+    let mut link_args = vec![
+        "-nostdlib".to_string(),
+        "-pie".to_string(),
+        format!("-Wl,-e,{},--gc-sections", specs[0].symbol),
+    ];
+    for spec in &specs[1..] {
+        link_args.push(format!("-Wl,-u,{}", spec.symbol));
+    }
+    link_args.extend(["getters.o".into(), "-o".into(), "getters.pie".into()]);
+    invoke(&link_args, false)?;
+
+    let ir = read_regular_to_string(&work.join("getters.ll"))?;
+    let obj = parse_elf64_object(&work.join("getters.o"))?;
+    let mut bodies = Vec::with_capacity(specs.len());
+    let mut projections = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let bits = layout(&dump, record, spec.field)?;
+        let symbol = obj.get_function(spec.symbol)?;
+        let body = Body::leaf(spec.symbol, &symbol.raw_bytes);
+        body.check_object(&obj)?;
+        compare(
+            bits,
+            &llvm_named(&ir, spec.symbol, bits.1)?,
+            &machine(&symbol.raw_bytes)?,
+        )?;
+        bodies.push(body);
+        projections.push(json!({
+            "symbol": spec.symbol,
+            "method": format!("{record}::{}", spec.method),
+            "field": spec.field,
+            "offset": bits.0,
+            "width": bits.1,
+            "inputs": 65536,
+        }));
+    }
+    let data = read_regular_bytes(&work.join("getters.pie"))?;
+    let image = check_pie(&data, &sha256_bytes(&data), &bodies)?;
+    if read_regular_to_string(&work.join("getters.cc"))? != source {
+        return Err(invalid());
+    }
+    Ok(json!({
+        "record": record,
+        "header": header,
+        "projections": projections,
+        "llvm_ir_sha256": sha256_bytes(ir.as_bytes()),
+        "object_sha256": obj.object_sha256,
+        "linked_image": image,
+        "probe": source,
+        "compiler": compiler,
+        "flags": flags,
+        "layout_sha256": sha256_bytes(dump.as_bytes()),
+        "assumptions": [
+            "The Clang layout denotes this live, initialized two-byte record in the selected include context.",
+            "System V AMD64 borrowed argument, ordinary return, readable stable memory and no concurrent writes.",
+            "The loader preserves the checked bytes. Entry is a callable probe, not process startup."
+        ]
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +463,23 @@ define hidden zeroext range(i8 0, 2) i8 @read_value(ptr noundef nonnull readonly
         assert_eq!(layout(dump, "x::packet", "length").unwrap(), (9, 7));
         assert!(layout(&dump.repeat(2), "x::packet", "length").is_err());
         assert!(layout(dump, "x::other", "length").is_err());
+    }
+
+    #[test]
+    fn batch_rejects_empty_duplicate_or_traversal_inputs() {
+        let dummy = crate::llvm_ir::CompilerIdentity {
+            name: "clang++".into(),
+            binary_path: "/usr/bin/clang++".into(),
+            binary_sha256: "0".repeat(64),
+            version_line: "clang version 22.1.8".into(),
+        };
+        let p = Path::new("unused");
+        assert!(compile_batch(p, &dummy, &[], p, "a.hh", "x::y", &[]).is_err());
+        let dup = [
+            GetterSpec { symbol: "s", method: "m", field: "f" },
+            GetterSpec { symbol: "s", method: "m2", field: "f2" },
+        ];
+        assert!(compile_batch(p, &dummy, &[], p, "a.hh", "x::y", &dup).is_err());
+        assert!(compile_batch(p, &dummy, &[], p, "../a.hh", "x::y", &dup[..1]).is_err());
     }
 }
