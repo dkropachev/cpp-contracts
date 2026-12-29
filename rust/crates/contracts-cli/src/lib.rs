@@ -7,6 +7,7 @@ pub mod check_cmd;
 pub mod cli;
 pub mod container;
 mod decisions;
+mod projection;
 pub mod doctor_cmd;
 pub mod exec_cmd;
 pub mod features_cmd;
@@ -151,6 +152,15 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Check(args) => check_cmd::run(cli, args, out, err),
 
         // Wave 4 live verification & mutation commands (#295)
+        Commands::Projection { profile, spec, database, image } => {
+            match projection::run(cli, profile, spec, database, image, out) {
+                Ok(()) => ExitCode::Pass,
+                Err(error) => {
+                    let _ = writeln!(err, "contracts projection: {error}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
         Commands::Decisions { profile, define } => {
             match decisions::run(cli, profile, define, out) {
                 Ok(true) => ExitCode::Pass,

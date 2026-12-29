@@ -412,6 +412,36 @@ state. Only control, return and exception metadata may change. The
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
 
+#### Checking a production nullable field getter
+
+`contracts projection` checks one pure, const C++ method that returns an
+unsigned bitfield from a nonempty `std::unique_ptr` and an enum constant
+when it is empty. Build the actual CMake target with Clang and keep the
+object, unstripped executable and compilation database together. Run from
+the same build environment with the original source and build paths.
+
+```sh
+contracts --root /source --container never projection --profile c++23-dev \
+  --database /build/compile_commands.json --image /build/tests/unit/websocket_test \
+  --spec /source/contracts/opcode-projection.json
+```
+
+The JSON rule supplies `target_id`, `relation` (the sidecar predicate on
+`self, result`), `pointer`, `pointee` (qualified record name), `field`,
+`width` and `absent` (the numeric enum value). Review that interpretation
+independently of the code. The checker binds both branches to the same
+declarations in the live AST. The two kernels check the final state for all
+pointer-presence and field values. Separate checks compare the lowered
+access with the record layout, LLVM control flow and complete x86-64
+instructions. A fresh compilation must reproduce the build object byte
+for byte. The function must match its file-backed executable mapping.
+
+This recognizes a narrow optimized Linux x86-64 form for two-byte records
+and the libstdc++ pointer layout. Other instruction forms, including debug
+sanitizer paths, fail closed. The conditional result covers that symbol
+in that image under the reported assumptions. It gives no full proof
+cache credit. Other callers, other builds and startup remain separate.
+
 #### Checking a byte getter through code generation
 
 The optional `getter-backend` command builds a Rattle model and an

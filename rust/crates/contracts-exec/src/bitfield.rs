@@ -15,7 +15,7 @@ fn invalid() -> ExecError {
     ExecError::Extraction("unsupported or inconsistent bitfield representation".into())
 }
 
-fn layout(dump: &str, record: &str, field: &str) -> Result<(u32, u32)> {
+pub(crate) fn layout(dump: &str, record: &str, field: &str) -> Result<(u32, u32)> {
     let mut lines = dump.lines();
     let mut locations = Vec::new();
     while let Some(line) = lines.next() {
