@@ -303,6 +303,7 @@ pub(super) enum Operation {
     Pointer(Box<PointerCandidate>),
     Read(PrimaryRead),
     Empty(PrimaryEmpty),
+    Boolean(PrimaryBoolean),
 }
 
 impl Operation {
@@ -314,6 +315,9 @@ impl Operation {
     ) -> Option<Self> {
         match member {
             Member::NoOp => PrimaryEmpty::check(parent, block, method).map(Self::Empty),
+            Member::Getter(read @ (Read::Constant { is_bool: true, .. } | Read::Predicate(_))) => {
+                PrimaryBoolean::check(parent, block, method, read).map(Self::Boolean)
+            }
             _ => {
                 let mut read = PrimaryRead::check(parent, block, method, member)?;
                 if !fixed_pointer(&read.result_type) {
@@ -349,53 +353,158 @@ pub struct PrimaryEmpty {
     fields: Vec<String>,
 }
 
-impl PrimaryEmpty {
-    fn check(parent: Parent<'_>, block: &TargetBlock, method: &Value) -> Option<Self> {
-        let (receiver, name) = block.qualified_name.rsplit_once("::")?;
-        let (outer, record, owner) = match parent {
-            Parent::Primary(record) => (record["name"].as_str()?, record, receiver),
-            Parent::Nested(outer, record) => (outer, record, receiver.rsplit_once("::")?.0),
-            _ => return None,
-        };
-        let [context] = block.bind.template_context.as_slice() else {
-            return None;
-        };
-        let q = &block.bind.qualifiers;
-        let signature = match (q.is_const, q.exception_specification) {
-            (true, 4) => "void () const noexcept",
-            (false, 4) => "void () noexcept",
-            (true, 0) => "void () const",
-            (false, 0) => "void ()",
-            _ => return None,
-        };
-        if context["kind"] != "ClassTemplate"
-            || context["name"] != outer
-            || outer != owner.rsplit("::").next()?
-            || record["name"] != receiver.rsplit("::").next()?
-            || q.is_static
-            || q.ref_qualifier != "none"
-            || !block.bind.template_parameters.is_empty()
-            || block.bind.canonical_signature != signature
-            || method["type"]["qualType"] != signature
-            || method["kind"] != "CXXMethodDecl"
-            || method["name"] != name
-            || method["mangledName"].is_string()
-            || method["storageClass"] == "static"
-            || method["pure"] == true
-            || method["isImplicit"] == true
-        {
+// The same owner, signature and body checks apply to parameterless
+// methods in primary templates and their direct nested classes.
+fn primary_body<'a>(
+    parent: Parent<'a>,
+    block: &TargetBlock,
+    method: &'a Value,
+    result: &str,
+) -> Option<(&'a Value, &'a Value)> {
+    let (receiver, name) = block.qualified_name.rsplit_once("::")?;
+    let (outer, record, owner) = match parent {
+        Parent::Primary(record) => (record["name"].as_str()?, record, receiver),
+        Parent::Nested(outer, record) => (outer, record, receiver.rsplit_once("::")?.0),
+        _ => return None,
+    };
+    let [context] = block.bind.template_context.as_slice() else {
+        return None;
+    };
+    let q = &block.bind.qualifiers;
+    let suffix = match (q.is_const, q.exception_specification) {
+        (true, 4) => " const noexcept",
+        (false, 4) => " noexcept",
+        (true, 0) => " const",
+        (false, 0) => "",
+        _ => return None,
+    };
+    let signature = format!("{result} (){suffix}");
+    if context["kind"] != "ClassTemplate"
+        || context["name"] != outer
+        || outer != owner.rsplit("::").next()?
+        || record["name"] != receiver.rsplit("::").next()?
+        || q.is_static
+        || q.ref_qualifier != "none"
+        || !block.bind.template_parameters.is_empty()
+        || block.bind.canonical_signature != signature
+        || method["type"]["qualType"] != signature
+        || method["kind"] != "CXXMethodDecl"
+        || method["name"] != name
+        || method["mangledName"].is_string()
+        || method["storageClass"] == "static"
+        || method["pure"] == true
+        || method["isImplicit"] == true
+    {
+        return None;
+    }
+    // Dispatch remains a separate obligation. Neither override nor
+    // final adds a statement to the selected implementation.
+    let mut parts = children(method).iter().filter(|c| {
+        !matches!(
+            c["kind"].as_str(),
+            Some("FullComment" | "FinalAttr" | "OverrideAttr")
+        )
+    });
+    let body = parts.next()?;
+    if parts.next().is_some() || body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    Some((record, body))
+}
+
+/// A Boolean expression proved independent of template substitutions.
+#[derive(Debug, Serialize)]
+pub struct PrimaryBoolean {
+    target_id: String,
+    block_sha256: String,
+    receiver: String,
+    expression: Read,
+}
+
+impl PrimaryBoolean {
+    fn check(parent: Parent<'_>, block: &TargetBlock, method: &Value, read: &Read) -> Option<Self> {
+        use super::Predicate;
+        let (record, body) = primary_body(parent, block, method, "bool")?;
+        let receiver = block.qualified_name.rsplit_once("::")?.0;
+        let ret = one(body)?;
+        let expr = one(ret)?;
+        if ret["kind"] != "ReturnStmt" || ty(expr)? != "bool" {
             return None;
         }
-        // Dispatch remains a separate obligation. Neither override nor
-        // final adds a statement to the selected implementation.
-        let mut parts = children(method).iter().filter(|c| {
-            !matches!(
-                c["kind"].as_str(),
-                Some("FullComment" | "FinalAttr" | "OverrideAttr")
-            )
-        });
-        let body = parts.next()?;
-        if parts.next().is_some() || body["kind"] != "CompoundStmt" || !children(body).is_empty() {
+        match read {
+            Read::Constant {
+                value,
+                is_bool: true,
+            } => {
+                if expr["kind"] != "CXXBoolLiteralExpr"
+                    || !children(expr).is_empty()
+                    || u128::from(expr["value"].as_bool()?) != *value
+                {
+                    return None;
+                }
+            }
+            Read::Predicate(Predicate::Not(operand)) => {
+                let Predicate::Field(name) = operand.as_ref() else {
+                    return None;
+                };
+                let load = one(expr)?;
+                let access = one(load)?;
+                let this = one(access)?;
+                let mut fields = children(record)
+                    .iter()
+                    .filter(|node| node["kind"] == "FieldDecl" && node["name"] == *name);
+                let field = fields.next()?;
+                if fields.next().is_some()
+                    || !block.bind.qualifiers.is_const
+                    || field["mutable"] == true
+                    || field["isBitfield"] == true
+                    || field["type"]["qualType"] != "bool"
+                    || field["id"].as_str()?.is_empty()
+                    || field["id"] != access["referencedMemberDecl"]
+                    || expr["kind"] != "UnaryOperator"
+                    || expr["opcode"] != "!"
+                    || load["kind"] != "ImplicitCastExpr"
+                    || load["castKind"] != "LValueToRValue"
+                    || ty(load)? != "bool"
+                    || access["kind"] != "MemberExpr"
+                    || access["name"] != *name
+                    || access["isArrow"] != true
+                    || access["valueCategory"] != "lvalue"
+                    || ty(access)? != "const bool"
+                    || this["kind"] != "CXXThisExpr"
+                    || !children(this).is_empty()
+                    || strip_template_args(ty(this)?.strip_prefix("const ")?.strip_suffix(" *")?)?
+                        != receiver
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(Self {
+            target_id: block.bind.id.clone(),
+            block_sha256: block.block_sha256.clone(),
+            receiver: receiver.into(),
+            expression: read.clone(),
+        })
+    }
+
+    pub fn matches(&self, block: &TargetBlock, member: &Member) -> bool {
+        self.target_id == block.bind.id
+            && self.block_sha256 == block.block_sha256
+            && block
+                .qualified_name
+                .rsplit_once("::")
+                .is_some_and(|(name, _)| name == self.receiver)
+            && matches!(member, Member::Getter(read) if *read == self.expression)
+    }
+}
+
+impl PrimaryEmpty {
+    fn check(parent: Parent<'_>, block: &TargetBlock, method: &Value) -> Option<Self> {
+        let (record, body) = primary_body(parent, block, method, "void")?;
+        let receiver = block.qualified_name.rsplit_once("::")?.0;
+        if !children(body).is_empty() {
             return None;
         }
         let fields = children(record)

@@ -1248,6 +1248,27 @@ pub fn primary_read_contract(
         })
 }
 
+/// The selected method must be independent of substitution. Rebuild the
+/// equation so a different return value cannot reuse the same evidence.
+pub fn primary_boolean_contract(
+    t: &TargetBlock,
+    member: &Member,
+    eq: &Equation,
+    method: &contracts_frontend_cpp::members::PrimaryBoolean,
+) -> bool {
+    let Some(suffix) = t.bind.canonical_signature.strip_prefix("bool ()") else {
+        return false;
+    };
+    let guards: Vec<_> = t.antt_decls.iter().map(|d| d.name.as_str()).collect();
+    method.matches(t, member)
+        && !t.bind.template_context.is_empty()
+        && matches!(t.stub.params.as_slice(), [p] if p.name == "self" && p.is_ref && p.is_const == t.bind.qualifiers.is_const)
+        && getter_requirements(t, &eq.clause, &guards, suffix)
+        && equation(member, &eq.clause).is_some_and(|actual| {
+            actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields
+        })
+}
+
 /// The whole modeled frame is unchanged. Only named fields declared on
 /// the primary receiver may occur in a field preservation clause.
 pub fn primary_empty_contract(
