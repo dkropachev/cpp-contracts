@@ -568,9 +568,11 @@ For an empty, parameterless `void` method in the primary class or a
 directly nested class, the probe records `primary_empty`. Clang must
 show an empty compound statement in that definition. The frame proof
 preserves the receiver or named fields declared directly in its record.
-A required state predicate may be repeated as a postcondition under
-the same entry assumption. Overrides, specializations and executable
-preservation still need their own evidence.
+For a nested record defined outside the class, both the previous
+declaration and the parent context must match the original record
+in the same Clang invocation. A required state predicate may be
+repeated as a postcondition under the same entry assumption. Overrides,
+specializations and executable preservation still need their own evidence.
 
 A non-template `void` setter can also satisfy the complete source
 contract. It must assign a single field from its only scalar or pointer

@@ -3814,6 +3814,7 @@ fn update_loc(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
 
 #[derive(Default)]
 struct Extraction {
+    forwards: primary::Forwards,
     dispatch: BTreeMap<String, Option<PureVirtual>>,
     primary: BTreeMap<String, Option<primary::Operation>>,
     found: BTreeMap<String, Member>,
@@ -3995,6 +3996,7 @@ fn inspect_chunk(
     }
     if has_template || selected {
         index_nested_template_fields(&decl, &mut state.nested_fields);
+        state.forwards.index(&decl);
     }
     if !selected {
         return Ok(());
@@ -4007,9 +4009,10 @@ fn inspect_chunk(
     }
     let mut cur_file = file.to_owned();
     let mut cur_line = decl["loc"]["line"].as_u64();
+    let owner = state.forwards.owner(&decl);
     walk_decl(
         &decl,
-        primary::Parent::Other,
+        owner.as_deref().map_or(primary::Parent::Other, primary::Parent::Outer),
         root,
         false,
         false,

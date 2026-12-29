@@ -326,3 +326,79 @@ fn clang_binds_empty_nested_method_to_its_own_fields() {
         );
     }
 }
+
+#[test]
+fn out_of_line_nested_method_requires_both_clang_references() {
+    let block = parse(&empty_block().replace("box::size", "box::child::size"));
+    let mut outer = declaration();
+    let mut child = outer["inner"][0].clone();
+    outer["inner"][0]["id"] = json!("owner");
+    outer["inner"][0]["inner"] =
+        json!([{"kind":"CXXRecordDecl","name":"child","id":"forward","tagUsed":"struct"}]);
+    child["loc"] = json!({"file":"/repo/box.hh","line":8});
+    child["name"] = json!("child");
+    child["parentDeclContextId"] = json!("owner");
+    child["previousDecl"] = json!("forward");
+    child["inner"][1]["type"]["qualType"] = json!("void () const noexcept");
+    child["inner"][1]["inner"] = json!([{"kind":"CompoundStmt"}]);
+    let stream = |parent: &Value, node: &Value| {
+        let input = format!(
+            "{}\n{}",
+            serde_json::to_string_pretty(parent).unwrap(),
+            serde_json::to_string_pretty(node).unwrap()
+        );
+        complete_empty(Path::new("/repo"), &block, input.as_bytes())
+    };
+    assert!(stream(&outer, &child));
+    for key in ["parentDeclContextId", "previousDecl", "name"] {
+        let mut changed = child.clone();
+        changed[key] = json!("other");
+        assert!(!stream(&outer, &changed), "{key}");
+    }
+    let mut specialization = outer.clone();
+    specialization["inner"][0]["kind"] = json!("ClassTemplateSpecializationDecl");
+    assert!(!stream(&specialization, &child));
+    let mut duplicate = outer.clone();
+    duplicate["inner"][0]["inner"]
+        .as_array_mut()
+        .unwrap()
+        .push(outer["inner"][0]["inner"][0].clone());
+    assert!(!stream(&duplicate, &child));
+}
+
+#[test]
+fn clang_joins_the_nested_definition_to_its_primary() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let compiler = contracts_exec::llvm_ir::discover_compiler("clang++").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("box.hh");
+    let unit="namespace demo {\ntemplate<class T> struct box { struct child; };\ntemplate<class T> struct box<T>::child {\n int count;\n void size() const noexcept {}\n};\n}\n";
+    std::fs::write(&file, unit).unwrap();
+    let out = std::process::Command::new(&compiler)
+        .args([
+            "-x",
+            "c++",
+            "-std=c++23",
+            "-fsyntax-only",
+            "-Xclang",
+            "-ast-dump=json",
+            "-Xclang",
+            "-ast-dump-filter=demo::",
+        ])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut block = parse(&empty_block().replace("box::size", "box::child::size"));
+    let pos = unit.find("size()").unwrap();
+    block.bind.owner.offset = Some(pos as u64);
+    block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
+    block.bind.owner.line = unit[..pos].lines().count();
+    assert!(complete_empty(tmp.path(), &block, &out.stdout));
+}
