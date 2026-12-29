@@ -3930,7 +3930,12 @@ fn walk_decl(
             n["kind"].as_str(),
             Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
         );
-    let child_parent = parent.descend(n);
+    let owner = if !in_specialization && matches!(parent, primary::Parent::Other) {
+        state.forwards.owner(n)
+    } else {
+        None
+    };
+    let child_parent = owner.as_deref().map_or(parent, primary::Parent::Outer).descend(n);
     let child_empty_teardown = has_empty_teardown(n);
     let is_lambda_expr = n["kind"] == "LambdaExpr";
     for child in children(n) {
@@ -4009,10 +4014,9 @@ fn inspect_chunk(
     }
     let mut cur_file = file.to_owned();
     let mut cur_line = decl["loc"]["line"].as_u64();
-    let owner = state.forwards.owner(&decl);
     walk_decl(
         &decl,
-        owner.as_deref().map_or(primary::Parent::Other, primary::Parent::Outer),
+        primary::Parent::Other,
         root,
         false,
         false,

@@ -316,6 +316,14 @@ struct Forward {
 
 impl Forwards {
     pub(super) fn index(&mut self, decl: &Value) {
+        // Clang's namespace filter can emit a complete namespace as
+        // one JSON root. Never descend through a specialization.
+        if decl["kind"] == "NamespaceDecl" {
+            for item in children(decl) {
+                self.index(item);
+            }
+            return;
+        }
         if decl["kind"] != "ClassTemplateDecl" {
             return;
         }

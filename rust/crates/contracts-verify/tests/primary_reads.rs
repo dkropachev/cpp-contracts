@@ -350,6 +350,9 @@ fn out_of_line_nested_method_requires_both_clang_references() {
         complete_empty(Path::new("/repo"), &block, input.as_bytes())
     };
     assert!(stream(&outer, &child));
+    let namespace = json!({"kind":"NamespaceDecl","name":"demo",
+        "loc":{"file":"/repo/box.hh","line":1},"inner":[outer,child]});
+    assert!(complete_empty(Path::new("/repo"), &block, &serde_json::to_vec_pretty(&namespace).unwrap()));
     for key in ["parentDeclContextId", "previousDecl", "name"] {
         let mut changed = child.clone();
         changed[key] = json!("other");
@@ -385,7 +388,7 @@ fn clang_joins_the_nested_definition_to_its_primary() {
             "-Xclang",
             "-ast-dump=json",
             "-Xclang",
-            "-ast-dump-filter=demo::",
+            "-ast-dump-filter=demo",
         ])
         .arg(&file)
         .output()
