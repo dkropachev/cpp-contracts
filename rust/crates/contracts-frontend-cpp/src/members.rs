@@ -594,8 +594,13 @@ fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<
             }
         }
         if matches!(op, "==" | "!=") {
-            if let (Some(f), Some(v)) = (enum_field(a), enum_const_direct(b, enums)) {
-                if ty(a) == ty(b) {
+            let same_enum_ty = matches!(
+                (ty(a), ty(b)),
+                (Some(ta), Some(tb))
+                    if same_qualified_name(ta, tb) || same_qualified_name(tb, ta)
+            );
+            if same_enum_ty {
+                if let (Some(f), Some(v)) = (enum_field(a), enum_const_direct(b, enums)) {
                     return Some(if v == 0 {
                         Read::CompareZero {
                             field: f,
@@ -609,9 +614,7 @@ fn compare_zero_with_enums(n: &Value, enums: &BTreeMap<String, u128>) -> Option<
                         }
                     });
                 }
-            }
-            if let (Some(v), Some(f)) = (enum_const_direct(a, enums), enum_field(b)) {
-                if ty(a) == ty(b) {
+                if let (Some(v), Some(f)) = (enum_const_direct(a, enums), enum_field(b)) {
                     return Some(if v == 0 {
                         Read::CompareZero {
                             field: f,
