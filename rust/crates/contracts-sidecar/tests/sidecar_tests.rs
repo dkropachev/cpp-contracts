@@ -1617,3 +1617,37 @@ int contract_11111111111111111111(const type_0123456789abcdef& self) noexcept;")
         assert!(!check(&bad).passed());
     }
 }
+
+#[test]
+fn summary_scan_preserves_full_report_and_first_syntax_error() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let opts = ScanOptions::default();
+    for (name, status) in [("z", "pending"), ("a", "pending"), ("m", "ready")] {
+        let file = format!("include/demo/{name}.hh");
+        fs::create_dir_all(root.join("include/demo")).unwrap();
+        fs::write(root.join(&file), format!("int {name}();\n")).unwrap();
+        let bind = sample_bind_json(
+            &format!("clang:{name}"), &file, 1, "int ()", false, 0,
+            &["c++23-dev", "c++26-dev"],
+        );
+        fs::write(
+            root.join(format!("{file}.contracts.hpp")),
+            wrap_sidecar("", &format!("//@ target {name}()\n//@ bind {bind}\n//@ status {status}\nint contract_{name}();")),
+        ).unwrap();
+    }
+    let summary = scan_repository(root, &opts).unwrap();
+    assert_eq!(summary, contracts_sidecar::scan_and_parse(root, &opts).unwrap().1);
+    assert_eq!((summary.pending, summary.ready, summary.total_targets), (2, 1, 3));
+    assert_eq!(summary.pending_targets[0].target_id, "clang:a");
+    assert_eq!(summary.pending_targets[1].target_id, "clang:z");
+    for name in ["z", "a"] {
+        fs::write(
+            root.join(format!("include/demo/{name}.hh.contracts.hpp")),
+            "//@ target missing()\n",
+        ).unwrap();
+    }
+    let error = scan_repository(root, &opts).unwrap_err();
+    assert_eq!(error.to_string(), contracts_sidecar::scan_and_parse(root, &opts).unwrap_err().to_string());
+    assert!(matches!(error, SidecarError::Parse { file, .. } if file == "include/demo/a.hh.contracts.hpp"));
+}
