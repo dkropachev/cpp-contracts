@@ -50,6 +50,7 @@ struct ConstantSpec {
 enum Selection {
     Nullable(Spec),
     Constant(ConstantSpec),
+    Empty(EmptySpec),
     Pair(PairSpec),
     Scalar {
         methods: Vec<Method>,
@@ -61,6 +62,7 @@ impl Selection {
     fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
         match self {
             Self::Nullable(_) => owner,
+            Self::Empty(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Pair(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Constant(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Scalar {
@@ -141,6 +143,61 @@ pub {name} : (args frame : ℕ → ℕ) →
         equation.theorem(0)
     };
     project.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
+    Ok(project)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptySpec {
+    target_id: String,
+    preserves: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translation_unit: Option<String>,
+}
+
+fn empty_project(input: &Value, bridge: bool) -> Result<AnTTProjectInput> {
+    let b = if bridge { &input["binding"] } else { input };
+    let spec: EmptySpec = serde_json::from_value(b["specification"].clone())?;
+    let backend = &b["backend"];
+    let symbol = backend["projection"]["symbol"]
+        .as_str()
+        .ok_or("missing empty implementation")?;
+    let locations = backend["linked_image"]["locations"]
+        .as_array()
+        .ok_or("missing empty symbol")?;
+    if spec.preserves.is_empty()
+        || backend["projection"]["preserves"] != json!(spec.preserves)
+        || backend["body"] != json!(contracts_exec::linked::Body::leaf(symbol, &[0xc3]))
+        || locations.len() != 1
+        || locations[0]["symbol"] != symbol
+        || locations[0]["size"] != 1
+    {
+        return Err("empty implementation mismatch".into());
+    }
+    let (module, name, code) = if bridge {
+        (
+            "empty_bridge",
+            "slot",
+            "
+pub slot : (args frame : ℕ → ℕ) (i : ℕ) →
+    run skip args frame i ≡ frame i
+slot args frame i = refl
+",
+        )
+    } else {
+        (
+            "empty_method",
+            "preserve",
+            "
+pub preserve : (args frame : ℕ → ℕ) →
+    run skip args frame ≡ frame
+preserve args frame = refl
+",
+        )
+    };
+    let mut project = AnTTProjectInput::new(module);
+    project.add_file("src/Lib.antt", crate::members::source_text(input, code)?);
+    project.show_theorem(format!("{module}.{name}"));
     Ok(project)
 }
 
@@ -341,6 +398,7 @@ pub fn verify(
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
+        Selection::Empty(s) => vec![&s.target_id],
         Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
@@ -436,7 +494,10 @@ pub fn verify(
     };
     let ns = match &selection {
         Selection::Nullable(spec) => spec.pointee.rsplit_once("::").ok_or("missing namespace")?.0,
-        Selection::Scalar { .. } | Selection::Constant(_) | Selection::Pair(_) => receiver,
+        Selection::Scalar { .. }
+        | Selection::Constant(_)
+        | Selection::Empty(_)
+        | Selection::Pair(_) => receiver,
     };
     if ns.is_empty()
         || !ns
@@ -480,6 +541,15 @@ pub fn verify(
                 "Slot 4 is pointer presence. Slot 8 is the initialized unsigned field when present.",
                 "Live, aligned objects, standard unique_ptr semantics and no interfering writes.",
                 "Clang layout, System V entry, instruction interpretation and unchanged loaded code apply."]))
+        }
+        Selection::Empty(spec) => {
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let empty = source::empty(&spec.preserves, first, &source, &roots)
+                .ok_or("unsupported empty method or contract")?;
+            (vec![contracts_exec::scalar_projection::check_empty(&empty,layout,&ir,&rebuilt,image)?],json!([
+                "The receiver is live and aligned. Its selected fields have stable initialized model values and no interfering writer.",
+                "Only the selected implementation is checked. Callers establish the dispatch target and valid System V call and return state."
+            ]))
         }
         Selection::Pair(spec) => {
             let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
@@ -534,6 +604,7 @@ pub fn verify(
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
+            Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => json!(methods[index]),
         };
         let mut premises = premises.clone();
@@ -553,6 +624,7 @@ pub fn verify(
                 "nullable-field-projection",
                 prove_project(&binding, spec.absent)?,
             ),
+            Selection::Empty(_) => ("empty-method-projection", empty_project(&binding, false)?),
             Selection::Pair(_) => ("boolean-pair-projection", pair_project(&binding, false)?),
             Selection::Constant(_) => (
                 "constant-return-projection",
@@ -581,9 +653,10 @@ pub fn verify(
         return Err("input changed during verification".into());
     }
     match selection {
-        Selection::Nullable(_) | Selection::Constant(_) | Selection::Pair(_) => {
-            Ok(reports.remove(0))
-        }
+        Selection::Nullable(_)
+        | Selection::Constant(_)
+        | Selection::Empty(_)
+        | Selection::Pair(_) => Ok(reports.remove(0)),
         Selection::Scalar { .. } => Ok(
             json!({"kind":"scalar-projections","projections":reports,"whole_project_complete":false}),
         ),
@@ -666,6 +739,13 @@ impl Checked {
                 "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
+        } else if source["kind"] == "empty-method-projection" {
+            let bridge = run(empty_project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::scalar(binding, work, cache)?;
+            vec![json!({"source":source,"bridge":bridge,"backend":backend,
+                "assumptions":["The selected symbol is entered in the supplied immutable image. Dispatch selection remains external.",
+                "Rattle checks identity on an arbitrary normalized word of the frame. The function has no receiver loads or stores."]})]
         } else if source["kind"] == "boolean-pair-projection" {
             let table =
                 serde_json::from_value(source["binding"]["specification"]["truth_table"].clone())?;
@@ -758,6 +838,7 @@ impl Checked {
             Selection::Nullable(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
+            Selection::Empty(spec) => json!(spec),
             Selection::Scalar { methods, .. } => {
                 let index: usize = serde_json::from_value(self.report["scalar_index"].clone())?;
                 if self.report["scalar_bindings"].as_array().map(Vec::len) != Some(methods.len()) {
@@ -918,6 +999,16 @@ pub fn check_record(report: &Value) -> Result<()> {
                 "generated-scalar-projection",
                 scalar_project(b, false)?,
                 scalar_project(source, true)?,
+                files,
+            )
+        }
+        Some("empty-method-projection") => {
+            let files = crate::getter_backend::scalar_sources(&pair);
+            (
+                pair,
+                "generated-scalar-projection",
+                empty_project(b, false)?,
+                empty_project(source, true)?,
                 files,
             )
         }
