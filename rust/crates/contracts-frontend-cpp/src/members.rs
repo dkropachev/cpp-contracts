@@ -1183,7 +1183,7 @@ fn index_trivial_assignments(node: &Value, ids: &mut BTreeSet<String>) {
         for method in children(node) {
             if method["kind"] == "CXXMethodDecl"
                 && method["name"] == "operator="
-                && (method["explicitlyDefaulted"] == "default" || method["isImplicit"] == true)
+                && method["explicitlyDefaulted"] == "default"
             {
                 if let Some(id) = method["id"].as_str().filter(|id| !id.is_empty()) {
                     ids.insert(id.to_owned());
@@ -2937,8 +2937,7 @@ fn inspect_chunk(
     let has_default = path.starts_with(root)
         && part.contains(r#""copyAssign": {"#)
         && part.contains(r#""name": "operator=""#)
-        && (part.contains(r#""explicitlyDefaulted": "default""#)
-            || part.contains(r#""isImplicit": true"#));
+        && part.contains(r#""explicitlyDefaulted": "default""#);
     let has_enum = path.starts_with(root) && part.contains(r#""kind": "EnumDecl""#);
     if !selected && !has_default && !has_enum {
         return Ok(());
