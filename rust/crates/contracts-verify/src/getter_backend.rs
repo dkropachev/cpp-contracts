@@ -402,8 +402,7 @@ fn build_bound(
 ) -> Result<Value, VerifyError> {
     reject_symlink_ancestors(work, None)?;
     reject_symlink_ancestors(cache, None)?;
-    let bazel = sha256_file(Path::new(BAZEL))?;
-    let compiler = sha256_file(Path::new(COMPILER))?;
+    let ToolDigests { bazel, compiler } = ToolDigests::read()?;
     if bazel != "7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c"
         || compiler != "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
     {
@@ -557,13 +556,32 @@ entry_status = source 1 1
     ]
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct ToolDigests {
+    bazel: String,
+    compiler: String,
+}
+
+impl ToolDigests {
+    pub(super) fn read() -> Result<Self, VerifyError> {
+        Ok(Self {
+            bazel: sha256_file(Path::new(BAZEL))?,
+            compiler: sha256_file(Path::new(COMPILER))?,
+        })
+    }
+}
+
 /// Validate the live tool identities and re-read the bound action without
 /// invoking Bazel or depending on the old server's mutable output tree.
-pub(super) fn replay_tools(project: &Path, evidence: &Value) -> Result<(), VerifyError> {
+pub(super) fn replay_tools(
+    project: &Path,
+    evidence: &Value,
+    tools: &ToolDigests,
+) -> Result<(), VerifyError> {
     let config = BackendConfig::default();
     let query = strict_contained_path(project, "actions.json")?;
-    if sha256_file(Path::new(BAZEL))? != evidence["bazel_sha256"]
-        || sha256_file(Path::new(COMPILER))? != evidence["compiler_sha256"]
+    if tools.bazel != evidence["bazel_sha256"]
+        || tools.compiler != evidence["compiler_sha256"]
         || json!(config.identity()?) != evidence["config"]
         || sha256_file(&query)? != evidence["actions_sha256"]
         || json!(validate_verdict_action_graph(&query, &config, "", true)?) != evidence["action"]

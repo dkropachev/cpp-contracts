@@ -1,4 +1,5 @@
 mod arguments;
+mod live;
 mod pointer;
 mod reference;
 pub mod snapshot;
@@ -1269,7 +1270,7 @@ impl Checked {
         recheck_all([self])
     }
 
-    fn recheck_inputs(&self, seen: &mut std::collections::BTreeSet<String>) -> Result<()> {
+    fn recheck_inputs(&self, pass: &mut live::Pass) -> Result<()> {
         check_record(&self.report)?;
         let b = &self.report["source"]["binding"];
         let r = &self.request;
@@ -1303,75 +1304,30 @@ impl Checked {
         if expected != b["specification"] || sha256_bytes(&raw) != b["spec_sha256"] {
             return Err("changed projection rule".into());
         }
-        // Share the expensive live checks only for identical inputs to this pass.
-        let key = canonical_json_sha256(&json!([
-            self.root,
-            r,
-            self.project,
-            b["arguments"],
-            b["directory"],
-            b["source"],
-            b["source_sha256"],
-            b["translation_unit"],
-            b["translation_unit_sha256"],
-            b["sidecar"],
-            b["sidecar_sha256"],
-            b["profile"],
-            b["compiler"],
-            b["config_sha256"],
-            b["database_sha256"],
-            b["backend"]["linked_image"]["sha256"],
-            b["backend"]["object_sha256"],
-            b["preprocessed_sha256"],
-            b["dependencies_sha256"],
-            self.report["backend"],
-            self.report["source"]["antt_receipt"]["tools"],
-            self.report["bridge"]["tools"]
-        ]))?;
-        if !seen.insert(key) {
-            return Ok(());
-        }
         let args: Vec<String> = serde_json::from_value(b["arguments"].clone())?;
         let [_, opts @ .., _, obj, _, _] = args.as_slice() else {
             return Err("missing compiler args".into());
         };
-        let directory = Path::new(get("directory")?);
-        let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
-        let tools = contracts_antt::AnTTToolchain::discover()?;
+        let directory = get("directory")?;
         let source_tools = &self.report["source"]["antt_receipt"]["tools"];
         if source_tools != &self.report["bridge"]["tools"]
-            || sha256_file(&tools.antt_bin)? != source_tools["antt_sha256"]
-            || sha256_file(&tools.antt_core_bin)? != source_tools["antt_core_sha256"]
+            || pass.tools.antt != source_tools["antt_sha256"]
+            || pass.tools.core != source_tools["antt_core_sha256"]
             || r.profile != b["profile"]
-            || json!(compiler) != b["compiler"]
-            || sha256_file(&src)? != b["source_sha256"]
-            || sha256_file(&unit)? != b["translation_unit_sha256"]
+            || json!(pass.tools.compiler) != b["compiler"]
+            || pass.digest(&src)? != b["source_sha256"]
+            || pass.digest(&unit)? != b["translation_unit_sha256"]
             || args.last().map(Path::new) != Some(unit.as_path())
-            || sha256_file(&side)? != b["sidecar_sha256"]
-            || sha256_file(&self.root.join("contracts.toml"))? != b["config_sha256"]
-            || sha256_file(&r.database)? != b["database_sha256"]
-            || sha256_file(&r.image)? != b["backend"]["linked_image"]["sha256"]
-            || sha256_file(&strict_contained_path(directory, obj)?)?
+            || pass.digest(&side)? != b["sidecar_sha256"]
+            || pass.digest(&self.root.join("contracts.toml"))? != b["config_sha256"]
+            || pass.digest(&r.database)? != b["database_sha256"]
+            || pass.digest(&r.image)? != b["backend"]["linked_image"]["sha256"]
+            || pass.digest(&strict_contained_path(Path::new(directory), obj)?)?
                 != b["backend"]["object_sha256"]
         {
             return Err("stale production projection".into());
         }
-        let tmp = tempfile::tempdir()?;
-        let dep = tmp.path().join("unit.d");
-        let result = compiler_command(&compiler)
-            .current_dir(directory)
-            .args(opts)
-            .args(["-E", "-MT", "unit", "-MD", "-MF"])
-            .arg(&dep)
-            .arg(&unit)
-            .output()?;
-        if !result.status.success()
-            || sha256_bytes(&result.stdout) != b["preprocessed_sha256"]
-            || canonical_json_sha256(&dependencies(&self.root, &unit, &dep, "unit:")?)?
-                != b["dependencies_sha256"]
-        {
-            return Err("projection include closure changed".into());
-        }
+        pass.check_unit(&self.root, unit, directory, opts, b)?;
         let data = &self.report["backend"]["evidence"];
         for (k, prefix) in [("inputs", ""), ("artifacts", "checked-artifacts/")] {
             for (rel, hash) in data[k].as_object().ok_or("missing backend files")? {
@@ -1381,7 +1337,7 @@ impl Checked {
                 }
             }
         }
-        crate::getter_backend::replay_tools(&self.project, data)?;
+        crate::getter_backend::replay_tools(&self.project, data, &pass.tools.backend)?;
         if sha256_file(&self.project.join("build.log"))? != data["build_log_sha256"] {
             return Err("changed build evidence".into());
         }
@@ -1390,9 +1346,18 @@ impl Checked {
 }
 
 pub fn recheck_all<'a>(proofs: impl IntoIterator<Item = &'a Checked>) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
-    for proof in proofs {
-        proof.recheck_inputs(&mut seen)?;
+    let proofs: Vec<_> = proofs.into_iter().collect();
+    if proofs.is_empty() {
+        return Ok(());
+    }
+    let mut pass = live::Pass::start()?;
+    for proof in &proofs {
+        proof.recheck_inputs(&mut pass)?;
+    }
+    // Re-pin shared inputs before releasing the measurements. No state
+    // survives this call, including on snapshot restore or a warm hit.
+    if proofs.len() > 1 {
+        pass.finish()?;
     }
     Ok(())
 }

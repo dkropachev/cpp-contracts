@@ -1052,8 +1052,14 @@ offset and preserves the rest of the frame. The Rattle proof covers the
 value mapping. The frame claim relies on the source theorem and the exact
 single-store check. One Rattle build checks the mapping for the group.
 Its input includes the digest of the ordered source and translation proofs.
-Replay checks each method at its own position and rechecks the shared
-files and include closure once per identical set of inputs in each pass.
+Replay checks each method at its own position, including its rule, proof,
+retained files and build action. Within one pass, independent rules can
+share a preprocessor run when the source root, translation unit, working
+directory and ordered compiler options match. Every report must agree
+with both the expanded text and dependency hashes. For a batch the verifier
+checks the tools, build inputs and headers again before finishing. These
+measurements expire at the end of the pass. Keep the source, include
+search paths and build tree stable throughout verification.
 The C++ instruction checks relate the loaded symbol to the same function
 under explicit ABI, layout, input and environment assumptions. Rattle
 does not compile the C++ executable. Only the composed evidence qualifies
