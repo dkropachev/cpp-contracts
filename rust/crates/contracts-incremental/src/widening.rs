@@ -291,9 +291,12 @@ fn extract_cpp_body_slice(src_text: &str, offset: usize) -> &str {
     &src_text[offset..safe_end]
 }
 
+/// Map of unqualified derived class name -> set of unqualified base class names in a header.
+type ClassInheritanceMap = BTreeMap<String, BTreeSet<String>>;
+
 /// Map unqualified derived class name -> set of unqualified base class names in a header.
-fn extract_class_inheritance(src_text: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut inherits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+fn extract_class_inheritance(src_text: &str) -> ClassInheritanceMap {
+    let mut inherits: ClassInheritanceMap = BTreeMap::new();
     for cap in class_inherit_re().captures_iter(src_text) {
         let cls_name = cap[1].to_string();
         let base_clause = &cap[2];
@@ -521,7 +524,7 @@ pub fn parse_and_pin_selected_sources(
 /// and lazily caching per-file class inheritance across profiles within a pass.
 pub(crate) struct ProfileDependencyBuilder<'a> {
     pinned_sources: &'a BTreeMap<String, ParsedSourceUnit>,
-    inheritance_cache: Vec<Option<BTreeMap<String, BTreeSet<String>>>>,
+    inheritance_cache: Vec<Option<ClassInheritanceMap>>,
 }
 
 impl<'a> ProfileDependencyBuilder<'a> {
@@ -644,7 +647,10 @@ impl<'a> ProfileDependencyBuilder<'a> {
         let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut closures: BTreeMap<String, TargetDependencyClosure> = BTreeMap::new();
 
-        for (file_idx, (rel, unit, active_targets)) in active_by_file.into_iter().enumerate() {
+        debug_assert_eq!(active_by_file.len(), self.inheritance_cache.len());
+        for ((rel, unit, active_targets), inheritance_slot) in
+            active_by_file.into_iter().zip(&mut self.inheritance_cache)
+        {
             if active_targets.is_empty() {
                 continue;
             }
@@ -815,7 +821,7 @@ impl<'a> ProfileDependencyBuilder<'a> {
                         .next()
                         .unwrap_or("");
                     if !own_short.is_empty() && !short_to_full_classes.is_empty() {
-                        let inheritance = self.inheritance_cache[file_idx]
+                        let inheritance = inheritance_slot
                             .get_or_insert_with(|| extract_class_inheritance(&unit.source_text));
                         if let Some(bases) = inheritance.get(own_short) {
                             for base_short in bases {
@@ -1089,7 +1095,7 @@ mod tests {
             None => "{}".to_string(),
         };
         let bind = format!(
-            "{{\"id\":\"{tid}\",\"canonical_signature\":\"void ()\",\"owner\":{{\"file\":\"{file}\",\"line\":{line},\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{profiles_json}}}"
+            "{{\"id\":\"{tid}\",\"canonical_signature\":\"void ()\",\"owner\":{{\"file\":\"{file}\",\"line\":{line},\"column\":1}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{profiles_json}}}"
         );
         let mut lines = vec![
             format!("//@ target {qname}"),
@@ -1110,7 +1116,8 @@ mod tests {
         let repo = tmp.path();
         fs::create_dir_all(repo.join("include/demo")).unwrap();
 
-        // File 0 (alphabetical): derived.hh — active in all 6 profiles, has derived class D : public Base.
+        // File 0 (alphabetical): a_derived.hh — active in all 4 profiles (p0..p3),
+        // has derived class Derived : public Base.
         let derived_src = "#pragma once\nnamespace demo {\nclass Base { public: void base_m() {} };\nclass Derived : public Base { public: void derived_m() {} };\n}\n";
         fs::write(repo.join("include/demo/a_derived.hh"), derived_src).unwrap();
         let base_tid = "clang:b000000000000000000000000000000000000000000000000000000000000001";
@@ -1217,27 +1224,51 @@ mod tests {
         )
         .unwrap();
 
+        // File 4: exception_only.hh — only an *_exception class target, so short_to_full_classes
+        // is empty and inheritance extraction is skipped even though it enters the class branch.
+        let exc_src = "#pragma once\nnamespace demo {\nclass My_exception : public Other { public: void what() {} };\n}\n";
+        fs::write(repo.join("include/demo/e_exception_only.hh"), exc_src).unwrap();
+        let exc_tid = "clang:b000000000000000000000000000000000000000000000000000000000000008";
+        fs::write(
+            repo.join("include/demo/e_exception_only.hh.contracts.hpp"),
+            format!(
+                "#pragma once\n\n{}\n",
+                make_test_target(
+                    exc_tid,
+                    "demo::My_exception::what",
+                    "include/demo/e_exception_only.hh",
+                    3,
+                    None,
+                    "void what();",
+                ),
+            ),
+        )
+        .unwrap();
+
         let selected = vec![
             "include/demo/a_derived.hh".to_string(),
             "include/demo/b_free_only.hh".to_string(),
             "include/demo/c_gated.hh".to_string(),
             "include/demo/d_plain.hh".to_string(),
+            "include/demo/e_exception_only.hh".to_string(),
         ];
         let pinned =
             parse_and_pin_selected_sources(repo, &selected, &["include".to_string()]).unwrap();
         let mut builder = ProfileDependencyBuilder::new(&pinned).unwrap();
-        assert_eq!(builder.inheritance_cache.len(), 4);
+        assert_eq!(builder.inheritance_cache.len(), 5);
         assert!(builder.inheritance_cache.iter().all(Option::is_none));
 
         let empty = BTreeSet::new();
 
-        // Profile p0: a_derived & d_plain populate; b_free_only & c_gated stay None.
+        // Profile p0: a_derived & d_plain populate; b_free_only, c_gated & e_exception_only stay None.
         let g0 = builder.build_profile("p0", &empty).unwrap();
         assert!(g0.forward[derived_tid].contains(&base_tid.to_string()));
+        assert!(!g0.forward[base_tid].contains(&derived_tid.to_string()));
         assert!(builder.inheritance_cache[0].is_some());
         assert!(builder.inheritance_cache[1].is_none());
         assert!(builder.inheritance_cache[2].is_none());
         assert_eq!(builder.inheritance_cache[3], Some(BTreeMap::new()));
+        assert!(builder.inheritance_cache[4].is_none());
 
         let derived_bases_ptr = builder.inheritance_cache[0]
             .as_ref()
@@ -1245,11 +1276,13 @@ mod tests {
             .get("Derived")
             .unwrap() as *const BTreeSet<String>;
 
-        // Profile p1: reuses cached slot 0 & slot 3; slots 1 & 2 remain None.
+        // Profile p1: reuses cached slot 0 & slot 3; slots 1, 2 & 4 remain None.
         let g1 = builder.build_profile("p1", &empty).unwrap();
         assert!(g1.forward[derived_tid].contains(&base_tid.to_string()));
+        assert!(!g1.forward[base_tid].contains(&derived_tid.to_string()));
         assert!(builder.inheritance_cache[1].is_none());
         assert!(builder.inheritance_cache[2].is_none());
+        assert!(builder.inheritance_cache[4].is_none());
         let derived_bases_ptr_p1 = builder.inheritance_cache[0]
             .as_ref()
             .unwrap()
@@ -1260,18 +1293,22 @@ mod tests {
         // Profile p2: activates c_gated, populating slot 2 and widening GatedSub -> GatedBase.
         let g2 = builder.build_profile("p2", &empty).unwrap();
         assert!(g2.forward[gsub_tid].contains(&gbase_tid.to_string()));
+        assert!(!g2.forward[gbase_tid].contains(&gsub_tid.to_string()));
         assert!(builder.inheritance_cache[1].is_none());
         assert!(builder.inheritance_cache[2].is_some());
+        assert!(builder.inheritance_cache[4].is_none());
         let gated_bases_ptr = builder.inheritance_cache[2]
             .as_ref()
             .unwrap()
             .get("GatedSub")
             .unwrap() as *const BTreeSet<String>;
 
-        // Profile p3: reuses slot 2 without re-extracting; b_free_only still never scanned.
+        // Profile p3: reuses slot 2 without re-extracting; b_free_only & e_exception_only still never scanned.
         let g3 = builder.build_profile("p3", &empty).unwrap();
         assert!(g3.forward[gsub_tid].contains(&gbase_tid.to_string()));
+        assert!(!g3.forward[gbase_tid].contains(&gsub_tid.to_string()));
         assert!(builder.inheritance_cache[1].is_none());
+        assert!(builder.inheritance_cache[4].is_none());
         let gated_bases_ptr_p3 = builder.inheritance_cache[2]
             .as_ref()
             .unwrap()
