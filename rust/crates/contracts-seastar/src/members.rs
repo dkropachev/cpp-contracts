@@ -28,7 +28,7 @@ fn fail(s: impl ToString) -> SeastarError {
     SeastarError::FullVerify(s.to_string())
 }
 
-pub(crate) const MEMBER_EFFECTS: &str = "Copy construction preserves value equality without side effects. Unmodeled base or sibling initializers and constructor argument teardown do not throw, change values used later, or interfere with the tracked fields. Preserved fields are initialized and equality is reflexive.";
+pub(crate) const MEMBER_EFFECTS: &str = "Copy construction preserves value equality without side effects. Unmodeled base or sibling initializers and constructor argument teardown do not throw, change values used later, or interfere with the tracked fields. Preserved fields are initialized and equality is reflexive. A receiver predicate repeated on exit depends only on the stable modeled state.";
 
 pub fn verify(
     root: &Path,
