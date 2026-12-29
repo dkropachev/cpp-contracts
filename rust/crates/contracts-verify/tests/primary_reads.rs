@@ -85,7 +85,7 @@ fn requires_resolved_scalar_field_in_primary_definition() {
         ),
         ("/inner/0/inner/0/isBitfield", json!(true)),
         ("/inner/0/inner/0/mutable", json!(true)),
-        ("/inner/0/inner/1/virtual", json!(true)),
+        ("/inner/0/inner/1/pure", json!(true)),
         (
             "/inner/0/inner/1/inner/0/inner/0/inner/0/castKind",
             json!("IntegralCast"),
@@ -679,4 +679,38 @@ fn clang_checks_boolean_return_in_the_primary_definition() {
             assert!(!check(changed.as_bytes()));
         }
     }
+}
+
+#[test]
+fn selected_override_and_nested_scalar_read_keep_their_owner() {
+    let mut ast = declaration();
+    let method = &mut ast["inner"][0]["inner"][1];
+    method["virtual"] = json!(true);
+    method["inner"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"OverrideAttr"}));
+    assert!(complete(&target(), &ast));
+    let mut invalid = ast.clone();
+    invalid["inner"][0]["inner"][1]["pure"] = json!(true);
+    assert!(!complete(&target(), &invalid));
+
+    let mut nested = declaration();
+    let mut record = nested["inner"][0].clone();
+    record["name"] = json!("part");
+    let this = record
+        .pointer_mut("/inner/1/inner/0/inner/0/inner/0/inner/0/inner/0")
+        .unwrap();
+    assert_eq!(this["kind"], "CXXThisExpr");
+    this["type"]["qualType"] = json!("const demo::box::part *");
+    nested["inner"][0]["inner"] = json!([record]);
+    let source = target().replace("box::size", "box::part::size");
+    assert!(complete(&source, &nested));
+    assert!(!complete(&target(), &nested));
+    assert!(!complete(
+        &source.replace("demo::box", "demo::wrong"),
+        &nested
+    ));
+    nested["inner"][0]["inner"][0]["tagUsed"] = json!("union");
+    assert!(!complete(&source, &nested));
 }

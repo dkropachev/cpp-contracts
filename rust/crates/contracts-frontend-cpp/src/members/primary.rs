@@ -81,6 +81,29 @@ fn fixed_pointer(result: &str) -> bool {
     })
 }
 
+fn primary_record<'a>(
+    parent: Parent<'a>,
+    block: &TargetBlock,
+    receiver: &str,
+) -> Option<&'a Value> {
+    let (outer, record, owner) = match parent {
+        Parent::Primary(record) => (record["name"].as_str()?, record, receiver),
+        Parent::Nested(outer, record) => (outer, record, receiver.rsplit_once("::")?.0),
+        _ => return None,
+    };
+    let [context] = block.bind.template_context.as_slice() else {
+        return None;
+    };
+    (context["kind"] == "ClassTemplate"
+        && context["name"] == outer
+        && outer == owner.rsplit("::").next()?
+        && record["name"] == receiver.rsplit("::").next()?
+        && record["completeDefinition"] == true
+        && record["tagUsed"] != "union"
+        && record["isImplicit"] != true)
+        .then_some(record)
+}
+
 impl PrimaryRead {
     pub fn matches(&self, block: &TargetBlock, member: &Member) -> bool {
         self.target_id == block.bind.id
@@ -115,20 +138,14 @@ impl PrimaryRead {
         method: &Value,
         member: &Member,
     ) -> Option<Self> {
-        let Parent::Primary(record) = parent else {
-            return None;
-        };
-        let [context] = block.bind.template_context.as_slice() else {
-            return None;
-        };
         let (receiver, name) = block.qualified_name.rsplit_once("::")?;
+        let record = primary_record(parent, block, receiver)?;
         let (result_type, suffix) = signature(&block.bind.canonical_signature)?;
         let pointer = fixed_pointer(result_type);
         let reference = result_type.ends_with(" &");
         let is_const = block.bind.qualifiers.is_const;
-        if context["kind"] != "ClassTemplate"
-            || context["name"] != record["name"]
-            || record["name"] != receiver.rsplit("::").next()?
+        let direct_scalar = scalar(result_type) && matches!(member, Member::Getter(Read::Field(_)));
+        if (!direct_scalar && matches!(parent, Parent::Nested(..)))
             || !block.bind.template_parameters.is_empty()
             || !(pointer || reference || (is_const && scalar(result_type)))
             || !matches!(
@@ -139,7 +156,7 @@ impl PrimaryRead {
             || method["name"] != name
             || method["mangledName"].is_string()
             || method["storageClass"] == "static"
-            || (!pointer && method["virtual"] == true)
+            || (!pointer && !direct_scalar && method["virtual"] == true)
             || method["pure"] == true
             || !matches!(
                 method["kind"].as_str(),
@@ -154,7 +171,7 @@ impl PrimaryRead {
             // annotations add no operations to that body.
             .filter(|c| {
                 c["kind"] != "FullComment"
-                    && !(pointer
+                    && !((pointer || direct_scalar)
                         && matches!(c["kind"].as_str(), Some("OverrideAttr" | "FinalAttr")))
             });
         let body = parts.next()?;
@@ -395,12 +412,12 @@ impl Operation {
             }
             _ => {
                 let mut read = PrimaryRead::check(parent, block, method, member)?;
-                if !fixed_pointer(&read.result_type) && !read.result_type.ends_with(" &") {
-                    return Some(Self::Read(read));
-                }
                 read.template_constraints =
                     serde_json::from_value(block.bind.template_context[0]["constraints"].clone())
                         .ok()?;
+                if !fixed_pointer(&read.result_type) && !read.result_type.ends_with(" &") {
+                    return Some(Self::Read(read));
+                }
                 let owner = &block.bind.owner;
                 Some(Self::Canonical(Box::new(CanonicalReadCandidate {
                     read,
@@ -437,14 +454,7 @@ fn primary_body<'a>(
     result: &str,
 ) -> Option<(&'a Value, &'a Value)> {
     let (receiver, name) = block.qualified_name.rsplit_once("::")?;
-    let (outer, record, owner) = match parent {
-        Parent::Primary(record) => (record["name"].as_str()?, record, receiver),
-        Parent::Nested(outer, record) => (outer, record, receiver.rsplit_once("::")?.0),
-        _ => return None,
-    };
-    let [context] = block.bind.template_context.as_slice() else {
-        return None;
-    };
+    let record = primary_record(parent, block, receiver)?;
     let q = &block.bind.qualifiers;
     let suffix = match (q.is_const, q.exception_specification) {
         (true, 4) => " const noexcept",
@@ -454,11 +464,7 @@ fn primary_body<'a>(
         _ => return None,
     };
     let signature = format!("{result} (){suffix}");
-    if context["kind"] != "ClassTemplate"
-        || context["name"] != outer
-        || outer != owner.rsplit("::").next()?
-        || record["name"] != receiver.rsplit("::").next()?
-        || q.is_static
+    if q.is_static
         || q.ref_qualifier != "none"
         || !block.bind.template_parameters.is_empty()
         || block.bind.canonical_signature != signature

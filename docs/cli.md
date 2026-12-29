@@ -505,6 +505,12 @@ of effects. For a virtual call or template this covers only the selected
 definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
+A primary class template or a direct nested class can return a fixed
+scalar field in a const method. The verifier checks the field identity,
+receiver, declared type and load in the primary definition. A virtual
+override can supply this evidence only for its own body. Establishing
+which implementation a call dispatches to is a separate obligation.
+
 A class template can expose a concrete unsigned field from a nested
 record. For a read such as `state.count` or a comparison such as
 `state.begin == state.end`, the extractor binds `state` to its field
