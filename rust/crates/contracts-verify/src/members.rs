@@ -288,6 +288,16 @@ pub fn candidate(t: &TargetBlock) -> bool {
         let Some(rhs) = c.text.strip_prefix("result == ") else {
             return false;
         };
+        // Returning `*this` with zero or inert parameters (e.g. trivial `operator=` returning `*this`).
+        if rhs == "self" && !t.bind.qualifiers.is_static {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if lvalue_ref_type(ret)
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| inert_params(list))
+                {
+                    return true;
+                }
+            }
+        }
         // Constant nullptr pointer return (`return nullptr;`).
         if rhs == "nullptr" {
             if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
@@ -460,6 +470,16 @@ pub fn candidate(t: &TargetBlock) -> bool {
             x.strip_prefix("&self.")
                 .is_some_and(|p| !p.is_empty() && p.split('.').all(ident))
         };
+        let deref_field_path = |x: &str| {
+            x.strip_prefix("*self.")
+                .is_some_and(|p| {
+                    !p.is_empty()
+                        && p.split('.').all(ident)
+                        && t.requires()
+                            .iter()
+                            .any(|req| req.text == format!("self.{p} != nullptr"))
+                })
+        };
         if inner.contains("&&") || inner.contains("||") {
             return inner
                 .split(" && ")
@@ -477,7 +497,12 @@ pub fn candidate(t: &TargetBlock) -> bool {
         }
         let words: Vec<_> = inner.split_whitespace().collect();
         match words.as_slice() {
-            [x] => field(x.trim_start_matches('!')) || field_path(x) || addr_field_path(x),
+            [x] => {
+                field(x.trim_start_matches('!'))
+                    || field_path(x)
+                    || addr_field_path(x)
+                    || deref_field_path(x)
+            }
             [x, "+" | "-" | "*", k] if uint_lit(k) => field_path(x),
             [x, "+" | "-" | "*", y] => field_path(x) && field_path(y),
             [x, "==" | "!=" | ">", "0"] => field_path(x),
@@ -630,6 +655,19 @@ fn write_sequence(
     Some((body, result, names))
 }
 
+pub fn equation_for_target(t: &TargetBlock, member: &Member, clause: &str) -> Option<Equation> {
+    if let Member::Getter(Read::DerefField(f)) = member {
+        if !t
+            .requires()
+            .iter()
+            .any(|req| req.text == format!("self.{f} != nullptr"))
+        {
+            return None;
+        }
+    }
+    equation(member, clause)
+}
+
 pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
     let (code, result, fields) = match member {
         Member::Cleanup {
@@ -669,6 +707,14 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
                 }
                 Read::AddrOfField(f) if clause == format!("result == &self.{f}") => {
                     ("literal 4".into(), "4".into(), vec![f.clone()])
+                }
+                Read::DerefField(f) if clause == format!("result == *self.{f}") => {
+                    return Some(Equation {
+                        clause: clause.into(),
+                        code: "branch (nonzero (cell (literal 4))) (finish 1 (cell (cell (literal 4))) (literal 0)) (pointer_guard (literal 0))".into(),
+                        result: "cond (truth (bit (truth (m 4)))) (put (put (put m 0 1) 1 (m (m 4))) 3 0) (put m 0 6)".into(),
+                        fields: vec![f.clone()],
+                    });
                 }
                 Read::Constant { value, is_bool } => {
                     let matches_clause = if *is_bool {
@@ -2094,6 +2140,47 @@ int c5(int x) noexcept;
     let empty_dtor_res = equation(&Member::EmptyDestructor, "resources_released(self)").unwrap();
     assert!(equation(&Member::EmptyDestructor, "self == old(self)").is_none());
 
+    // PR #433: DerefField requires explicit `self.<f> != nullptr` precondition and
+    // emits a pointer-guarded dereference theorem in Lifetime.antt.
+    let sc_pr433 = r#"
+//@ target demo::holder::get_d() const
+//@ bind {"canonical_signature": "const demo::datum &() const", "id": "clang:pr433_ok", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 0, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires self._dp != nullptr
+//@ ensures result == *self._dp
+//@ throws false
+//@ modifies nothing
+const void* c1(const void* self);
+
+//@ target demo::holder::get_d_unguarded() const
+//@ bind {"canonical_signature": "const demo::datum &() const", "id": "clang:pr433_bad", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": true, "exception_specification": 0, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == *self._dp
+//@ throws false
+//@ modifies nothing
+const void* c2(const void* self);
+
+//@ target demo::box::operator=(const demo::box<T> &) noexcept
+//@ bind {"canonical_signature": "demo::box<T> &(const demo::box<T> &) noexcept", "id": "clang:pr433_self_p", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* c3(void* self, const void* o) noexcept;
+"#;
+    let parsed_pr433 =
+        contracts_sidecar::parse_sidecar_str("include/a.hh.contracts.hpp", sc_pr433, Some("include/a.hh"))
+            .unwrap();
+    let deref_m = Member::Getter(Read::DerefField("_dp".into()));
+    assert!(candidate(&parsed_pr433.target_blocks[0]));
+    assert!(!candidate(&parsed_pr433.target_blocks[1]));
+    assert!(candidate(&parsed_pr433.target_blocks[2]));
+    let deref_res = equation_for_target(&parsed_pr433.target_blocks[0], &deref_m, "result == *self._dp").unwrap();
+    assert!(equation_for_target(&parsed_pr433.target_blocks[1], &deref_m, "result == *self._dp").is_none());
+    assert!(!pure_source_contract(&parsed_pr433.target_blocks[0], &deref_m, &deref_res));
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -2131,6 +2218,7 @@ int c5(int x) noexcept;
             &addr_res,
             &enum_res,
             &empty_dtor_res,
+            &deref_res,
         ]
         .into_iter()
         .enumerate()
@@ -2145,6 +2233,6 @@ int c5(int x) noexcept;
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 33);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 34);
     }
 }

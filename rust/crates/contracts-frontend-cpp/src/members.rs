@@ -106,6 +106,7 @@ pub enum Read {
     NullPtr,
     SelfRef,
     AddrOfField(String),
+    DerefField(String),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1042,7 +1043,7 @@ fn parse_ref_initial(
     field_ref_ty: &str,
     ref_params: &[Option<(&str, &str)>],
 ) -> Option<Initial> {
-    let value = if value["kind"] == "InitListExpr" {
+    let value = if matches!(value["kind"].as_str(), Some("InitListExpr" | "ParenListExpr")) {
         one(value)?
     } else {
         value
@@ -1474,7 +1475,10 @@ fn update_fields(nodes: &[Value], record: &str, templated: bool) -> Option<Membe
 }
 
 fn has_empty_teardown(record: &Value) -> bool {
-    record["kind"] == "CXXRecordDecl"
+    matches!(
+        record["kind"].as_str(),
+        Some("CXXRecordDecl" | "ClassTemplateSpecializationDecl")
+    )
         && record["completeDefinition"] == true
         && record["bases"].as_array().is_none_or(Vec::is_empty)
         && children(record).iter().all(|c| {
@@ -1627,14 +1631,18 @@ fn receiver_matches_mode(n: &Value, record: &str, allow_template_args: bool) -> 
                     }
                     allow_template_args
                         && strip_template_args(&nr).is_some_and(|stripped| {
-                            stripped == ne || unnamed_record_matches(&stripped, &ne)
+                            stripped == ne
+                                || unnamed_record_matches(&stripped, &ne)
+                                || (!stripped.contains("::")
+                                    && !stripped.contains('(')
+                                    && ne.ends_with(&format!("::{stripped}")))
                         })
                 })
         });
     }
     if matches!(
         n["kind"].as_str(),
-        Some("IntegerLiteral" | "CXXBoolLiteralExpr" | "CXXNullPtrLiteralExpr")
+        Some("IntegerLiteral" | "CXXBoolLiteralExpr" | "CXXNullPtrLiteralExpr" | "UnresolvedLookupExpr")
     ) || (n["kind"] == "DeclRefExpr" && n["referencedDecl"]["kind"] == "EnumConstantDecl")
     {
         return true;
@@ -1734,7 +1742,33 @@ fn collect_member_eq_param(
 ) -> Option<()> {
     let n = strip_noop(n);
     let ty_ok = ty(n) == Some("bool") || (templated && ty(n) == Some("<dependent type>"));
-    if n["kind"] != "BinaryOperator" || !ty_ok {
+    if !ty_ok {
+        return None;
+    }
+    // In a class template, Clang can parse built-in raw-pointer `==` / `!=` as
+    // `CXXOperatorCallExpr(UnresolvedLookupExpr, lhs, rhs)` when unrelated
+    // `operator==` overloads are in scope. C++ [over.oper] forbids overloading
+    // operators on raw pointers.
+    if templated && n["kind"] == "CXXOperatorCallExpr" {
+        let [callee, a, b] = children(n) else {
+            return None;
+        };
+        if callee["kind"] != "UnresolvedLookupExpr" {
+            return None;
+        }
+        let op_name = callee["name"].as_str()?;
+        let matched = (!negated && op_name == "operator==") || (negated && op_name == "operator!=");
+        if !matched {
+            return None;
+        }
+        let (lhs_field, rhs_field) = dependent_raw_ptr_pair(a, b, param_id, record)?;
+        if (negated && !out.is_empty()) || out.iter().any(|(l, _)| l == &lhs_field) {
+            return None;
+        }
+        out.push((lhs_field, rhs_field));
+        return Some(());
+    }
+    if n["kind"] != "BinaryOperator" {
         return None;
     }
     match n["opcode"].as_str()? {
@@ -2543,6 +2577,21 @@ fn raw_ptr_member(n: &Value) -> Option<String> {
     pointer_field(n)
 }
 
+fn raw_scalar_member(n: &Value) -> Option<(String, &str)> {
+    let n = strip_noop(n);
+    if n["kind"] == "MemberExpr" {
+        let raw = ty(n)?;
+        if raw.contains("volatile") {
+            return None;
+        }
+        let t = strip_top_const(raw);
+        if scalar(t) {
+            return Some((member_path(n)?, t));
+        }
+    }
+    None
+}
+
 fn dependent_pointer_compare(n: &Value) -> Option<Read> {
     let n = strip_noop(n);
     if n["kind"] == "MemberExpr" {
@@ -2557,25 +2606,137 @@ fn dependent_pointer_compare(n: &Value) -> Option<Read> {
             is_not_null: false,
         });
     }
-    if n["kind"] == "BinaryOperator" {
+    let (op, a, b) = if n["kind"] == "BinaryOperator" {
         let [a, b] = children(n) else { return None };
-        let op = n["opcode"].as_str()?;
-        if matches!(op, "==" | "!=") {
-            if let Some(field) = raw_ptr_member(a).filter(|_| is_nullptr_literal(b)) {
-                return Some(Read::CompareNullPtr {
+        (n["opcode"].as_str()?, a, b)
+    } else if n["kind"] == "CXXOperatorCallExpr" {
+        let [callee, a, b] = children(n) else {
+            return None;
+        };
+        if callee["kind"] != "UnresolvedLookupExpr" {
+            return None;
+        }
+        let op = match callee["name"].as_str()? {
+            "operator==" => "==",
+            "operator!=" => "!=",
+            _ => return None,
+        };
+        (op, a, b)
+    } else {
+        return None;
+    };
+    if matches!(op, "==" | "!=") {
+        if let Some(field) = raw_ptr_member(a).filter(|_| is_nullptr_literal(b)) {
+            return Some(Read::CompareNullPtr {
+                field,
+                is_not_null: op == "!=",
+            });
+        }
+        if let Some(field) = raw_ptr_member(b).filter(|_| is_nullptr_literal(a)) {
+            return Some(Read::CompareNullPtr {
+                field,
+                is_not_null: op == "!=",
+            });
+        }
+        if let Some((field, _t)) = raw_scalar_member(a).filter(|(_, t)| unsigned_scalar(t)) {
+            if integer_literal(b) == Some(0) {
+                return Some(Read::CompareZero {
                     field,
-                    is_not_null: op == "!=",
+                    op: op.into(),
                 });
             }
-            if let Some(field) = raw_ptr_member(b).filter(|_| is_nullptr_literal(a)) {
-                return Some(Read::CompareNullPtr {
+        }
+        if let Some((field, _t)) = raw_scalar_member(b).filter(|(_, t)| unsigned_scalar(t)) {
+            if integer_literal(a) == Some(0) {
+                return Some(Read::CompareZero {
                     field,
-                    is_not_null: op == "!=",
+                    op: op.into(),
                 });
             }
         }
     }
     None
+}
+
+fn deref_raw_ptr_field(
+    expression: &Value,
+    result_ty: &str,
+    ast_result_ty: Option<&str>,
+    templated: bool,
+) -> Option<String> {
+    if !lvalue_ref_type(result_ty) {
+        return None;
+    }
+    let cur = unwrap_noop_lvalue(expression);
+    // Overloaded smart-pointer operator* is CXXOperatorCallExpr; UnaryOperator "*" is built-in.
+    if cur["kind"] != "UnaryOperator" || cur["opcode"] != "*" {
+        return None;
+    }
+    let ptr = strip_noop(one(cur)?);
+    let (member, raw_ptr_ty) = if let Some(m) = load_with(ptr, |t| value_type(t) && !scalar(t)) {
+        (m, ty(ptr)?)
+    } else if templated && ptr["kind"] == "MemberExpr" {
+        let raw = ty(ptr)?;
+        if raw.contains("volatile") {
+            return None;
+        }
+        let stripped = strip_top_const(raw);
+        if !value_type(stripped) || scalar(stripped) {
+            return None;
+        }
+        (ptr, stripped)
+    } else {
+        return None;
+    };
+    let pointee = raw_ptr_ty.strip_suffix(" *")?;
+    if pointee.contains("volatile") || pointee == "void" || pointee == "const void" {
+        return None;
+    }
+    let (p_const, p_name) = match pointee.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, pointee),
+    };
+    let target_ref = if templated {
+        ast_result_ty?.strip_suffix(" &")?
+    } else {
+        result_ty.strip_suffix(" &")?
+    };
+    if target_ref.contains("volatile") {
+        return None;
+    }
+    let (r_const, r_name) = match target_ref.strip_prefix("const ") {
+        Some(rest) => (true, rest),
+        None => (false, target_ref),
+    };
+    if p_const && !r_const {
+        return None;
+    }
+    let name_ok = p_name == r_name
+        || same_qualified_name(p_name, r_name)
+        || same_qualified_name(r_name, p_name);
+    if !name_ok {
+        return None;
+    }
+    member_path(member)
+}
+
+fn widening_unsigned_field(expression: &Value, result_ty: &str) -> Option<String> {
+    let dst_w = unsigned_width(result_ty)?;
+    let expr = strip_noop(expression);
+    if expr["kind"] != "ImplicitCastExpr"
+        || expr["castKind"] != "IntegralCast"
+        || ty(expr) != Some(result_ty)
+    {
+        return None;
+    }
+    let inner = strip_noop(one(expr)?);
+    let inner_ty = ty(inner)?;
+    let src_w = unsigned_width(inner_ty)?;
+    if src_w >= dst_w {
+        return None;
+    }
+    let member = load_with(inner, unsigned_scalar)?;
+    member_path(member)
 }
 
 fn same_ref_target_type(ast_ty: &str, sig_ref_ty: &str) -> bool {
@@ -2927,9 +3088,10 @@ fn lower_with_assignments(
         .map(|(_, name)| name)
         .unwrap_or(&block.qualified_name);
     let templated_ctor = kind == "CXXConstructorDecl" && !block.bind.template_context.is_empty();
+    let templated_dtor = kind == "CXXDestructorDecl" && !block.bind.template_context.is_empty();
     let name_matches = if kind == "CXXConversionDecl" {
         node_name.starts_with("operator ") && block_name.starts_with("operator ")
-    } else if templated_ctor {
+    } else if templated_ctor || templated_dtor {
         node_name == block_name
             || strip_template_args(node_name) == strip_template_args(block_name)
     } else {
@@ -2938,6 +3100,7 @@ fn lower_with_assignments(
     if node["isImplicit"] == true
         || (!matches!(kind, "CXXMethodDecl" | "CXXConversionDecl" | "FunctionDecl")
             && !templated_ctor
+            && !templated_dtor
             && node["mangledName"].as_str()?.is_empty())
         || !name_matches
     {
@@ -2973,6 +3136,25 @@ fn lower_with_assignments(
                 if same_ref_target_type(record, result_ty) {
                     if let Some(fluent) = setter(&executable, record, true, templated, trivial) {
                         return Some(fluent);
+                    }
+                }
+                if executable.len() >= 2 {
+                    if let Some((body, params)) = executable.split_last() {
+                        let self_ret_ok = same_ref_target_type(record, result_ty)
+                            || (templated
+                                && result_ty
+                                    .strip_suffix(" &")
+                                    .and_then(|r| strip_template_args(r.trim_start_matches("const ")))
+                                    .is_some_and(|stripped| stripped == record));
+                        if self_ret_ok
+                            && all_inert_params(params, &block.bind.canonical_signature, enum_types)
+                        {
+                            if let Some(ret) = single_return_stmt(body) {
+                                if is_return_deref_this(ret, record, templated) {
+                                    return Some(Member::Getter(Read::SelfRef));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3016,6 +3198,13 @@ fn lower_with_assignments(
             let expression = one(ret)?;
             let ast_result_ty = ty(node).and_then(|t| split_signature(t).map(|(r, _)| r));
             if lvalue_ref_type(result_ty) {
+                if let Some(path) =
+                    deref_raw_ptr_field(expression, result_ty, ast_result_ty, templated)
+                {
+                    if has_this(expression) && receiver_matches_mode(expression, record, templated) {
+                        return Some(Member::Getter(Read::DerefField(path)));
+                    }
+                }
                 let expr_ty = ty(expression)?;
                 let type_ok = if templated {
                     // A typedef can be spelled on the method and expanded
@@ -3023,8 +3212,7 @@ fn lower_with_assignments(
                     let referent = ast_result_ty?.strip_suffix(" &")?;
                     !expr_ty.contains("volatile")
                         && (referent == expr_ty
-                            || (expression["type"]["qualType"] == referent
-                                && result_ty.strip_suffix(" &") == Some(expr_ty)))
+                            || expression["type"]["qualType"].as_str() == Some(referent))
                 } else {
                     same_ref_target_type(expr_ty, result_ty)
                 };
@@ -3042,6 +3230,17 @@ fn lower_with_assignments(
             if templated && value_type(result_ty) && !scalar(result_ty) {
                 if !has_this(expression) && is_nullptr_literal(expression) {
                     return Some(Member::Getter(Read::NullPtr));
+                }
+                // Concrete non-dependent `&self.field` in a class template (Clang has
+                // already resolved built-in UnaryOperator "&" vs overloaded operator&).
+                if !result_ty.contains("type-parameter-")
+                    && !result_ty.contains("<dependent")
+                    && has_this(expression)
+                    && receiver_matches_mode(expression, record, true)
+                {
+                    if let Some(path) = addr_of_field(expression, result_ty) {
+                        return Some(Member::Getter(Read::AddrOfField(path)));
+                    }
                 }
                 let mut expr = strip_noop(expression);
                 if expr["kind"] == "ImplicitCastExpr" && expr["castKind"] == "NoOp" {
@@ -3120,6 +3319,24 @@ fn lower_with_assignments(
             {
                 if let Some(path) = addr_of_field(expression, result_ty) {
                     return Some(Member::Getter(Read::AddrOfField(path)));
+                }
+            }
+            if templated && scalar(result_ty) {
+                if let Some((path, field_ty)) = raw_scalar_member(expression) {
+                    if field_ty == result_ty
+                        && has_this(expression)
+                        && receiver_matches_mode(expression, record, true)
+                    {
+                        return Some(Member::Getter(Read::Field(path)));
+                    }
+                }
+            }
+            if unsigned_scalar(result_ty)
+                && has_this(expression)
+                && receiver_matches_mode(expression, record, templated)
+            {
+                if let Some(path) = widening_unsigned_field(expression, result_ty) {
+                    return Some(Member::Getter(Read::Field(path)));
                 }
             }
             let expr_ty = ty(expression)?;
@@ -6960,6 +7177,389 @@ const void* c9(const void* self) noexcept;
                 ext7.get("clang:p431_u1"),
                 Some(&Member::Getter(Read::AddrOfField("_v4".into())))
             );
+
+            // Real Clang E2E test for PR #433: CXXOperatorCallExpr raw-ptr template
+            // comparisons, templated EmptyDestructor / RefField typedef / direct scalar
+            // MemberExpr / ParenListExpr ref ctor / AddrOfField / SelfRef with inert params,
+            // widening unsigned IntegralCast, and raw-pointer DerefField (rejecting
+            // smart-pointer operator* and dependent &member).
+            let src8 = dir.path().join("template_deref_e2e.cc");
+            let code8 = r#"namespace pr433 {
+struct tag {};
+inline bool operator==(const tag&, const tag&) { return true; }
+inline bool operator!=(const tag&, const tag&) { return false; }
+
+struct datum { int x; };
+struct smart_ptr {
+    datum* raw;
+    datum& operator*() const { return *raw; }
+};
+
+template <typename T>
+struct box {
+    using buf_t = datum;
+    struct chunk { int v; };
+    chunk* _front = nullptr;
+    T* _ptr = nullptr;
+    long _count = 0;
+    unsigned char _sz = 0;
+    buf_t _buf{};
+    datum _fd{};
+    T _obj{};
+
+    box& operator=(const box&) noexcept { return *this; }
+    bool empty() const noexcept { return _front == nullptr; }
+    explicit operator bool() const noexcept { return _ptr != nullptr; }
+    bool operator==(const box& o) const noexcept { return _ptr == o._ptr; }
+    long use_count() const noexcept { return _count; }
+    bool zero_sz() const noexcept { return _sz == 0; }
+    buf_t& get_buf() { return _buf; }
+    const buf_t& get_buf() const { return _buf; }
+    datum* fd() noexcept { return &_fd; }
+    T* bad_addr() noexcept { return &_obj; }
+    T& operator*() const noexcept { return *_ptr; }
+    const T& cref() const noexcept { return *_ptr; }
+};
+
+template <typename T>
+struct iface {
+    virtual ~iface() {}
+};
+
+template <typename S>
+struct ref_wrap {
+    box<S>& _b;
+    explicit ref_wrap(box<S>& b) noexcept : _b(b) {}
+};
+
+struct holder {
+    const datum* _dp = nullptr;
+    smart_ptr _sp{nullptr};
+    unsigned int _u32 = 0;
+    unsigned long _u64 = 0;
+    const datum& get_d() const { return *_dp; }
+    datum& bad_smart() const { return *_sp; }
+    unsigned long wide() const noexcept { return _u32; }
+    unsigned int narrow() const noexcept { return _u64; }
+};
+
+inline void instantiate() {
+    box<int> b;
+    (void)b.empty();
+    (void)bool(b);
+    (void)(b == b);
+    (void)b.use_count();
+    (void)b.zero_sz();
+    (void)b.get_buf();
+    (void)b.fd();
+    (void)*b;
+    (void)b.cref();
+    ref_wrap<int> rw(b);
+    (void)rw;
+    iface<int> iv;
+    (void)iv;
+}
+}
+"#;
+            std::fs::write(&src8, code8).unwrap();
+            let out8 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr433::",
+                ])
+                .arg(&src8)
+                .output()
+                .unwrap();
+            assert!(
+                out8.status.success(),
+                "clang failed: {}",
+                String::from_utf8_lossy(&out8.stderr)
+            );
+            let json8 = String::from_utf8(out8.stdout).unwrap();
+            let locate8 = |needle: &str| {
+                let off = code8.find(needle).unwrap();
+                let before = &code8[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, col, off)
+            };
+            let (l_assign, c_assign, o_assign) = locate8("operator=(const box&)");
+            let (l_empty, c_empty, o_empty) = locate8("empty() const noexcept");
+            let (l_bool, c_bool, o_bool) = locate8("operator bool()");
+            let (l_eq, c_eq, o_eq) = locate8("operator==(const box& o)");
+            let (l_cnt, c_cnt, o_cnt) = locate8("use_count() const noexcept");
+            let (l_zsz, c_zsz, o_zsz) = locate8("zero_sz() const noexcept");
+            let (l_gb1, c_gb1, o_gb1) = locate8("get_buf() {");
+            let (l_gb2, c_gb2, o_gb2) = locate8("get_buf() const");
+            let (l_fd, c_fd, o_fd) = locate8("fd() noexcept");
+            let (l_baddr, c_baddr, o_baddr) = locate8("bad_addr() noexcept");
+            let (l_deref, c_deref, o_deref) = locate8("operator*() const noexcept");
+            let (l_cref, c_cref, o_cref) = locate8("cref() const noexcept");
+            let (l_dtor, c_dtor, o_dtor) = locate8("~iface()");
+            let (l_rctor, c_rctor, o_rctor) = locate8("ref_wrap(box<S>& b)");
+            let (l_gd, c_gd, o_gd) = locate8("get_d() const");
+            let (l_bsm, c_bsm, o_bsm) = locate8("bad_smart() const");
+            let (l_wide, c_wide, o_wide) = locate8("wide() const noexcept");
+            let (l_nar, c_nar, o_nar) = locate8("narrow() const noexcept");
+            let tc_box = r#"[{"constraints":[],"display_name":"box<T>","kind":"ClassTemplate","name":"box","usr":"c:@N@pr433@ST>1#T@box"}]"#;
+            let tc_iface = r#"[{"constraints":[],"display_name":"iface<T>","kind":"ClassTemplate","name":"iface","usr":"c:@N@pr433@ST>1#T@iface"}]"#;
+            let tc_rw = r#"[{"constraints":[],"display_name":"ref_wrap<S>","kind":"ClassTemplate","name":"ref_wrap","usr":"c:@N@pr433@ST>1#T@ref_wrap"}]"#;
+            let sc8 = format!(
+                r#"// Adjacent source contract declarations.
+#pragma once
+//@ target pr433::box::operator=(const pr433::box<T> &) noexcept
+//@ bind {{"canonical_signature":"pr433::box<T> &(const pr433::box<T> &) noexcept","id":"clang:p433_assign","owner":{{"column":{c_assign},"file":"template_deref_e2e.cc","line":{l_assign},"offset":{o_assign}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self
+//@ throws false
+//@ modifies nothing
+void* t1(void* self, const void* o) noexcept;
+
+//@ target pr433::box::empty() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p433_empty","owner":{{"column":{c_empty},"file":"template_deref_e2e.cc","line":{l_empty},"offset":{o_empty}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._front == nullptr)
+//@ throws false
+//@ modifies nothing
+bool t2(const void* self) noexcept;
+
+//@ target pr433::box::operator bool() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p433_bool","owner":{{"column":{c_bool},"file":"template_deref_e2e.cc","line":{l_bool},"offset":{o_bool}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._ptr != nullptr)
+//@ throws false
+//@ modifies nothing
+bool t3(const void* self) noexcept;
+
+//@ target pr433::box::operator==(const pr433::box<T> &) const noexcept
+//@ bind {{"canonical_signature":"bool (const pr433::box<T> &) const noexcept","id":"clang:p433_eq","owner":{{"column":{c_eq},"file":"template_deref_e2e.cc","line":{l_eq},"offset":{o_eq}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._ptr == o._ptr)
+//@ throws false
+//@ modifies nothing
+bool t4(const void* self, const void* o) noexcept;
+
+//@ target pr433::box::use_count() const noexcept
+//@ bind {{"canonical_signature":"long () const noexcept","id":"clang:p433_cnt","owner":{{"column":{c_cnt},"file":"template_deref_e2e.cc","line":{l_cnt},"offset":{o_cnt}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._count
+//@ throws false
+//@ modifies nothing
+long t5(const void* self) noexcept;
+
+//@ target pr433::box::zero_sz() const noexcept
+//@ bind {{"canonical_signature":"bool () const noexcept","id":"clang:p433_zsz","owner":{{"column":{c_zsz},"file":"template_deref_e2e.cc","line":{l_zsz},"offset":{o_zsz}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._sz == 0)
+//@ throws false
+//@ modifies nothing
+bool t6(const void* self) noexcept;
+
+//@ target pr433::box::get_buf()
+//@ bind {{"canonical_signature":"pr433::datum &()","id":"clang:p433_gb1","owner":{{"column":{c_gb1},"file":"template_deref_e2e.cc","line":{l_gb1},"offset":{o_gb1}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._buf
+//@ throws false
+//@ modifies nothing
+void* t7(void* self);
+
+//@ target pr433::box::get_buf() const
+//@ bind {{"canonical_signature":"const pr433::datum &() const","id":"clang:p433_gb2","owner":{{"column":{c_gb2},"file":"template_deref_e2e.cc","line":{l_gb2},"offset":{o_gb2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == self._buf
+//@ throws false
+//@ modifies nothing
+const void* t8(const void* self);
+
+//@ target pr433::box::fd() noexcept
+//@ bind {{"canonical_signature":"pr433::datum *() noexcept","id":"clang:p433_fd","owner":{{"column":{c_fd},"file":"template_deref_e2e.cc","line":{l_fd},"offset":{o_fd}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == &self._fd
+//@ throws false
+//@ modifies nothing
+void* t9(void* self) noexcept;
+
+//@ target pr433::box::bad_addr() noexcept
+//@ bind {{"canonical_signature":"type-parameter-0-0 *() noexcept","id":"clang:p433_baddr","owner":{{"column":{c_baddr},"file":"template_deref_e2e.cc","line":{l_baddr},"offset":{o_baddr}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == &self._obj
+//@ throws false
+//@ modifies nothing
+void* t10(void* self) noexcept;
+
+//@ target pr433::box::operator*() const noexcept
+//@ bind {{"canonical_signature":"type-parameter-0-0 &() const noexcept","id":"clang:p433_deref","owner":{{"column":{c_deref},"file":"template_deref_e2e.cc","line":{l_deref},"offset":{o_deref}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._ptr != nullptr
+//@ ensures result == *self._ptr
+//@ throws false
+//@ modifies nothing
+void* t11(const void* self) noexcept;
+
+//@ target pr433::box::cref() const noexcept
+//@ bind {{"canonical_signature":"const type-parameter-0-0 &() const noexcept","id":"clang:p433_cref","owner":{{"column":{c_cref},"file":"template_deref_e2e.cc","line":{l_cref},"offset":{o_cref}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_box},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._ptr != nullptr
+//@ ensures result == *self._ptr
+//@ throws false
+//@ modifies nothing
+const void* t12(const void* self) noexcept;
+
+//@ target pr433::iface::~iface<T>()
+//@ bind {{"canonical_signature":"void ()","id":"clang:p433_dtor","owner":{{"column":{c_dtor},"file":"template_deref_e2e.cc","line":{l_dtor},"offset":{o_dtor}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":{tc_iface},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ antt resources_released(self) -> bool
+//@ requires true
+//@ ensures resources_released(self)
+//@ throws false
+//@ modifies self
+void t13(void* self);
+
+//@ target pr433::ref_wrap::ref_wrap<S>(pr433::box<type-parameter-0-0> &) noexcept
+//@ bind {{"canonical_signature":"void (pr433::box<type-parameter-0-0> &) noexcept","id":"clang:p433_rctor","owner":{{"column":{c_rctor},"file":"template_deref_e2e.cc","line":{l_rctor},"offset":{o_rctor}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_rw},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._b == b
+//@ throws false
+//@ modifies self
+void t14(void* self, void* b) noexcept;
+
+//@ target pr433::holder::get_d() const
+//@ bind {{"canonical_signature":"const pr433::datum &() const","id":"clang:p433_gd","owner":{{"column":{c_gd},"file":"template_deref_e2e.cc","line":{l_gd},"offset":{o_gd}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._dp != nullptr
+//@ ensures result == *self._dp
+//@ throws false
+//@ modifies nothing
+const void* t15(const void* self);
+
+//@ target pr433::holder::bad_smart() const
+//@ bind {{"canonical_signature":"pr433::datum &() const","id":"clang:p433_bsm","owner":{{"column":{c_bsm},"file":"template_deref_e2e.cc","line":{l_bsm},"offset":{o_bsm}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires self._sp != nullptr
+//@ ensures result == *self._sp
+//@ throws false
+//@ modifies nothing
+void* t16(const void* self);
+
+//@ target pr433::holder::wide() const noexcept
+//@ bind {{"canonical_signature":"unsigned long () const noexcept","id":"clang:p433_wide","owner":{{"column":{c_wide},"file":"template_deref_e2e.cc","line":{l_wide},"offset":{o_wide}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._u32
+//@ throws false
+//@ modifies nothing
+unsigned long t17(const void* self) noexcept;
+
+//@ target pr433::holder::narrow() const noexcept
+//@ bind {{"canonical_signature":"unsigned int () const noexcept","id":"clang:p433_nar","owner":{{"column":{c_nar},"file":"template_deref_e2e.cc","line":{l_nar},"offset":{o_nar}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ pure
+//@ requires true
+//@ ensures result == self._u64
+//@ throws false
+//@ modifies nothing
+unsigned int t18(const void* self) noexcept;
+"#
+            );
+            let parsed8 = contracts_sidecar::parse_sidecar_str(
+                "template_deref_e2e.cc.contracts.hpp",
+                &sc8,
+                Some("template_deref_e2e.cc"),
+            )
+            .unwrap();
+            let refs8: Vec<&TargetBlock> = parsed8.target_blocks.iter().collect();
+            let ext8 =
+                extract_from_reader(dir.path(), std::io::Cursor::new(json8.as_bytes()), &refs8)
+                    .unwrap();
+            assert_eq!(ext8.get("clang:p433_assign"), Some(&Member::Getter(Read::SelfRef)));
+            assert_eq!(
+                ext8.get("clang:p433_empty"),
+                Some(&Member::Getter(Read::CompareNullPtr {
+                    field: "_front".into(),
+                    is_not_null: false,
+                }))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_bool"),
+                Some(&Member::Getter(Read::CompareNullPtr {
+                    field: "_ptr".into(),
+                    is_not_null: true,
+                }))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_eq"),
+                Some(&Member::Getter(Read::FieldCompareParam {
+                    param: "o".into(),
+                    pairs: vec![("_ptr".into(), "_ptr".into())],
+                    negated: false,
+                }))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_cnt"),
+                Some(&Member::Getter(Read::Field("_count".into())))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_zsz"),
+                Some(&Member::Getter(Read::CompareZero {
+                    field: "_sz".into(),
+                    op: "==".into(),
+                }))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_gb1"),
+                Some(&Member::Getter(Read::RefField("_buf".into())))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_gb2"),
+                Some(&Member::Getter(Read::RefField("_buf".into())))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_fd"),
+                Some(&Member::Getter(Read::AddrOfField("_fd".into())))
+            );
+            assert!(!ext8.contains_key("clang:p433_baddr"));
+            assert_eq!(
+                ext8.get("clang:p433_deref"),
+                Some(&Member::Getter(Read::DerefField("_ptr".into())))
+            );
+            assert_eq!(
+                ext8.get("clang:p433_cref"),
+                Some(&Member::Getter(Read::DerefField("_ptr".into())))
+            );
+            assert_eq!(ext8.get("clang:p433_dtor"), Some(&Member::EmptyDestructor));
+            assert_eq!(
+                ext8.get("clang:p433_rctor"),
+                Some(&Member::Constructor {
+                    parameters: vec!["b".into()],
+                    fields: BTreeMap::from([("_b".into(), Initial::Parameter(0))]),
+                })
+            );
+            assert_eq!(
+                ext8.get("clang:p433_gd"),
+                Some(&Member::Getter(Read::DerefField("_dp".into())))
+            );
+            assert!(!ext8.contains_key("clang:p433_bsm"));
+            assert_eq!(
+                ext8.get("clang:p433_wide"),
+                Some(&Member::Getter(Read::Field("_u32".into())))
+            );
+            assert!(!ext8.contains_key("clang:p433_nar"));
         }
     }
 }
