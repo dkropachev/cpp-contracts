@@ -2,7 +2,7 @@
 //! both omit the same binding must still fail reconciliation.
 use crate::{SeastarError, SEASTAR_DECLARED_PROFILES};
 use contracts_incremental::{
-    obligations::{Evidence, Kind},
+    obligations::{Evidence, EvidenceCoverage, Kind},
     BundledTargetVerdict,
 };
 use contracts_schema::AnnotationStatus;
@@ -17,6 +17,7 @@ pub struct SubsystemCoverage {
     pub targets_with_boundaries: usize,
     pub gate_method_checks: usize,
     pub deleted_call_checks: usize,
+    pub evidence_coverage: EvidenceCoverage,
     pub scoped_checks: BTreeMap<Kind, usize>,
 }
 
@@ -120,7 +121,9 @@ pub(crate) fn reconcile(
             .entry(t.outcome.to_string())
             .or_default() += 1;
         counts.targets_with_boundaries += usize::from(!t.matched_boundaries.is_empty());
-        if let Some(e) = Evidence::from_row(t)? {
+        let evidence = Evidence::from_row(t)?;
+        counts.evidence_coverage.record(evidence.as_ref());
+        if let Some(e) = evidence {
             counts.gate_method_checks += usize::from(
                 t.source_file == "include/seastar/core/gate.hh"
                     && e.facts.contains_key(&Kind::SourceSafety),

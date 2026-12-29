@@ -723,9 +723,26 @@ missing rows even if both bundles have the same omission.
 jq '.subsystem_coverage["c++23-dev"].core' seastar-full-verification-report.json
 ```
 
-Only `verdict_counts` partitions the target total. The counts of targets
-with boundaries, gate method checks and deleted call checks can overlap
-that partition. A narrow check leaves a full-scope obligation unproved.
+Each target appears once in `verdict_counts` and once in `evidence_coverage`.
+The latter groups validated scoped facts. Find the same breakdown in
+`scoped_obligations.evidence_coverage` and in the generic replay command.
+
+```sh
+contracts replay path/to/bundle --strict --format json | jq .evidence_coverage
+```
+
+| Group | Meaning |
+| --- | --- |
+| `no_scoped_evidence` | The row has no scoped receipt. Other checks may exist. |
+| `declaration_only` | The compiler checked a declaration restriction. No executable credit follows. |
+| `partial` | Narrow checks such as ownership, member equations or progress. |
+| `source_only` | The source contract has evidence. Executable preservation is missing. |
+| `preservation_only` | Preservation has evidence. The source contract is missing. |
+| `source_and_preservation` | Both facts are present. Consult the verdict for the result under the recorded assumptions. |
+
+The individual counts in `scoped_checks` can overlap. Replay checks the
+binding of each receipt. A successful replay alone cannot establish a
+production proof or turn a conditional verdict into an unconditional one.
 
 #### Deleted exception overload
 
