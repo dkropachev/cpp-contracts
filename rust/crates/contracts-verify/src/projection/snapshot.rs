@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Snapshot {
+struct Snapshot<T = Value> {
     schema_version: u32,
     context_sha256: String,
-    reports: Vec<Value>,
+    reports: Vec<T>,
 }
 
-fn identity(root: &Path, requests: &[Request], context: &Value) -> Result<String> {
+fn identity<T: Serialize>(root: &Path, requests: &[T], context: &Value) -> Result<String> {
     Ok(canonical_json_sha256(&(
         root.canonicalize()?,
         sha256_file(&std::env::current_exe()?)?,
@@ -30,14 +30,14 @@ fn identity(root: &Path, requests: &[Request], context: &Value) -> Result<String
 pub fn save(path: &Path, proofs: &[Checked], context: &Value, workers: usize) -> Result<String> {
     super::recheck_all(proofs, workers)?;
     let first = proofs.first().ok_or("empty projection snapshot")?;
-    let mut requests = vec![];
-    let mut reports = vec![];
+    let mut requests = Vec::with_capacity(proofs.len());
+    let mut reports = Vec::with_capacity(proofs.len());
     for proof in proofs {
         if proof.root != first.root {
             return Err("mixed production roots".into());
         }
-        requests.push(proof.request.clone());
-        reports.push(proof.report.clone());
+        requests.push(&proof.request);
+        reports.push(&proof.report);
     }
     let encoded = to_pretty_canonical_json_string(&Snapshot {
         schema_version: 1,
@@ -112,4 +112,36 @@ pub fn restore(
     }
     super::recheck_all(&checked, workers)?;
     Ok(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn borrowed_snapshot_preserves_expanded_request_identity_and_report_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let context = json!({"plan":"group"});
+        let request = Request {
+            profile: "dev".into(),
+            database: "commands.json".into(),
+            image: "image".into(),
+            spec: "rule.json".into(),
+        };
+        let requests = [request.clone(), request];
+        let reports = vec![json!({"scalar_index":0}), json!({"scalar_index":1})];
+        let borrowed = Snapshot {
+            schema_version: 1,
+            context_sha256: identity(root.path(), &[&requests[0], &requests[1]], &context).unwrap(),
+            reports: reports.iter().collect(),
+        };
+        let encoded = to_pretty_canonical_json_string(&borrowed).unwrap();
+        let owned = Snapshot {
+            schema_version: 1,
+            context_sha256: identity(root.path(), &requests, &context).unwrap(),
+            reports,
+        };
+        assert_eq!(encoded, to_pretty_canonical_json_string(&owned).unwrap());
+    }
 }

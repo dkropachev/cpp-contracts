@@ -644,22 +644,107 @@ impl ToolDigests {
     }
 }
 
+pub(super) struct ValidatedAction {
+    digest: String,
+    summary: Value,
+}
+
 /// Validate the live tool identities and re-read the bound action without
 /// invoking Bazel or depending on the old server's mutable output tree.
 pub(super) fn replay_tools(
     project: &Path,
     evidence: &Value,
     tools: &ToolDigests,
+    last: &mut Option<ValidatedAction>,
 ) -> Result<(), VerifyError> {
     let config = BackendConfig::default();
     let query = strict_contained_path(project, "actions.json")?;
     if tools.bazel != evidence["bazel_sha256"]
         || tools.compiler != evidence["compiler_sha256"]
         || json!(config.identity()?) != evidence["config"]
-        || sha256_file(&query)? != evidence["actions_sha256"]
-        || json!(validate_verdict_action_graph(&query, &config, "", true)?) != evidence["action"]
     {
         return Err(fail("stale production tool or verdict action"));
     }
+
+    // Only share a validation under this fixed policy, keyed by the freshly
+    // measured graph. Each report must still match its own action and digest.
+    let graph = read_regular_bytes(&query)?;
+    let digest = sha256_bytes(&graph);
+    if digest != evidence["actions_sha256"] {
+        return Err(fail("stale production tool or verdict action"));
+    }
+    if let Some(action) = last.as_ref().filter(|action| action.digest == digest) {
+        if action.summary != evidence["action"] {
+            return Err(fail("stale production tool or verdict action"));
+        }
+        return Ok(());
+    }
+
+    let text = std::str::from_utf8(&graph).map_err(|err| contracts_schema::SchemaError::Io {
+        path: query,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })?;
+    let summary = json!(contracts_antt::backend::validate_verdict_action_graph_text(
+        text, &config, "", true
+    )?);
+    if summary != evidence["action"] {
+        return Err(fail("stale production tool or verdict action"));
+    }
+    *last = Some(ValidatedAction { digest, summary });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_requires_live_graph_and_matching_summary_for_each_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("actions.json");
+        let config = BackendConfig::default();
+        let tools = ToolDigests {
+            bazel: "bazel".into(),
+            compiler: "compiler".into(),
+        };
+        let mut graph = json!({
+            "targets":[{"id":1,"label":"//:checked"}],
+            "actions":[{"targetId":1,"mnemonic":"RattleVerdict","executionInfo":[{"key":"no-cache"}],
+                "arguments":["rattle","verdict","--no-fallback","--output","bazel-out/dev/bin/checked.verdict"]}]
+        });
+        fs::write(&path, graph.to_string()).unwrap();
+        let mut evidence = json!({
+            "bazel_sha256":tools.bazel,"compiler_sha256":tools.compiler,
+            "config":config.identity().unwrap(),"actions_sha256":sha256_file(&path).unwrap(),
+            "action":validate_verdict_action_graph(&path, &config, "", true).unwrap()
+        });
+        let mut last = None;
+        let mut replay = |data: &Value| replay_tools(dir.path(), data, &tools, &mut last);
+        replay(&evidence).unwrap();
+        replay(&evidence).unwrap();
+        for field in [
+            "action",
+            "config",
+            "compiler_sha256",
+            "bazel_sha256",
+            "actions_sha256",
+        ] {
+            let mut changed = evidence.clone();
+            changed[field] = Value::Null;
+            assert!(replay(&changed).is_err());
+        }
+        graph["actions"][0]["executionInfo"] = json!([]);
+        fs::write(&path, graph.to_string()).unwrap();
+        assert!(replay(&evidence).is_err());
+        evidence["actions_sha256"] = json!(sha256_file(&path).unwrap());
+        assert!(replay(&evidence)
+            .unwrap_err()
+            .to_string()
+            .contains("no-cache"));
+        fs::write(&path, [0xff]).unwrap();
+        evidence["actions_sha256"] = json!(sha256_file(&path).unwrap());
+        assert!(replay(&evidence).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(replay(&evidence).is_err());
+    }
 }

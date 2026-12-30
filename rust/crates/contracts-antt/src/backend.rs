@@ -255,6 +255,31 @@ pub fn validate_verdict_action_graph(
     package: &str,
     require_no_cache: bool,
 ) -> Result<VerdictActionSummary, AnTTError> {
+    validate_graph(
+        || Ok(read_regular_to_string(path)?),
+        config,
+        package,
+        require_no_cache,
+    )
+}
+
+/// Apply the same action checks to the exact JSON text measured by the caller.
+/// The caller is responsible for validating the file path and reading it safely.
+pub fn validate_verdict_action_graph_text(
+    text: &str,
+    config: &BackendConfig,
+    package: &str,
+    require_no_cache: bool,
+) -> Result<VerdictActionSummary, AnTTError> {
+    validate_graph(|| Ok(text), config, package, require_no_cache)
+}
+
+fn validate_graph<S: AsRef<str>>(
+    read: impl FnOnce() -> Result<S, AnTTError>,
+    config: &BackendConfig,
+    package: &str,
+    require_no_cache: bool,
+) -> Result<VerdictActionSummary, AnTTError> {
     config.validate()?;
     if !package.is_empty() && !is_valid_sha256_hex(package) {
         return Err(AnTTError::Toolchain(
@@ -269,8 +294,8 @@ pub fn validate_verdict_action_graph(
         format!("/bin/{package}/checked.verdict")
     };
 
-    let raw = read_regular_to_string(path)?;
-    let graph: Value = serde_json::from_str(&raw)?;
+    let raw = read()?;
+    let graph: Value = serde_json::from_str(raw.as_ref())?;
     let graph_obj = graph.as_object().ok_or_else(|| {
         AnTTError::Toolchain("Bazel action graph JSON must be an object".to_string())
     })?;
