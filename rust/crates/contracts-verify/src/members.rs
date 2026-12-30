@@ -821,6 +821,28 @@ fn write_sequence(
     Some((body, result, names))
 }
 
+fn constructor_postcondition(t: &TargetBlock) -> String {
+    t.ensures()
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+/// Prefer a single equation for all constructor postconditions. If
+/// another predicate is outside this model, keep the individual equation
+/// as partial evidence. Only constructor_contract can establish the frame.
+pub fn member_equation(t: &TargetBlock, member: &Member) -> Option<Equation> {
+    if matches!(member, Member::Constructor { .. }) {
+        if let Some(eq) = equation(member, &constructor_postcondition(t)) {
+            return Some(eq);
+        }
+    }
+    t.ensures()
+        .into_iter()
+        .find_map(|c| equation_for_target(t, member, &c.text))
+}
+
 pub fn equation_for_target(t: &TargetBlock, member: &Member, clause: &str) -> Option<Equation> {
     if matches!(member, Member::NoOp) && clause == "true" {
         if t.stub.params.is_empty()
@@ -1720,17 +1742,19 @@ pub fn constructor_contract(
         return false;
     };
     let q = &t.bind.qualifiers;
+    let writes = t.modifies();
     if !evidence.matches(t, member)
+        || t.status != contracts_schema::AnnotationStatus::Ready
         || q.is_static
         || q.is_const
         || q.ref_qualifier != "none"
         || t.bind.ownership.as_deref() != Some("definition")
         || t.is_pure
         || !t.antt_decls.is_empty()
-        || t.clauses.len() != 4
+        || t.clauses.len() != 2 + writes.len() + t.ensures().len()
         || !singleton(t.requires(), "true")
         || !singleton(t.throws(), "false")
-        || !singleton(t.ensures(), &eq.clause)
+        || constructor_postcondition(t) != eq.clause
         || !t
             .stub
             .params
@@ -1741,11 +1765,13 @@ pub fn constructor_contract(
     {
         return false;
     }
-    let frame = singleton(t.modifies(), "self")
-        || (fields.len() == 1
-            && fields
-                .keys()
-                .any(|f| singleton(t.modifies(), &format!("self.{f}"))));
+    // Equal cardinality plus membership of every declared field rules
+    // out omissions, repeated destinations and mixed whole-object frames.
+    let frame = matches!(writes.as_slice(), [c] if c.text == "self")
+        || (writes.len() == fields.len()
+            && fields.keys().all(|name| {
+                writes.iter().any(|c| c.text.strip_prefix("self.") == Some(name.as_str()))
+            }));
     frame
         && equation(member, &eq.clause).is_some_and(|actual| {
             actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields

@@ -669,8 +669,10 @@ default initializer, an untracked field, a call or a narrowing conversion
 leaves the check partial.
 
 The contract must require `true`, throw `false`, and specify every
-initialized field once in a single conjunction. Its frame is `self` or
-the sole field when the class has only one. For example, a constructor
+initialized field exactly once. Use a conjunction or separate `ensures`
+clauses. Either specify `modifies self` once or give one `modifies` clause
+per field in any order. The checker rejects duplicate fields and mixed
+whole-object and per-field permissions. For example, a constructor
 that sets `count(n)` and `owner(&item)` can use
 `ensures self.count == n && self.owner == &item`. The report records
 the field types under `complete_constructor`. Stored addresses preserve
