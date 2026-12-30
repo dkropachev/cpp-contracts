@@ -1756,3 +1756,111 @@ fn check_includes_explicit_protocol_findings_without_promoting_source() {
         );
     }
 }
+
+#[test]
+fn exec_x86_forwards_asm_abi_and_verifies_real_compiled_object() {
+    use clap::Parser;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Verify `--asm-abi` flag is forwarded cleanly in delegated container argv.
+    let parsed = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--format",
+        "json",
+        "exec",
+        "x86",
+        "--object",
+        "build/switch.o",
+        "--function",
+        "ctx_switch",
+        "--asm-abi",
+        "context-switch",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed, eargs, root).unwrap();
+        assert!(argv.contains(&"--asm-abi".to_string()));
+        assert!(argv.contains(&"context-switch".to_string()));
+        assert!(argv.contains(&"/workspace/build/switch.o".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 2. If clang++ is present (container CI / dev), run `contracts exec x86 --asm-abi`
+    //    end-to-end against both a valid barrier/context-switch and a 1-instruction mutant.
+    let Ok(bin) = contracts_exec::llvm_ir::extract::discover_compiler("clang++") else {
+        return;
+    };
+    let src_path = root.join("cli_asm.cc");
+    let obj_path = root.join("cli_asm.o");
+    fs::write(
+        &src_path,
+        r#"
+extern "C" {
+void ok_barrier() { __asm__ volatile ("mfence" ::: "memory"); }
+void bad_barrier() { __asm__ volatile ("nop" ::: "memory"); }
+}
+"#,
+    )
+    .unwrap();
+    let status = std::process::Command::new(&bin)
+        .args([
+            "-std=gnu++23",
+            "-target",
+            "x86_64-unknown-linux-gnu",
+            "-O2",
+            "-fno-exceptions",
+            "-fcf-protection=none",
+            "-c",
+            "-o",
+        ])
+        .arg(&obj_path)
+        .arg(&src_path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let root_s = root.to_str().unwrap();
+    let obj_s = obj_path.to_str().unwrap();
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "exec",
+        "x86",
+        "--object",
+        obj_s,
+        "--function",
+        "ok_barrier",
+        "--asm-abi",
+        "barrier",
+        "--json",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "stderr={err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["abi_kind"], "memory-barrier");
+    assert_eq!(v["stack_alignment_preserved"], true);
+    assert_eq!(v["no_unintended_control_flow_escape"], true);
+
+    let (bad_code, _, bad_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "exec",
+        "x86",
+        "--object",
+        obj_s,
+        "--function",
+        "bad_barrier",
+        "--asm-abi",
+        "barrier",
+        "--json",
+    ]);
+    assert_eq!(bad_code, ExitCode::GateFailed, "expected fail-closed: {bad_err}");
+}

@@ -853,6 +853,18 @@ pub struct ScorecardArgs {
     pub format: Option<OutputFormat>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AsmAbiMode {
+    /// System V AMD64 context-switch ABI verification (callee-saved GPRs, stack alignment, red zone)
+    ContextSwitch,
+    /// Explicit memory-ordering barrier / fence / pause verification
+    Barrier,
+    /// Explicit lock-prefixed atomic RMW or memory xchg verification
+    Atomic,
+    /// Explicit hardware bit-manipulation instruction verification
+    Bitop,
+}
+
 #[derive(Debug, Args)]
 pub struct ExecArgs {
     #[command(subcommand)]
@@ -911,6 +923,9 @@ pub enum ExecCommand {
         /// Target function name to verify
         #[arg(long, default_value = "scalar_convert_add")]
         function: String,
+        /// Optional machine-level inline asm / context-switch ABI verification mode (#597)
+        #[arg(long, value_enum)]
+        asm_abi: Option<AsmAbiMode>,
         /// Emit canonical JSON output
         #[arg(long)]
         json: bool,
