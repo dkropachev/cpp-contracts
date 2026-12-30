@@ -115,9 +115,11 @@ pub struct CppExitSummary {
 impl CppExitSummary {
     /// Merge another instantiation at the exact same source location conservatively.
     fn merge_instantiation(&mut self, other: &Self) -> Result<bool, CppFrontendError> {
-        if self.kind != other.kind
-            || normalize_decl_name(&self.name) != normalize_decl_name(&other.name)
-        {
+        let names_compatible = normalize_decl_name(&self.name) == normalize_decl_name(&other.name)
+            || (self.kind == "CXXConversionDecl"
+                && self.name.starts_with("operator ")
+                && other.name.starts_with("operator "));
+        if self.kind != other.kind || !names_compatible {
             return Ok(false);
         }
         self.has_body = self.has_body && other.has_body;
@@ -224,12 +226,23 @@ fn decl_name_matches(block: &TargetBlock, kind: &str, node_name: &str) -> bool {
     }
     // Conversion operators (`CXXConversionDecl`) can spell the target type differently
     // between libclang (`std::basic_string_view<type-parameter-0-0, ...>`) and
-    // Clang AST JSON (`basic_string_view<CharT, ...>`).
-    if kind == "CXXConversionDecl"
-        && node_name.starts_with("operator ")
-        && block.qualified_name.contains("::operator ")
-    {
-        return true;
+    // Clang AST JSON (`operator T` / `operator basic_string_view<char>`), and the
+    // target type itself often contains `::` (so `split_owner_and_fn` splits inside
+    // the return type). Match strictly at exact `(file, line, column, offset)` by the
+    // caller while rejecting nested lambdas inside a conversion operator.
+    if kind == "CXXConversionDecl" && node_name.starts_with("operator ") {
+        let is_conv_target = block
+            .qualified_name
+            .rsplit_once("::operator ")
+            .map(|(_, after)| !after.contains("::operator()") && !after.contains("(lambda "))
+            .unwrap_or_else(|| {
+                block.qualified_name.starts_with("operator ")
+                    && !block.qualified_name.contains("::operator()")
+                    && !block.qualified_name.contains("(lambda ")
+            });
+        if is_conv_target {
+            return true;
+        }
     }
     kind == "CXXDeductionGuideDecl" && block.qualified_name.contains("<deduction guide for ")
 }
@@ -1266,7 +1279,7 @@ fn walk_body(node: &Value, inside_catch_all: bool, self_decl_ids: &[&str], audit
 }
 
 fn build_summary(
-    block: &TargetBlock,
+    owner_file: &str,
     node: &Value,
     line: u64,
     col: u64,
@@ -1317,7 +1330,7 @@ fn build_summary(
         kind,
         name,
         signature,
-        owner_file: block.bind.owner.file.clone(),
+        owner_file: owner_file.to_string(),
         line,
         column: col,
         offset,
@@ -1385,6 +1398,260 @@ fn find_lambda_call_operator(lambda_node: &Value) -> Option<&Value> {
     None
 }
 
+/// Real out-of-line function/method definition observed in a compiled `.cc` TU,
+/// eligible to link against a bodyless declaration with the exact same identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossTuDefinition {
+    pub def_file: String,
+    pub def_line: u64,
+    pub def_col: u64,
+    pub def_offset: u64,
+    pub normalized_qualified_name: String,
+    pub canonical_signature: String,
+    pub mangled_name: Option<String>,
+    pub internal_linkage: bool,
+    pub summary: CppExitSummary,
+}
+
+/// Normalize a C++ qualified name for cross-TU declaration-to-definition linking.
+pub fn normalize_qualified_name_for_cross_tu(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("::");
+    let mut out = String::with_capacity(trimmed.len());
+    let mut depth = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("std::__cxx11::", "std::")
+        .replace("std::__1::", "std::")
+        .replace("std::__exception_ptr::", "std::")
+        .replace("fmt::v11::", "fmt::")
+        .replace("fmt::v10::", "fmt::")
+        .replace("fmt::v9::", "fmt::")
+}
+
+/// Normalize a C++ canonical signature for cross-TU linking.
+///
+/// Strips trailing `noexcept` / `throw()` because C++ `[over.load]` forbids
+/// overloading on exception specifications, while implicit destructor `noexcept`
+/// spellings can differ between a header declaration and its out-of-line `.cc`
+/// definition. Preserves all parameter types, pointers, references, and `const`/`&&`
+/// qualifiers.
+pub fn normalize_signature_for_cross_tu(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .replace("std::__cxx11::", "std::")
+        .replace("std::__1::", "std::")
+        .replace("std::__exception_ptr::", "std::")
+        .replace("fmt::v11::", "fmt::")
+        .replace("fmt::v10::", "fmt::")
+        .replace("fmt::v9::", "fmt::");
+    if let Some(idx) = s.rfind(" noexcept") {
+        s.truncate(idx);
+    } else if let Some(idx) = s.rfind(" throw()") {
+        s.truncate(idx);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    let mut prev_ident = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            prev_space = true;
+            continue;
+        }
+        let is_ident = ch.is_alphanumeric() || ch == '_';
+        if prev_space && prev_ident && is_ident && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_space = false;
+        prev_ident = is_ident;
+    }
+    out
+}
+
+/// Secondary index of real out-of-line C++ definitions collected across `src/**/*.cc` TUs.
+///
+/// Fail-closed ambiguity tracking: if >1 distinct `(def_file, def_line, def_col, def_offset)`
+/// definitions share the same identity key, that key is poisoned (`None`) so cross-TU
+/// resolution refuses to guess and leaves the target bodyless in `decl_items`.
+#[derive(Clone, Debug, Default)]
+pub struct CrossTuDefIndex {
+    by_mangled: BTreeMap<String, Option<CrossTuDefinition>>,
+    by_qname_sig: BTreeMap<(String, String), Option<CrossTuDefinition>>,
+}
+
+impl CrossTuDefIndex {
+    fn insert_slot<K: Ord>(
+        map: &mut BTreeMap<K, Option<CrossTuDefinition>>,
+        key: K,
+        def: CrossTuDefinition,
+    ) {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, Some(def));
+            }
+            Some(None) => {
+                // Already poisoned by ambiguity.
+            }
+            Some(Some(existing)) => {
+                let same_site = existing.def_file == def.def_file
+                    && existing.def_line == def.def_line
+                    && existing.def_col == def.def_col
+                    && existing.def_offset == def.def_offset;
+                if same_site {
+                    if existing.summary.merge_instantiation(&def.summary).ok() != Some(true) {
+                        map.insert(key, None);
+                    }
+                } else {
+                    map.insert(key, None);
+                }
+            }
+        }
+    }
+
+    /// Record a body-bearing out-of-line definition into the index.
+    pub fn insert(&mut self, def: CrossTuDefinition, index_by_qname_sig: bool) {
+        if !def.summary.has_body || def.summary.is_deleted || def.summary.is_pure_virtual {
+            return;
+        }
+        if let Some(mangled) = def.mangled_name.clone().filter(|s| !s.is_empty()) {
+            Self::insert_slot(&mut self.by_mangled, mangled, def.clone());
+        }
+        if index_by_qname_sig
+            && !def.normalized_qualified_name.is_empty()
+            && !def.canonical_signature.is_empty()
+        {
+            let key = (
+                def.normalized_qualified_name.clone(),
+                def.canonical_signature.clone(),
+            );
+            Self::insert_slot(&mut self.by_qname_sig, key, def);
+        }
+    }
+
+    /// Merge another TU's definition index into `self`, preserving ambiguity poisoning.
+    pub fn merge(&mut self, other: Self) {
+        for (k, v) in other.by_mangled {
+            match v {
+                None => {
+                    self.by_mangled.insert(k, None);
+                }
+                Some(def) => Self::insert_slot(&mut self.by_mangled, k, def),
+            }
+        }
+        for (k, v) in other.by_qname_sig {
+            match v {
+                None => {
+                    self.by_qname_sig.insert(k, None);
+                }
+                Some(def) => Self::insert_slot(&mut self.by_qname_sig, k, def),
+            }
+        }
+    }
+
+    /// Resolve a bodyless declaration to its unique real out-of-line definition.
+    ///
+    /// Returns `None` if the declaration is not bodyless, if 0 definitions match,
+    /// if >1 distinct definitions match (poisoned), if an internal-linkage definition
+    /// belongs to a different file, or if the declaration name is incompatible.
+    pub fn resolve(
+        &self,
+        target: &TargetBlock,
+        decl_summary: &CppExitSummary,
+        decl_mangled_name: Option<&str>,
+    ) -> Option<&CrossTuDefinition> {
+        if decl_summary.has_body
+            || decl_summary.is_defaulted
+            || decl_summary.is_deleted
+            || decl_summary.is_pure_virtual
+        {
+            return None;
+        }
+        let check_def = |def: &CrossTuDefinition| -> bool {
+            if !def.summary.has_body || def.summary.is_deleted || def.summary.is_pure_virtual {
+                return false;
+            }
+            if def.internal_linkage && def.def_file != target.bind.owner.file {
+                return false;
+            }
+            decl_name_matches(target, &def.summary.kind, &def.summary.name)
+        };
+        if let Some(m) = decl_mangled_name.filter(|s| !s.is_empty()) {
+            if let Some(slot) = self.by_mangled.get(m) {
+                return slot.as_ref().filter(|d| check_def(d));
+            }
+        }
+        let norm_q = normalize_qualified_name_for_cross_tu(&target.qualified_name);
+        if norm_q.is_empty() {
+            return None;
+        }
+        let sig_bind = normalize_signature_for_cross_tu(&target.bind.canonical_signature);
+        if !sig_bind.is_empty() {
+            if let Some(slot) = self.by_qname_sig.get(&(norm_q.clone(), sig_bind.clone())) {
+                return slot.as_ref().filter(|d| check_def(d));
+            }
+        }
+        let sig_decl = normalize_signature_for_cross_tu(&decl_summary.signature);
+        if !sig_decl.is_empty() && sig_decl != sig_bind {
+            if let Some(slot) = self.by_qname_sig.get(&(norm_q, sig_decl)) {
+                return slot.as_ref().filter(|d| check_def(d));
+            }
+        }
+        None
+    }
+}
+
+/// Complete output of streaming Clang JSON AST exit extraction, including
+/// exact matched target summaries, their Clang mangled names (when present),
+/// and any secondary cross-TU definition index collected from a `.cc` TU.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractionOutput {
+    pub summaries: BTreeMap<String, CppExitSummary>,
+    pub target_mangled_names: BTreeMap<String, String>,
+    pub cross_tu_defs: CrossTuDefIndex,
+}
+
+fn advance_loc_and_collect_candidates(
+    loc: &Value,
+    cur_file: &mut String,
+    cur_line: &mut Option<u64>,
+    is_macro: bool,
+    out: &mut Vec<(PathBuf, u64, u64, u64, bool)>,
+) {
+    if let Some(f) = loc["file"].as_str() {
+        cur_file.clear();
+        cur_file.push_str(f);
+    }
+    if let Some(l) = loc["line"].as_u64() {
+        *cur_line = Some(l);
+    }
+    let has_expansion = loc.get("expansionLoc").is_some();
+    if let (Some(col), Some(offset)) = (loc["col"].as_u64(), loc["offset"].as_u64()) {
+        if !cur_file.is_empty() {
+            if let Some(l) = *cur_line {
+                out.push((
+                    PathBuf::from(cur_file.as_str()),
+                    l,
+                    col,
+                    offset,
+                    is_macro || has_expansion,
+                ));
+            }
+        }
+    }
+    if let Some(sp) = loc.get("spellingLoc") {
+        advance_loc_and_collect_candidates(sp, cur_file, cur_line, is_macro || has_expansion, out);
+    }
+    if let Some(ex) = loc.get("expansionLoc") {
+        advance_loc_and_collect_candidates(ex, cur_file, cur_line, true, out);
+    }
+}
+
 fn update_loc_obj(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>) {
     if let Some(f) = loc["file"].as_str() {
         cur_file.clear();
@@ -1401,33 +1668,16 @@ fn update_loc_obj(loc: &Value, cur_file: &mut String, cur_line: &mut Option<u64>
     }
 }
 
-fn resolve_loc_coords(
-    loc: &Value,
-    cur_file: &str,
-    cur_line: Option<u64>,
-) -> Option<(PathBuf, u64, u64, u64)> {
-    let candidates = [loc, &loc["spellingLoc"], &loc["expansionLoc"]];
-    for c in candidates {
-        if let (Some(col), Some(offset)) = (c["col"].as_u64(), c["offset"].as_u64()) {
-            let file = c["file"].as_str().unwrap_or(cur_file);
-            let line = c["line"].as_u64().or(cur_line);
-            if !file.is_empty() {
-                if let Some(l) = line {
-                    return Some((PathBuf::from(file), l, col, offset));
-                }
-            }
-        }
-    }
-    None
-}
-
+#[allow(clippy::too_many_arguments)]
 fn record_matched_node(
     block: &TargetBlock,
     node: &Value,
     line: u64,
     col: u64,
     offset: u64,
+    is_macro_expansion: bool,
     found: &mut BTreeMap<String, CppExitSummary>,
+    target_mangled_names: &mut BTreeMap<String, String>,
     poisoned: &mut BTreeSet<String>,
 ) -> Result<(), CppFrontendError> {
     let id = &block.bind.id;
@@ -1437,11 +1687,19 @@ fn record_matched_node(
     let node_name = node["name"].as_str().unwrap_or_default();
     let node_kind = node["kind"].as_str().unwrap_or_default();
     if !decl_name_matches(block, node_kind, node_name) {
-        found.remove(id);
-        poisoned.insert(id.clone());
+        if !is_macro_expansion {
+            found.remove(id);
+            target_mangled_names.remove(id);
+            poisoned.insert(id.clone());
+        }
         return Ok(());
     }
-    let summary = build_summary(block, node, line, col, offset)?;
+    let summary = build_summary(&block.bind.owner.file, node, line, col, offset)?;
+    if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
+        target_mangled_names
+            .entry(id.clone())
+            .or_insert_with(|| mangled.to_string());
+    }
     if let Some(existing) = found.get_mut(id) {
         if !existing.has_body && summary.has_body {
             *existing = summary;
@@ -1449,12 +1707,24 @@ fn record_matched_node(
             // Keep the definition body.
         } else if !existing.merge_instantiation(&summary)? {
             found.remove(id);
+            target_mangled_names.remove(id);
             poisoned.insert(id.clone());
         }
     } else {
         found.insert(id.clone(), summary);
     }
     Ok(())
+}
+
+fn node_has_definition_body(node: &Value) -> bool {
+    node.get("inner")
+        .and_then(Value::as_array)
+        .is_some_and(|children| {
+            children.iter().any(|c| {
+                let ck = c["kind"].as_str().unwrap_or_default();
+                is_body_node_kind(ck) || ck == "CXXCtorInitializer"
+            })
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1464,8 +1734,13 @@ fn walk_decl(
     skip_decls: bool,
     cur_file: &mut String,
     cur_line: &mut Option<u64>,
+    scope_stack: &mut Vec<String>,
+    decl_ctx_names: &mut BTreeMap<String, String>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Vec<&TargetBlock>>,
+    collect_defs: Option<(&Path, &str)>,
     found: &mut BTreeMap<String, CppExitSummary>,
+    target_mangled_names: &mut BTreeMap<String, String>,
+    cross_tu_defs: &mut CrossTuDefIndex,
     poisoned: &mut BTreeSet<String>,
 ) -> Result<(), CppFrontendError> {
     let kind = node["kind"].as_str().unwrap_or_default();
@@ -1473,16 +1748,81 @@ fn walk_decl(
     // Follow Clang's exact JSON serialization order: `loc`, then `range.begin`,
     // then `range.end`, so the delta-encoded `(cur_file, cur_line)` cursor stays
     // synchronized without `range.end` clobbering `loc` or `range.begin`.
+    let mut loc_candidates = Vec::new();
     if let Some(loc) = node.get("loc") {
-        update_loc_obj(loc, cur_file, cur_line);
+        advance_loc_and_collect_candidates(loc, cur_file, cur_line, false, &mut loc_candidates);
         if !skip_decls && node["isImplicit"] != true && is_supported_decl_kind(kind) {
-            if let Some((path, line, col, offset)) =
-                resolve_loc_coords(loc, cur_file.as_str(), *cur_line)
-            {
+            for (path, line, col, offset, is_macro) in &loc_candidates {
                 if path.starts_with(root) {
-                    if let Some(blocks) = wanted.get(&(path, line, col, offset)) {
+                    if let Some(blocks) = wanted.get(&(path.clone(), *line, *col, *offset)) {
                         for &block in blocks {
-                            record_matched_node(block, node, line, col, offset, found, poisoned)?;
+                            record_matched_node(
+                                block,
+                                node,
+                                *line,
+                                *col,
+                                *offset,
+                                *is_macro,
+                                found,
+                                target_mangled_names,
+                                poisoned,
+                            )?;
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some((def_abs_path, def_relpath)) = collect_defs {
+                if node["explicitlyDeleted"] != true
+                    && node["pure"] != true
+                    && node_has_definition_body(node)
+                {
+                    if let Some((_, line, col, offset, _)) = loc_candidates
+                        .iter()
+                        .find(|(path, _, _, _, _)| path.as_path() == def_abs_path)
+                    {
+                        let summary = build_summary(def_relpath, node, *line, *col, *offset)?;
+                        if summary.has_body {
+                            let mangled_name = node["mangledName"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let parent_id = node["parentDeclContextId"].as_str();
+                            let (parent_scope, scope_reliable) = match parent_id {
+                                Some(pid) => match decl_ctx_names.get(pid) {
+                                    Some(s) => (s.clone(), true),
+                                    None => (scope_stack.join("::"), false),
+                                },
+                                None => (scope_stack.join("::"), true),
+                            };
+                            let node_name = node["name"].as_str().unwrap_or_default();
+                            let raw_qname = if parent_scope.is_empty() {
+                                node_name.to_string()
+                            } else {
+                                format!("{parent_scope}::{node_name}")
+                            };
+                            let internal_linkage =
+                                node["storageClass"].as_str() == Some("static")
+                                    || mangled_name
+                                        .as_deref()
+                                        .is_some_and(|m| m.starts_with("_ZL"))
+                                    || raw_qname.contains("(anonymous)");
+                            let def = CrossTuDefinition {
+                                def_file: def_relpath.to_string(),
+                                def_line: *line,
+                                def_col: *col,
+                                def_offset: *offset,
+                                normalized_qualified_name: normalize_qualified_name_for_cross_tu(
+                                    &raw_qname,
+                                ),
+                                canonical_signature: normalize_signature_for_cross_tu(
+                                    &summary.signature,
+                                ),
+                                mangled_name,
+                                internal_linkage,
+                                summary,
+                            };
+                            cross_tu_defs.insert(def, scope_reliable);
                         }
                     }
                 }
@@ -1492,20 +1832,34 @@ fn walk_decl(
 
     if let Some(range) = node.get("range") {
         if let Some(begin) = range.get("begin") {
-            update_loc_obj(begin, cur_file, cur_line);
+            let mut begin_candidates = Vec::new();
+            advance_loc_and_collect_candidates(
+                begin,
+                cur_file,
+                cur_line,
+                false,
+                &mut begin_candidates,
+            );
             if !skip_decls && kind == "LambdaExpr" {
-                if let Some((path, line, col, offset)) =
-                    resolve_loc_coords(begin, cur_file.as_str(), *cur_line)
-                {
+                for (path, line, col, offset, is_macro) in &begin_candidates {
                     if path.starts_with(root) {
-                        if let Some(blocks) = wanted.get(&(path, line, col, offset)) {
+                        if let Some(blocks) = wanted.get(&(path.clone(), *line, *col, *offset)) {
                             if let Some(op_node) = find_lambda_call_operator(node) {
                                 for &block in blocks {
                                     record_matched_node(
-                                        block, op_node, line, col, offset, found, poisoned,
+                                        block,
+                                        op_node,
+                                        *line,
+                                        *col,
+                                        *offset,
+                                        *is_macro,
+                                        found,
+                                        target_mangled_names,
+                                        poisoned,
                                     )?;
                                 }
                             }
+                            break;
                         }
                     }
                 }
@@ -1514,6 +1868,34 @@ fn walk_decl(
         if let Some(end) = range.get("end") {
             update_loc_obj(end, cur_file, cur_line);
         }
+    }
+
+    let mut pushed_scope = false;
+    match kind {
+        "NamespaceDecl" => {
+            let is_inline = node["isInline"] == true;
+            if !is_inline {
+                let ns_name = node["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(anonymous)");
+                scope_stack.push(ns_name.to_string());
+                pushed_scope = true;
+            }
+            if let Some(id) = node["id"].as_str() {
+                decl_ctx_names.insert(id.to_string(), scope_stack.join("::"));
+            }
+        }
+        "CXXRecordDecl" | "ClassTemplateSpecializationDecl" => {
+            if let Some(rec_name) = node["name"].as_str().filter(|s| !s.is_empty()) {
+                scope_stack.push(rec_name.to_string());
+                pushed_scope = true;
+                if let Some(id) = node["id"].as_str() {
+                    decl_ctx_names.insert(id.to_string(), scope_stack.join("::"));
+                }
+            }
+        }
+        _ => {}
     }
 
     let is_lambda_expr = kind == "LambdaExpr";
@@ -1526,13 +1908,77 @@ fn walk_decl(
                 child_skip,
                 cur_file,
                 cur_line,
+                scope_stack,
+                decl_ctx_names,
                 wanted,
+                collect_defs,
                 found,
+                target_mangled_names,
+                cross_tu_defs,
                 poisoned,
             )?;
         }
     }
+
+    if pushed_scope {
+        scope_stack.pop();
+    }
     Ok(())
+}
+
+fn chunk_mentions_wanted_file_and_offset(
+    part: &str,
+    root_marker: &str,
+    initial_file: &str,
+    files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
+) -> bool {
+    if !initial_file.is_empty()
+        && files
+            .get(Path::new(initial_file))
+            .is_some_and(|offsets| offsets.matches(part))
+    {
+        return true;
+    }
+    if !part.contains(root_marker) {
+        return false;
+    }
+    let needle = "\"file\": \"";
+    let mut rest = part;
+    let mut seen_files: BTreeSet<&str> = BTreeSet::new();
+    while let Some((_, after)) = rest.split_once(needle) {
+        if let Some((f, tail)) = after.split_once('"') {
+            if f.starts_with(root_marker)
+                && seen_files.insert(f)
+                && files
+                    .get(Path::new(f))
+                    .is_some_and(|offsets| offsets.matches(part))
+            {
+                return true;
+            }
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn chunk_contains_cross_tu_def(
+    part: &str,
+    initial_file: &str,
+    collect_defs_abs_str: Option<&str>,
+) -> bool {
+    let Some(def_str) = collect_defs_abs_str else {
+        return false;
+    };
+    let in_def_file = initial_file == def_str || part.contains(def_str);
+    if !in_def_file {
+        return false;
+    }
+    part.contains("\"CompoundStmt\"")
+        || part.contains("\"CXXTryStmt\"")
+        || part.contains("\"CoroutineBodyStmt\"")
+        || part.contains("\"CXXCtorInitializer\"")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1544,25 +1990,16 @@ fn inspect_chunk(
     initial_line: Option<u64>,
     files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Vec<&TargetBlock>>,
+    collect_defs: Option<(&Path, &str, &str)>,
+    decl_ctx_names: &mut BTreeMap<String, String>,
     found: &mut BTreeMap<String, CppExitSummary>,
+    target_mangled_names: &mut BTreeMap<String, String>,
+    cross_tu_defs: &mut CrossTuDefIndex,
     poisoned: &mut BTreeSet<String>,
 ) -> Result<(), CppFrontendError> {
-    let matches_any = if !initial_file.is_empty() {
-        files
-            .get(Path::new(initial_file))
-            .is_some_and(|offsets| offsets.matches(part))
-            || (part.contains(root_marker)
-                && part
-                    .split_once("\"file\": \"")
-                    .and_then(|(_, r)| r.split_once('"'))
-                    .and_then(|(f, _)| files.get(Path::new(f)))
-                    .is_some_and(|offsets| offsets.matches(part)))
-    } else {
-        part.split_once("\"file\": \"")
-            .and_then(|(_, r)| r.split_once('"'))
-            .and_then(|(f, _)| files.get(Path::new(f)))
-            .is_some_and(|offsets| offsets.matches(part))
-    };
+    let matches_any =
+        chunk_mentions_wanted_file_and_offset(part, root_marker, initial_file, files)
+            || chunk_contains_cross_tu_def(part, initial_file, collect_defs.map(|(_, _, s)| s));
     if !matches_any {
         return Ok(());
     }
@@ -1574,14 +2011,20 @@ fn inspect_chunk(
 
     let mut cur_file = initial_file.to_string();
     let mut cur_line = initial_line;
+    let mut scope_stack = Vec::new();
     walk_decl(
         &decl,
         root,
         false,
         &mut cur_file,
         &mut cur_line,
+        &mut scope_stack,
+        decl_ctx_names,
         wanted,
+        collect_defs.map(|(abs, rel, _)| (abs, rel)),
         found,
+        target_mangled_names,
+        cross_tu_defs,
         poisoned,
     )
 }
@@ -1613,9 +2056,22 @@ fn scan_chunk_last_loc(part: &str, cur_file: &mut String, cur_line: &mut Option<
 /// inside `"inner": [ ... ]`) in constant memory.
 pub fn extract_from_reader<R: BufRead>(
     root: &Path,
-    mut reader: R,
+    reader: R,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, CppExitSummary>, CppFrontendError> {
+    Ok(extract_from_reader_with_defs(root, reader, targets, None)?.summaries)
+}
+
+/// Like [`extract_from_reader`], also returning Clang `mangledName` mappings for
+/// matched targets and (when `collect_defs_relpath` is `Some(rel)`) collecting a
+/// secondary [`CrossTuDefIndex`] of all body-bearing out-of-line definitions in
+/// `root.join(rel)`.
+pub fn extract_from_reader_with_defs<R: BufRead>(
+    root: &Path,
+    mut reader: R,
+    targets: &[&TargetBlock],
+    collect_defs_relpath: Option<&str>,
+) -> Result<ExtractionOutput, CppFrontendError> {
     let mut wanted: BTreeMap<(PathBuf, u64, u64, u64), Vec<&TargetBlock>> = BTreeMap::new();
     for &t in targets {
         let (Some(col), Some(offset)) = (t.bind.owner.column, t.bind.owner.offset) else {
@@ -1631,8 +2087,20 @@ pub fn extract_from_reader<R: BufRead>(
             .map(|(path, _, _, offset)| (path.as_path(), *offset)),
     );
 
+    let collect_defs_owned = collect_defs_relpath.map(|rel| {
+        let abs = root.join(rel);
+        let abs_str = abs.to_string_lossy().into_owned();
+        (abs, rel.to_string(), abs_str)
+    });
+    let collect_defs_ref = collect_defs_owned
+        .as_ref()
+        .map(|(abs, rel, abs_str)| (abs.as_path(), rel.as_str(), abs_str.as_str()));
+
     let root_marker = root.to_string_lossy().into_owned();
     let mut found = BTreeMap::new();
+    let mut target_mangled_names = BTreeMap::new();
+    let mut cross_tu_defs = CrossTuDefIndex::default();
+    let mut decl_ctx_names = BTreeMap::new();
     let mut poisoned = BTreeSet::new();
     let mut chunk = String::new();
     let mut line = String::new();
@@ -1657,7 +2125,11 @@ pub fn extract_from_reader<R: BufRead>(
                     if tu_mode { tu_cur_line } else { None },
                     &files,
                     &wanted,
+                    collect_defs_ref,
+                    &mut decl_ctx_names,
                     &mut found,
+                    &mut target_mangled_names,
+                    &mut cross_tu_defs,
                     &mut poisoned,
                 )?;
             }
@@ -1685,7 +2157,11 @@ pub fn extract_from_reader<R: BufRead>(
                         tu_cur_line,
                         &files,
                         &wanted,
+                        collect_defs_ref,
+                        &mut decl_ctx_names,
                         &mut found,
+                        &mut target_mangled_names,
+                        &mut cross_tu_defs,
                         &mut poisoned,
                     )?;
                     scan_chunk_last_loc(&chunk, &mut tu_cur_file, &mut tu_cur_line);
@@ -1704,7 +2180,11 @@ pub fn extract_from_reader<R: BufRead>(
                         tu_cur_line,
                         &files,
                         &wanted,
+                        collect_defs_ref,
+                        &mut decl_ctx_names,
                         &mut found,
+                        &mut target_mangled_names,
+                        &mut cross_tu_defs,
                         &mut poisoned,
                     )?;
                     scan_chunk_last_loc(&chunk, &mut tu_cur_file, &mut tu_cur_line);
@@ -1727,7 +2207,11 @@ pub fn extract_from_reader<R: BufRead>(
                     None,
                     &files,
                     &wanted,
+                    collect_defs_ref,
+                    &mut decl_ctx_names,
                     &mut found,
+                    &mut target_mangled_names,
+                    &mut cross_tu_defs,
                     &mut poisoned,
                 )?;
                 chunk.clear();
@@ -1738,7 +2222,11 @@ pub fn extract_from_reader<R: BufRead>(
             chunk.push_str(&line);
         }
     }
-    Ok(found)
+    Ok(ExtractionOutput {
+        summaries: found,
+        target_mangled_names,
+        cross_tu_defs,
+    })
 }
 
 /// Extract exit summaries from an in-memory Clang `-ast-dump=json` string.
@@ -1748,6 +2236,22 @@ pub fn extract(
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, CppExitSummary>, CppFrontendError> {
     extract_from_reader(root, Cursor::new(ast_json.as_bytes()), targets)
+}
+
+/// Extract exit summaries, mangled names, and optional cross-TU definitions
+/// from an in-memory Clang `-ast-dump=json` string.
+pub fn extract_with_defs(
+    root: &Path,
+    ast_json: &str,
+    targets: &[&TargetBlock],
+    collect_defs_relpath: Option<&str>,
+) -> Result<ExtractionOutput, CppFrontendError> {
+    extract_from_reader_with_defs(
+        root,
+        Cursor::new(ast_json.as_bytes()),
+        targets,
+        collect_defs_relpath,
+    )
 }
 
 #[cfg(test)]
@@ -2040,5 +2544,422 @@ mod tests {
         assert!(out["clang:fmt1"].has_body);
         assert!(out["clang:anon1"].has_body);
         assert_eq!(out["clang:anon1"].line, 15);
+    }
+
+    #[test]
+    fn template_conversion_operator_merges_instantiations_and_rejects_wrong_offset() {
+        let root = Path::new("/repo");
+        let t_ok = target_block(
+            "seastar::unaligned::operator type-parameter-0-0()",
+            "clang:conv_ok",
+            "include/seastar/core/unaligned.hh",
+            62,
+            5,
+            2634,
+        );
+        let t_scoped_ret = target_block(
+            "seastar::lw_shared_ptr::operator seastar::lw_shared_ptr<const type-parameter-0-0>()",
+            "clang:conv_scoped",
+            "include/seastar/core/shared_ptr.hh",
+            377,
+            5,
+            12212,
+        );
+        let t_wrong_offset = target_block(
+            "seastar::unaligned::operator type-parameter-0-0()",
+            "clang:conv_bad",
+            "include/seastar/core/unaligned.hh",
+            62,
+            5,
+            9999,
+        );
+        let ast = serde_json::json!({
+            "kind": "NamespaceDecl",
+            "name": "seastar",
+            "loc": { "file": "/repo/include/seastar/core/unaligned.hh", "line": 1, "col": 1, "offset": 1 },
+            "inner": [
+                {
+                    "kind": "CXXConversionDecl",
+                    "name": "operator type-parameter-0-0",
+                    "loc": { "line": 62, "col": 5, "offset": 2634 },
+                    "type": { "qualType": "T () const noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                },
+                {
+                    "kind": "CXXConversionDecl",
+                    "name": "operator unsigned int",
+                    "loc": { "line": 62, "col": 5, "offset": 2634 },
+                    "type": { "qualType": "unsigned int () const noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                },
+                {
+                    "kind": "CXXConversionDecl",
+                    "name": "operator lw_shared_ptr<const type-parameter-0-0>",
+                    "loc": { "file": "/repo/include/seastar/core/shared_ptr.hh", "line": 377, "col": 5, "offset": 12212 },
+                    "type": { "qualType": "lw_shared_ptr<const T> () const noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                },
+                {
+                    "kind": "CXXConversionDecl",
+                    "name": "operator lw_shared_ptr<const int>",
+                    "loc": { "file": "/repo/include/seastar/core/shared_ptr.hh", "line": 377, "col": 5, "offset": 12212 },
+                    "type": { "qualType": "lw_shared_ptr<const int> () const noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                }
+            ]
+        });
+        let dump = format!("{}\n", serde_json::to_string_pretty(&ast).unwrap());
+        let out = extract(root, &dump, &[&t_ok, &t_scoped_ret, &t_wrong_offset]).unwrap();
+        assert!(out["clang:conv_ok"].has_body);
+        assert!(out["clang:conv_ok"].is_noexcept);
+        assert!(out["clang:conv_scoped"].has_body);
+        assert!(out["clang:conv_scoped"].is_noexcept);
+        // Negative control: wrong-offset conversion operator must NOT match name-only.
+        assert!(!out.contains_key("clang:conv_bad"));
+    }
+
+    #[test]
+    fn extracts_macro_expansion_loc_lambda_and_local_record_and_lttng_co_located_decls() {
+        let root = Path::new("/repo");
+        let t_lam = target_block(
+            "seastar::prometheus::write_value::(lambda at src/core/prometheus.cc:872:47)::operator()()",
+            "clang:fmt_lam",
+            "src/core/prometheus.cc",
+            872,
+            47,
+            29343,
+        );
+        let t_conv = target_block(
+            "seastar::prometheus::write_value::(lambda at src/core/prometheus.cc:872:47)::operator()::FMT_COMPILE_STRING::operator basic_string_view()",
+            "clang:fmt_conv",
+            "src/core/prometheus.cc",
+            872,
+            47,
+            29343,
+        );
+        let t_tp_cb = target_block(
+            "lttng_ust_tracepoint_cb_seastar_io___io_queue_queued()",
+            "clang:tp_cb",
+            "include/seastar/core/internal/io_trace_tp.h",
+            42,
+            1,
+            1385,
+        );
+        let t_tp_reg = target_block(
+            "lttng_ust_tracepoint_register_seastar_io___io_queue_queued()",
+            "clang:tp_reg",
+            "include/seastar/core/internal/io_trace_tp.h",
+            42,
+            1,
+            1385,
+        );
+        let ast_prom = r#"{
+  "kind": "FunctionDecl",
+  "name": "write_value",
+  "loc": { "file": "/repo/src/core/prometheus.cc", "line": 870, "col": 6, "offset": 29200 },
+  "type": { "qualType": "void () noexcept" },
+  "inner": [{
+    "kind": "CompoundStmt",
+    "inner": [{
+      "kind": "LambdaExpr",
+      "range": {
+        "begin": {
+          "spellingLoc": { "file": "/usr/include/fmt/format.h", "line": 4074, "col": 3, "offset": 151088 },
+          "expansionLoc": { "file": "/repo/src/core/prometheus.cc", "line": 872, "col": 47, "offset": 29343 }
+        },
+        "end": {
+          "spellingLoc": { "file": "/usr/include/fmt/format.h", "line": 4087, "col": 3, "offset": 152128 },
+          "expansionLoc": { "file": "/repo/src/core/prometheus.cc", "line": 872, "col": 47, "offset": 29343 }
+        }
+      },
+      "inner": [
+        {
+          "kind": "CXXRecordDecl",
+          "inner": [{
+            "kind": "CXXMethodDecl",
+            "name": "operator()",
+            "loc": {
+              "spellingLoc": { "file": "/usr/include/fmt/format.h", "line": 4074, "col": 5, "offset": 151090 },
+              "expansionLoc": { "file": "/repo/src/core/prometheus.cc", "line": 872, "col": 47, "offset": 29343 }
+            },
+            "type": { "qualType": "FMT_COMPILE_STRING () const noexcept" },
+            "inner": [{
+              "kind": "CompoundStmt",
+              "inner": [{
+                "kind": "DeclStmt",
+                "inner": [{
+                  "kind": "CXXRecordDecl",
+                  "name": "FMT_COMPILE_STRING",
+                  "inner": [{
+                    "kind": "CXXConversionDecl",
+                    "name": "operator basic_string_view<char>",
+                    "loc": {
+                      "spellingLoc": { "file": "/usr/include/fmt/format.h", "line": 4079, "col": 26, "offset": 151511 },
+                      "expansionLoc": { "file": "/repo/src/core/prometheus.cc", "line": 872, "col": 47, "offset": 29343 }
+                    },
+                    "type": { "qualType": "fmt::basic_string_view<char> () const noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                  }]
+                }]
+              }]
+            }]
+          }]
+        },
+        { "kind": "CompoundStmt", "inner": [] }
+      ]
+    }]
+  }]
+}"#;
+        let ast_tp_cb = serde_json::json!({
+            "kind": "FunctionDecl",
+            "name": "lttng_ust_tracepoint_cb_seastar_io___io_queue_queued",
+            "loc": {
+                "spellingLoc": { "file": "/usr/include/lttng/tracepoint.h", "line": 200, "col": 10, "offset": 9000 },
+                "expansionLoc": { "file": "/repo/include/seastar/core/internal/io_trace_tp.h", "line": 42, "col": 1, "offset": 1385 }
+            },
+            "type": { "qualType": "void ()" },
+            "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+        });
+        let ast_tp_reg = serde_json::json!({
+            "kind": "FunctionDecl",
+            "name": "lttng_ust_tracepoint_register_seastar_io___io_queue_queued",
+            "loc": {
+                "spellingLoc": { "file": "/usr/include/lttng/tracepoint.h", "line": 220, "col": 10, "offset": 9500 },
+                "expansionLoc": { "file": "/repo/include/seastar/core/internal/io_trace_tp.h", "line": 42, "col": 1, "offset": 1385 }
+            },
+            "type": { "qualType": "void ()" },
+            "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+        });
+        let dump = format!(
+            "{ast_prom}\n{}\n{}\n",
+            serde_json::to_string_pretty(&ast_tp_cb).unwrap(),
+            serde_json::to_string_pretty(&ast_tp_reg).unwrap()
+        );
+        let out = extract(root, &dump, &[&t_lam, &t_conv, &t_tp_cb, &t_tp_reg]).unwrap();
+        assert!(out["clang:fmt_lam"].has_body);
+        assert!(out["clang:fmt_conv"].has_body);
+        assert!(out["clang:tp_cb"].has_body);
+        assert!(out["clang:tp_reg"].has_body);
+    }
+
+    #[test]
+    fn extracts_lambda_inside_cxx_ctor_initializer() {
+        let root = Path::new("/repo");
+        let t_lam = target_block(
+            "seastar::net::impl::impl::(lambda at src/net/dns.cc:450:9)::operator()()",
+            "clang:ctor_lam",
+            "src/net/dns.cc",
+            450,
+            9,
+            16426,
+        );
+        let ast = serde_json::json!({
+            "kind": "CXXConstructorDecl",
+            "name": "impl",
+            "loc": { "file": "/repo/src/net/dns.cc", "line": 445, "col": 1, "offset": 16200 },
+            "type": { "qualType": "void ()" },
+            "inner": [
+                {
+                    "kind": "CXXCtorInitializer",
+                    "anyInit": { "name": "_cb" },
+                    "inner": [{
+                        "kind": "LambdaExpr",
+                        "range": {
+                            "begin": { "line": 450, "col": 9, "offset": 16426 },
+                            "end": { "line": 450, "col": 30, "offset": 16447 }
+                        },
+                        "inner": [
+                            {
+                                "kind": "CXXRecordDecl",
+                                "inner": [{
+                                    "kind": "CXXMethodDecl",
+                                    "name": "operator()",
+                                    "loc": { "col": 11, "offset": 16428 },
+                                    "type": { "qualType": "void () const noexcept" },
+                                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                                }]
+                            },
+                            { "kind": "CompoundStmt", "inner": [] }
+                        ]
+                    }]
+                },
+                { "kind": "CompoundStmt", "inner": [] }
+            ]
+        });
+        let dump = format!("{}\n", serde_json::to_string_pretty(&ast).unwrap());
+        let out = extract(root, &dump, &[&t_lam]).unwrap();
+        assert!(out["clang:ctor_lam"].has_body);
+        assert!(out["clang:ctor_lam"].is_noexcept);
+    }
+
+    #[test]
+    fn cross_tu_def_index_links_unique_and_poisons_ambiguous_or_internal_linkage() {
+        let root = Path::new("/repo");
+        let t_unique = target_block(
+            "seastar::fair_queue::plug()",
+            "clang:fq_plug",
+            "include/seastar/core/fair_queue.hh",
+            253,
+            10,
+            9600,
+        );
+        let t_ambig = target_block(
+            "seastar::ambig_fn()",
+            "clang:ambig",
+            "include/seastar/core/a.hh",
+            10,
+            10,
+            100,
+        );
+        let t_static_other = target_block(
+            "seastar::helper()",
+            "clang:static_other",
+            "include/seastar/core/a.hh",
+            20,
+            10,
+            200,
+        );
+        let t_static_same = target_block(
+            "seastar::helper()",
+            "clang:static_same",
+            "src/core/b.cc",
+            5,
+            10,
+            50,
+        );
+
+        let hdr_ast = serde_json::json!({
+            "kind": "NamespaceDecl",
+            "name": "seastar",
+            "loc": { "file": "/repo/include/seastar/core/fair_queue.hh", "line": 1, "col": 1, "offset": 1 },
+            "inner": [
+                {
+                    "kind": "CXXMethodDecl",
+                    "name": "plug",
+                    "mangledName": "_ZN7seastar10fair_queue4plugEv",
+                    "loc": { "line": 253, "col": 10, "offset": 9600 },
+                    "type": { "qualType": "void () noexcept" }
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "ambig_fn",
+                    "loc": { "file": "/repo/include/seastar/core/a.hh", "line": 10, "col": 10, "offset": 100 },
+                    "type": { "qualType": "void () noexcept" }
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "helper",
+                    "loc": { "file": "/repo/include/seastar/core/a.hh", "line": 20, "col": 10, "offset": 200 },
+                    "type": { "qualType": "void () noexcept" }
+                }
+            ]
+        });
+        let hdr_dump = format!("{}\n", serde_json::to_string_pretty(&hdr_ast).unwrap());
+        let hdr_out =
+            extract_with_defs(root, &hdr_dump, &[&t_unique, &t_ambig, &t_static_other], None)
+                .unwrap();
+        assert!(!hdr_out.summaries["clang:fq_plug"].has_body);
+
+        // TU 1 defines `plug`, `ambig_fn` (copy 1), and static `helper` (same-file decl + def).
+        let tu1_ast = serde_json::json!({
+            "kind": "NamespaceDecl",
+            "name": "seastar",
+            "loc": { "file": "/repo/src/core/b.cc", "line": 1, "col": 1, "offset": 1 },
+            "inner": [
+                {
+                    "kind": "CXXMethodDecl",
+                    "name": "plug",
+                    "parentDeclContextId": "0xdeadbeef",
+                    "mangledName": "_ZN7seastar10fair_queue4plugEv",
+                    "loc": { "line": 88, "col": 18, "offset": 3000 },
+                    "type": { "qualType": "void () noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [{ "kind": "ReturnStmt", "inner": [] }] }]
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "ambig_fn",
+                    "loc": { "line": 95, "col": 6, "offset": 3200 },
+                    "type": { "qualType": "void () noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "helper",
+                    "storageClass": "static",
+                    "loc": { "line": 5, "col": 10, "offset": 50 },
+                    "type": { "qualType": "void () noexcept" }
+                },
+                {
+                    "kind": "FunctionDecl",
+                    "name": "helper",
+                    "storageClass": "static",
+                    "loc": { "line": 120, "col": 10, "offset": 4000 },
+                    "type": { "qualType": "void () noexcept" },
+                    "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+                }
+            ]
+        });
+        // TU 2 defines a second distinct `ambig_fn` -> must poison `ambig_fn`!
+        let tu2_ast = serde_json::json!({
+            "kind": "NamespaceDecl",
+            "name": "seastar",
+            "loc": { "file": "/repo/src/core/c.cc", "line": 1, "col": 1, "offset": 1 },
+            "inner": [{
+                "kind": "FunctionDecl",
+                "name": "ambig_fn",
+                "loc": { "line": 42, "col": 6, "offset": 900 },
+                "type": { "qualType": "void () noexcept" },
+                "inner": [{ "kind": "CompoundStmt", "inner": [] }]
+            }]
+        });
+        let tu1_out = extract_with_defs(
+            root,
+            &format!("{}\n", serde_json::to_string_pretty(&tu1_ast).unwrap()),
+            &[&t_static_same],
+            Some("src/core/b.cc"),
+        )
+        .unwrap();
+        let tu2_out = extract_with_defs(
+            root,
+            &format!("{}\n", serde_json::to_string_pretty(&tu2_ast).unwrap()),
+            &[],
+            Some("src/core/c.cc"),
+        )
+        .unwrap();
+
+        let mut merged = tu1_out.cross_tu_defs;
+        merged.merge(tu2_out.cross_tu_defs);
+
+        // Unique out-of-line method resolves via mangledName!
+        let resolved = merged
+            .resolve(
+                &t_unique,
+                &hdr_out.summaries["clang:fq_plug"],
+                hdr_out
+                    .target_mangled_names
+                    .get("clang:fq_plug")
+                    .map(String::as_str),
+            )
+            .expect("unique cross-TU definition should resolve");
+        assert_eq!(resolved.def_file, "src/core/b.cc");
+        assert_eq!(resolved.def_line, 88);
+        assert!(resolved.summary.has_body);
+
+        // Negative control: ambiguous >1 distinct definitions must be poisoned!
+        assert!(merged
+            .resolve(&t_ambig, &hdr_out.summaries["clang:ambig"], None)
+            .is_none());
+
+        // Negative control: internal-linkage static definition must NOT resolve across files!
+        assert!(merged
+            .resolve(&t_static_other, &hdr_out.summaries["clang:static_other"], None)
+            .is_none());
+
+        // Same-file static forward decl DOES resolve to its same-file definition!
+        let same_file = merged
+            .resolve(&t_static_same, &tu1_out.summaries["clang:static_same"], None)
+            .expect("same-file forward decl should resolve");
+        assert_eq!(same_file.def_file, "src/core/b.cc");
+        assert_eq!(same_file.def_line, 120);
     }
 }
