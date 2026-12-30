@@ -505,6 +505,12 @@ of effects. For a virtual call or template this covers only the selected
 definition. Other overrides and instantiations need separate evidence. It requires an unambiguous source location
 and a matching sidecar equation. Unknown expressions produce no evidence.
 
+A primary class template or a direct nested class can return a fixed
+scalar field in a const method. The verifier checks the field identity,
+receiver, declared type and load in the primary definition. A virtual
+override can supply this evidence only for its own body. Establishing
+which implementation a call dispatches to is a separate obligation.
+
 A class template can expose a concrete unsigned field from a nested
 record. For a read such as `state.count` or a comparison such as
 `state.begin == state.end`, the extractor binds `state` to its field
@@ -536,6 +542,14 @@ state. Only control, return and exception metadata may change. The
 `source-contract` count overlaps `member-equation` and applies to the
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
+
+For a pure const getter that subtracts two unsigned fields, the verifier
+can also check `requires self.used <= self.total` with
+`ensures result == self.total - self.used`. The result and subtraction
+must have the same LP64 word width. The equation holds modulo that
+width for all inputs. The ordering premise excludes underflow. The
+report and replay evidence retain the caller's precondition for every
+complete member contract with a nontrivial entry condition.
 
 Header and translation-unit probes record pure virtual methods separately
 in `evidence.pure_virtual_declarations` in each profile's `member_reports`

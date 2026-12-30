@@ -1752,6 +1752,38 @@ pub fn constructor_contract(
         })
 }
 
+// The arithmetic theorem covers all word values. Preserve the explicit
+// ordering premise for the non-wrapping interpretation of the result.
+fn ordered_difference(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
+    let Member::Getter(Read::Arithmetic {
+        left,
+        op,
+        right,
+        width,
+    }) = member
+    else {
+        return false;
+    };
+    let Some((result, suffix)) = t.bind.canonical_signature.split_once(" ()") else {
+        return false;
+    };
+    op == "-"
+        && left != right
+        && guard_name(left)
+        && guard_name(right)
+        && matches!(
+            (result, *width),
+            ("unsigned int", 32) | ("unsigned long" | "unsigned long long", 64)
+        )
+        && t.bind.qualifiers.is_const
+        && matches!(t.stub.params.as_slice(), [p] if p.name == "self" && p.is_ref && p.is_const)
+        && singleton(t.requires(), &format!("self.{right} <= self.{left}"))
+        && getter_frame(t, &eq.clause, suffix, 1)
+        && equation(member, &eq.clause).is_some_and(|actual| {
+            actual.code == eq.code && actual.result == eq.result && actual.fields == eq.fields
+        })
+}
+
 /// Check the entire sidecar against the selected Lifetime equation.
 /// Caller preconditions remain obligations at each call site.
 pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> bool {
@@ -1768,6 +1800,11 @@ pub fn pure_source_contract(t: &TargetBlock, member: &Member, eq: &Equation) -> 
     }
     if matches!(member, Member::Setter { .. }) || !t.antt_decls.is_empty() {
         return direct::complete(t, member, eq);
+    }
+    if matches!(member, Member::Getter(Read::Arithmetic { .. }))
+        && !singleton(t.requires(), "true")
+    {
+        return ordered_difference(t, member, eq);
     }
     if let Member::ConditionalSet {
         zero_field,
@@ -2984,4 +3021,81 @@ void p4(void* self);
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
         assert_eq!(receipt.dual_kernel.axioms_none_count, 43);
     }
+}
+
+#[test]
+fn ordered_difference_binds_operands_width_frame_and_return() {
+    let raw = r#"
+//@ target demo::window::remaining() const
+//@ bind {"canonical_signature":"unsigned long () const","id":"clang:remaining","owner":{"column":12,"file":"include/window.hh","line":7,"offset":88},"ownership":"definition","profiles":{},"qualifiers":{"const":true,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[],"toolchain":"tc"}
+//@ status ready
+//@ pure
+//@ requires self.used <= self.total
+//@ ensures result == self.total - self.used
+//@ throws false
+//@ modifies nothing
+unsigned long remaining(const window& self);
+"#;
+    let parse = |s: &str| {
+        contracts_sidecar::parse_sidecar_str(
+            "include/window.hh.contracts.hpp",
+            s,
+            Some("include/window.hh"),
+        )
+        .unwrap()
+        .target_blocks
+        .remove(0)
+    };
+    let t = parse(raw);
+    for (ty, width) in [
+        ("unsigned int", 32),
+        ("unsigned long", 64),
+        ("unsigned long long", 64),
+    ] {
+        let m = Member::Getter(Read::Arithmetic {
+            left: "total".into(),
+            op: "-".into(),
+            right: "used".into(),
+            width,
+        });
+        let mut eq = equation(&m, "result == self.total - self.used").unwrap();
+        let text = raw.replace("unsigned long", ty);
+        let target = parse(&text);
+        assert!(pure_source_contract(&target, &m, &eq));
+        for (from, to) in [
+            ("self.used <= self.total", "self.total <= self.used"),
+            ("self.used <= self.total", "self.used <= self.capacity"),
+            ("self.total - self.used", "self.used - self.total"),
+            ("modifies nothing", "modifies self"),
+            ("throws false", "throws true"),
+            ("//@ pure\n", ""),
+            (ty, "int"),
+            (
+                ty,
+                if width == 32 {
+                    "unsigned long"
+                } else {
+                    "unsigned int"
+                },
+            ),
+        ] {
+            assert!(
+                !pure_source_contract(&parse(&text.replace(from, to)), &m, &eq),
+                "{to}"
+            );
+        }
+        eq.fields.reverse();
+        assert!(!pure_source_contract(&target, &m, &eq));
+        eq.fields.reverse();
+        eq.result = "m".into();
+        assert!(!pure_source_contract(&target, &m, &eq));
+    }
+    let m = Member::Getter(Read::Arithmetic {
+        left: "total".into(),
+        op: "+".into(),
+        right: "used".into(),
+        width: 64,
+    });
+    let sum = equation(&m, "result == self.total + self.used").unwrap();
+    assert!(!pure_source_contract(&t, &m, &sum));
 }
