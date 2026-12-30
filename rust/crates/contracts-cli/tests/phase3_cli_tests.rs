@@ -494,6 +494,7 @@ int inc(int x);\n"
         source_roots: vec!["include".to_string()],
         exclude_prefixes: Vec::new(),
         paths: Vec::new(),
+        sidecar_root: None,
     };
     let parsed: Vec<_> = discover_and_parse_parallel(repo, &scan_opts)
         .unwrap()
@@ -839,6 +840,7 @@ int add(int x);\n"
     // 1. C++ sidecar pass dispatched through VerificationEngine + equivalence verification!
     let inc_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+        contracts_dir: None,
         cache_dir: tmp.path().join("cpp-cache"),
         bundle_out_dir: tmp.path().join("cpp-clean"),
         selected_sources: vec!["include/demo/add.hh".to_string()],

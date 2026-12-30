@@ -134,13 +134,22 @@ pub(crate) fn verify(
 /// project headers in the batch in `profile` using streaming Clang AST.
 pub(crate) fn verify_batch(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     sidecars: &[SidecarFile],
     profile: &str,
     entries: &mut Vec<Evidence>,
     builds: Option<&Path>,
 ) -> Result<Value, CppError> {
-    let batch = crate::probes::Batch::new(root, project, profile, builds)?;
+    if crate::project::is_c_profile(profile) {
+        return Ok(json!({
+            "status": "checked",
+            "executable_outcome": "unproved",
+            "whole_project_complete": false,
+            "evidence": Value::Null,
+        }));
+    }
+    let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)?;
     let known: BTreeSet<_> = entries
         .iter()
         .filter(|e| e.profile_id == profile)
@@ -302,7 +311,7 @@ pub(crate) fn verify_batch(
 
     for (t, sc, header_sha, excludes_call, decl_sha) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != header_sha
-            || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
+            || sha256_file(&strict_contained_path(contracts_root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("deleted declaration source or sidecar changed"));
         }
@@ -408,12 +417,13 @@ mod tests {
                 source_roots: vec!["include".into()],
                 exclude_prefixes: vec![],
                 paths: vec![],
+                sidecar_root: None,
             },
         )
         .unwrap();
         let mut entries = Vec::new();
         let report =
-            verify_batch(&root, &project, &sidecars, "c++23-dev", &mut entries, None).unwrap();
+            verify_batch(&root, &root, &project, &sidecars, "c++23-dev", &mut entries, None).unwrap();
         assert_eq!(report["status"], "checked");
         assert_eq!(report["executable_outcome"], "unproved");
         assert_eq!(report["whole_project_complete"], false);

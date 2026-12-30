@@ -139,7 +139,20 @@ pub const STRICT_BOILERPLATE_DENYLIST: &[&str] = &[
 /// Dependent (`5`), unevaluated (`6`), and uninstantiated (`9`) are NEVER treated as unconditional noexcept!
 const UNCONDITIONAL_NOEXCEPT_SPECS: &[i64] = &[1, 4, 7];
 
-const BUILTIN_CONTRACT_FUNCS: &[&str] = &["old", "owns", "borrowed", "sizeof", "alignof"];
+const BUILTIN_CONTRACT_FUNCS: &[&str] = &[
+    "old",
+    "owns",
+    "borrowed",
+    "sizeof",
+    "alignof",
+    "bounded_by_mask",
+    "acquire_load",
+    "release_store",
+    "emits_value",
+    "calls_at_most_once",
+    "calls_at_least_once",
+    "no_access_after",
+];
 
 const CALLABLE_PARAM_HINTS: &[&str] = &[
     "function",

@@ -322,6 +322,7 @@ fn cold_warm_cross_header_intra_header_and_transitive_invalidation() {
     // 1. Cold run: 0 hits, 7 misses
     let cold_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: cache_dir.clone(),
         bundle_out_dir: cold_bundle_dir.clone(),
         selected_sources: sources.clone(),
@@ -753,6 +754,7 @@ fn replay_bundle_rejects_all_tampering_stage_conflation_and_equivalence_mismatch
     );
     let cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache"),
         bundle_out_dir: tmp.path().join("bundle-clean"),
         selected_sources: vec![
@@ -940,6 +942,7 @@ fn review_cycle1_findings_1_2_3_4_9_11_12_regressions() {
     );
     let base_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache"),
         bundle_out_dir: tmp.path().join("bundle-valid"),
         selected_sources: vec![
@@ -1378,6 +1381,7 @@ fn scoped_results_reuse_only_the_checked_binding_and_preserve_full_gaps() {
     let profile = "c++23-dev".to_string();
     let mut cfg = IncrementalPassConfig {
         repo_root: repo,
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache"),
         bundle_out_dir: tmp.path().join("cold"),
         selected_sources: vec!["include/demo/base.hh".into()],
@@ -1851,6 +1855,7 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
     let make_cfg =
         |cache_dir: std::path::PathBuf, bundle_out_dir: std::path::PathBuf| IncrementalPassConfig {
             repo_root: repo.to_path_buf(),
+            contracts_dir: None,
             selected_sources: selected.clone(),
             include_dirs: include_dirs.clone(),
             profiles: runner_profiles.clone(),
@@ -2275,6 +2280,7 @@ int unreg_extern();\n"
 
     let cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: cache_dir.clone(),
         bundle_out_dir: cold_dir.clone(),
         selected_sources: selected.clone(),
@@ -2328,6 +2334,7 @@ int unreg_extern();\n"
     // Phase 1 strict replay against live source succeeds for both cold and warm bundles.
     let replay_opts = ReplayOptions {
         verify_against_source: Some(repo.clone()),
+        contracts_dir: None,
         strict: true,
         expected_toolkit_digest: None,
         include_dirs: include_dirs.clone(),

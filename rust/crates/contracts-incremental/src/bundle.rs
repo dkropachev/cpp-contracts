@@ -501,6 +501,9 @@ pub struct ReplayOptions {
     /// Optional live repository directory to verify all pinned sources, sidecars,
     /// transitive `#include` headers, boundary registry, and project manifest against.
     pub verify_against_source: Option<PathBuf>,
+    /// Optional external `--contracts-dir` overlay holding sidecars, boundary registry,
+    /// and `contracts.toml` while `verify_against_source` holds the unmodified upstream source.
+    pub contracts_dir: Option<PathBuf>,
     /// Strict mode: also requires non-empty `targets`, valid `bundle_sha256`,
     /// pinned boundary registry validation, and rejects `source_dirty == true`.
     pub strict: bool,
@@ -1655,6 +1658,22 @@ pub fn replay_bundle_with_manifest(
             )));
         }
 
+        let overlay_root = opts.contracts_dir.as_deref().unwrap_or(source_root.as_path());
+        if overlay_root != source_root.as_path() {
+            reject_symlink_ancestors(overlay_root, None)?;
+            let ov_meta =
+                fs::symlink_metadata(overlay_root).map_err(|source| IncrementalError::Io {
+                    path: overlay_root.to_path_buf(),
+                    source,
+                })?;
+            if ov_meta.file_type().is_symlink() || !ov_meta.file_type().is_dir() {
+                return Err(IncrementalError::Integrity(format!(
+                    "contracts overlay root `{}` must be a regular non-symlink directory",
+                    overlay_root.display()
+                )));
+            }
+        }
+
         for (relpath, rec) in &manifest.files {
             if matches!(
                 rec.role,
@@ -1662,7 +1681,13 @@ pub fn replay_bundle_with_manifest(
             ) {
                 continue;
             }
-            let live_path = strict_contained_path(source_root, relpath)?;
+            let base_dir = match rec.role {
+                BundledFileRole::Sidecar
+                | BundledFileRole::BoundaryRegistry
+                | BundledFileRole::ProjectManifest => overlay_root,
+                _ => source_root.as_path(),
+            };
+            let live_path = strict_contained_path(base_dir, relpath)?;
             let live_bytes = read_regular_bytes(&live_path)?;
             let live_sha = sha256_bytes(&live_bytes);
             if live_sha != rec.sha256 {
@@ -2635,6 +2660,7 @@ pub fn validate_compositional_bundle(
 ) -> Result<DependencyImportReceipt, IncrementalError> {
     let replay_opts = ReplayOptions {
         verify_against_source: opts.verify_against_source.clone(),
+        contracts_dir: None,
         strict: opts.strict,
         expected_toolkit_digest: None,
         include_dirs: Vec::new(),

@@ -34,6 +34,7 @@ pub(crate) struct Scoped {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     declared_profiles: &[String],
     sidecars: &[SidecarFile],
@@ -41,18 +42,22 @@ pub(crate) fn context(
     runner: &AnTTRunner,
     boundary: &Path,
     lock: &str,
+    compile_commands: Option<&Path>,
 ) -> Result<Value, CppError> {
     let exe = std::env::current_exe().map_err(|e| CppError::FullVerify(e.to_string()))?;
     let tools = runner.toolchain();
     let mut inputs = BTreeMap::new();
     for sc in sidecars {
-        for rel in [&sc.relpath, &sc.source_relpath] {
-            let live = sha256_file(&strict_contained_path(root, rel)?)?;
-            if rel == &sc.relpath && live != sc.sha256 {
-                return Err(CppError::FullVerify(format!("changed sidecar {rel}")));
-            }
-            inputs.insert(rel, live);
+        let live_sc = sha256_file(&strict_contained_path(contracts_root, &sc.relpath)?)?;
+        if live_sc != sc.sha256 {
+            return Err(CppError::FullVerify(format!(
+                "changed sidecar {}",
+                sc.relpath
+            )));
         }
+        inputs.insert(&sc.relpath, live_sc);
+        let live_src = sha256_file(&strict_contained_path(root, &sc.source_relpath)?)?;
+        inputs.insert(&sc.source_relpath, live_src);
     }
     let mut generated_repo_inputs = BTreeMap::new();
     for spec in &project.generated_sources {
@@ -67,20 +72,33 @@ pub(crate) fn context(
     }
     let flags = declared_profiles
         .iter()
-        .map(|p| project.profile_flags(root, p))
+        .map(|p| project.profile_flags(contracts_root, p))
         .collect::<Result<Vec<_>, _>>()?;
-    let project_manifest_sha = root
+    let project_manifest_sha = if contracts_root
         .join(crate::CPP_PROJECT_MANIFEST_RELPATH)
         .exists()
-        .then(|| strict_contained_path(root, crate::CPP_PROJECT_MANIFEST_RELPATH).and_then(|p| sha256_file(&p)))
-        .transpose()?;
+    {
+        Some(sha256_file(&strict_contained_path(
+            contracts_root,
+            crate::CPP_PROJECT_MANIFEST_RELPATH,
+        )?)?)
+    } else if contracts_root.join("cpp-project.toml").exists() {
+        Some(sha256_file(&strict_contained_path(
+            contracts_root,
+            "cpp-project.toml",
+        )?)?)
+    } else {
+        None
+    };
+    let cdb_sha = compile_commands.map(sha256_file).transpose()?;
     Ok(json!({
         "adapter": "cpp-scoped-v1",
         "verifier": sha256_file(&exe)?,
-        "config": sha256_file(&strict_contained_path(root, "contracts.toml")?)?,
+        "config": sha256_file(&strict_contained_path(contracts_root, "contracts.toml")?)?,
         "project_manifest": project_manifest_sha,
         "boundaries": sha256_file(boundary)?,
         "lock": lock,
+        "compile_commands": cdb_sha,
         "files": inputs,
         "generated_repo_inputs": generated_repo_inputs,
         "profiles": profiles,
@@ -91,20 +109,24 @@ pub(crate) fn context(
 }
 
 impl Scoped {
+    #[allow(clippy::too_many_arguments)]
     pub fn replay(
         &self,
         root: &Path,
+        contracts_root: &Path,
         project: &CppProjectConfig,
         declared_profiles: &[String],
         builds: Option<&Path>,
+        compile_commands: Option<&Path>,
     ) -> Result<(), IncrementalError> {
         let missing = || IncrementalError::Integrity("missing scoped profile".into());
         for profile in declared_profiles {
-            let batch = crate::probes::Batch::new(root, project, profile, builds)
+            let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)
                 .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::callbacks::replay(root, project, profile, self.callback_reports.get(profile))?;
             crate::probes::replay(
                 root,
+                contracts_root,
                 project,
                 &batch,
                 self.gate_method_reports.get(profile),
@@ -128,6 +150,7 @@ impl Scoped {
                 project,
                 &batch,
                 self.exit_reports.get(profile).ok_or_else(missing)?,
+                compile_commands,
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::generated::replay(
@@ -142,14 +165,19 @@ impl Scoped {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn extract(
         root: &Path,
+        contracts_root: &Path,
         project: &CppProjectConfig,
         declared_profiles: &[String],
         sidecars: &[SidecarFile],
         registry: &contracts_boundaries::BoundaryRegistry,
         runner: &AnTTRunner,
         builds: Option<&Path>,
+        compile_commands: Option<&Path>,
+        source_roots: &[String],
+        exclude_prefixes: &[String],
     ) -> Result<Self, CppError> {
         let mut deleted_overload_checks = BTreeMap::new();
         let mut gate_method_reports = BTreeMap::new();
@@ -173,11 +201,19 @@ impl Scoped {
         for profile in declared_profiles {
             deleted_declaration_reports.insert(
                 profile.clone(),
-                crate::deleted::verify_batch(root, project, sidecars, profile, &mut entries, builds)?,
+                crate::deleted::verify_batch(
+                    root,
+                    contracts_root,
+                    project,
+                    sidecars,
+                    profile,
+                    &mut entries,
+                    builds,
+                )?,
             );
         }
         let mut decision_reports = BTreeMap::new();
-        if root
+        if contracts_root
             .join("contracts/decisions.json")
             .try_exists()
             .map_err(|e| CppError::FullVerify(e.to_string()))?
@@ -188,7 +224,7 @@ impl Scoped {
             }
         }
         let mut callback_reports = BTreeMap::new();
-        if root
+        if contracts_root
             .join("contracts/callbacks.json")
             .try_exists()
             .map_err(|e| CppError::FullVerify(e.to_string()))?
@@ -204,14 +240,30 @@ impl Scoped {
         for profile in declared_profiles {
             member_reports.insert(
                 profile.clone(),
-                crate::members::verify(root, project, sidecars, profile, &mut entries, builds)?,
+                crate::members::verify(
+                    root,
+                    contracts_root,
+                    project,
+                    sidecars,
+                    profile,
+                    &mut entries,
+                    builds,
+                )?,
             );
         }
         let mut source_tu_reports = BTreeMap::new();
         for profile in declared_profiles {
             source_tu_reports.insert(
                 profile.clone(),
-                crate::sources::verify(root, project, sidecars, profile, &mut entries, builds)?,
+                crate::sources::verify(
+                    root,
+                    contracts_root,
+                    project,
+                    sidecars,
+                    profile,
+                    &mut entries,
+                    builds,
+                )?,
             );
         }
         let mut exit_reports = BTreeMap::new();
@@ -223,6 +275,7 @@ impl Scoped {
                 profile.clone(),
                 crate::exits::verify(
                     root,
+                    contracts_root,
                     project,
                     sidecars,
                     registry,
@@ -232,6 +285,9 @@ impl Scoped {
                     &mut declaration_witnesses,
                     &mut m2_witnesses,
                     builds,
+                    compile_commands,
+                    source_roots,
+                    exclude_prefixes,
                 )?,
             );
             if let Some(gen_report) = crate::generated::verify_profile(

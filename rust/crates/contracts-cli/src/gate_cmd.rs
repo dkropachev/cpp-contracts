@@ -15,18 +15,19 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{CiArgs, Cli, GateArgs, OutputFormat};
-use crate::resolve_root;
+use crate::{resolve_contracts_root, resolve_root};
 
 fn try_load_optional_config(
     cli: &Cli,
     root: &Path,
 ) -> Result<Option<ContractsConfig>, String> {
+    let contracts_root = resolve_contracts_root(cli, root);
     if let Some(ref explicit) = cli.config {
         let cfg = load_config(explicit)
             .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
         return Ok(Some(cfg));
     }
-    match discover_config(root) {
+    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
         Ok(path) => {
             let cfg = load_config(&path)
                 .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
@@ -60,6 +61,7 @@ pub fn run_ci<W1: Write, W2: Write>(
     };
 
     let mut req = PrCiRequest::for_repo(root);
+    req.contracts_dir = cli.contracts_dir.clone();
     req.base_ref = args.base.clone();
     req.head_ref = args.head.clone();
     req.strict_hygiene = args.strict_hygiene;
@@ -171,7 +173,9 @@ pub fn run_gate<W1: Write, W2: Write>(
         }
     };
 
+    let contracts_root = resolve_contracts_root(cli, &root);
     let mut req = CoverageGateRequest::for_repo(root.clone());
+    req.contracts_dir = cli.contracts_dir.clone();
     let _ = args.all_profiles;
     req.require_all_profiles = true;
     req.clean_reference_bundle = args.clean_reference.clone();
@@ -180,8 +184,10 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.validate_boundary_paths = !args.no_path_check;
 
     // Load optional `[[verified_dependencies]]` from `contracts/cpp-project.toml` fail-closed.
-    if root.join(contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH).exists() {
-        match contracts_cpp::CppProjectConfig::load(&root) {
+    if contracts_root.join(contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH).exists()
+        || contracts_root.join("cpp-project.toml").exists()
+    {
+        match contracts_cpp::CppProjectConfig::load(&contracts_root) {
             Ok(proj) => {
                 req.verified_dependencies = proj.verified_dependencies;
             }
@@ -202,7 +208,7 @@ pub fn run_gate<W1: Write, W2: Write>(
         req.declared_profiles = c.profiles.clone();
         req.source_roots = c.project.source_roots.clone();
         req.exclude_prefixes = c.project.exclude_prefixes.clone();
-        req.boundary_registry_path = Some(root.join(&c.boundaries.registry));
+        req.boundary_registry_path = Some(contracts_root.join(&c.boundaries.registry));
         req.require_canonical_boundaries = c.boundaries.require_canonical;
         if let Some(ref b) = c.budgets {
             match BudgetThresholds::from_config(b) {

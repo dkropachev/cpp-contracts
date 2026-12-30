@@ -6,8 +6,8 @@
 //! `extern "C"` declarations produce clean unprefixed names with ABI-compatible signatures.
 
 use contracts_frontend_cpp::{
-    compute_unobserved_source_files, is_c_dialect, is_cpp_only_flag, load_compile_commands,
-    LibClang, ProfileSpec, ScopeFilter,
+    compute_unobserved_source_files, is_c_dialect, is_cpp_only_flag, is_gcc_only_kernel_flag,
+    load_compile_commands, LibClang, ProfileSpec, ScopeFilter,
 };
 use contracts_schema::abi_signatures_compatible;
 use std::collections::BTreeSet;
@@ -314,4 +314,248 @@ int call_codec(const uint8_t* in, size_t n, uint8_t* out, size_t cap) {
         c_ver.canonical_signature,
         cpp_extern_ver.canonical_signature
     );
+}
+
+#[test]
+fn kernel_kbuild_compile_commands_strips_gcc_only_flags_and_preserves_kernel_flags() {
+    for gcc_flag in [
+        "-fconserve-stack",
+        "-mrecord-mcount",
+        "-mno-fp-ret-in-387",
+        "-mindirect-branch=thunk-extern",
+        "-mindirect-branch-register",
+        "-mfunction-return=thunk-extern",
+        "-ftrivial-auto-var-init=zero",
+        "-falign-jumps=1",
+        "-falign-loops=1",
+        "-fno-allow-store-data-races",
+        "-Wp,-MMD,sub/.file.o.d",
+        "-Wa,--noexecstack",
+    ] {
+        assert!(
+            is_gcc_only_kernel_flag(gcc_flag),
+            "expected GCC-only kernel flag `{gcc_flag}` to be stripped"
+        );
+    }
+    for keep_flag in [
+        "-std=gnu11",
+        "-nostdinc",
+        "-D__KERNEL__",
+        "-isystem",
+        "-include",
+        "-Iinclude",
+        "-O2",
+    ] {
+        assert!(
+            !is_gcc_only_kernel_flag(keep_flag),
+            "must preserve kernel flag `{keep_flag}`"
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("include")).unwrap();
+    fs::write(root.join("include/kconfig.h"), "#define CONFIG_DEMO 1\n").unwrap();
+    fs::write(root.join("src/kern.c"), "int kfn(void) { return 0; }\n").unwrap();
+
+    let db_json = serde_json::json!([
+        {
+            "directory": root.to_string_lossy(),
+            "file": root.join("src/kern.c").to_string_lossy(),
+            "arguments": [
+                "gcc",
+                "-std=gnu11",
+                "-nostdinc",
+                "-D__KERNEL__",
+                "-isystem",
+                "/usr/lib/gcc/include",
+                "-include",
+                "include/kconfig.h",
+                "-Iinclude",
+                "-fconserve-stack",
+                "-mrecord-mcount",
+                "-mno-fp-ret-in-387",
+                "-mindirect-branch=thunk-extern",
+                "-mfunction-return=thunk-extern",
+                "-ftrivial-auto-var-init=zero",
+                "--param",
+                "allow-store-data-races=0",
+                "-Wp,-MMD,src/.kern.o.d",
+                "-c",
+                "src/kern.c",
+                "-o",
+                "src/kern.o"
+            ]
+        }
+    ]);
+    let db_path = root.join("compile_commands.json");
+    fs::write(&db_path, serde_json::to_string_pretty(&db_json).unwrap()).unwrap();
+
+    let scope = ScopeFilter::new(root, vec!["src".into()], vec![]).unwrap();
+    let db = load_compile_commands(&db_path, &scope).unwrap();
+    assert_eq!(db.entries.len(), 1);
+    let e = &db.entries[0];
+    assert!(e.is_c_source);
+    assert_eq!(e.source_std.as_deref(), Some("gnu11"));
+
+    let args = e.arguments_for_profile(&ProfileSpec::new("gnu11-dev", "gnu11", "dev", vec![]), None);
+    assert!(args.contains(&"-nostdinc".to_string()), "args={args:?}");
+    assert!(args.contains(&"-D__KERNEL__".to_string()), "args={args:?}");
+    assert!(args.contains(&"-std=gnu11".to_string()), "args={args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["-isystem", "/usr/lib/gcc/include"]),
+        "args={args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["-include", "include/kconfig.h"]),
+        "args={args:?}"
+    );
+    for stripped in [
+        "-fconserve-stack",
+        "-mrecord-mcount",
+        "-mno-fp-ret-in-387",
+        "-mindirect-branch=thunk-extern",
+        "-mfunction-return=thunk-extern",
+        "-ftrivial-auto-var-init=zero",
+        "--param",
+        "allow-store-data-races=0",
+        "-Wp,-MMD,src/.kern.o.d",
+    ] {
+        assert!(
+            !args.contains(&stripped.to_string()),
+            "GCC-only flag `{stripped}` leaked into args={args:?}"
+        );
+    }
+}
+
+#[test]
+fn gnu_c_idioms_extract_barriers_statement_exprs_container_of_and_read_write_once() {
+    let clang = match std::process::Command::new("clang").arg("--version").output() {
+        Ok(o) if o.status.success() => "clang",
+        _ => {
+            if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
+                panic!("clang required for GNU-C AST idiom extraction test");
+            }
+            return;
+        }
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let c_src = r#"#include <stddef.h>
+#include <stdint.h>
+
+#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v) do { *(volatile typeof(x) *)&(x) = (v); } while (0)
+#define barrier() __asm__ __volatile__("" : : : "memory")
+#define smp_load_acquire(p) ({ typeof(*(p)) ___p1 = READ_ONCE(*(p)); barrier(); ___p1; })
+#define smp_store_release(p, v) do { barrier(); WRITE_ONCE(*(p), (v)); } while (0)
+#define container_of(ptr, type, member) ({ \
+    const typeof(((type *)0)->member) *__mptr = (ptr); \
+    (type *)((char *)__mptr - __builtin_offsetof(type, member)); \
+})
+
+struct node { int id; };
+struct item { uint32_t head; uint32_t tail; uint32_t mask; struct node link; };
+
+uint32_t gnu_load_masked(const struct item *it, struct node *n) {
+    struct item *owner = container_of(n, struct item, link);
+    if (__builtin_expect(!owner, 0)) {
+        return 0;
+    }
+    uint32_t h = smp_load_acquire(&it->head);
+    return h & owner->mask;
+}
+
+void gnu_store_tail(struct item *it, uint32_t v) {
+    smp_store_release(&it->tail, v);
+}
+"#;
+    let c_path = src_dir.join("gnu_idioms.c");
+    fs::write(&c_path, c_src).unwrap();
+
+    let find_owner = |pat: &str| {
+        let off = c_src.find(pat).unwrap();
+        let line = c_src[..off].bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_start = c_src[..off].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col = off - line_start + 1;
+        (line, col, off)
+    };
+    let (l1, c1, o1) = find_owner("gnu_load_masked(");
+    let (l2, c2, o2) = find_owner("gnu_store_tail(");
+    let sidecar_text = format!(
+        r#"#pragma once
+namespace cpp_contract_sidecars {{
+//@ target gnu_load_masked
+//@ bind {{"id":"clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","canonical_signature":"uint32_t (const struct item *, struct node *)","owner":{{"file":"src/gnu_idioms.c","line":{l1},"column":{c1},"offset":{o1}}},"profiles":{{"gnu11-dev":{{}}}}}}
+//@ status ready
+//@ requires it != nullptr && n != nullptr
+//@ ensures bounded_by_mask(mask) && acquire_load(head)
+//@ throws false
+//@ modifies nothing
+uint32_t gnu_load_masked(const struct item *it, struct node *n);
+
+//@ target gnu_store_tail
+//@ bind {{"id":"clang:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","canonical_signature":"void (struct item *, uint32_t)","owner":{{"file":"src/gnu_idioms.c","line":{l2},"column":{c2},"offset":{o2}}},"profiles":{{"gnu11-dev":{{}}}}}}
+//@ status ready
+//@ requires it != nullptr
+//@ ensures release_store(tail)
+//@ throws false
+//@ modifies it->tail
+void gnu_store_tail(struct item *it, uint32_t v);
+}}
+"#
+    );
+    let sc = contracts_sidecar::parse_sidecar_str(
+        "src/gnu_idioms.c.contracts.hpp",
+        &sidecar_text,
+        Some("src/gnu_idioms.c"),
+    )
+    .unwrap();
+    let targets: Vec<_> = sc.target_blocks.iter().collect();
+
+    let out = std::process::Command::new(clang)
+        .args([
+            "-x",
+            "c",
+            "-std=gnu11",
+            "-fsyntax-only",
+            "-Xclang",
+            "-ast-dump=json",
+            "-Xclang",
+            "-ast-dump-filter=gnu_",
+        ])
+        .arg(&c_path)
+        .output()
+        .expect("clang ast dump");
+    assert!(
+        out.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let extracted = contracts_frontend_cpp::exits::extract_from_reader_with_defs(
+        &root,
+        std::io::Cursor::new(out.stdout),
+        &targets,
+        Some("src/gnu_idioms.c"),
+    )
+    .unwrap();
+
+    let s1 = &extracted.summaries["clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
+    assert!(s1.functional.gnu_stmt_expr_count >= 2);
+    assert!(s1.functional.uses_builtin_expect);
+    assert!(s1.functional.uses_typeof);
+    assert!(s1.functional.has_container_of);
+    assert!(s1.functional.volatile_reads.contains("head"));
+    assert!(s1.functional.acquire_barriers.contains("head"));
+    assert!(s1.functional.bitmask_idents.contains("mask"));
+    assert!(!s1.has_control_flow_asm, "compiler barrier() must not be classified as control-flow asm");
+
+    let s2 = &extracted.summaries["clang:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"];
+    assert!(s2.functional.volatile_writes.contains("tail"));
+    assert!(s2.functional.release_barriers.contains("tail"));
+    assert!(!s2.has_control_flow_asm);
 }

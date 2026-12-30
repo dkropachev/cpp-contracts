@@ -39,9 +39,10 @@ pub mod suite;
 pub mod verify;
 
 pub use coverage::{
-    audit_cpp_coverage_policy, check_cpp_coverage_against_baseline, combine_cpp_profile_matrix,
-    cpp_known_unlisted_header_set, cpp_scope_filter, CppCoveragePolicyReport,
-    UnlistedHeaderSidecarStatus,
+    audit_cpp_coverage_policy, audit_cpp_coverage_policy_with_overlay,
+    check_cpp_coverage_against_baseline, combine_cpp_profile_matrix,
+    cpp_known_unlisted_header_set, cpp_scope_filter, cpp_scope_filter_with_overlay,
+    CppCoveragePolicyReport, UnlistedHeaderSidecarStatus,
 };
 pub use dependencies::{ComposedDependencySet, ComposedExternResolution};
 pub use contracts_schema::VerifiedDependencySpec;

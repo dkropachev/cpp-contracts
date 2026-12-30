@@ -569,16 +569,31 @@ pub struct ReviewedChecksConfig {
     pub deleted_overload: Option<DeletedOverloadCheckConfig>,
 }
 
+/// Return `true` when a profile name targets a pure C standard (e.g. `gnu11-dev`,
+/// `c11-release`, `c-gnu11-dev`).
+pub fn is_c_profile(profile: &str) -> bool {
+    let std_part = profile
+        .rsplit_once('-')
+        .map(|(s, _)| s)
+        .unwrap_or(profile);
+    let clean = std_part.strip_prefix("c-").unwrap_or(std_part);
+    contracts_frontend_cpp::is_c_dialect(clean)
+}
+
 impl CppProjectConfig {
-    /// Load `<repo_root>/contracts/cpp-project.toml` if present, or return generic
-    /// defaults for minimal C++ repositories that only ship `contracts.toml`.
-    pub fn load(repo_root: &Path) -> Result<Self, CppError> {
-        reject_symlink_ancestors(repo_root, None)?;
-        let manifest_path = repo_root.join(CPP_PROJECT_MANIFEST_RELPATH);
-        if !manifest_path.exists() {
+    /// Load `<contracts_root>/contracts/cpp-project.toml` (or `<contracts_root>/cpp-project.toml`
+    /// for external `--contracts-dir` overlays) if present, or return generic
+    /// defaults for minimal C/C++ repositories that only ship `contracts.toml`.
+    pub fn load(contracts_root: &Path) -> Result<Self, CppError> {
+        reject_symlink_ancestors(contracts_root, None)?;
+        let relpath = if contracts_root.join(CPP_PROJECT_MANIFEST_RELPATH).exists() {
+            CPP_PROJECT_MANIFEST_RELPATH
+        } else if contracts_root.join("cpp-project.toml").exists() {
+            "cpp-project.toml"
+        } else {
             return Ok(Self::default());
-        }
-        let checked = strict_contained_path(repo_root, CPP_PROJECT_MANIFEST_RELPATH)?;
+        };
+        let checked = strict_contained_path(contracts_root, relpath)?;
         let raw = read_regular_to_string(&checked)?;
         let parsed: Self = toml::from_str(&raw)?;
         if parsed.schema_version != CPP_PROJECT_SCHEMA_VERSION {
@@ -592,8 +607,8 @@ impl CppProjectConfig {
             dep.validate()?;
             if !seen_deps.insert(dep.name.as_str()) {
                 return Err(CppError::Project(format!(
-                    "duplicate [[verified_dependencies]] entry `{}` in {}",
-                    dep.name, CPP_PROJECT_MANIFEST_RELPATH
+                    "duplicate [[verified_dependencies]] entry `{}` in {relpath}",
+                    dep.name
                 )));
             }
         }
@@ -636,7 +651,7 @@ impl CppProjectConfig {
     /// Compute isolated header-probe compiler flags for `profile` from
     /// `[profile_flags]` in `contracts/cpp-project.toml` (or generic `-std=...`
     /// fallback when no flag files are configured).
-    pub fn profile_flags(&self, repo_root: &Path, profile: &str) -> Result<Vec<String>, CppError> {
+    pub fn profile_flags(&self, contracts_root: &Path, profile: &str) -> Result<Vec<String>, CppError> {
         if !self.coverage.declared_profiles.is_empty()
             && !self.coverage.declared_profiles.iter().any(|p| p == profile)
         {
@@ -644,13 +659,14 @@ impl CppProjectConfig {
                 "unknown declared profile `{profile}`"
             )));
         }
-        let (std_part, mode) = profile
-            .split_once('-')
+        let (raw_std_part, mode) = profile
+            .rsplit_once('-')
             .ok_or_else(|| CppError::Project(format!("invalid profile `{profile}`")))?;
+        let std_part = raw_std_part.strip_prefix("c-").unwrap_or(raw_std_part);
 
         let mut args = Vec::new();
         if let Some(common_file) = &self.profile_flags.common_file {
-            let p = strict_contained_path(repo_root, common_file)?;
+            let p = strict_contained_path(contracts_root, common_file)?;
             let raw = read_regular_to_string(&p)?;
             args.extend(
                 raw.lines()
@@ -662,7 +678,7 @@ impl CppProjectConfig {
         args.extend(self.profile_flags.common.iter().cloned());
 
         if let Some(mode_file) = self.profile_flags.mode_files.get(mode) {
-            let p = strict_contained_path(repo_root, mode_file)?;
+            let p = strict_contained_path(contracts_root, mode_file)?;
             let raw = read_regular_to_string(&p)?;
             args.extend(
                 raw.lines()

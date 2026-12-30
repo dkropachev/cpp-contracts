@@ -833,6 +833,7 @@ fn live_repo_core_suite_alignment_and_coverage_policy() {
             source_roots: cfg.project.source_roots.clone(),
             exclude_prefixes: cfg.project.exclude_prefixes.clone(),
             paths: Vec::new(),
+            sidecar_root: None,
         },
     )
     .unwrap();

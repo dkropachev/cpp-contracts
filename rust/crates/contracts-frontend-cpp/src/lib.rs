@@ -26,10 +26,10 @@ pub mod probe;
 pub mod session;
 
 pub use compile_commands::{
-    compute_unobserved_source_files, is_c_dialect, is_cpp_only_flag, load_compile_commands,
-    prefix_matches_component_boundary, split_shell_command, CompileCommandEntry, CompileDatabase,
-    ProfileSpec, RawCompileCommand, ScopeFilter, CPP_HEADER_EXTENSIONS, CPP_SOURCE_EXTENSIONS,
-    C_SOURCE_EXTENSIONS, DEFAULT_EXCLUDED_COMPONENTS,
+    compute_unobserved_source_files, is_c_dialect, is_cpp_only_flag, is_gcc_only_kernel_flag,
+    load_compile_commands, prefix_matches_component_boundary, split_shell_command,
+    CompileCommandEntry, CompileDatabase, ProfileSpec, RawCompileCommand, ScopeFilter,
+    CPP_HEADER_EXTENSIONS, CPP_SOURCE_EXTENSIONS, C_SOURCE_EXTENSIONS, DEFAULT_EXCLUDED_COMPONENTS,
 };
 pub use coverage_policy::{
     build_coverage_snapshot, check_coverage_against_baseline, check_unlisted_headers,

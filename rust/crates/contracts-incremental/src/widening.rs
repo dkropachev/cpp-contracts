@@ -365,6 +365,18 @@ pub fn parse_and_pin_selected_sources(
     selected_sources: &[String],
     include_dirs: &[String],
 ) -> Result<BTreeMap<String, ParsedSourceUnit>, IncrementalError> {
+    parse_and_pin_selected_sources_with_overlay(repo_root, None, selected_sources, include_dirs)
+}
+
+/// Like [`parse_and_pin_selected_sources`], reading `*.contracts.hpp` sidecars from
+/// an optional external `--contracts-dir` overlay while reading upstream source files
+/// and transitive `#include` headers strictly from read-only `repo_root`.
+pub fn parse_and_pin_selected_sources_with_overlay(
+    repo_root: &Path,
+    contracts_dir: Option<&Path>,
+    selected_sources: &[String],
+    include_dirs: &[String],
+) -> Result<BTreeMap<String, ParsedSourceUnit>, IncrementalError> {
     reject_symlink_ancestors(repo_root, None)?;
     let root_meta = fs::symlink_metadata(repo_root).map_err(|source| IncrementalError::Io {
         path: repo_root.to_path_buf(),
@@ -375,6 +387,21 @@ pub fn parse_and_pin_selected_sources(
             "repository root `{}` must be a regular non-symlink directory",
             repo_root.display()
         )));
+    }
+    let sidecar_root = contracts_dir.unwrap_or(repo_root);
+    if sidecar_root != repo_root {
+        reject_symlink_ancestors(sidecar_root, None)?;
+        let sc_meta =
+            fs::symlink_metadata(sidecar_root).map_err(|source| IncrementalError::Io {
+                path: sidecar_root.to_path_buf(),
+                source,
+            })?;
+        if sc_meta.file_type().is_symlink() || !sc_meta.file_type().is_dir() {
+            return Err(IncrementalError::Integrity(format!(
+                "contracts overlay directory `{}` must be a regular non-symlink directory",
+                sidecar_root.display()
+            )));
+        }
     }
     if selected_sources.is_empty() {
         return Err(IncrementalError::Validation(
@@ -423,7 +450,7 @@ pub fn parse_and_pin_selected_sources(
         let src_text = String::from_utf8_lossy(&src_bytes).into_owned();
 
         let sidecar_rel = format!("{rel}.contracts.hpp");
-        let sc_path = strict_contained_path(repo_root, &sidecar_rel)?;
+        let sc_path = strict_contained_path(sidecar_root, &sidecar_rel)?;
         let sc_text = read_regular_to_string(&sc_path)?;
         let sc_bytes_len = sc_text.len() as u64;
         let sc_sha = sha256_bytes(sc_text.as_bytes());

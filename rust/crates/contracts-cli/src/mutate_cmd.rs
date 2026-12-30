@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{Cli, MutateArgs, OutputFormat};
-use crate::container::{build_container_argv, plan_container_execution, ContainerPlan};
+use crate::container::{build_container_argv_with_overlay, plan_container_execution, ContainerPlan};
 use crate::resolve_root;
 use crate::verify_cmd::{
     build_host_probe_env, execute_container_plan, map_path_to_container, normalize_lexical_path,
@@ -125,11 +125,12 @@ pub fn run<W1: Write, W2: Write>(
             reason,
             ..
         } => match build_delegated_mutate_args(cli, args, &root) {
-            Ok(mapped_args) => match build_container_argv(
+            Ok(mapped_args) => match build_container_argv_with_overlay(
                 runtime,
                 &image,
                 &probe_env.repo_root,
                 probe_env.config_path.as_deref(),
+                probe_env.contracts_dir.as_deref(),
                 &mapped_args,
             ) {
                 Ok(argv) => ContainerPlan::Delegate {

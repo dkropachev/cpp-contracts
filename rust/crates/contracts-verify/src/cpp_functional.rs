@@ -75,6 +75,13 @@ pub enum LoweredClauseKind {
     ResultNonNull,
     SelfUnchanged,
     ResultIsSelfRef,
+    BoundedByMask { mask_ident: String },
+    AcquireLoad { target: String },
+    ReleaseStore { target: String },
+    EmitsValue { target: String, value: i64 },
+    CallsAtMostOnce { callee: String },
+    CallsAtLeastOnce { callee: String },
+    NoAccessAfter { callee: String, target: String },
 }
 
 /// One parsed `//@ ensures` conjunct lowered to a validated `contracts_ir::SharedExpr`.
@@ -124,6 +131,44 @@ pub enum CppFunctionalViolation {
         target_id: String,
         qualified_name: String,
         detail: String,
+    },
+    MissingBitmaskBounds {
+        target_id: String,
+        qualified_name: String,
+        expected_mask: String,
+    },
+    MissingAcquireBarrier {
+        target_id: String,
+        qualified_name: String,
+        expected_target: String,
+    },
+    MissingReleaseBarrier {
+        target_id: String,
+        qualified_name: String,
+        expected_target: String,
+    },
+    MissingEmittedValue {
+        target_id: String,
+        qualified_name: String,
+        target: String,
+        expected_value: i64,
+    },
+    ExcessiveSequentialCalls {
+        target_id: String,
+        qualified_name: String,
+        callee: String,
+        observed_max_calls: usize,
+    },
+    MissingRequiredCall {
+        target_id: String,
+        qualified_name: String,
+        callee: String,
+    },
+    ForbiddenPostCallAccess {
+        target_id: String,
+        qualified_name: String,
+        callee: String,
+        accessed_target: String,
     },
 }
 
@@ -335,7 +380,165 @@ fn field_project_expr(receiver_name: &str, field: &str) -> SharedExpr {
     }
 }
 
+fn parse_builtin_predicate_call(raw: &str) -> Option<(&str, Vec<&str>)> {
+    let clean = strip_outer_parens(raw);
+    let open = clean.find('(')?;
+    if !clean.ends_with(')') {
+        return None;
+    }
+    let name = clean[..open].trim();
+    if !is_plain_ident(name) {
+        return None;
+    }
+    let args_str = &clean[open + 1..clean.len() - 1];
+    let args: Vec<&str> = args_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some((name, args))
+}
+
+fn lower_builtin_predicate(raw: &str) -> Option<LoweredFunctionalClause> {
+    let (name, args) = parse_builtin_predicate_call(raw)?;
+    let clean = strip_outer_parens(raw);
+    let (clause, shared_expr) = match (name, args.as_slice()) {
+        ("bounded_by_mask", [mask]) if is_plain_ident(mask) => (
+            LoweredClauseKind::BoundedByMask {
+                mask_ident: (*mask).to_string(),
+            },
+            cmp_expr(
+                "==",
+                SharedExpr::Parameter {
+                    name: "result".into(),
+                    ty: opaque_value_type(),
+                },
+                SharedExpr::Parameter {
+                    name: (*mask).into(),
+                    ty: opaque_value_type(),
+                },
+            ),
+        ),
+        ("acquire_load", [target]) if is_plain_ident(target) => (
+            LoweredClauseKind::AcquireLoad {
+                target: (*target).to_string(),
+            },
+            cmp_expr(
+                "==",
+                SharedExpr::Parameter {
+                    name: (*target).into(),
+                    ty: opaque_value_type(),
+                },
+                SharedExpr::Literal {
+                    value: Value::Bool(true),
+                    ty: SharedType::bool_type(),
+                },
+            ),
+        ),
+        ("release_store", [target]) if is_plain_ident(target) => (
+            LoweredClauseKind::ReleaseStore {
+                target: (*target).to_string(),
+            },
+            cmp_expr(
+                "==",
+                SharedExpr::Parameter {
+                    name: (*target).into(),
+                    ty: opaque_value_type(),
+                },
+                SharedExpr::Literal {
+                    value: Value::Bool(true),
+                    ty: SharedType::bool_type(),
+                },
+            ),
+        ),
+        ("emits_value", [target, val_str]) if is_plain_ident(target) => {
+            let value = val_str.trim().parse::<i64>().ok()?;
+            let ty = SharedType::integer(64, value < 0, Some("int64_t".into()));
+            (
+                LoweredClauseKind::EmitsValue {
+                    target: (*target).to_string(),
+                    value,
+                },
+                cmp_expr(
+                    "==",
+                    SharedExpr::Parameter {
+                        name: (*target).into(),
+                        ty: ty.clone(),
+                    },
+                    SharedExpr::Literal {
+                        value: Value::from(value),
+                        ty,
+                    },
+                ),
+            )
+        }
+        ("calls_at_most_once", [callee]) if is_plain_ident(callee) => (
+            LoweredClauseKind::CallsAtMostOnce {
+                callee: (*callee).to_string(),
+            },
+            cmp_expr(
+                "<=",
+                SharedExpr::Parameter {
+                    name: (*callee).into(),
+                    ty: SharedType::integer(64, false, Some("uint64_t".into())),
+                },
+                SharedExpr::Literal {
+                    value: Value::from(1u64),
+                    ty: SharedType::integer(64, false, Some("uint64_t".into())),
+                },
+            ),
+        ),
+        ("calls_at_least_once", [callee]) if is_plain_ident(callee) => (
+            LoweredClauseKind::CallsAtLeastOnce {
+                callee: (*callee).to_string(),
+            },
+            cmp_expr(
+                ">=",
+                SharedExpr::Parameter {
+                    name: (*callee).into(),
+                    ty: SharedType::integer(64, false, Some("uint64_t".into())),
+                },
+                SharedExpr::Literal {
+                    value: Value::from(1u64),
+                    ty: SharedType::integer(64, false, Some("uint64_t".into())),
+                },
+            ),
+        ),
+        ("no_access_after", [callee, target]) if is_plain_ident(callee) && is_plain_ident(target) => {
+            (
+                LoweredClauseKind::NoAccessAfter {
+                    callee: (*callee).to_string(),
+                    target: (*target).to_string(),
+                },
+                cmp_expr(
+                    "!=",
+                    SharedExpr::Parameter {
+                        name: (*callee).into(),
+                        ty: opaque_value_type(),
+                    },
+                    SharedExpr::Parameter {
+                        name: (*target).into(),
+                        ty: opaque_value_type(),
+                    },
+                ),
+            )
+        }
+        _ => return None,
+    };
+    if shared_expr.validate("cpp_functional.ensures").is_err() {
+        return None;
+    }
+    Some(LoweredFunctionalClause {
+        source_text: clean.to_string(),
+        clause,
+        shared_expr,
+    })
+}
+
 fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
+    if let Some(pred) = lower_builtin_predicate(raw) {
+        return Some(pred);
+    }
     let clean = strip_outer_parens(raw);
     let (lhs_raw, op, rhs_raw) = split_top_level_cmp(clean)?;
     let lhs = strip_outer_parens(lhs_raw);
@@ -677,6 +880,108 @@ pub fn audit_cpp_functional(
                             });
                         }
                     }
+                }
+            }
+            LoweredClauseKind::BoundedByMask { mask_ident } => {
+                if !summary.functional.bitmask_idents.contains(mask_ident) {
+                    return Err(CppFunctionalViolation::MissingBitmaskBounds {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        expected_mask: mask_ident.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::AcquireLoad { target: acq_target } => {
+                let satisfied = if acq_target == "any" {
+                    !summary.functional.acquire_barriers.is_empty()
+                } else {
+                    summary.functional.acquire_barriers.contains(acq_target)
+                };
+                if !satisfied {
+                    return Err(CppFunctionalViolation::MissingAcquireBarrier {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        expected_target: acq_target.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::ReleaseStore { target: rel_target } => {
+                let satisfied = if rel_target == "any" {
+                    !summary.functional.release_barriers.is_empty()
+                } else {
+                    summary.functional.release_barriers.contains(rel_target)
+                };
+                if !satisfied {
+                    return Err(CppFunctionalViolation::MissingReleaseBarrier {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        expected_target: rel_target.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::EmitsValue { target: emit_target, value } => {
+                let satisfied = if emit_target == "result" {
+                    summary.functional.returned_int_literals.contains(value)
+                } else {
+                    summary
+                        .functional
+                        .assigned_int_literals
+                        .get(emit_target)
+                        .is_some_and(|vals| vals.contains(value))
+                };
+                if !satisfied {
+                    return Err(CppFunctionalViolation::MissingEmittedValue {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        target: emit_target.clone(),
+                        expected_value: *value,
+                    });
+                }
+            }
+            LoweredClauseKind::CallsAtMostOnce { callee } => {
+                let observed = summary
+                    .functional
+                    .max_sequential_calls
+                    .get(callee)
+                    .copied()
+                    .unwrap_or(0);
+                if observed > 1 {
+                    return Err(CppFunctionalViolation::ExcessiveSequentialCalls {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        callee: callee.clone(),
+                        observed_max_calls: observed,
+                    });
+                }
+            }
+            LoweredClauseKind::CallsAtLeastOnce { callee } => {
+                let observed = summary
+                    .functional
+                    .max_sequential_calls
+                    .get(callee)
+                    .copied()
+                    .unwrap_or(0);
+                if observed == 0 {
+                    return Err(CppFunctionalViolation::MissingRequiredCall {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        callee: callee.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::NoAccessAfter { callee, target: access_target } => {
+                if summary
+                    .functional
+                    .post_call_accesses
+                    .get(callee)
+                    .is_some_and(|accessed| accessed.contains(access_target))
+                {
+                    return Err(CppFunctionalViolation::ForbiddenPostCallAccess {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        callee: callee.clone(),
+                        accessed_target: access_target.clone(),
+                    });
                 }
             }
         }

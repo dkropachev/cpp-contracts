@@ -643,3 +643,111 @@ note = "Ring safety never discharges kernel completion progress."
     assert!(codes.contains(&"cq_overflow_unhandled"), "{codes:?}");
     assert!(codes.contains(&"cancel_cqe_unhandled"), "{codes:?}");
 }
+
+#[test]
+fn third_party_kernel_slice_receipt_validates_and_fails_closed_on_tamper_axioms_or_drift() {
+    use contracts_boundaries::kernel_abi::{
+        validate_third_party_kernel_slice, verify_third_party_kernel_slice_fingerprint,
+        ThirdPartyKernelSliceOptions,
+    };
+    use contracts_schema::{canonical_json_sha256, sha256_bytes};
+    use serde_json::json;
+
+    let contract = parse_kernel_abi_contract_toml(sample_valid_contract_toml()).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let src_root = tmp.path().join("upstream");
+    let overlay_root = tmp.path().join("overlay");
+    fs::create_dir_all(src_root.join("src")).unwrap();
+    fs::create_dir_all(overlay_root.join("src")).unwrap();
+    let c_bytes = b"int ring_op(void) { return 0; }\n";
+    let sc_bytes = b"// sidecar\n";
+    fs::write(src_root.join("src/ring.c"), c_bytes).unwrap();
+    fs::write(overlay_root.join("src/ring.c.contracts.hpp"), sc_bytes).unwrap();
+    let src_sha = sha256_bytes(c_bytes);
+    let sc_sha = sha256_bytes(sc_bytes);
+
+    let live = run_conformance_check(
+        &contract,
+        &ConformanceOptions {
+            allow_sandbox_skip: true,
+        },
+    )
+    .expect("live conformance receipt");
+    assert!(live.passed, "live probes should pass: {:?}", live.probes);
+    let live_path = tmp.path().join("live.json");
+    fs::write(&live_path, serde_json::to_string_pretty(&live).unwrap()).unwrap();
+
+    let rev = "b".repeat(40);
+    let mut static_val = json!({
+        "schema_version": 10,
+        "kind": "cpp-full-verification-report",
+        "project_name": "generic-slice",
+        "source_revision": rev,
+        "source_dirty": false,
+        "contracts_dir_sha256": "c".repeat(64),
+        "compile_commands_sha256": "d".repeat(64),
+        "source_file_sha256s": { "src/ring.c": src_sha },
+        "sidecar_sha256s": { "src/ring.c.contracts.hpp": sc_sha },
+        "residual_tcb_boundary_ids": ["kernel/deeper-subsystems"],
+        "lint_error_count": 0,
+        "whole_project_complete": true,
+        "overall_verdict": "conditional",
+        "proved_pure_targets": 2,
+        "conditional_tcb_targets": 1,
+        "unverified_tcb_boundaries": 1,
+        "specification_premises": 0,
+        "progress": { "discharged_by_safety": false },
+        "gate_report": { "exit_code": 0 },
+        "domain_controls": [
+            { "domain": "scalar", "dual_kernel_passed": true, "allow_axioms_used": false, "allow_holes_used": false }
+        ],
+        "fingerprint": ""
+    });
+    let static_fp = canonical_json_sha256(&static_val).unwrap();
+    static_val["fingerprint"] = json!(static_fp);
+    let static_path = tmp.path().join("static.json");
+    fs::write(&static_path, serde_json::to_string_pretty(&static_val).unwrap()).unwrap();
+
+    let opts = ThirdPartyKernelSliceOptions {
+        source_root: Some(src_root.clone()),
+        contracts_dir: Some(overlay_root.clone()),
+        expected_revision: Some(rev.clone()),
+        expected_kernel_release: Some(live.kernel_release.clone()),
+    };
+
+    // Positive control
+    let ok = validate_third_party_kernel_slice(&contract, &static_path, &live_path, &opts).unwrap();
+    assert!(ok.passed, "violations={:?}", ok.violations);
+    assert!(verify_third_party_kernel_slice_fingerprint(&ok));
+    assert_eq!(ok.overall_verdict, "conditional");
+    assert!(!ok.unconditional_proved);
+    assert!(!ok.progress_discharged_by_safety);
+    assert_eq!(ok.dual_kernel_axioms_count, 0);
+    assert_eq!(ok.dual_kernel_holes_count, 0);
+
+    // Negative control: axiom leak fails closed
+    let mut axiom_val = static_val.clone();
+    axiom_val["domain_controls"][0]["allow_axioms_used"] = json!(true);
+    axiom_val["fingerprint"] = json!("");
+    axiom_val["fingerprint"] = json!(canonical_json_sha256(&axiom_val).unwrap());
+    let axiom_path = tmp.path().join("axiom.json");
+    fs::write(&axiom_path, serde_json::to_string_pretty(&axiom_val).unwrap()).unwrap();
+    let bad_axiom =
+        validate_third_party_kernel_slice(&contract, &axiom_path, &live_path, &opts).unwrap();
+    assert!(!bad_axiom.passed);
+    assert!(bad_axiom
+        .violations
+        .iter()
+        .any(|v| v.code == "slice/dual-kernel-purity-failed"));
+
+    // Negative control: overlay sidecar drift on disk fails closed
+    fs::write(overlay_root.join("src/ring.c.contracts.hpp"), b"// drifted\n").unwrap();
+    let drifted =
+        validate_third_party_kernel_slice(&contract, &static_path, &live_path, &opts).unwrap();
+    assert!(!drifted.passed);
+    assert!(drifted
+        .violations
+        .iter()
+        .any(|v| v.code == "slice/overlay-sidecar-tampered"));
+}

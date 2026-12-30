@@ -94,6 +94,58 @@ pub fn is_cpp_only_flag(flag: &str) -> bool {
         )
 }
 
+/// Return `true` when a compiler flag is a GCC-only (or Kbuild dep/assembler) flag
+/// that Clang/libclang rejects or that causes unwanted side-effects during AST extraction
+/// of Linux kernel or GNU-C `compile_commands.json` entries.
+pub fn is_gcc_only_kernel_flag(flag: &str) -> bool {
+    let trimmed = flag.trim();
+    matches!(
+        trimmed,
+        "-fconserve-stack"
+            | "-mrecord-mcount"
+            | "-mno-fp-ret-in-387"
+            | "-mno-80387"
+            | "-mskip-rax-setup"
+            | "-mno-fdpic"
+            | "-fno-allow-store-data-races"
+            | "-fno-var-tracking-assignments"
+            | "-femit-struct-debug-baseonly"
+            | "-fno-ipa-sra"
+            | "-fipa-icf"
+            | "-fno-reorder-blocks"
+            | "-grecord-gcc-switches"
+            | "-Wno-maybe-uninitialized"
+            | "-Wno-packed-not-aligned"
+            | "-Wno-restrict"
+            | "-Wno-stringop-truncation"
+            | "-Wno-stringop-overflow"
+            | "-Wno-zero-length-bounds"
+            | "-Wno-dangling-pointer"
+            | "-Wno-alloc-size-larger-than"
+            | "-Wno-format-overflow"
+            | "-Wno-format-truncation"
+            | "-Werror=designated-init"
+            | "-Wdesignated-init"
+            | "-Wno-designated-init"
+    ) || trimmed.starts_with("-mindirect-branch")
+        || trimmed.starts_with("-mfunction-return")
+        || trimmed.starts_with("-ftrivial-auto-var-init")
+        || trimmed.starts_with("-falign-jumps")
+        || trimmed.starts_with("-falign-loops")
+        || trimmed.starts_with("-fmin-function-alignment")
+        || trimmed.starts_with("-mpreferred-stack-boundary=")
+        || trimmed.starts_with("--param=")
+        || trimmed.starts_with("-fplugin=")
+        || trimmed.starts_with("-fplugin-arg-")
+        || trimmed.starts_with("-fdump-")
+        || trimmed.starts_with("-Wa,")
+        || trimmed.starts_with("-Wp,-MMD,")
+        || trimmed.starts_with("-Wp,-MD,")
+        || trimmed.starts_with("-Wp,-MT,")
+        || trimmed.starts_with("-Wp,-MP")
+        || trimmed.starts_with("-Wp,-MF,")
+}
+
 /// Compiler wrapper and shell binaries forbidden in an expanded compilation database.
 const FORBIDDEN_WRAPPERS: &[&str] = &[
     "ccache",
@@ -609,10 +661,16 @@ pub fn load_compile_commands(
 
         let mut cleaned = Vec::new();
         let mut skip_next = false;
+        let mut keep_next_arg = false;
         let mut prev_was_std = false;
         let mut prev_was_x = false;
 
         for arg in &raw_args[1..] {
+            if keep_next_arg {
+                keep_next_arg = false;
+                cleaned.push(arg.clone());
+                continue;
+            }
             if prev_was_std {
                 prev_was_std = false;
                 source_std = Some(arg.clone());
@@ -640,6 +698,22 @@ pub fn load_compile_commands(
                     "entry[{idx}] uses forbidden `-wrapper` flag"
                 )));
             }
+            if matches!(
+                arg.as_str(),
+                "-I" | "-isystem"
+                    | "-iquote"
+                    | "-idirafter"
+                    | "-include"
+                    | "-imacros"
+                    | "-D"
+                    | "-U"
+                    | "-isysroot"
+                    | "--sysroot"
+            ) {
+                keep_next_arg = true;
+                cleaned.push(arg.clone());
+                continue;
+            }
             if arg == "-x" {
                 prev_was_x = true;
                 continue;
@@ -660,7 +734,10 @@ pub fn load_compile_commands(
                 prev_was_std = true;
                 continue;
             }
-            if matches!(arg.as_str(), "-o" | "-MF" | "-MT" | "-MQ" | "-MJ") {
+            if matches!(
+                arg.as_str(),
+                "-o" | "-MF" | "-MT" | "-MQ" | "-MJ" | "--param" | "-param"
+            ) {
                 skip_next = true;
                 continue;
             }
@@ -682,6 +759,7 @@ pub fn load_compile_commands(
                 || arg.starts_with("-MT")
                 || arg.starts_with("-MQ")
                 || arg.starts_with("-MJ")
+                || is_gcc_only_kernel_flag(arg)
             {
                 continue;
             }

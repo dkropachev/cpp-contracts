@@ -34,13 +34,21 @@ pub(crate) const MEMBER_EFFECTS: &str = "Copy construction preserves value equal
 
 pub fn verify(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     sidecars: &[SidecarFile],
     profile: &str,
     entries: &mut Vec<Evidence>,
     builds: Option<&Path>,
 ) -> Result<Value, CppError> {
-    let batch = crate::probes::Batch::new(root, project, profile, builds)?;
+    if crate::project::is_c_profile(profile) {
+        return Ok(json!({
+            "status": "conditional",
+            "evidence": Value::Null,
+            "antt_receipt": Value::Null,
+        }));
+    }
+    let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)?;
     let known: BTreeSet<_> = entries
         .iter()
         .filter(|e| e.profile_id == profile)
@@ -284,7 +292,7 @@ pub fn verify(
     let receipt_sha256 = canonical_json_sha256(&report)?;
     for (t, sc, source_sha, theorem, pure, primary) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != *source_sha
-            || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
+            || sha256_file(&strict_contained_path(contracts_root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("member source or sidecar changed"));
         }
@@ -340,6 +348,7 @@ pub fn getter_backend(
             source_roots: vec!["include".into()],
             exclude_prefixes: vec![],
             paths: vec![],
+            sidecar_root: None,
         },
     )?;
     let mut found = sidecars
@@ -353,7 +362,7 @@ pub fn getter_backend(
         return Err(fail("ambiguous target"));
     }
     let mut entries = Vec::new();
-    let source = verify(&root, &project, &sidecars, profile, &mut entries, None)?;
+    let source = verify(&root, &root, &project, &sidecars, profile, &mut entries, None)?;
     let entry = entries
         .iter()
         .find(|e| e.target_id == id)
@@ -422,11 +431,12 @@ fn real_member_batch() {
             source_roots: vec!["include".into()],
             exclude_prefixes: vec![],
             paths: vec![],
+            sidecar_root: None,
         },
     )
     .unwrap();
     let mut entries = Vec::new();
-    let r = verify(&root, &project, &sidecars, "c++23-dev", &mut entries, None).unwrap();
+    let r = verify(&root, &root, &project, &sidecars, "c++23-dev", &mut entries, None).unwrap();
     let proofs = r["evidence"]["targets"].as_array().unwrap();
     assert!(
         proofs.len() >= 50,

@@ -620,6 +620,7 @@ fn build_6profile_pass_config(
     }
     IncrementalPassConfig {
         repo_root: repo.to_path_buf(),
+        contracts_dir: None,
         cache_dir: cache_dir.to_path_buf(),
         bundle_out_dir: bundle_dir.to_path_buf(),
         selected_sources: vec!["include/seastar/core/gate.hh".to_string()],

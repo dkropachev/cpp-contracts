@@ -548,6 +548,7 @@ fn doctor_and_container_delegation_resolution() {
         image: Some("ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:deadbeef".into()),
         repo_root: root.to_path_buf(),
         config_path: Some(cfg_path.clone()),
+        contracts_dir: None,
     };
 
     // Pure-Rust host command stays native under --container auto

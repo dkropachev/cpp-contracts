@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::cli::{AsmAbiMode, Cli, ExecArgs, ExecCommand, InitLang, OutputFormat};
-use crate::container::{build_container_argv, plan_container_execution, ContainerPlan};
+use crate::container::{build_container_argv_with_overlay, plan_container_execution, ContainerPlan};
 use crate::resolve_root;
 use crate::verify_cmd::{
     build_host_probe_env, execute_container_plan, map_path_to_container, resolve_toolchain,
@@ -411,11 +411,12 @@ fn maybe_delegate_container<W1: Write, W2: Write>(
             ..
         } => {
             let sub_args = build_delegated_exec_args(cli, args, &probe_env.repo_root)?;
-            match build_container_argv(
+            match build_container_argv_with_overlay(
                 runtime,
                 &image,
                 &probe_env.repo_root,
                 probe_env.config_path.as_deref(),
+                probe_env.contracts_dir.as_deref(),
                 &sub_args,
             ) {
                 Ok(argv) => ContainerPlan::Delegate {

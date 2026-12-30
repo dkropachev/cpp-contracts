@@ -138,6 +138,7 @@ fn maybe_delegate_container<W1: Write, W2: Write>(
         image: ctx.cfg.map(|c| c.toolchain.image.clone()),
         repo_root: ctx.repo_root.to_path_buf(),
         config_path: ctx.cfg_path.map(Path::to_path_buf),
+        contracts_dir: ctx.cli.contracts_dir.clone(),
     };
     let sub_args = build_inventory_subcommand_args(ctx.args, ctx.fmt);
     let plan = plan_container_execution(ctx.cli.container, true, &env, &sub_args);
@@ -205,7 +206,13 @@ pub fn run<W1: Write, W2: Write>(
                 return ExitCode::ToolOrIntegrityError;
             }
         },
-        None => match discover_config(&root) {
+        None => match cli
+            .contracts_dir
+            .as_deref()
+            .map(discover_config)
+            .unwrap_or_else(|| discover_config(&root))
+            .or_else(|_| discover_config(&root))
+        {
             Ok(found) => match load_config(&found) {
                 Ok(c) => (Some(found), Some(c)),
                 Err(e) => {

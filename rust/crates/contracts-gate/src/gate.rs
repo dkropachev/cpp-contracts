@@ -249,6 +249,9 @@ pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, Gate
 #[derive(Debug, Clone)]
 pub struct CoverageGateRequest {
     pub repo_root: PathBuf,
+    /// Optional external `--contracts-dir` overlay holding sidecars, `boundaries.toml`,
+    /// and `contracts.toml` while `repo_root` remains unmodified and read-only.
+    pub contracts_dir: Option<PathBuf>,
     pub declared_profiles: BTreeMap<String, ProfileConfig>,
     pub source_roots: Vec<String>,
     pub exclude_prefixes: Vec<String>,
@@ -287,6 +290,7 @@ impl CoverageGateRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
             repo_root,
+            contracts_dir: None,
             declared_profiles: BTreeMap::new(),
             source_roots: DEFAULT_SOURCE_ROOTS
                 .iter()
@@ -1046,6 +1050,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         source_roots: req.source_roots.clone(),
         exclude_prefixes: req.exclude_prefixes.clone(),
         paths: Vec::new(),
+        sidecar_root: req.contracts_dir.clone(),
     };
     let (sidecars, backlog) = scan_and_parse(&req.repo_root, &scan_opts)?;
     let (mut live_by_profile, mut expanded_entries) =
@@ -1272,6 +1277,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     let replay_opts = ReplayOptions {
         verify_against_source: Some(req.repo_root.clone()),
+        contracts_dir: req.contracts_dir.clone(),
         strict: true,
         expected_toolkit_digest: None,
         include_dirs: req.source_roots.clone(),

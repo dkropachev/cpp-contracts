@@ -329,7 +329,8 @@ pub fn run_replay<W1: Write, W2: Write>(
             let _ = writeln!(err, "contracts replay failed: {e}");
             return ExitCode::ToolOrIntegrityError;
         }
-        let cfg_path = source_root.join(CONFIG_FILENAME);
+        let cfg_base = cli.contracts_dir.as_deref().unwrap_or(source_root.as_path());
+        let cfg_path = cfg_base.join(CONFIG_FILENAME);
         match fs::symlink_metadata(&cfg_path) {
             Ok(_) => match load_config(&cfg_path) {
                 Ok(cfg) => {
@@ -358,6 +359,7 @@ pub fn run_replay<W1: Write, W2: Write>(
 
     let opts = ReplayOptions {
         verify_against_source: args.verify_against_source.clone(),
+        contracts_dir: cli.contracts_dir.clone(),
         strict: args.strict,
         expected_toolkit_digest: None,
         include_dirs,

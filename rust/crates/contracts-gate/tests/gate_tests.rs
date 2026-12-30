@@ -319,6 +319,7 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     let cache_dir = tmp.path().join("cache");
     let pass_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: cache_dir.clone(),
         bundle_out_dir: clean_dir.clone(),
         selected_sources: vec![
@@ -772,6 +773,7 @@ fn review_cycle1_findings_5_6_7_8_10_regressions() {
     let sc_bundle_dir = tmp.path().join("sc-only-bundle");
     let sc_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache-sc"),
         bundle_out_dir: sc_bundle_dir.clone(),
         selected_sources: vec![
@@ -1597,6 +1599,7 @@ int ares_init();\n"
         let warm = tmp.path().join(format!("warm_{label}"));
         let cfg = IncrementalPassConfig {
             repo_root: repo.clone(),
+            contracts_dir: None,
             cache_dir: cache,
             bundle_out_dir: clean.clone(),
             selected_sources: selected.clone(),

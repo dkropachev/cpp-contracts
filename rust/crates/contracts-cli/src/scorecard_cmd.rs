@@ -18,15 +18,16 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{Cli, OutputFormat, ScorecardArgs};
-use crate::resolve_root;
+use crate::{resolve_contracts_root, resolve_root};
 
 fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsConfig>, String> {
+    let contracts_root = resolve_contracts_root(cli, root);
     if let Some(ref explicit) = cli.config {
         let cfg = load_config(explicit)
             .map_err(|e| format!("failed to load config `{}`: {e}", explicit.display()))?;
         return Ok(Some(cfg));
     }
-    match discover_config(root) {
+    match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
         Ok(path) => {
             let cfg = load_config(&path)
                 .map_err(|e| format!("failed to load config `{}`: {e}", path.display()))?;
@@ -120,6 +121,7 @@ fn walk_rust_sources_for_richness(
 
 fn scan_repo_spec_richness(
     root: &Path,
+    contracts_dir: Option<&Path>,
     cfg: Option<&ContractsConfig>,
 ) -> Result<Option<SpecRichnessSummary>, String> {
     let Some(c) = cfg else {
@@ -161,6 +163,7 @@ fn scan_repo_spec_richness(
             source_roots: c.project.source_roots.clone(),
             exclude_prefixes: c.project.exclude_prefixes.clone(),
             paths: Vec::new(),
+            sidecar_root: contracts_dir.map(Path::to_path_buf),
         },
     )
     .map_err(|e| format!("failed to scan sidecars for L2 spec richness: {e}"))?;
@@ -264,7 +267,7 @@ pub fn run<W1: Write, W2: Write>(
                     if language.is_none() {
                         language = Some(cfg.project.language.to_string());
                     }
-                    match scan_repo_spec_richness(&root, Some(&cfg)) {
+                    match scan_repo_spec_richness(&root, cli.contracts_dir.as_deref(), Some(&cfg)) {
                         Ok(sr) => spec_richness = sr,
                         Err(e) => {
                             let _ = writeln!(err, "contracts scorecard: {e}");

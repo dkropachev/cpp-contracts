@@ -55,6 +55,7 @@ pub fn run<W1: Write, W2: Write>(
             source_roots: cfg.project.source_roots.clone(),
             exclude_prefixes: cfg.project.exclude_prefixes.clone(),
             paths: args.paths.iter().map(std::path::PathBuf::from).collect(),
+            sidecar_root: cli.contracts_dir.clone(),
         },
     ) {
         Ok(res) => res,
