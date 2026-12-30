@@ -58,8 +58,13 @@ pub struct Evidence {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DeclarationKind {
-    /// Explicitly deleted C++ declaration (`= delete`, `explicitlyDeleted == true`). Zero runtime code.
+    /// Explicitly deleted C++ declaration (`= delete`, `explicitlyDeleted == true`)
+    /// or compile-time-only CTAD deduction guide (`CXXDeductionGuideDecl`). Zero runtime code.
     Deleted,
+    /// Non-`extern`, non-`extern "C"` in-project bodyless declaration verified across
+    /// the whole library's headers and translation units to have zero definition
+    /// (link-time non-callable, zero runtime code).
+    UnimplementedInLibrary,
     /// Pure-virtual / abstract interface declaration (`= 0` / bodyless trait method, `pure == true`).
     PureVirtual,
     /// Bodyless `extern` / foreign ABI declaration registered in `#219` `boundaries.toml`.
@@ -70,6 +75,7 @@ impl DeclarationKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Deleted => "deleted",
+            Self::UnimplementedInLibrary => "unimplemented-in-library",
             Self::PureVirtual => "pure-virtual",
             Self::ExternBoundary => "extern-boundary",
         }
@@ -118,7 +124,9 @@ impl DeclarationWitness {
     /// `extern` MUST stay `Unproved`.
     pub const fn expected_outcome(&self, has_boundary_assumptions: bool) -> ProofStatus {
         match self.decl_kind {
-            DeclarationKind::Deleted => ProofStatus::NonCallable,
+            DeclarationKind::Deleted | DeclarationKind::UnimplementedInLibrary => {
+                ProofStatus::NonCallable
+            }
             DeclarationKind::PureVirtual => ProofStatus::InterfaceContract,
             DeclarationKind::ExternBoundary => {
                 if has_boundary_assumptions {

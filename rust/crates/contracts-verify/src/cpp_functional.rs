@@ -867,6 +867,7 @@ mod tests {
             is_defaulted: false,
             is_deleted: false,
             is_pure_virtual: false,
+            is_extern_decl: false,
             is_noexcept: true,
             stmt_count: 2,
             branch_count: 0,
