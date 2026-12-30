@@ -47,7 +47,7 @@ fn valid_oantt_bytes(module: &str, axioms: &str, holes: &str, refused: Option<&s
 #[test]
 fn packaged_libraries_match_embedded_manifest_and_stage_cleanly() {
     let digests = verify_embedded_manifest().expect("embedded manifest must verify cleanly");
-    assert_eq!(digests.len(), 29, "expected all 29 packaged .antt libraries");
+    assert_eq!(digests.len(), 30, "expected all 30 packaged .antt libraries");
 
     for lib in all_packaged_libraries() {
         assert!(!lib.content.is_empty(), "empty embedded library `{}`", lib.id);

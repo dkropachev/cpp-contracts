@@ -1,0 +1,36 @@
+-- Constructive relational bounds, slice subrange indexing, split preservation,
+-- precondition-discharged assertions, and invariant preservation for both C++
+-- (std::span, sstring, temporary_buffer) and Rust (slices, Vec, #501 B-3).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, true, ◌&&◌
+from std.Path use ◌≡◌
+
+abbrev pub in_bounds : ℕ → ℕ → Bool
+in_bounds i len = ltb i len
+
+abbrev pub subrange : ℕ → ℕ → ℕ → Bool
+subrange start stop len = leb start stop && leb stop len
+
+pub lt_le_trans : (x y n : ℕ) → x < y → y ≤ n → x < n
+lt_le_trans x y n xy yn = omega
+
+pub subrange_index : (start stop len i : ℕ) →
+  start ≤ stop → stop ≤ len → i < stop - start → start + i < len
+subrange_index start stop len i h1 h2 hi = omega
+
+pub slice_split_len : (len mid : ℕ) → mid ≤ len → mid + (len - mid) ≡ len
+slice_split_len len mid h = omega
+
+pub prefix_bound : (used add_n cap : ℕ) → used + add_n ≤ cap → used ≤ cap
+prefix_bound used add_n cap h = omega
+
+pub remaining_capacity : (used cap : ℕ) → used ≤ cap → used + (cap - used) ≡ cap
+remaining_capacity used cap h = omega
+
+pub precondition_discharges_assert : (p : Bool) → p ≡ true → p ≡ true
+precondition_discharges_assert p h = h
+
+pub invariant_step : (inv_pre inv_post : Bool) →
+  inv_pre ≡ true → (inv_pre ≡ true → inv_post ≡ true) → inv_post ≡ true
+invariant_step inv_pre inv_post pre step = step pre

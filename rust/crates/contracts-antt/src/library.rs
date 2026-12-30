@@ -1,6 +1,6 @@
 //! Packaged & SHA-256 pinned `.antt` libraries embedded directly into `contracts-antt`.
 //!
-//! All 29 verification, lifetime, asynchronous, and preservation `.antt` modules
+//! All 30 verification, lifetime, asynchronous, and preservation `.antt` modules
 //! are embedded verbatim via `include_str!` alongside their pinned `manifest.json`
 //! SHA-256 digests.
 
@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::auditor::require_constructive_source;
 use crate::error::AnTTError;
 
-/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 29 `.antt` modules.
+/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 30 `.antt` modules.
 pub const EMBEDDED_MANIFEST_JSON: &str = include_str!("../antt/manifest.json");
 
 /// On-disk/embedded manifest entry for a packaged `.antt` library.
@@ -48,7 +48,7 @@ pub struct PackagedLibrary {
     pub content: &'static str,
 }
 
-/// All 29 packaged `.antt` libraries across verification, lifetime, asynchronous,
+/// All 30 packaged `.antt` libraries across verification, lifetime, asynchronous,
 /// and preservation domains, embedded verbatim at compile time.
 pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     PackagedLibrary {
@@ -138,6 +138,14 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
         relative_path: "verification/Boundary.antt",
         is_template: false,
         content: include_str!("../antt/verification/Boundary.antt"),
+    },
+    PackagedLibrary {
+        id: "verification/Bounds",
+        domain: "verification",
+        module_name: "Bounds",
+        relative_path: "verification/Bounds.antt",
+        is_template: false,
+        content: include_str!("../antt/verification/Bounds.antt"),
     },
     PackagedLibrary {
         id: "verification/Callback",
@@ -285,7 +293,7 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     },
 ];
 
-/// Return all 29 packaged `.antt` libraries.
+/// Return all 30 packaged `.antt` libraries.
 pub fn all_packaged_libraries() -> &'static [PackagedLibrary] {
     PACKAGED_LIBRARIES
 }

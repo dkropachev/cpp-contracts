@@ -22,8 +22,12 @@ use contracts_schema::{
     canonical_json_sha256, sha256_file, strict_contained_path, AnnotationStatus,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
-use contracts_verify::cpp_exits::{
-    audit_cpp_exit, build_cpp_exits_project, CppExitObligation, CppExitViolation,
+use contracts_verify::{
+    closure::{compute_acyclic_closure, CallGraphNode},
+    cpp_exits::{audit_cpp_exit, build_cpp_exits_project, CppExitObligation, CppExitViolation},
+    cpp_progress::{
+        build_cpp_progress_project, classify_cpp_progress, CppProgressObligation, CppProgressTier,
+    },
 };
 use serde_json::{json, Value};
 use std::{
@@ -572,10 +576,103 @@ pub(crate) fn verify(
         all_theorems.extend(theorems);
     }
 
+    // 3b. Interprocedural Tarjan SCC + bottom-up acyclic closure across verified targets.
+    // Over-approximate bare callee names across ALL sidecar targets in `profile` so that
+    // closure is strictly sound (never misses a recursive cycle or unverified overload).
+    let mut name_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sc in sidecars {
+        for t in &sc.target_blocks {
+            if t.effective_profiles.iter().any(|p| p == profile) {
+                let (_, tail) =
+                    contracts_sidecar::hygiene::split_owner_and_fn(&t.qualified_name);
+                let bare = tail.split('<').next().unwrap_or(&tail).trim().to_string();
+                if !bare.is_empty() {
+                    name_to_ids.entry(bare).or_default().push(t.bind.id.clone());
+                }
+            }
+        }
+    }
+    let initially_closed: BTreeSet<String> = entries
+        .iter()
+        .filter(|e| {
+            e.profile_id == profile
+                && e.facts.keys().any(|k| {
+                    matches!(
+                        k,
+                        Kind::Declaration | Kind::MemberEquation | Kind::FiniteDecision
+                    )
+                })
+        })
+        .map(|e| e.target_id.clone())
+        .collect();
+    let cg_nodes: Vec<CallGraphNode> = verified_items
+        .iter()
+        .map(|item| {
+            let mut local_callees = BTreeSet::new();
+            for callee_name in &item.summary.first_party_callees {
+                let bare = callee_name
+                    .split('<')
+                    .next()
+                    .unwrap_or(callee_name)
+                    .trim();
+                if let Some(ids) = name_to_ids.get(bare) {
+                    for id in ids {
+                        local_callees.insert(id.clone());
+                    }
+                } else {
+                    local_callees.insert(format!("unresolved::{bare}"));
+                }
+            }
+            CallGraphNode {
+                id: item.target.bind.id.clone(),
+                is_acyclic: !item.summary.has_loops
+                    && !item.summary.has_goto
+                    && !item.summary.has_inline_asm
+                    && !item.summary.has_coroutine,
+                has_external_callees: !item.summary.external_callees.is_empty()
+                    || !item.summary.std_callees.is_empty(),
+                has_external_destructor: item.summary.raii_local_count > 0,
+                local_callees,
+                destructor_callees: BTreeSet::new(),
+            }
+        })
+        .collect();
+    let closure = compute_acyclic_closure(&cg_nodes, &initially_closed);
+
+    // 3c. Independent three-tier C++ progress verification via `asynchronous/Temporal.antt`
+    // (`progress.discharged_by_safety == false` enforced everywhere).
+    let mut progress_obligations: Vec<Option<CppProgressObligation>> =
+        Vec::with_capacity(verified_items.len());
+    let mut tier0_count = 0usize;
+    let mut tier1_count = 0usize;
+    let mut unproved_progress_count = 0usize;
+    let mut closed_verified_count = 0usize;
+    let mut cyclic_verified_count = 0usize;
+
     for (item, theorem) in verified_items.iter().zip(all_theorems.iter()) {
         *class_counts
             .entry(item.obligation.exit_class.as_str().to_string())
             .or_default() += 1;
+        let is_cyclic = closure.cyclic_nodes.contains(&item.target.bind.id);
+        let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        if is_closed {
+            closed_verified_count += 1;
+        }
+        if is_cyclic {
+            cyclic_verified_count += 1;
+        }
+        let prog = classify_cpp_progress(
+            &item.target.bind.id,
+            &item.target.qualified_name,
+            &item.summary,
+            is_cyclic,
+            is_closed,
+        );
+        match prog.as_ref().map(|p| p.tier) {
+            Some(CppProgressTier::AcyclicSyncTermination) => tier0_count += 1,
+            Some(CppProgressTier::CoroutineFairResumption) => tier1_count += 1,
+            None => unproved_progress_count += 1,
+        }
         target_records.push(json!({
             "target_id": item.target.bind.id,
             "name": item.target.qualified_name,
@@ -586,8 +683,51 @@ pub(crate) fn verify(
             "exit_class": item.obligation.exit_class,
             "ast_body_sha256": item.summary.ast_body_sha256,
             "matched_boundaries": item.obligation.matched_boundaries,
+            "closure_verified": is_closed,
+            "progress_tier": prog.as_ref().map(|p| p.tier.as_str()),
             "theorem": theorem,
         }));
+        progress_obligations.push(prog);
+    }
+
+    let progress_summary = json!({
+        "discharged_by_safety": false,
+        "tier0_count": tier0_count,
+        "tier1_count": tier1_count,
+        "unproved_progress_count": unproved_progress_count,
+        "total_progress_checked": tier0_count + tier1_count,
+    });
+    let closure_summary = json!({
+        "closed_acyclic_count": closed_verified_count,
+        "cyclic_count": cyclic_verified_count,
+        "initially_closed_seed_count": initially_closed.len(),
+    });
+    let progress_project = build_cpp_progress_project(
+        "seastar_cpp_progress",
+        &json!({
+            "profile": profile,
+            "progress_summary": &progress_summary,
+            "closure_summary": &closure_summary,
+            "verified_count": target_records.len(),
+        }),
+    )
+    .map_err(fail)?;
+    let progress_receipt = runner.verify_project(&progress_project)?;
+    progress_receipt.verify_integrity()?;
+    if progress_receipt.verdict != DualKernelVerdict::Passed
+        || progress_receipt.tools.antt_sha256 != crate::ANTT_SHA256
+        || progress_receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+        || progress_receipt.dual_kernel.shown_theorems != progress_project.shown_theorems
+        || progress_receipt.dual_kernel.axioms_none_count != 3
+        || progress_receipt.allow_axioms_used
+        || progress_receipt.allow_holes_used
+    {
+        return Err(fail(format!(
+            "C++ progress dual-kernel AnTT verification failed in {profile} (verdict={:?}, axioms_none={}/3): {:?}",
+            progress_receipt.verdict,
+            progress_receipt.dual_kernel.axioms_none_count,
+            progress_receipt.elaboration
+        )));
     }
 
     let evidence = json!({
@@ -598,6 +738,8 @@ pub(crate) fn verify(
         "header_probe_inputs": header_probe_inputs,
         "source_probes": source_probes,
         "class_counts": class_counts,
+        "closure_summary": closure_summary,
+        "progress_summary": progress_summary,
         "verified_count": target_records.len(),
         "exit_targets": target_records,
     });
@@ -607,12 +749,18 @@ pub(crate) fn verify(
         "whole_project_complete": false,
         "evidence": evidence,
         "antt_chunk_receipts": chunk_receipts,
+        "progress_antt_receipt": progress_receipt,
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    // 4. Emit verified `Kind::Exit` obligations with TOCTOU source/sidecar guards.
+    // 4. Emit verified `Kind::Exit` (and independent `Kind::Progress`) obligations
+    //    with TOCTOU source/sidecar guards.
     let mut checked_files: BTreeMap<String, String> = BTreeMap::new();
-    for (item, theorem) in verified_items.into_iter().zip(all_theorems) {
+    for ((item, theorem), prog) in verified_items
+        .into_iter()
+        .zip(all_theorems)
+        .zip(progress_obligations)
+    {
         let live_src = match checked_files.get(&item.sidecar.source_relpath) {
             Some(sha) => sha.clone(),
             None => {
@@ -632,11 +780,46 @@ pub(crate) fn verify(
         if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
             return Err(fail("source or sidecar changed during exits verification"));
         }
+        let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
         let mut claims = BTreeSet::from([
             theorem,
             format!("exit-class:{}", item.obligation.exit_class.as_str()),
         ]);
         claims.insert(format!("ast-sha256:{}", item.summary.ast_body_sha256));
+        if is_closed {
+            claims.insert("interprocedural-closure-verified".to_string());
+        }
+        let mut facts = BTreeMap::from([(
+            Kind::Exit,
+            Fact {
+                receipt_sha256: receipt_sha256.clone(),
+                claims,
+                premises: item.obligation.premises,
+            },
+        )]);
+        if let Some(p) = prog {
+            let mut p_claims = BTreeSet::from([format!("progress-tier:{}", p.tier.as_str())]);
+            match p.tier {
+                CppProgressTier::AcyclicSyncTermination => {
+                    p_claims.insert("seastar_cpp_progress.tier0_acyclic_descends".to_string());
+                    if p.closure_verified {
+                        p_claims.insert("interprocedural-closure-verified".to_string());
+                    }
+                }
+                CppProgressTier::CoroutineFairResumption => {
+                    p_claims.insert("seastar_cpp_progress.tier1_coroutine_leads".to_string());
+                    p_claims.insert("seastar_cpp_progress.tier1_omission_refutes".to_string());
+                }
+            }
+            facts.insert(
+                Kind::Progress,
+                Fact {
+                    receipt_sha256: receipt_sha256.clone(),
+                    claims: p_claims,
+                    premises: p.premises,
+                },
+            );
+        }
         entries.push(Evidence {
             profile_id: profile.to_owned(),
             target_id: item.target.bind.id.clone(),
@@ -645,14 +828,7 @@ pub(crate) fn verify(
             source_sha256: item.source_sha256,
             sidecar_sha256: item.sidecar.sha256.clone(),
             block_sha256: item.target.block_sha256.clone(),
-            facts: BTreeMap::from([(
-                Kind::Exit,
-                Fact {
-                    receipt_sha256: receipt_sha256.clone(),
-                    claims,
-                    premises: item.obligation.premises,
-                },
-            )]),
+            facts,
         });
     }
 
@@ -802,6 +978,35 @@ mod tests {
         assert!(classes.contains_key("coroutine-frame-cleanup"));
         assert!(classes.contains_key("external-boundary"));
         assert_eq!(entries.len() as u64, count);
+        let prog_summary = &report["evidence"]["progress_summary"];
+        assert_eq!(prog_summary["discharged_by_safety"], json!(false));
+        assert!(prog_summary["tier0_count"].as_u64().unwrap() > 0);
+        assert!(prog_summary["tier1_count"].as_u64().unwrap() > 0);
+        assert!(report["evidence"]["closure_summary"]["closed_acyclic_count"]
+            .as_u64()
+            .unwrap()
+            > 0);
+        let progress_facts: Vec<_> = entries
+            .iter()
+            .filter_map(|e| e.facts.get(&Kind::Progress))
+            .collect();
+        assert!(!progress_facts.is_empty());
+        assert!(progress_facts.iter().all(|f| !f.premises.is_empty()));
+        assert!(progress_facts.iter().any(|f| {
+            f.claims
+                .contains("progress-tier:tier0-acyclic-sync-termination")
+        }));
+        assert!(progress_facts.iter().any(|f| {
+            f.claims
+                .contains("progress-tier:tier1-coroutine-fair-resumption")
+                && f.claims
+                    .contains("seastar_cpp_progress.tier1_omission_refutes")
+        }));
+        assert!(entries.iter().any(|e| {
+            e.facts[&Kind::Exit]
+                .claims
+                .contains("interprocedural-closure-verified")
+        }));
         let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
         // Negative control: tampering with header probe digest must fail replay.
