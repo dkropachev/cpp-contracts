@@ -382,7 +382,7 @@ fn resolve_manifest_targets(
     include_bins: bool,
     include_examples: bool,
     include_benches: bool,
-) -> Result<Vec<(String, RustTargetKind)>, String> {
+) -> Result<Vec<(String, RustTargetKind, Vec<String>)>, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
         .arg(manifest_path)
@@ -420,6 +420,15 @@ fn resolve_manifest_targets(
                     .and_then(|k| k.as_array())
                     .map(|ks| ks.iter().filter_map(|v| v.as_str()).collect())
                     .unwrap_or_default();
+                let req_feats: Vec<String> = t
+                    .get("required-features")
+                    .and_then(|rf| rf.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let is_lib = kinds
                     .iter()
                     .any(|k| matches!(*k, "lib" | "rlib" | "cdylib" | "dylib" | "staticlib"));
@@ -428,18 +437,24 @@ fn resolve_manifest_targets(
                 let is_example = kinds.contains(&"example");
                 let is_bench = kinds.contains(&"bench");
                 if is_lib || (is_pm && (include_proc_macros || explicit_package.is_some())) {
-                    pkg_targets.push((pkg_name.to_string(), RustTargetKind::Lib));
+                    pkg_targets.push((pkg_name.to_string(), RustTargetKind::Lib, req_feats));
                 } else if is_bin && include_bins {
-                    pkg_targets.push((pkg_name.to_string(), RustTargetKind::Bin(tname.to_string())));
+                    pkg_targets.push((
+                        pkg_name.to_string(),
+                        RustTargetKind::Bin(tname.to_string()),
+                        req_feats,
+                    ));
                 } else if is_example && include_examples {
                     pkg_targets.push((
                         pkg_name.to_string(),
                         RustTargetKind::Example(tname.to_string()),
+                        req_feats,
                     ));
                 } else if is_bench && include_benches {
                     pkg_targets.push((
                         pkg_name.to_string(),
                         RustTargetKind::Bench(tname.to_string()),
+                        req_feats,
                     ));
                 }
             }
@@ -455,17 +470,32 @@ fn resolve_manifest_targets(
                         .and_then(|k| k.as_array())
                         .map(|ks| ks.iter().filter_map(|v| v.as_str()).collect())
                         .unwrap_or_default();
+                    let req_feats: Vec<String> = t
+                        .get("required-features")
+                        .and_then(|rf| rf.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     if kinds.contains(&"bin") {
-                        pkg_targets.push((pkg_name.to_string(), RustTargetKind::Bin(tname.to_string())));
+                        pkg_targets.push((
+                            pkg_name.to_string(),
+                            RustTargetKind::Bin(tname.to_string()),
+                            req_feats,
+                        ));
                     } else if kinds.contains(&"example") {
                         pkg_targets.push((
                             pkg_name.to_string(),
                             RustTargetKind::Example(tname.to_string()),
+                            req_feats,
                         ));
                     } else if kinds.contains(&"bench") {
                         pkg_targets.push((
                             pkg_name.to_string(),
                             RustTargetKind::Bench(tname.to_string()),
+                            req_feats,
                         ));
                     }
                 }
@@ -575,6 +605,17 @@ fn clean_package_in_shared_target(
     pkg: &str,
     driver_env: &BTreeMap<String, String>,
 ) {
+    if !target_dir.exists() {
+        return;
+    }
+    // Cargo refuses `cargo clean` on pre-created target dirs lacking `CACHEDIR.TAG`.
+    let tag_path = target_dir.join("CACHEDIR.TAG");
+    if !tag_path.exists() {
+        let _ = fs::write(
+            &tag_path,
+            "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by contracts-cli.\n",
+        );
+    }
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{PINNED_NIGHTLY}"))
         .arg("clean")
@@ -631,7 +672,7 @@ fn verify_rust_manifest(
     )?;
     let packages: Vec<String> = targets
         .iter()
-        .map(|(p, _)| p.clone())
+        .map(|(p, _, _)| p.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -723,10 +764,10 @@ fn verify_rust_manifest(
         run_cells.iter().enumerate()
     {
         let profile_target_dir = shared_target_root.join(cargo_profile);
-        fs::create_dir_all(&profile_target_dir).map_err(|e| {
+        fs::create_dir_all(&shared_target_root).map_err(|e| {
             format!(
-                "failed to create profile target dir `{}`: {e}",
-                profile_target_dir.display()
+                "failed to create shared target root `{}`: {e}",
+                shared_target_root.display()
             )
         })?;
         let mut cell_verdicts = Vec::new();
@@ -746,8 +787,8 @@ fn verify_rust_manifest(
             .map(|p| p.rustflags.clone())
             .unwrap_or_default();
 
-        for (target_idx, (pkg, target_kind)) in targets.iter().enumerate() {
-            let pkg_features: Vec<String> = cell_features
+        for (target_idx, (pkg, target_kind, req_feats)) in targets.iter().enumerate() {
+            let mut pkg_features: Vec<String> = cell_features
                 .iter()
                 .filter_map(|f| match f.split_once('/') {
                     Some((p, feat)) if p == pkg => Some(feat.to_string()),
@@ -755,6 +796,19 @@ fn verify_rust_manifest(
                     None => Some(f.clone()),
                 })
                 .collect();
+            if !req_feats.is_empty() {
+                let all_satisfied = req_feats.iter().all(|rf| pkg_features.contains(rf));
+                if !all_satisfied {
+                    if args.feature_plan && cell_idx + 1 < run_cells.len() {
+                        continue;
+                    }
+                    for rf in req_feats {
+                        if !pkg_features.contains(rf) {
+                            pkg_features.push(rf.clone());
+                        }
+                    }
+                }
+            }
             // Always clean only `pkg` when reusing a shared target dir so `RUSTC_WRAPPER`
             // emits a fresh MIR extraction receipt with this cell's nonce while keeping
             // all compiled external dependencies warm in `profile_target_dir`.

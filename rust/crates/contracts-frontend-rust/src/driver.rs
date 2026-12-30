@@ -962,7 +962,44 @@ fn selected_crate(plan: &DriverInvocationPlan, profile: &str) -> Result<String, 
     };
     let package = argument("-p")
         .ok_or_else(|| RustFrontendError::Driver("expected one package in driver plan".into()))?;
-    let target = package.replace('-', "_");
+    let mut explicit_targets = Vec::new();
+    for flag in ["--bin", "--example", "--bench"] {
+        let count = plan.args.iter().filter(|a| a.as_str() == flag).count();
+        if count > 1 {
+            return Err(RustFrontendError::Driver(
+                "driver plan disagrees with the ordinary crate, profile, output or wrapper selection"
+                    .into(),
+            ));
+        }
+        if count == 1 {
+            let Some(name) = argument(flag) else {
+                return Err(RustFrontendError::Driver(
+                    "driver plan disagrees with the ordinary crate, profile, output or wrapper selection"
+                        .into(),
+                ));
+            };
+            explicit_targets.push(name);
+        }
+    }
+    let has_lib = plan.args.iter().any(|a| a == "--lib");
+    if explicit_targets.len() > 1 || (has_lib && !explicit_targets.is_empty()) {
+        return Err(RustFrontendError::Driver(
+            "driver plan disagrees with the ordinary crate, profile, output or wrapper selection"
+                .into(),
+        ));
+    }
+    let target = match explicit_targets.first() {
+        Some(name) => {
+            if !is_safe_cargo_identifier(name) {
+                return Err(RustFrontendError::Driver(
+                    "driver plan disagrees with the ordinary crate, profile, output or wrapper selection"
+                        .into(),
+                ));
+            }
+            name.replace('-', "_")
+        }
+        None => package.replace('-', "_"),
+    };
     let env = |key: &str| plan.env.get(key).map(String::as_str);
     if !valid_package(package)
         || !is_safe_cargo_identifier(profile)
@@ -1220,5 +1257,6 @@ mod target_and_cfg_tests {
 
         assert!(encode_cargo_rustflags(&["bad flag".into()], &[]).is_err());
         assert!(encode_cargo_rustflags(&[], &["\0".into()]).is_err());
+        assert_eq!(selected_crate(&plan, "dev").unwrap(), "hello_world");
     }
 }

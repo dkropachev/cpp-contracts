@@ -145,15 +145,25 @@ impl Json {
     }
 }
 
+fn effective_source_span(span: Span) -> Span {
+    if span.from_expansion() {
+        let cs = span.source_callsite();
+        if cs.is_dummy() { span } else { cs }
+    } else {
+        span
+    }
+}
+
 fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
     let sm = tcx.sess.source_map();
-    let lo = sm.lookup_char_pos(span.lo());
-    let hi = sm.lookup_char_pos(span.hi());
+    let effective = effective_source_span(span);
+    let lo = sm.lookup_char_pos(effective.lo());
+    let hi = sm.lookup_char_pos(effective.hi());
     let file_lo = lo.file.name.prefer_remapped_unconditionally().to_string();
     let file_hi = hi.file.name.prefer_remapped_unconditionally().to_string();
     let base = lo.file.start_pos.0;
-    let off_lo = span.lo().0.saturating_sub(base) as i128;
-    let off_hi = span.hi().0.saturating_sub(base) as i128;
+    let off_lo = effective.lo().0.saturating_sub(base) as i128;
+    let off_hi = effective.hi().0.saturating_sub(base) as i128;
     Json::obj(vec![
         (
             "begin",
@@ -5176,7 +5186,7 @@ fn extract_function<'tcx>(
         ("qualified_name", Json::Str(qualified_name)),
         ("def_hash", Json::Str(def_hash)),
         ("source", span_to_json(tcx, span)),
-        ("source_text", tcx.sess.source_map().span_to_snippet(span).map_or(Json::Null, Json::Str)),
+        ("source_text", tcx.sess.source_map().span_to_snippet(effective_source_span(span)).map_or(Json::Null, Json::Str)),
         ("contract_docs", Json::Arr(contracts.iter().cloned().map(Json::Str).collect())),
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),

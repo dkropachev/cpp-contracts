@@ -431,18 +431,22 @@ fn parse_mini_json(s: &str) -> Option<MiniJson> {
 pub(crate) struct TraitContractTable {
     /// `(trait_path, method_name) -> encoded "cpp-contracts:v1:..."`
     entries: Vec<(String, String, String)>,
+    /// `enclosing_mod_def_id -> encoded "cpp-contracts:v1:..."` from `contract_macros!(...)`
+    macro_specs: HashMap<DefId, String>,
 }
 
 impl TraitContractTable {
     pub(crate) fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            macro_specs: HashMap::new(),
         }
     }
 
     #[allow(deprecated)]
     pub(crate) fn collect(tcx: TyCtxt<'_>) -> Self {
         let mut entries = Vec::new();
+        let mut macro_specs = HashMap::new();
         for local in tcx.iter_local_def_id() {
             if !matches!(tcx.def_kind(local), rustc_hir::def::DefKind::Const { .. }) {
                 continue;
@@ -452,6 +456,11 @@ impl TraitContractTable {
                     continue;
                 };
                 let s = doc_sym.as_str();
+                if let Some(encoded) = s.strip_prefix("cpp-contracts-macros:v1:") {
+                    let mod_def = tcx.parent_module_from_def_id(local).to_def_id();
+                    macro_specs.insert(mod_def, format!("cpp-contracts:v1:{encoded}"));
+                    continue;
+                }
                 let Some(encoded) = s.strip_prefix("cpp-contracts-trait:v1:") else {
                     continue;
                 };
@@ -491,7 +500,24 @@ impl TraitContractTable {
                 }
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            macro_specs,
+        }
+    }
+
+    fn lookup_macro_spec(&self, tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Option<&str> {
+        if self.macro_specs.is_empty() {
+            return None;
+        }
+        let mut cur = Some(tcx.parent_module_from_def_id(local_def_id).to_def_id());
+        while let Some(mod_id) = cur {
+            if let Some(spec) = self.macro_specs.get(&mod_id) {
+                return Some(spec.as_str());
+            }
+            cur = tcx.opt_parent(mod_id);
+        }
+        None
     }
 
     fn lookup(&self, trait_def_path: &str, method_name: &str) -> Option<&str> {
@@ -702,6 +728,33 @@ pub(crate) fn extract_doc_contracts_with_traits(
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // 4. Module/crate-scoped `contract_macros!(...)` for macro-expanded items
+    // (such as benchmark or CLI harness macros) whose generated functions (or
+    // attribute-macro-wrapped functions inside a macro-generated module) cannot
+    // carry inline `#[contract(...)]` attributes. Handwritten functions in
+    // non-expanded modules never inherit this fallback.
+    if out.is_empty() {
+        let mut expanded = tcx.def_span(def_id).from_expansion();
+        if !expanded {
+            let mut cur = Some(tcx.parent_module_from_def_id(local_def_id).to_def_id());
+            while let Some(mod_id) = cur {
+                if mod_id == rustc_hir::def_id::CRATE_DEF_ID.to_def_id() {
+                    break;
+                }
+                if tcx.def_span(mod_id).from_expansion() {
+                    expanded = true;
+                    break;
+                }
+                cur = tcx.opt_parent(mod_id);
+            }
+        }
+        if expanded {
+            if let Some(spec) = trait_contracts.lookup_macro_spec(tcx, local_def_id) {
+                out.push(spec.to_string());
             }
         }
     }
