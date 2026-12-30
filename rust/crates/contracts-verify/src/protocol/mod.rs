@@ -195,10 +195,12 @@ impl System {
             "unknown initial or terminal state",
         )?;
         let mut events = BTreeMap::<_, Vec<_>>::new();
-        let needs_costs = spec.claims.iter().any(|claim| match claim {
-            Claim::Response { deadline, .. } => deadline.is_some(),
-            Claim::Dispatch(site) => site.deadline.is_some(),
-            _ => false,
+        let needs_costs = std::cell::LazyCell::new(|| {
+            spec.claims.iter().any(|claim| match claim {
+                Claim::Response { deadline, .. } => deadline.is_some(),
+                Claim::Dispatch(site) => site.deadline.is_some(),
+                _ => false,
+            })
         });
         let mut costs = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -215,7 +217,7 @@ impl System {
                 seen.insert((step.from, &step.event, step.to)),
                 "duplicate transition",
             )?;
-            if let (true, Some(cost)) = (needs_costs, step.cost) {
+            if let Some(cost) = step.cost.filter(|_| *needs_costs) {
                 costs.insert((step.from, step.event.clone(), step.to), cost);
             }
             model.add_transition(step.from, &step.event, step.to);
@@ -402,7 +404,7 @@ fn compose(
     requires: &Names,
     check: impl FnOnce() -> Result<Finding>,
 ) -> Result<Finding> {
-    let mut assumptions = BTreeSet::new();
+    let mut assumptions = Names::new();
     for name in requires {
         let Some(f) = checked.get(name) else {
             return Err(VerifyError::Temporal(format!("unknown service {name}")));
@@ -410,16 +412,22 @@ fn compose(
         if !f.passed() {
             return Ok(Finding::unsupported(format!("unverified provider {name}")));
         }
-        if requires.len() == 1 {
-            let mut result = check()?;
-            result.assumptions.clone_from(&f.assumptions);
-            return Ok(result);
+        // Direct environment providers arrive in sorted order. Extend disjoint
+        // ranges directly and check for shared names only where they can overlap.
+        if assumptions.is_empty() {
+            assumptions.clone_from(&f.assumptions);
+        } else if assumptions.last() < f.assumptions.first() {
+            assumptions.extend(f.assumptions.iter().cloned());
+        } else {
+            for assumption in &f.assumptions {
+                if !assumptions.contains(assumption) {
+                    assumptions.insert(assumption.clone());
+                }
+            }
         }
-        // Merge borrowed names before cloning overlapping provider assumptions.
-        assumptions.extend(f.assumptions.iter());
     }
     let mut f = check()?;
-    f.assumptions = assumptions.into_iter().cloned().collect();
+    f.assumptions = assumptions;
     Ok(f)
 }
 
