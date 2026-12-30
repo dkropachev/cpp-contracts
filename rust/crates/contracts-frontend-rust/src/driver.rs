@@ -31,8 +31,9 @@ mod lowering;
 mod receipt;
 
 pub use receipt::{
-    parse_driver_output, ContractMetadata, Dependency, Parameter, RawDriverExtraction,
-    RawRustFunction, RustDefinition, RustExtractionReport, Translation,
+    parse_driver_output, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
+    ProgressClauseSpec, RawDriverExtraction, RawRustFunction, RustDefinition,
+    RustExtractionReport, Translation, UnsafeBoundarySpec,
 };
 
 /// Native Rust frontend implementation version.
@@ -329,6 +330,11 @@ pub fn ensure_driver_built(
 
     let stamp_path = effective_target.join(DRIVER_TOOLCHAIN_STAMP);
     atomic_write_text(&stamp_path, &format!("{}\n", info.raw_version))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stamp_path, fs::Permissions::from_mode(0o644));
+    }
     let pinned = PinnedDriver::locate_and_pin(&binary, None)?;
     Ok((pinned, info))
 }
@@ -470,25 +476,36 @@ pub fn native_frontend_identity(
     reject_symlink_ancestors(verifier_root, None)?;
     let driver_dir = verifier_root.join("rust/driver");
     let frontend_dir = verifier_root.join("rust/crates/contracts-frontend-rust");
+    let has_verifier_tree = driver_dir.join("Cargo.toml").is_file()
+        && frontend_dir.join("Cargo.toml").is_file();
 
     let mut files = BTreeMap::new();
-    for rel in [
-        "rust/driver/Cargo.toml",
-        "rust/driver/Cargo.lock",
-        "rust/driver/rust-toolchain.toml",
-        "rust/crates/contracts-frontend-rust/Cargo.toml",
-    ] {
-        let full = verifier_root.join(rel);
-        let _ = open_regular_no_symlink(&full)?;
-        files.insert(rel.to_string(), sha256_file(&full)?);
-    }
+    if has_verifier_tree || driver_binary.is_none() {
+        for rel in [
+            "rust/driver/Cargo.toml",
+            "rust/driver/Cargo.lock",
+            "rust/driver/rust-toolchain.toml",
+            "rust/crates/contracts-frontend-rust/Cargo.toml",
+        ] {
+            let full = verifier_root.join(rel);
+            let _ = open_regular_no_symlink(&full)?;
+            files.insert(rel.to_string(), sha256_file(&full)?);
+        }
 
-    collect_rs_files_no_symlink(verifier_root, &driver_dir.join("src"), &mut files)?;
-    collect_rs_files_no_symlink(verifier_root, &frontend_dir.join("src"), &mut files)?;
+        collect_rs_files_no_symlink(verifier_root, &driver_dir.join("src"), &mut files)?;
+        collect_rs_files_no_symlink(verifier_root, &frontend_dir.join("src"), &mut files)?;
+    }
 
     if let Some(bin) = driver_binary {
         let _ = open_regular_no_symlink(bin)?;
         files.insert("driver/binary".to_string(), sha256_file(bin)?);
+        if !has_verifier_tree {
+            if let Ok(exe) = std::env::current_exe() {
+                if exe.is_file() {
+                    files.insert("verifier/binary".to_string(), sha256_file(&exe)?);
+                }
+            }
+        }
     }
 
     let fingerprint = canonical_json_sha256(&files)?;

@@ -547,6 +547,10 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub package: Option<String>,
 
+    /// Explicit path to pinned `cpp-contracts-rustc-driver` binary for Rust source verification
+    #[arg(long)]
+    pub driver_bin: Option<PathBuf>,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,

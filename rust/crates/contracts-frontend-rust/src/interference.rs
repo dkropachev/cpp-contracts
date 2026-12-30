@@ -1222,11 +1222,11 @@ fn short_pkg_label(pkg_id: &str) -> String {
         .unwrap_or_else(|| pkg_id.to_string())
 }
 
-/// Map a crate-local feature name (e.g. `("scylla-cql-core", "chrono-04")`) to its
+/// Map a crate-local feature name (e.g. `("demo-core", "chrono-04")`) to its
 /// canonical active axis in `FeatureSpace`.
 ///
-/// When multiple workspace crates forward the same feature (e.g. `scylla/chrono-04`
-/// forwards to `scylla-cql-core/chrono-04`), we canonicalize onto the **leaf effect
+/// When multiple workspace crates forward the same feature (e.g. `demo-client/chrono-04`
+/// forwards to `demo-core/chrono-04`), we canonicalize onto the **leaf effect
 /// axis** (the crate that actually references the feature in AST or external deps),
 /// so forwarding aliases in wrapper crates are recognized as dead/redundant!
 fn canonical_axis_for_local_feature(
@@ -2077,8 +2077,8 @@ pub struct UsageVerificationSlice {
 }
 
 /// Match a user entrypoint selector against a symbol qualified name.
-/// Supports exact matches (`"scylla::client::session::Session::query_unpaged"`)
-/// and trailing `*` prefix wildcards (`"scylla::client::session::Session::query*"`).
+/// Supports exact matches (`"demo_client::session::Session::query_unpaged"`)
+/// and trailing `*` prefix wildcards (`"demo_client::session::Session::query*"`).
 fn entrypoint_matches(pattern: &str, qualified_name: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix('*') {
         qualified_name.starts_with(prefix)
@@ -2213,8 +2213,8 @@ pub fn shrink_verification_for_usage(
 
     // 2. Transitive call-graph closure from matched roots.
     //    When `usage.crates` is non-empty, restrict workspace-definition traversal to those
-    //    crates so downstream wrapper crates (e.g. `scylla` implementing a trait from
-    //    `scylla-cql-core`) do not pull upward into a `scylla-cql-core`-only consumer slice.
+    //    crates so downstream wrapper crates (e.g. `demo_client` implementing a trait from
+    //    `demo_core`) do not pull upward into a `demo_core`-only consumer slice.
     let allowed_crate_prefixes: Option<BTreeSet<String>> = if usage.crates.is_empty() {
         None
     } else {
@@ -2862,19 +2862,19 @@ name = "payments-app"
 version = "0.1.0"
 
 [dependencies]
-scylla = { version = "1.10", default-features = false, features = ["rustls-023", "metrics"] }
+demo-client = { version = "1.0", default-features = false, features = ["rustls", "metrics"] }
 "#,
         )
         .unwrap();
         let (defaults, feats) = extract_consumer_features_from_manifest(
             &consumer_toml,
-            &["scylla".to_string(), "scylla-cql".to_string()],
+            &["demo-client".to_string(), "demo-core".to_string()],
         )
         .unwrap();
         assert!(!defaults);
         assert_eq!(
             feats,
-            vec!["scylla/metrics".to_string(), "scylla/rustls-023".to_string()]
+            vec!["demo-client/metrics".to_string(), "demo-client/rustls".to_string()]
         );
 
         // 2. Call-graph & unpinned feature shrinking on a synthetic ProfileCoverage + FIM
@@ -2900,14 +2900,14 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
         definitions.insert(
             "d1".to_string(),
             mk_def(
-                "scylla",
-                "scylla::client::session::Session::query_unpaged",
+                "demo_client",
+                "demo_client::session::Session::query_unpaged",
                 Some("pub"),
                 vec![
                     CoverageUseEdge {
                         kind: "call".into(),
                         target: Some("d2".into()),
-                        detail: "scylla::network::tls::connect".into(),
+                        detail: "demo_client::network::tls::connect".into(),
                     },
                     CoverageUseEdge {
                         kind: "call".into(),
@@ -2919,13 +2919,13 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
         );
         definitions.insert(
             "d2".to_string(),
-            mk_def("scylla", "scylla::network::tls::connect", None, vec![]),
+            mk_def("demo_client", "demo_client::network::tls::connect", None, vec![]),
         );
         definitions.insert(
             "d3".to_string(),
             mk_def(
-                "scylla",
-                "scylla::observability::metrics::record",
+                "demo_client",
+                "demo_client::observability::metrics::record",
                 Some("pub"),
                 vec![CoverageUseEdge {
                     kind: "call".into(),
@@ -2937,10 +2937,10 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
 
         let mut invocations = BTreeMap::new();
         invocations.insert(
-            "scylla".to_string(),
+            "demo_client".to_string(),
             CoverageInvocation {
                 crate_hash: "a".repeat(16),
-                crate_name: "scylla".to_string(),
+                crate_name: "demo_client".to_string(),
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 pointer_width: 64,
                 opt_level: "0".to_string(),
@@ -2982,7 +2982,7 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
             profile: "dev".to_string(),
             raw_requests_per_profile: 8,
             candidate_closures_per_profile: 4,
-            active_axes: vec!["scylla/metrics".into(), "scylla/rustls-023".into()],
+            active_axes: vec!["demo-client/metrics".into(), "demo-client/rustls".into()],
             dead_axes: vec!["--no-default-features".into()],
             dead_axis_reduction_factor: 2,
             effective_space_size: 4,
@@ -2993,8 +2993,8 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
             edges: vec![],
             components: vec![],
             item_feature_footprints: BTreeMap::from([
-                ("scylla::src/network/tls.rs::fn:connect".to_string(), vec!["scylla/rustls-023".to_string()]),
-                ("scylla::src/observability/metrics.rs::fn:record".to_string(), vec!["scylla/metrics".to_string()]),
+                ("demo-client::src/network/tls.rs::fn:connect".to_string(), vec!["demo-client/rustls".to_string()]),
+                ("demo-client::src/observability/metrics.rs::fn:record".to_string(), vec!["demo-client/metrics".to_string()]),
             ]),
             file_feature_footprints: BTreeMap::new(),
             proof_status: ProofStatus::Unproved,
@@ -3002,38 +3002,38 @@ scylla = { version = "1.10", default-features = false, features = ["rustls-023",
         };
 
         // Unpinned user slice calling only `query_unpaged`: should keep `d1`+`d2`, drop `d3` and `histogram` boundary,
-        // and prune `scylla/metrics` as usage-irrelevant!
+        // and prune `demo-client/metrics` as usage-irrelevant!
         let usage = UsageConfig {
             consumer_name: Some("query-only".into()),
             features: vec![],
             no_default_features: true,
             pin_features: false,
             consumer_manifest: None,
-            entrypoints: vec!["scylla::client::session::Session::query_unpaged".into()],
+            entrypoints: vec!["demo_client::session::Session::query_unpaged".into()],
             crates: vec![],
         };
         let slice = shrink_verification_for_usage(&prof, &fim, &usage).unwrap();
         assert_eq!(slice.reachable_definitions_count, 2);
         assert_eq!(slice.reachable_boundaries_count, 1);
-        assert_eq!(slice.relevant_active_axes, vec!["scylla/rustls-023"]);
-        assert_eq!(slice.pruned_irrelevant_axes, vec!["scylla/metrics"]);
+        assert_eq!(slice.relevant_active_axes, vec!["demo-client/rustls"]);
+        assert_eq!(slice.pruned_irrelevant_axes, vec!["demo-client/metrics"]);
         assert_eq!(slice.shrunk_feature_configs, 2);
         assert_eq!(slice.proof_status, ProofStatus::Unproved);
 
         // Unknown entrypoint must fail closed!
         let bad_usage = UsageConfig {
-            entrypoints: vec!["scylla::nonexistent::symbol".into()],
+            entrypoints: vec!["demo_client::nonexistent::symbol".into()],
             ..usage
         };
         assert!(shrink_verification_for_usage(&prof, &fim, &bad_usage).is_err());
 
         // SVH normalizer strips DefId hash, ExpnHash, DPH, and span ID
         let normalized = normalize_rustc_svh_tokens(
-            r#"DefId(0:787 ~ scylla_cql[0afd]::frame) ExpnHash(Fingerprint(12, 34)) "307db24abc1f5752-b5be4a0c009dadb5" err (#273)"#,
+            r#"DefId(0:787 ~ demo_core[0afd]::frame) ExpnHash(Fingerprint(12, 34)) "307db24abc1f5752-b5be4a0c009dadb5" err (#273)"#,
         );
         assert_eq!(
             normalized,
-            r#"DefId(~ scylla_cql[H]::frame) ExpnHash(<FP>) "<DPH>" err (#<SPAN>)"#
+            r#"DefId(~ demo_core[H]::frame) ExpnHash(<FP>) "<DPH>" err (#<SPAN>)"#
         );
     }
 }

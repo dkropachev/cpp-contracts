@@ -124,9 +124,11 @@ fn only_resolved_typed_predicates_are_ready() {
     for (clause, ready) in [
         ("((result == x) && ((x & 1) <= 1))", true),
         ("(result == x.wrapping_add(1))", true),
+        ("(result == x + 1)", true),
+        ("(result == if x == 0 { 1 } else { x })", true),
         ("(result == x.wrapping_add(true))", false),
-        ("(result == 4294967296)", false),
-        ("(result == 1u16)", false),
+        ("(result == 4294967296u32)", false),
+        ("machine(result == 1u16)", false),
         ("(result && true)", false),
     ] {
         let mut raw = fixture();
@@ -334,38 +336,5 @@ fn real_cargo_wrapper() {
             ("waiter", Translation::Unsupported { .. }) => assert!(!f.coroutines.is_empty()),
             (path, other) => panic!("unexpected {path}: {other:?}"),
         }
-    }
-}
-
-#[test]
-#[ignore = "set SCYLLA_RECEIPTS to the three retained compiler output directories"]
-fn observed_scylla_snapshot() {
-    let dir = PathBuf::from(env::var_os("SCYLLA_RECEIPTS").unwrap());
-    for (pkg, total, expected) in [
-        ("scylla", 1949, 6),
-        ("scylla-cql", 253, 0),
-        ("scylla-cql-core", 1191, 2),
-    ] {
-        let raw = fs::read_to_string(dir.join(pkg).join("extraction.json")).unwrap();
-        let data: Value = serde_json::from_str(&raw).unwrap();
-        let report = parse_driver_output(&raw, data["nonce"].as_str().unwrap(), "dev").unwrap();
-        assert_eq!(report.units.len(), total);
-        assert_eq!(report.extraction.functions.len(), total);
-        let mut shared = 0;
-        for (i, row) in report.units.iter().enumerate() {
-            assert_eq!(row.function_index, i);
-            let f = &report.extraction.functions[i];
-            assert_eq!(serde_json::to_value(f).unwrap(), data["functions"][i]);
-            if let Translation::Shared { unit } = &row.translation {
-                unit.validate().unwrap();
-                assert_eq!(unit.contract.proof_status, ProofStatus::Unproved);
-                let encoded = serde_json::to_string(unit).unwrap();
-                serde_json::from_str::<contracts_frontend_rust::SharedVerificationUnit>(&encoded)
-                    .unwrap();
-                shared += 1;
-            }
-        }
-        assert_eq!(shared, expected, "{pkg}");
-        eprintln!("{pkg}: {total} definitions, {shared} shared IR units");
     }
 }

@@ -1521,3 +1521,110 @@ fn independent_scalar_constraints_guide_witness_and_counterexample_search() {
     let cex = find_scalar_counterexample(&unit, None).unwrap().unwrap();
     assert_eq!(cex.arguments, [8765, 90, 91, 92, 93, 94]);
 }
+
+#[test]
+fn signed_rust_comparisons_emit_sign_bit_xor_in_program_and_contract() {
+    use contracts_frontend_rust::{
+        ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedContract, SharedExpr,
+        SharedLanguage, SharedParameter, SharedType, SharedVerificationUnit, SourceLocation,
+        SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
+    };
+
+    let i32_ty = SharedType::Integer {
+        bits: 32,
+        signed: true,
+        source_type: Some("i32".into()),
+    };
+    let bool_ty = SharedType::bool_type();
+    let span = SourceSpan {
+        begin: SourceLocation {
+            file: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+            offset: 0,
+        },
+        end: SourceLocation {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 1,
+            offset: 40,
+        },
+    };
+    let unit = SharedVerificationUnit {
+        schema_version: SHARED_IR_SCHEMA_VERSION,
+        semantics: SHARED_IR_SEMANTICS.into(),
+        language: SharedLanguage::Rust,
+        id: format!("rustc:{}", "b".repeat(64)),
+        qualified_name: "demo::less_i32".into(),
+        profile: "dev".into(),
+        source: span,
+        source_sha256: "a".repeat(64),
+        parameters: vec![
+            SharedParameter {
+                name: "a".into(),
+                ty: i32_ty.clone(),
+                source_type: "i32".into(),
+            },
+            SharedParameter {
+                name: "b".into(),
+                ty: i32_ty.clone(),
+                source_type: "i32".into(),
+            },
+        ],
+        return_type: bool_ty.clone(),
+        body: Some(SharedExpr::Binary {
+            operator: "<".into(),
+            left: Box::new(SharedExpr::Parameter {
+                name: "a".into(),
+                ty: i32_ty.clone(),
+            }),
+            right: Box::new(SharedExpr::Parameter {
+                name: "b".into(),
+                ty: i32_ty,
+            }),
+            ty: bool_ty.clone(),
+            domain: ExprDomain {
+                arithmetic: ArithmeticDomain::NonArithmetic,
+                ty: bool_ty,
+                overflow: OverflowMode::NotApplicable,
+            },
+            requires: Vec::new(),
+            outcomes: vec![OutcomeKind::Normal],
+        }),
+        contract: SharedContract {
+            annotation_status: AnnotationStatus::Ready,
+            proof_status: ProofStatus::Unproved,
+            requires: Vec::new(),
+            ensures: vec!["result == (a < b)".into()],
+            modifies: Vec::new(),
+            invariants: Vec::new(),
+            progress: None,
+            assumptions: Vec::new(),
+        },
+        lifetime_extensions: BTreeMap::new(),
+        fingerprint: String::new(),
+    }
+    .seal()
+    .unwrap();
+
+    let artifacts = generate_shared_scalar_artifacts(&unit).unwrap();
+    assert!(
+        artifacts
+            .antt_program_term
+            .contains("(less (xor_bits (parameter 0) (literal 2147483648)) (xor_bits (parameter 1) (literal 2147483648)))"),
+        "program term must sign-flip i32 operands: {}",
+        artifacts.antt_program_term
+    );
+    assert!(
+        artifacts
+            .antt_source
+            .contains("(ltb (bit_xor p0 2147483648) (bit_xor p1 2147483648))"),
+        "contract postcondition must sign-flip ToMath(i32) operands: {}",
+        artifacts.antt_source
+    );
+    assert!(
+        artifacts.antt_source.contains("grind (bit_laws,"),
+        "signed comparison must invoke grind with bit_laws: {}",
+        artifacts.antt_source
+    );
+}

@@ -10,6 +10,9 @@ pub mod async_mir;
 pub mod concurrency;
 pub mod ownership;
 pub mod scalar;
+pub mod source;
+pub mod stateful;
+pub mod structural;
 
 pub use async_mir::{
     check_boolean_poll_progress, check_coroutine_frame, check_nested_future_progress,
@@ -36,3 +39,4 @@ pub use scalar::{
     CollectionBoundsResult, MirScalarPreservationReport, SliceBoundsSpec, StructFieldSpec,
     StructuredCheckResult, StructuredValueSpec,
 };
+pub use source::verify_rust_extraction_report;

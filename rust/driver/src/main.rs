@@ -175,17 +175,173 @@ fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
     ])
 }
 
-// A fieldless, non-dropping enum with unsigned repr is observed by its
+// A fieldless, non-dropping enum with integer repr is observed by its
 // logical discriminant. Keep the mapping alongside the typed MIR receipt.
 fn enum_output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<ty::AdtDef<'tcx>> {
     let TyKind::Adt(def, args) = ty.kind() else { return None; };
-    (def.is_enum() && args.is_empty() && !def.has_dtor(tcx)
+    (def.is_enum()
+        && args.types().next().is_none()
+        && args.consts().next().is_none()
+        && !def.has_dtor(tcx)
         && def.variants().iter().all(|v| v.fields.is_empty())
-        && matches!(ty.discriminant_ty(tcx).kind(), TyKind::Uint(_))).then_some(*def)
+        && matches!(ty.discriminant_ty(tcx).kind(), TyKind::Uint(_) | TyKind::Int(_)))
+    .then_some(*def)
+}
+
+// A 1-field non-dropping newtype struct wrapping a scalar or fieldless enum
+// (excluding `NonZero<T>`, which carries an additional nonzero invariant).
+fn scalar_newtype_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let TyKind::Adt(def, args) = ty.kind() else { return None; };
+    if !def.is_struct()
+        || def.has_dtor(tcx)
+        || tcx.is_diagnostic_item(rustc_span::sym::NonZero, def.did())
+    {
+        return None;
+    }
+    let fields = &def.non_enum_variant().fields;
+    if fields.len() != 1 {
+        return None;
+    }
+    let inner = fields[rustc_abi::FieldIdx::from_usize(0)]
+        .ty(tcx, args)
+        .skip_norm_wip();
+    (matches!(inner.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+        || enum_output(tcx, inner).is_some())
+    .then_some(inner)
+}
+
+fn has_type_or_const_generics(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::DefId) -> bool {
+    let mut cur = Some(def_id);
+    while let Some(id) = cur {
+        let g = tcx.generics_of(id);
+        if g.own_params
+            .iter()
+            .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+        {
+            return true;
+        }
+        cur = g.parent;
+    }
+    false
+}
+
+fn discriminant_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, bits: u128) -> Json {
+    match ty.discriminant_ty(tcx).kind() {
+        TyKind::Int(kind) => Json::Int(signed_value(tcx, *kind, bits)),
+        _ => Json::Uint(bits),
+    }
+}
+
+// A monomorphic non-dropping enum with integer repr where at least one variant
+// carries a single scalar (or fieldless-enum / 1-field scalar-newtype) payload
+// and every other variant has 0 or 1 scalar payload (e.g. `Option<T>`, `Result<T, E>`).
+struct TaggedEnumInfo<'tcx> {
+    discr_ty: Ty<'tcx>,
+    /// (discriminant_bits, variant_name, Option<scalar_payload_ty>)
+    variants: Vec<(u128, String, Option<Ty<'tcx>>)>,
+}
+
+fn tagged_scalar_enum_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<TaggedEnumInfo<'tcx>> {
+    let TyKind::Adt(def, args) = ty.kind() else { return None; };
+    if !def.is_enum()
+        || def.has_dtor(tcx)
+        || enum_output(tcx, ty).is_some()
+        || !matches!(ty.discriminant_ty(tcx).kind(), TyKind::Uint(_) | TyKind::Int(_))
+    {
+        return None;
+    }
+    if def.variants().is_empty() {
+        return None;
+    }
+    let mut variants = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut any_payload = false;
+    for (index, variant) in def.variants().iter_enumerated() {
+        let bits = def.discriminant_for_variant(tcx, index).val;
+        let vname = variant.name.to_string();
+        if vname == "tag" || !seen_names.insert(vname.clone()) {
+            return None;
+        }
+        let payload_ty = match variant.fields.len() {
+            0 => None,
+            1 => {
+                let fty = variant.fields.iter().next()?.ty(tcx, args).skip_norm_wip();
+                let scalar = projectable_scalar_field(tcx, fty, true)?;
+                any_payload = true;
+                Some(scalar)
+            }
+            _ => return None,
+        };
+        variants.push((bits, vname, payload_ty));
+    }
+    any_payload.then_some(TaggedEnumInfo {
+        discr_ty: ty.discriminant_ty(tcx),
+        variants,
+    })
+}
+
+fn default_scalar_literal<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, id: String, span: Span) -> Json {
+    let ty_eff = nonzero_scalar(tcx, ty).unwrap_or(ty);
+    let ty_j = output_type(tcx, ty_eff);
+    let val = match ty_eff.kind() {
+        TyKind::Bool => Json::Bool(false),
+        TyKind::Int(_) => Json::Int(0),
+        _ if enum_output(tcx, ty_eff).is_some() => {
+            let def = enum_output(tcx, ty_eff).unwrap();
+            let bits = def
+                .variants()
+                .iter_enumerated()
+                .next()
+                .map(|(i, _)| def.discriminant_for_variant(tcx, i).val)
+                .unwrap_or(0);
+            discriminant_json(tcx, ty_eff, bits)
+        }
+        _ => Json::Uint(0),
+    };
+    Json::obj(vec![
+        ("id", Json::Str(id)),
+        ("op", Json::Str("literal".into())),
+        ("source", span_to_json(tcx, span)),
+        ("type", ty_j),
+        ("value", val),
+    ])
+}
+
+// A non-dropping struct with >= 2 fields where every field is a projectable
+// scalar (e.g., `FrameParams`, `BatchRoutingHint`, `CqlDuration`, `Duration`).
+fn scalar_struct_output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Vec<(String, Ty<'tcx>)>> {
+    let TyKind::Adt(def, args) = ty.kind() else { return None; };
+    if !def.is_struct() || def.has_dtor(tcx) {
+        return None;
+    }
+    let fields = &def.non_enum_variant().fields;
+    if fields.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    let mut seen = HashSet::new();
+    for field in fields {
+        let name = field.name.to_string();
+        if name == "tag" || !seen.insert(name.clone()) {
+            return None;
+        }
+        let fty = field.ty(tcx, args).skip_norm_wip();
+        let scalar = projectable_scalar_field(tcx, fty, true)?;
+        out.push((name, scalar));
+    }
+    Some(out)
 }
 
 fn output_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
-    ty_to_json(tcx, if enum_output(tcx, ty).is_some() { ty.discriminant_ty(tcx) } else { ty })
+    if enum_output(tcx, ty).is_some() || tagged_scalar_enum_info(tcx, ty).is_some() {
+        ty_to_json(tcx, ty.discriminant_ty(tcx))
+    } else if let Some(inner) = scalar_newtype_inner(tcx, ty) {
+        output_type(tcx, inner)
+    } else if scalar_struct_output(tcx, ty).is_some() {
+        ty_to_json(tcx, tcx.types.u8)
+    } else {
+        ty_to_json(tcx, ty)
+    }
 }
 
 fn ty_to_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
@@ -304,17 +460,51 @@ fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
 }
 
 #[derive(Debug, Clone)]
+struct TaggedFieldSlots {
+    tag_slot: usize,
+    discriminants: Vec<u128>,
+    /// (variant_name, slot_index_in_values)
+    payload_slots: Vec<(String, usize)>,
+    /// variant_idx -> index in payload_slots
+    payload_by_variant: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone)]
 enum SymVal {
     Expr(Json),
+    SharedScalar(Json),
+    SharedVecLen(Json),
     Mutable { parameter: String, value: Json },
     Guard(ownership::Guard),
     Loan(Local),
     Array { shared: bool, elements: Vec<Json> },
     ByteSlice { length: Json, bytes: BTreeMap<u128, Json> },
-    // A non-escaping parameter. Only integer fields and shared reads are
-    // permitted. Replacing a field updates the path-local symbolic store.
-    Projected { shared: bool, record: bool, exclusive: Vec<String>, values: Vec<Json> },
-    Enum { shared: bool, tag: Json, payloads: Vec<Option<Json>>, active: Option<usize> },
+    // A non-escaping parameter. Only scalar fields (and optional 1-level nested
+    // scalar struct / tagged-enum / Vec::len fields) are projected; unprojected fields fail closed on read/write.
+    Projected {
+        shared: bool,
+        record: bool,
+        exclusive: Vec<String>,
+        values: Vec<Json>,
+        field_slots: Vec<Option<usize>>,
+        nested_fields: HashMap<(usize, usize), usize>,
+        tagged_fields: HashMap<Vec<usize>, TaggedFieldSlots>,
+        vec_len_slots: HashMap<Vec<usize>, usize>,
+    },
+    Enum {
+        shared: bool,
+        tag: Json,
+        discriminants: Vec<u128>,
+        payloads: Vec<Option<Json>>,
+        active: Option<usize>,
+    },
+    TaggedValue {
+        tag: Json,
+        discriminants: Vec<u128>,
+        payload_fields: Vec<(String, Json)>,
+        payload_by_variant: Vec<Option<usize>>,
+        active: Option<usize>,
+    },
     Discriminant { source: Local, tag: Json },
     CheckedTuple {
         op: &'static str,
@@ -423,27 +613,123 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             return Ok(value);
         }
+        if let Some(SymVal::SharedScalar(value)) = env.get(&place.local) {
+            if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
+                return Ok(value.clone());
+            }
+            return Err("shared scalar reference may only be dereferenced".into());
+        }
+        if let Some(SymVal::SharedVecLen(_)) = env.get(&place.local) {
+            return Err("shared Vec reference may only be queried for length".into());
+        }
         if let Some(SymVal::Mutable { value, .. }) = env.get(&place.local) {
             if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
                 return Ok(value.clone());
             }
             return Err("moving or reborrowing an exclusive reference requires a lifetime proof".into());
         }
-        if let Some(SymVal::Enum { payloads, active, .. }) = env.get(&place.local) {
-            if let [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)] = place.projection.as_ref() {
-                if *active == Some(variant.index()) && field.index() == 0 {
-                    return payloads[variant.index()].clone().ok_or("missing enum payload".into());
+        if let Some(SymVal::Enum { shared, tag, payloads, active, .. }) = env.get(&place.local) {
+            let proj = place.projection.as_ref();
+            let direct_payload = match (*shared, proj) {
+                (false, [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)])
+                | (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)])
+                    if *active == Some(variant.index()) && field.index() == 0 =>
+                {
+                    Some(variant.index())
                 }
+                (false, [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _), mir::ProjectionElem::Field(inner, _)])
+                | (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _), mir::ProjectionElem::Field(inner, _)])
+                    if *active == Some(variant.index()) && field.index() == 0 && inner.index() == 0 =>
+                {
+                    Some(variant.index())
+                }
+                _ => None,
+            };
+            if let Some(v_idx) = direct_payload {
+                return payloads[v_idx].clone().ok_or("missing enum payload".into());
+            }
+            if payloads.iter().all(|p| p.is_none())
+                && matches!((*shared, proj), (false, []) | (true, [mir::ProjectionElem::Deref]))
+            {
+                return Ok(tag.clone());
             }
             return Err("payload access requires a matching discriminant branch".into());
         }
-        if let Some(SymVal::Projected { shared, record, exclusive, values }) = env.get(&place.local) {
-            use mir::ProjectionElem::{Deref, Field};
-            let index = match (*shared || !exclusive.is_empty(), *record, place.projection.as_ref()) {
-                (true, false, [Deref]) => 0,
-                (true, true, [Deref, Field(field, _)]) | (false, true, [Field(field, _)]) => field.index(),
-                _ => return Err("projected input may only be read as a scalar".into()),
+        if let Some(SymVal::TaggedValue { payload_fields, payload_by_variant, active, .. }) = env.get(&place.local) {
+            let proj = place.projection.as_ref();
+            if let [mir::ProjectionElem::Field(field, _)] = proj {
+                if let Some((_, val)) = payload_fields.get(field.index()) {
+                    return Ok(val.clone());
+                }
+            }
+            let hit = match proj {
+                [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)]
+                    if *active == Some(variant.index()) && field.index() == 0 =>
+                {
+                    Some(variant.index())
+                }
+                [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _), mir::ProjectionElem::Field(inner, _)]
+                    if *active == Some(variant.index()) && field.index() == 0 && inner.index() == 0 =>
+                {
+                    Some(variant.index())
+                }
+                _ => None,
             };
+            if let Some(v_idx) = hit {
+                if let Some(Some(p_idx)) = payload_by_variant.get(v_idx) {
+                    return Ok(payload_fields[*p_idx].1.clone());
+                }
+            }
+            return Err("tagged value payload access requires a matching discriminant branch".into());
+        }
+        if let Some(SymVal::Projected { shared, record, exclusive, values, field_slots, nested_fields, tagged_fields, .. }) = env.get(&place.local) {
+            use mir::ProjectionElem::{Deref, Downcast, Field};
+            let by_ref = *shared || !exclusive.is_empty();
+            let slot = match (by_ref, *record, place.projection.as_ref()) {
+                (true, false, [Deref]) => Some(0),
+                (true, true, [Deref, Field(field, _)]) | (false, true, [Field(field, _)]) => {
+                    field_slots.get(field.index()).copied().flatten()
+                }
+                (true, true, [Deref, Field(f1, _), Field(f2, _)])
+                | (false, true, [Field(f1, _), Field(f2, _)]) => {
+                    if let Some(&s) = nested_fields.get(&(f1.index(), f2.index())) {
+                        Some(s)
+                    } else if f2.index() == 0 {
+                        // Unwrapping a 1-field scalar newtype stored directly in f1.
+                        field_slots.get(f1.index()).copied().flatten()
+                    } else {
+                        None
+                    }
+                }
+                (true, true, [Deref, Field(f1, _), Downcast(_, v), Field(inner, _)])
+                | (false, true, [Field(f1, _), Downcast(_, v), Field(inner, _)])
+                    if inner.index() == 0 =>
+                {
+                    tagged_fields.get(&vec![f1.index()]).and_then(|tf| {
+                        tf.payload_by_variant
+                            .get(v.index())
+                            .copied()
+                            .flatten()
+                            .map(|pi| tf.payload_slots[pi].1)
+                    })
+                }
+                (true, true, [Deref, Field(f1, _), Field(f2, _), Downcast(_, v), Field(inner, _)])
+                | (false, true, [Field(f1, _), Field(f2, _), Downcast(_, v), Field(inner, _)])
+                    if inner.index() == 0 =>
+                {
+                    tagged_fields
+                        .get(&vec![f1.index(), f2.index()])
+                        .and_then(|tf| {
+                            tf.payload_by_variant
+                                .get(v.index())
+                                .copied()
+                                .flatten()
+                                .map(|pi| tf.payload_slots[pi].1)
+                        })
+                }
+                _ => None,
+            };
+            let index = slot.ok_or("projected input may only be read as a scalar")?;
             let mut value = values.get(index).ok_or("unknown input field")?.clone();
             if let Json::Obj(node) = &mut value {
                 if matches!(node.get("op"), Some(Json::Str(op)) if op == "parameter") {
@@ -478,6 +764,13 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ]));
                         }
                     }
+                    if field_idx.index() == 0
+                        && scalar_newtype_inner(self.tcx, self.body.local_decls[place.local].ty).is_some()
+                    {
+                        if let Some(SymVal::Expr(e)) = env.get(&place.local) {
+                            return Ok(e.clone());
+                        }
+                    }
                 }
             }
             return Err(format!("unsupported place projection in MIR at {:?}", span));
@@ -487,7 +780,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
                 SymVal::Loan(_) | SymVal::Guard(_) => return Err("guard or loan cannot be copied as a scalar".into()),
-                SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
+                SymVal::SharedScalar(_) | SymVal::SharedVecLen(_) | SymVal::TaggedValue { .. } | SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -539,6 +832,13 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ("type", ty_to_json(self.tcx, ty)),
                 ("value", Json::Uint(bits)),
             ])),
+            (_, Some(bits)) if enum_output(self.tcx, ty).is_some() => Ok(Json::obj(vec![
+                ("id", Json::Str(self.fresh_id())),
+                ("op", Json::Str("literal".into())),
+                ("source", span_to_json(self.tcx, span)),
+                ("type", output_type(self.tcx, ty)),
+                ("value", discriminant_json(self.tcx, ty, bits)),
+            ])),
             _ => Err(format!("unsupported constant `{c}` of type `{ty}`")),
         }
     }
@@ -556,27 +856,287 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
 
     fn eval_rvalue(&mut self, rvalue: &Rvalue<'tcx>, target_ty: Ty<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<SymVal, String> {
         match rvalue {
-            Rvalue::Ref(_, mir::BorrowKind::Shared, place)
-                if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) => {
-                match env.get(&place.local) {
-                    Some(slice @ SymVal::ByteSlice { .. }) => Ok(slice.clone()),
-                    _ => Err("unmodelled shared reborrow".into()),
+            Rvalue::Ref(_, mir::BorrowKind::Shared, place) => {
+                if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
+                    match env.get(&place.local) {
+                        Some(slice @ SymVal::ByteSlice { .. }) => return Ok(slice.clone()),
+                        Some(en @ SymVal::Enum { shared: true, .. }) => return Ok(en.clone()),
+                        Some(proj @ SymVal::Projected { shared: true, exclusive, .. })
+                            if exclusive.is_empty() =>
+                        {
+                            return Ok(proj.clone());
+                        }
+                        Some(SymVal::SharedScalar(v)) => return Ok(SymVal::SharedScalar(v.clone())),
+                        _ => {}
+                    }
                 }
+                if place.projection.is_empty() {
+                    if let Some(SymVal::Enum { shared: false, tag, discriminants, payloads, active }) = env.get(&place.local) {
+                        return Ok(SymVal::Enum {
+                            shared: true,
+                            tag: tag.clone(),
+                            discriminants: discriminants.clone(),
+                            payloads: payloads.clone(),
+                            active: *active,
+                        });
+                    }
+                    if let Some(SymVal::Projected { shared: false, record, exclusive, values, field_slots, nested_fields, tagged_fields, vec_len_slots }) = env.get(&place.local) {
+                        if exclusive.is_empty() {
+                            return Ok(SymVal::Projected {
+                                shared: true,
+                                record: *record,
+                                exclusive: Vec::new(),
+                                values: values.clone(),
+                                field_slots: field_slots.clone(),
+                                nested_fields: nested_fields.clone(),
+                                tagged_fields: tagged_fields.clone(),
+                                vec_len_slots: vec_len_slots.clone(),
+                            });
+                        }
+                    }
+                    if let Some(tv @ SymVal::TaggedValue { .. }) = env.get(&place.local) {
+                        return Ok(tv.clone());
+                    }
+                }
+                if let Some(SymVal::Projected { shared, exclusive, values, tagged_fields, vec_len_slots, .. }) = env.get(&place.local) {
+                    let by_ref = *shared || !exclusive.is_empty();
+                    let key = match (by_ref, place.projection.as_ref()) {
+                        (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)])
+                        | (false, [mir::ProjectionElem::Field(f, _)]) => Some(vec![f.index()]),
+                        (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)])
+                        | (false, [mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)]) => {
+                            Some(vec![f1.index(), f2.index()])
+                        }
+                        _ => None,
+                    };
+                    if let Some(k) = key {
+                        if let Some(&len_slot) = vec_len_slots.get(&k) {
+                            return Ok(SymVal::SharedVecLen(values[len_slot].clone()));
+                        }
+                        if let Some(tf) = tagged_fields.get(&k) {
+                            let payload_fields = tf
+                                .payload_slots
+                                .iter()
+                                .map(|(vname, slot)| (vname.clone(), values[*slot].clone()))
+                                .collect();
+                            return Ok(SymVal::TaggedValue {
+                                tag: values[tf.tag_slot].clone(),
+                                discriminants: tf.discriminants.clone(),
+                                payload_fields,
+                                payload_by_variant: tf.payload_by_variant.clone(),
+                                active: None,
+                            });
+                        }
+                    }
+                }
+                if let Ok(val) = self.eval_place(place, env, span) {
+                    return Ok(SymVal::SharedScalar(val));
+                }
+                Err("unmodelled shared reborrow".into())
+            }
+            Rvalue::Aggregate(kind, _) if enum_output(self.tcx, target_ty).is_some() => {
+                let def = enum_output(self.tcx, target_ty).unwrap();
+                let mir::AggregateKind::Adt(_, variant, ..) = **kind else {
+                    return Err("expected an enum constructor".into());
+                };
+                let bits = def.discriminant_for_variant(self.tcx, variant).val;
+                Ok(SymVal::Expr(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("literal".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", output_type(self.tcx, target_ty)),
+                    ("value", discriminant_json(self.tcx, target_ty, bits)),
+                ])))
+            }
+            Rvalue::Aggregate(kind, operands)
+                if tagged_scalar_enum_info(self.tcx, target_ty).is_some() =>
+            {
+                let info = tagged_scalar_enum_info(self.tcx, target_ty).unwrap();
+                let mir::AggregateKind::Adt(_, variant, ..) = **kind else {
+                    return Err("expected a tagged enum constructor".into());
+                };
+                let v_idx = variant.index();
+                let (bits, _, _) = info.variants.get(v_idx).ok_or("invalid enum variant")?;
+                let tag = Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("literal".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ty_to_json(self.tcx, info.discr_ty)),
+                    ("value", discriminant_json(self.tcx, target_ty, *bits)),
+                ]);
+                let discriminants = info.variants.iter().map(|(b, _, _)| *b).collect();
+                let mut payload_fields = Vec::new();
+                let mut payload_by_variant = Vec::new();
+                for (i, (_, vname, pty_opt)) in info.variants.iter().enumerate() {
+                    if let Some(pty) = pty_opt {
+                        let p_idx = payload_fields.len();
+                        let val = if i == v_idx {
+                            let op = operands
+                                .get(rustc_abi::FieldIdx::from_usize(0))
+                                .ok_or("missing tagged enum payload operand")?;
+                            self.eval_operand(op, env, span)?
+                        } else {
+                            let id = self.fresh_id();
+                            default_scalar_literal(self.tcx, *pty, id, span)
+                        };
+                        payload_fields.push((vname.clone(), val));
+                        payload_by_variant.push(Some(p_idx));
+                    } else {
+                        payload_by_variant.push(None);
+                    }
+                }
+                Ok(SymVal::TaggedValue {
+                    tag,
+                    discriminants,
+                    payload_fields,
+                    payload_by_variant,
+                    active: Some(v_idx),
+                })
+            }
+            Rvalue::Aggregate(kind, operands)
+                if scalar_struct_output(self.tcx, target_ty).is_some() =>
+            {
+                let fields = scalar_struct_output(self.tcx, target_ty).unwrap();
+                let mir::AggregateKind::Adt(..) = **kind else {
+                    return Err("expected a struct constructor".into());
+                };
+                if operands.len() != fields.len() {
+                    return Err("mismatched struct field count".into());
+                }
+                let mut payload_fields = Vec::with_capacity(fields.len());
+                for (i, (fname, _)) in fields.into_iter().enumerate() {
+                    let val = self.eval_operand(&operands[rustc_abi::FieldIdx::from_usize(i)], env, span)?;
+                    payload_fields.push((fname, val));
+                }
+                let tag = Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("literal".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
+                    ("value", Json::Uint(0)),
+                ]);
+                Ok(SymVal::TaggedValue {
+                    tag,
+                    discriminants: vec![0],
+                    payload_fields,
+                    payload_by_variant: vec![None],
+                    active: Some(0),
+                })
+            }
+            Rvalue::Aggregate(kind, operands)
+                if scalar_newtype_inner(self.tcx, target_ty).is_some() && operands.len() == 1 =>
+            {
+                let mir::AggregateKind::Adt(..) = **kind else {
+                    return Err("expected a struct constructor".into());
+                };
+                let inner = self.eval_operand(&operands[rustc_abi::FieldIdx::from_usize(0)], env, span)?;
+                Ok(SymVal::Expr(inner))
             }
             Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
                 Ok(SymVal::Expr(Self::slice_length(op, env)?))
             }
             Rvalue::Discriminant(place) => {
-                let Some(SymVal::Enum { shared, tag, .. }) = env.get(&place.local) else {
-                    return Err("discriminant requires a supported enum input".into());
-                };
-                if !matches!((*shared, place.projection.as_ref()),
-                    (false, []) | (true, [mir::ProjectionElem::Deref])) {
+                if let Some(SymVal::Enum { shared, tag, .. }) = env.get(&place.local) {
+                    if matches!((*shared, place.projection.as_ref()),
+                        (false, []) | (true, [mir::ProjectionElem::Deref])) {
+                        return Ok(SymVal::Discriminant { source: place.local, tag: tag.clone() });
+                    }
                     return Err("enum discriminant must refer to the original input".into());
                 }
-                Ok(SymVal::Discriminant { source: place.local, tag: tag.clone() })
+                if let Some(SymVal::TaggedValue { tag, .. }) = env.get(&place.local) {
+                    if place.projection.is_empty() {
+                        return Ok(SymVal::Discriminant { source: place.local, tag: tag.clone() });
+                    }
+                }
+                if let Some(SymVal::Projected { shared, exclusive, values, tagged_fields, .. }) = env.get(&place.local) {
+                    let by_ref = *shared || !exclusive.is_empty();
+                    let key = match (by_ref, place.projection.as_ref()) {
+                        (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)])
+                        | (false, [mir::ProjectionElem::Field(f, _)]) => Some(vec![f.index()]),
+                        (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)])
+                        | (false, [mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)]) => {
+                            Some(vec![f1.index(), f2.index()])
+                        }
+                        _ => None,
+                    };
+                    if let Some(k) = key {
+                        if let Some(tf) = tagged_fields.get(&k) {
+                            return Ok(SymVal::Expr(values[tf.tag_slot].clone()));
+                        }
+                    }
+                }
+                // Fieldless enum stored in a projected struct field or scalar expression.
+                if enum_output(self.tcx, place.ty(self.body, self.tcx).ty).is_some() {
+                    if let Ok(tag) = self.eval_place(place, env, span) {
+                        return Ok(SymVal::Expr(tag));
+                    }
+                }
+                Err("discriminant requires a supported enum input".into())
             }
-            Rvalue::Use(op, _) => Ok(SymVal::Expr(self.eval_operand(op, env, span)?)),
+            Rvalue::Use(op, _) => {
+                if let Operand::Copy(place) | Operand::Move(place) = op {
+                    if place.projection.is_empty() {
+                        if let Some(tv @ SymVal::TaggedValue { .. }) = env.get(&place.local) {
+                            return Ok(tv.clone());
+                        }
+                        if let Some(SymVal::Enum { shared: false, tag, discriminants, payloads, active }) = env.get(&place.local) {
+                            if let Some(info) = tagged_scalar_enum_info(self.tcx, target_ty) {
+                                let mut payload_fields = Vec::new();
+                                let mut payload_by_variant = Vec::new();
+                                for (i, (_, vname, pty_opt)) in info.variants.iter().enumerate() {
+                                    if pty_opt.is_some() {
+                                        let p_idx = payload_fields.len();
+                                        let val = payloads
+                                            .get(i)
+                                            .and_then(|o| o.clone())
+                                            .ok_or("missing enum payload for copy")?;
+                                        payload_fields.push((vname.clone(), val));
+                                        payload_by_variant.push(Some(p_idx));
+                                    } else {
+                                        payload_by_variant.push(None);
+                                    }
+                                }
+                                return Ok(SymVal::TaggedValue {
+                                    tag: tag.clone(),
+                                    discriminants: discriminants.clone(),
+                                    payload_fields,
+                                    payload_by_variant,
+                                    active: *active,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(SymVal::Projected { shared, exclusive, values, tagged_fields, .. }) = env.get(&place.local) {
+                        let by_ref = *shared || !exclusive.is_empty();
+                        let key = match (by_ref, place.projection.as_ref()) {
+                            (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)])
+                            | (false, [mir::ProjectionElem::Field(f, _)]) => Some(vec![f.index()]),
+                            (true, [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)])
+                            | (false, [mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, _)]) => {
+                                Some(vec![f1.index(), f2.index()])
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = key {
+                            if let Some(tf) = tagged_fields.get(&k) {
+                                let payload_fields = tf
+                                    .payload_slots
+                                    .iter()
+                                    .map(|(vname, slot)| (vname.clone(), values[*slot].clone()))
+                                    .collect();
+                                return Ok(SymVal::TaggedValue {
+                                    tag: values[tf.tag_slot].clone(),
+                                    discriminants: tf.discriminants.clone(),
+                                    payload_fields,
+                                    payload_by_variant: tf.payload_by_variant.clone(),
+                                    active: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(SymVal::Expr(self.eval_operand(op, env, span)?))
+            }
             Rvalue::UnaryOp(UnOp::Not, op) => {
                 let operand = self.eval_operand(op, env, span)?;
                 let ty_j = ty_to_json(self.tcx, target_ty);
@@ -863,28 +1423,59 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         *value = new_value;
                         continue;
                     }
-                    if let Some(SymVal::Projected { exclusive, .. }) = local_env.get(&place.local) {
+                    if let Some(SymVal::Projected { exclusive, field_slots, nested_fields, tagged_fields, .. }) = local_env.get(&place.local) {
                         if !exclusive.is_empty() {
-                            let [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(field, ty)] =
-                                place.projection.as_ref() else {
-                                return Err("exclusive record requires a direct field update".into());
+                            let (scalar_slot, tagged_key, ty) = match place.projection.as_ref() {
+                                [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(field, ty)] => (
+                                    field_slots.get(field.index()).copied().flatten(),
+                                    Some(vec![field.index()]),
+                                    *ty,
+                                ),
+                                [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f1, _), mir::ProjectionElem::Field(f2, ty)] => (
+                                    nested_fields.get(&(f1.index(), f2.index())).copied(),
+                                    Some(vec![f1.index(), f2.index()]),
+                                    *ty,
+                                ),
+                                _ => return Err("exclusive record requires a direct field update".into()),
                             };
-                            let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
-                                return Err("record update requires a scalar value".into());
-                            };
-                            let Some(SymVal::Projected { values, .. }) = local_env.get_mut(&place.local) else { unreachable!() };
-                            *values.get_mut(field.index()).ok_or("unknown exclusive field")? = value;
-                            continue;
+                            if let Some(slot) = scalar_slot {
+                                let SymVal::Expr(value) = self.eval_rvalue(rvalue, ty, &local_env, stmt.source_info.span)? else {
+                                    return Err("record update requires a scalar value".into());
+                                };
+                                let Some(SymVal::Projected { values, .. }) = local_env.get_mut(&place.local) else { unreachable!() };
+                                *values.get_mut(slot).ok_or("unknown exclusive field")? = value;
+                                continue;
+                            }
+                            if let Some(tf) = tagged_key.and_then(|k| tagged_fields.get(&k).cloned()) {
+                                let SymVal::TaggedValue { tag, payload_fields, .. } =
+                                    self.eval_rvalue(rvalue, ty, &local_env, stmt.source_info.span)?
+                                else {
+                                    return Err("tagged record field update requires a tagged scalar value".into());
+                                };
+                                let Some(SymVal::Projected { values, .. }) = local_env.get_mut(&place.local) else { unreachable!() };
+                                values[tf.tag_slot] = tag;
+                                for ((expected_name, slot), (actual_name, val)) in
+                                    tf.payload_slots.iter().zip(payload_fields.into_iter())
+                                {
+                                    if expected_name != &actual_name {
+                                        return Err("mismatched tagged field payload".into());
+                                    }
+                                    values[*slot] = val;
+                                }
+                                continue;
+                            }
+                            return Err("unknown exclusive field".into());
                         }
                     }
                     if let [mir::ProjectionElem::Field(field, ty)] = place.projection.as_ref() {
                         let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
                             return Err("field update must store an integer".into());
                         };
-                        let Some(SymVal::Projected { shared: false, record: true, values, .. }) = local_env.get_mut(&place.local) else {
+                        let Some(SymVal::Projected { shared: false, record: true, values, field_slots, .. }) = local_env.get_mut(&place.local) else {
                             return Err("field update requires an owned scalar record".into());
                         };
-                        *values.get_mut(field.index()).ok_or("unknown field in assignment")? = value;
+                        let slot = field_slots.get(field.index()).copied().flatten().ok_or("unknown field in assignment")?;
+                        *values.get_mut(slot).ok_or("unknown field in assignment")? = value;
                         continue;
                     }
                     if !place.projection.is_empty() {
@@ -894,20 +1485,20 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     let target_ty = self.body.local_decls[place.local].ty;
                     if place.local == mir::RETURN_PLACE {
                         if let Some(def) = enum_output(self.tcx, target_ty) {
-                            let Rvalue::Aggregate(kind, _) = rvalue else {
-                                return Err("enum result requires a direct constructor".into());
-                            };
-                            let mir::AggregateKind::Adt(_, variant, ..) = **kind else {
-                                return Err("expected an enum constructor".into());
-                            };
-                            local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
-                                ("op", Json::Str("literal".into())),
-                                ("source", span_to_json(self.tcx, stmt.source_info.span)),
-                                ("type", output_type(self.tcx, target_ty)),
-                                ("value", Json::Uint(def.discriminant_for_variant(self.tcx, variant).val)),
-                            ])));
-                            continue;
+                            if let Rvalue::Aggregate(kind, _) = rvalue {
+                                let mir::AggregateKind::Adt(_, variant, ..) = **kind else {
+                                    return Err("expected an enum constructor".into());
+                                };
+                                let bits = def.discriminant_for_variant(self.tcx, variant).val;
+                                local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
+                                    ("id", Json::Str(self.fresh_id())),
+                                    ("op", Json::Str("literal".into())),
+                                    ("source", span_to_json(self.tcx, stmt.source_info.span)),
+                                    ("type", output_type(self.tcx, target_ty)),
+                                    ("value", discriminant_json(self.tcx, target_ty, bits)),
+                                ])));
+                                continue;
+                            }
                         }
                     }
                     if *place == Place::from(mir::RETURN_PLACE) && target_ty.is_unit()
@@ -962,7 +1553,18 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     return Err("a live loan or guard escaped cleanup".into());
                 }
                 let ret_place = Place::from(Local::from_usize(0));
-                let ret_val = self.eval_place(&ret_place, &local_env, term.source_info.span)?;
+                let (ret_val, result_fields_opt) = if let Some(SymVal::TaggedValue { tag, payload_fields, .. }) =
+                    local_env.get(&ret_place.local)
+                {
+                    let mut rf = BTreeMap::new();
+                    rf.insert("tag".to_string(), tag.clone());
+                    for (vname, expr) in payload_fields {
+                        rf.insert(vname.clone(), expr.clone());
+                    }
+                    (tag.clone(), Some(rf))
+                } else {
+                    (self.eval_place(&ret_place, &local_env, term.source_info.span)?, None)
+                };
                 let mut result = vec![
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("return".into())),
@@ -970,6 +1572,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ("type", output_type(self.tcx, self.body.return_ty())),
                     ("value", ret_val),
                 ];
+                if let Some(rf) = result_fields_opt {
+                    result.push(("result_fields", Json::Obj(rf)));
+                }
                 let mut state = BTreeMap::new();
                 for sym in local_env.values() {
                     match sym {
@@ -1002,31 +1607,41 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         },
                         _ => None,
                     };
-                    let mut arms: Vec<_> = if let Some(local) = source {
-                        let Some(SymVal::Enum { payloads, .. }) = local_env.get(&local) else {
-                            return Err("enum changed between discriminant and switch".into());
+                    let mut arms: Vec<(u128, usize, BasicBlock)> = if let Some(local) = source {
+                        let discriminants = match local_env.get(&local) {
+                            Some(SymVal::Enum { discriminants, .. })
+                            | Some(SymVal::TaggedValue { discriminants, .. }) => discriminants,
+                            _ => return Err("enum changed between discriminant and switch".into()),
                         };
-                        (0..payloads.len() as u128).map(|i| (i, targets.target_for_value(i))).collect()
+                        discriminants
+                            .iter()
+                            .enumerate()
+                            .map(|(v_idx, &bits)| (bits, v_idx, targets.target_for_value(bits)))
+                            .collect()
                     } else {
-                        targets.iter().collect()
+                        targets.iter().map(|(bits, target)| (bits, 0, target)).collect()
                     };
-                    let mut arm = |this: &mut Self, bits: u128, target| {
+                    let mut arm = |this: &mut Self, v_idx: usize, target| {
                         let mut branch = local_env.clone();
                         if let Some(local) = source {
-                            if let Some(SymVal::Enum { active, .. }) = branch.get_mut(&local) {
-                                *active = Some(bits as usize);
+                            match branch.get_mut(&local) {
+                                Some(SymVal::Enum { active, .. })
+                                | Some(SymVal::TaggedValue { active, .. }) => {
+                                    *active = Some(v_idx);
+                                }
+                                _ => {}
                             }
                         }
                         this.lower_block(target, branch, visiting)
                     };
                     let mut cases = if source.is_some() {
-                        let (bits, target) = arms.pop().ok_or("empty enum")?;
-                        arm(self, bits, target)?
+                        let (_, v_idx, target) = arms.pop().ok_or("empty enum")?;
+                        arm(self, v_idx, target)?
                     } else {
                         arm(self, 0, targets.otherwise())?
                     };
                     let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
-                    for (bits, target) in arms {
+                    for (bits, v_idx, target) in arms {
                         let literal = match discr_ty.kind() {
                             TyKind::Int(kind) => Json::Int(signed_value(self.tcx, *kind, bits)),
                             _ => Json::Uint(bits),
@@ -1059,7 +1674,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("source", span_to_json(self.tcx, span)),
                             ("type", output_type(self.tcx, self.body.return_ty())),
                             ("condition", condition),
-                            ("then", arm(self, bits, target)?),
+                            ("then", arm(self, v_idx, target)?),
                             ("else", cases),
                         ]);
                     }
@@ -1216,6 +1831,307 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let length = Self::slice_length(&args[0].node, &local_env)?;
                         local_env.insert(destination.local, SymVal::Expr(length));
                         self.lower_block(target.ok_or("missing slice length continuation")?, local_env, visiting)
+                    } else if krate == "alloc"
+                        && (callee_path.ends_with("::vec::Vec::<T>::len")
+                            || callee_path.ends_with("::vec::Vec::<T, A>::len"))
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing Vec::len continuation")?;
+                        let len_expr = match &args[0].node {
+                            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                                match local_env.get(&p.local) {
+                                    Some(SymVal::SharedVecLen(l)) => l.clone(),
+                                    _ => return Err("Vec::len requires a projected Vec field".into()),
+                                }
+                            }
+                            _ => return Err("Vec::len requires a local reference".into()),
+                        };
+                        local_env.insert(destination.local, SymVal::Expr(len_expr));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "alloc"
+                        && (callee_path.ends_with("::vec::Vec::<T>::is_empty")
+                            || callee_path.ends_with("::vec::Vec::<T, A>::is_empty"))
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing Vec::is_empty continuation")?;
+                        let span = term.source_info.span;
+                        let len_expr = match &args[0].node {
+                            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                                match local_env.get(&p.local) {
+                                    Some(SymVal::SharedVecLen(l)) => l.clone(),
+                                    _ => return Err("Vec::is_empty requires a projected Vec field".into()),
+                                }
+                            }
+                            _ => return Err("Vec::is_empty requires a local reference".into()),
+                        };
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        let zero = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
+                            ("value", Json::Uint(0)),
+                        ]);
+                        let eq = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("==".into())),
+                            ("left", len_expr),
+                            ("right", zero),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(eq));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && callee_path.ends_with("::slice::<impl [T]>::is_empty")
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing slice::is_empty continuation")?;
+                        let span = term.source_info.span;
+                        let length = Self::slice_length(&args[0].node, &local_env)?;
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        let zero = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
+                            ("value", Json::Uint(0)),
+                        ]);
+                        let eq = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("==".into())),
+                            ("left", length),
+                            ("right", zero),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(eq));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && (callee_path.ends_with("::option::Option::<T>::is_some")
+                            || callee_path.ends_with("::option::Option::<T>::is_none")
+                            || callee_path.ends_with("::result::Result::<T, E>::is_ok")
+                            || callee_path.ends_with("::result::Result::<T, E>::is_err"))
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing Option/Result predicate continuation")?;
+                        let span = term.source_info.span;
+                        let tag_expr = match &args[0].node {
+                            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                                match local_env.get(&p.local) {
+                                    Some(SymVal::Enum { tag, .. })
+                                    | Some(SymVal::TaggedValue { tag, .. }) => tag.clone(),
+                                    _ => return Err("Option/Result predicate requires a projected enum".into()),
+                                }
+                            }
+                            _ => return Err("Option/Result predicate requires a local".into()),
+                        };
+                        let expected_tag: i128 = if callee_path.ends_with("::is_some")
+                            || callee_path.ends_with("::is_err")
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        let tag_ty = match &tag_expr {
+                            Json::Obj(m) => m.get("type").cloned().unwrap_or_else(|| ty_to_json(self.tcx, self.tcx.types.isize)),
+                            _ => ty_to_json(self.tcx, self.tcx.types.isize),
+                        };
+                        let tag_lit_val = match &tag_ty {
+                            Json::Obj(m) if matches!(m.get("signed"), Some(Json::Bool(false))) => {
+                                Json::Uint(expected_tag as u128)
+                            }
+                            _ => Json::Int(expected_tag),
+                        };
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        let eq = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("==".into())),
+                            ("left", tag_expr),
+                            ("right", Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("type", tag_ty),
+                                ("value", tag_lit_val),
+                            ])),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(eq));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && callee_path.ends_with("::option::Option::<T>::unwrap_or")
+                        && args.len() == 2
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing Option::unwrap_or continuation")?;
+                        let span = term.source_info.span;
+                        let (tag_expr, some_expr) = match &args[0].node {
+                            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+                                match local_env.get(&p.local) {
+                                    Some(SymVal::TaggedValue { tag, payload_fields, .. })
+                                        if payload_fields.len() == 1 =>
+                                    {
+                                        (tag.clone(), payload_fields[0].1.clone())
+                                    }
+                                    Some(SymVal::Enum { tag, payloads, .. }) => {
+                                        let some = payloads
+                                            .get(1)
+                                            .and_then(|o| o.clone())
+                                            .ok_or("Option::unwrap_or missing Some payload")?;
+                                        (tag.clone(), some)
+                                    }
+                                    _ => return Err("Option::unwrap_or requires a scalar Option".into()),
+                                }
+                            }
+                            _ => return Err("Option::unwrap_or requires a local Option".into()),
+                        };
+                        let default_expr = self.eval_operand(&args[1].node, &local_env, span)?;
+                        let tag_ty = match &tag_expr {
+                            Json::Obj(m) => m.get("type").cloned().unwrap_or_else(|| ty_to_json(self.tcx, self.tcx.types.isize)),
+                            _ => ty_to_json(self.tcx, self.tcx.types.isize),
+                        };
+                        let one_val = match &tag_ty {
+                            Json::Obj(m) if matches!(m.get("signed"), Some(Json::Bool(false))) => Json::Uint(1),
+                            _ => Json::Int(1),
+                        };
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        let cond = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("==".into())),
+                            ("left", tag_expr),
+                            ("right", Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("type", tag_ty),
+                                ("value", one_val),
+                            ])),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        let dest_ty = output_type(self.tcx, self.body.local_decls[destination.local].ty);
+                        let expr = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("conditional".into())),
+                            ("type", dest_ty),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("condition", cond),
+                            ("then", some_expr),
+                            ("else", default_expr),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(expr));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && callee_path.ends_with("::bool::<impl bool>::then_some")
+                        && args.len() == 2
+                        && destination.projection.is_empty()
+                        && tagged_scalar_enum_info(self.tcx, self.body.local_decls[destination.local].ty).is_some()
+                    {
+                        let next_bb = target.ok_or("missing bool::then_some continuation")?;
+                        let span = term.source_info.span;
+                        let dest_ty = self.body.local_decls[destination.local].ty;
+                        let info = tagged_scalar_enum_info(self.tcx, dest_ty).unwrap();
+                        let cond = self.eval_operand(&args[0].node, &local_env, span)?;
+                        let val = self.eval_operand(&args[1].node, &local_env, span)?;
+                        let discr_j = ty_to_json(self.tcx, info.discr_ty);
+                        let (b0, b1) = (info.variants[0].0, info.variants[1].0);
+                        let tag = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("conditional".into())),
+                            ("type", discr_j.clone()),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("condition", cond),
+                            ("then", Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("type", discr_j.clone()),
+                                ("value", discriminant_json(self.tcx, dest_ty, b1)),
+                            ])),
+                            ("else", Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("type", discr_j),
+                                ("value", discriminant_json(self.tcx, dest_ty, b0)),
+                            ])),
+                        ]);
+                        local_env.insert(destination.local, SymVal::TaggedValue {
+                            tag,
+                            discriminants: vec![b0, b1],
+                            payload_fields: vec![("Some".to_string(), val)],
+                            payload_by_variant: vec![None, Some(0)],
+                            active: None,
+                        });
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && callee_path.ends_with("::time::Duration::from_secs")
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                    {
+                        let next_bb = target.ok_or("missing Duration::from_secs continuation")?;
+                        let span = term.source_info.span;
+                        let secs = self.eval_operand(&args[0].node, &local_env, span)?;
+                        let nanos = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.u32)),
+                            ("value", Json::Uint(0)),
+                        ]);
+                        let tag = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
+                            ("value", Json::Uint(0)),
+                        ]);
+                        local_env.insert(destination.local, SymVal::TaggedValue {
+                            tag,
+                            discriminants: vec![0],
+                            payload_fields: vec![("secs".into(), secs), ("nanos".into(), nanos)],
+                            payload_by_variant: vec![None],
+                            active: Some(0),
+                        });
+                        self.lower_block(next_bb, local_env, visiting)
                     } else if let (Some(op_str), Some(next_bb)) = (wrapping_op, *target) {
                         if args.len() != 2 || !destination.projection.is_empty() {
                             Err(format!("unexpected wrapping call shape for `{callee_path}`"))
@@ -1250,8 +2166,140 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 self.lower_block(next_bb, local_env, visiting)
                             }
                         }
+                    } else if let (Some(cmp_op), Some(next_bb)) = (
+                        if krate == "core" && callee_path.ends_with("::cmp::PartialEq::eq") {
+                            Some("==")
+                        } else if krate == "core" && callee_path.ends_with("::cmp::PartialEq::ne") {
+                            Some("!=")
+                        } else {
+                            None
+                        },
+                        *target,
+                    ) {
+                        if args.len() != 2 || !destination.projection.is_empty() {
+                            Err(format!("unexpected equality call shape for `{callee_path}`"))
+                        } else {
+                            let eval_ref_scalar = |this: &mut Self, op: &Operand<'tcx>, span: Span| -> Result<Json, String> {
+                                if let Operand::Copy(p) | Operand::Move(p) = op {
+                                    if p.projection.is_empty() {
+                                        match local_env.get(&p.local) {
+                                            Some(SymVal::SharedScalar(v)) => return Ok(v.clone()),
+                                            Some(SymVal::Enum { tag, payloads, .. })
+                                                if payloads.iter().all(|x| x.is_none()) =>
+                                            {
+                                                return Ok(tag.clone());
+                                            }
+                                            Some(SymVal::Projected { shared: true, record: false, values, .. })
+                                                if values.len() == 1 =>
+                                            {
+                                                return Ok(values[0].clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                this.eval_operand(op, &local_env, span)
+                            };
+                            let span = term.source_info.span;
+                            let lhs = eval_ref_scalar(self, &args[0].node, span)?;
+                            let rhs = eval_ref_scalar(self, &args[1].node, span)?;
+                            let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                            let expr = Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("binary".into())),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("type", bool_ty.clone()),
+                                ("operator", Json::Str(cmp_op.into())),
+                                ("left", lhs),
+                                ("right", rhs),
+                                ("domain", Json::obj(vec![
+                                    ("arithmetic", Json::Str("non-arithmetic".into())),
+                                    ("type", bool_ty),
+                                    ("overflow", Json::Str("not-applicable".into())),
+                                ])),
+                                ("requires", Json::Arr(vec![])),
+                                ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                            ]);
+                            local_env.insert(destination.local, SymVal::Expr(expr));
+                            self.lower_block(next_bb, local_env, visiting)
+                        }
+                    } else if krate == "core"
+                        && (callee_path.ends_with("::cmp::min") || callee_path.ends_with("::cmp::max"))
+                        && args.len() == 2
+                        && destination.projection.is_empty()
+                        && matches!(
+                            self.body.local_decls[destination.local].ty.kind(),
+                            TyKind::Uint(_) | TyKind::Int(_)
+                        )
+                    {
+                        let next_bb = target.ok_or("missing min/max continuation")?;
+                        let span = term.source_info.span;
+                        let lhs = self.eval_operand(&args[0].node, &local_env, span)?;
+                        let rhs = self.eval_operand(&args[1].node, &local_env, span)?;
+                        let dest_ty = ty_to_json(self.tcx, self.body.local_decls[destination.local].ty);
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        let op_str = if callee_path.ends_with("::min") { "<=" } else { ">=" };
+                        let cond = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str(op_str.into())),
+                            ("left", lhs.clone()),
+                            ("right", rhs.clone()),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        let expr = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("conditional".into())),
+                            ("type", dest_ty),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("condition", cond),
+                            ("then", lhs),
+                            ("else", rhs),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(expr));
+                        self.lower_block(next_bb, local_env, visiting)
+                    } else if krate == "core"
+                        && callee_path.ends_with("::convert::From::from")
+                        && args.len() == 1
+                        && destination.projection.is_empty()
+                        && matches!(
+                            args[0].node.ty(self.body, self.tcx).kind(),
+                            TyKind::Uint(_) | TyKind::Int(_)
+                        )
+                        && matches!(
+                            self.body.local_decls[destination.local].ty.kind(),
+                            TyKind::Uint(_) | TyKind::Int(_)
+                        )
+                    {
+                        let next_bb = target.ok_or("missing From::from continuation")?;
+                        let span = term.source_info.span;
+                        let inner = self.eval_operand(&args[0].node, &local_env, span)?;
+                        let dest_ty = self.body.local_decls[destination.local].ty;
+                        let expr = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("convert".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, dest_ty)),
+                            ("value", inner),
+                            ("rule", Json::Str("congruent-modulo-destination-width".into())),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        local_env.insert(destination.local, SymVal::Expr(expr));
+                        self.lower_block(next_bb, local_env, visiting)
                     } else if callee_def_id.as_local().is_some_and(|local| {
-                        self.tcx.generics_of(*callee_def_id).count() == 0
+                        !has_type_or_const_generics(self.tcx, *callee_def_id)
+                            && !self.tcx.asyncness(*callee_def_id).is_async()
+                            && self.tcx.fn_sig(*callee_def_id).instantiate_identity().skip_binder().safety()
+                                != Safety::Unsafe
                             && !extract_doc_contracts(self.tcx, local).is_empty()
                     }) {
                         let Some(next) = *target else {
@@ -1263,10 +2311,33 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         }
                         let span = term.source_info.span;
                         let slot = self.fresh_id();
-                        let ty = ty_to_json(self.tcx, self.body.local_decls[destination.local].ty);
-                        let values = args.iter().map(|arg|
-                            self.eval_operand(&arg.node, &local_env, arg.span)
-                        ).collect::<Result<Vec<_>, _>>()?;
+                        let ty = output_type(self.tcx, self.body.local_decls[destination.local].ty);
+                        let values = args
+                            .iter()
+                            .map(|arg| {
+                                if let Operand::Copy(p) | Operand::Move(p) = &arg.node {
+                                    if p.projection.is_empty() {
+                                        match local_env.get(&p.local) {
+                                            Some(SymVal::SharedScalar(v)) => return Ok(v.clone()),
+                                            Some(SymVal::Enum { tag, payloads, .. })
+                                                if payloads.iter().all(|x| x.is_none()) =>
+                                            {
+                                                return Ok(tag.clone());
+                                            }
+                                            Some(SymVal::Projected {
+                                                shared: true,
+                                                values,
+                                                ..
+                                            }) if values.len() == 1 => {
+                                                return Ok(values[0].clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                self.eval_operand(&arg.node, &local_env, arg.span)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         local_env.insert(destination.local, SymVal::Expr(Json::obj(vec![
                             ("op", Json::Str("call-result".into())),
                             ("slot", Json::Str(slot.clone())),
@@ -1283,6 +2354,87 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("type", ty),
                             ("then", self.lower_block(next, local_env, visiting)?),
                         ]))
+                    } else if target.is_none()
+                        && krate == "core"
+                        && (callee_path.contains("::panicking::")
+                            || callee_path.ends_with("::panic_fmt")
+                            || callee_path.ends_with("::panic")
+                            || callee_path.ends_with("::assert_failed"))
+                    {
+                        let span = term.source_info.span;
+                        let ret_ty = self.body.return_ty();
+                        let ret_j = output_type(self.tcx, ret_ty);
+                        let mut ret_entries = vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("return".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ret_j.clone()),
+                            (
+                                "value",
+                                Json::obj(vec![
+                                    ("id", Json::Str(self.fresh_id())),
+                                    ("op", Json::Str("literal".into())),
+                                    ("source", span_to_json(self.tcx, span)),
+                                    ("type", ret_j.clone()),
+                                    ("value", match ret_ty.kind() {
+                                        TyKind::Bool => Json::Bool(false),
+                                        TyKind::Int(_) => Json::Int(0),
+                                        _ => Json::Uint(0),
+                                    }),
+                                ]),
+                            ),
+                        ];
+                        if let Some(fields) = scalar_struct_output(self.tcx, ret_ty) {
+                            let mut rf = Vec::new();
+                            rf.push((
+                                "tag".to_string(),
+                                Json::obj(vec![
+                                    ("id", Json::Str(self.fresh_id())),
+                                    ("op", Json::Str("literal".into())),
+                                    ("source", span_to_json(self.tcx, span)),
+                                    ("type", ret_j.clone()),
+                                    ("value", Json::Uint(0)),
+                                ]),
+                            ));
+                            for (fname, fty) in fields {
+                                let fj = output_type(self.tcx, fty);
+                                rf.push((
+                                    fname,
+                                    Json::obj(vec![
+                                        ("id", Json::Str(self.fresh_id())),
+                                        ("op", Json::Str("literal".into())),
+                                        ("source", span_to_json(self.tcx, span)),
+                                        ("type", fj),
+                                        ("value", match fty.kind() {
+                                            TyKind::Bool => Json::Bool(false),
+                                            TyKind::Int(_) => Json::Int(0),
+                                            _ => Json::Uint(0),
+                                        }),
+                                    ]),
+                                ));
+                            }
+                            ret_entries.push((
+                                "result_fields",
+                                Json::Obj(rf.into_iter().collect()),
+                            ));
+                        }
+                        let ret_stmt = Json::obj(ret_entries);
+                        let false_lit = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
+                            ("value", Json::Bool(false)),
+                        ]);
+                        Ok(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("assert".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ret_j),
+                            ("condition", false_lit),
+                            ("failure", Json::Str("panic".into())),
+                            ("then", ret_stmt),
+                        ]))
                     } else {
                         let dep_kind = if callee_def_id.is_local() { "internal" } else { "external" };
                         let def_hash = format!("{}", self.tcx.def_path_hash(*callee_def_id).0);
@@ -1297,6 +2449,58 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 } else {
                     Err("indirect function call is outside the scalar fragment".into())
                 }
+            }
+            TerminatorKind::Unreachable => {
+                let span = term.source_info.span;
+                let ret_ty = self.body.return_ty();
+                let ret_j = output_type(self.tcx, ret_ty);
+                let dummy = match ret_ty.kind() {
+                    TyKind::Bool => Json::Bool(false),
+                    TyKind::Int(_) => Json::Int(0),
+                    _ if enum_output(self.tcx, ret_ty).is_some() => {
+                        let def = enum_output(self.tcx, ret_ty).unwrap();
+                        let bits = def
+                            .variants()
+                            .iter_enumerated()
+                            .next()
+                            .map(|(idx, _)| def.discriminant_for_variant(self.tcx, idx).val)
+                            .unwrap_or(0);
+                        discriminant_json(self.tcx, ret_ty, bits)
+                    }
+                    _ => Json::Uint(0),
+                };
+                let ret_stmt = Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("return".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ret_j.clone()),
+                    (
+                        "value",
+                        Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ret_j.clone()),
+                            ("value", dummy),
+                        ]),
+                    ),
+                ]);
+                let false_lit = Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("literal".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
+                    ("value", Json::Bool(false)),
+                ]);
+                Ok(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("assert".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ret_j),
+                    ("condition", false_lit),
+                    ("failure", Json::Str("panic".into())),
+                    ("then", ret_stmt),
+                ]))
             }
             TerminatorKind::Drop { place, target, .. } => {
                 let ty = place.ty(self.body, self.tcx).ty;
@@ -1316,12 +2520,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 }
 
-fn nonzero_unsigned<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+fn nonzero_scalar<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let TyKind::Adt(def, args) = ty.kind() else { return None; };
     if !tcx.is_diagnostic_item(rustc_span::sym::NonZero, def.did()) {
         return None;
     }
-    args.types().next().filter(|t| matches!(t.kind(), TyKind::Uint(_)))
+    args.types().next().filter(|t| matches!(t.kind(), TyKind::Uint(_) | TyKind::Int(_)))
 }
 
 fn nonzero_get<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, term: &TerminatorKind<'tcx>) -> bool {
@@ -1330,14 +2534,14 @@ fn nonzero_get<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, term: &TerminatorKind
     args.len() == 1 && tcx.crate_name(id.krate).as_str() == "core"
         && tcx.trait_of_assoc(id).is_none()
         && tcx.opt_item_name(id).is_some_and(|name| name.as_str() == "get")
-        && nonzero_unsigned(tcx, args[0].node.ty(body, tcx)) == Some(destination.ty(body, tcx).ty)
+        && nonzero_scalar(tcx, args[0].node.ty(body, tcx)) == Some(destination.ty(body, tcx).ty)
 }
 
 fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> {
     let mut seen = HashSet::new();
     let mut deps = Vec::new();
     for bb_data in body.basic_blocks.iter() {
-        if let TerminatorKind::Call { func, .. } = &bb_data.terminator().kind {
+        if let TerminatorKind::Call { func, args, destination, .. } = &bb_data.terminator().kind {
             let func_ty = func.ty(body, tcx);
             if let TyKind::FnDef(callee_def_id, _) = func_ty.kind() {
                 let callee_path = tcx.def_path_str(*callee_def_id);
@@ -1346,10 +2550,40 @@ fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> 
                     || nonzero_get(tcx, body, &bb_data.terminator().kind) {
                     continue;
                 }
-                if krate == "core"
-                    && (callee_path.ends_with("::wrapping_add")
-                        || callee_path.ends_with("::wrapping_sub")
-                        || callee_path.ends_with("::wrapping_mul"))
+                if (krate == "alloc"
+                    && (callee_path.ends_with("::vec::Vec::<T>::len")
+                        || callee_path.ends_with("::vec::Vec::<T, A>::len")
+                        || callee_path.ends_with("::vec::Vec::<T>::is_empty")
+                        || callee_path.ends_with("::vec::Vec::<T, A>::is_empty")))
+                    || (krate == "core"
+                        && (callee_path.ends_with("::wrapping_add")
+                            || callee_path.ends_with("::wrapping_sub")
+                            || callee_path.ends_with("::wrapping_mul")
+                            || callee_path.ends_with("::cmp::PartialEq::eq")
+                            || callee_path.ends_with("::cmp::PartialEq::ne")
+                            || callee_path.ends_with("::slice::<impl [T]>::is_empty")
+                            || callee_path.ends_with("::option::Option::<T>::is_some")
+                            || callee_path.ends_with("::option::Option::<T>::is_none")
+                            || callee_path.ends_with("::option::Option::<T>::unwrap_or")
+                            || callee_path.ends_with("::result::Result::<T, E>::is_ok")
+                            || callee_path.ends_with("::result::Result::<T, E>::is_err")
+                            || callee_path.ends_with("::bool::<impl bool>::then_some")
+                            || callee_path.ends_with("::time::Duration::from_secs")
+                            || ((callee_path.ends_with("::cmp::min") || callee_path.ends_with("::cmp::max"))
+                                && matches!(
+                                    body.local_decls[destination.local].ty.kind(),
+                                    TyKind::Uint(_) | TyKind::Int(_)
+                                ))
+                            || (callee_path.ends_with("::convert::From::from")
+                                && args.len() == 1
+                                && matches!(
+                                    args[0].node.ty(body, tcx).kind(),
+                                    TyKind::Uint(_) | TyKind::Int(_)
+                                )
+                                && matches!(
+                                    body.local_decls[destination.local].ty.kind(),
+                                    TyKind::Uint(_) | TyKind::Int(_)
+                                ))))
                 {
                     continue;
                 }
@@ -1375,7 +2609,10 @@ struct UnsafeBlockFinder {
 
 impl<'tcx> Visitor<'tcx> for UnsafeBlockFinder {
     fn visit_block(&mut self, block: &'tcx rustc_hir::Block<'tcx>) {
-        if matches!(block.rules, rustc_hir::BlockCheckMode::UnsafeBlock(_)) {
+        if matches!(
+            block.rules,
+            rustc_hir::BlockCheckMode::UnsafeBlock(rustc_hir::UnsafeSource::UserProvided)
+        ) {
             self.found_unsafe = true;
             return;
         }
@@ -1390,107 +2627,1944 @@ fn body_contains_unsafe(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
     finder.found_unsafe
 }
 
+fn variant_is_trivially_uninhabited<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    adt_def: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    variant_idx: rustc_abi::VariantIdx,
+) -> bool {
+    adt_def.variant(variant_idx).fields.iter().any(|field| {
+        let fty = field.ty(tcx, args).skip_norm_wip();
+        fty.is_never()
+            || matches!(
+                fty.kind(),
+                TyKind::Adt(inner, _) if inner.is_enum() && inner.variants().is_empty()
+            )
+    })
+}
+
+fn ty_is_trivially_uninhabited_depth<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    mut ty: Ty<'tcx>,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    loop {
+        if ty.is_never() {
+            return true;
+        }
+        match ty.kind() {
+            TyKind::Ref(_, inner, _) => ty = *inner,
+            TyKind::Adt(def, args) => {
+                if def.is_enum() {
+                    if def.variants().is_empty() {
+                        return true;
+                    }
+                    return def.variants().iter().all(|v| {
+                        v.fields.iter().any(|f| {
+                            let fty = f.ty(tcx, args).skip_norm_wip();
+                            ty_is_trivially_uninhabited_depth(tcx, fty, depth - 1)
+                        })
+                    });
+                }
+                if def.is_struct() {
+                    return def.non_enum_variant().fields.iter().any(|f| {
+                        let fty = f.ty(tcx, args).skip_norm_wip();
+                        ty_is_trivially_uninhabited_depth(tcx, fty, depth - 1)
+                    });
+                }
+                return false;
+            }
+            TyKind::Tuple(fields) => {
+                return fields
+                    .iter()
+                    .any(|f| ty_is_trivially_uninhabited_depth(tcx, f, depth - 1));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn ty_is_trivially_uninhabited<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    ty_is_trivially_uninhabited_depth(tcx, ty, 6)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IntervalPlace {
+    Local(Local),
+    Field(Local, bool, u32),
+    Len(Local),
+}
+
+impl IntervalPlace {
+    fn root_local(self) -> Local {
+        match self {
+            IntervalPlace::Local(l) | IntervalPlace::Field(l, _, _) | IntervalPlace::Len(l) => l,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Interval {
+    lo: i128,
+    hi: i128,
+}
+
+impl Interval {
+    fn constant(v: i128) -> Self {
+        Self { lo: v, hi: v }
+    }
+    fn join(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+    fn intersect(self, other: Self) -> Option<Self> {
+        let lo = self.lo.max(other.lo);
+        let hi = self.hi.min(other.hi);
+        (lo <= hi).then_some(Self { lo, hi })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CmpFact {
+    key: IntervalPlace,
+    op: BinOp,
+    rhs: i128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EqFact {
+    lhs: IntervalPlace,
+    rhs: IntervalPlace,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct IntervalState<'tcx> {
+    bounds: HashMap<IntervalPlace, Interval>,
+    cmps: HashMap<Local, CmpFact>,
+    eqs: HashMap<Local, EqFact>,
+    active_eqs: Vec<(IntervalPlace, IntervalPlace)>,
+    /// Maps a local holding a `Discriminant<T>` or `Rvalue::Discriminant(place)`
+    /// back to the place whose enum discriminant was observed.
+    discr_origins: HashMap<Local, IntervalPlace>,
+    /// Maps a shared reference place (`&x`, `&*x`, or tuple field `(_5.0)`) back to the underlying local `x`.
+    ref_origins: HashMap<IntervalPlace, Local>,
+    /// Pairs of enum root places known to have equal discriminants on this path.
+    eq_discr_roots: Vec<(IntervalPlace, IntervalPlace)>,
+    /// Maps an `Ordering` local returned by `Ord::cmp(&d1, &d2)` to the pair of
+    /// enum root places whose discriminants were compared.
+    ord_cmp_origins: HashMap<Local, (IntervalPlace, IntervalPlace)>,
+    /// Maps a discriminant local to the enum `Ty` it was extracted from, so
+    /// exhaustiveness holds even when rustc hoists `Rvalue::Discriminant` to an earlier block.
+    discr_enum_tys: HashMap<Local, Ty<'tcx>>,
+    /// Relational bounds `(lhs, rhs, offset)` encoding `lhs + offset <= rhs` (#501 B-3).
+    rel_le: Vec<(IntervalPlace, IntervalPlace, i128)>,
+    /// Records relational comparisons `(lhs, op, rhs)` stored into a boolean local.
+    rel_cmps: HashMap<Local, (IntervalPlace, BinOp, IntervalPlace)>,
+}
+
+fn add_rel_le(state: &mut IntervalState<'_>, lhs: IntervalPlace, rhs: IntervalPlace, offset: i128) {
+    if lhs == rhs {
+        return;
+    }
+    if let Some(existing) = state
+        .rel_le
+        .iter_mut()
+        .find(|(a, b, _)| *a == lhs && *b == rhs)
+    {
+        if offset > existing.2 {
+            existing.2 = offset;
+        }
+    } else if state.rel_le.len() < 64 {
+        state.rel_le.push((lhs, rhs, offset));
+    }
+}
+
+fn apply_rel_cmp(state: &mut IntervalState<'_>, lhs: IntervalPlace, op: BinOp, rhs: IntervalPlace) {
+    match op {
+        BinOp::Lt => add_rel_le(state, lhs, rhs, 1),
+        BinOp::Le => add_rel_le(state, lhs, rhs, 0),
+        BinOp::Gt => add_rel_le(state, rhs, lhs, 1),
+        BinOp::Ge => add_rel_le(state, rhs, lhs, 0),
+        BinOp::Eq => {
+            add_rel_le(state, lhs, rhs, 0);
+            add_rel_le(state, rhs, lhs, 0);
+            if !state.active_eqs.contains(&(lhs, rhs)) {
+                state.active_eqs.push((lhs, rhs));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks if `lhs + min_offset <= rhs` is implied by `state.rel_le` (including 1-hop
+/// transitivity and `active_eqs` equivalence!).
+fn rel_proves_le(
+    state: &IntervalState<'_>,
+    lhs: IntervalPlace,
+    rhs: IntervalPlace,
+    min_offset: i128,
+) -> bool {
+    let equiv = |p: IntervalPlace| -> Vec<IntervalPlace> {
+        let mut out = vec![p];
+        for &(a, b) in &state.active_eqs {
+            if a == p && !out.contains(&b) {
+                out.push(b);
+            } else if b == p && !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    };
+    let lhs_set = equiv(lhs);
+    let rhs_set = equiv(rhs);
+    if min_offset <= 0 && lhs_set.iter().any(|l| rhs_set.contains(l)) {
+        return true;
+    }
+    for &l in &lhs_set {
+        for &r in &rhs_set {
+            if state
+                .rel_le
+                .iter()
+                .any(|&(a, b, off)| a == l && b == r && off >= min_offset)
+            {
+                return true;
+            }
+        }
+    }
+    // 1-hop transitivity: l + o1 <= mid && mid + o2 <= r => l + (o1+o2) <= r
+    for &(a, mid, o1) in &state.rel_le {
+        if lhs_set.contains(&a) {
+            for &(mid2, b, o2) in &state.rel_le {
+                if mid2 == mid && rhs_set.contains(&b) {
+                    if let Some(sum) = o1.checked_add(o2) {
+                        if sum >= min_offset {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn int_type_bounds<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Interval> {
+    if ty == tcx.types.bool {
+        return Some(Interval { lo: 0, hi: 1 });
+    }
+    match ty.kind() {
+        TyKind::Uint(u) => {
+            let bits = u
+                .bit_width()
+                .unwrap_or(tcx.data_layout.pointer_size().bits());
+            if bits >= 127 {
+                None
+            } else {
+                Some(Interval {
+                    lo: 0,
+                    hi: (1i128 << bits) - 1,
+                })
+            }
+        }
+        TyKind::Int(i) => {
+            let bits = i
+                .bit_width()
+                .unwrap_or(tcx.data_layout.pointer_size().bits());
+            if bits >= 128 {
+                Some(Interval {
+                    lo: i128::MIN,
+                    hi: i128::MAX,
+                })
+            } else {
+                let half = 1i128 << (bits - 1);
+                Some(Interval {
+                    lo: -half,
+                    hi: half - 1,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn place_key(p: Place<'_>) -> Option<IntervalPlace> {
+    match p.projection.as_slice() {
+        [] => Some(IntervalPlace::Local(p.local)),
+        [mir::ProjectionElem::Field(f, _)] => {
+            Some(IntervalPlace::Field(p.local, false, f.index() as u32))
+        }
+        [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] => {
+            Some(IntervalPlace::Field(p.local, true, f.index() as u32))
+        }
+        _ => None,
+    }
+}
+
+fn eval_operand_interval<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    state: &IntervalState<'tcx>,
+    op: &Operand<'tcx>,
+) -> Option<Interval> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            if let Some(k) = place_key(*p) {
+                if let Some(&iv) = state.bounds.get(&k) {
+                    return Some(iv);
+                }
+            }
+            int_type_bounds(tcx, p.ty(body, tcx).ty)
+        }
+        Operand::Constant(c) => {
+            let ty = c.const_.ty();
+            let bits = c
+                .const_
+                .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?;
+            if ty == tcx.types.bool {
+                return Some(Interval::constant(if bits != 0 { 1 } else { 0 }));
+            }
+            match ty.kind() {
+                TyKind::Int(k) => Some(Interval::constant(signed_value(tcx, *k, bits))),
+                TyKind::Uint(_) => (bits <= i128::MAX as u128).then_some(Interval::constant(bits as i128)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn invert_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Lt => Some(BinOp::Ge),
+        BinOp::Le => Some(BinOp::Gt),
+        BinOp::Gt => Some(BinOp::Le),
+        BinOp::Ge => Some(BinOp::Lt),
+        BinOp::Eq => Some(BinOp::Ne),
+        BinOp::Ne => Some(BinOp::Eq),
+        _ => None,
+    }
+}
+
+fn flip_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Lt => Some(BinOp::Gt),
+        BinOp::Le => Some(BinOp::Ge),
+        BinOp::Gt => Some(BinOp::Lt),
+        BinOp::Ge => Some(BinOp::Le),
+        BinOp::Eq => Some(BinOp::Eq),
+        BinOp::Ne => Some(BinOp::Ne),
+        _ => None,
+    }
+}
+
+fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: BinOp, rhs: i128) {
+    let apply_one = |state: &mut IntervalState, target: IntervalPlace| {
+        let cur = state
+            .bounds
+            .get(&target)
+            .copied()
+            .unwrap_or(Interval { lo: i128::MIN, hi: i128::MAX });
+        let constraint = match op {
+            BinOp::Lt => rhs.checked_sub(1).map(|h| Interval { lo: i128::MIN, hi: h }),
+            BinOp::Le => Some(Interval { lo: i128::MIN, hi: rhs }),
+            BinOp::Gt => rhs.checked_add(1).map(|l| Interval { lo: l, hi: i128::MAX }),
+            BinOp::Ge => Some(Interval { lo: rhs, hi: i128::MAX }),
+            BinOp::Eq => Some(Interval::constant(rhs)),
+            BinOp::Ne => {
+                if cur.lo == rhs && cur.lo < cur.hi {
+                    Some(Interval { lo: cur.lo + 1, hi: cur.hi })
+                } else if cur.hi == rhs && cur.lo < cur.hi {
+                    Some(Interval { lo: cur.lo, hi: cur.hi - 1 })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(c) = constraint {
+            if let Some(next) = cur.intersect(c) {
+                state.bounds.insert(target, next);
+            }
+        }
+    };
+    apply_one(state, key);
+    let partners: Vec<IntervalPlace> = state
+        .active_eqs
+        .iter()
+        .filter_map(|&(a, b)| {
+            if a == key {
+                Some(b)
+            } else if b == key {
+                Some(a)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for p in partners {
+        apply_one(state, p);
+    }
+}
+
+fn havoc_root(state: &mut IntervalState<'_>, root: Local) {
+    let is_root = |p: IntervalPlace| p.root_local() == root;
+    state.bounds.retain(|k, _| !is_root(*k));
+    state.cmps.retain(|&l, f| l != root && !is_root(f.key));
+    state
+        .eqs
+        .retain(|&l, f| l != root && !is_root(f.lhs) && !is_root(f.rhs));
+    state
+        .active_eqs
+        .retain(|(a, b)| !is_root(*a) && !is_root(*b));
+    state.discr_origins.retain(|&l, &mut orig| l != root && !is_root(orig));
+    state.ref_origins.retain(|k, &mut orig| !is_root(*k) && orig != root);
+    state.eq_discr_roots.retain(|&(a, b)| !is_root(a) && !is_root(b));
+    state
+        .ord_cmp_origins
+        .retain(|&l, &mut (a, b)| l != root && !is_root(a) && !is_root(b));
+    state.discr_enum_tys.remove(&root);
+    state.rel_le.retain(|&(a, b, _)| !is_root(a) && !is_root(b));
+    state
+        .rel_cmps
+        .retain(|&l, &mut (a, _, b)| l != root && !is_root(a) && !is_root(b));
+}
+
+fn transfer_statement<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    state: &mut IntervalState<'tcx>,
+    stmt: &mir::Statement<'tcx>,
+) {
+    let StatementKind::Assign(assign) = &stmt.kind else {
+        return;
+    };
+    let (dest, rval) = assign.as_ref();
+    let dest_key = place_key(*dest);
+    // Any write to a place invalidates previous facts about that root local or field.
+    match dest_key {
+        Some(IntervalPlace::Local(l)) => havoc_root(state, l),
+        Some(k) => {
+            state.bounds.remove(&k);
+            state.cmps.retain(|_, f| f.key != k);
+            state.eqs.retain(|_, f| f.lhs != k && f.rhs != k);
+            state.active_eqs.retain(|(a, b)| *a != k && *b != k);
+        }
+        None => havoc_root(state, dest.local),
+    }
+
+    // Creating a mutable reference or raw mutable pointer may mutate the target later.
+    match rval {
+        Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, target)
+        | Rvalue::RawPtr(mir::RawPtrKind::Mut, target) => {
+            havoc_root(state, target.local);
+            return;
+        }
+        Rvalue::Ref(_, _, target) => {
+            if let Some(dk) = dest_key {
+                let root = match target.projection.as_slice() {
+                    [] | [mir::ProjectionElem::Deref] => state
+                        .ref_origins
+                        .get(&IntervalPlace::Local(target.local))
+                        .copied()
+                        .unwrap_or(target.local),
+                    [mir::ProjectionElem::Field(f, _)]
+                    | [mir::ProjectionElem::Field(f, _), mir::ProjectionElem::Deref] => state
+                        .ref_origins
+                        .get(&IntervalPlace::Field(target.local, false, f.index() as u32))
+                        .copied()
+                        .unwrap_or(target.local),
+                    _ => return,
+                };
+                state.ref_origins.insert(dk, root);
+            }
+            return;
+        }
+        Rvalue::Aggregate(kind, fields) if matches!(**kind, mir::AggregateKind::Tuple) => {
+            if let Some(IntervalPlace::Local(dl)) = dest_key {
+                for (fidx, op) in fields.iter_enumerated() {
+                    if let Operand::Copy(sp) | Operand::Move(sp) = op {
+                        if let Some(sk) = place_key(*sp) {
+                            let root = state.ref_origins.get(&sk).copied().unwrap_or(sp.local);
+                            state.ref_origins.insert(
+                                IntervalPlace::Field(dl, false, fidx.index() as u32),
+                                root,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        Rvalue::Discriminant(target) => {
+            if let Some(IntervalPlace::Local(dl)) = dest_key {
+                let enum_ty = target.ty(body, tcx).ty;
+                if matches!(enum_ty.kind(), TyKind::Adt(def, _) if def.is_enum()) {
+                    state.discr_enum_tys.insert(dl, enum_ty);
+                }
+                let root = match target.projection.as_slice() {
+                    [] | [mir::ProjectionElem::Deref] => IntervalPlace::Local(
+                        state
+                            .ref_origins
+                            .get(&IntervalPlace::Local(target.local))
+                            .copied()
+                            .unwrap_or(target.local),
+                    ),
+                    [mir::ProjectionElem::Field(f, _)] => {
+                        let fk = IntervalPlace::Field(target.local, false, f.index() as u32);
+                        state
+                            .ref_origins
+                            .get(&fk)
+                            .copied()
+                            .map(IntervalPlace::Local)
+                            .unwrap_or(fk)
+                    }
+                    [mir::ProjectionElem::Field(f, _), mir::ProjectionElem::Deref] => {
+                        let Some(&r) = state
+                            .ref_origins
+                            .get(&IntervalPlace::Field(target.local, false, f.index() as u32))
+                        else {
+                            return;
+                        };
+                        IntervalPlace::Local(r)
+                    }
+                    _ => return,
+                };
+                state.discr_origins.insert(dl, root);
+                // Link against any existing discriminant local whose root equals `root` via `eq_discr_roots`.
+                let mut links = Vec::new();
+                for (&other_l, &other_root) in &state.discr_origins {
+                    if other_l != dl
+                        && (other_root == root
+                            || state.eq_discr_roots.contains(&(root, other_root))
+                            || state.eq_discr_roots.contains(&(other_root, root)))
+                    {
+                        links.push((IntervalPlace::Local(dl), IntervalPlace::Local(other_l)));
+                        if let Some(&iv) = state.bounds.get(&IntervalPlace::Local(other_l)) {
+                            let next = state
+                                .bounds
+                                .get(&IntervalPlace::Local(dl))
+                                .copied()
+                                .and_then(|cur| cur.intersect(iv))
+                                .unwrap_or(iv);
+                            state.bounds.insert(IntervalPlace::Local(dl), next);
+                        }
+                    }
+                }
+                state.active_eqs.extend(links);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let Some(dk) = dest_key else {
+        return;
+    };
+
+    match rval {
+        Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
+            if let Operand::Copy(target) | Operand::Move(target) = op {
+                let root = state
+                    .ref_origins
+                    .get(&IntervalPlace::Local(target.local))
+                    .copied()
+                    .unwrap_or(target.local);
+                let len_place = IntervalPlace::Len(root);
+                state.active_eqs.push((dk, len_place));
+                if let Some(&iv) = state.bounds.get(&len_place) {
+                    state.bounds.insert(dk, iv);
+                } else if let Some(tb) = int_type_bounds(tcx, tcx.types.usize) {
+                    state.bounds.insert(dk, tb);
+                }
+            }
+        }
+        Rvalue::CopyForDeref(sp) => {
+            if let Some(sk) = place_key(*sp) {
+                if let Some(&orig) = state.ref_origins.get(&sk) {
+                    state.ref_origins.insert(dk, orig);
+                }
+            }
+        }
+        Rvalue::Use(op, _) => {
+            if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
+                state.bounds.insert(dk, iv);
+            }
+            if let (IntervalPlace::Local(dl), Operand::Copy(sp) | Operand::Move(sp)) = (dk, op) {
+                if let Some(sk) = place_key(*sp) {
+                    let orig = state.ref_origins.get(&sk).copied().unwrap_or(sp.local);
+                    state.ref_origins.insert(dk, orig);
+                    if let IntervalPlace::Local(sl) = sk {
+                        if let Some(&cf) = state.cmps.get(&sl) {
+                            state.cmps.insert(dl, cf);
+                        }
+                        if let Some(&ef) = state.eqs.get(&sl) {
+                            state.eqs.insert(dl, ef);
+                        }
+                        if let Some(&rc) = state.rel_cmps.get(&sl) {
+                            state.rel_cmps.insert(dl, rc);
+                        }
+                        if let Some(&orig) = state.discr_origins.get(&sl) {
+                            state.discr_origins.insert(dl, orig);
+                        }
+                        if let Some(&pair) = state.ord_cmp_origins.get(&sl) {
+                            state.ord_cmp_origins.insert(dl, pair);
+                        }
+                        if let Some(&ety) = state.discr_enum_tys.get(&sl) {
+                            state.discr_enum_tys.insert(dl, ety);
+                        }
+                    }
+                    state.active_eqs.push((dk, sk));
+                }
+            }
+        }
+        Rvalue::Cast(mir::CastKind::IntToInt, op, target_ty) => {
+            if let (Some(iv), Some(tb)) = (
+                eval_operand_interval(tcx, body, state, op),
+                int_type_bounds(tcx, *target_ty),
+            ) {
+                if iv.lo >= tb.lo && iv.hi <= tb.hi {
+                    state.bounds.insert(dk, iv);
+                } else {
+                    state.bounds.insert(dk, tb);
+                }
+            }
+        }
+        Rvalue::UnaryOp(UnOp::Not, op) => {
+            if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
+                if op.ty(body, tcx) == tcx.types.bool {
+                    if iv == Interval::constant(0) {
+                        state.bounds.insert(dk, Interval::constant(1));
+                    } else if iv == Interval::constant(1) {
+                        state.bounds.insert(dk, Interval::constant(0));
+                    }
+                }
+            }
+            if let (IntervalPlace::Local(dl), Operand::Copy(sp) | Operand::Move(sp)) = (dk, op) {
+                if sp.projection.is_empty() {
+                    if let Some(&cf) = state.cmps.get(&sp.local) {
+                        if let Some(inv) = invert_cmp(cf.op) {
+                            state.cmps.insert(dl, CmpFact { op: inv, ..cf });
+                        }
+                    }
+                    if let Some(&(la, rop, lb)) = state.rel_cmps.get(&sp.local) {
+                        if let Some(inv) = invert_cmp(rop) {
+                            state.rel_cmps.insert(dl, (la, inv, lb));
+                        }
+                    }
+                }
+            }
+        }
+        Rvalue::BinaryOp(op, args) => {
+            let lhs_iv = eval_operand_interval(tcx, body, state, &args.0);
+            let rhs_iv = eval_operand_interval(tcx, body, state, &args.1);
+            let lhs_ty = args.0.ty(body, tcx);
+            let tb = int_type_bounds(tcx, lhs_ty);
+
+            match op {
+                BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow => {
+                    if let (IntervalPlace::Local(dl), Some(a), Some(b), Some(t)) =
+                        (dk, lhs_iv, rhs_iv, tb)
+                    {
+                        let checked = match op {
+                            BinOp::AddWithOverflow => a
+                                .lo
+                                .checked_add(b.lo)
+                                .zip(a.hi.checked_add(b.hi))
+                                .filter(|&(lo, hi)| lo >= t.lo && hi <= t.hi)
+                                .map(|(lo, hi)| Interval { lo, hi }),
+                            BinOp::SubWithOverflow => a
+                                .lo
+                                .checked_sub(b.hi)
+                                .zip(a.hi.checked_sub(b.lo))
+                                .filter(|&(lo, hi)| lo >= t.lo && hi <= t.hi)
+                                .map(|(lo, hi)| Interval { lo, hi }),
+                            BinOp::MulWithOverflow => {
+                                if a.lo >= 0 && b.lo >= 0 {
+                                    a.lo.checked_mul(b.lo)
+                                        .zip(a.hi.checked_mul(b.hi))
+                                        .filter(|&(lo, hi)| lo >= t.lo && hi <= t.hi)
+                                        .map(|(lo, hi)| Interval { lo, hi })
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(res_iv) = checked {
+                            state.bounds.insert(IntervalPlace::Field(dl, false, 0), res_iv);
+                            state
+                                .bounds
+                                .insert(IntervalPlace::Field(dl, false, 1), Interval::constant(0));
+                        } else {
+                            // B-3 relational overflow discharge: for unsigned `a - b`, if `b <= a`
+                            // in `rel_le`, subtraction cannot underflow!
+                            let rel_no_underflow = matches!(op, BinOp::SubWithOverflow)
+                                && t.lo == 0
+                                && matches!((&args.0, &args.1), (Operand::Copy(pa) | Operand::Move(pa), Operand::Copy(pb) | Operand::Move(pb))
+                                    if place_key(*pa).zip(place_key(*pb)).is_some_and(|(ka, kb)| rel_proves_le(state, kb, ka, 0)));
+                            state.bounds.insert(IntervalPlace::Field(dl, false, 0), t);
+                            state.bounds.insert(
+                                IntervalPlace::Field(dl, false, 1),
+                                if rel_no_underflow {
+                                    Interval::constant(0)
+                                } else {
+                                    Interval { lo: 0, hi: 1 }
+                                },
+                            );
+                        }
+                    }
+                }
+                BinOp::Add | BinOp::AddUnchecked => {
+                    if let (Some(a), Some(b), Some(t)) = (lhs_iv, rhs_iv, tb) {
+                        if let (Some(lo), Some(hi)) = (a.lo.checked_add(b.lo), a.hi.checked_add(b.hi)) {
+                            if lo >= t.lo && hi <= t.hi {
+                                state.bounds.insert(dk, Interval { lo, hi });
+                            }
+                        }
+                    }
+                }
+                BinOp::Sub | BinOp::SubUnchecked => {
+                    if let (Some(a), Some(b), Some(t)) = (lhs_iv, rhs_iv, tb) {
+                        if let (Some(lo), Some(hi)) = (a.lo.checked_sub(b.hi), a.hi.checked_sub(b.lo)) {
+                            if lo >= t.lo && hi <= t.hi {
+                                state.bounds.insert(dk, Interval { lo, hi });
+                            }
+                        }
+                    }
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
+                    if let (Some(a), Some(b)) = (lhs_iv, rhs_iv) {
+                        let res = match op {
+                            BinOp::Lt if a.hi < b.lo => Some(1),
+                            BinOp::Lt if a.lo >= b.hi => Some(0),
+                            BinOp::Le if a.hi <= b.lo => Some(1),
+                            BinOp::Le if a.lo > b.hi => Some(0),
+                            BinOp::Gt if a.lo > b.hi => Some(1),
+                            BinOp::Gt if a.hi <= b.lo => Some(0),
+                            BinOp::Ge if a.lo >= b.hi => Some(1),
+                            BinOp::Ge if a.hi < b.lo => Some(0),
+                            BinOp::Eq if a.lo == a.hi && a == b => Some(1),
+                            BinOp::Eq if a.hi < b.lo || b.hi < a.lo => Some(0),
+                            BinOp::Ne if a.hi < b.lo || b.hi < a.lo => Some(1),
+                            BinOp::Ne if a.lo == a.hi && a == b => Some(0),
+                            _ => None,
+                        };
+                        if let Some(v) = res {
+                            state.bounds.insert(dk, Interval::constant(v));
+                        }
+                    }
+                    if let IntervalPlace::Local(dl) = dk {
+                        let lp = match &args.0 {
+                            Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                            _ => None,
+                        };
+                        let rp = match &args.1 {
+                            Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                            _ => None,
+                        };
+                        if let (Some(lk), Some(b)) = (lp, rhs_iv) {
+                            if b.lo == b.hi {
+                                state.cmps.insert(dl, CmpFact { key: lk, op: *op, rhs: b.lo });
+                            }
+                        } else if let (Some(a), Some(rk)) = (lhs_iv, rp) {
+                            if a.lo == a.hi {
+                                if let Some(flipped) = flip_cmp(*op) {
+                                    state.cmps.insert(
+                                        dl,
+                                        CmpFact {
+                                            key: rk,
+                                            op: flipped,
+                                            rhs: a.lo,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if matches!(op, BinOp::Eq) {
+                            if let (Some(lk), Some(rk)) = (lp, rp) {
+                                state.eqs.insert(dl, EqFact { lhs: lk, rhs: rk });
+                            }
+                        }
+                        if let (Some(lk), Some(rk)) = (lp, rp) {
+                            state.rel_cmps.insert(dl, (lk, *op, rk));
+                            // Also discharge boolean comparison immediately if `rel_le` implies it!
+                            let implied = match op {
+                                BinOp::Lt if rel_proves_le(state, lk, rk, 1) => Some(1),
+                                BinOp::Le if rel_proves_le(state, lk, rk, 0) => Some(1),
+                                BinOp::Gt if rel_proves_le(state, rk, lk, 1) => Some(1),
+                                BinOp::Ge if rel_proves_le(state, rk, lk, 0) => Some(1),
+                                _ => None,
+                            };
+                            if let Some(v) = implied {
+                                state.bounds.insert(dk, Interval::constant(v));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn join_interval_states<'tcx>(
+    a: &IntervalState<'tcx>,
+    b: &IntervalState<'tcx>,
+    widen: bool,
+) -> IntervalState<'tcx> {
+    let mut bounds = HashMap::new();
+    for (&k, &va) in &a.bounds {
+        if let Some(&vb) = b.bounds.get(&k) {
+            if !widen || va == vb {
+                bounds.insert(k, va.join(vb));
+            }
+        }
+    }
+    let mut cmps = HashMap::new();
+    for (&l, &fa) in &a.cmps {
+        if b.cmps.get(&l) == Some(&fa) {
+            cmps.insert(l, fa);
+        }
+    }
+    let mut eqs = HashMap::new();
+    for (&l, &ea) in &a.eqs {
+        if b.eqs.get(&l) == Some(&ea) {
+            eqs.insert(l, ea);
+        }
+    }
+    let active_eqs: Vec<_> = a
+        .active_eqs
+        .iter()
+        .copied()
+        .filter(|pair| b.active_eqs.contains(pair))
+        .collect();
+    let mut discr_origins = HashMap::new();
+    for (&l, &o) in &a.discr_origins {
+        if b.discr_origins.get(&l) == Some(&o) {
+            discr_origins.insert(l, o);
+        }
+    }
+    let mut ref_origins = HashMap::new();
+    for (&l, &o) in &a.ref_origins {
+        if b.ref_origins.get(&l) == Some(&o) {
+            ref_origins.insert(l, o);
+        }
+    }
+    let eq_discr_roots: Vec<_> = a
+        .eq_discr_roots
+        .iter()
+        .copied()
+        .filter(|pair| b.eq_discr_roots.contains(pair))
+        .collect();
+    let mut ord_cmp_origins = HashMap::new();
+    for (&l, &pair) in &a.ord_cmp_origins {
+        if b.ord_cmp_origins.get(&l) == Some(&pair) {
+            ord_cmp_origins.insert(l, pair);
+        }
+    }
+    let mut discr_enum_tys = HashMap::new();
+    for (&l, &ety) in &a.discr_enum_tys {
+        if b.discr_enum_tys.get(&l) == Some(&ety) {
+            discr_enum_tys.insert(l, ety);
+        }
+    }
+    let rel_le: Vec<_> = a
+        .rel_le
+        .iter()
+        .filter_map(|&(la, ra, oa)| {
+            b.rel_le
+                .iter()
+                .find(|&&(lb, rb, _)| la == lb && ra == rb)
+                .map(|&(_, _, ob)| (la, ra, oa.min(ob)))
+        })
+        .collect();
+    let mut rel_cmps = HashMap::new();
+    for (&l, &rc) in &a.rel_cmps {
+        if b.rel_cmps.get(&l) == Some(&rc) {
+            rel_cmps.insert(l, rc);
+        }
+    }
+    IntervalState {
+        bounds,
+        cmps,
+        eqs,
+        active_eqs,
+        discr_origins,
+        ref_origins,
+        eq_discr_roots,
+        ord_cmp_origins,
+        discr_enum_tys,
+        rel_le,
+        rel_cmps,
+    }
+}
+
+fn propagate_equal_interval(state: &mut IntervalState<'_>, key: IntervalPlace, iv: Interval) {
+    state.bounds.insert(key, iv);
+    let eqs = state.active_eqs.clone();
+    for (a, b) in eqs {
+        if a == key {
+            let next = state
+                .bounds
+                .get(&b)
+                .copied()
+                .and_then(|cur| cur.intersect(iv))
+                .unwrap_or(iv);
+            state.bounds.insert(b, next);
+        } else if b == key {
+            let next = state
+                .bounds
+                .get(&a)
+                .copied()
+                .and_then(|cur| cur.intersect(iv))
+                .unwrap_or(iv);
+            state.bounds.insert(a, next);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn resolve_hint_place<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    name: &str,
+) -> Option<IntervalPlace> {
+    let find_param_local = |ident: &str| -> Option<Local> {
+        for dbg in &body.var_debug_info {
+            if dbg.name.as_str() == ident {
+                if let mir::VarDebugInfoContents::Place(p) = dbg.value {
+                    if p.projection.is_empty() && body.args_iter().any(|a| a == p.local) {
+                        return Some(p.local);
+                    }
+                }
+            }
+        }
+        if ident == "self" {
+            return body.args_iter().next();
+        }
+        None
+    };
+
+    if let Some((base, suffix)) = name.split_once('.') {
+        let local = find_param_local(base)?;
+        if suffix == "len()" || suffix == "len" {
+            return Some(IntervalPlace::Len(local));
+        }
+        let mut ty = body.local_decls[local].ty;
+        let is_ref = matches!(ty.kind(), TyKind::Ref(..));
+        if let TyKind::Ref(_, inner, _) = ty.kind() {
+            ty = *inner;
+        }
+        if let TyKind::Adt(adt_def, _) = ty.kind() {
+            if adt_def.is_struct() {
+                for (fidx, field) in adt_def.non_enum_variant().fields.iter().enumerate() {
+                    if field.name.as_str() == suffix {
+                        return Some(IntervalPlace::Field(local, is_ref, fidx as u32));
+                    }
+                }
+            }
+        }
+        None
+    } else {
+        find_param_local(name).map(IntervalPlace::Local)
+    }
+}
+
+fn analyze_mir_intervals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+    contract_docs: &[String],
+) -> HashMap<BasicBlock, IntervalState<'tcx>> {
+    use std::collections::VecDeque;
+
+    let mut entry_states: HashMap<BasicBlock, IntervalState<'tcx>> = HashMap::new();
+    let mut visits: HashMap<BasicBlock, usize> = HashMap::new();
+    let mut worklist: VecDeque<BasicBlock> = VecDeque::new();
+
+    if body.basic_blocks.is_empty() || body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        return entry_states;
+    }
+
+    let mut init = IntervalState::default();
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        if let Some(tb) = int_type_bounds(tcx, decl.ty) {
+            init.bounds.insert(IntervalPlace::Local(local), tb);
+        }
+    }
+    let _ = (local_def_id, contract_docs);
+    entry_states.insert(mir::START_BLOCK, init);
+    worklist.push_back(mir::START_BLOCK);
+
+    let mut pred_count: HashMap<BasicBlock, usize> = HashMap::new();
+    for data in body.basic_blocks.iter() {
+        if data.is_cleanup {
+            continue;
+        }
+        for succ in data.terminator().successors() {
+            if !body.basic_blocks[succ].is_cleanup {
+                *pred_count.entry(succ).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let push_edge = |mut target: BasicBlock,
+                         edge_state: IntervalState<'tcx>,
+                         entry_states: &mut HashMap<BasicBlock, IntervalState<'tcx>>,
+                         visits: &mut HashMap<BasicBlock, usize>,
+                         worklist: &mut VecDeque<BasicBlock>| {
+        // Sound jump-threading: if `target` has no assignments and branches via
+        // `SwitchInt` on a place whose interval is already a known constant in
+        // `edge_state`, route directly to the single feasible successor so
+        // infeasible paths cannot pollute merge blocks.
+        for _ in 0..4 {
+            if body.basic_blocks[target].is_cleanup {
+                return;
+            }
+            let data = &body.basic_blocks[target];
+            let pure_meta = data.statements.iter().all(|s| {
+                matches!(
+                    s.kind,
+                    StatementKind::Nop
+                        | StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                        | StatementKind::PlaceMention(_)
+                        | StatementKind::FakeRead(_)
+                )
+            });
+            if !pure_meta {
+                break;
+            }
+            if let TerminatorKind::SwitchInt { discr, targets } = &data.terminator().kind {
+                if let Some(iv) = eval_operand_interval(tcx, body, &edge_state, discr) {
+                    if iv.lo == iv.hi && iv.lo >= 0 {
+                        let next = targets.target_for_value(iv.lo as u128);
+                        if next == target {
+                            break;
+                        }
+                        target = next;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if body.basic_blocks[target].is_cleanup {
+            return;
+        }
+        let v = visits.entry(target).or_insert(0);
+        match entry_states.get(&target) {
+            None => {
+                entry_states.insert(target, edge_state);
+                *v += 1;
+                worklist.push_back(target);
+            }
+            Some(existing) => {
+                let widen = *v > pred_count.get(&target).copied().unwrap_or(1) + 2;
+                let joined = join_interval_states(existing, &edge_state, widen);
+                if joined != *existing {
+                    entry_states.insert(target, joined);
+                    *v += 1;
+                    worklist.push_back(target);
+                }
+            }
+        }
+    };
+
+    while let Some(bb) = worklist.pop_front() {
+        let mut state = entry_states[&bb].clone();
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            transfer_statement(tcx, body, &mut state, stmt);
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Goto { target } => {
+                push_edge(*target, state, &mut entry_states, &mut visits, &mut worklist);
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let discr_key = match discr {
+                    Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                    _ => None,
+                };
+                let discr_is_bool = discr.ty(body, tcx) == tcx.types.bool;
+                let discr_local = match discr_key {
+                    Some(IntervalPlace::Local(l)) => Some(l),
+                    _ => None,
+                };
+                let mut seen_zero = false;
+                let mut seen_one = false;
+                for (val, target) in targets.iter() {
+                    if val == 0 {
+                        seen_zero = true;
+                    } else if val == 1 {
+                        seen_one = true;
+                    }
+                    let mut edge = state.clone();
+                    if val <= i128::MAX as u128 {
+                        if let Some(dk) = discr_key {
+                            propagate_equal_interval(&mut edge, dk, Interval::constant(val as i128));
+                        }
+                        // `Ordering::Equal` has discriminant 0: if switching on discriminant of
+                        // `Ord::cmp(&d1, &d2)`, arm `0` establishes `d1 == d2`!
+                        if val == 0 {
+                            if let Some(dl) = discr_local {
+                                if let Some(&IntervalPlace::Local(ord_local)) =
+                                    state.discr_origins.get(&dl)
+                                {
+                                    if let Some(&(ra, rb)) = state.ord_cmp_origins.get(&ord_local) {
+                                        edge.eq_discr_roots.push((ra, rb));
+                                    }
+                                }
+                            }
+                        }
+                        if discr_is_bool {
+                            if let Some(dl) = discr_local {
+                                if let Some(&cf) = state.cmps.get(&dl) {
+                                    let eff_op = if val != 0 { Some(cf.op) } else { invert_cmp(cf.op) };
+                                    if let Some(op) = eff_op {
+                                        refine_place_with_cmp(&mut edge, cf.key, op, cf.rhs);
+                                    }
+                                }
+                                if let Some(&(la, rop, lb)) = state.rel_cmps.get(&dl) {
+                                    let eff_op = if val != 0 { Some(rop) } else { invert_cmp(rop) };
+                                    if let Some(op) = eff_op {
+                                        apply_rel_cmp(&mut edge, la, op, lb);
+                                    }
+                                }
+                                if val != 0 {
+                                    if let Some(&ef) = state.eqs.get(&dl) {
+                                        edge.active_eqs.push((ef.lhs, ef.rhs));
+                                        if let (IntervalPlace::Local(la), IntervalPlace::Local(lb)) = (ef.lhs, ef.rhs) {
+                                            if let (Some(&ra), Some(&rb)) = (state.discr_origins.get(&la), state.discr_origins.get(&lb)) {
+                                                edge.eq_discr_roots.push((ra, rb));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    push_edge(target, edge, &mut entry_states, &mut visits, &mut worklist);
+                }
+                let mut otherwise_edge = state.clone();
+                if let (Some(dk), Some(dl)) = (discr_key, discr_local) {
+                    if let Some(&ety) = state.discr_enum_tys.get(&dl) {
+                        if let TyKind::Adt(adt_def, args) = ety.kind() {
+                            if adt_def.is_enum() {
+                                let covered: HashSet<u128> =
+                                    targets.iter().map(|(v, _)| v).collect();
+                                let remaining: Vec<u128> = adt_def
+                                    .discriminants(tcx)
+                                    .filter(|(vidx, d)| {
+                                        !covered.contains(&d.val)
+                                            && !variant_is_trivially_uninhabited(
+                                                tcx, *adt_def, args, *vidx,
+                                            )
+                                    })
+                                    .map(|(_, d)| d.val)
+                                    .collect();
+                                if remaining.len() == 1 && remaining[0] <= i128::MAX as u128 {
+                                    propagate_equal_interval(
+                                        &mut otherwise_edge,
+                                        dk,
+                                        Interval::constant(remaining[0] as i128),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if discr_is_bool && (seen_zero ^ seen_one) {
+                    let val = if seen_zero { 1i128 } else { 0i128 };
+                    if let Some(dk) = discr_key {
+                        propagate_equal_interval(&mut otherwise_edge, dk, Interval::constant(val));
+                    }
+                    if let Some(dl) = discr_local {
+                        if let Some(&cf) = state.cmps.get(&dl) {
+                            let eff_op = if val != 0 { Some(cf.op) } else { invert_cmp(cf.op) };
+                            if let Some(op) = eff_op {
+                                refine_place_with_cmp(&mut otherwise_edge, cf.key, op, cf.rhs);
+                            }
+                        }
+                        if let Some(&(la, rop, lb)) = state.rel_cmps.get(&dl) {
+                            let eff_op = if val != 0 { Some(rop) } else { invert_cmp(rop) };
+                            if let Some(op) = eff_op {
+                                apply_rel_cmp(&mut otherwise_edge, la, op, lb);
+                            }
+                        }
+                        if val != 0 {
+                            if let Some(&ef) = state.eqs.get(&dl) {
+                                otherwise_edge.active_eqs.push((ef.lhs, ef.rhs));
+                                if let (IntervalPlace::Local(la), IntervalPlace::Local(lb)) = (ef.lhs, ef.rhs) {
+                                    if let (Some(&ra), Some(&rb)) = (state.discr_origins.get(&la), state.discr_origins.get(&lb)) {
+                                        otherwise_edge.eq_discr_roots.push((ra, rb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                push_edge(
+                    targets.otherwise(),
+                    otherwise_edge,
+                    &mut entry_states,
+                    &mut visits,
+                    &mut worklist,
+                );
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                // Any mutable-reference argument may mutate its referent; havoc conservatively.
+                for a in args {
+                    if let Operand::Copy(p) | Operand::Move(p) = &a.node {
+                        if matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()) {
+                            havoc_root(&mut state, p.local);
+                        }
+                    }
+                }
+                havoc_root(&mut state, destination.local);
+                let dest_ty = destination.ty(body, tcx).ty;
+                if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
+                    let krate = tcx.crate_name(callee_id.krate);
+                    let path = tcx.def_path_str(*callee_id);
+                    if matches!(krate.as_str(), "core" | "alloc")
+                        && (path.ends_with("::mem::discriminant")
+                            || path.ends_with("::discriminant_value"))
+                        && args.len() == 1
+                    {
+                        if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                            if p.projection.is_empty() {
+                                let root = state
+                                    .ref_origins
+                                    .get(&IntervalPlace::Local(p.local))
+                                    .copied()
+                                    .unwrap_or(p.local);
+                                state
+                                    .discr_origins
+                                    .insert(destination.local, IntervalPlace::Local(root));
+                            }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "alloc")
+                        && path.ends_with("PartialEq::eq")
+                        && args.len() == 2
+                    {
+                        if let (
+                            Operand::Copy(pa) | Operand::Move(pa),
+                            Operand::Copy(pb) | Operand::Move(pb),
+                        ) = (&args[0].node, &args[1].node)
+                        {
+                            if pa.projection.is_empty() && pb.projection.is_empty() {
+                                let la = state
+                                    .ref_origins
+                                    .get(&IntervalPlace::Local(pa.local))
+                                    .copied()
+                                    .unwrap_or(pa.local);
+                                let lb = state
+                                    .ref_origins
+                                    .get(&IntervalPlace::Local(pb.local))
+                                    .copied()
+                                    .unwrap_or(pb.local);
+                                if state.discr_origins.contains_key(&la)
+                                    && state.discr_origins.contains_key(&lb)
+                                {
+                                    state.eqs.insert(
+                                        destination.local,
+                                        EqFact {
+                                            lhs: IntervalPlace::Local(la),
+                                            rhs: IntervalPlace::Local(lb),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "alloc")
+                        && path.ends_with("Ord::cmp")
+                        && args.len() == 2
+                    {
+                        if let (
+                            Operand::Copy(pa) | Operand::Move(pa),
+                            Operand::Copy(pb) | Operand::Move(pb),
+                        ) = (&args[0].node, &args[1].node)
+                        {
+                            if pa.projection.is_empty() && pb.projection.is_empty() {
+                                let la = state
+                                    .ref_origins
+                                    .get(&IntervalPlace::Local(pa.local))
+                                    .copied()
+                                    .unwrap_or(pa.local);
+                                let lb = state
+                                    .ref_origins
+                                    .get(&IntervalPlace::Local(pb.local))
+                                    .copied()
+                                    .unwrap_or(pb.local);
+                                if let (Some(&ra), Some(&rb)) =
+                                    (state.discr_origins.get(&la), state.discr_origins.get(&lb))
+                                {
+                                    state.ord_cmp_origins.insert(destination.local, (ra, rb));
+                                }
+                            }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "alloc" | "bytes")
+                        && path.ends_with("::len")
+                        && args.len() == 1
+                        && dest_ty == tcx.types.usize
+                    {
+                        if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                            let root = state
+                                .ref_origins
+                                .get(&IntervalPlace::Local(p.local))
+                                .copied()
+                                .unwrap_or(p.local);
+                            let lp = IntervalPlace::Len(root);
+                            state.active_eqs.push((IntervalPlace::Local(destination.local), lp));
+                            if let Some(&iv) = state.bounds.get(&lp) {
+                                state.bounds.insert(IntervalPlace::Local(destination.local), iv);
+                            }
+                        }
+                    }
+                }
+                if let Some(tb) = int_type_bounds(tcx, dest_ty) {
+                    let mut refined = tb;
+                    if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
+                        let krate = tcx.crate_name(callee_id.krate);
+                        let path = tcx.def_path_str(*callee_id);
+                        if matches!(krate.as_str(), "core" | "alloc")
+                            && path.contains("NonZero")
+                            && path.ends_with("::get")
+                            && refined.lo == 0
+                        {
+                            refined.lo = 1;
+                        }
+                    }
+                    state.bounds.insert(IntervalPlace::Local(destination.local), refined);
+                }
+                if let Some(t) = target {
+                    push_edge(*t, state, &mut entry_states, &mut visits, &mut worklist);
+                }
+            }
+            TerminatorKind::Drop { place, target, .. } => {
+                havoc_root(&mut state, place.local);
+                push_edge(*target, state, &mut entry_states, &mut visits, &mut worklist);
+            }
+            TerminatorKind::Assert { target, .. } => {
+                push_edge(*target, state, &mut entry_states, &mut visits, &mut worklist);
+            }
+            TerminatorKind::FalseEdge { real_target, .. } => {
+                push_edge(*real_target, state, &mut entry_states, &mut visits, &mut worklist);
+            }
+            TerminatorKind::FalseUnwind { real_target, .. } => {
+                push_edge(*real_target, state, &mut entry_states, &mut visits, &mut worklist);
+            }
+            _ => {}
+        }
+    }
+
+    // Store post-statement states so terminator checks see assignments in the same block.
+    let mut exit_states = HashMap::new();
+    for (bb, mut st) in entry_states {
+        for stmt in &body.basic_blocks[bb].statements {
+            transfer_statement(tcx, body, &mut st, stmt);
+        }
+        exit_states.insert(bb, st);
+    }
+    exit_states
+}
+
+fn is_compiler_exhaustive_unreachable<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+    preds: &HashMap<BasicBlock, Vec<BasicBlock>>,
+    exit_states: &HashMap<BasicBlock, IntervalState<'tcx>>,
+) -> bool {
+    if bb == mir::START_BLOCK {
+        return false;
+    }
+    if body.basic_blocks[bb].statements.iter().any(|s| {
+        !matches!(
+            s.kind,
+            StatementKind::Nop
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::PlaceMention(_)
+                | StatementKind::FakeRead(_)
+                | StatementKind::AscribeUserType(..)
+                | StatementKind::Coverage(_)
+                | StatementKind::ConstEvalCounter
+                | StatementKind::BackwardIncompatibleDropHint { .. }
+        )
+    }) {
+        return false;
+    }
+    let Some(pred_list) = preds.get(&bb) else {
+        return false;
+    };
+    if pred_list.is_empty() {
+        return false;
+    }
+    pred_list.iter().all(|&pred_bb| {
+        let TerminatorKind::SwitchInt { discr, targets } =
+            &body.basic_blocks[pred_bb].terminator().kind
+        else {
+            return false;
+        };
+        if targets.otherwise() != bb || targets.iter().any(|(_, target)| target == bb) {
+            return false;
+        }
+        let covered: HashSet<u128> = targets.iter().map(|(val, _)| val).collect();
+        let discr_ty = discr.ty(body, tcx);
+        if discr_ty == tcx.types.bool {
+            return covered.contains(&0) && covered.contains(&1);
+        }
+        if let Some(st) = exit_states.get(&pred_bb) {
+            if let Some(iv) = eval_operand_interval(tcx, body, st, discr) {
+                if iv.lo >= 0
+                    && iv.hi - iv.lo <= 64
+                    && (iv.lo..=iv.hi).all(|v| covered.contains(&(v as u128)))
+                {
+                    return true;
+                }
+            }
+        }
+        let discr_place = match discr {
+            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => *p,
+            _ => return false,
+        };
+        let enum_ty = body.basic_blocks[pred_bb]
+            .statements
+            .iter()
+            .rev()
+            .find_map(|stmt| match &stmt.kind {
+                StatementKind::Assign(assign) if assign.0 == discr_place => match &assign.1 {
+                    Rvalue::Discriminant(enum_place) => Some(enum_place.ty(body, tcx).ty),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .or_else(|| {
+                exit_states
+                    .get(&pred_bb)
+                    .and_then(|st| st.discr_enum_tys.get(&discr_place.local).copied())
+            });
+        let Some(enum_ty) = enum_ty else {
+            return false;
+        };
+        let TyKind::Adt(adt_def, args) = enum_ty.kind() else {
+            return false;
+        };
+        if !adt_def.is_enum() {
+            return false;
+        }
+        adt_def.discriminants(tcx).all(|(variant_idx, discr)| {
+            covered.contains(&discr.val)
+                || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
+        })
+    })
+}
+
+fn extract_mir_safety<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+    contract_docs: &[String],
+) -> Json {
+    use std::collections::{BTreeSet, VecDeque};
+
+    let has_unsafe_block = body_contains_unsafe(tcx, local_def_id);
+    let has_uninhabited_param = body
+        .args_iter()
+        .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty));
+    let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
+    let exit_states = analyze_mir_intervals(tcx, local_def_id, body, contract_docs);
+
+    // Compute reachable normal basic blocks from START_BLOCK.
+    let mut reachable: HashSet<BasicBlock> = HashSet::new();
+    let mut queue: VecDeque<BasicBlock> = VecDeque::new();
+    let mut preds: HashMap<BasicBlock, Vec<BasicBlock>> = HashMap::new();
+    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        reachable.insert(mir::START_BLOCK);
+        queue.push_back(mir::START_BLOCK);
+    }
+    while let Some(bb) = queue.pop_front() {
+        let data = &body.basic_blocks[bb];
+        for succ in data.terminator().successors() {
+            if body.basic_blocks[succ].is_cleanup {
+                continue;
+            }
+            preds.entry(succ).or_default().push(bb);
+            if reachable.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    let mut has_normal_return = false;
+    let mut asserts = Vec::new();
+    let mut discharged_asserts: usize = 0;
+    let mut discharged_assert_blocks: HashSet<BasicBlock> = HashSet::new();
+    let mut non_exhaustive_unreachables = Vec::new();
+    let mut callees: BTreeSet<String> = BTreeSet::new();
+    let mut normal_drops: BTreeSet<String> = BTreeSet::new();
+    let mut inline_asm_blocks = Vec::new();
+    let mut other_terminators = Vec::new();
+    let mut closures: Vec<LocalDefId> = Vec::new();
+
+    for bb in body.basic_blocks.indices() {
+        if !reachable.contains(&bb) {
+            continue;
+        }
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let maybe_id = match &assign.1 {
+                    Rvalue::Aggregate(kind, _) => match **kind {
+                        mir::AggregateKind::Closure(id, _) => Some(id),
+                        _ => None,
+                    },
+                    Rvalue::Use(Operand::Constant(c), _) => match c.const_.ty().kind() {
+                        TyKind::Ref(_, inner, _) => match inner.kind() {
+                            TyKind::Closure(id, _) => Some(*id),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(id) = maybe_id {
+                    if let Some(local) = id.as_local() {
+                        if tcx.opt_parent(id) == Some(body.source.def_id())
+                            && !closures.contains(&local)
+                        {
+                            closures.push(local);
+                        }
+                    }
+                }
+            }
+        }
+
+        match &data.terminator().kind {
+            TerminatorKind::Return => has_normal_return = true,
+            TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => {}
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                ..
+            } => {
+                let discharged_interval = exit_states.get(&bb).is_some_and(|st| {
+                    eval_operand_interval(tcx, body, st, cond).is_some_and(|iv| {
+                        let target_val = if *expected { 1 } else { 0 };
+                        iv == Interval::constant(target_val)
+                    })
+                });
+                let discharged_relational = !discharged_interval
+                    && exit_states.get(&bb).is_some_and(|st| match **msg {
+                        AssertKind::BoundsCheck { ref len, ref index } => {
+                            let lp = match len {
+                                Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                                _ => None,
+                            };
+                            let ip = match index {
+                                Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                                _ => None,
+                            };
+                            lp.zip(ip)
+                                .is_some_and(|(lk, ik)| rel_proves_le(st, ik, lk, 1))
+                        }
+                        AssertKind::DivisionByZero(ref op) | AssertKind::RemainderByZero(ref op) => {
+                            eval_operand_interval(tcx, body, st, op)
+                                .is_some_and(|iv| iv.lo > 0 || iv.hi < 0)
+                        }
+                        _ => false,
+                    });
+                if discharged_interval || discharged_relational {
+                    discharged_asserts += 1;
+                    discharged_assert_blocks.insert(bb);
+                } else {
+                    let kind = match **msg {
+                        AssertKind::BoundsCheck { .. } => "BoundsCheck",
+                        AssertKind::Overflow(..) => "Overflow",
+                        AssertKind::OverflowNeg(_) => "OverflowNeg",
+                        AssertKind::DivisionByZero(_) => "DivisionByZero",
+                        AssertKind::RemainderByZero(_) => "RemainderByZero",
+                        AssertKind::ResumedAfterReturn(_) => "ResumedAfterReturn",
+                        AssertKind::ResumedAfterPanic(_) => "ResumedAfterPanic",
+                        AssertKind::ResumedAfterDrop(_) => "ResumedAfterDrop",
+                        AssertKind::MisalignedPointerDereference { .. } => {
+                            "MisalignedPointerDereference"
+                        }
+                        AssertKind::NullPointerDereference => "NullPointerDereference",
+                        AssertKind::NullReferenceConstructed => "NullReferenceConstructed",
+                        AssertKind::InvalidEnumConstruction(_) => "InvalidEnumConstruction",
+                    };
+                    asserts.push(Json::obj(vec![
+                        ("block", Json::Uint(bb.index() as u128)),
+                        ("kind", Json::Str(kind.into())),
+                    ]));
+                }
+            }
+            TerminatorKind::Unreachable => {
+                if !is_compiler_exhaustive_unreachable(tcx, body, bb, &preds, &exit_states) {
+                    non_exhaustive_unreachables.push(Json::Uint(bb.index() as u128));
+                }
+            }
+            TerminatorKind::Call { func, .. } => {
+                if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
+                    callees.insert(tcx.def_path_str(*callee_id));
+                } else {
+                    callees.insert("<indirect-call>".into());
+                }
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let drop_ty = place.ty(body, tcx).ty;
+                if drop_ty.needs_drop(tcx, typing_env) {
+                    normal_drops.insert(drop_ty.to_string());
+                }
+            }
+            TerminatorKind::InlineAsm { .. } => {
+                inline_asm_blocks.push(Json::Uint(bb.index() as u128));
+            }
+            TerminatorKind::FalseEdge { .. }
+            | TerminatorKind::FalseUnwind { .. }
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => {}
+            TerminatorKind::Yield { .. }
+            | TerminatorKind::CoroutineDrop
+            | TerminatorKind::TailCall { .. } => {
+                other_terminators.push(Json::Uint(bb.index() as u128));
+            }
+        }
+    }
+
+    let closure_entries = closures
+        .into_iter()
+        .map(|local| {
+            let def_path = tcx.def_path_str(local.to_def_id());
+            let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+            if mir.is_stolen() {
+                Json::obj(vec![
+                    ("def_path", Json::Str(def_path)),
+                    ("missing", Json::Bool(true)),
+                ])
+            } else {
+                let child = extract_mir_safety(tcx, local, &mir.borrow(), &[]);
+                Json::obj(vec![
+                    ("def_path", Json::Str(def_path)),
+                    ("mir_safety", child),
+                ])
+            }
+        })
+        .collect();
+
+    let _ = discharged_assert_blocks;
+
+    Json::obj(vec![
+        ("has_unsafe_block", Json::Bool(has_unsafe_block)),
+        ("has_uninhabited_param", Json::Bool(has_uninhabited_param)),
+        ("block_count", Json::Uint(reachable.len() as u128)),
+        ("has_normal_return", Json::Bool(has_normal_return)),
+        ("asserts", Json::Arr(asserts)),
+        ("discharged_asserts", Json::Uint(discharged_asserts as u128)),
+        (
+            "non_exhaustive_unreachables",
+            Json::Arr(non_exhaustive_unreachables),
+        ),
+        (
+            "callees",
+            Json::Arr(callees.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "normal_drops",
+            Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
+        ),
+        ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
+        ("other_terminators", Json::Arr(other_terminators)),
+        ("closures", Json::Arr(closure_entries)),
+    ])
+}
+
 #[allow(deprecated)]
 fn extract_doc_contracts(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Vec<String> {
     let mut out = Vec::new();
     for attr in tcx.get_all_attrs(local_def_id) {
-        if let Some(doc_sym) = attr.doc_str() {
-            let s = doc_sym.as_str();
-            if s.starts_with("cpp-contracts:") {
-                out.push(s.to_string());
+        if let Some(doc) = attr.doc_str() {
+            let s = doc.as_str();
+            if s.starts_with("cpp_contracts_meta_v1:") {
+                out.push(s.to_owned());
             }
         }
     }
     out
 }
 
-// A parameter can be flattened only when all observable state is captured
-// by its integer fields. No arbitrary reference, union or destructor is erased.
+// A parameter can be flattened only when its accessed scalar state is captured
+// explicitly. Unprojected fields on borrowed structs remain framed and fail
+// closed if accessed; owned structs require every field to be projected.
 struct Projection<'tcx> {
     shared: bool,
     record: bool,
     fields: Vec<(String, Ty<'tcx>)>,
-    variants: Vec<(String, Option<usize>)>,
+    variants: Vec<(u128, String, Option<usize>)>,
+    field_slots: Vec<Option<usize>>,
+    nested_fields: HashMap<(usize, usize), usize>,
+    tagged_fields: HashMap<Vec<usize>, TaggedFieldSlots>,
+    vec_len_slots: HashMap<Vec<usize>, usize>,
+    field_variants: HashMap<usize, (Ty<'tcx>, Vec<(u128, String)>)>,
+}
+
+fn projectable_scalar_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    allow_nonzero: bool,
+) -> Option<Ty<'tcx>> {
+    if matches!(ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)) {
+        return Some(ty);
+    }
+    if allow_nonzero && nonzero_scalar(tcx, ty).is_some() {
+        return Some(ty);
+    }
+    if enum_output(tcx, ty).is_some() {
+        return Some(ty);
+    }
+    if let Some(inner) = scalar_newtype_inner(tcx, ty) {
+        return Some(inner);
+    }
+    None
 }
 
 fn projected_inputs<'tcx>(
-    tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, name: &str,
+    tcx: TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+    ty: Ty<'tcx>,
+    name: &str,
 ) -> Option<Projection<'tcx>> {
-    let (shared, inner) = match ty.kind() {
-        TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, *pointee),
-        TyKind::Ref(_, pointee, _) if matches!(pointee.kind(), TyKind::Adt(def, _) if def.is_struct()) => (false, *pointee),
-        _ => (false, ty),
+    let (shared, is_mut_ref, inner) = match ty.kind() {
+        TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, false, *pointee),
+        TyKind::Ref(_, pointee, _) if matches!(pointee.kind(), TyKind::Adt(def, _) if def.is_struct()) => {
+            (false, true, *pointee)
+        }
+        _ => (false, false, ty),
     };
+    let typing_env = ty::TypingEnv::post_analysis(tcx, def_id);
     match inner.kind() {
         TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_) if shared => Some(Projection {
-            shared, record: false, fields: vec![(name.into(), inner)], variants: vec![],
+            shared,
+            record: false,
+            fields: vec![(name.into(), inner)],
+            variants: vec![],
+            field_slots: vec![Some(0)],
+            nested_fields: HashMap::new(),
+            tagged_fields: HashMap::new(),
+            vec_len_slots: HashMap::new(),
+            field_variants: HashMap::new(),
         }),
         TyKind::Array(element, count) if matches!(element.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
             let length = count.try_to_target_usize(tcx)?;
             // A flat proof binds one argument per element and expands dynamic
             // indices into a chain of conditionals. Bound the expansion.
             if !(1..=64).contains(&length) { return None; }
-            let fields = (0..length).map(|i| (format!("{name}[{i}]"), *element)).collect();
-            Some(Projection { shared, record: false, fields, variants: vec![] })
-        }
-        // A discriminant observation through a shared borrow does not
-        // transfer, inspect, or destroy the payload. Reject unknown or
-        // impossible payloads so a concrete tag witness is meaningful.
-        TyKind::Adt(def, args) if shared && def.is_enum() && def.did().is_local() && args.is_empty() => {
-            // The shared projection has no payload bindings to refine.
-            // Index tags by compiler discriminant even for reordered repr
-            // enums. The source domain is still exactly 0..variant_count.
-            let mut variants = vec![None; def.variants().len()];
-            for (index, variant) in def.variants().iter_enumerated() {
-                let tag = usize::try_from(def.discriminant_for_variant(tcx, index).val).ok()?;
-                if variant.fields.iter().any(|f| !f.ty(tcx, args).skip_norm_wip()
-                        .is_opsem_inhabited(tcx, ty::TypingEnv::fully_monomorphized())) {
-                    return None;
-                }
-                *variants.get_mut(tag)? = Some((variant.name.to_string(), None));
-            }
-            let variants = variants.into_iter().collect::<Option<Vec<_>>>()?;
-            (!variants.is_empty()).then_some(Projection {
-                shared, record: false,
-                fields: vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))], variants,
+            let fields: Vec<_> = (0..length).map(|i| (format!("{name}[{i}]"), *element)).collect();
+            let field_slots = (0..fields.len()).map(Some).collect();
+            Some(Projection {
+                shared,
+                record: false,
+                fields,
+                variants: vec![],
+                field_slots,
+                nested_fields: HashMap::new(),
+                tagged_fields: HashMap::new(),
+                vec_len_slots: HashMap::new(),
+                field_variants: HashMap::new(),
             })
         }
-        TyKind::Adt(def, args) if !shared && def.is_enum() && !def.has_dtor(tcx) => {
+        // Any monomorphic enum (local or external, contiguous or explicit repr
+        // discriminants): shared borrows may also carry non-scalar variants as
+        // tag-only arms while binding 1-scalar-field variants; owned enums
+        // require every variant payload to be scalar/empty and non-dropping.
+        TyKind::Adt(def, args)
+            if def.is_enum()
+                && (shared || !def.has_dtor(tcx))
+                && matches!(inner.discriminant_ty(tcx).kind(), TyKind::Uint(_) | TyKind::Int(_)) =>
+        {
+            if def.variants().is_empty() {
+                return None;
+            }
             let mut fields = vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))];
             let mut variants = Vec::new();
+            let mut used_names = HashSet::new();
+            used_names.insert(format!("{name}.tag"));
             for (index, variant) in def.variants().iter_enumerated() {
-                if def.discriminant_for_variant(tcx, index).val != index.index() as u128 {
+                let bits = def.discriminant_for_variant(tcx, index).val;
+                if variant.fields.iter().any(|f| {
+                    let fty = tcx.erase_and_anonymize_regions(f.ty(tcx, args).skip_norm_wip());
+                    !fty.is_opsem_inhabited(tcx, typing_env)
+                }) {
                     return None;
                 }
                 let binding = match variant.fields.len() {
                     0 => None,
                     1 if variant.name.as_str() != "tag" => {
                         let payload = variant.fields.iter().next()?.ty(tcx, args).skip_norm_wip();
-                        if !matches!(payload.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+                        if let Some(scalar_ty) = projectable_scalar_field(tcx, payload, shared) {
+                            let fname = format!("{name}.{}", variant.name);
+                            if used_names.insert(fname.clone()) {
+                                let binding = fields.len();
+                                fields.push((fname, scalar_ty));
+                                Some(binding)
+                            } else if shared {
+                                None
+                            } else {
+                                return None;
+                            }
+                        } else if shared {
+                            None
+                        } else {
                             return None;
                         }
-                        let binding = fields.len();
-                        fields.push((format!("{name}.{}", variant.name), payload));
-                        Some(binding)
                     }
+                    _ if shared => None,
                     _ => return None,
                 };
-                variants.push((variant.name.to_string(), binding));
+                variants.push((bits, variant.name.to_string(), binding));
             }
-            (!variants.is_empty()).then_some(Projection { shared, record: false, fields, variants })
+            let field_slots = (0..fields.len()).map(Some).collect();
+            Some(Projection {
+                shared,
+                record: false,
+                fields,
+                variants,
+                field_slots,
+                nested_fields: HashMap::new(),
+                tagged_fields: HashMap::new(),
+                vec_len_slots: HashMap::new(),
+                field_variants: HashMap::new(),
+            })
         }
-        TyKind::Adt(def, args) if def.is_struct() && !def.has_dtor(tcx) && args.is_empty() => {
+        TyKind::Adt(def, args) if def.is_struct() && (shared || is_mut_ref || !def.has_dtor(tcx)) => {
             let mut fields = Vec::new();
-            for field in &def.non_enum_variant().fields {
-                let field_ty = field.ty(tcx, args).skip_norm_wip();
-                if !(matches!(field_ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
-                        || (shared && nonzero_unsigned(tcx, field_ty).is_some()))
-                    || field.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
-                    return None;
+            let mut field_slots = Vec::new();
+            let mut nested_fields = HashMap::new();
+            let mut tagged_fields = HashMap::new();
+            let mut vec_len_slots = HashMap::new();
+            let mut field_variants = HashMap::new();
+            let mut all_projected = true;
+            let project_tagged = |prefix: String,
+                                  field_ty: Ty<'tcx>,
+                                  info: TaggedEnumInfo<'tcx>,
+                                  key: Vec<usize>,
+                                  fields: &mut Vec<(String, Ty<'tcx>)>,
+                                  tagged_fields: &mut HashMap<Vec<usize>, TaggedFieldSlots>,
+                                  field_variants: &mut HashMap<usize, (Ty<'tcx>, Vec<(u128, String)>)>| {
+                let tag_slot = fields.len();
+                fields.push((format!("{prefix}.tag"), info.discr_ty));
+                let fv: Vec<(u128, String)> = info
+                    .variants
+                    .iter()
+                    .map(|(bits, vname, _)| (*bits, vname.clone()))
+                    .collect();
+                field_variants.insert(tag_slot, (field_ty, fv));
+                let discriminants = info.variants.iter().map(|(b, _, _)| *b).collect();
+                let mut payload_slots = Vec::new();
+                let mut payload_by_variant = Vec::new();
+                for (_, vname, pty_opt) in info.variants {
+                    if let Some(pty) = pty_opt {
+                        let slot = fields.len();
+                        fields.push((format!("{prefix}.{vname}"), pty));
+                        let pi = payload_slots.len();
+                        payload_slots.push((vname, slot));
+                        payload_by_variant.push(Some(pi));
+                    } else {
+                        payload_by_variant.push(None);
+                    }
                 }
-                fields.push((format!("{name}.{}", field.name), field_ty));
+                tagged_fields.insert(
+                    key,
+                    TaggedFieldSlots {
+                        tag_slot,
+                        discriminants,
+                        payload_slots,
+                        payload_by_variant,
+                    },
+                );
+            };
+            for (f_idx, field) in def.non_enum_variant().fields.iter().enumerate() {
+                let field_ty = field.ty(tcx, args).skip_norm_wip();
+                if let Some(scalar_ty) = projectable_scalar_field(tcx, field_ty, shared) {
+                    let slot = fields.len();
+                    fields.push((format!("{name}.{}", field.name), scalar_ty));
+                    field_slots.push(Some(slot));
+                } else if (shared || is_mut_ref) && tagged_scalar_enum_info(tcx, field_ty).is_some() {
+                    let info = tagged_scalar_enum_info(tcx, field_ty).unwrap();
+                    field_slots.push(None);
+                    all_projected = false;
+                    project_tagged(
+                        format!("{name}.{}", field.name),
+                        field_ty,
+                        info,
+                        vec![f_idx],
+                        &mut fields,
+                        &mut tagged_fields,
+                        &mut field_variants,
+                    );
+                } else if (shared || is_mut_ref)
+                    && matches!(field_ty.kind(), TyKind::Adt(sub_def, _) if sub_def.is_struct())
+                {
+                    // Project 1-level nested scalar & tagged-enum fields of borrowed structs.
+                    let TyKind::Adt(sub_def, sub_args) = field_ty.kind() else { unreachable!() };
+                    let is_vec = tcx.is_diagnostic_item(rustc_span::sym::Vec, sub_def.did());
+                    field_slots.push(None);
+                    all_projected = false;
+                    for (sub_idx, sub_field) in sub_def.non_enum_variant().fields.iter().enumerate() {
+                        let sub_ty = sub_field.ty(tcx, sub_args).skip_norm_wip();
+                        if let Some(scalar_ty) = projectable_scalar_field(tcx, sub_ty, shared) {
+                            let slot = fields.len();
+                            fields.push((format!("{name}.{}.{}", field.name, sub_field.name), scalar_ty));
+                            nested_fields.insert((f_idx, sub_idx), slot);
+                            if is_vec && sub_field.name.as_str() == "len" {
+                                vec_len_slots.insert(vec![f_idx], slot);
+                            }
+                        } else if let Some(info) = tagged_scalar_enum_info(tcx, sub_ty) {
+                            project_tagged(
+                                format!("{name}.{}.{}", field.name, sub_field.name),
+                                sub_ty,
+                                info,
+                                vec![f_idx, sub_idx],
+                                &mut fields,
+                                &mut tagged_fields,
+                                &mut field_variants,
+                            );
+                        }
+                    }
+                } else {
+                    field_slots.push(None);
+                    all_projected = false;
+                }
             }
-            (!fields.is_empty()).then_some(Projection { shared, record: true, fields, variants: vec![] })
+            if fields.is_empty() || (!shared && !is_mut_ref && !all_projected) {
+                return None;
+            }
+            Some(Projection {
+                shared,
+                record: true,
+                fields,
+                variants: vec![],
+                field_slots,
+                nested_fields,
+                tagged_fields,
+                vec_len_slots,
+                field_variants,
+            })
         }
         _ => None,
     }
@@ -1538,8 +4612,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
 
     let preserve = env::var("CPP_CONTRACTS_RUST_PRESERVATION_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
-    let generics = tcx.generics_of(def_id);
-    let is_generic = generics.count() > 0;
+    let is_generic = has_type_or_const_generics(tcx, def_id);
     let is_async = tcx.asyncness(def_id).is_async();
 
     let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
@@ -1573,29 +4646,70 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             let mut observations = None;
             let shape = match ty.kind() {
                 _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
-                    Some(Projection { shared: false, record: true, variants: vec![], fields: vec![
-                        (format!("{name}.cap"), tcx.types.usize),
-                        (format!("{name}.len"), tcx.types.usize),
-                        (format!("{name}.byte"), tcx.types.u8),
-                    ]})
+                    Some(Projection {
+                        shared: false,
+                        record: true,
+                        variants: vec![],
+                        fields: vec![
+                            (format!("{name}.cap"), tcx.types.usize),
+                            (format!("{name}.len"), tcx.types.usize),
+                            (format!("{name}.byte"), tcx.types.u8),
+                        ],
+                        field_slots: vec![Some(0), Some(1), Some(2)],
+                        nested_fields: HashMap::new(),
+                        tagged_fields: HashMap::new(),
+                        vec_len_slots: HashMap::new(),
+                        field_variants: HashMap::new(),
+                    })
                 }
                 _ if preserve && idx == 0 && ty.to_string() == "&[u8]" => {
-                    Some(Projection { shared: true, record: true, variants: vec![], fields: vec![
-                        (format!("{name}.len"), tcx.types.usize),
-                        (format!("{name}.byte"), tcx.types.u8),
-                    ]})
+                    Some(Projection {
+                        shared: true,
+                        record: true,
+                        variants: vec![],
+                        fields: vec![
+                            (format!("{name}.len"), tcx.types.usize),
+                            (format!("{name}.byte"), tcx.types.u8),
+                        ],
+                        field_slots: vec![Some(0), Some(1)],
+                        nested_fields: HashMap::new(),
+                        tagged_fields: HashMap::new(),
+                        vec_len_slots: HashMap::new(),
+                        field_variants: HashMap::new(),
+                    })
                 }
                 TyKind::Ref(_, inner, mode) if !mode.is_mut() && matches!(inner.kind(),
                     TyKind::Slice(element) if *element == tcx.types.u8) => {
                     let offsets = slice_offsets(tcx, &body);
                     let mut fields = vec![(format!("{name}.len"), tcx.types.usize)];
                     fields.extend(offsets.iter().map(|i| (format!("{name}[{i}]"), tcx.types.u8)));
+                    let field_slots = (0..fields.len()).map(Some).collect();
                     observations = Some(offsets);
-                    Some(Projection { shared: true, record: false, fields, variants: vec![] })
+                    Some(Projection {
+                        shared: true,
+                        record: false,
+                        fields,
+                        variants: vec![],
+                        field_slots,
+                        nested_fields: HashMap::new(),
+                        tagged_fields: HashMap::new(),
+                        vec_len_slots: HashMap::new(),
+                        field_variants: HashMap::new(),
+                    })
                 }
-                _ => projected_inputs(tcx, *ty, &name),
+                _ => projected_inputs(tcx, def_id, *ty, &name),
             };
-            if let Some(Projection { shared, record, fields, variants }) = shape {
+            if let Some(Projection {
+                shared,
+                record,
+                fields,
+                variants,
+                field_slots,
+                nested_fields,
+                tagged_fields,
+                vec_len_slots,
+                field_variants,
+            }) = shape {
                 let mut values = Vec::new();
                 let mut bindings = Vec::new();
                 let mut exclusive = Vec::new();
@@ -1605,15 +4719,45 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                         exclusive.push(pid.clone());
                         mutable.push(Json::Str(pid.clone()));
                     }
-                    let nonzero = nonzero_unsigned(tcx, field_ty);
-                    let field_type = ty_to_json(tcx, nonzero.unwrap_or(field_ty));
-                    bindings.push(Json::obj(vec![
+                    let nonzero = nonzero_scalar(tcx, field_ty);
+                    let enum_def = enum_output(tcx, field_ty);
+                    let field_type = if enum_def.is_some() {
+                        ty_to_json(tcx, field_ty.discriminant_ty(tcx))
+                    } else {
+                        ty_to_json(tcx, nonzero.unwrap_or(field_ty))
+                    };
+                    let mut b_entries = vec![
                         ("nonzero", Json::Bool(nonzero.is_some())),
                         ("parameter", Json::Str(pid.clone())),
                         ("name", Json::Str(field.clone())),
                         ("index", Json::Uint(index as u128)),
                         ("type", field_type.clone()),
-                    ]));
+                    ];
+                    if let Some(def) = enum_def {
+                        let fv: Vec<Json> = def
+                            .variants()
+                            .iter_enumerated()
+                            .map(|(v_idx, v)| {
+                                Json::obj(vec![
+                                    ("name", Json::Str(v.name.to_string())),
+                                    ("tag", discriminant_json(tcx, field_ty, def.discriminant_for_variant(tcx, v_idx).val)),
+                                ])
+                            })
+                            .collect();
+                        b_entries.push(("variants", Json::Arr(fv)));
+                    } else if let Some((enum_ty, fvs)) = field_variants.get(&index) {
+                        let fv: Vec<Json> = fvs
+                            .iter()
+                            .map(|(bits, vname)| {
+                                Json::obj(vec![
+                                    ("name", Json::Str(vname.clone())),
+                                    ("tag", discriminant_json(tcx, *enum_ty, *bits)),
+                                ])
+                            })
+                            .collect();
+                        b_entries.push(("variants", Json::Arr(fv)));
+                    }
+                    bindings.push(Json::obj(b_entries));
                     params_json.push(Json::obj(vec![
                         ("id", Json::Str(pid.clone())),
                         ("name", Json::Str(field)),
@@ -1629,9 +4773,13 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                         ("requires", Json::Arr(vec![Json::Str("object-alive".into()), Json::Str("initialized".into())])),
                     ]));
                 }
-                let variant_map = variants.iter().enumerate().map(|(tag, (name, binding))| {
+                let projected_ty = match ty.kind() {
+                    TyKind::Ref(_, inner, _) => *inner,
+                    _ => *ty,
+                };
+                let variant_map = variants.iter().map(|(bits, name, binding)| {
                     Json::obj(vec![
-                        ("tag", Json::Uint(tag as u128)),
+                        ("tag", discriminant_json(tcx, projected_ty, *bits)),
                         ("name", Json::Str(name.clone())),
                         ("payload_index", binding.map_or(Json::Null, |n| Json::Uint(n as u128))),
                     ])
@@ -1647,10 +4795,6 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     ("record", Json::Bool(record)),
                     ("bindings", Json::Arr(bindings)),
                 ]));
-                let projected_ty = match ty.kind() {
-                    TyKind::Ref(_, inner, _) => *inner,
-                    _ => *ty,
-                };
                 let input = if let Some(offsets) = observations {
                     let length = values[0].clone();
                     let bytes = offsets.into_iter().zip(values.into_iter().skip(1)).collect();
@@ -1658,10 +4802,26 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 } else if matches!(projected_ty.kind(), TyKind::Array(..)) {
                     SymVal::Array { shared, elements: values }
                 } else if variants.is_empty() {
-                    SymVal::Projected { shared, record, exclusive, values }
+                    SymVal::Projected {
+                        shared,
+                        record,
+                        exclusive,
+                        values,
+                        field_slots,
+                        nested_fields,
+                        tagged_fields,
+                        vec_len_slots,
+                    }
                 } else {
-                    let payloads = variants.into_iter().map(|(_, i)| i.map(|n| values[n].clone())).collect();
-                    SymVal::Enum { shared, tag: values[0].clone(), payloads, active: None }
+                    let discriminants = variants.iter().map(|(bits, _, _)| *bits).collect();
+                    let payloads = variants.into_iter().map(|(_, _, i)| i.map(|n| values[n].clone())).collect();
+                    SymVal::Enum {
+                        shared,
+                        tag: values[0].clone(),
+                        discriminants,
+                        payloads,
+                        active: None,
+                    }
                 };
                 entry.insert(local, input);
                 continue;
@@ -1697,12 +4857,35 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ]));
     }
     let ret_ty_json = output_type(tcx, sig.output());
-    let result_variants = enum_output(tcx, sig.output()).map_or(Json::Null, |def| {
+    let result_variants = if let Some(def) = enum_output(tcx, sig.output()) {
         Json::Arr(def.variants().iter_enumerated().map(|(index, variant)| Json::obj(vec![
             ("name", Json::Str(variant.name.to_string())),
-            ("tag", Json::Uint(def.discriminant_for_variant(tcx, index).val)),
+            ("tag", discriminant_json(tcx, sig.output(), def.discriminant_for_variant(tcx, index).val)),
         ])).collect())
-    });
+    } else if let Some(info) = tagged_scalar_enum_info(tcx, sig.output()) {
+        Json::Arr(info.variants.iter().map(|(bits, name, payload_ty)| {
+            let pt = match payload_ty {
+                Some(pty) => output_type(tcx, nonzero_scalar(tcx, *pty).unwrap_or(*pty)),
+                None => Json::Null,
+            };
+            Json::obj(vec![
+                ("name", Json::Str(name.clone())),
+                ("tag", discriminant_json(tcx, sig.output(), *bits)),
+                ("payload_type", pt),
+            ])
+        }).collect())
+    } else if let Some(fields) = scalar_struct_output(tcx, sig.output()) {
+        Json::Arr(fields.into_iter().enumerate().map(|(idx, (fname, fty))| {
+            let pt = output_type(tcx, nonzero_scalar(tcx, fty).unwrap_or(fty));
+            Json::obj(vec![
+                ("name", Json::Str(fname)),
+                ("tag", Json::Uint(idx as u128)),
+                ("payload_type", pt),
+            ])
+        }).collect())
+    } else {
+        Json::Null
+    };
 
     let mut extraction_status = "extracted";
     let mut unsupported_reason: Option<String> = None;
@@ -1713,6 +4896,9 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     // An async constructor alone does not describe calls in the future's poll body.
     let mut deps_json = collect_all_callees(tcx, &body);
 
+    let has_uninhabited_param = body
+        .args_iter()
+        .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty));
     if is_async {
         extraction_status = "unsupported";
         unsupported_reason = Some("async functions are outside the scalar fragment".into());
@@ -1722,6 +4908,9 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     } else if is_generic {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
+    } else if has_uninhabited_param {
+        extraction_status = "unsupported";
+        unsupported_reason = Some("uninhabited parameter types are verified via structural vacuous totality".into());
     } else {
         if body_contains_unsafe(tcx, local_def_id) {
             extraction_status = "unsupported";
@@ -1793,7 +4982,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("def_hash", Json::Str(def_hash)),
         ("source", span_to_json(tcx, span)),
         ("source_text", tcx.sess.source_map().span_to_snippet(span).map_or(Json::Null, Json::Str)),
-        ("contract_docs", Json::Arr(contracts.into_iter().map(Json::Str).collect())),
+        ("contract_docs", Json::Arr(contracts.iter().cloned().map(Json::Str).collect())),
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),
         ("mutable_parameters", Json::Arr(mutable)),
@@ -1833,6 +5022,10 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("body", body_json),
         ("dependencies", Json::Arr(deps_json)),
         ("is_unsafe", Json::Bool(is_unsafe)),
+        (
+            "mir_safety",
+            extract_mir_safety(tcx, local_def_id, &body, &contracts),
+        ),
         ("is_async", Json::Bool(is_async)),
         ("is_generic", Json::Bool(is_generic)),
     ]))
@@ -2010,23 +5203,38 @@ fn main() {
 
     let out_env = env::var("CPP_CONTRACTS_RUST_EXTRACT_OUT").ok();
     let target_crate = env::var("CPP_CONTRACTS_RUST_TARGET_CRATE").ok();
+    let verify_deps = env::var("CPP_CONTRACTS_RUST_VERIFY_DEPS").ok();
+    let verify_deps_dir = env::var("CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR").ok();
     let is_primary = env::var("CARGO_PRIMARY_PACKAGE").ok().as_deref() == Some("1");
     let nonce = env::var("CPP_CONTRACTS_RUST_EXTRACT_NONCE").unwrap_or_default();
 
     let coverage = env::var_os("CPP_CONTRACTS_RUST_COVERAGE").is_some();
-    if out_env.is_none() || is_probe_invocation(rustc_args) || (!is_primary && !coverage) {
+    let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
+    let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
+    let is_verified_dep = !is_primary
+        && !coverage
+        && verify_deps
+            .as_deref()
+            .is_some_and(|list| list.split(',').any(|d| d.trim() == crate_name));
+
+    if out_env.is_none() || is_probe_invocation(rustc_args) || (!is_primary && !coverage && !is_verified_dep) {
         pass_through(actual_rustc, rustc_args);
     }
 
-    // The coverage build also inventories selected proc-macro crates.
-    let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
-    let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
-    if (crate_type == "proc-macro" && !coverage) || crate_name == "build_script_build" {
+    // The coverage build and explicit proc-macro verification also extract proc-macro crates.
+    let explicitly_targeted = target_crate
+        .as_deref()
+        .is_some_and(|wanted| wanted.split(',').any(|name| name == crate_name));
+    let include_proc_macros =
+        coverage || explicitly_targeted || env::var_os("CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS").is_some();
+    if (crate_type == "proc-macro" && !include_proc_macros) || crate_name == "build_script_build" {
         pass_through(actual_rustc, rustc_args);
     }
-    if let Some(ref wanted) = target_crate {
-        if !wanted.split(',').any(|name| name == crate_name) {
-            pass_through(actual_rustc, rustc_args);
+    if !is_verified_dep {
+        if let Some(ref wanted) = target_crate {
+            if !wanted.split(',').any(|name| name == crate_name) {
+                pass_through(actual_rustc, rustc_args);
+            }
         }
     }
 
@@ -2037,7 +5245,12 @@ fn main() {
 
     let mut callbacks = ExtractCallbacks {
         coverage,
-        out_path: if coverage {
+        out_path: if is_verified_dep {
+            let dir = verify_deps_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(out_env.as_deref().unwrap()).parent().unwrap().to_path_buf());
+            dir.join(format!("dep-{crate_name}.json"))
+        } else if coverage {
             // Release can compile a proc macro twice (host dependency and
             // selected library). A single per-crate path would drop one build.
             let unit = rustc_args.iter()

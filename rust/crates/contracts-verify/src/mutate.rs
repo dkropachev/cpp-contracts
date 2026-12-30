@@ -393,6 +393,8 @@ impl Mutator {
                     corrupt_expr(operand)
                 }
                 SharedExpr::Fits { value, .. } => corrupt_expr(value),
+                SharedExpr::BinaryFits { left, .. } => corrupt_expr(left),
+                SharedExpr::Guard { body, .. } => corrupt_expr(body),
                 SharedExpr::Call { .. } => false,
             }
         }

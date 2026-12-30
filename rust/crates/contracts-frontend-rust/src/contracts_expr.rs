@@ -616,10 +616,18 @@ pub fn decode_contract_metadata(
             "Rust contract metadata missing macro_version".into(),
         ));
     }
-    if metadata.requires.is_empty() && metadata.ensures.is_empty() {
+    if metadata.requires.is_empty() && metadata.ensures.is_empty() && metadata.exits.is_none() {
         return Err(RustFrontendError::Contract(
-            "Rust contract metadata must include at least one requires or ensures clause".into(),
+            "Rust contract metadata must include at least one requires, ensures, or exits clause"
+                .into(),
         ));
+    }
+    if let Some(ref exits_mode) = metadata.exits {
+        if exits_mode != "unwind" {
+            return Err(RustFrontendError::Contract(format!(
+                "invalid exits mode {exits_mode:?}; expected \"unwind\""
+            )));
+        }
     }
     if metadata
         .requires
@@ -639,6 +647,23 @@ pub fn decode_contract_metadata(
             return Err(RustFrontendError::Contract(format!(
                 "invalid atomic ordering {ordering:?}"
             )));
+        }
+    }
+    if let Some(ref ub) = metadata.unsafe_boundary {
+        if ub.id.trim().is_empty() || ub.safety.trim().is_empty() {
+            return Err(RustFrontendError::Contract(
+                "unsafe_boundary requires non-empty id and safety justification".into(),
+            ));
+        }
+    }
+    for ex in &metadata.excluded_derives {
+        if ex.trait_name.trim().is_empty()
+            || ex.reason.trim().is_empty()
+            || ex.fix.trim().is_empty()
+        {
+            return Err(RustFrontendError::Contract(
+                "excluded_derives requires non-empty trait_name, reason, and fix".into(),
+            ));
         }
     }
     let mut mod_set = BTreeSet::new();
@@ -1583,15 +1608,21 @@ impl<'a> Parser<'a> {
                     "`result` exists only in ensures outside old()".into(),
                 ));
             }
-            let Some(ref ret_ty) = self.env.result_type else {
-                return Err(RustFrontendError::Contract(
-                    "`result` is unavailable for unit-returning function".into(),
-                ));
-            };
-            return Ok(ContractExpr::Symbol {
-                name: base_name,
-                ty: ret_ty.clone(),
-            });
+            let is_field_projection = matches!(self.peek(), Token::Op(op) if op == ".")
+                && !matches!(self.peek_at(2), Token::Op(op) if op == "(")
+                && self.env.result_type.is_none();
+            if !is_field_projection {
+                let Some(ref ret_ty) = self.env.result_type else {
+                    return Err(RustFrontendError::Contract(
+                        "`result` is unavailable for unit-returning function".into(),
+                    ));
+                };
+                return Ok(ContractExpr::Symbol {
+                    name: base_name,
+                    ty: ret_ty.clone(),
+                });
+            }
+            // Fall through to flattened projection lookup for `result.tag`, `result.Some`, etc.
         }
 
         // First check if a flattened MIR projection symbol (like `s.len`, `buf[0]`, `p.0`)

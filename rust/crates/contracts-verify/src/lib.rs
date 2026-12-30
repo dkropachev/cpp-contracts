@@ -48,6 +48,7 @@ pub use mutate::{
     MutationCaseResult, MutationKind, MutationOutcome, MutationReport, MutationSuite, Mutator,
     ALLOWED_MUTATION_SUITES,
 };
+pub use rust_mir::verify_rust_extraction_report;
 pub use shared_scalar::{
     emit_rattle_module, emit_shared_expr_to_rattle, evaluate_contract_clause, evaluate_shared_expr,
     extract_cpp_ir_counterexample, find_scalar_counterexample, generate_shared_scalar_artifacts,

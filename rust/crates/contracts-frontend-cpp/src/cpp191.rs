@@ -1734,6 +1734,8 @@ pub fn adapt_ir_body_to_shared(
                     | SharedExpr::Convert { ty, .. }
                     | SharedExpr::Conditional { ty, .. }
                     | SharedExpr::Fits { ty, .. }
+                    | SharedExpr::BinaryFits { ty, .. }
+                    | SharedExpr::Guard { ty, .. }
                     | SharedExpr::Call { ty, .. } => ty.clone(),
                 };
                 Ok(SharedExpr::Conditional {

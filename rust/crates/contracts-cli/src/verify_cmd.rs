@@ -3,11 +3,17 @@
 
 use contracts_antt::{AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
+use contracts_frontend_rust::{
+    build_driver_plan, execute_driver_plan, generate_random_nonce, verify_driver_toolchain_match,
+    verify_toolchain, DriverConfig, PinnedDriver, PINNED_NIGHTLY,
+};
 use contracts_schema::{
     atomic_write_json, discover_config, load_config, read_regular_to_string,
     reject_symlink_ancestors, to_pretty_canonical_json_string, ExitCode, ProofStatus, RunManager,
 };
-use contracts_verify::{VerificationEngine, VerificationTarget};
+use contracts_verify::{
+    verify_rust_extraction_report, VerificationEngine, VerificationReceipt, VerificationTarget,
+};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -268,7 +274,180 @@ pub fn build_delegated_verify_args(
         sub.push("--manifest-path".to_string());
         sub.push(map_path_to_container(manifest, repo_root, "--manifest-path")?);
     }
+    if let Some(ref driver_bin) = args.driver_bin {
+        sub.push("--driver-bin".to_string());
+        sub.push(map_path_to_container(driver_bin, repo_root, "--driver-bin")?);
+    }
     Ok(sub)
+}
+
+pub(crate) fn resolve_rust_driver_binary(
+    explicit: Option<&Path>,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(env_path) = std::env::var("CPP_CONTRACTS_DRIVER_BIN") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(on_path) = find_on_path("cpp-contracts-rustc-driver") {
+        return Ok(on_path);
+    }
+    let in_root = root.join("rust/driver/target/debug/cpp-contracts-rustc-driver");
+    if in_root.is_file() {
+        return Ok(in_root);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // Handle `<workspace>/rust/target/{debug,release}/contracts`.
+        if let Some(rust_dir) = exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            let sibling = rust_dir.join("driver/target/debug/cpp-contracts-rustc-driver");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    Err(
+        "could not locate `cpp-contracts-rustc-driver` (pass `--driver-bin <PATH>`, set `CPP_CONTRACTS_DRIVER_BIN`, or build `rust/driver/Cargo.toml` under `nightly-2026-08-20`)"
+            .to_string(),
+    )
+}
+
+fn resolve_manifest_lib_packages(
+    manifest_path: &Path,
+    include_proc_macros: bool,
+) -> Result<Vec<String>, String> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .arg(manifest_path)
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`cargo metadata` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))?;
+    let mut pkgs = Vec::new();
+    if let Some(arr) = meta.get("packages").and_then(|v| v.as_array()) {
+        for pkg in arr {
+            let has_lib = pkg
+                .get("targets")
+                .and_then(|t| t.as_array())
+                .is_some_and(|targets| {
+                    targets.iter().any(|t| {
+                        t.get("kind")
+                            .and_then(|k| k.as_array())
+                            .is_some_and(|kinds| {
+                                kinds.iter().any(|k| match k.as_str() {
+                                    Some("lib" | "rlib" | "cdylib" | "dylib" | "staticlib") => true,
+                                    Some("proc-macro") => include_proc_macros,
+                                    _ => false,
+                                })
+                            })
+                    })
+                });
+            if has_lib {
+                if let Some(name) = pkg.get("name").and_then(|n| n.as_str()) {
+                    pkgs.push(name.to_string());
+                }
+            }
+        }
+    }
+    if pkgs.is_empty() {
+        return Err(format!(
+            "manifest `{}` defines no library packages to verify",
+            manifest_path.display()
+        ));
+    }
+    Ok(pkgs)
+}
+
+fn verify_rust_manifest(
+    _cli: &Cli,
+    root: &Path,
+    args: &VerifyArgs,
+    engine: &VerificationEngine<AnTTRunner>,
+    manifest_raw: &Path,
+) -> Result<VerificationReceipt, String> {
+    let manifest_path = if manifest_raw.is_absolute() {
+        manifest_raw.to_path_buf()
+    } else {
+        root.join(manifest_raw)
+    };
+    reject_symlink_ancestors(&manifest_path, None)
+        .map_err(|e| format!("manifest path `{}` failed symlink check: {e}", manifest_path.display()))?;
+
+    let packages = match &args.package {
+        Some(pkg) => vec![pkg.clone()],
+        None => resolve_manifest_lib_packages(&manifest_path, false)?,
+    };
+
+    let driver_path = resolve_rust_driver_binary(args.driver_bin.as_deref(), root)?;
+    let pinned = PinnedDriver::locate_and_pin(&driver_path, None)
+        .map_err(|e| format!("failed to pin rustc driver `{}`: {e}", driver_path.display()))?;
+    let tc_info = verify_toolchain(PINNED_NIGHTLY)
+        .map_err(|e| format!("pinned Rust nightly `{PINNED_NIGHTLY}` unavailable: {e}"))?;
+    let driver_env = verify_driver_toolchain_match(&pinned, &tc_info)
+        .map_err(|e| format!("rustc driver toolchain mismatch: {e}"))?;
+
+    let cargo_profile = match args.profile.as_str() {
+        "default" | "rust-dev" | "dev" => "dev",
+        "rust-release" | "release" => "release",
+        other => other,
+    };
+    let work_dir =
+        tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
+
+    let mut all_verdicts = Vec::new();
+    for pkg in &packages {
+        let pkg_target_dir = work_dir.path().join(format!("target-{pkg}"));
+        let out_file = work_dir.path().join(format!("extract-{pkg}.json"));
+        let nonce = generate_random_nonce()
+            .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
+        let dcfg = DriverConfig {
+            manifest_path: manifest_path.clone(),
+            packages: vec![pkg.clone()],
+            profile: cargo_profile.to_string(),
+            features: Vec::new(),
+            no_default_features: false,
+            toolchain: Some(PINNED_NIGHTLY.to_string()),
+            target_dir: pkg_target_dir,
+            coverage_mode: false,
+        };
+        let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
+            .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
+        for (k, v) in &driver_env {
+            plan.env.insert(k.clone(), v.clone());
+        }
+        let extraction = execute_driver_plan(&plan, cargo_profile)
+            .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
+        let pkg_receipt = verify_rust_extraction_report(
+            &extraction,
+            engine,
+            &args.profile,
+            args.target.as_deref(),
+        )
+        .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+        all_verdicts.extend(pkg_receipt.verdicts);
+    }
+
+    let suite_label = if packages.len() == 1 {
+        format!("rust-source:{}", packages[0])
+    } else {
+        format!("rust-source:{}packages", packages.len())
+    };
+    VerificationReceipt::build(suite_label, &args.profile, all_verdicts)
+        .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
 }
 
 fn persist_output<T: serde::Serialize>(
@@ -433,65 +612,72 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
-    let receipt = match &args.spec {
-        Some(spec_path) => {
-            let text = match read_regular_to_string(spec_path) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = writeln!(
-                        err,
-                        "contracts verify: failed to read spec `{}`: {e}",
-                        spec_path.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            let mut targets: Vec<VerificationTarget> = match serde_json::from_str(&text) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = writeln!(
-                        err,
-                        "contracts verify: invalid JSON verification spec `{}`: {e}",
-                        spec_path.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            if let Some(ref filter) = args.target {
-                targets.retain(|t| {
-                    t.id == *filter
-                        || t.qualified_name == *filter
-                        || t.id.contains(filter.as_str())
-                        || t.qualified_name.contains(filter.as_str())
-                });
-            }
-            if targets.is_empty() {
+    let receipt = if let Some(ref spec_path) = args.spec {
+        let text = match read_regular_to_string(spec_path) {
+            Ok(t) => t,
+            Err(e) => {
                 let _ = writeln!(
                     err,
-                    "contracts verify: verification spec `{}` produced zero targets{}",
-                    spec_path.display(),
-                    args.target
-                        .as_deref()
-                        .map(|f| format!(" matching `--target {f}`"))
-                        .unwrap_or_default()
+                    "contracts verify: failed to read spec `{}`: {e}",
+                    spec_path.display()
                 );
                 return ExitCode::ToolOrIntegrityError;
             }
-            match engine.verify_targets(&args.suite, &args.profile, &targets) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = writeln!(err, "contracts verify: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
+        };
+        let mut targets: Vec<VerificationTarget> = match serde_json::from_str(&text) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts verify: invalid JSON verification spec `{}`: {e}",
+                    spec_path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
             }
+        };
+        if let Some(ref filter) = args.target {
+            targets.retain(|t| {
+                t.id == *filter
+                    || t.qualified_name == *filter
+                    || t.id.contains(filter.as_str())
+                    || t.qualified_name.contains(filter.as_str())
+            });
         }
-        None => match engine.verify_suite(&args.suite, &args.profile, args.target.as_deref()) {
+        if targets.is_empty() {
+            let _ = writeln!(
+                err,
+                "contracts verify: verification spec `{}` produced zero targets{}",
+                spec_path.display(),
+                args.target
+                    .as_deref()
+                    .map(|f| format!(" matching `--target {f}`"))
+                    .unwrap_or_default()
+            );
+            return ExitCode::ToolOrIntegrityError;
+        }
+        match engine.verify_targets(&args.suite, &args.profile, &targets) {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "contracts verify: {e}");
                 return ExitCode::ToolOrIntegrityError;
             }
-        },
+        }
+    } else if let Some(ref manifest_path) = args.manifest_path {
+        match verify_rust_manifest(cli, &root, args, &engine, manifest_path) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "contracts verify: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        match engine.verify_suite(&args.suite, &args.profile, args.target.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "contracts verify: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
     };
 
     let exit_code = match receipt.overall_status {

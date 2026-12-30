@@ -1,7 +1,7 @@
 //! A deliberately small, total translation for pure, scalar MIR bodies.
 //! Unsupported cases retain their entire compiler record in the report.
 
-use super::receipt::{span, ContractMetadata, RawRustFunction, Translation};
+use super::receipt::{coordinates, ContractMetadata, RawRustFunction, Translation};
 use crate::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, RustFrontendError as Error,
     SharedContract, SharedExpr, SharedLanguage, SharedParameter, SharedType,
@@ -102,6 +102,7 @@ fn contract(
     if let Some(meta) = annotation {
         if meta.macro_version != "0.1.0"
             || meta.ordering.is_some()
+            || meta.exits.is_some()
             || !meta.modifies.is_empty()
             || !meta
                 .requires
@@ -121,25 +122,278 @@ fn contract(
     Some(contract)
 }
 
+fn substitute_shared_params(
+    expr: &SharedExpr,
+    subs: &BTreeMap<String, SharedExpr>,
+) -> SharedExpr {
+    match expr {
+        SharedExpr::Literal { .. } => expr.clone(),
+        SharedExpr::Parameter { name, .. } => subs
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| expr.clone()),
+        SharedExpr::Unary {
+            operator,
+            operand,
+            ty,
+        } => SharedExpr::Unary {
+            operator: operator.clone(),
+            operand: Box::new(substitute_shared_params(operand, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Binary {
+            operator,
+            left,
+            right,
+            ty,
+            domain,
+            requires,
+            outcomes,
+        } => SharedExpr::Binary {
+            operator: operator.clone(),
+            left: Box::new(substitute_shared_params(left, subs)),
+            right: Box::new(substitute_shared_params(right, subs)),
+            ty: ty.clone(),
+            domain: domain.clone(),
+            requires: requires.clone(),
+            outcomes: outcomes.clone(),
+        },
+        SharedExpr::Convert { rule, operand, ty } => SharedExpr::Convert {
+            rule: rule.clone(),
+            operand: Box::new(substitute_shared_params(operand, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+            ty,
+        } => SharedExpr::Conditional {
+            condition: Box::new(substitute_shared_params(condition, subs)),
+            then_expr: Box::new(substitute_shared_params(then_expr, subs)),
+            else_expr: Box::new(substitute_shared_params(else_expr, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Fits {
+            value,
+            target_type,
+            ty,
+        } => SharedExpr::Fits {
+            value: Box::new(substitute_shared_params(value, subs)),
+            target_type: target_type.clone(),
+            ty: ty.clone(),
+        },
+        SharedExpr::BinaryFits {
+            operator,
+            left,
+            right,
+            machine_type,
+            ty,
+        } => SharedExpr::BinaryFits {
+            operator: operator.clone(),
+            left: Box::new(substitute_shared_params(left, subs)),
+            right: Box::new(substitute_shared_params(right, subs)),
+            machine_type: machine_type.clone(),
+            ty: ty.clone(),
+        },
+        SharedExpr::Guard {
+            condition,
+            body,
+            ty,
+        } => SharedExpr::Guard {
+            condition: Box::new(substitute_shared_params(condition, subs)),
+            body: Box::new(substitute_shared_params(body, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Call {
+            target_id,
+            args,
+            ty,
+            may_throw,
+        } => SharedExpr::Call {
+            target_id: target_id.clone(),
+            args: args
+                .iter()
+                .map(|a| substitute_shared_params(a, subs))
+                .collect(),
+            ty: ty.clone(),
+            may_throw: *may_throw,
+        },
+    }
+}
+
+fn shared_expr_has_guard(expr: &SharedExpr) -> bool {
+    match expr {
+        SharedExpr::Guard { .. } => true,
+        SharedExpr::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            shared_expr_has_guard(condition)
+                || shared_expr_has_guard(then_expr)
+                || shared_expr_has_guard(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn shared_expr_type(expr: &SharedExpr) -> &SharedType {
+    match expr {
+        SharedExpr::Literal { ty, .. }
+        | SharedExpr::Parameter { ty, .. }
+        | SharedExpr::Unary { ty, .. }
+        | SharedExpr::Binary { ty, .. }
+        | SharedExpr::Convert { ty, .. }
+        | SharedExpr::Conditional { ty, .. }
+        | SharedExpr::Fits { ty, .. }
+        | SharedExpr::BinaryFits { ty, .. }
+        | SharedExpr::Guard { ty, .. }
+        | SharedExpr::Call { ty, .. } => ty,
+    }
+}
+
 struct Body<'a> {
     width: u16,
     parameters: BTreeMap<&'a str, &'a SharedParameter>,
+    pure_callees: &'a BTreeMap<String, SharedVerificationUnit>,
+    slots: BTreeMap<String, SharedExpr>,
+    has_invokes: bool,
     next: usize,
+    budget: usize,
 }
 
 impl Body<'_> {
     fn node(&mut self, n: &Value, expected: &SharedType) -> Result<()> {
-        if n["id"] != format!("m{}", self.next)
-            || ty(&n["type"], self.width)?.as_ref() != Some(expected)
-        {
-            return Err(malformed("node identity or result type"));
+        if self.budget == 0 {
+            return Err(malformed("node budget exceeded"));
         }
-        self.next += 1;
-        span(&SourceSpan::deserialize(&n["source"])?)?;
+        self.budget -= 1;
+        if ty(&n["type"], self.width)?.as_ref() != Some(expected) {
+            return Err(malformed("node result type"));
+        }
+        if self.has_invokes {
+            let id_num = n["id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix('m'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| malformed("node identity"))?;
+            if id_num < self.next {
+                return Err(malformed("non-monotonic node identity"));
+            }
+            self.next = id_num + 1;
+        } else {
+            if n["id"] != format!("m{}", self.next) {
+                return Err(malformed("node identity"));
+            }
+            self.next += 1;
+        }
+        coordinates(&SourceSpan::deserialize(&n["source"])?)?;
         Ok(())
     }
 
+    fn bind_inlined_call(
+        &mut self,
+        inlined: SharedExpr,
+        slot: &str,
+        then_node: &Value,
+        result: &SharedType,
+    ) -> Result<SharedExpr> {
+        if !shared_expr_has_guard(&inlined) {
+            let prev = self.slots.insert(slot.to_string(), inlined);
+            let out = self.stmt(then_node, result);
+            match prev {
+                Some(old) => {
+                    self.slots.insert(slot.to_string(), old);
+                }
+                None => {
+                    self.slots.remove(slot);
+                }
+            }
+            return out;
+        }
+        match inlined {
+            SharedExpr::Guard {
+                condition, body, ..
+            } => {
+                let bound = self.bind_inlined_call(*body, slot, then_node, result)?;
+                Ok(SharedExpr::Guard {
+                    condition,
+                    body: Box::new(bound),
+                    ty: result.clone(),
+                })
+            }
+            SharedExpr::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let saved_next = self.next;
+                let t = self.bind_inlined_call(*then_expr, slot, then_node, result)?;
+                self.next = saved_next;
+                let e = self.bind_inlined_call(*else_expr, slot, then_node, result)?;
+                Ok(SharedExpr::Conditional {
+                    condition,
+                    then_expr: Box::new(t),
+                    else_expr: Box::new(e),
+                    ty: result.clone(),
+                })
+            }
+            other => {
+                let prev = self.slots.insert(slot.to_string(), other);
+                let out = self.stmt(then_node, result);
+                match prev {
+                    Some(old) => {
+                        self.slots.insert(slot.to_string(), old);
+                    }
+                    None => {
+                        self.slots.remove(slot);
+                    }
+                }
+                out
+            }
+        }
+    }
+
     fn stmt(&mut self, n: &Value, result: &SharedType) -> Result<SharedExpr> {
+        if n["op"].as_str() == Some("invoke") {
+            fields(n, "op callee slot arguments source type then")?;
+            coordinates(&SourceSpan::deserialize(&n["source"])?)?;
+            let callee_hash = n["callee"]
+                .as_str()
+                .ok_or_else(|| malformed("invoke callee"))?;
+            let slot = n["slot"]
+                .as_str()
+                .ok_or_else(|| malformed("invoke slot"))?;
+            let invoke_ty =
+                ty(&n["type"], self.width)?.ok_or_else(|| malformed("invoke return type"))?;
+            let callee = self
+                .pure_callees
+                .get(callee_hash)
+                .ok_or_else(|| malformed("unresolved pure local callee"))?;
+            if callee.return_type != invoke_ty {
+                return Err(malformed("invoke return type mismatch"));
+            }
+            let raw_args = n["arguments"]
+                .as_array()
+                .ok_or_else(|| malformed("invoke arguments"))?;
+            if raw_args.len() != callee.parameters.len() {
+                return Err(malformed("invoke argument count mismatch"));
+            }
+            let mut subs = BTreeMap::new();
+            for (arg_val, param) in raw_args.iter().zip(&callee.parameters) {
+                let lowered = self.expr(arg_val, &param.ty)?;
+                subs.insert(param.name.clone(), lowered);
+            }
+            let callee_body = callee
+                .body
+                .as_ref()
+                .ok_or_else(|| malformed("pure callee missing body"))?;
+            let inlined = substitute_shared_params(callee_body, &subs);
+            return self.bind_inlined_call(inlined, slot, &n["then"], result);
+        }
         self.node(n, result)?;
         match n["op"].as_str() {
             Some("scope") => {
@@ -172,11 +426,42 @@ impl Body<'_> {
                     ty: result.clone(),
                 })
             }
+            Some("assert") => {
+                fields(n, "op id source type condition failure then")?;
+                if n["failure"] != "panic" {
+                    return Err(malformed("assert failure kind"));
+                }
+                // Lexicographic field order: "condition" precedes "then".
+                let condition = Box::new(self.expr(&n["condition"], &SharedType::bool_type())?);
+                let body = Box::new(self.stmt(&n["then"], result)?);
+                Ok(SharedExpr::Guard {
+                    condition,
+                    body,
+                    ty: result.clone(),
+                })
+            }
             _ => Err(malformed("statement")),
         }
     }
 
     fn expr(&mut self, n: &Value, expected: &SharedType) -> Result<SharedExpr> {
+        if n["op"].as_str() == Some("call-result") {
+            fields(n, "op slot type")?;
+            let slot = n["slot"]
+                .as_str()
+                .ok_or_else(|| malformed("call-result slot"))?;
+            if ty(&n["type"], self.width)?.as_ref() != Some(expected) {
+                return Err(malformed("call-result type"));
+            }
+            let bound = self
+                .slots
+                .get(slot)
+                .ok_or_else(|| malformed("unbound call-result slot"))?;
+            if shared_expr_type(bound) != expected {
+                return Err(malformed("call-result bound type mismatch"));
+            }
+            return Ok(bound.clone());
+        }
         self.node(n, expected)?;
         let output = expected.clone();
         let op = n["op"].as_str().ok_or_else(|| malformed("expression"))?;
@@ -228,18 +513,74 @@ impl Body<'_> {
                     n,
                     "op id source type operator operand domain outcomes requires",
                 )?;
-                if n["operator"] != "!"
-                    || expected != &SharedType::bool_type()
-                    || n["outcomes"] != json!(["normal"])
-                    || n["requires"] != json!([])
-                    || n["domain"]
-                        != json!({"arithmetic":"non-arithmetic","type":output,"overflow":"not-applicable"})
-                {
-                    return Err(malformed("boolean negation"));
+                let op_str = n["operator"]
+                    .as_str()
+                    .ok_or_else(|| malformed("unary operator"))?;
+                if n["outcomes"] != json!(["normal"]) || n["requires"] != json!([]) {
+                    return Err(malformed("unary outcomes/requires"));
+                }
+                match op_str {
+                    "!" => {
+                        if expected != &SharedType::bool_type()
+                            || n["domain"]
+                                != json!({"arithmetic":"non-arithmetic","type":output,"overflow":"not-applicable"})
+                        {
+                            return Err(malformed("boolean negation"));
+                        }
+                    }
+                    "-" => {
+                        if !matches!(expected, SharedType::Integer { signed: true, .. })
+                            || n["domain"]
+                                != json!({"arithmetic":"machine","type":output,"overflow":"modulo-2^bits"})
+                        {
+                            return Err(malformed("signed integer negation"));
+                        }
+                    }
+                    _ => return Err(malformed("unary operator")),
                 }
                 Ok(SharedExpr::Unary {
-                    operator: "!".into(),
+                    operator: op_str.into(),
                     operand: Box::new(self.expr(&n["operand"], expected)?),
+                    ty: output,
+                })
+            }
+            "fits" => {
+                fields(n, "op id source type machine operator left right")?;
+                if expected != &SharedType::bool_type() {
+                    return Err(malformed("fits result type"));
+                }
+                let machine_type = ty(&n["machine"], self.width)?
+                    .ok_or_else(|| malformed("fits machine type"))?;
+                if !integer(&machine_type) {
+                    return Err(malformed("fits machine integer type"));
+                }
+                let op_str = n["operator"]
+                    .as_str()
+                    .ok_or_else(|| malformed("fits operator"))?;
+                if !matches!(op_str, "+" | "-" | "*") {
+                    return Err(malformed("fits arithmetic operator"));
+                }
+                // Lexicographic field order: "left" precedes "right".
+                let left = Box::new(self.expr(&n["left"], &machine_type)?);
+                let right = Box::new(self.expr(&n["right"], &machine_type)?);
+                Ok(SharedExpr::BinaryFits {
+                    operator: op_str.into(),
+                    left,
+                    right,
+                    machine_type,
+                    ty: output,
+                })
+            }
+            "conditional" => {
+                fields(n, "op id source type condition then else")?;
+                // Lexicographic field order in BTreeMap numbering: condition < else < then.
+                let condition = Box::new(self.expr(&n["condition"], &SharedType::bool_type())?);
+                let else_expr = Box::new(self.expr(&n["else"], expected)?);
+                let then_expr = Box::new(self.expr(&n["then"], expected)?);
+                Ok(SharedExpr::Conditional {
+                    condition,
+                    then_expr,
+                    else_expr,
                     ty: output,
                 })
             }
@@ -264,39 +605,60 @@ impl Body<'_> {
         let same = left == right;
         let int = integer(&left) && left == output;
         let boolean = output == SharedType::bool_type();
-        let (arithmetic, overflow) = match operator {
-            "+" | "-" | "*" if int && same => {
-                (ArithmeticDomain::Machine, OverflowMode::Modulo2Bits)
-            }
-            "&" | "|" | "^" if int && same => {
-                (ArithmeticDomain::Machine, OverflowMode::NotApplicable)
-            }
-            "<<" | ">>" if int && integer(&right) => {
-                (ArithmeticDomain::Machine, OverflowMode::MaskedShift)
-            }
-            "==" | "!=" | "<" | ">" | "<=" | ">=" if boolean && same => {
-                (ArithmeticDomain::NonArithmetic, OverflowMode::NotApplicable)
-            }
-            "&&" if boolean && same && left == output => {
-                (ArithmeticDomain::NonArithmetic, OverflowMode::NotApplicable)
-            }
+        let (arithmetic, overflow, expected_requires) = match operator {
+            "+" | "-" | "*" if int && same => (
+                ArithmeticDomain::Machine,
+                OverflowMode::Modulo2Bits,
+                json!([]),
+            ),
+            "/" | "%" if int && same => (
+                ArithmeticDomain::Machine,
+                OverflowMode::NotApplicable,
+                json!(["nonzero-divisor"]),
+            ),
+            "&" | "|" | "^" if int && same => (
+                ArithmeticDomain::Machine,
+                OverflowMode::NotApplicable,
+                json!([]),
+            ),
+            "<<" | ">>" if int && integer(&right) => (
+                ArithmeticDomain::Machine,
+                OverflowMode::MaskedShift,
+                json!([]),
+            ),
+            "==" | "!=" | "<" | ">" | "<=" | ">=" if boolean && same => (
+                ArithmeticDomain::NonArithmetic,
+                OverflowMode::NotApplicable,
+                json!([]),
+            ),
+            "&&" if boolean && same && left == output => (
+                ArithmeticDomain::NonArithmetic,
+                OverflowMode::NotApplicable,
+                json!([]),
+            ),
             _ => return Err(malformed("binary operation")),
         };
         if domain.arithmetic != arithmetic
             || domain.overflow != overflow
             || domain.ty != output
             || n["outcomes"] != json!(["normal"])
-            || n["requires"] != json!([])
+            || n["requires"] != expected_requires
         {
             return Err(malformed("binary semantics"));
         }
+        let reqs: Vec<String> = expected_requires
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
         Ok(SharedExpr::Binary {
             operator: operator.into(),
             left: Box::new(self.expr(&n["left"], &left)?),
             right: Box::new(self.expr(&n["right"], &right)?),
             ty: output,
             domain,
-            requires: vec![],
+            requires: reqs,
             outcomes: vec![OutcomeKind::Normal],
         })
     }
@@ -308,21 +670,35 @@ fn unsupported(message: &str) -> Translation {
     }
 }
 
-fn requires_transfer(n: &Value) -> bool {
+fn has_invoke_node(n: &Value) -> bool {
     match n {
-        Value::Array(a) => a.iter().any(requires_transfer),
+        Value::Array(a) => a.iter().any(has_invoke_node),
         Value::Object(m) => {
-            matches!(
-                n["op"].as_str(),
-                Some("assert" | "invoke" | "fits" | "call-result")
-            ) || matches!(n["operator"].as_str(), Some("/" | "%"))
-                || (n["op"] == "unary" && n["operator"] == "-")
-                || m.values().any(requires_transfer)
+            matches!(n["op"].as_str(), Some("invoke" | "call-result"))
+                || m.values().any(has_invoke_node)
         }
         _ => false,
     }
 }
 
+fn body_uses_param(n: &Value, param_id: &str) -> bool {
+    match n {
+        Value::Array(a) => a.iter().any(|v| body_uses_param(v, param_id)),
+        Value::Object(m) => {
+            (n["op"].as_str() == Some("parameter") && n["parameter"].as_str() == Some(param_id))
+                || m.values().any(|v| body_uses_param(v, param_id))
+        }
+        _ => false,
+    }
+}
+
+fn projections_are_readonly(projections: &[Value]) -> bool {
+    projections
+        .iter()
+        .all(|p| p.get("exclusive").and_then(Value::as_bool) == Some(false))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn translate(
     f: &RawRustFunction,
     id: &str,
@@ -331,6 +707,7 @@ pub(super) fn translate(
     profile: &str,
     receipt: &str,
     width: u16,
+    pure_callees: &BTreeMap<String, SharedVerificationUnit>,
 ) -> Result<Translation> {
     if let Some(reason) = &f.unsupported_reason {
         return Ok(unsupported(reason));
@@ -338,23 +715,28 @@ pub(super) fn translate(
     let Some(source_sha256) = source_sha256 else {
         return Ok(unsupported("missing compiler source text"));
     };
-    if !f.dependencies.is_empty()
-        || !f.coroutines.is_empty()
-        || !f.projections.is_empty()
-        || !f.mutable_parameters.is_empty()
-        || !f.cleanups.is_empty()
-        || !f.atomic_event.is_null()
-        || !f.cursor_split.is_null()
-        || !f.synchronization.is_null()
-        || !f.guarded_take.is_null()
-        || !f.reader_paths.is_null()
-        || !f.constructor.is_null()
-        || !f.effects.is_null()
-        || !f.result_variants.is_null()
-        || !f.induction.is_null()
-        || f.unrolled_backedges != 0
-        || requires_transfer(&f.body)
-    {
+    let all_deps_inlinable = f
+        .dependencies
+        .iter()
+        .all(|d| d.kind == "internal" && pure_callees.contains_key(&d.def_hash));
+    let has_tagged_result = f
+        .result_variants
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.get("payload_type").is_some_and(|p| !p.is_null())));
+    let pure_scalar_shape = f.mutable_parameters.is_empty()
+        && !has_tagged_result
+        && projections_are_readonly(&f.projections)
+        && f.cleanups.is_empty()
+        && f.atomic_event.is_null()
+        && f.cursor_split.is_null()
+        && f.synchronization.is_null()
+        && f.guarded_take.is_null()
+        && f.reader_paths.is_null()
+        && f.coroutines.is_empty()
+        && f.induction.is_null()
+        && f.unrolled_backedges == 0
+        && !f.body.is_null();
+    if !all_deps_inlinable || !pure_scalar_shape {
         return Ok(unsupported(
             "control flow, dependencies or state need separate verification",
         ));
@@ -363,8 +745,12 @@ pub(super) fn translate(
         return Ok(unsupported("non-scalar result"));
     };
     let mut parameters = Vec::new();
+    let mut param_ids: Vec<&str> = Vec::new();
     for p in &f.parameters {
         let Some(ty) = ty(&p.ty, width)? else {
+            if !body_uses_param(&f.body, &p.id) {
+                continue;
+            }
             return Ok(unsupported("non-scalar parameter"));
         };
         if p.name.is_empty()
@@ -373,29 +759,103 @@ pub(super) fn translate(
                 .iter()
                 .any(|other: &SharedParameter| other.name == p.name)
         {
+            if !body_uses_param(&f.body, &p.id) {
+                continue;
+            }
             return Ok(unsupported("missing or ambiguous parameter name"));
         }
         let source_type = p.ty["source_type"].as_str().unwrap_or("bool").into();
+        param_ids.push(p.id.as_str());
         parameters.push(SharedParameter {
             name: p.name.clone(),
             ty,
             source_type,
         });
     }
+    let has_invokes = has_invoke_node(&f.body);
     let mut body = Body {
         width,
-        next: 0,
-        parameters: f
-            .parameters
-            .iter()
+        parameters: param_ids
+            .into_iter()
             .zip(&parameters)
-            .map(|(p, t)| (p.id.as_str(), t))
             .collect(),
+        pure_callees,
+        slots: BTreeMap::new(),
+        has_invokes,
+        next: 0,
+        budget: 4096,
     };
     let expr = body.stmt(&f.body, &return_type)?;
-    let Some(contract) = contract(annotation, &parameters, &return_type, width) else {
+    let Some(mut contract) = contract(annotation, &parameters, &return_type, width) else {
         return Ok(unsupported("unresolved contract annotation"));
     };
+    if annotation.is_some() {
+        let push_variant_inv = |name: &str, variants: &[Value], requires: &mut Vec<String>| {
+            if variants.is_empty() || !parameters.iter().any(|p| p.name == name) {
+                return;
+            }
+            let tags: Vec<i128> = variants
+                .iter()
+                .filter_map(|v| {
+                    v.get("tag").and_then(|t| {
+                        t.as_i64()
+                            .map(i128::from)
+                            .or_else(|| t.as_u64().map(i128::from))
+                    })
+                })
+                .collect();
+            if tags.is_empty() {
+                return;
+            }
+            let min_t = *tags.iter().min().unwrap();
+            let max_t = *tags.iter().max().unwrap();
+            let span_len = max_t.checked_sub(min_t).and_then(|d| d.checked_add(1));
+            let contiguous = span_len == Some(tags.len() as i128)
+                && tags
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == tags.len();
+            let inv = if contiguous {
+                format!("({name} >= {min_t} && {name} <= {max_t})")
+            } else {
+                let disj: Vec<String> = tags.iter().map(|t| format!("{name} == {t}")).collect();
+                format!("({})", disj.join(" || "))
+            };
+            if !requires.contains(&inv) {
+                requires.push(inv);
+            }
+        };
+        for proj in &f.projections {
+            if let Some(bindings) = proj.get("bindings").and_then(Value::as_array) {
+                for b in bindings {
+                    if let Some(name) = b.get("name").and_then(Value::as_str) {
+                        if b.get("nonzero").and_then(Value::as_bool) == Some(true)
+                            && parameters.iter().any(|p| p.name == name)
+                        {
+                            let inv = format!("{name} != 0");
+                            if !contract.requires.contains(&inv) {
+                                contract.requires.push(inv);
+                            }
+                        }
+                        if let Some(fv) = b.get("variants").and_then(Value::as_array) {
+                            push_variant_inv(name, fv, &mut contract.requires);
+                        }
+                    }
+                }
+                if let Some(variants) = proj.get("variants").and_then(Value::as_array) {
+                    if let Some(name) = bindings
+                        .first()
+                        .and_then(|b| b.get("name"))
+                        .and_then(Value::as_str)
+                    {
+                        push_variant_inv(name, variants, &mut contract.requires);
+                    }
+                }
+            }
+        }
+    }
     let unit = SharedVerificationUnit {
         schema_version: SHARED_IR_SCHEMA_VERSION,
         semantics: SHARED_IR_SEMANTICS.into(),

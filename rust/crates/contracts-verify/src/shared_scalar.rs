@@ -178,7 +178,7 @@ pub fn is_machine_scalar(ty: &SharedType) -> bool {
     )
 }
 
-fn bit_modulus_str(bits: u16) -> Result<String, VerifyError> {
+pub(crate) fn bit_modulus_str(bits: u16) -> Result<String, VerifyError> {
     match bits {
         8 => Ok("256".to_string()),
         16 => Ok("65536".to_string()),
@@ -282,6 +282,8 @@ fn expr_type(expr: &SharedExpr) -> &SharedType {
         | SharedExpr::Convert { ty, .. }
         | SharedExpr::Conditional { ty, .. }
         | SharedExpr::Fits { ty, .. }
+        | SharedExpr::BinaryFits { ty, .. }
+        | SharedExpr::Guard { ty, .. }
         | SharedExpr::Call { ty, .. } => ty,
     }
 }
@@ -412,9 +414,17 @@ pub fn serialize_shared_expr_to_antt(
             requires,
             outcomes,
         } => {
-            if outcomes.iter().any(|o| o.is_abnormal()) || !requires.is_empty() {
+            if outcomes.iter().any(|o| o.is_abnormal()) {
                 return Err(VerifyError::SharedScalar(format!(
-                    "operator `{operator}` with abnormal outcomes or undischarged guards ({requires:?}) is outside wrapping scalar subset"
+                    "operator `{operator}` with abnormal outcomes is outside scalar subset"
+                )));
+            }
+            let div_rem_guarded = matches!(operator.as_str(), "/" | "%")
+                && requires.len() == 1
+                && requires[0] == "nonzero-divisor";
+            if !requires.is_empty() && !div_rem_guarded {
+                return Err(VerifyError::SharedScalar(format!(
+                    "operator `{operator}` with undischarged guards ({requires:?}) is outside scalar subset"
                 )));
             }
             let l = serialize_shared_expr_to_antt(left, param_indices)?;
@@ -441,6 +451,24 @@ pub fn serialize_shared_expr_to_antt(
                         _ => unreachable!(),
                     };
                     Ok(format!("({antt_op} {} {l} {r})", bit_modulus_str(*bits)?))
+                }
+                "/" | "%" => {
+                    let SharedType::Integer { bits, signed, .. } = ty else {
+                        return Err(VerifyError::SharedScalar(format!(
+                            "operator `{operator}` requires integer type, got {ty:?}"
+                        )));
+                    };
+                    if *signed {
+                        let antt_op = if operator == "/" {
+                            "signed_div"
+                        } else {
+                            "signed_rem"
+                        };
+                        Ok(format!("({antt_op} {} {l} {r})", bit_modulus_str(*bits)?))
+                    } else {
+                        let antt_op = if operator == "/" { "divide" } else { "modulo" };
+                        Ok(format!("({antt_op} {l} {r})"))
+                    }
                 }
                 "<<" | ">>" => {
                     let SharedType::Integer { bits, signed, .. } = ty else {
@@ -552,9 +580,88 @@ pub fn serialize_shared_expr_to_antt(
                 )),
             }
         }
+        SharedExpr::BinaryFits {
+            operator,
+            left,
+            right,
+            machine_type,
+            ..
+        } => {
+            let SharedType::Integer { bits, signed, .. } = machine_type else {
+                return Err(VerifyError::SharedScalar(
+                    "binary-fits requires machine integer type".to_string(),
+                ));
+            };
+            let l = serialize_shared_expr_to_antt(left, param_indices)?;
+            let r = serialize_shared_expr_to_antt(right, param_indices)?;
+            let m = bit_modulus_str(*bits)?;
+            match (operator.as_str(), *signed) {
+                ("+", false) => Ok(format!("(fits_add {m} {l} {r})")),
+                ("-", false) => Ok(format!("(less_equal {r} {l})")),
+                ("*", false) => Ok(format!("(fits_mul {m} {l} {r})")),
+                ("+", true) => Ok(format!("(signed_add_ok {m} {l} {r})")),
+                ("-", true) => Ok(format!("(signed_sub_ok {m} {l} {r})")),
+                ("*", true) => Ok(format!("(signed_mul_ok {m} {l} {r})")),
+                _ => Err(VerifyError::SharedScalar(format!(
+                    "unsupported binary-fits operator `{operator}`"
+                ))),
+            }
+        }
+        SharedExpr::Guard { .. } => Err(VerifyError::SharedScalar(
+            "guard statement must be serialized through `Code` traversal".to_string(),
+        )),
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "unexpanded call `{target_id}` requires checked callee correspondence (no axioms)"
         ))),
+    }
+}
+
+fn contains_guard(expr: &SharedExpr) -> bool {
+    match expr {
+        SharedExpr::Guard { .. } => true,
+        SharedExpr::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+            ..
+        } => contains_guard(condition) || contains_guard(then_expr) || contains_guard(else_expr),
+        _ => false,
+    }
+}
+
+fn serialize_shared_code_to_antt(
+    expr: &SharedExpr,
+    param_indices: &BTreeMap<String, usize>,
+) -> Result<String, VerifyError> {
+    if !contains_guard(expr) {
+        return Ok(format!(
+            "(returns {})",
+            serialize_shared_expr_to_antt(expr, param_indices)?
+        ));
+    }
+    match expr {
+        SharedExpr::Guard {
+            condition, body, ..
+        } => Ok(format!(
+            "(guard {} {})",
+            serialize_shared_expr_to_antt(condition, param_indices)?,
+            serialize_shared_code_to_antt(body, param_indices)?
+        )),
+        SharedExpr::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+            ..
+        } => Ok(format!(
+            "(branch {} {} {})",
+            serialize_shared_expr_to_antt(condition, param_indices)?,
+            serialize_shared_code_to_antt(then_expr, param_indices)?,
+            serialize_shared_code_to_antt(else_expr, param_indices)?
+        )),
+        other => Ok(format!(
+            "(returns {})",
+            serialize_shared_expr_to_antt(other, param_indices)?
+        )),
     }
 }
 
@@ -626,9 +733,14 @@ pub fn emit_shared_expr_to_rattle(
             requires,
             outcomes,
         } => {
-            if outcomes.iter().any(|o| o.is_abnormal()) || !requires.is_empty() {
+            let div_rem_guarded = matches!(operator.as_str(), "/" | "%")
+                && requires.len() == 1
+                && requires[0] == "nonzero-divisor";
+            if outcomes.iter().any(|o| o.is_abnormal())
+                || (!requires.is_empty() && !div_rem_guarded)
+            {
                 return Err(VerifyError::SharedScalar(format!(
-                    "operator `{operator}` with abnormal outcomes is outside wrapping Rattle emit"
+                    "operator `{operator}` with abnormal outcomes is outside Rattle emit"
                 )));
             }
             let l = emit_shared_expr_to_rattle(left, param_names)?;
@@ -648,6 +760,7 @@ pub fn emit_shared_expr_to_rattle(
                     };
                     Ok(format!("({l}).{method}({r})"))
                 }
+                "/" | "%" => Ok(format!("({l} {operator} {r})")),
                 "<<" | ">>" => {
                     let SharedType::Integer { bits, signed, .. } = ty else {
                         return Err(VerifyError::SharedScalar("shift requires integer type".into()));
@@ -729,6 +842,40 @@ pub fn emit_shared_expr_to_rattle(
                     "fits requires integer target type".into(),
                 )),
             }
+        }
+        SharedExpr::BinaryFits {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            let l = emit_shared_expr_to_rattle(left, param_names)?;
+            let r = emit_shared_expr_to_rattle(right, param_names)?;
+            let method = match operator.as_str() {
+                "+" => "checked_add",
+                "-" => "checked_sub",
+                "*" => "checked_mul",
+                other => {
+                    return Err(VerifyError::SharedScalar(format!(
+                        "no Rattle binary-fits rule for `{other}`"
+                    )))
+                }
+            };
+            Ok(format!("({l}).{method}({r}).is_some()"))
+        }
+        SharedExpr::Guard {
+            condition,
+            body,
+            ty,
+        } => {
+            let c = emit_shared_expr_to_rattle(condition, param_names)?;
+            let b = emit_shared_expr_to_rattle(body, param_names)?;
+            let fallback = if matches!(ty, SharedType::Bool { .. }) {
+                "false".to_string()
+            } else {
+                format!("0{}", rattle_type(ty)?)
+            };
+            Ok(format!("(if {c} {{ {b} }} else {{ {fallback} }})"))
         }
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "unexpanded call `{target_id}` cannot be emitted without callee proof"
@@ -816,6 +963,31 @@ fn build_cpp_expr_context(unit: &SharedVerificationUnit, phase: CppContractPhase
     ctx
 }
 
+fn cpp_signed_machine_bits(expr: &TypedExpr) -> Option<u16> {
+    match &expr.kind {
+        TypedExprKind::ToMath { value, .. } => cpp_signed_machine_bits(value),
+        _ => match expr.ty {
+            ExprType::Integer {
+                bits, signed: true, ..
+            } => Some(bits),
+            _ => None,
+        },
+    }
+}
+
+fn translate_cpp_signed_operand_to_antt(
+    expr: &TypedExpr,
+    bits: u16,
+    names: &BTreeMap<String, String>,
+    result_term: &str,
+) -> Result<String, VerifyError> {
+    if let TypedExprKind::LiteralInt { value } = &expr.kind {
+        let enc = encode_machine_bits(*value, bits, true)?;
+        return Ok(enc.to_string());
+    }
+    translate_cpp_typed_expr_to_antt(expr, names, result_term)
+}
+
 fn translate_cpp_typed_expr_to_antt(
     expr: &TypedExpr,
     names: &BTreeMap<String, String>,
@@ -866,6 +1038,29 @@ fn translate_cpp_typed_expr_to_antt(
             right,
             domain,
         } => {
+            if matches!(
+                operator,
+                CppBinaryOp::Lt | CppBinaryOp::Le | CppBinaryOp::Gt | CppBinaryOp::Ge
+            ) {
+                if let Some(bits) =
+                    cpp_signed_machine_bits(left).or_else(|| cpp_signed_machine_bits(right))
+                {
+                    let sb = sign_bit_str(bits)?;
+                    let l_enc =
+                        translate_cpp_signed_operand_to_antt(left, bits, names, result_term)?;
+                    let r_enc =
+                        translate_cpp_signed_operand_to_antt(right, bits, names, result_term)?;
+                    let lhs = format!("(bit_xor {l_enc} {sb})");
+                    let rhs = format!("(bit_xor {r_enc} {sb})");
+                    return match operator {
+                        CppBinaryOp::Lt => Ok(format!("(ltb {lhs} {rhs})")),
+                        CppBinaryOp::Le => Ok(format!("(leb {lhs} {rhs})")),
+                        CppBinaryOp::Gt => Ok(format!("(ltb {rhs} {lhs})")),
+                        CppBinaryOp::Ge => Ok(format!("(leb {rhs} {lhs})")),
+                        _ => unreachable!(),
+                    };
+                }
+            }
             let l = translate_cpp_typed_expr_to_antt(left, names, result_term)?;
             let r = translate_cpp_typed_expr_to_antt(right, names, result_term)?;
             match operator {
@@ -952,9 +1147,273 @@ fn translate_cpp_typed_expr_to_antt(
     }
 }
 
+fn rust_signed_machine_bits(expr: &ContractExpr) -> Option<u16> {
+    match expr {
+        ContractExpr::Cast {
+            kind: contracts_frontend_rust::ContractCastKind::ToMath,
+            expr: inner,
+            ..
+        }
+        | ContractExpr::Old { expr: inner, .. } => rust_signed_machine_bits(inner),
+        _ => match expr.ty() {
+            ContractType::Integer {
+                bits, signed: true, ..
+            } => Some(*bits),
+            _ => None,
+        },
+    }
+}
+
+fn is_int_literal(expr: &ContractExpr) -> bool {
+    matches!(expr, ContractExpr::IntLit { .. })
+}
+
+fn expr_needs_math_z(expr: &ContractExpr) -> bool {
+    match expr {
+        ContractExpr::BoolLit { .. } => false,
+        ContractExpr::IntLit { value, .. } => matches!(value, IntLiteralValue::Signed(s) if *s < 0),
+        ContractExpr::Symbol { ty, .. } => {
+            matches!(ty, ContractType::Integer { signed: true, .. })
+        }
+        ContractExpr::Old { expr: inner, .. } | ContractExpr::Cast { expr: inner, .. } => {
+            expr_needs_math_z(inner)
+        }
+        ContractExpr::Unary {
+            operator, operand, ..
+        } => matches!(operator, ContractUnaryOp::Neg) || expr_needs_math_z(operand),
+        ContractExpr::Binary {
+            operator,
+            left,
+            right,
+            domain,
+            ..
+        } => {
+            (*domain == ContractDomain::Mathematical && *operator == ContractBinaryOp::Sub)
+                || expr_needs_math_z(left)
+                || expr_needs_math_z(right)
+        }
+        ContractExpr::Conditional {
+            then_branch,
+            else_branch,
+            ..
+        } => expr_needs_math_z(then_branch) || expr_needs_math_z(else_branch),
+        _ => false,
+    }
+}
+
+fn antt_add_nat(a: String, b: String) -> String {
+    if a == "0" {
+        b
+    } else if b == "0" {
+        a
+    } else {
+        format!("({a} + {b})")
+    }
+}
+
+fn antt_mul_nat(a: String, b: String) -> String {
+    if a == "0" || b == "0" {
+        "0".to_string()
+    } else if a == "1" {
+        b
+    } else if b == "1" {
+        a
+    } else {
+        format!("({a} * {b})")
+    }
+}
+
+/// Represent a mathematical integer expression in `ℤ` as a `(pos, neg)` pair of
+/// natural terms (`pos - neg`), avoiding truncated subtraction on `ℕ`.
+fn translate_rust_math_z(
+    expr: &ContractExpr,
+    names: &BTreeMap<String, String>,
+    old_names: &BTreeMap<String, String>,
+    result_term: &str,
+) -> Result<(String, String), VerifyError> {
+    match expr {
+        ContractExpr::IntLit { value, .. } => match value {
+            IntLiteralValue::Unsigned(u) => Ok((u.to_string(), "0".to_string())),
+            IntLiteralValue::Signed(s) => {
+                if *s >= 0 {
+                    Ok((s.to_string(), "0".to_string()))
+                } else {
+                    Ok(("0".to_string(), s.unsigned_abs().to_string()))
+                }
+            }
+        },
+        ContractExpr::Symbol { name, ty } => {
+            let term = if name == "result" {
+                result_term.to_string()
+            } else {
+                names.get(name).cloned().ok_or_else(|| {
+                    VerifyError::SharedScalar(format!("unknown Rust contract symbol `{name}`"))
+                })?
+            };
+            if let ContractType::Integer {
+                bits, signed: true, ..
+            } = ty
+            {
+                let sb = sign_bit_str(*bits)?;
+                let m = bit_modulus_str(*bits)?;
+                Ok((
+                    format!("(cond (ltb {term} {sb}) {term} 0)"),
+                    format!("(cond (ltb {term} {sb}) 0 ({m} - {term}))"),
+                ))
+            } else {
+                Ok((term, "0".to_string()))
+            }
+        }
+        ContractExpr::Old { expr: inner, .. } => {
+            translate_rust_math_z(inner, old_names, old_names, result_term)
+        }
+        ContractExpr::Cast {
+            kind: contracts_frontend_rust::ContractCastKind::ToMath,
+            expr: inner,
+            ..
+        } => translate_rust_math_z(inner, names, old_names, result_term),
+        ContractExpr::Cast { expr: inner, ty, .. } => {
+            if let ContractType::Integer {
+                bits, signed: true, ..
+            } = ty
+            {
+                let term = translate_rust_contract_expr_with_state(
+                    inner,
+                    names,
+                    old_names,
+                    result_term,
+                )?;
+                let sb = sign_bit_str(*bits)?;
+                let m = bit_modulus_str(*bits)?;
+                Ok((
+                    format!("(cond (ltb {term} {sb}) {term} 0)"),
+                    format!("(cond (ltb {term} {sb}) 0 ({m} - {term}))"),
+                ))
+            } else {
+                Ok((
+                    translate_rust_contract_expr_with_state(inner, names, old_names, result_term)?,
+                    "0".to_string(),
+                ))
+            }
+        }
+        ContractExpr::Unary {
+            operator, operand, ..
+        } => {
+            let (p, n) = translate_rust_math_z(operand, names, old_names, result_term)?;
+            match operator {
+                ContractUnaryOp::Neg => Ok((n, p)),
+                ContractUnaryOp::Plus => Ok((p, n)),
+                _ => Err(VerifyError::SharedScalar(format!(
+                    "unsupported Rust contract unary operator `{operator:?}` in signed math"
+                ))),
+            }
+        }
+        ContractExpr::Binary {
+            operator,
+            left,
+            right,
+            domain,
+            ..
+        } if *domain == ContractDomain::Mathematical
+            && matches!(
+                operator,
+                ContractBinaryOp::Add | ContractBinaryOp::Sub | ContractBinaryOp::Mul
+            ) =>
+        {
+            let (lp, ln) = translate_rust_math_z(left, names, old_names, result_term)?;
+            let (rp, rn) = translate_rust_math_z(right, names, old_names, result_term)?;
+            match operator {
+                ContractBinaryOp::Add => Ok((antt_add_nat(lp, rp), antt_add_nat(ln, rn))),
+                ContractBinaryOp::Sub => Ok((antt_add_nat(lp, rn), antt_add_nat(ln, rp))),
+                ContractBinaryOp::Mul => {
+                    let pos = antt_add_nat(
+                        antt_mul_nat(lp.clone(), rp.clone()),
+                        antt_mul_nat(ln.clone(), rn.clone()),
+                    );
+                    let neg = antt_add_nat(antt_mul_nat(lp, rn), antt_mul_nat(ln, rp));
+                    Ok((pos, neg))
+                }
+                _ => unreachable!(),
+            }
+        }
+        ContractExpr::Conditional {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let c = translate_rust_contract_expr_with_state(
+                condition,
+                names,
+                old_names,
+                result_term,
+            )?;
+            let (tp, tn) = translate_rust_math_z(then_branch, names, old_names, result_term)?;
+            let (ep, en) = translate_rust_math_z(else_branch, names, old_names, result_term)?;
+            let pos = if tp == ep {
+                tp
+            } else {
+                format!("(cond {c} {tp} {ep})")
+            };
+            let neg = if tn == en {
+                tn
+            } else {
+                format!("(cond {c} {tn} {en})")
+            };
+            Ok((pos, neg))
+        }
+        other => {
+            let term =
+                translate_rust_contract_expr_with_state(other, names, old_names, result_term)?;
+            if let ContractType::Integer {
+                bits, signed: true, ..
+            } = other.ty()
+            {
+                let sb = sign_bit_str(*bits)?;
+                let m = bit_modulus_str(*bits)?;
+                Ok((
+                    format!("(cond (ltb {term} {sb}) {term} 0)"),
+                    format!("(cond (ltb {term} {sb}) 0 ({m} - {term}))"),
+                ))
+            } else {
+                Ok((term, "0".to_string()))
+            }
+        }
+    }
+}
+
+fn translate_rust_signed_operand_to_antt(
+    expr: &ContractExpr,
+    bits: u16,
+    names: &BTreeMap<String, String>,
+    old_names: &BTreeMap<String, String>,
+    result_term: &str,
+) -> Result<String, VerifyError> {
+    if let ContractExpr::IntLit { value, .. } = expr {
+        let signed_val = match value {
+            IntLiteralValue::Signed(s) => *s,
+            IntLiteralValue::Unsigned(u) => i128::try_from(*u).map_err(|_| {
+                VerifyError::SharedScalar(format!("literal {u} out of signed i{bits} range"))
+            })?,
+        };
+        let enc = encode_machine_bits(signed_val, bits, true)?;
+        return Ok(enc.to_string());
+    }
+    translate_rust_contract_expr_with_state(expr, names, old_names, result_term)
+}
+
 fn translate_rust_contract_expr_to_antt(
     expr: &ContractExpr,
     names: &BTreeMap<String, String>,
+    result_term: &str,
+) -> Result<String, VerifyError> {
+    translate_rust_contract_expr_with_state(expr, names, names, result_term)
+}
+
+pub(crate) fn translate_rust_contract_expr_with_state(
+    expr: &ContractExpr,
+    names: &BTreeMap<String, String>,
+    old_names: &BTreeMap<String, String>,
     result_term: &str,
 ) -> Result<String, VerifyError> {
     match expr {
@@ -989,15 +1448,16 @@ fn translate_rust_contract_expr_to_antt(
             }
         }
         ContractExpr::Old { expr: inner, .. } => {
-            translate_rust_contract_expr_to_antt(inner, names, result_term)
+            translate_rust_contract_expr_with_state(inner, old_names, old_names, result_term)
         }
         ContractExpr::Cast { expr: inner, .. } => {
-            translate_rust_contract_expr_to_antt(inner, names, result_term)
+            translate_rust_contract_expr_with_state(inner, names, old_names, result_term)
         }
         ContractExpr::Unary {
             operator, operand, ..
         } => {
-            let inner = translate_rust_contract_expr_to_antt(operand, names, result_term)?;
+            let inner =
+                translate_rust_contract_expr_with_state(operand, names, old_names, result_term)?;
             match operator {
                 ContractUnaryOp::Not => Ok(format!("(not {inner})")),
                 ContractUnaryOp::Plus => Ok(inner),
@@ -1014,8 +1474,78 @@ fn translate_rust_contract_expr_to_antt(
             ty,
             ..
         } => {
-            let l = translate_rust_contract_expr_to_antt(left, names, result_term)?;
-            let r = translate_rust_contract_expr_to_antt(right, names, result_term)?;
+            if matches!(
+                operator,
+                ContractBinaryOp::Eq
+                    | ContractBinaryOp::Ne
+                    | ContractBinaryOp::Lt
+                    | ContractBinaryOp::Le
+                    | ContractBinaryOp::Gt
+                    | ContractBinaryOp::Ge
+            ) && left.ty() != &ContractType::Bool
+            {
+                let l_bits = rust_signed_machine_bits(left);
+                let r_bits = rust_signed_machine_bits(right);
+                let simple_signed = match (l_bits, r_bits) {
+                    (Some(b1), Some(b2)) if b1 == b2 => Some(b1),
+                    (Some(b), None) if is_int_literal(right) => Some(b),
+                    (None, Some(b)) if is_int_literal(left) => Some(b),
+                    _ => None,
+                };
+                if let Some(bits) = simple_signed {
+                    let l_enc = translate_rust_signed_operand_to_antt(
+                        left,
+                        bits,
+                        names,
+                        old_names,
+                        result_term,
+                    )?;
+                    let r_enc = translate_rust_signed_operand_to_antt(
+                        right,
+                        bits,
+                        names,
+                        old_names,
+                        result_term,
+                    )?;
+                    if matches!(operator, ContractBinaryOp::Eq | ContractBinaryOp::Ne) {
+                        let eq_expr = format!("(eqb {l_enc} {r_enc})");
+                        return Ok(if *operator == ContractBinaryOp::Eq {
+                            eq_expr
+                        } else {
+                            format!("(not {eq_expr})")
+                        });
+                    }
+                    let sb = sign_bit_str(bits)?;
+                    let lhs = format!("(bit_xor {l_enc} {sb})");
+                    let rhs = format!("(bit_xor {r_enc} {sb})");
+                    return match operator {
+                        ContractBinaryOp::Lt => Ok(format!("(ltb {lhs} {rhs})")),
+                        ContractBinaryOp::Le => Ok(format!("(leb {lhs} {rhs})")),
+                        ContractBinaryOp::Gt => Ok(format!("(ltb {rhs} {lhs})")),
+                        ContractBinaryOp::Ge => Ok(format!("(leb {rhs} {lhs})")),
+                        _ => unreachable!(),
+                    };
+                }
+                if *domain == ContractDomain::Mathematical
+                    && (expr_needs_math_z(left) || expr_needs_math_z(right))
+                {
+                    let (lp, ln) = translate_rust_math_z(left, names, old_names, result_term)?;
+                    let (rp, rn) = translate_rust_math_z(right, names, old_names, result_term)?;
+                    let lhs = antt_add_nat(lp, rn);
+                    let rhs = antt_add_nat(rp, ln);
+                    return match operator {
+                        ContractBinaryOp::Eq => Ok(format!("(eqb {lhs} {rhs})")),
+                        ContractBinaryOp::Ne => Ok(format!("(not (eqb {lhs} {rhs}))")),
+                        ContractBinaryOp::Lt => Ok(format!("(ltb {lhs} {rhs})")),
+                        ContractBinaryOp::Le => Ok(format!("(leb {lhs} {rhs})")),
+                        ContractBinaryOp::Gt => Ok(format!("(ltb {rhs} {lhs})")),
+                        ContractBinaryOp::Ge => Ok(format!("(leb {rhs} {lhs})")),
+                        _ => unreachable!(),
+                    };
+                }
+            }
+            let l = translate_rust_contract_expr_with_state(left, names, old_names, result_term)?;
+            let r = translate_rust_contract_expr_with_state(right, names, old_names, result_term)?;
             match operator {
                 ContractBinaryOp::Add | ContractBinaryOp::WrappingAdd => {
                     let base = format!("({l} + {r})");
@@ -1076,6 +1606,28 @@ fn translate_rust_contract_expr_to_antt(
                 ContractBinaryOp::And => Ok(format!("({l} && {r})")),
                 ContractBinaryOp::Or => Ok(format!("({l} || {r})")),
                 ContractBinaryOp::Implies => Ok(format!("((not {l}) || {r})")),
+                ContractBinaryOp::Shl | ContractBinaryOp::Shr => {
+                    fn integer_bits(e: &ContractExpr) -> Option<u16> {
+                        match e {
+                            ContractExpr::Cast { expr: inner, .. }
+                            | ContractExpr::Old { expr: inner, .. } => integer_bits(inner),
+                            _ => match e.ty() {
+                                ContractType::Integer { bits, .. } => Some(*bits),
+                                _ => None,
+                            },
+                        }
+                    }
+                    let bits = match ty {
+                        ContractType::Integer { bits, .. } => *bits,
+                        _ => integer_bits(left).unwrap_or(64),
+                    };
+                    let scale = format!("(2 ^ ({r} % {bits}))");
+                    if *operator == ContractBinaryOp::Shl {
+                        Ok(format!("(({l} * {scale}) % {})", bit_modulus_str(bits)?))
+                    } else {
+                        Ok(format!("({l} / {scale})"))
+                    }
+                }
                 other => Err(VerifyError::SharedScalar(format!(
                     "Rust contract binary operator `{other:?}` outside scalar AnTT subset"
                 ))),
@@ -1088,16 +1640,17 @@ fn translate_rust_contract_expr_to_antt(
             ..
         } => Ok(format!(
             "(cond {} {} {})",
-            translate_rust_contract_expr_to_antt(condition, names, result_term)?,
-            translate_rust_contract_expr_to_antt(then_branch, names, result_term)?,
-            translate_rust_contract_expr_to_antt(else_branch, names, result_term)?
+            translate_rust_contract_expr_with_state(condition, names, old_names, result_term)?,
+            translate_rust_contract_expr_with_state(then_branch, names, old_names, result_term)?,
+            translate_rust_contract_expr_with_state(else_branch, names, old_names, result_term)?
         )),
         ContractExpr::Fits {
             target_type,
             expr: inner,
             ..
         } => {
-            let val = translate_rust_contract_expr_to_antt(inner, names, result_term)?;
+            let val =
+                translate_rust_contract_expr_with_state(inner, names, old_names, result_term)?;
             match target_type {
                 ContractType::Integer { bits, .. } => {
                     Ok(format!("(ltb {val} {})", bit_modulus_str(*bits)?))
@@ -1207,8 +1760,8 @@ pub fn generate_shared_scalar_artifacts(
         .map(|(i, p)| (p.name.clone(), format!("p{i}")))
         .collect();
 
-    let body_expr_antt = serialize_shared_expr_to_antt(body, &param_indices)?;
-    let program_code = format!("(scope (returns {body_expr_antt}))");
+    let body_code_antt = serialize_shared_code_to_antt(body, &param_indices)?;
+    let program_code = format!("(scope {body_code_antt})");
     let rattle_source = emit_rattle_module(unit)?;
 
     let params_vec: Vec<String> = (0..unit.parameters.len()).map(|i| format!("p{i}")).collect();
@@ -1282,20 +1835,61 @@ pub fn generate_shared_scalar_artifacts(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let needs_bits = body_expr_antt.contains("(mask ")
-        || body_expr_antt.contains("(union_bits ")
-        || body_expr_antt.contains("(xor_bits ")
+    let needs_bits = body_code_antt.contains("(mask ")
+        || body_code_antt.contains("(union_bits ")
+        || body_code_antt.contains("(xor_bits ")
+        || body_code_antt.contains("(arithmetic_right ")
         || pre_expr.contains("bit_")
         || post_expr.contains("bit_");
+    let mut bit_widths: Vec<u16> = Vec::new();
+    for param in &unit.parameters {
+        if let SharedType::Integer { bits, .. } = param.ty {
+            if !bit_widths.contains(&bits) {
+                bit_widths.push(bits);
+            }
+        }
+    }
+    if let SharedType::Integer { bits, .. } = unit.return_type {
+        if !bit_widths.contains(&bits) {
+            bit_widths.push(bits);
+        }
+    }
+    let has_bit_or = body_code_antt.contains("(union_bits ")
+        || pre_expr.contains("bit_or")
+        || post_expr.contains("bit_or");
+    let has_bit_and = body_code_antt.contains("(mask ")
+        || pre_expr.contains("bit_and")
+        || post_expr.contains("bit_and");
+    let has_bit_xor = body_code_antt.contains("(xor_bits ")
+        || pre_expr.contains("bit_xor")
+        || post_expr.contains("bit_xor");
     let bits_import = if needs_bits {
-        "from native.Bits use bit_laws\n"
+        if has_bit_or && has_bit_and && has_bit_xor {
+            "from native.Bits use bit_laws, bit_and_comm, bit_or_comm, bit_and-bit_or_self, bit_or-bit_and_self, bit_and-bit_or_distrib_right, bit_xor-two-pow-sub-one, bit_and-bit_not-add\n"
+        } else {
+            "from native.Bits use bit_laws, bit_and_comm, bit_or_comm, bit_and-bit_or_self, bit_or-bit_and_self\n"
+        }
     } else {
         ""
     };
     let tactic = if needs_bits {
-        "simp bit_laws grind"
+        let mut laws = vec![
+            "bit_laws".to_string(),
+            "bit_and_comm".to_string(),
+            "bit_or_comm".to_string(),
+            "bit_and-bit_or_self".to_string(),
+            "bit_or-bit_and_self".to_string(),
+        ];
+        if has_bit_or && has_bit_and && has_bit_xor {
+            laws.push("bit_and-bit_or_distrib_right".to_string());
+            for w in &bit_widths {
+                laws.push(format!("bit_xor-two-pow-sub-one {w}"));
+                laws.push(format!("bit_and-bit_not-add {w}"));
+            }
+        }
+        format!("grind ({})", laws.join(", "))
     } else {
-        "grind"
+        "grind".to_string()
     };
 
     let theorem_sig = if binders.is_empty() {
@@ -1500,6 +2094,37 @@ pub fn evaluate_shared_expr(
                 _ => Ok(0),
             }
         }
+        SharedExpr::BinaryFits {
+            operator,
+            left,
+            right,
+            machine_type,
+            ..
+        } => {
+            let l = evaluate_shared_expr(left, env)?;
+            let r = evaluate_shared_expr(right, env)?;
+            let val = match operator.as_str() {
+                "+" => l.checked_add(r),
+                "-" => l.checked_sub(r),
+                "*" => l.checked_mul(r),
+                _ => None,
+            };
+            let fits = match (val, machine_type) {
+                (Some(v), SharedType::Integer { bits, signed, .. }) => {
+                    encode_machine_bits(v, *bits, *signed).is_ok()
+                }
+                _ => false,
+            };
+            Ok(i128::from(fits))
+        }
+        SharedExpr::Guard {
+            condition, body, ..
+        } => {
+            if evaluate_shared_expr(condition, env)? == 0 {
+                return Err(VerifyError::SharedScalar("runtime panic guard failed".into()));
+            }
+            evaluate_shared_expr(body, env)
+        }
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "cannot evaluate unexpanded call `{target_id}`"
         ))),
@@ -1614,8 +2239,33 @@ fn eval_rust_contract_expr(
             .get(name)
             .copied()
             .ok_or_else(|| VerifyError::SharedScalar(format!("missing symbol `{name}`"))),
-        ContractExpr::Old { expr: inner, .. } | ContractExpr::Cast { expr: inner, .. } => {
-            eval_rust_contract_expr(inner, env)
+        ContractExpr::Old { expr: inner, .. } => eval_rust_contract_expr(inner, env),
+        ContractExpr::Cast {
+            kind,
+            expr: inner,
+            ty,
+        } => {
+            let v = eval_rust_contract_expr(inner, env)?;
+            if matches!(
+                kind,
+                contracts_frontend_rust::ContractCastKind::As
+                    | contracts_frontend_rust::ContractCastKind::CastUnsigned
+                    | contracts_frontend_rust::ContractCastKind::CastSigned
+                    | contracts_frontend_rust::ContractCastKind::ToMachine
+            ) {
+                if let ContractType::Integer { bits, signed, .. } = ty {
+                    if *bits < 128 {
+                        let modulus = 1i128 << *bits;
+                        let rem = v.rem_euclid(modulus);
+                        return Ok(if *signed && rem >= (1i128 << (*bits - 1)) {
+                            rem - modulus
+                        } else {
+                            rem
+                        });
+                    }
+                }
+            }
+            Ok(v)
         }
         ContractExpr::Unary {
             operator, operand, ..
@@ -1789,7 +2439,7 @@ pub fn evaluate_contract_clause(
     Predicate::parse(unit, clause, is_ensures)?.evaluate(env)
 }
 
-fn candidate_values_for_type(ty: &SharedType) -> Vec<i128> {
+pub(crate) fn candidate_values_for_type(ty: &SharedType) -> Vec<i128> {
     match ty {
         SharedType::Bool { .. } => vec![0, 1],
         SharedType::Integer { bits, signed, .. } => {
@@ -2074,17 +2724,31 @@ where
             Err(contracts_antt::AnTTError::ElaborationFailed {
                 exit_code: Some(1),
                 reason,
-                ..
+                stdout,
+                stderr,
             })
             | Err(contracts_antt::AnTTError::DualKernelFailed {
                 exit_code: Some(1),
                 reason,
-                ..
-            }) => (
-                ProofStatus::Violated,
-                None,
-                Some(format!("scalar obligation rejected by AnTT: {reason}")),
-            ),
+                stdout,
+                stderr,
+            }) => {
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                let snippet: String = detail.chars().take(400).collect();
+                (
+                    ProofStatus::Violated,
+                    None,
+                    Some(if snippet.is_empty() {
+                        format!("scalar obligation rejected by AnTT: {reason}")
+                    } else {
+                        format!("scalar obligation rejected by AnTT: {reason} ({snippet})")
+                    }),
+                )
+            }
             Err(err) => (
                 ProofStatus::ToolError,
                 None,

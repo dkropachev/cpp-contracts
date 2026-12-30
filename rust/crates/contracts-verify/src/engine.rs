@@ -58,6 +58,10 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         &self.executor
     }
 
+    pub(crate) fn boundaries(&self) -> Option<&(BoundaryRegistry, PathBuf)> {
+        self.boundaries.as_ref()
+    }
+
     /// Verify a single `VerificationTarget` fail-closed.
     pub fn verify_target(&self, target: &VerificationTarget) -> Result<TargetVerdict, VerifyError> {
         // 1. Pre-flight integrity check (rejects internal axioms immediately).
