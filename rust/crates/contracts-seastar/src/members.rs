@@ -75,7 +75,7 @@ pub fn verify(
                     if !text
                         .as_deref()
                         .and_then(|s| s.lines().nth(t.bind.owner.line.saturating_sub(1)))
-                        .is_some_and(|line| line.contains('{'))
+                        .is_some_and(|line| line.contains('{') || line.contains("= default"))
                     {
                         continue;
                     }

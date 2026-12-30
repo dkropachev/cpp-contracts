@@ -1015,7 +1015,12 @@ fn parse_initial_with_enums(
     } else {
         value
     };
-    let value = if value["kind"] == "InitListExpr" && ty(value) == Some(expected_ty) {
+    let value = if value["kind"] == "InitListExpr"
+        && (ty(value) == Some(expected_ty)
+            || (expected_ty.ends_with(" *")
+                && value_type(expected_ty)
+                && one(value).is_some_and(is_nullptr_literal)))
+    {
         one(value)?
     } else {
         value
@@ -1372,13 +1377,25 @@ fn constructor_with_enums(
                             let f_ty = strip_top_const(raw_f_ty);
                             if assignable_type(f_ty) {
                                 if let Some(initial) = one(n).and_then(|value| {
-                                    parse_initial_with_enums(value, f_ty, &ids, enums).or_else(|| {
-                                        (value_type(f_ty) && !scalar(f_ty))
-                                            .then(|| {
-                                                parse_addr_of_ref_initial(value, f_ty, &ref_ids)
-                                            })
-                                            .flatten()
-                                    })
+                                    parse_initial_with_enums(value, f_ty, &ids, enums)
+                                        .or_else(|| {
+                                            // Older Clang versions (e.g. Clang 18) emit `CXXDefaultInitExpr`
+                                            // without an inline child expression; resolve from the enclosing
+                                            // record's literal in-class field initializers instead.
+                                            (value["kind"] == "CXXDefaultInitExpr"
+                                                && children(value).is_empty())
+                                                .then(|| record_defaults.get(&fname).cloned())
+                                                .flatten()
+                                        })
+                                        .or_else(|| {
+                                            (value_type(f_ty) && !scalar(f_ty))
+                                                .then(|| {
+                                                    parse_addr_of_ref_initial(
+                                                        value, f_ty, &ref_ids,
+                                                    )
+                                                })
+                                                .flatten()
+                                        })
                                 }) {
                                     fields.insert(fname, initial);
                                     continue;
@@ -4323,8 +4340,8 @@ fn lower_with_assignments(
                 .map(|(r, _)| r)
                 .unwrap_or("");
             let templated = !block.bind.template_context.is_empty();
-            if node["explicitlyDefaulted"] == "default" {
-                return (executable.is_empty() && !record_defaults.is_empty()).then(|| {
+            if node["explicitlyDefaulted"] == "default" && executable.is_empty() {
+                return (!record_defaults.is_empty()).then(|| {
                     direct(Member::Constructor {
                         parameters: Vec::new(),
                         fields: record_defaults.clone(),
@@ -10100,7 +10117,9 @@ void n9();
             // and defaulted empty destructors.
             let src14 = inc_dir.join("pr488_e2e.hh");
             let code14 = "\
+#include <memory>
 #include <utility>
+#include <vector>
 namespace pr488 {
 struct helper {
     int h = 0;
@@ -10187,9 +10206,10 @@ struct fmap {
     fmap() noexcept = default;
     fmap(const fmap&) = default;
 };
+inline fmap make_fmap() noexcept { return fmap(); }
 template <typename T>
 struct wptr {
-    T* _ptr = nullptr;
+    T* _ptr{nullptr};
     wptr() noexcept {}
 };
 template <typename F>
