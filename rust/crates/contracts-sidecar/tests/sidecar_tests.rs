@@ -128,6 +128,31 @@ fn parser_valid_single_and_multiprofile_disjoint_blocks_and_preservation() {
         vec!["c++26-release"]
     );
 
+    let multiline = text.replacen(
+        "(const type_0123456789abcdef& self)",
+        "(  \n\n    const type_0123456789abcdef& self)",
+        1,
+    );
+    let crlf = multiline.replace('\n', "\r\n");
+    let parsed_crlf =
+        parse_sidecar_str(&parsed.relpath, &crlf, Some(&parsed.source_relpath)).unwrap();
+    let expected = multiline.split("\n\n//@ target").nth(1).unwrap();
+    let raw = format!("//@ target{expected}");
+    let first = &parsed_crlf.target_blocks[0];
+    assert_eq!(first.raw_text, raw);
+    assert_eq!(
+        first.block_sha256,
+        contracts_schema::sha256_bytes(raw.as_bytes())
+    );
+    assert_eq!(
+        parsed_crlf.type_blocks[0].raw_text,
+        parsed.type_blocks[0].raw_text
+    );
+    assert_eq!(
+        parsed_crlf.target_blocks[1].raw_text,
+        parsed.target_blocks[1].raw_text
+    );
+
     // Roundtrip serialize -> re-parse & verify_structural_preservation
     let serialized = parsed.serialize();
     let reparsed = parse_sidecar_str(
@@ -684,6 +709,24 @@ fn hygiene_boundary_integration_flags_missing_boundary_predicate_and_passes_when
     assert!(rep_warn.diagnostics.iter().any(|d| {
         d.rule_id == "boundary/missing-boundary-predicate" && d.severity == LintSeverity::Warning
     }));
+
+    let mut pending = parsed_missing.clone();
+    pending.target_blocks[0].status = AnnotationStatus::Pending;
+    let mixed = lint_sidecars(
+        &[pending, parsed_missing.clone()],
+        Vec::new(),
+        Some(&registry),
+        &LintOptions {
+            fail_on_pending: true,
+            ..LintOptions::default()
+        },
+    );
+    let (pending_diags, others): (Vec<_>, Vec<_>) = mixed
+        .diagnostics
+        .into_iter()
+        .partition(|d| d.rule_id == "readiness/pending-target");
+    assert_eq!(pending_diags.len(), 1);
+    assert_eq!(others, rep_warn.diagnostics);
 
     // Strict mode: Error!
     let rep_strict = lint_sidecars(
@@ -1626,13 +1669,27 @@ int contract_11111111111111111111(const type_0123456789abcdef& self) noexcept;")
     let check = |definition: &str| {
         fs::write(root.join("include/demo/gate.hh.contracts.hpp"), definition).unwrap();
         let (mut files, context) = discover_lint_inputs(root, &scan).unwrap();
+        assert!(context.iter().all(|sc| sc.target_blocks.capacity() == 0));
         assert_eq!(files.len(), 1);
         let ParsedSidecarOutcome::Parsed(sc) = files.remove(0) else { panic!("invalid fixture") };
         let report = lint_with_context(&[sc], &context, vec![], None, &LintOptions::default());
         assert_eq!((report.files_checked, report.targets_checked), (1, 1));
         report
     };
-    let good = check(&header);
+    let extra = sample_bind_json(
+        "clang:bb",
+        "include/demo/gate.hh",
+        1,
+        "int ()",
+        false,
+        0,
+        &["dev"],
+    );
+    let mixed = format!(
+        "{header}\n//@ target f()\n//@ bind {extra}\n//@ status pending\nint contract_bb();"
+    );
+    let good = check(&mixed);
+    assert!(!check(&mixed.replace("status pending", "status invalid")).passed());
     assert!(good.passed(), "{:?}", good.diagnostics);
     for bad in [
         header.replace("demo::gate", "demo::other"),
@@ -1664,6 +1721,23 @@ fn summary_scan_preserves_full_report_and_first_syntax_error() {
     let summary = scan_repository(root, &opts).unwrap();
     assert_eq!(summary, contracts_sidecar::scan_and_parse(root, &opts).unwrap().1);
     assert_eq!((summary.pending, summary.ready, summary.total_targets), (2, 1, 3));
+    let inventory = json!({
+        "sidecar_files": summary.sidecar_files,
+        "sidecars_with_targets": summary.sidecars_with_targets,
+        "type_blocks": summary.type_blocks,
+        "total_targets": summary.total_targets,
+        "ready": summary.ready,
+        "pending": summary.pending,
+        "proved": 0,
+        "proof_status": ProofStatus::Unproved,
+        "bound_profiles": summary.bound_profiles,
+        "subsystems": summary.subsystems,
+        "pending_targets": summary.pending_targets,
+    });
+    assert_eq!(
+        summary.inventory_sha256,
+        contracts_schema::canonical_json_sha256(&inventory).unwrap()
+    );
     assert_eq!(summary.pending_targets[0].target_id, "clang:a");
     assert_eq!(summary.pending_targets[1].target_id, "clang:z");
     for name in ["z", "a"] {
@@ -1675,4 +1749,42 @@ fn summary_scan_preserves_full_report_and_first_syntax_error() {
     let error = scan_repository(root, &opts).unwrap_err();
     assert_eq!(error.to_string(), contracts_sidecar::scan_and_parse(root, &opts).unwrap_err().to_string());
     assert!(matches!(error, SidecarError::Parse { file, .. } if file == "include/demo/a.hh.contracts.hpp"));
+}
+
+#[test]
+fn lint_predicates_use_the_visible_type_prefix_and_most_local_declaration() {
+    let bind = sample_bind_json("clang:aa", "a.hh", 1, "int ()", false, 0, &["dev"]);
+    let body = format!(
+        r#"//@ type {{"cpp":"A","id":"a","location":{{"column":1,"file":"a.hh","line":1,"offset":0}}}}
+//@ invariant previous() && later()
+//@ antt previous() -> bool
+struct A;
+
+//@ type {{"cpp":"B","id":"b","location":{{"column":1,"file":"a.hh","line":2,"offset":5}}}}
+//@ invariant previous() && later()
+//@ model later() -> bool = true
+//@ antt shared() -> bool
+struct B;
+
+//@ target A::read()
+//@ bind {bind}
+//@ status pending
+//@ antt local(x) -> bool
+//@ model local(x,y) -> bool = true
+//@ requires later() && shared() && local(x)
+int contract_aa();"#
+    );
+    let parsed = parse_sidecar_str("a.hh.contracts.hpp", &body, Some("a.hh")).unwrap();
+    let owner = [("shared".into(), 1), ("local".into(), 1)].into();
+    let diags = contracts_sidecar::lint_sidecar(
+        &parsed,
+        &[("A".into(), owner)].into(),
+        None,
+        &LintOptions::default(),
+    );
+    assert_eq!(diags.len(), 3, "{diags:?}");
+    assert_eq!(diags[0].target_id.as_deref(), Some("a"));
+    assert!(diags[0].message.contains("later/0"));
+    assert!(diags[1].message.contains("shared` declared with arity 1"));
+    assert!(diags[2].message.contains("local` declared with arity 2"));
 }

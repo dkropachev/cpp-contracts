@@ -1243,7 +1243,6 @@ pub fn parse_sidecar_str(
 
     let mut raw_blocks: Vec<RawBlock> = Vec::new();
     let mut cur_annotations: Vec<RawAnnotation> = Vec::new();
-    let mut cur_raw_lines: Vec<String> = Vec::new();
 
     let mut idx = 0usize;
     while idx < lines.len() {
@@ -1251,7 +1250,6 @@ pub fn parse_sidecar_str(
         let trimmed_start = line.trim_start();
         if let Some(after) = trimmed_start.strip_prefix("//@") {
             seen_first_annotation = true;
-            cur_raw_lines.push(line.to_string());
             if after.starts_with("    ") && !cur_annotations.is_empty() {
                 if let Some(last) = cur_annotations.last_mut() {
                     last.text.push(' ');
@@ -1281,22 +1279,21 @@ pub fn parse_sidecar_str(
             }
             let start_line = idx + 1;
             let mut decl = line.trim().to_string();
-            cur_raw_lines.push(line.to_string());
             while !decl.contains(';')
                 && idx + 1 < lines.len()
                 && !decl.contains('{')
                 && !decl.contains('}')
             {
                 idx += 1;
-                cur_raw_lines.push(lines[idx].to_string());
                 decl.push(' ');
                 decl.push_str(lines[idx].trim());
             }
+            let block_start = cur_annotations[0].line - 1;
             raw_blocks.push(RawBlock {
                 annotations: std::mem::take(&mut cur_annotations),
                 declaration: decl,
                 decl_line: start_line,
-                raw_text: std::mem::take(&mut cur_raw_lines).join("\n"),
+                raw_text: lines[block_start..=idx].join("\n"),
             });
             idx += 1;
             continue;
