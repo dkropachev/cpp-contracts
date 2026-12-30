@@ -345,7 +345,7 @@ fn run_full_verify(
     } else {
         writeln!(
             out,
-            "contracts cpp verify: {} (verdict={}, whole_project_complete={}, lint_errors={}, clean_misses={}, warm_hits={}, progress.discharged_by_safety={})",
+            "contracts cpp verify: {} (verdict={}, whole_project_complete={}, proved_pure={}, conditional_tcb={}, unverified_tcb={}, spec_premises={}, lint_errors={}, clean_misses={}, warm_hits={}, progress.discharged_by_safety={})",
             if report.gate_report.exit_code == 0 {
                 "PASSED"
             } else {
@@ -353,6 +353,10 @@ fn run_full_verify(
             },
             report.overall_verdict,
             report.whole_project_complete,
+            report.proved_pure_targets,
+            report.conditional_tcb_targets,
+            report.unverified_tcb_boundaries,
+            report.specification_premises,
             report.lint_error_count,
             report.clean_cache_misses,
             report.warm_cache_hits,

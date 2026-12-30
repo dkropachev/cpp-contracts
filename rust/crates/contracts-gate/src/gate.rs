@@ -343,6 +343,8 @@ pub struct GateBoundaryAudit {
     pub registry_kind: String,
     pub registry_sha256: String,
     pub entry_count: usize,
+    pub unverified_tcb_boundaries: usize,
+    pub specification_premises: usize,
     pub passed: bool,
     pub violation_count: usize,
     pub violations: Vec<PolicyViolation>,
@@ -360,6 +362,8 @@ pub struct ProfileGateSummary {
     pub ready_targets: usize,
     pub pending_targets: usize,
     pub checked_targets: usize,
+    pub proved_pure_targets: usize,
+    pub conditional_tcb_targets: usize,
     pub missing_live_targets: usize,
     pub unobserved_source_files: Vec<String>,
     pub verdict_counts: BTreeMap<String, usize>,
@@ -376,6 +380,8 @@ pub struct CoverageGateReport {
     pub overall_verdict: ProofStatus,
     pub unconditional_proved: bool,
     pub whole_project_complete: bool,
+    pub proved_pure_targets: usize,
+    pub conditional_tcb_targets: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
     pub progress: ProgressRecord,
@@ -1539,6 +1545,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 ready_targets: live_ready,
                 pending_targets: live_pending,
                 checked_targets: 0,
+                proved_pure_targets: 0,
+                conditional_tcb_targets: 0,
                 missing_live_targets: live_targets.len(),
                 unobserved_source_files: Vec::new(),
                 verdict_counts: BTreeMap::new(),
@@ -1673,6 +1681,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         let mut missing_live = 0usize;
         let mut pending_live = 0usize;
         let mut checked_count = 0usize;
+        let mut proved_pure_targets = 0usize;
+        let mut conditional_tcb_targets = 0usize;
         let mut verdict_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut matched_reported_ids: HashSet<&str> = HashSet::new();
 
@@ -1759,8 +1769,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     } else {
                         rep.source_file
                     };
-                    let needs_boundary_match =
-                        req.boundary_report.is_none() || outcome == ProofStatus::AssumedBoundary;
+                    let needs_boundary_match = req.boundary_report.is_none()
+                        || matches!(outcome, ProofStatus::Proved | ProofStatus::AssumedBoundary);
                     let matched = if needs_boundary_match {
                         matcher.match_target(
                             std::slice::from_ref(&live_t.qualified_name),
@@ -1775,10 +1785,47 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     match outcome {
                         // The bundle proof-input validation above reports these failures by profile.
                         ProofStatus::Unproved if rejected => {}
-                        ProofStatus::Proved
-                        | ProofStatus::Conditional
-                        | ProofStatus::NonCallable
-                        | ProofStatus::InterfaceContract => {
+                        ProofStatus::Proved => {
+                            let matched_unverified_tcb =
+                                matched.iter().find(|e| e.is_unverified_tcb());
+                            if let Some(entry) = matched_unverified_tcb {
+                                blockers.push(
+                                    GateBlocker::policy(
+                                        "unverified-tcb-proved-promotion",
+                                        format!(
+                                            "target `{}` ({}) in profile `{pid}` matches unverified-tcb boundary `{}` and cannot claim `proved`",
+                                            live_t.qualified_name, tid, entry.id
+                                        ),
+                                    )
+                                    .with_profile(pid.clone())
+                                    .with_target(tid.clone())
+                                    .with_boundary(entry.id.clone()),
+                                );
+                            } else if let Some(entry) = matched.first() {
+                                blockers.push(
+                                    GateBlocker::policy(
+                                        "boundary-proved-promotion",
+                                        format!(
+                                            "target `{}` ({}) in profile `{pid}` matches cataloged boundary `{}` and cannot claim `proved`",
+                                            live_t.qualified_name, tid, entry.id
+                                        ),
+                                    )
+                                    .with_profile(pid.clone())
+                                    .with_target(tid.clone())
+                                    .with_boundary(entry.id.clone()),
+                                );
+                            } else {
+                                checked_count += 1;
+                                if rep.assumptions.is_empty() {
+                                    proved_pure_targets += 1;
+                                }
+                            }
+                        }
+                        ProofStatus::Conditional => {
+                            checked_count += 1;
+                            conditional_tcb_targets += 1;
+                        }
+                        ProofStatus::NonCallable | ProofStatus::InterfaceContract => {
                             checked_count += 1;
                         }
                         ProofStatus::AssumedBoundary => {
@@ -1932,6 +1979,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             ready_targets: live_ready,
             pending_targets: live_pending,
             checked_targets: checked_count,
+            proved_pure_targets,
+            conditional_tcb_targets,
             missing_live_targets: missing_live,
             unobserved_source_files: pr.unobserved_source_files.to_vec(),
             verdict_counts,
@@ -1975,15 +2024,20 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         }
     }
 
-    // Reject explicit claimed_verdict == Proved when boundaries, assumptions, or assumed-boundary targets exist.
+    let unverified_tcb_boundaries = registry.unverified_tcb_count();
+    let specification_premises = registry.specification_premise_count();
+
+    // Reject explicit claimed_verdict == Proved when unverified-tcb boundaries,
+    // external assumptions, conditional targets, or assumed-boundary targets exist.
     if req.claimed_verdict == Some(ProofStatus::Proved)
-        && (!registry.entries.is_empty()
+        && (unverified_tcb_boundaries > 0
             || any_assumptions
+            || all_verdicts.contains(&ProofStatus::Conditional)
             || all_verdicts.contains(&ProofStatus::AssumedBoundary))
     {
         blockers.push(GateBlocker::policy(
             "unconditional-proved-forbidden",
-            "claimed_verdict=`proved` is forbidden while cataloged #219 boundaries, active assumptions, or assumed-boundary targets exist",
+            "claimed_verdict=`proved` is forbidden while active unverified-tcb boundaries, external assumptions, conditional targets, or assumed-boundary targets exist",
         ));
     }
 
@@ -2032,7 +2086,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     // 11. Compute final verdict, completeness, status, and deterministic exit code.
     let overall_verdict = compute_gate_overall_verdict(
         &all_verdicts,
-        !registry.entries.is_empty(),
+        unverified_tcb_boundaries > 0,
         any_assumptions,
         !unexamined_profiles.is_empty(),
         annotation_readiness.pending > 0,
@@ -2052,10 +2106,17 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         );
 
     let unconditional_proved = overall_verdict == ProofStatus::Proved
-        && registry.entries.is_empty()
+        && unverified_tcb_boundaries == 0
         && !any_assumptions
+        && !all_verdicts.contains(&ProofStatus::Conditional)
         && !all_verdicts.contains(&ProofStatus::AssumedBoundary)
         && whole_project_complete;
+
+    let proved_pure_targets: usize = profile_summaries.iter().map(|p| p.proved_pure_targets).sum();
+    let conditional_tcb_targets: usize = profile_summaries
+        .iter()
+        .map(|p| p.conditional_tcb_targets)
+        .sum();
 
     let (status, exit_code) = if whole_project_complete {
         ("passed".to_string(), ExitCode::Pass.as_i32())
@@ -2069,6 +2130,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         registry_kind: registry.kind.clone(),
         registry_sha256: reg_sha,
         entry_count: registry.entries.len(),
+        unverified_tcb_boundaries,
+        specification_premises,
         passed: boundary_violations.is_empty(),
         violation_count: boundary_violations.len(),
         violations: boundary_violations,
@@ -2090,6 +2153,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         overall_verdict,
         unconditional_proved,
         whole_project_complete,
+        proved_pure_targets,
+        conditional_tcb_targets,
         source_revision: seen_revisions.into_iter().next(),
         progress,
         annotation_readiness,

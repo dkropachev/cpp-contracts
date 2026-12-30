@@ -19,11 +19,11 @@ pub use matcher::{
     BoundaryMatcher,
 };
 pub use model::{
-    BoundaryEntry, BoundaryRegistry, CategoryDef, ProgressPolicy, RegistryScope,
+    BoundaryClass, BoundaryEntry, BoundaryRegistry, CategoryDef, ProgressPolicy, RegistryScope,
     RequiredAssumption, SourceDescriptor, VerdictVocabulary, ALLOWED_BOUNDARY_VERDICTS,
-    ALL_VERDICTS, ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_KINDS,
-    NATIVE_CATEGORIES, NATIVE_REGISTRY_KIND, REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES,
-    SEASTAR_CANONICAL_CATEGORIES, SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
+    ALL_VERDICTS, ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_CLASSES,
+    BOUNDARY_KINDS, NATIVE_CATEGORIES, NATIVE_REGISTRY_KIND, REGISTRY_SCHEMA_VERSION,
+    REQUIRED_SEASTAR_ISSUES, SEASTAR_CANONICAL_CATEGORIES, SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
 };
 pub use validate::{
     load_registry, parse_registry_toml, registry_digest, registry_to_toml_string,

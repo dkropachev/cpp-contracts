@@ -38,6 +38,8 @@ pub struct EvaluationReport {
     pub status: String,
     pub registry_sha256: String,
     pub registry_entry_count: usize,
+    pub unverified_tcb_count: usize,
+    pub specification_premise_count: usize,
     pub checked_target_count: usize,
     pub violation_count: usize,
     pub violations: Vec<PolicyViolation>,
@@ -46,6 +48,14 @@ pub struct EvaluationReport {
 impl EvaluationReport {
     pub fn passed(&self) -> bool {
         self.status == "passed" && self.violations.is_empty()
+    }
+
+    pub fn unverified_tcb_count(&self) -> usize {
+        self.unverified_tcb_count
+    }
+
+    pub fn specification_premise_count(&self) -> usize {
+        self.specification_premise_count
     }
 }
 
@@ -455,7 +465,10 @@ fn evaluate_report_inner<'a>(
     repo_root: &Path,
     validate_registry_paths: bool,
 ) -> Result<EvaluationReport, BoundaryError> {
-    let reg_sha = validate_registry(registry, repo_root, validate_registry_paths)?.registry_sha256;
+    let reg_summary = validate_registry(registry, repo_root, validate_registry_paths)?;
+    let reg_sha = reg_summary.registry_sha256;
+    let unverified_tcb_count = reg_summary.unverified_tcb_count;
+    let specification_premise_count = reg_summary.specification_premise_count;
 
     let mut violations: Vec<PolicyViolation> = Vec::new();
     let Some(report_obj) = report.as_object() else {
@@ -463,8 +476,30 @@ fn evaluate_report_inner<'a>(
             "invalid_report_type",
             "verification report must be a JSON object",
         ));
-        return Ok(finalize_evaluation(reg_sha, registry.entries.len(), 0, violations));
+        return Ok(finalize_evaluation(
+            reg_sha,
+            registry.entries.len(),
+            unverified_tcb_count,
+            specification_premise_count,
+            0,
+            violations,
+        ));
     };
+
+    let has_conditional_or_assumed_target = report_obj
+        .get("targets")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|t| {
+                matches!(
+                    t.get("verdict").and_then(Value::as_str),
+                    Some("assumed-boundary" | "conditional")
+                ) || t
+                    .get("assumptions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            })
+        });
 
     // 1. Top-level overall_verdict check
     if let Some(overall_val) = report_obj.get("overall_verdict") {
@@ -481,10 +516,10 @@ fn evaluate_report_inner<'a>(
                     format!("overall_verdict has invalid value: {s:?}"),
                 ));
             }
-            Some("proved") => {
+            Some("proved") if unverified_tcb_count > 0 || has_conditional_or_assumed_target => {
                 violations.push(PolicyViolation::new(
                     "unconditional_overall_proved",
-                    "whole-library overall_verdict cannot be unconditional 'proved' while cataloged trust/impossibility boundaries exist",
+                    "whole-library overall_verdict cannot be unconditional 'proved' while active unverified-tcb boundaries, conditional targets, external assumptions, or assumed-boundary targets exist",
                 ));
             }
             Some(_) => {}
@@ -497,25 +532,17 @@ fn evaluate_report_inner<'a>(
         }
     }
 
-    // 1b. Top-level unconditional_proved check: MUST be false whenever any #219 boundary
-    //     entry or assumed-boundary target exists.
+    // 1b. Top-level unconditional_proved check: MUST be false whenever any unverified-tcb
+    //     boundary, external assumption, conditional target, or assumed-boundary target exists.
     if report_obj
         .get("unconditional_proved")
         .and_then(Value::as_bool)
         == Some(true)
-        && (!registry.entries.is_empty()
-            || report_obj
-                .get("targets")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter().any(|t| {
-                        t.get("verdict").and_then(Value::as_str) == Some("assumed-boundary")
-                    })
-                }))
+        && (unverified_tcb_count > 0 || has_conditional_or_assumed_target)
     {
         violations.push(PolicyViolation::new(
             "unconditional_proved_forbidden",
-            "report cannot claim unconditional_proved=true while cataloged #219 boundaries or assumed-boundary targets exist",
+            "report cannot claim unconditional_proved=true while active unverified-tcb boundaries, conditional targets, external assumptions, or assumed-boundary targets exist",
         ));
     }
 
@@ -597,6 +624,36 @@ fn evaluate_report_inner<'a>(
                         );
                     }
                     Some(record) => {
+                        if let Some(bc_val) = record.get("boundary_class") {
+                            if !bc_val.is_null() {
+                                let expected = reg_entry.effective_boundary_class().as_str();
+                                match bc_val.as_str() {
+                                    Some(actual) if actual == expected => {}
+                                    Some(actual) => {
+                                        violations.push(
+                                            PolicyViolation::new(
+                                                "mismatched_boundary_class",
+                                                format!(
+                                                    "boundary {expected_id:?} reported boundary_class {actual:?}, expected {expected:?}"
+                                                ),
+                                            )
+                                            .with_boundary(*expected_id),
+                                        );
+                                    }
+                                    None => {
+                                        violations.push(
+                                            PolicyViolation::new(
+                                                "invalid_boundary_class",
+                                                format!(
+                                                    "boundary {expected_id:?} boundary_class must be a string"
+                                                ),
+                                            )
+                                            .with_boundary(*expected_id),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         check_verdict_against_entry(
                             reg_entry,
                             record,
@@ -817,6 +874,22 @@ fn evaluate_report_inner<'a>(
                                     .with_target(&display_name),
                                 );
                             }
+                            Some("proved")
+                                if target_rec
+                                    .get("assumptions")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty()) =>
+                            {
+                                violations.push(
+                                    PolicyViolation::new(
+                                        "forbidden_verdict",
+                                        format!(
+                                            "target {display_name:?} cannot claim unconditional 'proved' while carrying external assumptions"
+                                        ),
+                                    )
+                                    .with_target(&display_name),
+                                );
+                            }
                             Some(v) if ALL_VERDICTS.contains(&v) => {}
                             other => {
                                 violations.push(
@@ -849,6 +922,8 @@ fn evaluate_report_inner<'a>(
     Ok(finalize_evaluation(
         reg_sha,
         entries_by_id.len(),
+        unverified_tcb_count,
+        specification_premise_count,
         checked_targets,
         violations,
     ))
@@ -857,6 +932,8 @@ fn evaluate_report_inner<'a>(
 fn finalize_evaluation(
     registry_sha256: String,
     registry_entry_count: usize,
+    unverified_tcb_count: usize,
+    specification_premise_count: usize,
     checked_target_count: usize,
     violations: Vec<PolicyViolation>,
 ) -> EvaluationReport {
@@ -869,6 +946,8 @@ fn finalize_evaluation(
         status: status.to_string(),
         registry_sha256,
         registry_entry_count,
+        unverified_tcb_count,
+        specification_premise_count,
         checked_target_count,
         violation_count: violations.len(),
         violations,
@@ -882,6 +961,7 @@ pub fn build_compliant_template(
 ) -> Value {
     let mut boundaries = Vec::with_capacity(registry.entries.len());
     for entry in &registry.entries {
+        let boundary_class = entry.effective_boundary_class().as_str();
         if prefer_conditional && entry.allowed_verdicts.iter().any(|v| v == "conditional") {
             let assumptions: Vec<Value> = entry
                 .required_assumptions
@@ -897,6 +977,7 @@ pub fn build_compliant_template(
                 .collect();
             boundaries.push(json!({
                 "id": entry.id,
+                "boundary_class": boundary_class,
                 "verdict": "conditional",
                 "assumptions": assumptions,
                 "progress": {
@@ -913,6 +994,7 @@ pub fn build_compliant_template(
             };
             boundaries.push(json!({
                 "id": entry.id,
+                "boundary_class": boundary_class,
                 "verdict": verdict,
                 "progress": {
                     "outcome": verdict,

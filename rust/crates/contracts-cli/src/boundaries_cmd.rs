@@ -226,13 +226,25 @@ fn render_validation_summary<W: Write>(fmt: OutputFormat, summary: &ValidationSu
             let _ = writeln!(out, "| Schema Version | `{}` |", summary.schema_version);
             let _ = writeln!(out, "| Categories | `{}` |", summary.category_count);
             let _ = writeln!(out, "| Entries | `{}` |", summary.entry_count);
+            let _ = writeln!(
+                out,
+                "| Unverified TCB | `{}` |",
+                summary.unverified_tcb_count
+            );
+            let _ = writeln!(
+                out,
+                "| Specification Premises | `{}` |",
+                summary.specification_premise_count
+            );
             let _ = writeln!(out, "| Registry SHA-256 | `{}` |", summary.registry_sha256);
         }
         _ => {
             let _ = writeln!(
                 out,
-                "Boundary registry PASSED ({} entries across {} categories, kind={}, sha256={})",
+                "Boundary registry PASSED ({} entries: {} unverified-tcb, {} specification-premise across {} categories, kind={}, sha256={})",
                 summary.entry_count,
+                summary.unverified_tcb_count,
+                summary.specification_premise_count,
                 summary.category_count,
                 summary.kind,
                 &summary.registry_sha256[..16]
@@ -285,8 +297,12 @@ fn render_evaluation_report<W: Write>(fmt: OutputFormat, eval: &EvaluationReport
             );
             let _ = writeln!(
                 out,
-                "- Registry entries: `{}`\n- Checked targets: `{}`\n- Violations: `{}`\n",
-                eval.registry_entry_count, eval.checked_target_count, eval.violation_count
+                "- Registry entries: `{}` (`unverified-tcb`: `{}`, `specification-premise`: `{}`)\n- Checked targets: `{}`\n- Violations: `{}`\n",
+                eval.registry_entry_count,
+                eval.unverified_tcb_count,
+                eval.specification_premise_count,
+                eval.checked_target_count,
+                eval.violation_count
             );
             if !eval.violations.is_empty() {
                 let _ = writeln!(out, "| Code | Boundary | Target | Message |");
@@ -306,9 +322,11 @@ fn render_evaluation_report<W: Write>(fmt: OutputFormat, eval: &EvaluationReport
         _ => {
             let _ = writeln!(
                 out,
-                "Boundary audit {}: {} entries, {} target(s), {} violation(s)",
+                "Boundary audit {}: {} entries ({} unverified-tcb, {} specification-premise), {} target(s), {} violation(s)",
                 eval.status.to_uppercase(),
                 eval.registry_entry_count,
+                eval.unverified_tcb_count,
+                eval.specification_premise_count,
                 eval.checked_target_count,
                 eval.violation_count
             );

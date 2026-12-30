@@ -138,7 +138,14 @@ target_triple = "x86_64-unknown-linux-gnu"
         "gate_report": {
             "declared_profiles": ["c++23-dev"],
             "unexamined_profiles": [],
-            "boundary_audit": { "entry_count": 3, "violation_count": 0 },
+            "proved_pure_targets": 12,
+            "conditional_tcb_targets": 4,
+            "boundary_audit": {
+                "entry_count": 3,
+                "unverified_tcb_boundaries": 2,
+                "specification_premises": 1,
+                "violation_count": 0
+            },
             "budget": {
                 "summary": { "warm_cache_hit_rate": 0.25 },
                 "checks": [
@@ -200,6 +207,10 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     assert_eq!(card["depth"]["l2_spec_richness"]["concrete_functional"], 1);
     assert_eq!(card["depth"]["l2_spec_richness"]["opaque_placeholder"], 1);
     assert_eq!(card["depth"]["l4_matrix_pilots"], 2);
+    assert_eq!(card["trust"]["unverified_tcb_boundaries"], 2);
+    assert_eq!(card["trust"]["specification_premises"], 1);
+    assert_eq!(card["trust"]["proved_pure_targets"], 12);
+    assert_eq!(card["trust"]["conditional_tcb_targets"], 4);
 
     // 2. Emit Markdown table against identical baseline -> passes --fail-on-regression.
     out.clear();
@@ -228,6 +239,9 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     assert!(md.contains("Five-Axis Verification Coverage Scorecard (`demo_lib`, `cpp`)"));
     assert!(md.contains("2. Depth (L2)"));
     assert!(md.contains("**50.0%** (`1 / 2` concrete"));
+    assert!(md.contains("`2` `unverified-tcb`, `1` `specification-premise`"));
+    assert!(md.contains("`12` `proved` (pure)"));
+    assert!(md.contains("`4` `conditional` (TCB/assumptions)"));
 
     // 3. Regress L3 source-contract count and verify --fail-on-regression returns GateFailed (exit 1).
     let mut regressed: Value =
@@ -264,6 +278,31 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     assert_eq!(code2, ExitCode::GateFailed);
     let table = String::from_utf8(out2).unwrap();
     assert!(table.contains("REGRESSION: depth.l3_source_contracts regressed by -10"));
+    assert!(table.contains("unverified-tcb=2, spec-premises=1"));
+    assert!(table.contains("targets: proved=12, conditional=4"));
+
+    // 4. Negative control: unconditional_proved=true with unverified_tcb_boundaries > 0 fails closed!
+    let mut bad_uncond: Value =
+        serde_json::from_str(&fs::read_to_string(&verify_path).unwrap()).unwrap();
+    bad_uncond["unconditional_proved"] = json!(true);
+    let bad_path = dir.path().join("verify-bad-uncond.json");
+    fs::write(&bad_path, serde_json::to_string_pretty(&bad_uncond).unwrap()).unwrap();
+    let mut out3 = Vec::new();
+    let mut err3 = Vec::new();
+    let code3 = run_with_io(
+        [
+            "contracts",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "scorecard",
+            "--verify",
+            bad_path.to_str().unwrap(),
+        ],
+        &mut out3,
+        &mut err3,
+    );
+    assert_eq!(code3, ExitCode::ToolOrIntegrityError);
+    assert!(String::from_utf8_lossy(&err3).contains("unconditional_proved == true"));
 }
 
 #[test]

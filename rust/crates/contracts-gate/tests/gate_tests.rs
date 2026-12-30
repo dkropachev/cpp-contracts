@@ -1727,3 +1727,407 @@ int ares_init();\n"
         .iter()
         .any(|b| b.code == "proof-not-passing"));
 }
+
+#[test]
+fn ws0_per_target_proved_vs_conditional_and_tcb_vs_premises_honesty_controls() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("ws0_repo");
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::create_dir_all(repo.join("src/net")).unwrap();
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+
+    fs::write(
+        repo.join("include/demo/pure.hh"),
+        "namespace demo { inline int add(int a, int b) { return a + b; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/net/tls.cc"),
+        "namespace demo::net { int tls_handshake(int fd) { return fd; } }\n",
+    )
+    .unwrap();
+
+    let tid_pure = "clang:1111111111111111111111111111111111111111111111111111111111111111";
+    let tid_tls = "clang:2222222222222222222222222222222222222222222222222222222222222222";
+
+    fs::write(
+        repo.join("include/demo/pure.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\
+//@ target demo::add\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_pure}\",\"canonical_signature\":\"int (int, int)\",\"owner\":{{\"file\":\"include/demo/pure.hh\",\"line\":1,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ pure\n\
+//@ ensures result == a + b\n\
+//@ throws false\n\
+int add(int a, int b);\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/net/tls.cc.contracts.hpp"),
+        format!(
+            "#pragma once\n\
+//@ target demo::net::tls_handshake\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_tls}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"src/net/tls.cc\",\"line\":1,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ ensures result == fd\n\
+//@ throws false\n\
+int tls_handshake(int fd);\n"
+        ),
+    )
+    .unwrap();
+
+    // Registry with 1 unverified-tcb (ffi/openssl) and 1 specification-premise (environment/silent-peer)
+    fs::write(
+        repo.join("contracts/boundaries.toml"),
+        r#"schema_version = 1
+kind = "boundary-registry"
+repository = "demo/ws0"
+
+[scope]
+policy_statement = "Separates unverified-tcb from specification-premise; progress.discharged_by_safety is always false."
+
+[[categories]]
+id = "ffi"
+title = "FFI"
+description = "External FFI"
+
+[[categories]]
+id = "impossibility"
+title = "Specification premises"
+description = "Domain and liveness premises"
+
+[[entries]]
+id = "environment/silent-peer"
+category = "impossibility"
+title = "Silent remote peer"
+boundary_kind = "impossible-unconditional-guarantee"
+boundary_class = "specification-premise"
+target_patterns = ["demo::net::peer_recv*"]
+rationale = "Remote peer response is a protocol premise."
+strongest_achievable_guarantee = "Conditional on peer response."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/net/tls.cc"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "peer_responds"
+category = "peer_network_liveness"
+description = "Remote peer responds or disconnects."
+discharge_path = "Protocol timeout."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "Safety never discharges peer liveness."
+
+[[entries]]
+id = "ffi/openssl"
+category = "ffi"
+title = "OpenSSL library"
+boundary_kind = "external-trusted-component"
+boundary_class = "unverified-tcb"
+target_patterns = ["demo::net::tls_*"]
+rationale = "External OpenSSL binary is unverified."
+strongest_achievable_guarantee = "Conditional on OpenSSL ABI."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/net/tls.cc"
+generated = false
+scope = "whole-file"
+
+[[entries.required_assumptions]]
+id = "openssl_abi"
+category = "external_ffi_abi"
+description = "OpenSSL obeys C ABI."
+discharge_path = "Verify OpenSSL."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "TLS safety never discharges handshake liveness."
+"#,
+    )
+    .unwrap();
+
+    let pid = "c++23-dev".to_string();
+    let mut declared = BTreeMap::new();
+    declared.insert(
+        pid.clone(),
+        contracts_schema::ProfileConfig {
+            std: Some("c++23".to_string()),
+            mode: Some("dev".to_string()),
+            compile_commands: None,
+            target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+            features: Vec::new(),
+            cargo_profile: None,
+            cfgs: Vec::new(),
+            rustflags: Vec::new(),
+        },
+    );
+    let cfg_val = json!({"profile_id": pid, "std": "c++23", "mode": "dev"});
+    let cfg_fp = canonical_json_sha256(&cfg_val).unwrap();
+    let rev = "a".repeat(40);
+
+    // 1. Positive control: pure self-contained target (`demo::add`) gets per-target `Proved`
+    //    (`proved_pure_targets == 1`), TCB target (`demo::net::tls_handshake`) stays `Conditional`
+    //    (`conditional_tcb_targets == 1`), and whole-repo `unconditional_proved` stays `false`
+    //    because `unverified_tcb_boundaries == 1 > 0`.
+    let make_req = |tls_status: ProofStatus, tls_assumps: Vec<String>| {
+        let mut req = CoverageGateRequest::for_repo(repo.clone());
+        req.declared_profiles = declared.clone();
+        req.source_roots = vec!["include".to_string(), "src".to_string()];
+        req.profile_reports = Some(vec![ProfileReportInput {
+            id: pid.clone(),
+            status: "checked".to_string(),
+            std: Some("c++23".to_string()),
+            mode: Some("dev".to_string()),
+            configuration: Some(cfg_val.clone()),
+            configuration_fingerprint: Some(cfg_fp.clone()),
+            source_revision: Some(rev.clone()),
+            source_dirty: false,
+            unobserved_source_files: Vec::new(),
+            functions: vec![
+                ProfileReportTarget {
+                    target_id: tid_pure.to_string(),
+                    qualified_name: "demo::add".to_string(),
+                    source_file: "include/demo/pure.hh".to_string(),
+                    annotation_status: AnnotationStatus::Ready,
+                    proof_status: ProofStatus::Proved,
+                    assumptions: Vec::new(),
+                    progress: Some(ProgressRecord {
+                        outcome: ProofStatus::Unproved,
+                        discharged_by_safety: false,
+                        premises: Vec::new(),
+                    }),
+                },
+                ProfileReportTarget {
+                    target_id: tid_tls.to_string(),
+                    qualified_name: "demo::net::tls_handshake".to_string(),
+                    source_file: "src/net/tls.cc".to_string(),
+                    annotation_status: AnnotationStatus::Ready,
+                    proof_status: tls_status,
+                    assumptions: tls_assumps,
+                    progress: Some(ProgressRecord {
+                        outcome: ProofStatus::Unproved,
+                        discharged_by_safety: false,
+                        premises: vec!["peer_responds".to_string()],
+                    }),
+                },
+            ],
+        }]);
+        req
+    };
+
+    let rep = evaluate_coverage_gate(&make_req(
+        ProofStatus::Conditional,
+        vec!["openssl_abi".to_string()],
+    ))
+    .unwrap();
+    assert_eq!(rep.exit_code, 0, "blockers: {:?}", rep.blockers);
+    assert_eq!(rep.proved_pure_targets, 1);
+    assert_eq!(rep.conditional_tcb_targets, 1);
+    assert_eq!(rep.profiles[0].proved_pure_targets, 1);
+    assert_eq!(rep.profiles[0].conditional_tcb_targets, 1);
+    assert_eq!(rep.boundary_audit.entry_count, 2);
+    assert_eq!(rep.boundary_audit.unverified_tcb_boundaries, 1);
+    assert_eq!(rep.boundary_audit.specification_premises, 1);
+    assert_eq!(rep.overall_verdict, ProofStatus::Conditional);
+    assert!(!rep.unconditional_proved);
+    assert!(rep.whole_project_complete);
+
+    // 2. Negative control: target matching `unverified-tcb` trying to claim `Proved` fails closed!
+    let rep_forged = evaluate_coverage_gate(&make_req(ProofStatus::Proved, Vec::new())).unwrap();
+    assert_eq!(rep_forged.exit_code, 1);
+    assert!(!rep_forged.whole_project_complete);
+    assert!(!rep_forged.unconditional_proved);
+    assert_eq!(rep_forged.proved_pure_targets, 1); // Only demo::add, NEVER the TCB target
+    assert!(rep_forged
+        .blockers
+        .iter()
+        .any(|b| b.code == "unverified-tcb-proved-promotion"));
+
+    // 3. Negative control: claiming `claimed_verdict = Proved` while `unverified_tcb_boundaries > 0` fails closed!
+    let mut req_claim = make_req(ProofStatus::Conditional, vec!["openssl_abi".to_string()]);
+    req_claim.claimed_verdict = Some(ProofStatus::Proved);
+    let rep_claim = evaluate_coverage_gate(&req_claim).unwrap();
+    assert_eq!(rep_claim.exit_code, 1);
+    assert!(!rep_claim.unconditional_proved);
+    assert!(rep_claim
+        .blockers
+        .iter()
+        .any(|b| b.code == "unconditional-proved-forbidden"));
+
+    // 4. Positive control: repo with ONLY `specification-premise` entries (0 `unverified-tcb`)
+    //    and pure self-contained targets honestly achieves `overall_verdict = Proved` & `unconditional_proved = true`.
+    let pure_repo = tmp.path().join("ws0_pure_only");
+    fs::create_dir_all(pure_repo.join("include/demo")).unwrap();
+    fs::create_dir_all(pure_repo.join("contracts")).unwrap();
+    fs::copy(
+        repo.join("include/demo/pure.hh"),
+        pure_repo.join("include/demo/pure.hh"),
+    )
+    .unwrap();
+    fs::copy(
+        repo.join("include/demo/pure.hh.contracts.hpp"),
+        pure_repo.join("include/demo/pure.hh.contracts.hpp"),
+    )
+    .unwrap();
+    fs::write(
+        pure_repo.join("contracts/boundaries.toml"),
+        r#"schema_version = 1
+kind = "boundary-registry"
+repository = "demo/ws0-pure"
+
+[scope]
+policy_statement = "Only unused specification premises; 0 unverified-tcb entries."
+
+[[categories]]
+id = "impossibility"
+title = "Specification premises"
+description = "Domain and liveness premises"
+
+[[entries]]
+id = "environment/silent-peer"
+category = "impossibility"
+title = "Silent remote peer"
+boundary_kind = "impossible-unconditional-guarantee"
+boundary_class = "specification-premise"
+target_patterns = ["demo::net::peer_recv*"]
+rationale = "Remote peer response is a protocol premise."
+strongest_achievable_guarantee = "Conditional on peer response."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "include/demo/pure.hh"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "peer_responds"
+category = "peer_network_liveness"
+description = "Remote peer responds or disconnects."
+discharge_path = "Protocol timeout."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "Safety never discharges peer liveness."
+"#,
+    )
+    .unwrap();
+
+    let mut req_pure = CoverageGateRequest::for_repo(pure_repo);
+    req_pure.declared_profiles = declared;
+    req_pure.source_roots = vec!["include".to_string()];
+    req_pure.profile_reports = Some(vec![ProfileReportInput {
+        id: pid,
+        status: "checked".to_string(),
+        std: Some("c++23".to_string()),
+        mode: Some("dev".to_string()),
+        configuration: Some(cfg_val),
+        configuration_fingerprint: Some(cfg_fp),
+        source_revision: Some(rev),
+        source_dirty: false,
+        unobserved_source_files: Vec::new(),
+        functions: vec![ProfileReportTarget {
+            target_id: tid_pure.to_string(),
+            qualified_name: "demo::add".to_string(),
+            source_file: "include/demo/pure.hh".to_string(),
+            annotation_status: AnnotationStatus::Ready,
+            proof_status: ProofStatus::Proved,
+            assumptions: Vec::new(),
+            progress: Some(ProgressRecord {
+                outcome: ProofStatus::Unproved,
+                discharged_by_safety: false,
+                premises: Vec::new(),
+            }),
+        }],
+    }]);
+    let rep_pure = evaluate_coverage_gate(&req_pure).unwrap();
+    assert_eq!(rep_pure.exit_code, 0, "blockers: {:?}", rep_pure.blockers);
+    assert_eq!(rep_pure.boundary_audit.unverified_tcb_boundaries, 0);
+    assert_eq!(rep_pure.boundary_audit.specification_premises, 1);
+    assert_eq!(rep_pure.proved_pure_targets, 1);
+    assert_eq!(rep_pure.conditional_tcb_targets, 0);
+    assert_eq!(rep_pure.overall_verdict, ProofStatus::Proved);
+    assert!(rep_pure.unconditional_proved);
+
+    // 5. Negative control: when a profile-wide `unverified-tcb` compiler boundary matches
+    //    `demo::add`, it MUST stay `Conditional` and fails closed if it claims `Proved`!
+    let compiler_tcb_repo = tmp.path().join("ws0_compiler_tcb");
+    fs::create_dir_all(compiler_tcb_repo.join("include/demo")).unwrap();
+    fs::create_dir_all(compiler_tcb_repo.join("contracts")).unwrap();
+    fs::copy(
+        repo.join("include/demo/pure.hh"),
+        compiler_tcb_repo.join("include/demo/pure.hh"),
+    )
+    .unwrap();
+    fs::copy(
+        repo.join("include/demo/pure.hh.contracts.hpp"),
+        compiler_tcb_repo.join("include/demo/pure.hh.contracts.hpp"),
+    )
+    .unwrap();
+    fs::write(
+        compiler_tcb_repo.join("contracts/boundaries.toml"),
+        r#"schema_version = 1
+kind = "boundary-registry"
+repository = "demo/ws0-compiler"
+
+[scope]
+policy_statement = "Profile-wide unverified compiler boundary matches all demo targets."
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Compiler"
+description = "Unverified optimizing compiler"
+
+[[entries]]
+id = "compiler/unverified-o2"
+category = "compiler_and_toolchain"
+title = "Unverified optimizing compiler"
+boundary_kind = "unverified-toolchain"
+boundary_class = "unverified-tcb"
+target_patterns = ["demo::*"]
+rationale = "Unverified optimizing compiler applies to every target in this profile."
+strongest_achievable_guarantee = "Conditional on compiler translation."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "include/demo/pure.hh"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "compiler_translation_ok"
+category = "compiler_translation"
+description = "Compiler preserves source semantics."
+discharge_path = "Checked M2 preservation."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = false
+note = "Safety never discharges progress."
+"#,
+    )
+    .unwrap();
+    let mut req_compiler = req_pure;
+    req_compiler.repo_root = compiler_tcb_repo;
+    let rep_compiler_forged = evaluate_coverage_gate(&req_compiler).unwrap();
+    assert_eq!(rep_compiler_forged.exit_code, 1);
+    assert_eq!(rep_compiler_forged.proved_pure_targets, 0);
+    assert!(!rep_compiler_forged.unconditional_proved);
+    assert!(rep_compiler_forged
+        .blockers
+        .iter()
+        .any(|b| b.code == "unverified-tcb-proved-promotion"));
+}

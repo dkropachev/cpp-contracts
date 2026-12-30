@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::PolicyViolation;
-use crate::model::{BoundaryEntry, BoundaryRegistry, RequiredAssumption, SourceDescriptor};
+use crate::model::{
+    BoundaryClass, BoundaryEntry, BoundaryRegistry, RequiredAssumption, SourceDescriptor,
+};
 
 /// Structured output of diffing a `base` registry against a `head` registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,7 @@ impl DiffReport {
 /// regression:
 /// - Dropped category or boundary entry ID
 /// - Changed `boundary_kind`
+/// - Downgraded `boundary_class` (`unverified-tcb` -> `specification-premise`)
 /// - Hollowed `sources` (dropped source path, or `whole-file` narrowed to `symbol-scoped`)
 /// - Hollowed `target_patterns` (dropped pattern)
 /// - Hollowed `required_assumptions` (dropped assumption ID or changed category)
@@ -101,6 +104,20 @@ pub fn diff_registries(base: &BoundaryRegistry, head: &BoundaryRegistry) -> Diff
                         "boundary_kind changed from `{}` to `{}`",
                         base_entry.boundary_kind, head_entry.boundary_kind
                     ),
+                )
+                .with_boundary(*id),
+            );
+        }
+
+        let base_class = base_entry.effective_boundary_class();
+        let head_class = head_entry.effective_boundary_class();
+        if base_class == BoundaryClass::UnverifiedTcb
+            && head_class == BoundaryClass::SpecificationPremise
+        {
+            regressions.push(
+                PolicyViolation::new(
+                    "downgraded_boundary_class",
+                    format!("boundary_class downgraded from `{base_class}` to `{head_class}`"),
                 )
                 .with_boundary(*id),
             );
