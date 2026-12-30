@@ -66,6 +66,14 @@ pub struct TargetDependencyClosure {
     pub closure_complete: bool,
 }
 
+fn shared_headers<T: Clone>(items: &[T]) -> Arc<[T]> {
+    if items.is_empty() {
+        Arc::default()
+    } else {
+        Arc::from(items)
+    }
+}
+
 /// Per-profile forward/reverse dependency graph and target closures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -657,8 +665,8 @@ impl<'a> ProfileDependencyBuilder<'a> {
             }
 
             // All active targets in this source share the same validated header lists.
-            let selected = Arc::from(unit.transitive_selected_includes.as_slice());
-            let headers = Arc::from(unit.transitive_all_headers.as_slice());
+            let selected = shared_headers(&unit.transitive_selected_includes);
+            let headers = shared_headers(&unit.transitive_all_headers);
 
             // Build intra-header indices over THIS profile's active targets ONLY.
             let mut by_class_method: BTreeMap<(String, String), Vec<&TargetBlock>> =
@@ -1310,6 +1318,10 @@ mod tests {
         let g0 = builder.build_profile("p0", &empty).unwrap();
         let base = &g0.targets[base_tid];
         let derived = &g0.targets[derived_tid];
+        assert!(g0.targets[plain_tid].transitive_all_headers.is_empty());
+        assert!(g0.targets[plain_tid]
+            .transitive_selected_includes
+            .is_empty());
         assert_eq!(base.transitive_all_headers.len(), 1);
         assert_eq!(base.transitive_selected_includes.len(), 1);
         assert!(Arc::ptr_eq(
