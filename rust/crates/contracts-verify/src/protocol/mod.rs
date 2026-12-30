@@ -416,7 +416,9 @@ fn compose(
         // ranges directly and check for shared names only where they can overlap.
         if assumptions.is_empty() {
             assumptions.clone_from(&f.assumptions);
-        } else if assumptions.last() < f.assumptions.first() {
+        } else if assumptions.last() < f.assumptions.first()
+            || f.assumptions.last() < assumptions.first()
+        {
             assumptions.extend(f.assumptions.iter().cloned());
         } else {
             for assumption in &f.assumptions {
@@ -618,6 +620,25 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_merges_provider_assumptions_in_reverse_name_order() {
+        let provider = |names: &[&str]| {
+            let mut finding = Finding::checked();
+            finding.assumptions = names.iter().map(|name| name.to_string()).collect();
+            finding
+        };
+        let checked = BTreeMap::from([
+            ("first".to_owned(), provider(&["z"])),
+            ("second".to_owned(), provider(&["a", "b", "y"])),
+        ]);
+        let requires = checked.keys().cloned().collect();
+        let result = compose(&checked, &requires, || Ok(Finding::checked())).unwrap();
+        assert_eq!(
+            result.assumptions,
+            provider(&["a", "b", "y", "z"]).assumptions
+        );
+    }
 
     #[test]
     fn only_response_and_dispatch_deadlines_need_the_cost_index() {
