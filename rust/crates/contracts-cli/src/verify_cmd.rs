@@ -688,7 +688,7 @@ fn verify_rust_manifest(
     // C-1 (#502): Build the `(profile_label, cargo_profile, features, no_default_features)` matrix
     // and track any `#339` excluded/omitted unstable features from `contracts.toml`.
     let mut excluded_unstable_features: Vec<String> = Vec::new();
-    let run_cells: Vec<(String, String, Vec<String>, bool)> = if args.feature_plan {
+    let (profiles, requests) = if args.feature_plan {
         let mut profiles: Vec<(String, String)> = Vec::new();
         if let Some(cfg_path) = cli.config.clone().or_else(|| discover_config(root).ok()) {
             if let Ok(cfg) = load_config(&cfg_path) {
@@ -714,31 +714,25 @@ fn verify_rust_manifest(
         // With Cargo unification probes disabled, only fingerprints and labels
         // depend on the profile. Share just the projected requests for this run.
         let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
-        let mut cells = Vec::new();
-        for (prof_label, cargo_prof) in profiles {
-            for (feats, no_def) in &planned {
-                cells.push((
-                    prof_label.clone(),
-                    cargo_prof.clone(),
-                    feats.clone(),
-                    *no_def,
-                ));
-            }
-        }
-        cells
+        (profiles, planned)
     } else {
         let cargo_profile = match args.profile.as_str() {
             "default" | "rust-dev" | "dev" => "dev",
             "rust-release" | "release" => "release",
             other => other,
         };
-        vec![(
-            args.profile.clone(),
-            cargo_profile.to_string(),
-            args.features.clone(),
-            args.no_default_features,
-        )]
+        (
+            vec![(args.profile.clone(), cargo_profile.to_string())],
+            vec![(args.features.clone(), args.no_default_features)],
+        )
     };
+    let cell_count = profiles
+        .len()
+        .checked_mul(requests.len())
+        .ok_or("Rust feature plan cell count overflow")?;
+    let run_cells = profiles
+        .iter()
+        .flat_map(|profile| requests.iter().map(move |request| (profile, request)));
 
     let work_dir =
         tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
@@ -767,8 +761,8 @@ fn verify_rust_manifest(
     let mut verified_dep_crates = BTreeSet::new();
     let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for (cell_idx, (prof_label, cargo_profile, cell_features, cell_no_default)) in
-        run_cells.iter().enumerate()
+    for (cell_idx, ((prof_label, cargo_profile), (cell_features, cell_no_default))) in
+        run_cells.enumerate()
     {
         let profile_target_dir = shared_target_root.join(cargo_profile);
         fs::create_dir_all(&shared_target_root).map_err(|e| {
@@ -806,7 +800,7 @@ fn verify_rust_manifest(
             if !req_feats.is_empty() {
                 let all_satisfied = req_feats.iter().all(|rf| pkg_features.contains(rf));
                 if !all_satisfied {
-                    if args.feature_plan && cell_idx + 1 < run_cells.len() {
+                    if args.feature_plan && cell_idx + 1 < cell_count {
                         continue;
                     }
                     for rf in req_feats {
@@ -994,7 +988,7 @@ fn verify_rust_manifest(
     let suite_label = if args.feature_plan {
         format!(
             "rust-source:feature-plan:{}cells:excluded_unstable={}",
-            run_cells.len(),
+            cell_count,
             excluded_unstable_features.len()
         )
     } else if !args.features.is_empty() || args.no_default_features {

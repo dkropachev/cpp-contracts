@@ -554,8 +554,7 @@ mod tests {
         }
     }
 
-    fn mixed_report() -> RustExtractionReport {
-        let nonce = "a1b2c3d4e5f60708";
+    fn mixed_report(nonce: &str) -> RustExtractionReport {
         let raw = RawDriverExtraction {
             schema_version: 1,
             kind: "rust-mir-extraction".to_string(),
@@ -629,7 +628,7 @@ mod tests {
 
     #[test]
     fn verifies_valid_refutes_broken_and_leaves_unannotated_unproved() {
-        let report = mixed_report();
+        let report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
 
         // Single valid target passes with real non-fixture AnTT receipt.
@@ -672,7 +671,7 @@ mod tests {
 
     #[test]
     fn collection_returns_the_first_selected_error() {
-        let mut report = mixed_report();
+        let mut report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
         let tmp = tempfile::tempdir().unwrap();
         let cache = RustMirProofCache::open(
@@ -690,7 +689,7 @@ mod tests {
 
     #[test]
     fn aggregate_verdicts_match_sealed_reports_and_only_cache_annotated_targets() {
-        let report = mixed_report();
+        let report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
         let tmp = tempfile::tempdir().unwrap();
         let cache = RustMirProofCache::open(
@@ -710,11 +709,15 @@ mod tests {
         assert_eq!(cache.stats(0).cache_misses, 1);
         assert_eq!(std::fs::read_dir(cache.store_dir()).unwrap().count(), 0);
 
-        let sealed = verify_rust_extraction_report(&report, &engine, "dev", None).unwrap();
-        for expected_hits in [0, 3] {
+        // Only the unsupported annotated definition can hit across nonces.
+        // Shared units include the fresh driver receipt in their translation.
+        let fresh = mixed_report("1234567890abcdef");
+        assert_ne!(report.receipt_sha256, fresh.receipt_sha256);
+        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 1)] {
+            let sealed = verify_rust_extraction_report(extraction, &engine, "dev", None).unwrap();
             cache.reset_stats();
             let verdicts =
-                verify_rust_extraction_verdicts(&report, &engine, None, Some(&cache)).unwrap();
+                verify_rust_extraction_verdicts(extraction, &engine, None, Some(&cache)).unwrap();
             assert_eq!(verdicts, sealed.verdicts);
             let stats = cache.stats(0);
             assert_eq!(stats.total_targets, 4);
