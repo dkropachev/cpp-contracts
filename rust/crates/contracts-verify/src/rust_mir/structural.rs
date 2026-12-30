@@ -910,9 +910,17 @@ fn audit_mir_safety_summary(
             ));
         }
     }
+    let verified_sysroot: BTreeSet<&str> = summary
+        .get("verified_sysroot_callees")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     let mut saw_mem_forget = false;
     if let Some(callees) = summary.get("callees").and_then(Value::as_array) {
         for c in callees.iter().filter_map(Value::as_str) {
+            if verified_sysroot.contains(c) {
+                continue;
+            }
             if c.ends_with("::mem::forget") {
                 saw_mem_forget = true;
             } else if is_forbidden_even_under_unwind(c) {

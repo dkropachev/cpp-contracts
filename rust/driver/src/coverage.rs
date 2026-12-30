@@ -214,7 +214,10 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
     {
         // Reuse the normal extractor's projection and signature for type checking.
         let trait_contracts = crate::safety_analysis::TraitContractTable::collect(tcx);
-        let Json::Obj(mut receipt) = extract_function(tcx, local, &trait_contracts).unwrap() else {
+        let mut sysroot_cache = std::collections::HashMap::new();
+        let Json::Obj(mut receipt) =
+            extract_function(tcx, local, &trait_contracts, &mut sysroot_cache).unwrap()
+        else {
             unreachable!()
         };
         if cleanup::observes(&name(tcx, def)) {

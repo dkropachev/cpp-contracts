@@ -7,6 +7,7 @@
 //!   callback dispatch, trait/generic specialization, and external-call discharge.
 
 pub mod async_mir;
+pub mod closure;
 pub mod concurrency;
 pub mod ownership;
 pub mod scalar;
