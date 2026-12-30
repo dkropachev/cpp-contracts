@@ -164,6 +164,15 @@
       "sha256": "55bdb110ad87c84407565b050b676365b5838ae24eed0b46d98a459c3411f80e"
     },
     {
+      "byte_len": 7302,
+      "domain": "verification",
+      "id": "verification/LifetimeTokens",
+      "is_template": false,
+      "module_name": "LifetimeTokens",
+      "relative_path": "verification/LifetimeTokens.antt",
+      "sha256": "0186f12f3ebef007b2da104eae18925ee310e8086ca161e6d558f59d64232896"
+    },
+    {
       "byte_len": 3314,
       "domain": "verification",
       "id": "verification/Loans",

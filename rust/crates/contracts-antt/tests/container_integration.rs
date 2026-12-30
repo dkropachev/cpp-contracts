@@ -195,8 +195,8 @@ increasing e0 = bottom
         .expect("Interference + Memory must pass");
     assert_eq!(r_interf.verdict, DualKernelVerdict::Passed);
 
-    // Confirm we covered all 25 packaged libraries!
-    assert_eq!(all_packaged_libraries().len(), 25);
+    // Confirm we covered all 26 packaged libraries!
+    assert_eq!(all_packaged_libraries().len(), 26);
 }
 
 #[test]

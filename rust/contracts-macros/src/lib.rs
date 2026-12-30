@@ -349,12 +349,18 @@ impl<'a> ExprParser<'a> {
             expr = format!("{expr}[{index}]");
             self.pos += 1;
         }
-        // Named scalar fields and explicit wrapping methods.
+        // Named scalar fields, tuple-struct indices (`.0`), and explicit wrapping methods.
         while let Some(Tok { kind: TokKind::Dot, span: dot_span }) = self.peek() {
             let dot_sp = *dot_span;
             self.pos += 1;
+            if let Some(Tok { kind: TokKind::IntLit(index), .. }) = self.peek() {
+                let idx = index.clone();
+                self.pos += 1;
+                expr = format!("{expr}.{idx}");
+                continue;
+            }
             let Some(Tok { kind: TokKind::Ident(method), span: m_span }) = self.peek() else {
-                return Err(Error::new(dot_sp, "expected method name after `.` in contract expression"));
+                return Err(Error::new(dot_sp, "expected field or method name after `.` in contract expression"));
             };
             let method_name = method.clone();
             let method_sp = *m_span;
@@ -363,19 +369,22 @@ impl<'a> ExprParser<'a> {
                 expr = format!("{expr}.{method_name}");
                 continue;
             }
-            if method_name == "cast_unsigned" {
+            if matches!(
+                method_name.as_str(),
+                "cast_unsigned" | "len" | "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err"
+            ) {
                 if !matches!(self.toks.get(self.pos + 1), Some(Tok { kind: TokKind::LParen(args), .. }) if args.is_empty()) {
-                    return Err(Error::new(method_sp, "cast_unsigned takes no arguments"));
+                    return Err(Error::new(method_sp, format!("{method_name} takes no arguments")));
                 }
                 self.pos += 2;
-                expr = format!("{expr}.cast_unsigned()");
+                expr = format!("{expr}.{method_name}()");
                 continue;
             }
             if !matches!(method_name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
                 return Err(Error::new(
                     method_sp,
                     format!(
-                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, wrapping_add, wrapping_sub, wrapping_mul)"
+                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, wrapping_add, wrapping_sub, wrapping_mul)"
                     ),
                 ));
             }
@@ -466,25 +475,416 @@ impl<'a> ExprParser<'a> {
     }
 }
 
+struct ParsedUnsafeBoundary {
+    id: String,
+    safety: String,
+}
+
+struct ParsedExcludedDerive {
+    trait_name: String,
+    reason: String,
+    fix: String,
+}
+
+struct ParsedProgressClause {
+    assumes: Vec<String>,
+    eventually: String,
+}
+
 struct ParsedClauses {
     requires: Vec<String>,
     ensures: Vec<String>,
     modifies: Vec<String>,
     ordering: Option<String>,
+    exits: Option<String>,
+    decreases: Option<String>,
+    progress: Option<ParsedProgressClause>,
+    unsafe_boundary: Option<ParsedUnsafeBoundary>,
+    excluded_derives: Vec<ParsedExcludedDerive>,
 }
 
-fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
+const VALID_PROGRESS_PREMISES: &[&str] = &[
+    "runnable_eventually_polled",
+    "wake_eventually_delivered",
+    "timer_eventually_fires",
+    "peer_eventually_responds_or_closes",
+    "peer_eventually_signals_or_drops",
+    "external_call_eventually_completes",
+];
+
+fn parse_progress_clause(group: &Group) -> Result<ParsedProgressClause, Error> {
+    let trees = flatten_none_groups(&group.stream());
+    let mut assumes: Vec<String> = Vec::new();
+    let mut eventually: Option<String> = None;
+    let mut i = 0;
+    while i < trees.len() {
+        let (key, key_span) = match &trees[i] {
+            TokenTree::Ident(id) => (id.to_string(), id.span()),
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected `assumes(...)` or `eventually(...)` inside `progress(...)`",
+                ));
+            }
+        };
+        i += 1;
+        let sub_g = match trees.get(i) {
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => g,
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    format!("expected `(...)` after `{key}` in `progress(...)`"),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    key_span,
+                    format!("expected `(...)` after `{key}` in `progress(...)`"),
+                ));
+            }
+        };
+        i += 1;
+        match key.as_str() {
+            "assumes" => {
+                let toks = tokenize(sub_g.stream())?;
+                for tok in toks {
+                    match tok.kind {
+                        TokKind::Comma => {}
+                        TokKind::Ident(name) => {
+                            if !VALID_PROGRESS_PREMISES.contains(&name.as_str()) {
+                                return Err(Error::new(
+                                    tok.span,
+                                    format!(
+                                        "unknown progress premise `{name}` (expected one of: {})",
+                                        VALID_PROGRESS_PREMISES.join(", ")
+                                    ),
+                                ));
+                            }
+                            if !assumes.contains(&name) {
+                                assumes.push(name);
+                            }
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                tok.span,
+                                "expected premise identifier inside `assumes(...)`",
+                            ));
+                        }
+                    }
+                }
+            }
+            "eventually" => {
+                let toks = tokenize(sub_g.stream())?;
+                let [Tok { kind: TokKind::Ident(state), .. }] = toks.as_slice() else {
+                    return Err(Error::new(
+                        sub_g.span(),
+                        "`eventually(...)` requires one target state identifier (e.g. `Completed`, `Returned`, `RespondedOrClosed`)",
+                    ));
+                };
+                if eventually.replace(state.clone()).is_some() {
+                    return Err(Error::new(key_span, "duplicate `eventually(...)` in `progress(...)`"));
+                }
+            }
+            other => {
+                return Err(Error::new(
+                    key_span,
+                    format!("unknown sub-clause `{other}` in `progress(...)` (expected `assumes` or `eventually`)"),
+                ));
+            }
+        }
+        if i < trees.len() {
+            match &trees[i] {
+                TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
+                other => {
+                    return Err(Error::new(
+                        other.span(),
+                        "expected `,` between sub-clauses in `progress(...)`",
+                    ));
+                }
+            }
+        }
+    }
+    let eventually = eventually.ok_or_else(|| {
+        Error::new(
+            group.span(),
+            "`progress(...)` requires `eventually(<TargetState>)`",
+        )
+    })?;
+    Ok(ParsedProgressClause {
+        assumes,
+        eventually,
+    })
+}
+
+fn unquote_string_literal(raw: &str, span: Span) -> Result<String, Error> {
+    if !raw.starts_with('"') || !raw.ends_with('"') || raw.len() < 2 {
+        return Err(Error::new(span, "expected a double-quoted string literal"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(Error::new(
+                        span,
+                        format!("unsupported escape `\\{other}` in contract string literal"),
+                    ));
+                }
+                None => return Err(Error::new(span, "unterminated escape in string literal")),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_unsafe_boundary_clause(group: &Group) -> Result<ParsedUnsafeBoundary, Error> {
+    let trees = flatten_none_groups(&group.stream());
+    let mut id: Option<String> = None;
+    let mut safety: Option<String> = None;
+    let mut i = 0;
+    while i < trees.len() {
+        let (key, key_span) = match &trees[i] {
+            TokenTree::Ident(ident) => (ident.to_string(), ident.span()),
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected `id = \"...\"` or `safety = \"...\"` inside `unsafe_boundary(...)`",
+                ));
+            }
+        };
+        i += 1;
+        match trees.get(i) {
+            Some(TokenTree::Punct(p)) if p.as_char() == '=' => i += 1,
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    format!("expected `=` after `{key}` in `unsafe_boundary(...)`"),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    key_span,
+                    format!("expected `= \"...\"` after `{key}` in `unsafe_boundary(...)`"),
+                ));
+            }
+        }
+        let val = match trees.get(i) {
+            Some(TokenTree::Literal(lit)) => {
+                let s = unquote_string_literal(&lit.to_string(), lit.span())?;
+                if s.trim().is_empty() {
+                    return Err(Error::new(
+                        lit.span(),
+                        format!("`{key}` in `unsafe_boundary(...)` must be non-empty"),
+                    ));
+                }
+                i += 1;
+                s
+            }
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    format!("expected string literal for `{key}` in `unsafe_boundary(...)`"),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    key_span,
+                    format!("expected string literal for `{key}` in `unsafe_boundary(...)`"),
+                ));
+            }
+        };
+        match key.as_str() {
+            "id" => {
+                if id.replace(val).is_some() {
+                    return Err(Error::new(key_span, "duplicate `id` in `unsafe_boundary(...)`"));
+                }
+            }
+            "safety" => {
+                if safety.replace(val).is_some() {
+                    return Err(Error::new(
+                        key_span,
+                        "duplicate `safety` in `unsafe_boundary(...)`",
+                    ));
+                }
+            }
+            other => {
+                return Err(Error::new(
+                    key_span,
+                    format!("unknown field `{other}` in `unsafe_boundary(...)` (expected `id` or `safety`)"),
+                ));
+            }
+        }
+        if i < trees.len() {
+            match &trees[i] {
+                TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
+                other => {
+                    return Err(Error::new(
+                        other.span(),
+                        "expected `,` between fields in `unsafe_boundary(...)`",
+                    ));
+                }
+            }
+        }
+    }
+    let id = id.ok_or_else(|| {
+        Error::new(
+            group.span(),
+            "`unsafe_boundary(...)` requires `id = \"<boundary-id>\"` matching `boundaries.toml`",
+        )
+    })?;
+    let safety = safety.ok_or_else(|| {
+        Error::new(
+            group.span(),
+            "`unsafe_boundary(...)` requires `safety = \"<justification>\"`",
+        )
+    })?;
+    Ok(ParsedUnsafeBoundary { id, safety })
+}
+
+fn parse_exclude_derive_clause(group: &Group) -> Result<Vec<ParsedExcludedDerive>, Error> {
+    let trees = flatten_none_groups(&group.stream());
+    let mut trait_names: Vec<String> = Vec::new();
+    let mut reason: Option<String> = None;
+    let mut fix: Option<String> = None;
+    let mut i = 0;
+    while i < trees.len() {
+        let (key, key_span) = match &trees[i] {
+            TokenTree::Ident(ident) => (ident.to_string(), ident.span()),
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected trait name, `reason = \"...\"`, or `fix = \"...\"` in `exclude(...)`",
+                ));
+            }
+        };
+        if matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
+            i += 2;
+            let val = match trees.get(i) {
+                Some(TokenTree::Literal(lit)) => {
+                    let s = unquote_string_literal(&lit.to_string(), lit.span())?;
+                    if s.trim().is_empty() {
+                        return Err(Error::new(
+                            lit.span(),
+                            format!("`{key}` in `exclude(...)` must be a non-empty string"),
+                        ));
+                    }
+                    i += 1;
+                    s
+                }
+                Some(other) => {
+                    return Err(Error::new(
+                        other.span(),
+                        format!("expected string literal after `{key} =` in `exclude(...)`"),
+                    ));
+                }
+                None => {
+                    return Err(Error::new(
+                        key_span,
+                        format!("expected string literal after `{key} =` in `exclude(...)`"),
+                    ));
+                }
+            };
+            match key.as_str() {
+                "reason" => {
+                    if reason.replace(val).is_some() {
+                        return Err(Error::new(key_span, "duplicate `reason` in `exclude(...)`"));
+                    }
+                }
+                "fix" => {
+                    if fix.replace(val).is_some() {
+                        return Err(Error::new(key_span, "duplicate `fix` in `exclude(...)`"));
+                    }
+                }
+                other => {
+                    return Err(Error::new(
+                        key_span,
+                        format!("unknown field `{other}` in `exclude(...)` (expected `reason` or `fix`)"),
+                    ));
+                }
+            }
+        } else {
+            // Trait path like `Yokeable` or `yoke::Yokeable`
+            let mut path = key;
+            i += 1;
+            while matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                && matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+            {
+                i += 2;
+                let Some(TokenTree::Ident(seg)) = trees.get(i) else {
+                    return Err(Error::new(key_span, "expected path segment after `::` in `exclude(...)`"));
+                };
+                path.push_str("::");
+                path.push_str(&seg.to_string());
+                i += 1;
+            }
+            trait_names.push(path);
+        }
+        if i < trees.len() {
+            match &trees[i] {
+                TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
+                other => {
+                    return Err(Error::new(
+                        other.span(),
+                        "expected `,` between entries in `exclude(...)`",
+                    ));
+                }
+            }
+        }
+    }
+    if trait_names.is_empty() {
+        return Err(Error::new(
+            group.span(),
+            "`exclude(...)` must name at least one derived trait to exclude",
+        ));
+    }
+    let reason = reason.ok_or_else(|| {
+        Error::new(
+            group.span(),
+            "`exclude(...)` is temporary and requires `reason = \"<why this derive cannot yet be verified>\"`",
+        )
+    })?;
+    let fix = fix.ok_or_else(|| {
+        Error::new(
+            group.span(),
+            "`exclude(...)` is temporary and requires `fix = \"<issue or remediation promise>\"`",
+        )
+    })?;
+    Ok(trait_names
+        .into_iter()
+        .map(|trait_name| ParsedExcludedDerive {
+            trait_name,
+            reason: reason.clone(),
+            fix: fix.clone(),
+        })
+        .collect())
+}
+
+fn parse_clauses_inner(attr: TokenStream, allow_exclude: bool) -> Result<ParsedClauses, Error> {
     let trees: Vec<TokenTree> = attr.into_iter().collect();
     if trees.is_empty() {
         return Err(Error::new(
             Span::call_site(),
-            "empty #[contract(...)] attribute: expected at least one `requires(...)` or `ensures(...)` clause",
+            "empty #[contract(...)] attribute: expected at least one `requires(...)`, `ensures(...)`, or `exits(...)` clause",
         ));
     }
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
     let mut modifies = Vec::new();
     let mut ordering = None;
+    let mut exits = None;
+    let mut decreases = None;
+    let mut progress = None;
+    let mut unsafe_boundary = None;
+    let mut excluded_derives = Vec::new();
     let mut seen_requires = false;
     let mut seen_ensures = false;
     let mut i = 0;
@@ -565,10 +965,51 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
                 let mut parser = ExprParser::new(&toks, "ensures", group.span());
                 ensures.push(parser.parse_full()?);
             }
+            "exits" => {
+                let tokens = tokenize(group.stream())?;
+                let [Tok { kind: TokKind::Ident(mode), .. }] = tokens.as_slice() else {
+                    return Err(Error::new(group.span(), "exits requires one exit mode (`unwind`)"));
+                };
+                if mode != "unwind" {
+                    return Err(Error::new(group.span(), "unknown exits mode (expected `unwind`)"));
+                }
+                if exits.replace(mode.clone()).is_some() {
+                    return Err(Error::new(group.span(), "duplicate exits clause"));
+                }
+            }
+            "decreases" => {
+                let toks = tokenize(group.stream())?;
+                let mut parser = ExprParser::new(&toks, "requires", group.span());
+                let rank_expr = parser.parse_full()?;
+                if decreases.replace(rank_expr).is_some() {
+                    return Err(Error::new(clause_span, "duplicate `decreases(...)` clause"));
+                }
+            }
+            "progress" => {
+                let parsed = parse_progress_clause(group)?;
+                if progress.replace(parsed).is_some() {
+                    return Err(Error::new(clause_span, "duplicate `progress(...)` clause"));
+                }
+            }
+            "unsafe_boundary" => {
+                let parsed = parse_unsafe_boundary_clause(group)?;
+                if unsafe_boundary.replace(parsed).is_some() {
+                    return Err(Error::new(clause_span, "duplicate `unsafe_boundary(...)` clause"));
+                }
+            }
+            "exclude" if allow_exclude => {
+                excluded_derives.extend(parse_exclude_derive_clause(group)?);
+            }
+            "exclude" => {
+                return Err(Error::new(
+                    clause_span,
+                    "`exclude(...)` is only allowed on `#[contract_derives(...)]`",
+                ));
+            }
             other => {
                 return Err(Error::new(
                     clause_span,
-                    format!("unknown contract clause `{other}` (expected `requires`, `modifies`, `ordering` or `ensures`)"),
+                    format!("unknown contract clause `{other}` (expected `requires`, `modifies`, `ordering`, `exits`, `unsafe_boundary`, or `ensures`)"),
                 ));
             }
         }
@@ -588,14 +1029,28 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         }
     }
 
-    if !seen_requires && !seen_ensures {
+    if !seen_requires && !seen_ensures && exits.is_none() {
         return Err(Error::new(
             Span::call_site(),
-            "#[contract(...)] requires at least one `requires(...)` or `ensures(...)` clause",
+            "#[contract(...)] requires at least one `requires(...)`, `ensures(...)`, or `exits(...)` clause",
         ));
     }
 
-    Ok(ParsedClauses { requires, ensures, modifies, ordering })
+    Ok(ParsedClauses {
+        requires,
+        ensures,
+        modifies,
+        ordering,
+        exits,
+        decreases,
+        progress,
+        unsafe_boundary,
+        excluded_derives,
+    })
+}
+
+fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
+    parse_clauses_inner(attr, false)
 }
 
 fn is_contract_attr(group: &Group) -> bool {
@@ -616,8 +1071,22 @@ fn is_contract_attr(group: &Group) -> bool {
     matches!(last_ident.as_deref(), Some("contract"))
 }
 
+fn flatten_none_groups(stream: &TokenStream) -> Vec<TokenTree> {
+    let mut out = Vec::new();
+    for tt in stream.clone() {
+        if let TokenTree::Group(g) = &tt {
+            if g.delimiter() == Delimiter::None {
+                out.extend(flatten_none_groups(&g.stream()));
+                continue;
+            }
+        }
+        out.push(tt);
+    }
+    out
+}
+
 fn validate_target_item(item: &TokenStream) -> Result<(), Error> {
-    let trees: Vec<TokenTree> = item.clone().into_iter().collect();
+    let trees: Vec<TokenTree> = flatten_none_groups(item);
     if trees.is_empty() {
         return Err(Error::new(
             Span::call_site(),
@@ -691,16 +1160,17 @@ fn validate_target_item(item: &TokenStream) -> Result<(), Error> {
         }
     }
 
-    // Require a function body `{ ... }` rather than a bodyless trait/extern declaration `;`.
+    // Accept either a function body `{ ... }` or a bodyless trait method declaration `;`.
     match trees.last() {
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => Ok(()),
+        Some(TokenTree::Punct(p)) if p.as_char() == ';' => Ok(()),
         Some(other) => Err(Error::new(
             other.span(),
-            "#[contract] requires a function definition with a body `{ ... }`",
+            "#[contract] requires a function definition `{ ... }` or trait method declaration `;`",
         )),
         None => Err(Error::new(
             Span::call_site(),
-            "#[contract] requires a function definition with a body `{ ... }`",
+            "#[contract] requires a function definition `{ ... }` or trait method declaration `;`",
         )),
     }
 }
@@ -747,7 +1217,7 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn encode_metadata(clauses: &ParsedClauses) -> String {
+fn encode_clauses_json(clauses: &ParsedClauses) -> String {
     let reqs = clauses
         .requires
         .iter()
@@ -760,14 +1230,81 @@ fn encode_metadata(clauses: &ParsedClauses) -> String {
         .map(|s| json_escape(s))
         .collect::<Vec<_>>()
         .join(",");
-    let mods = clauses.modifies.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(",");
-    let ordering = clauses.ordering.as_ref()
+    let mods = clauses
+        .modifies
+        .iter()
+        .map(|s| json_escape(s))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ordering = clauses
+        .ordering
+        .as_ref()
         .map(|s| format!(r#""ordering":{},"#, json_escape(s)))
         .unwrap_or_default();
-    let payload = format!(
-        "{{\"ensures\":[{enss}],\"macro_version\":{},\"modifies\":[{mods}],{ordering}\"requires\":[{reqs}],\"schema_version\":1}}",
+    let exits = clauses
+        .exits
+        .as_ref()
+        .map(|s| format!(r#""exits":{},"#, json_escape(s)))
+        .unwrap_or_default();
+    let decreases = clauses
+        .decreases
+        .as_ref()
+        .map(|s| format!(r#""decreases":{},"#, json_escape(s)))
+        .unwrap_or_default();
+    let progress = clauses
+        .progress
+        .as_ref()
+        .map(|p| {
+            let assumes = p
+                .assumes
+                .iter()
+                .map(|a| json_escape(a))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#""progress":{{"assumes":[{assumes}],"eventually":{}}},"#,
+                json_escape(&p.eventually)
+            )
+        })
+        .unwrap_or_default();
+    let unsafe_boundary = clauses
+        .unsafe_boundary
+        .as_ref()
+        .map(|ub| {
+            format!(
+                r#""unsafe_boundary":{{"id":{},"safety":{}}},"#,
+                json_escape(&ub.id),
+                json_escape(&ub.safety)
+            )
+        })
+        .unwrap_or_default();
+    let excluded_derives = if clauses.excluded_derives.is_empty() {
+        String::new()
+    } else {
+        let items = clauses
+            .excluded_derives
+            .iter()
+            .map(|ex| {
+                format!(
+                    r#"{{"fix":{},"reason":{},"trait_name":{}}}"#,
+                    json_escape(&ex.fix),
+                    json_escape(&ex.reason),
+                    json_escape(&ex.trait_name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#""excluded_derives":[{items}],"#)
+    };
+    format!(
+        "{{\"ensures\":[{enss}],{decreases}{excluded_derives}{exits}\"macro_version\":{},\"modifies\":[{mods}],{ordering}{progress}\"requires\":[{reqs}],\"schema_version\":1,{unsafe_boundary}}}",
         json_escape(MACRO_VERSION)
-    );
+    )
+    .replace(",}", "}")
+}
+
+fn encode_metadata(clauses: &ParsedClauses) -> String {
+    let payload = encode_clauses_json(clauses);
     format!("{METADATA_PREFIX}{}", encode_base64(payload.as_bytes()))
 }
 
@@ -785,6 +1322,340 @@ fn build_doc_attr(value: &str) -> TokenStream {
     ]
     .into_iter()
     .collect()
+}
+
+fn validate_derive_target_item(item: &TokenStream) -> Result<(), Error> {
+    let trees: Vec<TokenTree> = flatten_none_groups(item);
+    if trees.is_empty() {
+        return Err(Error::new(
+            Span::call_site(),
+            "#[contract_derives] must annotate a struct, enum, or union definition",
+        ));
+    }
+    let mut i = 0;
+    while i < trees.len() {
+        if let TokenTree::Punct(p) = &trees[i] {
+            if p.as_char() == '#' {
+                if let Some(TokenTree::Group(g)) = trees.get(i + 1) {
+                    if g.delimiter() == Delimiter::Bracket {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    if let Some(TokenTree::Ident(id)) = trees.get(i) {
+        if id.to_string() == "pub" {
+            i += 1;
+            if let Some(TokenTree::Group(g)) = trees.get(i) {
+                if g.delimiter() == Delimiter::Parenthesis {
+                    i += 1;
+                }
+            }
+        }
+    }
+    match trees.get(i) {
+        Some(TokenTree::Ident(id))
+            if matches!(id.to_string().as_str(), "struct" | "enum" | "union") =>
+        {
+            Ok(())
+        }
+        Some(other) => Err(Error::new(
+            other.span(),
+            "#[contract_derives] can only be applied to `struct`, `enum`, or `union` definitions",
+        )),
+        None => Err(Error::new(
+            Span::call_site(),
+            "#[contract_derives] can only be applied to `struct`, `enum`, or `union` definitions",
+        )),
+    }
+}
+
+/// Attach a versioned, inert `cpp-contracts` specification to a `struct`, `enum`,
+/// or `union` so compiler-generated `#[derive(...)]` impl methods on that type
+/// inherit the declared contract and are verified against their extracted MIR.
+///
+/// Temporary derive exclusions require explicit `reason` and `fix` metadata:
+/// `#[contract_derives(ensures(true), exclude(SomeTrait, reason = "...", fix = "..."))]`
+#[proc_macro_attribute]
+pub fn contract_derives(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let clauses = match parse_clauses_inner(attr, true) {
+        Ok(c) => c,
+        Err(err) => return err.into_compile_error(),
+    };
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let metadata = encode_metadata(&clauses).replacen(
+        "cpp-contracts:",
+        "cpp-contracts-derives:",
+        1,
+    );
+    let mut output = build_doc_attr(&metadata);
+    output.extend(item);
+    output
+}
+
+fn parse_trait_contract_block(input: TokenStream) -> Result<(String, Vec<(String, ParsedClauses)>), Error> {
+    let trees = flatten_none_groups(&input);
+    let mut i = 0;
+    match trees.get(i) {
+        Some(TokenTree::Ident(id)) if id.to_string() == "trait" => i += 1,
+        Some(other) => {
+            return Err(Error::new(
+                other.span(),
+                "`trait_contract!` expects `trait path::ToTrait { #[contract(...)] fn method(...); }`",
+            ));
+        }
+        None => {
+            return Err(Error::new(
+                Span::call_site(),
+                "empty `trait_contract!` invocation",
+            ));
+        }
+    }
+    // Parse trait path (e.g. `core::fmt::Debug` or `yoke::Yokeable`)
+    let mut trait_path = String::new();
+    let path_span = trees.get(i).map(|t| t.span()).unwrap_or_else(Span::call_site);
+    while let Some(tok) = trees.get(i) {
+        match tok {
+            TokenTree::Ident(seg) => {
+                if !trait_path.is_empty() && !trait_path.ends_with("::") {
+                    return Err(Error::new(seg.span(), "expected `::` or `{` in trait path"));
+                }
+                trait_path.push_str(&seg.to_string());
+                i += 1;
+            }
+            TokenTree::Punct(p) if p.as_char() == ':' => {
+                if matches!(trees.get(i + 1), Some(TokenTree::Punct(p2)) if p2.as_char() == ':') {
+                    trait_path.push_str("::");
+                    i += 2;
+                } else {
+                    return Err(Error::new(p.span(), "expected `::` in trait path"));
+                }
+            }
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                // Skip optional generic parameters on trait header `<'a, T>`
+                let mut depth = 0i32;
+                while let Some(gt) = trees.get(i) {
+                    if let TokenTree::Punct(gp) = gt {
+                        if gp.as_char() == '<' {
+                            depth += 1;
+                        } else if gp.as_char() == '>' {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                break;
+            }
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "unexpected token in `trait_contract!` trait header",
+                ));
+            }
+        }
+    }
+    if trait_path.is_empty() || trait_path.ends_with("::") {
+        return Err(Error::new(path_span, "invalid trait path in `trait_contract!`"));
+    }
+    let body_group = match trees.get(i) {
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => g,
+        Some(other) => {
+            return Err(Error::new(
+                other.span(),
+                "expected `{ ... }` body after trait path in `trait_contract!`",
+            ));
+        }
+        None => {
+            return Err(Error::new(
+                path_span,
+                "expected `{ ... }` body after trait path in `trait_contract!`",
+            ));
+        }
+    };
+    if i + 1 < trees.len() {
+        return Err(Error::new(
+            trees[i + 1].span(),
+            "unexpected trailing tokens after `trait_contract!` body",
+        ));
+    }
+
+    let body_trees = flatten_none_groups(&body_group.stream());
+    let mut methods = Vec::new();
+    let mut j = 0;
+    while j < body_trees.len() {
+        let mut contract_clauses: Option<ParsedClauses> = None;
+        while j < body_trees.len() {
+            if let TokenTree::Punct(p) = &body_trees[j] {
+                if p.as_char() == '#' {
+                    if let Some(TokenTree::Group(attr_g)) = body_trees.get(j + 1) {
+                        if attr_g.delimiter() == Delimiter::Bracket {
+                            if is_contract_attr(attr_g) {
+                                let attr_trees = flatten_none_groups(&attr_g.stream());
+                                let Some(arg_g) = attr_trees
+                                    .iter()
+                                    .find_map(|t| match t {
+                                        TokenTree::Group(g)
+                                            if g.delimiter() == Delimiter::Parenthesis =>
+                                        {
+                                            Some(g)
+                                        }
+                                        _ => None,
+                                    })
+                                else {
+                                    return Err(Error::new(
+                                        attr_g.span(),
+                                        "`#[contract(...)]` in `trait_contract!` requires arguments",
+                                    ));
+                                };
+                                let parsed = parse_clauses(arg_g.stream())?;
+                                if contract_clauses.replace(parsed).is_some() {
+                                    return Err(Error::new(
+                                        attr_g.span(),
+                                        "duplicate `#[contract]` on method in `trait_contract!`",
+                                    ));
+                                }
+                            }
+                            j += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        // Optional qualifiers (`unsafe`, `async`, `const`)
+        while let Some(TokenTree::Ident(id)) = body_trees.get(j) {
+            if matches!(id.to_string().as_str(), "unsafe" | "async" | "const") {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        match body_trees.get(j) {
+            Some(TokenTree::Ident(id)) if id.to_string() == "fn" => j += 1,
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected `fn <name>(...);` inside `trait_contract!`",
+                ));
+            }
+            None => break,
+        }
+        let (method_name, method_span) = match body_trees.get(j) {
+            Some(TokenTree::Ident(id)) => (id.to_string(), id.span()),
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected method name after `fn` in `trait_contract!`",
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    body_group.span(),
+                    "expected method name after `fn` in `trait_contract!`",
+                ));
+            }
+        };
+        j += 1;
+        let clauses = contract_clauses.ok_or_else(|| {
+            Error::new(
+                method_span,
+                format!("method `{method_name}` in `trait_contract!` requires a `#[contract(...)]` attribute"),
+            )
+        })?;
+        // Advance past signature until `;`
+        let mut found_semi = false;
+        while j < body_trees.len() {
+            if let TokenTree::Punct(p) = &body_trees[j] {
+                if p.as_char() == ';' {
+                    j += 1;
+                    found_semi = true;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if !found_semi {
+            return Err(Error::new(
+                method_span,
+                format!("expected `;` terminating method `{method_name}` in `trait_contract!`"),
+            ));
+        }
+        methods.push((method_name, clauses));
+    }
+
+    if methods.is_empty() {
+        return Err(Error::new(
+            body_group.span(),
+            "`trait_contract!` must declare at least one method with `#[contract(...)]`",
+        ));
+    }
+
+    Ok((trait_path, methods))
+}
+
+/// Declare behavioral subtyping contracts for an external trait so every local
+/// `impl` (handwritten or `#[derive]`) inherits per-method contracts and is
+/// verified against its real extracted MIR.
+///
+/// Example:
+/// ```ignore
+/// cpp_contracts_macros::trait_contract! {
+///     trait core::fmt::Debug {
+///         #[contract(ensures(true))]
+///         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;
+///     }
+/// }
+/// ```
+#[proc_macro]
+pub fn trait_contract(input: TokenStream) -> TokenStream {
+    let (trait_path, methods) = match parse_trait_contract_block(input) {
+        Ok(v) => v,
+        Err(err) => return err.into_compile_error(),
+    };
+    let methods_json = methods
+        .iter()
+        .map(|(name, clauses)| {
+            format!(
+                r#"{{"contract":{},"name":{}}}"#,
+                encode_clauses_json(clauses),
+                json_escape(name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let payload = format!(
+        r#"{{"macro_version":{},"methods":[{methods_json}],"schema_version":1,"trait_path":{}}}"#,
+        json_escape(MACRO_VERSION),
+        json_escape(&trait_path)
+    );
+    let doc_value = format!(
+        "cpp-contracts-trait:v1:{}",
+        encode_base64(payload.as_bytes())
+    );
+    let mut out = build_doc_attr(&doc_value);
+    // Emit `const _: () = ();` so the doc attribute attaches to a zero-overhead
+    // local HIR item discoverable by `cpp-contracts-rustc-driver`.
+    out.extend([
+        TokenTree::Ident(Ident::new("const", Span::call_site())),
+        TokenTree::Ident(Ident::new("_", Span::call_site())),
+        TokenTree::Punct(Punct::new(':', Spacing::Alone)),
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, TokenStream::new())),
+        TokenTree::Punct(Punct::new('=', Spacing::Alone)),
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, TokenStream::new())),
+        TokenTree::Punct(Punct::new(';', Spacing::Alone)),
+    ]);
+    out
 }
 
 /// Attach a versioned, inert `cpp-contracts` specification to a Rust function.

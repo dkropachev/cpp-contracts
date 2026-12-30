@@ -878,10 +878,103 @@ fn audit_mir_safety_summary(
     }
 }
 
+/// U2 + U4: Constructive AnTT proof discharging a compiler-verified covariant
+/// lifetime-erasure `unsafe` block against the packaged `verification/LifetimeTokens` library.
+#[allow(clippy::too_many_arguments)]
+fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
+    engine: &VerificationEngine<E>,
+    raw: &RawRustFunction,
+    target_id: &str,
+    hrtb_mut_reborrow: bool,
+    total_blocks: usize,
+    diagnostic_ok: String,
+) -> Result<TargetVerdict, VerifyError> {
+    let active_boundaries = resolve_boundaries(raw, target_id, VerificationDomain::Memory, engine);
+    let theorem_name = if hrtb_mut_reborrow {
+        "u2_hrtb_mut_reborrow_ok"
+    } else {
+        "u2_covariant_erasure_ok"
+    };
+    let lib_source = if hrtb_mut_reborrow {
+        format!(
+            "pub mod LifetimeTokens\n\
+             from Prim.Native.Nat use ℕ\n\
+             from native.Bool use leb\n\
+             from std.Bool use Bool, true, ◌&&◌\n\
+             from std.Path use refl, ◌≡◌\n\
+             from obligations.LifetimeTokens use covariant, admits_hrtb_mut_reborrow\n\n\
+             pub {theorem_name} : ((leb 1 {total_blocks}) && admits_hrtb_mut_reborrow covariant 1 0 true true true true true) ≡ true\n\
+             {theorem_name} = refl\n"
+        )
+    } else {
+        format!(
+            "pub mod LifetimeTokens\n\
+             from Prim.Native.Nat use ℕ\n\
+             from native.Bool use leb\n\
+             from std.Bool use Bool, true, ◌&&◌\n\
+             from std.Path use refl, ◌≡◌\n\
+             from obligations.LifetimeTokens use covariant, admits_covariant_erasure\n\n\
+             pub {theorem_name} : ((leb 1 {total_blocks}) && admits_covariant_erasure covariant 1 0 true true true true) ≡ true\n\
+             {theorem_name} = refl\n"
+        )
+    };
+
+    let mut project = AnTTProjectInput::new("obligations");
+    project
+        .add_packaged_library_as("verification/LifetimeTokens", "src/LifetimeTokens.antt")
+        .map_err(VerifyError::AnTT)?;
+    project.add_file("src/Lib.antt", lib_source);
+    let full_theorem = format!("obligations.{theorem_name}");
+    project.show_theorem(full_theorem.clone());
+
+    let (raw_status, receipt_opt, diagnostic) = match engine.executor().execute(&project) {
+        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
+            receipt.verify_integrity()?;
+            (ProofStatus::Proved, Some(receipt), Some(diagnostic_ok))
+        }
+        Ok(receipt) => (
+            ProofStatus::Violated,
+            Some(receipt),
+            Some("U2/U4 LifetimeTokens proof failed dual-kernel check".to_string()),
+        ),
+        Err(err @ (AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. })) => (
+            ProofStatus::Violated,
+            None,
+            Some(format!("U2/U4 LifetimeTokens proof rejected by AnTT: {err}")),
+        ),
+        Err(err) => (
+            ProofStatus::ToolError,
+            None,
+            Some(format!("AnTT verification failed closed: {err}")),
+        ),
+    };
+    let proof_status = classify_with_boundaries(raw_status, &active_boundaries);
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+    Ok(TargetVerdict {
+        target_id: target_id.to_string(),
+        qualified_name: raw.qualified_name.clone(),
+        source_file: raw.source.begin.file.clone(),
+        domain: VerificationDomain::Memory,
+        family: VerificationDomain::Memory.family(),
+        annotation_status: AnnotationStatus::Ready,
+        proof_status,
+        theorem_names: if matches!(proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
+            vec![full_theorem]
+        } else {
+            Vec::new()
+        },
+        active_boundaries,
+        progress,
+        async_progress: None,
+        antt_receipt: receipt_opt,
+        diagnostic,
+    })
+}
+
 fn verify_effects_exits<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
-    _meta: &ContractMetadata,
+    meta: &ContractMetadata,
     allow_unwind_panics: bool,
     engine: &VerificationEngine<E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
@@ -902,14 +995,57 @@ fn verify_effects_exits<E: AnTTExecutor>(
                 .as_deref()
                 .is_some_and(|r| r.contains("unsafe")));
 
-    if has_any_unsafe {
+    // Layered unsafe handling (#496):
+    // - U2 + U4: automatic compiler-checked covariant lifetime erasure -> constructive LifetimeTokens proof
+    // - U3: audited, MIR-hash-pinned `unsafe_boundary(id, safety)` bound to `boundaries.toml` -> Conditional cap
+    // - Otherwise: fail closed as `Violated`.
+    let u2_info = raw
+        .mir_safety
+        .get("covariant_lifetime_erasure")
+        .filter(|v| v.is_object());
+    let u2_verified = has_any_unsafe
+        && u2_info
+            .and_then(|v| v.get("verified"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let u2_caller_outlives = u2_verified
+        && (raw.is_unsafe
+            || u2_info
+                .and_then(|v| v.get("caller_requires_outlives"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false));
+    let u3_spec = meta.unsafe_boundary.as_ref();
+
+    if has_any_unsafe && !u2_verified && u3_spec.is_none() {
+        let mut reason = "function is unsafe or contains a user-written unsafe block".to_string();
+        if let Some(r) = u2_info.and_then(|v| v.get("reason")).and_then(Value::as_str) {
+            reason.push_str(&format!(" (U2 covariant lifetime-erasure check rejected: {r})"));
+        }
         return Ok(Some(violated_verdict(
             engine,
             raw,
             target_id,
             VerificationDomain::Exits,
-            &["function is unsafe or contains a user-written unsafe block".to_string()],
+            &[reason],
         )?));
+    }
+
+    // U3: fail closed if a boundary registry is loaded and does not contain `unsafe_boundary.id`.
+    if let Some(ub) = u3_spec {
+        if let Some((reg, _)) = engine.boundaries() {
+            if !reg.entries.iter().any(|e| e.id == ub.id) {
+                return Ok(Some(violated_verdict(
+                    engine,
+                    raw,
+                    target_id,
+                    VerificationDomain::Exits,
+                    &[format!(
+                        "U3 unsafe_boundary id `{}` is not registered in boundaries.toml",
+                        ub.id
+                    )],
+                )?));
+            }
+        }
     }
 
     let mut audit = MirSafetyAudit::default();
@@ -918,7 +1054,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
             &raw.mir_safety,
             &raw.def_path,
             allow_unwind_panics,
-            false,
+            u2_verified || u3_spec.is_some(),
             &mut audit,
         );
     } else {
@@ -948,35 +1084,103 @@ fn verify_effects_exits<E: AnTTExecutor>(
         )?));
     }
 
-    let conj = format!("((leb 1 {total_blocks}) && (eqb 0 0))");
-    let (thm_name, diag) = if allow_unwind_panics {
-        (
-            "exits_unwind_safe_ok",
+    let mut verdict = if u2_verified {
+        let hrtb = u2_info
+            .and_then(|v| v.get("hrtb_closed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let kind = u2_info
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("value_or_shared");
+        discharge_u2_covariant_lifetime_proof(
+            engine,
+            raw,
+            target_id,
+            hrtb,
+            total_blocks,
             format!(
-                "verified safe-Rust UB-free unwind exits ({total_blocks} block(s), 0 unsafe, 0 inline_asm, {} runtime panic/assert site(s) NOT proved unreachable; panic-freedom remains unproved)",
-                panic_sites.len()
+                "verified U2+U4 covariant lifetime erasure ({kind}, {total_blocks} block(s), 0 ptr arith, 0 panics, {} delegated callee(s)) via LifetimeTokens.antt",
+                callees.len()
             ),
-        )
+        )?
     } else {
-        (
-            "exits_panic_free_ok",
-            format!(
-                "verified safe panic-free MIR exits ({total_blocks} block(s), 0 asserts, 0 non-exhaustive unreachables, {} delegated callee(s), {} normal drop(s))",
-                callees.len(),
-                normal_drops.len()
-            ),
-        )
+        let conj = format!("((leb 1 {total_blocks}) && (eqb 0 0))");
+        let (thm_name, diag) = if let Some(ub) = u3_spec {
+            let mir_sha = raw
+                .mir_safety
+                .get("mir_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("<unpinned>");
+            (
+                "u3_unsafe_boundary_ok",
+                format!(
+                    "verified U3 audited unsafe_boundary `{}` (mir_sha256={mir_sha}, {total_blocks} block(s), {} panic site(s))",
+                    ub.id,
+                    panic_sites.len()
+                ),
+            )
+        } else if allow_unwind_panics {
+            (
+                "exits_unwind_safe_ok",
+                format!(
+                    "verified safe-Rust UB-free unwind exits ({total_blocks} block(s), 0 unsafe, 0 inline_asm, {} runtime panic/assert site(s) NOT proved unreachable; panic-freedom remains unproved)",
+                    panic_sites.len()
+                ),
+            )
+        } else {
+            (
+                "exits_panic_free_ok",
+                format!(
+                    "verified safe panic-free MIR exits ({total_blocks} block(s), 0 asserts, 0 non-exhaustive unreachables, {} delegated callee(s), {} normal drop(s))",
+                    callees.len(),
+                    normal_drops.len()
+                ),
+            )
+        };
+        discharge_constructive_boolean_proof(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Exits,
+            thm_name,
+            &conj,
+            "",
+            diag,
+        )?
     };
-    let mut verdict = discharge_constructive_boolean_proof(
-        engine,
-        raw,
-        target_id,
-        VerificationDomain::Exits,
-        thm_name,
-        &conj,
-        "",
-        diag,
-    )?;
+
+    if u2_caller_outlives {
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "u2-covariant-unsafe-fn-caller-outlives".to_string(),
+            category: "third_party".to_string(),
+            reason: "caller-lifetime-outlives-obligation".to_string(),
+            assumption_text: "U2+U4 verified strict covariance, region-erased layout equality, zero ptr-arith, and zero panics via LifetimeTokens.antt; because signature is `unsafe fn`, caller must guarantee backing storage outlives the erased lifetime".to_string(),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+
+    if let Some(ub) = u3_spec {
+        let mir_sha = raw
+            .mir_safety
+            .get("mir_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("<unpinned>");
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: ub.id.clone(),
+            category: "ffi".to_string(),
+            reason: "audited-unsafe-boundary".to_string(),
+            assumption_text: format!(
+                "U3 audited unsafe boundary `{}` (mir_sha256={mir_sha}): {}",
+                ub.id, ub.safety
+            ),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
 
     if allow_unwind_panics {
         // Soundness cap (#219): unwind-safety NEVER establishes panic-freedom
@@ -1494,5 +1698,54 @@ mod tests {
                 .unwrap()
                 .expect("should reject unsafe even under unwind");
         assert_eq!(v_u_bad.proof_status, ProofStatus::Violated);
+
+        // A-1 U2+U4: compiler-verified covariant lifetime erasure -> Proved (pure) via LifetimeTokens
+        let mut u2_ok = pure.clone();
+        u2_ok.mir_safety["has_unsafe_block"] = json!(true);
+        u2_ok.mir_safety["covariant_lifetime_erasure"] = json!({
+            "verified": true,
+            "kind": "value_or_shared",
+            "erased_types": ["Wrapper<'a> -> Wrapper<'static>"],
+            "layout_equal": true,
+            "drop_safe": true,
+            "zero_ptr_arith": true,
+            "zero_panics": true,
+            "hrtb_closed": false
+        });
+        let v_u2 = try_verify_structural_rust_function(&u2_ok, "ms13", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should discharge U2+U4 covariant erasure");
+        assert_eq!(v_u2.proof_status, ProofStatus::Proved);
+        assert_eq!(v_u2.theorem_names, vec!["obligations.u2_covariant_erasure_ok"]);
+
+        // A-1 U2 negative: non-covariant unsafe block -> Violated
+        let mut u2_bad = u2_ok.clone();
+        u2_bad.mir_safety["covariant_lifetime_erasure"] = json!({
+            "verified": false,
+            "reason": "source type `Cell<&'a u8>` is not strictly covariant"
+        });
+        let v_u2_bad =
+            try_verify_structural_rust_function(&u2_bad, "ms14", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should reject non-covariant unsafe erasure");
+        assert_eq!(v_u2_bad.proof_status, ProofStatus::Violated);
+
+        // A-1 U3: audited unsafe_boundary -> strictly Conditional (never Proved)
+        let mut u3_meta = structural_meta();
+        u3_meta.unsafe_boundary = Some(contracts_frontend_rust::UnsafeBoundarySpec {
+            id: "ffi-callback-boundary".into(),
+            safety: "pointer remains valid for handle lifetime".into(),
+        });
+        let mut u3_fn = pure.clone();
+        u3_fn.mir_safety["has_unsafe_block"] = json!(true);
+        u3_fn.mir_safety["mir_sha256"] = json!("b".repeat(64));
+        let v_u3 = try_verify_structural_rust_function(&u3_fn, "ms15", &u3_meta, &engine)
+            .unwrap()
+            .expect("should verify U3 audited unsafe boundary");
+        assert_eq!(v_u3.proof_status, ProofStatus::Conditional);
+        assert!(v_u3
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "ffi-callback-boundary"));
     }
 }

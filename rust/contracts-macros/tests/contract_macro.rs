@@ -224,9 +224,19 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "can only be applied to function definitions",
         ),
         (
-            "bodyless_fn",
-            "use cpp_contracts_macros::contract;\ntrait T { #[contract(requires(true))] fn f(x: u32) -> u32; }\n",
-            "requires a function definition with a body",
+            "exclude_missing_reason",
+            "use cpp_contracts_macros::contract_derives;\n#[derive(Clone)]\n#[contract_derives(ensures(true), exclude(Clone, fix = \"#496\"))]\npub struct S;\n",
+            "requires `reason =",
+        ),
+        (
+            "exclude_missing_fix",
+            "use cpp_contracts_macros::contract_derives;\n#[derive(Clone)]\n#[contract_derives(ensures(true), exclude(Clone, reason = \"temporary\"))]\npub struct S;\n",
+            "requires `fix =",
+        ),
+        (
+            "unsafe_boundary_missing_safety",
+            "use cpp_contracts_macros::contract;\n#[contract(ensures(true), unsafe_boundary(id = \"ffi-1\"))]\npub fn f() {}\n",
+            "requires `safety =",
         ),
         (
             "malformed_empty_clause",
@@ -247,6 +257,35 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
         assert!(
             stderr.contains(expected_diag),
             "case `{name}` stderr did not contain `{expected_diag}`:\n{stderr}"
+        );
+    }
+
+    // Positive tests for A-1 trait contracts, temporary derive exclusion, and U3 unsafe_boundary
+    let positive_cases: &[(&str, &str)] = &[
+        (
+            "trait_method_contract",
+            "use cpp_contracts_macros::contract;\npub trait T { #[contract(requires(true), ensures(result == x))] fn f(x: u32) -> u32; }\n",
+        ),
+        (
+            "external_trait_contract_macro",
+            "cpp_contracts_macros::trait_contract! {\n    trait core::fmt::Debug {\n        #[contract(ensures(true))]\n        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;\n    }\n}\n",
+        ),
+        (
+            "contract_derives_documented_exclude",
+            "use cpp_contracts_macros::contract_derives;\n#[derive(Clone, Debug)]\n#[contract_derives(ensures(true), exclude(Debug, reason = \"temporary pending trait spec\", fix = \"#496\"))]\npub struct S;\n",
+        ),
+        (
+            "unsafe_boundary_valid",
+            "use cpp_contracts_macros::contract;\n#[contract(ensures(true), unsafe_boundary(id = \"ffi-1\", safety = \"pointer valid for handle lifetime\"))]\npub fn f() {}\n",
+        ),
+    ];
+    for (name, code) in positive_cases {
+        let output = run_rustc_snippet(name, code);
+        assert!(
+            output.status.success(),
+            "positive case `{name}` failed to compile!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

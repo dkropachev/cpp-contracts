@@ -213,7 +213,8 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             .is_stolen()
     {
         // Reuse the normal extractor's projection and signature for type checking.
-        let Json::Obj(mut receipt) = extract_function(tcx, local).unwrap() else {
+        let trait_contracts = crate::safety_analysis::TraitContractTable::collect(tcx);
+        let Json::Obj(mut receipt) = extract_function(tcx, local, &trait_contracts).unwrap() else {
             unreachable!()
         };
         if cleanup::observes(&name(tcx, def)) {
@@ -236,8 +237,9 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         }
     } else {
         if function {
+            let trait_contracts = crate::safety_analysis::TraitContractTable::collect(tcx);
             assert!(
-                extract_doc_contracts(tcx, local).is_empty(),
+                extract_doc_contracts(tcx, local, &trait_contracts).is_empty(),
                 "annotated body consumed before checking"
             );
         }

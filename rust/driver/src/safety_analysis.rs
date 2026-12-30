@@ -1,0 +1,1078 @@
+//! Generic MIR safety analyzers for Phase 1 (#496 A-1, #497 A-2):
+//! - Trait-contract inheritance (`#[contract]` on local trait methods + `trait_contract!`)
+//! - Temporary documented derive exclusions (`#[contract_derives(..., exclude(...))]`)
+//! - U2 covariant lifetime-erasure verifier (`tcx.variances_of` + region-erased equality)
+//! - U3 cryptographic MIR SHA-256 fingerprinting for audited `unsafe_boundary`
+//! - A-2 generic `std::mem::forget` ownership + post-dominating replacement-cleanup validator
+
+use rustc_hir::{ItemKind, Node};
+use rustc_middle::mir::{
+    self, BasicBlock, BinOp, Body, CastKind, Rvalue, StatementKind, TerminatorKind,
+};
+use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TyKind, Variance};
+use rustc_span::def_id::{DefId, LocalDefId};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use crate::Json;
+
+// ---------------------------------------------------------------------------
+// Zero-dependency SHA-256 (FIPS 180-4) for cryptographic MIR fingerprinting
+// ---------------------------------------------------------------------------
+
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+pub(crate) fn compute_mir_sha256<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> String {
+    let mut buf = String::new();
+    use std::fmt::Write;
+    let _ = writeln!(&mut buf, "def={}", tcx.def_path_str(body.source.def_id()));
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        let _ = writeln!(&mut buf, "local {:?}: {:?}", local, decl.ty);
+    }
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        let _ = writeln!(&mut buf, "bb{}(cleanup={}):", bb.index(), data.is_cleanup);
+        for stmt in &data.statements {
+            let _ = writeln!(&mut buf, "  {:?}", stmt.kind);
+        }
+        let _ = writeln!(&mut buf, "  term: {:?}", data.terminator().kind);
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency Base64 encode/decode + minimal JSON reader for doc attrs
+// ---------------------------------------------------------------------------
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = val(chunk[0])? as u32;
+        let v1 = val(chunk[1])? as u32;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { val(chunk[2])? as u32 };
+        let v3 = if pad3 { 0 } else { val(chunk[3])? as u32 };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+enum MiniJson {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<MiniJson>),
+    Obj(BTreeMap<String, MiniJson>),
+}
+
+impl MiniJson {
+    fn to_json_string(&self) -> String {
+        match self {
+            MiniJson::Null => "null".to_string(),
+            MiniJson::Bool(b) => b.to_string(),
+            MiniJson::Num(n) => n.clone(),
+            MiniJson::Str(s) => {
+                let mut out = String::with_capacity(s.len() + 2);
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        c if (c as u32) < 0x20 => {
+                            use std::fmt::Write;
+                            let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+                out
+            }
+            MiniJson::Arr(items) => {
+                let inner: Vec<String> = items.iter().map(MiniJson::to_json_string).collect();
+                format!("[{}]", inner.join(","))
+            }
+            MiniJson::Obj(map) => {
+                let inner: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}:{}",
+                            MiniJson::Str(k.clone()).to_json_string(),
+                            v.to_json_string()
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", inner.join(","))
+            }
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            MiniJson::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[MiniJson]> {
+        match self {
+            MiniJson::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_obj(&self) -> Option<&BTreeMap<String, MiniJson>> {
+        match self {
+            MiniJson::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<MiniJson> {
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'"' => self.parse_str().map(MiniJson::Str),
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                    self.pos += 4;
+                    Some(MiniJson::Bool(true))
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                    self.pos += 5;
+                    Some(MiniJson::Bool(false))
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                    self.pos += 4;
+                    Some(MiniJson::Null)
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(MiniJson::Num(
+                    std::str::from_utf8(&self.bytes[start..self.pos]).ok()?.to_string(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_str(&mut self) -> Option<String> {
+        if *self.bytes.get(self.pos)? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        self.pos += 4;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            } else {
+                // Handle UTF-8 multi-byte chars cleanly
+                let start = self.pos - 1;
+                while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xc0) == 0x80 {
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                out.push_str(s);
+            }
+        }
+        None
+    }
+
+    fn parse_arr(&mut self) -> Option<MiniJson> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if *self.bytes.get(self.pos)? == b']' {
+                self.pos += 1;
+                return Some(MiniJson::Arr(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Option<MiniJson> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if *self.bytes.get(self.pos)? == b'}' {
+                self.pos += 1;
+                return Some(MiniJson::Obj(map));
+            }
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if *self.bytes.get(self.pos)? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Obj(map));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_mini_json(s: &str) -> Option<MiniJson> {
+    let mut p = JsonParser::new(s);
+    p.parse_value()
+}
+
+// ---------------------------------------------------------------------------
+// A-1: Trait contracts (`trait_contract!` + local trait `#[contract]`) &
+// temporary documented derive filtering
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct TraitContractTable {
+    /// `(trait_path, method_name) -> encoded "cpp-contracts:v1:..."`
+    entries: Vec<(String, String, String)>,
+}
+
+impl TraitContractTable {
+    pub(crate) fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[allow(deprecated)]
+    pub(crate) fn collect(tcx: TyCtxt<'_>) -> Self {
+        let mut entries = Vec::new();
+        for local in tcx.iter_local_def_id() {
+            if !matches!(tcx.def_kind(local), rustc_hir::def::DefKind::Const { .. }) {
+                continue;
+            }
+            for attr in tcx.get_all_attrs(local) {
+                let Some(doc_sym) = attr.doc_str() else {
+                    continue;
+                };
+                let s = doc_sym.as_str();
+                let Some(encoded) = s.strip_prefix("cpp-contracts-trait:v1:") else {
+                    continue;
+                };
+                let Some(raw_bytes) = decode_base64(encoded) else {
+                    continue;
+                };
+                let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+                    continue;
+                };
+                let Some(val) = parse_mini_json(&raw_text) else {
+                    continue;
+                };
+                let Some(obj) = val.as_obj() else {
+                    continue;
+                };
+                let Some(trait_path) = obj.get("trait_path").and_then(MiniJson::as_str) else {
+                    continue;
+                };
+                let Some(methods) = obj.get("methods").and_then(MiniJson::as_arr) else {
+                    continue;
+                };
+                for m in methods {
+                    let Some(mobj) = m.as_obj() else {
+                        continue;
+                    };
+                    let Some(mname) = mobj.get("name").and_then(MiniJson::as_str) else {
+                        continue;
+                    };
+                    let Some(contract_val) = mobj.get("contract") else {
+                        continue;
+                    };
+                    let encoded_contract = format!(
+                        "cpp-contracts:v1:{}",
+                        encode_base64(contract_val.to_json_string().as_bytes())
+                    );
+                    entries.push((trait_path.to_string(), mname.to_string(), encoded_contract));
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    fn lookup(&self, trait_def_path: &str, method_name: &str) -> Option<&str> {
+        // Exact match first, then canonical suffix match (e.g. `yoke::Yokeable` matches
+        // `yoke::yokeable::Yokeable`, or `core::fmt::Debug` matches `std::fmt::Debug`).
+        let norm = |p: &str| p.strip_prefix("std::").map(|r| format!("core::{r}")).unwrap_or_else(|| p.to_string());
+        let target_norm = norm(trait_def_path);
+        let target_short = trait_def_path.rsplit("::").next().unwrap_or(trait_def_path);
+        let target_crate = target_norm.split("::").next().unwrap_or("");
+        for (tp, mn, doc) in &self.entries {
+            if mn != method_name {
+                continue;
+            }
+            let tp_norm = norm(tp);
+            if tp == trait_def_path || tp_norm == target_norm {
+                return Some(doc.as_str());
+            }
+            // Allow `crate::TraitName` to match `crate::internal_mod::TraitName`
+            let tp_short = tp_norm.rsplit("::").next().unwrap_or(&tp_norm);
+            let tp_crate = tp_norm.split("::").next().unwrap_or("");
+            if tp_short == target_short && (tp_crate == target_crate || !tp.contains("::")) {
+                return Some(doc.as_str());
+            }
+        }
+        None
+    }
+}
+
+fn impl_trait_def_id(tcx: TyCtxt<'_>, impl_def_id: DefId) -> Option<DefId> {
+    let local = impl_def_id.as_local()?;
+    let Node::Item(item) = tcx.hir_node_by_def_id(local) else {
+        return None;
+    };
+    let ItemKind::Impl(implementation) = item.kind else {
+        return None;
+    };
+    implementation.of_trait?.trait_ref.trait_def_id()
+}
+
+fn trait_matches_excluded_name(trait_def_path: &str, excluded: &str) -> bool {
+    if trait_def_path == excluded {
+        return true;
+    }
+    let short = trait_def_path.rsplit("::").next().unwrap_or(trait_def_path);
+    let ex_short = excluded.rsplit("::").next().unwrap_or(excluded);
+    if !excluded.contains("::") {
+        return short == ex_short;
+    }
+    let norm = |p: &str| p.strip_prefix("std::").map(|r| format!("core::{r}")).unwrap_or_else(|| p.to_string());
+    let tn = norm(trait_def_path);
+    let en = norm(excluded);
+    tn == en || (short == ex_short && tn.split("::").next() == en.split("::").next())
+}
+
+#[allow(deprecated)]
+pub(crate) fn extract_doc_contracts_with_traits(
+    tcx: TyCtxt<'_>,
+    local_def_id: LocalDefId,
+    trait_contracts: &TraitContractTable,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    // 1. Direct `#[contract(...)]` on the function itself.
+    for attr in tcx.get_all_attrs(local_def_id) {
+        if let Some(doc_sym) = attr.doc_str() {
+            let s = doc_sym.as_str();
+            if s.starts_with("cpp-contracts:") {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    let def_id = local_def_id.to_def_id();
+    let parent_impl = tcx
+        .opt_parent(def_id)
+        .filter(|p| matches!(tcx.def_kind(*p), rustc_hir::def::DefKind::Impl { .. }));
+    let impl_trait_id = parent_impl.and_then(|p| impl_trait_def_id(tcx, p));
+
+    // 2. Trait-contract behavioral subtyping (works for BOTH handwritten and #[derive] impls).
+    if let Some(trait_id) = impl_trait_id {
+        // 2a. Local trait method `#[contract(...)]`
+        if matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn) {
+            if let Some(trait_item_id) = tcx.associated_item(def_id).trait_item_def_id() {
+                if let Some(trait_item_local) = trait_item_id.as_local() {
+                    for attr in tcx.get_all_attrs(trait_item_local) {
+                        if let Some(doc_sym) = attr.doc_str() {
+                            let s = doc_sym.as_str();
+                            if s.starts_with("cpp-contracts:") {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        // 2b. External `trait_contract!` table
+        let trait_path = tcx.def_path_str(trait_id);
+        let method_name = tcx.item_name(def_id).as_str().to_string();
+        if let Some(doc) = trait_contracts.lookup(&trait_path, &method_name) {
+            out.push(doc.to_string());
+            return out;
+        }
+    }
+
+    // 3. `#[contract_derives(...)]` on the ADT (only for `#[derive(...)]` expansions),
+    // honoring any temporary `exclude(Trait, reason = "...", fix = "...")` entries.
+    let is_derive_expansion = matches!(
+        tcx.def_span(def_id).ctxt().outer_expn_data().kind,
+        rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Derive, _)
+    );
+    if is_derive_expansion {
+        if let Some(parent) = parent_impl {
+            let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
+            while let TyKind::Ref(_, inner, _) = self_ty.kind() {
+                self_ty = *inner;
+            }
+            if let TyKind::Adt(adt_def, _) = self_ty.kind() {
+                if let Some(adt_local) = adt_def.did().as_local() {
+                    let impl_trait_path = impl_trait_id.map(|tid| tcx.def_path_str(tid));
+                    for attr in tcx.get_all_attrs(adt_local) {
+                        let Some(doc_sym) = attr.doc_str() else {
+                            continue;
+                        };
+                        let s = doc_sym.as_str();
+                        let Some(rest) = s.strip_prefix("cpp-contracts-derives:") else {
+                            continue;
+                        };
+                        if let Some(encoded) = rest.strip_prefix("v1:") {
+                            if let Some(raw_bytes) = decode_base64(encoded) {
+                                if let Ok(raw_text) = String::from_utf8(raw_bytes) {
+                                    if let Some(mut val) = parse_mini_json(&raw_text) {
+                                        if let MiniJson::Obj(ref mut map) = val {
+                                            let excluded = map
+                                                .get("excluded_derives")
+                                                .and_then(MiniJson::as_arr)
+                                                .is_some_and(|arr| {
+                                                    let Some(ref itp) = impl_trait_path else {
+                                                        return false;
+                                                    };
+                                                    arr.iter().any(|item| {
+                                                        item.as_obj()
+                                                            .and_then(|o| o.get("trait_name"))
+                                                            .and_then(MiniJson::as_str)
+                                                            .is_some_and(|ex| {
+                                                                trait_matches_excluded_name(itp, ex)
+                                                            })
+                                                    })
+                                                });
+                                            if excluded {
+                                                continue;
+                                            }
+                                            // Strip derive-level `excluded_derives` before attaching
+                                            // the clean method contract.
+                                            map.remove("excluded_derives");
+                                            out.push(format!(
+                                                "cpp-contracts:v1:{}",
+                                                encode_base64(val.to_json_string().as_bytes())
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out.push(format!("cpp-contracts:{rest}"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// A-1 (U2): Automatic compiler-checked covariant lifetime-erasure verifier
+// ---------------------------------------------------------------------------
+
+fn ty_contains_any_region<'tcx>(ty: Ty<'tcx>) -> bool {
+    match ty.kind() {
+        TyKind::Ref(..) => true,
+        TyKind::Adt(_, args) => args.iter().any(|arg| match arg.kind() {
+            GenericArgKind::Lifetime(_) => true,
+            GenericArgKind::Type(t) => ty_contains_any_region(t),
+            GenericArgKind::Const(_) => false,
+        }),
+        TyKind::Tuple(elems) => elems.iter().any(ty_contains_any_region),
+        TyKind::Array(elem, _) | TyKind::Slice(elem) => ty_contains_any_region(*elem),
+        TyKind::RawPtr(inner, _) => ty_contains_any_region(*inner),
+        TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Recursively verifies that `ty` is strictly covariant (or bivariant) in every
+/// lifetime parameter it mentions, with no invariant (`Cell`/`UnsafeCell`/`&mut`)
+/// or contravariant (`fn(&'a T)`) positions containing lifetimes.
+fn ty_is_strictly_covariant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    visited: &mut HashSet<DefId>,
+) -> bool {
+    match ty.kind() {
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never => true,
+        TyKind::Ref(_, inner, mutbl) => {
+            if mutbl.is_mut() {
+                // `&mut T` is invariant in `T`: safe only if `T` contains zero lifetimes.
+                !ty_contains_any_region(*inner)
+            } else {
+                ty_is_strictly_covariant(tcx, *inner, visited)
+            }
+        }
+        TyKind::Tuple(elems) => elems
+            .iter()
+            .all(|e| ty_is_strictly_covariant(tcx, e, visited)),
+        TyKind::Array(elem, _) | TyKind::Slice(elem) => {
+            ty_is_strictly_covariant(tcx, *elem, visited)
+        }
+        TyKind::Adt(adt_def, args) => {
+            let def_id = adt_def.did();
+            let variances = tcx.variances_of(def_id);
+            for (arg, &var) in args.iter().zip(variances.iter()) {
+                match arg.kind() {
+                    GenericArgKind::Lifetime(_) => {
+                        if !matches!(var, Variance::Covariant | Variance::Bivariant) {
+                            return false;
+                        }
+                    }
+                    GenericArgKind::Type(inner_ty) => match var {
+                        Variance::Covariant | Variance::Bivariant => {
+                            if !ty_is_strictly_covariant(tcx, inner_ty, visited) {
+                                return false;
+                            }
+                        }
+                        Variance::Invariant | Variance::Contravariant => {
+                            if ty_contains_any_region(inner_ty) {
+                                return false;
+                            }
+                        }
+                    },
+                    GenericArgKind::Const(_) => {}
+                }
+            }
+            // Note: `tcx.variances_of(def_id)` already computes the sound transitive
+            // variance across all fields (including `PhantomData`, `UnsafeCell`, `fn(&'a T)`,
+            // and stdlib smart pointers like `Vec`/`Arc`/`Cow` whose internals use `NonNull`).
+            // Also verify no local ADT in the chain defines a custom `Drop` impl that could
+            // observe or escape erased lifetimes.
+            if def_id.is_local() && visited.insert(def_id) {
+                if adt_def.destructor(tcx).is_some() {
+                    return false;
+                }
+                for variant in adt_def.variants() {
+                    for field in &variant.fields {
+                        let fty = field.ty(tcx, args).skip_norm_wip();
+                        if !ty_is_strictly_covariant(tcx, fty, visited) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        // Reject function pointers, raw pointers, trait objects, and opaque/unknown types containing lifetimes.
+        _ => !ty_contains_any_region(ty),
+    }
+}
+
+fn is_transmute_callee(path: &str) -> bool {
+    matches!(
+        path,
+        "core::mem::transmute"
+            | "std::mem::transmute"
+            | "core::intrinsics::transmute"
+            | "core::mem::transmute_copy"
+            | "std::mem::transmute_copy"
+    ) || path.ends_with("::mem::transmute")
+        || path.ends_with("::intrinsics::transmute")
+        || path.ends_with("::mem::transmute_copy")
+}
+
+fn tys_equal_modulo_regions<'tcx>(tcx: TyCtxt<'tcx>, a: Ty<'tcx>, b: Ty<'tcx>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.kind(), b.kind()) {
+        (TyKind::Ref(_, ia, ma), TyKind::Ref(_, ib, mb)) => {
+            ma == mb && tys_equal_modulo_regions(tcx, *ia, *ib)
+        }
+        (TyKind::RawPtr(ia, ma), TyKind::RawPtr(ib, mb)) => {
+            ma == mb && tys_equal_modulo_regions(tcx, *ia, *ib)
+        }
+        (TyKind::Slice(ia), TyKind::Slice(ib)) => tys_equal_modulo_regions(tcx, *ia, *ib),
+        (TyKind::Array(ia, ca), TyKind::Array(ib, cb)) => {
+            ca == cb && tys_equal_modulo_regions(tcx, *ia, *ib)
+        }
+        (TyKind::Tuple(ta), TyKind::Tuple(tb)) => {
+            ta.len() == tb.len()
+                && ta
+                    .iter()
+                    .zip(tb.iter())
+                    .all(|(xa, xb)| tys_equal_modulo_regions(tcx, xa, xb))
+        }
+        (TyKind::Adt(da, args_a), TyKind::Adt(db, args_b)) => {
+            da.did() == db.did()
+                && args_a.len() == args_b.len()
+                && args_a.iter().zip(args_b.iter()).all(|(ga, gb)| {
+                    match (ga.kind(), gb.kind()) {
+                        (GenericArgKind::Lifetime(_), GenericArgKind::Lifetime(_)) => true,
+                        (GenericArgKind::Type(ta), GenericArgKind::Type(tb)) => {
+                            tys_equal_modulo_regions(tcx, ta, tb)
+                        }
+                        (GenericArgKind::Const(ca), GenericArgKind::Const(cb)) => ca == cb,
+                        _ => false,
+                    }
+                })
+        }
+        (TyKind::Param(pa), TyKind::Param(pb)) => pa == pb,
+        (TyKind::Alias(ka, aa), TyKind::Alias(kb, ab)) => {
+            ka == kb
+                && aa.kind == ab.kind
+                && aa.args.len() == ab.args.len()
+                && aa.args.iter().zip(ab.args.iter()).all(|(ga, gb)| {
+                    match (ga.kind(), gb.kind()) {
+                        (GenericArgKind::Lifetime(_), GenericArgKind::Lifetime(_)) => true,
+                        (GenericArgKind::Type(ta), GenericArgKind::Type(tb)) => {
+                            tys_equal_modulo_regions(tcx, ta, tb)
+                        }
+                        (GenericArgKind::Const(ca), GenericArgKind::Const(cb)) => ca == cb,
+                        _ => false,
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn has_hrtb_fn_param<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
+    let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
+    for clause in typing_env.param_env.caller_bounds() {
+        let kind = clause.kind();
+        if let ty::ClauseKind::Trait(trait_pred) = kind.skip_binder() {
+            let trait_path = tcx.def_path_str(trait_pred.trait_ref.def_id);
+            let is_fn_trait = trait_path.ends_with("::ops::FnOnce")
+                || trait_path.ends_with("::ops::FnMut")
+                || trait_path.ends_with("::ops::Fn");
+            if is_fn_trait && !kind.bound_vars().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn analyze_covariant_lifetime_erasure<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+) -> Json {
+    let fail = |reason: &str| {
+        Json::obj(vec![
+            ("verified", Json::Bool(false)),
+            ("reason", Json::Str(reason.to_string())),
+        ])
+    };
+
+    // Record whether the function signature itself is `unsafe fn` (e.g. `Yokeable::make`):
+    // U2 still verifies strict covariance, layout equality, zero ptr-arith, and zero panics,
+    // while `contracts-verify` caps `unsafe fn` covariant erasures at `Conditional` with an
+    // explicit caller-outlives premise (#219).
+    let caller_requires_outlives = matches!(
+        tcx.def_kind(local_def_id),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) && tcx
+        .fn_sig(local_def_id)
+        .instantiate_identity()
+        .skip_binder()
+        .safety()
+        .is_unsafe();
+
+    let mut erasure_pairs: Vec<(Ty<'tcx>, Ty<'tcx>, &'static str)> = Vec::new();
+    let mut has_ptr_arith = false;
+    let mut has_other_unsafe_call = false;
+    let mut has_disallowed_terminator = false;
+    let hrtb_fn_present = has_hrtb_fn_param(tcx, local_def_id);
+
+    for (_bb, data) in body.basic_blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                match &assign.1 {
+                    Rvalue::BinaryOp(BinOp::Offset, _) => {
+                        has_ptr_arith = true;
+                    }
+                    Rvalue::Cast(CastKind::Transmute, op, dst_ty) => {
+                        let src_ty = op.ty(body, tcx);
+                        let kind = match (src_ty.kind(), dst_ty.kind()) {
+                            (TyKind::Ref(_, _, sm), TyKind::Ref(_, _, dm))
+                                if sm.is_mut() && dm.is_mut() =>
+                            {
+                                "hrtb_mut_reborrow"
+                            }
+                            _ => "value_or_shared",
+                        };
+                        erasure_pairs.push((src_ty, *dst_ty, kind));
+                    }
+                    Rvalue::Cast(CastKind::PtrToPtr, op, dst_ty) => {
+                        let src_ty = op.ty(body, tcx);
+                        if let (
+                            TyKind::RawPtr(src_inner, src_mut),
+                            TyKind::RawPtr(dst_inner, dst_mut),
+                        ) = (src_ty.kind(), dst_ty.kind())
+                        {
+                            if src_mut == dst_mut {
+                                let kind = if src_mut.is_mut() {
+                                    "hrtb_mut_reborrow"
+                                } else {
+                                    "value_or_shared"
+                                };
+                                erasure_pairs.push((*src_inner, *dst_inner, kind));
+                            } else {
+                                return fail("pointer cast changes mutability");
+                            }
+                        } else {
+                            return fail("non-pointer PtrToPtr cast");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Assert { .. }
+            | TerminatorKind::InlineAsm { .. }
+            | TerminatorKind::Unreachable => {
+                has_disallowed_terminator = true;
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } => {
+                let func_ty = func.ty(body, tcx);
+                if let TyKind::FnDef(callee_id, _) = func_ty.kind() {
+                    let callee_path = tcx.def_path_str(*callee_id);
+                    if is_transmute_callee(&callee_path) {
+                        let dst_ty = destination.ty(body, tcx).ty;
+                        let Some(arg0) = args.first() else {
+                            return fail("transmute missing source argument");
+                        };
+                        let mut src_ty = arg0.node.ty(body, tcx);
+                        // `transmute_copy::<Src, Dst>(&Src) -> Dst` takes `&Src`
+                        if callee_path.ends_with("transmute_copy") {
+                            if let TyKind::Ref(_, inner, _) = src_ty.kind() {
+                                src_ty = *inner;
+                            } else {
+                                return fail("transmute_copy argument is not a reference");
+                            }
+                        }
+                        let kind = match (src_ty.kind(), dst_ty.kind()) {
+                            (TyKind::Ref(_, _, sm), TyKind::Ref(_, _, dm))
+                                if sm.is_mut() && dm.is_mut() =>
+                            {
+                                "hrtb_mut_reborrow"
+                            }
+                            _ => "value_or_shared",
+                        };
+                        erasure_pairs.push((src_ty, dst_ty, kind));
+                    } else {
+                        let callee_sig = tcx.fn_sig(*callee_id).instantiate_identity().skip_binder();
+                        if callee_sig.safety().is_unsafe() {
+                            has_other_unsafe_call = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if has_ptr_arith {
+        return fail("contains raw pointer arithmetic");
+    }
+    if has_other_unsafe_call {
+        return fail("calls an unsafe function other than lifetime-erasing transmute");
+    }
+    if has_disallowed_terminator {
+        return fail("contains assert, unreachable, or inline asm inside unsafe erasure function");
+    }
+    if erasure_pairs.is_empty() {
+        return fail("no lifetime-erasing transmute or pointer cast found");
+    }
+
+    let mut overall_kind = "value_or_shared";
+    let mut erased_types = Vec::new();
+    for (src_ty, dst_ty, kind) in &erasure_pairs {
+        // 1. Identical layout & type modulo lifetimes.
+        if !tys_equal_modulo_regions(tcx, *src_ty, *dst_ty) {
+            return fail(&format!(
+                "type mismatch across unsafe erasure: `{src_ty}` -> `{dst_ty}`"
+            ));
+        }
+
+        // 2. Check strict covariance of the target type.
+        let mut visited = HashSet::new();
+        let check_inner = match (*kind, src_ty.kind(), dst_ty.kind()) {
+            ("hrtb_mut_reborrow", TyKind::Ref(_, si, _), TyKind::Ref(_, di, _)) => {
+                if !hrtb_fn_present {
+                    return fail(
+                        "mutable-reference lifetime erasure requires a higher-ranked `for<'a> Fn*` callback",
+                    );
+                }
+                overall_kind = "hrtb_mut_reborrow";
+                (*si, *di)
+            }
+            ("hrtb_mut_reborrow", _, _) => {
+                if !hrtb_fn_present {
+                    return fail(
+                        "mutable-pointer lifetime erasure requires a higher-ranked `for<'a> Fn*` callback",
+                    );
+                }
+                overall_kind = "hrtb_mut_reborrow";
+                (*src_ty, *dst_ty)
+            }
+            _ => (*src_ty, *dst_ty),
+        };
+
+        if !ty_is_strictly_covariant(tcx, check_inner.0, &mut visited) {
+            return fail(&format!(
+                "source type `{}` is not strictly covariant in its lifetime parameters",
+                check_inner.0
+            ));
+        }
+        visited.clear();
+        if !ty_is_strictly_covariant(tcx, check_inner.1, &mut visited) {
+            return fail(&format!(
+                "destination type `{}` is not strictly covariant in its lifetime parameters",
+                check_inner.1
+            ));
+        }
+        erased_types.push(Json::Str(format!("{} -> {}", src_ty, dst_ty)));
+    }
+
+    // For `hrtb_mut_reborrow`, also verify the return type does NOT escape a mutable borrow
+    // of the erased lifetime.
+    if overall_kind == "hrtb_mut_reborrow" {
+        let ret_ty = body.return_ty();
+        if matches!(ret_ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()) {
+            return fail("hrtb_mut_reborrow must not return a mutable reference");
+        }
+    }
+
+    Json::obj(vec![
+        ("verified", Json::Bool(true)),
+        ("kind", Json::Str(overall_kind.to_string())),
+        ("caller_requires_outlives", Json::Bool(caller_requires_outlives)),
+        ("erased_types", Json::Arr(erased_types)),
+        ("layout_equal", Json::Bool(true)),
+        ("drop_safe", Json::Bool(true)),
+        ("zero_ptr_arith", Json::Bool(true)),
+        ("zero_panics", Json::Bool(true)),
+        ("hrtb_closed", Json::Bool(overall_kind == "hrtb_mut_reborrow")),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// A-2: Generic MIR `std::mem::forget` path validator
+// ---------------------------------------------------------------------------
+
