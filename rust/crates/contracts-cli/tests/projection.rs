@@ -251,6 +251,27 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             }
         }
     }
+    if proof.report()["source"]["kind"] == "network-order-projection" {
+        for (path, value) in [
+            ("/source/binding/backend/import/address", json!(0)),
+            ("/source/binding/backend/import/slot", json!(0)),
+            ("/source/binding/backend/import/stub", json!("ff2500000000")),
+            ("/source/binding/backend/import/symbol_index", json!(0)),
+            ("/source/binding/backend/body/code", json!("c3")),
+            ("/source/binding/specification/callee", json!("other")),
+            ("/source/binding/specification/byte_reverse", json!(8)),
+            ("/source/binding/premises", json!([])),
+            ("/assumptions", json!([])),
+            ("/bridge/dual_kernel/shown_theorems", json!([])),
+        ] {
+            let mut changed = proof.report().clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                contracts_verify::projection::check_record(&changed).is_err(),
+                "{path}"
+            );
+        }
+    }
     if proof.report()["source"]["kind"] == "zero-count-projection" {
         for (path, value) in [
             ("/source/binding/backend/guards/0/handler", json!(0)),
@@ -3018,6 +3039,95 @@ int main() {{ return 0; }}
             json!({"target_id":id,"preserves":["first"]}).to_string(),
         )
         .unwrap();
+        check(fail);
+    }
+}
+
+#[test]
+fn network_order_checks_c_import_width_and_call_site() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let id = format!("clang:{}", "a".repeat(64));
+    for (bits, word, callee, wrong, site) in [
+        (16, "unsigned short", "htons", "ntohs", 20),
+        (32, "unsigned int", "ntohl", "htonl", 15),
+    ] {
+        let source = format!(
+            "#include <arpa/inet.h>
+namespace demo {{
+inline {word} flip({word} x) {{ return {callee}(x); }}
+auto keep = &flip;
+}}
+int main() {{return 0;}}
+"
+        );
+        fs::write(root.join("include/view.cc"), &source).unwrap();
+        let offset = source.find("flip(").unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":3,"column":offset-source[..offset].rfind('\n').unwrap(),"offset":offset},
+            "ownership":"definition","canonical_signature":format!("{word} ({word})"),"qualifiers":{"const":false,"static":false,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let contract = format!("//@ target demo::flip({word})\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt endian_swap_{bits}_bijection(x, result) -> bool\n//@ requires true\n//@ ensures endian_swap_{bits}_bijection(x, result)\n//@ throws false\n//@ modifies nothing\n{word} contract_aaaaaaaaaaaaaaaaaaaa({word} x);\n");
+        let side = root.join("include/view.cc.contracts.hpp");
+        fs::write(&side, &contract).unwrap();
+        let spec = root.join("spec.json");
+        let rule = json!({"target_id":id,"translation_unit":"include/view.cc","byte_reverse":bits,"callee":callee});
+        fs::write(&spec, rule.to_string()).unwrap();
+        let check = build_mode(root, true);
+        let report = check(ExitCode::Pass);
+        assert_eq!(report["kind"], "network-order-projection");
+        let b = &report["binding"]["backend"];
+        let loc = &b["linked_image"]["locations"][0];
+        assert_eq!(loc["calls"][site.to_string()], callee);
+        let image = root.join("app");
+        let original = fs::read(&image).unwrap();
+        let offset = loc["file_offset"].as_u64().unwrap() as usize;
+        let slot = b["import"]["slot"].as_u64().unwrap();
+        let find = |pattern: &[u8]| {
+            original
+                .windows(pattern.len())
+                .position(|w| w == pattern)
+                .unwrap()
+        };
+        let stub = b["import"]["stub"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect::<Vec<_>>();
+        let mut rela = slot.to_le_bytes().to_vec();
+        rela.extend(7u32.to_le_bytes());
+        rela.extend((b["import"]["symbol_index"].as_u64().unwrap() as u32).to_le_bytes());
+        let fail = ExitCode::ToolOrIntegrityError;
+        for pos in [
+            offset + 10,
+            offset + site,
+            offset + site + 9,
+            find(&stub) + 2,
+            find(&rela) + 8,
+            find(&rela) + 12,
+        ] {
+            let mut bytes = original.clone();
+            bytes[pos] ^= 1;
+            fs::write(&image, bytes).unwrap();
+            check(fail);
+        }
+        fs::write(&image, original).unwrap();
+        fs::write(&spec, rule.to_string().replace(callee, wrong)).unwrap();
+        check(fail);
+        fs::write(&spec, rule.to_string()).unwrap();
+        fs::write(&side, contract.replace("requires true", "requires false")).unwrap();
         check(fail);
     }
 }

@@ -70,7 +70,7 @@ pub(crate) fn evidence(p: &Value) -> Result<Evidence> {
             evidence.facts[&Kind::SourceContract].clone(),
         );
     }
-    if p["source"]["kind"] == "zero-count-projection" {
+    if matches!(p["source"]["kind"].as_str(), Some("zero-count-projection" | "network-order-projection")) {
         evidence.facts.insert(
             Kind::FiniteDecision,
             evidence.facts[&Kind::SourceContract].clone(),

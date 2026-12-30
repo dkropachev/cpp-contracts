@@ -1334,6 +1334,33 @@ handler addresses. The verifier checks both branches, the saved field
 address, load and return. The proof covers the path that skips both
 handlers. It assumes the shadow mapping and excludes invalid accesses.
 
+#### Checking a call to a C network conversion in Debug
+
+For an unsigned 16-bit or 32-bit inline wrapper, supply the matching
+`byte_reverse` decision and a separate projection specification.
+
+```json
+{
+  "target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "translation_unit": "src/socket.cc",
+  "byte_reverse": 16,
+  "callee": "htons"
+}
+```
+
+Use `htons` or `ntohs` for 16 bits and `htonl` or `ntohl` for 32.
+The wrapper must forward its only argument and return the result
+unchanged. The verifier checks the Clang declaration reference, LLVM
+call, object relocation, linked call and PLT jump. The dynamic relocation
+must name the same undefined global function. Inspect `backend.import`
+for the jump stub and slot. These checks assume the loader has resolved
+the slot to the specified standard C function without interposition.
+
+The bridge checks the private stack slots and every output byte index.
+Rattle checks the normalized index calculation. The C implementation,
+loader behavior and caller-supplied stack remain premises. Optimized
+helpers with inlined shifts require separate executable evidence.
+
 #### Checking a sanitized receiver in Debug
 
 For a Boolean literal, an inline null pointer return, a short string

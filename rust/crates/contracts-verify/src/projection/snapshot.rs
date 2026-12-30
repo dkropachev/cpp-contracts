@@ -74,6 +74,7 @@ pub fn restore(
             | super::Selection::Pointer(_)
             | super::Selection::Constant(_)
             | super::Selection::Unsigned(_)
+            | super::Selection::Network(_)
             | super::Selection::Zeros(_)
             | super::Selection::Arguments(_)
             | super::Selection::Empty(_)
