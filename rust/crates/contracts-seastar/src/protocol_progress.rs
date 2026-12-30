@@ -438,6 +438,246 @@ fn build_seastar_protocol_bindings() -> Vec<SeastarProtocolBinding> {
         }
     };
 
+    // 12. rpc-connection-drain (`src/rpc/rpc.cc`, `include/seastar/rpc/rpc_impl.hh`)
+    let rpc_connection_drain = {
+        let mut m = FiniteModel::new("seastar_rpc_connection_drain", StateId(0));
+        m.add_state(StateId(0), "open");
+        m.add_state(StateId(1), "draining_inflight");
+        m.add_state(StateId(2), "closing_stream");
+        m.add_state(StateId(3), "drained");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "stop_connection", StateId(1));
+        m.add_transition(StateId(1), "inflight_busy", StateId(1));
+        m.add_transition(StateId(1), "inflight_complete_or_abort", StateId(2));
+        m.add_transition(StateId(2), "stream_flushing", StateId(2));
+        m.add_transition(StateId(2), "stream_closed", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "rpc_inflight_eventually_complete_or_abort",
+            "Inflight RPC handlers and send queue entries eventually resolve or abort on shutdown.",
+            ["inflight_complete_or_abort"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "rpc_stream_eventually_closes",
+            "Underlying RPC socket output/input streams eventually flush or close with error.",
+            ["stream_closed"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/rpc/rpc.cc",
+            sidecar_relpath: "src/rpc/rpc.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::rpc::connection_drain".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "rpc_inflight_eventually_complete_or_abort".into(),
+                    "rpc_stream_eventually_closes".into(),
+                ],
+            },
+        }
+    };
+
+    // 13. http-pipeline-response-flush (`src/http/httpd.cc`)
+    let http_pipeline_response_flush = {
+        let mut m = FiniteModel::new("seastar_http_pipeline_response_flush", StateId(0));
+        m.add_state(StateId(0), "keepalive_idle");
+        m.add_state(StateId(1), "request_queued");
+        m.add_state(StateId(2), "response_streaming");
+        m.add_state(StateId(3), "response_flushed");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "enqueue_pipeline_req", StateId(1));
+        m.add_transition(StateId(1), "pipeline_head_busy", StateId(1));
+        m.add_transition(StateId(1), "begin_response_write", StateId(2));
+        m.add_transition(StateId(2), "socket_write_pending", StateId(2));
+        m.add_transition(StateId(2), "flush_completes_or_eof", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "http_pipeline_head_eventually_advances",
+            "Preceding pipelined HTTP request handler eventually finishes and releases the response stream.",
+            ["begin_response_write"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "http_response_socket_eventually_flushes",
+            "HTTP connection output stream eventually drains response bytes or closes.",
+            ["flush_completes_or_eof"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/http/httpd.cc",
+            sidecar_relpath: "src/http/httpd.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::http::pipeline_response_flush".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "http_pipeline_head_eventually_advances".into(),
+                    "http_response_socket_eventually_flushes".into(),
+                ],
+            },
+        }
+    };
+
+    // 14. smp-cross-shard-submit-drain (`src/core/reactor.cc`, `include/seastar/core/smp.hh`)
+    let smp_cross_shard_submit_drain = {
+        let mut m = FiniteModel::new("seastar_smp_cross_shard_submit_drain", StateId(0));
+        m.add_state(StateId(0), "idle");
+        m.add_state(StateId(1), "tx_ring_pending");
+        m.add_state(StateId(2), "rx_drained_awaiting_ack");
+        m.add_state(StateId(3), "drained");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "submit_batch", StateId(1));
+        m.add_transition(StateId(1), "tx_ring_full", StateId(1));
+        m.add_transition(StateId(1), "remote_consumes_rx", StateId(2));
+        m.add_transition(StateId(2), "ack_ring_pending", StateId(2));
+        m.add_transition(StateId(2), "owner_reaps_ack", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "smp_remote_shard_drains_rx",
+            "Target shard SMP poller eventually consumes queued cross-shard work items.",
+            ["remote_consumes_rx"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "smp_owner_reaps_completions",
+            "Submitting shard SMP poller eventually reaps completed work-item acknowledgements.",
+            ["owner_reaps_ack"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/core/reactor.cc",
+            sidecar_relpath: "src/core/reactor.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::smp::cross_shard_submit_drain".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "smp_remote_shard_drains_rx".into(),
+                    "smp_owner_reaps_completions".into(),
+                ],
+            },
+        }
+    };
+
+    // 15. reactor-io-completion-quiescence (`src/core/reactor.cc`, `src/core/reactor_backend.cc`)
+    let reactor_io_completion_quiescence = {
+        let mut m = FiniteModel::new("seastar_reactor_io_completion_quiescence", StateId(0));
+        m.add_state(StateId(0), "running");
+        m.add_state(StateId(1), "stopping_pollers");
+        m.add_state(StateId(2), "reaping_cqes");
+        m.add_state(StateId(3), "quiescent");
+        m.add_transition(StateId(0), "poll_cycle", StateId(0));
+        m.add_transition(StateId(0), "request_stop", StateId(1));
+        m.add_transition(StateId(1), "tasks_draining", StateId(1));
+        m.add_transition(StateId(1), "tasks_quiesced", StateId(2));
+        m.add_transition(StateId(2), "kernel_io_pending", StateId(2));
+        m.add_transition(StateId(2), "all_cqes_reaped", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "reactor_tasks_eventually_drain",
+            "Shard task queues eventually run runnable continuations to quiescence on shutdown.",
+            ["tasks_quiesced"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "reactor_backend_cqes_eventually_arrive",
+            "Kernel io_uring / epoll backend eventually delivers completions for submitted I/O.",
+            ["all_cqes_reaped"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/core/reactor_backend.cc",
+            sidecar_relpath: "src/core/reactor_backend.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::reactor::io_completion_quiescence".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "reactor_tasks_eventually_drain".into(),
+                    "reactor_backend_cqes_eventually_arrive".into(),
+                ],
+            },
+        }
+    };
+
+    // 16. io-queue-ticket-dispatch (`src/core/io_queue.cc`)
+    let io_queue_ticket_dispatch = {
+        let mut m = FiniteModel::new("seastar_io_queue_ticket_dispatch", StateId(0));
+        m.add_state(StateId(0), "idle");
+        m.add_state(StateId(1), "awaiting_ticket");
+        m.add_state(StateId(2), "ticket_granted");
+        m.add_state(StateId(3), "dispatched_or_cancelled");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "enqueue_ticket_req", StateId(1));
+        m.add_transition(StateId(1), "bandwidth_throttled", StateId(1));
+        m.add_transition(StateId(1), "token_bucket_replenishes", StateId(2));
+        m.add_transition(StateId(2), "queue_plug_held", StateId(2));
+        m.add_transition(StateId(2), "dispatch_or_cancel", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "io_token_bucket_eventually_replenishes",
+            "IO group fair-queue token bucket eventually replenishes capacity for active classes.",
+            ["token_bucket_replenishes"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "io_queue_eventually_dispatches_or_cancels",
+            "Priority class queue eventually dispatches granted tickets or cancels on abort.",
+            ["dispatch_or_cancel"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/core/io_queue.cc",
+            sidecar_relpath: "src/core/io_queue.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::io_queue::ticket_dispatch".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "io_token_bucket_eventually_replenishes".into(),
+                    "io_queue_eventually_dispatches_or_cancels".into(),
+                ],
+            },
+        }
+    };
+
+    // 17. thread-barrier-and-join-handshake (`src/core/thread.cc`, `src/core/reactor.cc`)
+    let thread_barrier_and_join_handshake = {
+        let mut m = FiniteModel::new("seastar_thread_barrier_and_join_handshake", StateId(0));
+        m.add_state(StateId(0), "active");
+        m.add_state(StateId(1), "arrived_at_barrier");
+        m.add_state(StateId(2), "joining_worker");
+        m.add_state(StateId(3), "joined");
+        m.add_transition(StateId(0), "working", StateId(0));
+        m.add_transition(StateId(0), "enter_barrier", StateId(1));
+        m.add_transition(StateId(1), "waiting_for_peers", StateId(1));
+        m.add_transition(StateId(1), "all_peers_arrive", StateId(2));
+        m.add_transition(StateId(2), "worker_exiting", StateId(2));
+        m.add_transition(StateId(2), "worker_thread_joined", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "peer_shards_eventually_arrive_at_barrier",
+            "All participating shard threads eventually arrive at the std::barrier rendezvous.",
+            ["all_peers_arrive"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "peer_thread_eventually_exits_for_join",
+            "Signaled worker/timer OS thread eventually exits so std::thread::join() returns.",
+            ["worker_thread_joined"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "src/core/thread.cc",
+            sidecar_relpath: "src/core/thread.cc.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::thread::barrier_and_join_handshake".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "peer_shards_eventually_arrive_at_barrier".into(),
+                    "peer_thread_eventually_exits_for_join".into(),
+                ],
+            },
+        }
+    };
+
     vec![
         gate,
         semaphore,
@@ -450,6 +690,12 @@ fn build_seastar_protocol_bindings() -> Vec<SeastarProtocolBinding> {
         io_queue,
         tls,
         ws,
+        rpc_connection_drain,
+        http_pipeline_response_flush,
+        smp_cross_shard_submit_drain,
+        reactor_io_completion_quiescence,
+        io_queue_ticket_dispatch,
+        thread_barrier_and_join_handshake,
     ]
 }
 
@@ -546,9 +792,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eleven_seastar_protocols_pass_fair_progress_and_omission_checks() {
+    fn all_seventeen_seastar_protocols_pass_fair_progress_and_omission_checks() {
         let bindings = build_seastar_protocol_bindings();
-        assert_eq!(bindings.len(), 11);
+        assert_eq!(bindings.len(), 17);
         let mut total_omissions = 0usize;
         for b in &bindings {
             let v = verify_protocol_fair_progress(&b.spec).unwrap();
@@ -560,7 +806,7 @@ mod tests {
             );
             total_omissions += v.omission_counterexamples.len();
         }
-        assert_eq!(total_omissions, 19);
+        assert_eq!(total_omissions, 31);
     }
 
     #[test]
@@ -576,11 +822,11 @@ mod tests {
         assert_eq!(report["status"], json!("conditional"));
         assert_eq!(report["unconditional_proved"], json!(false));
         assert_eq!(report["progress_discharged_by_safety"], json!(false));
-        assert_eq!(report["protocol_count"], json!(11));
-        assert_eq!(report["omission_counterexample_total"], json!(19));
+        assert_eq!(report["protocol_count"], json!(17));
+        assert_eq!(report["omission_counterexample_total"], json!(31));
         assert_eq!(
             report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
-            json!(22)
+            json!(34)
         );
     }
 }

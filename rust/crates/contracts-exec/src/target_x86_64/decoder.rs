@@ -89,6 +89,10 @@ pub struct DecodedInstruction {
     pub lock_prefix: bool,
     pub required_feature: String,
     pub relocation: Option<ElfRelocation>,
+    /// Optional second non-overlapping relocation on instructions that encode
+    /// both a memory displacement and an immediate (e.g. `movq $imm32, disp32(%rip)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_relocation: Option<ElfRelocation>,
 }
 
 impl DecodedInstruction {
@@ -547,6 +551,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             lock_prefix: p_lock,
             required_feature: feature.to_string(),
             relocation: None,
+            secondary_relocation: None,
         })
     };
 
@@ -1197,17 +1202,40 @@ pub fn decode_x86_64_function(
             first_stray.get_or_insert(reloc);
             continue;
         };
-        if inst.relocation.is_some() {
-            return Err(ExecError::Decode {
-                offset: inst.offset,
-                message: format!(
-                    "multiple relocations attached to single instruction at 0x{:x}",
-                    inst.offset
-                ),
-                required_feature: None,
-            });
+        if let Some(existing) = &inst.relocation {
+            // An x86-64 instruction encoding both a memory displacement and an immediate
+            // (e.g. `movq $imm32, disp32(%rip)`) legitimately carries two strictly
+            // non-overlapping, non-zero-width relocations (one for disp, one for imm).
+            let has_mem_and_imm = inst
+                .operands
+                .iter()
+                .any(|o| matches!(o, Operand::Mem { .. }))
+                && inst.operands.iter().any(|o| matches!(o, Operand::Imm { .. }));
+            let existing_end = existing.offset_in_function + existing.patch_width;
+            let non_overlapping = existing.patch_width > 0
+                && reloc.patch_width > 0
+                && (existing_end <= reloc.offset_in_function
+                    || rel_end <= existing.offset_in_function);
+            if inst.secondary_relocation.is_none() && has_mem_and_imm && non_overlapping {
+                if reloc.offset_in_function < existing.offset_in_function {
+                    let prev = inst.relocation.replace(reloc.clone());
+                    inst.secondary_relocation = prev;
+                } else {
+                    inst.secondary_relocation = Some(reloc.clone());
+                }
+            } else {
+                return Err(ExecError::Decode {
+                    offset: inst.offset,
+                    message: format!(
+                        "multiple relocations attached to single instruction at 0x{:x}",
+                        inst.offset
+                    ),
+                    required_feature: None,
+                });
+            }
+        } else {
+            inst.relocation = Some(reloc.clone());
         }
-        inst.relocation = Some(reloc.clone());
     }
     if let Some(reloc) = first_stray {
         return Err(ExecError::Decode {
