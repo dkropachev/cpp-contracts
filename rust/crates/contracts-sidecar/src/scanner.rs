@@ -13,7 +13,6 @@ use contracts_schema::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -465,7 +464,8 @@ pub fn discover_and_parse_parallel(
 }
 
 /// Parse selected files and collect type declarations from the other
-/// configured roots. Context does not contribute targets or diagnostics.
+/// configured roots. Context files are fully parsed before discarding their
+/// target blocks. Only selected files contribute targets or diagnostics.
 /// A malformed context file supplies no predicates. Integrity errors still
 /// stop discovery, and missing declarations still fail at their use sites.
 pub fn discover_lint_inputs(
@@ -481,13 +481,16 @@ pub fn discover_lint_inputs(
     all.paths.clear();
     let mut other = discover_sidecars(repo_root, &all)?;
     other.retain(|(rel, _)| selected.binary_search_by(|(path, _)| path.cmp(rel)).is_err());
-    let context = parse_discovered(&other)?
-        .into_iter()
-        .filter_map(|item| match item {
-            ParsedSidecarOutcome::Parsed(sc) if !sc.type_blocks.is_empty() => Some(sc),
-            _ => None,
-        })
-        .collect();
+    let context = map_discovered(&other, |item| match item {
+        ParsedSidecarOutcome::Parsed(mut sc) if !sc.type_blocks.is_empty() => {
+            sc.target_blocks = Vec::new();
+            Some(sc)
+        }
+        _ => None,
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
     Ok((outcomes, context))
 }
 
@@ -609,19 +612,33 @@ fn aggregate(
     }
     let pending = pending_targets.len();
     let bound_profiles_vec: Vec<String> = bound_profiles.into_iter().collect();
-    let summary_for_hash = json!({
-        "sidecar_files": files.len(),
-        "sidecars_with_targets": sidecars_with_targets,
-        "type_blocks": type_blocks,
-        "total_targets": ready + pending,
-        "ready": ready,
-        "pending": pending,
-        "proved": 0,
-        "proof_status": ProofStatus::Unproved,
-        "bound_profiles": bound_profiles_vec,
-        "subsystems": subsystems,
-        "pending_targets": pending_targets,
-    });
+    #[derive(Serialize)]
+    struct Inventory<'a> {
+        sidecar_files: usize,
+        sidecars_with_targets: usize,
+        type_blocks: usize,
+        total_targets: usize,
+        ready: usize,
+        pending: usize,
+        proved: usize,
+        proof_status: ProofStatus,
+        bound_profiles: &'a [String],
+        subsystems: &'a BTreeMap<String, SubsystemBacklog>,
+        pending_targets: &'a [PendingTarget],
+    }
+    let summary_for_hash = Inventory {
+        sidecar_files: files.len(),
+        sidecars_with_targets,
+        type_blocks,
+        total_targets: ready + pending,
+        ready,
+        pending,
+        proved: 0,
+        proof_status: ProofStatus::Unproved,
+        bound_profiles: &bound_profiles_vec,
+        subsystems: &subsystems,
+        pending_targets: &pending_targets,
+    };
     let inventory_sha256 = canonical_json_sha256(&summary_for_hash)?;
 
     Ok(BacklogReport {

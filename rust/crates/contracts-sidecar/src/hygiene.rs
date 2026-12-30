@@ -17,7 +17,7 @@
 //! - Structured `LintDiagnostic` convertible to human `file:line`, JSON, Markdown, and
 //!   SARIF v2.1.0.
 
-use contracts_boundaries::{match_target_boundaries, BoundaryRegistry};
+use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
 use contracts_schema::{to_pretty_canonical_json_string, AnnotationStatus, ProofStatus};
 use rayon::prelude::*;
 use regex::Regex;
@@ -281,13 +281,34 @@ fn contains_bare_identifier(expr: &str, target_ident: &str) -> bool {
 /// Extract all bare function/predicate calls `(name, arity)` from a contract expression,
 /// skipping string/char literals, method calls (`obj.m()` / `obj->m()`), qualified
 /// calls (`ns::f()`), and built-in contract operators (`old`, `owns`, `borrowed`, etc.).
-fn extract_bare_calls(expr: &str) -> Vec<(String, usize)> {
+fn extract_bare_calls(expr: &str) -> Vec<(&str, usize)> {
     let bytes = expr.as_bytes();
     let n = bytes.len();
-    let mut calls = Vec::new();
+    let mut calls: Vec<(&str, usize)> = Vec::new();
+    // Record calls in opening order. Only the innermost bare call at this
+    // depth counts arguments, even inside qualified calls or grouping parens.
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
     let mut i = 0usize;
     while i < n {
         let c = bytes[i];
+        if c == b')' {
+            if active.last().is_some_and(|&(d, _)| d == depth) {
+                active.pop();
+            }
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if let Some(&(d, index)) = active.last() {
+            if d == depth && !c.is_ascii_whitespace() {
+                let arity = &mut calls[index].1;
+                *arity = (*arity).max(1) + usize::from(c == b',');
+            }
+        }
+        if c == b'(' {
+            depth += 1;
+        }
         if c == b'"' || c == b'\'' {
             let q = c;
             i += 1;
@@ -314,53 +335,12 @@ fn extract_bare_calls(expr: &str) -> Vec<(String, usize)> {
                 let prev = expr[..start].trim_end();
                 let is_qualified =
                     prev.ends_with('.') || prev.ends_with("->") || prev.ends_with("::");
-                // Count top-level comma-separated arguments inside `(...)`
-                let mut depth = 1usize;
-                let mut p = j + 1;
-                let mut commas = 0usize;
-                let mut has_non_ws = false;
-                while p < n && depth > 0 {
-                    let ch = bytes[p];
-                    if ch == b'"' || ch == b'\'' {
-                        let q = ch;
-                        if depth == 1 {
-                            has_non_ws = true;
-                        }
-                        p += 1;
-                        while p < n && bytes[p] != q {
-                            if bytes[p] == b'\\' {
-                                p += 1;
-                            }
-                            p += 1;
-                        }
-                        p = (p + 1).min(n);
-                        continue;
-                    }
-                    match ch {
-                        b'(' => {
-                            if depth == 1 {
-                                has_non_ws = true;
-                            }
-                            depth += 1;
-                        }
-                        b')' => {
-                            depth -= 1;
-                        }
-                        b',' if depth == 1 => {
-                            commas += 1;
-                            has_non_ws = true;
-                        }
-                        _ if depth == 1 && !ch.is_ascii_whitespace() => {
-                            has_non_ws = true;
-                        }
-                        _ => {}
-                    }
-                    p += 1;
-                }
-                let arity = if has_non_ws { commas + 1 } else { 0 };
+                depth += 1;
                 if !is_qualified && !BUILTIN_CONTRACT_FUNCS.contains(&ident) {
-                    calls.push((ident.to_string(), arity));
+                    active.push((depth, calls.len()));
+                    calls.push((ident, 0));
                 }
+                i = j + 1;
             }
             continue;
         }
@@ -584,6 +564,30 @@ pub fn lint_sidecar(
     boundary_registry: Option<&BoundaryRegistry>,
     opts: &LintOptions,
 ) -> Vec<LintDiagnostic> {
+    let matcher = prepare_matcher(std::slice::from_ref(sidecar), boundary_registry);
+    lint_sidecar_with_matcher(sidecar, repo_type_predicates, matcher.as_ref(), opts)
+}
+
+fn prepare_matcher<'a>(
+    sidecars: &[SidecarFile],
+    registry: Option<&'a BoundaryRegistry>,
+) -> Option<BoundaryMatcher<'a>> {
+    registry
+        .filter(|_| {
+            sidecars
+                .iter()
+                .flat_map(|sc| &sc.target_blocks)
+                .any(|tgt| tgt.status == AnnotationStatus::Ready)
+        })
+        .map(BoundaryMatcher::new)
+}
+
+fn lint_sidecar_with_matcher(
+    sidecar: &SidecarFile,
+    repo_type_predicates: &HashMap<String, HashMap<String, usize>>,
+    matcher: Option<&BoundaryMatcher<'_>>,
+    opts: &LintOptions,
+) -> Vec<LintDiagnostic> {
     let mut diags = Vec::new();
     let file = &sidecar.relpath;
 
@@ -593,8 +597,6 @@ pub fn lint_sidecar(
         collect_type_predicates(tb, &mut file_type_preds);
 
         // Audit @type blocks for boilerplate & predicate arity in @invariant
-        let mut type_local_preds = file_type_preds.clone();
-        collect_type_predicates(tb, &mut type_local_preds);
         for decl in &tb.antt_decls {
             if let Some((bad, sev)) = check_boilerplate(&decl.raw, opts.strict_hygiene) {
                 diags.push(LintDiagnostic {
@@ -629,7 +631,7 @@ pub fn lint_sidecar(
             }
             if clause.kind == ClauseKind::Invariant {
                 for (name, arity) in extract_bare_calls(&clause.text) {
-                    match type_local_preds.get(&name) {
+                    match file_type_preds.get(name) {
                         None => diags.push(LintDiagnostic {
                             severity: LintSeverity::Error,
                             rule_id: "hygiene/undefined-predicate".to_string(),
@@ -972,24 +974,19 @@ pub fn lint_sidecar(
         }
 
         // 9. @antt / @model predicate name & exact arity verification.
-        let mut local_preds = file_type_preds.clone();
-        if !owner_prefix.is_empty() {
-            if let Some(owner_preds) = repo_type_predicates.get(&owner_prefix) {
-                for (k, v) in owner_preds {
-                    local_preds.insert(k.clone(), *v);
-                }
-            }
-        }
+        let owner_preds = if owner_prefix.is_empty() {
+            None
+        } else {
+            repo_type_predicates.get(&owner_prefix)
+        };
+        let mut local_preds = HashMap::new();
         for decl in &tgt.antt_decls {
-            local_preds.insert(decl.name.clone(), decl.params.len());
+            local_preds.insert(decl.name.as_str(), decl.params.len());
         }
         for model in tgt.models() {
             if let Some(caps) = model_decl_re().captures(model.text.trim()) {
-                let name = caps[1].to_string();
-                let arity = caps[2]
-                    .split(',')
-                    .filter(|p| !p.trim().is_empty())
-                    .count();
+                let (_, [name, params, _]) = caps.extract();
+                let arity = params.split(',').filter(|p| !p.trim().is_empty()).count();
                 local_preds.insert(name, arity);
             }
         }
@@ -1003,7 +1000,11 @@ pub fn lint_sidecar(
                 _ => continue,
             };
             for (name, arity) in extract_bare_calls(expr) {
-                match local_preds.get(&name) {
+                let expected = local_preds
+                    .get(name)
+                    .or_else(|| owner_preds.and_then(|preds| preds.get(name)))
+                    .or_else(|| file_type_preds.get(name));
+                match expected {
                     None => diags.push(LintDiagnostic {
                         severity: LintSeverity::Error,
                         rule_id: "hygiene/undefined-predicate".to_string(),
@@ -1131,37 +1132,28 @@ pub fn lint_sidecar(
         }
 
         // 12. Boundary registry integration (`contracts-boundaries`).
-        if let Some(registry) = boundary_registry {
+        if let Some(matcher) = matcher.filter(|_| tgt.status == AnnotationStatus::Ready) {
             let target_names = [tgt.qualified_name.clone(), tgt.selector.clone()];
-            let source_files = [sidecar.source_relpath.clone()];
-            let matched = match_target_boundaries(
-                registry,
-                &target_names,
-                &source_files,
-                None,
-                Path::new("."),
-            );
-            if !matched.is_empty() && tgt.status == AnnotationStatus::Ready {
-                for entry in matched {
-                    if !has_boundary_marker(sidecar, tgt, &entry.id) {
-                        let sev = if opts.strict_hygiene {
-                            LintSeverity::Error
-                        } else {
-                            LintSeverity::Warning
-                        };
-                        diags.push(LintDiagnostic {
-                            severity: sev,
-                            rule_id: "boundary/missing-boundary-predicate".to_string(),
-                            file: file.clone(),
-                            line: tgt.line,
-                            target_id: tid.clone(),
-                            target_selector: sel.clone(),
-                            message: format!(
-                                "boundary-crossing target `{}` matches cataloged boundary `{}` (strongest guarantee: `{}`) but carries no explicit boundary predicate/assumption marker",
-                                tgt.selector, entry.id, entry.strongest_achievable_guarantee
-                            ),
-                        });
-                    }
+            let source_files = std::slice::from_ref(&sidecar.source_relpath);
+            for entry in matcher.match_target(&target_names, source_files, None, Path::new(".")) {
+                if !has_boundary_marker(sidecar, tgt, &entry.id) {
+                    let sev = if opts.strict_hygiene {
+                        LintSeverity::Error
+                    } else {
+                        LintSeverity::Warning
+                    };
+                    diags.push(LintDiagnostic {
+                        severity: sev,
+                        rule_id: "boundary/missing-boundary-predicate".to_string(),
+                        file: file.clone(),
+                        line: tgt.line,
+                        target_id: tid.clone(),
+                        target_selector: sel.clone(),
+                        message: format!(
+                            "boundary-crossing target `{}` matches cataloged boundary `{}` (strongest guarantee: `{}`) but carries no explicit boundary predicate/assumption marker",
+                            tgt.selector, entry.id, entry.strongest_achievable_guarantee
+                        ),
+                    });
                 }
             }
         }
@@ -1204,9 +1196,10 @@ pub fn lint_with_context(
         }
     }
 
+    let matcher = prepare_matcher(sidecars, boundary_registry);
     let per_file: Vec<Vec<LintDiagnostic>> = sidecars
         .par_iter()
-        .map(|sc| lint_sidecar(sc, &repo_type_predicates, boundary_registry, opts))
+        .map(|sc| lint_sidecar_with_matcher(sc, &repo_type_predicates, matcher.as_ref(), opts))
         .collect();
 
     let mut diagnostics = initial_diagnostics;
@@ -1482,4 +1475,25 @@ pub fn render_lint_sarif(report: &LintReport) -> Result<String, SidecarError> {
     });
 
     Ok(to_pretty_canonical_json_string(&sarif)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_bare_calls;
+
+    #[test]
+    fn nested_calls_keep_opening_order_and_direct_argument_counts() {
+        assert_eq!(
+            extract_bare_calls(
+                r#"f (g(), (a,b), old(g(')')), obj.m(h("x\",y"),x), ns::x(a,b), p->y(z()))"#
+            ),
+            [("f", 6), ("g", 0), ("g", 1), ("h", 1), ("z", 0)]
+        );
+        assert_eq!(
+            extract_bare_calls(") g( ) f(,g(, ,),h(\"truncated\\"),
+            [("g", 0), ("f", 3), ("g", 3), ("h", 1)]
+        );
+        let deep = format!("{}x{}", "f(".repeat(4096), ",y)".repeat(4096));
+        assert_eq!(extract_bare_calls(&deep), vec![("f", 2); 4096]);
+    }
 }
