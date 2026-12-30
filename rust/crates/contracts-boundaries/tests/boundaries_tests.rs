@@ -14,66 +14,7 @@ fn fixture_seastar_toml_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/seastar-boundaries.toml")
 }
 
-const NATIVE_BOUNDARIES_TOML: &str = r#"
-schema_version = 1
-kind = "boundary-registry"
-repository = "example/demo"
-
-[scope]
-policy_statement = "Explicit trust and impossibility boundaries; never unconditional proved; safety never discharges progress."
-
-[[categories]]
-id = "impossibility"
-title = "Impossible unconditional guarantees"
-description = "Environment-dependent or undecidable properties."
-
-[[categories]]
-id = "ffi"
-title = "External FFI"
-description = "Third-party C libraries."
-
-[[categories]]
-id = "syscall_and_kernel"
-title = "Kernel and syscalls"
-description = "OS syscall boundaries."
-
-[[categories]]
-id = "compiler_and_toolchain"
-title = "Compiler pipeline"
-description = "Unverified optimizing compiler passes."
-
-[[categories]]
-id = "callback_and_policy"
-title = "Caller callbacks"
-description = "Arbitrary caller-supplied callbacks."
-
-[[entries]]
-id = "ffi/openssl-tls"
-category = "ffi"
-title = "OpenSSL TLS transport"
-boundary_kind = "external-trusted-component"
-target_patterns = ["demo::tls::*", "re:^demo::ssl_.*"]
-rationale = "OpenSSL C library lies outside first-party source verification."
-strongest_achievable_guarantee = "Conditional on OpenSSL ABI and memory-safety contract."
-allowed_verdicts = ["conditional", "unsupported"]
-forbidden_verdicts = ["proved"]
-
-[[entries.sources]]
-path = "src/tls.cc"
-generated = false
-scope = "whole-file"
-
-[[entries.required_assumptions]]
-id = "openssl_abi_contract"
-category = "external_ffi_abi"
-description = "OpenSSL obeys documented buffer bounds and error codes."
-discharge_path = "Audit or formally verify OpenSSL TLS implementation."
-
-[entries.progress_policy]
-discharged_by_safety = false
-requires_separate_progress_premises = true
-note = "TLS handshake completion requires peer network liveness."
-"#;
+const NATIVE_BOUNDARIES_TOML: &str = include_str!("fixtures/native-boundaries.toml");
 
 #[test]
 fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml() {
@@ -488,4 +429,248 @@ fn prepared_registry_reuses_patterns_and_preserves_case_and_source_rules() {
         dir.path(),
     );
     assert_eq!(all.len(), 1);
+}
+
+#[test]
+fn candidate_and_glob_fast_paths_keep_raw_and_unicode_matches() {
+    use contracts_boundaries::matcher::{entry_matches_target_name, target_name_candidates};
+    assert_eq!(target_name_candidates("  naïve  "), ["naïve"]);
+    assert_eq!(
+        target_name_candidates(":: x :: y<int>"),
+        [":: x :: y<int>", "x::y<int>", "x::y"]
+    );
+    let mut entry = parse_registry_toml(NATIVE_BOUNDARIES_TOML)
+        .unwrap()
+        .entries
+        .remove(0);
+    for (pattern, name, expected) in [
+        ("[!A]", "a", true), // Raw match only.
+        ("[A-C]", "b", true),
+        ("[a-c]", "B", true),
+        ("İ*", "i\u{307}x", true),
+        ("i\u{307}*", "İx", true),
+        ("*[!a-z]", "lower", false),
+        ("re:^UPPER$", "upper", false),
+    ] {
+        entry.target_patterns = vec![pattern.into()];
+        assert_eq!(
+            entry_matches_target_name(&entry, name),
+            expected,
+            "{pattern} / {name}"
+        );
+    }
+}
+
+#[test]
+fn whole_file_hits_keep_explicit_priority_registry_order_and_live_resolution() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut second = reg.entries[0].clone();
+    second.id = "ffi/second".into();
+    let mut symbol = second.clone();
+    symbol.id = "ffi/symbol".into();
+    symbol.sources[0].scope = "symbol-scoped".into();
+    let mut explicit = symbol.clone();
+    explicit.id = "ffi/z".into();
+    reg.entries.extend([second, symbol, explicit]);
+    let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
+    let names = ["ffi/second".into()];
+    let files = ["src/tls.cc".into(), "../bad".into(), "./src/tls.cc".into()];
+    let hits = matcher.match_target(&names, &files, Some("ffi/z"), root);
+    assert_eq!(
+        hits,
+        contracts_boundaries::match_target_boundaries(&reg, &names, &files, Some("ffi/z"), root)
+    );
+    assert_eq!(
+        hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["ffi/z", "ffi/openssl-tls", "ffi/second"]
+    );
+    #[cfg(unix)]
+    {
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/tls.cc"), "").unwrap();
+        let alias = root.join("alias");
+        symlink("src/tls.cc", &alias).unwrap();
+        let files = ["alias".into()];
+        assert_eq!(matcher.match_target(&[], &files, None, root).len(), 2);
+        fs::remove_file(alias).unwrap();
+        assert!(matcher.match_target(&[], &files, None, root).is_empty());
+    }
+}
+
+#[test]
+fn prepared_audit_revalidates_registry_and_checks_file_aliases_even_for_symbol_scope() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let source = &mut reg.entries[0].sources[0];
+    source.generated = true;
+    source.path = "gen/result.cc".into();
+    source.generator = Some("build".into());
+    source.generator_source = Some("build.cc".into());
+    source.scope = "symbol-scoped".into();
+    fs::write(root.join("build.cc"), "").unwrap();
+    let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
+    let mut report = build_compliant_template(&reg, false);
+    report["targets"] = json!([
+        {"file":"build/gen/result.cc","source_file":"gen/result.cc","verdict":"proved"},
+        {"file":"../escape","verdict":"proved"}
+    ]);
+    let eval = matcher.evaluate_report(&report, root, true).unwrap();
+    assert_eq!(eval, evaluate_report(&reg, &report, root, false).unwrap());
+    assert_eq!(eval.registry_sha256, registry_digest(&reg).unwrap());
+    assert_eq!(eval.violations.len(), 1);
+    assert_eq!(eval.violations[0].code, "invalid_target_source_path");
+
+    let mut whole_file = reg.clone();
+    whole_file.entries[0].sources[0].scope = "whole-file".into();
+    let files = ["build/gen/result.cc".into(), "gen/result.cc".into()];
+    let hits = contracts_boundaries::match_target_boundaries(&whole_file, &[], &files, None, root);
+    assert_eq!(hits, [&whole_file.entries[0]]);
+    let prepared = contracts_boundaries::BoundaryMatcher::new(&whole_file);
+    assert_eq!(hits, prepared.match_target(&[], &files, None, root));
+
+    fs::remove_file(root.join("build.cc")).unwrap();
+    let err = matcher
+        .evaluate_report(&json!(null), root, true)
+        .unwrap_err();
+    assert_eq!(err.violations()[0].code, "missing_source_path");
+    reg.entries[0].target_patterns.push("re:[".into());
+    let empty = build_compliant_template(&reg, true);
+    let err = evaluate_report(&reg, &empty, root, false).unwrap_err();
+    assert_eq!(err.violations()[0].code, "invalid_target_patterns");
+}
+
+#[test]
+fn conditional_targets_keep_per_boundary_assumption_errors_in_order() {
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut second = reg.entries[0].clone();
+    second.id = "ffi/second".into();
+    second.required_assumptions[0].id = "second".into();
+    reg.entries.push(second);
+    let mut report = build_compliant_template(&reg, true);
+    let first = &report["boundaries"][0]["assumptions"][0];
+    let second = &report["boundaries"][1]["assumptions"][0];
+    let progress = &report["progress"];
+    report["targets"] = json!([
+        {"target":"demo::tls::a","verdict":"conditional","assumptions":[second],"progress":progress},
+        {"target":"demo::tls::b","verdict":"conditional","assumptions":[first],"progress":progress},
+        {"target":"demo::tls::c","verdict":"conditional","assumptions":[null,first,{"id":"openssl_abi_contract"}],"progress":progress}
+    ]);
+    let eval = evaluate_report(&reg, &report, Path::new("."), false).unwrap();
+    let errors: Vec<_> = eval
+        .violations
+        .iter()
+        .map(|v| {
+            (
+                v.target.as_deref().unwrap(),
+                v.boundary_id.as_deref().unwrap(),
+                v.code.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (
+                "demo::tls::a",
+                "ffi/openssl-tls",
+                "missing_required_assumption"
+            ),
+            ("demo::tls::b", "ffi/second", "missing_required_assumption"),
+            (
+                "demo::tls::c",
+                "ffi/openssl-tls",
+                "invalid_assumption_entry"
+            ),
+            (
+                "demo::tls::c",
+                "ffi/openssl-tls",
+                "duplicate_reported_assumption"
+            ),
+            ("demo::tls::c", "ffi/openssl-tls", "weakened_assumption"),
+            ("demo::tls::c", "ffi/openssl-tls", "weakened_assumption"),
+            ("demo::tls::c", "ffi/second", "invalid_assumption_entry"),
+            (
+                "demo::tls::c",
+                "ffi/second",
+                "duplicate_reported_assumption"
+            ),
+            ("demo::tls::c", "ffi/second", "missing_required_assumption"),
+        ]
+    );
+}
+
+#[test]
+fn order_checks_skip_invalid_values_and_keep_duplicate_diagnostics() {
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut invalid = reg.entries[0].clone();
+    invalid.id = "!".into();
+    let mut earlier = invalid.clone();
+    earlier.id = "ffi/earlier".into();
+    reg.entries.extend([invalid, earlier.clone(), earlier]);
+    let sources = &mut reg.entries[0].sources;
+    let mut source = sources[0].clone();
+    source.path = "../bad".into();
+    sources.push(source.clone());
+    source.path = "a.cc".into();
+    sources.extend([source.clone(), source]);
+    let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+    let codes: Vec<_> = err.violations().iter().map(|v| v.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        [
+            "invalid_source_path",
+            "duplicate_source_path",
+            "unsorted_sources",
+            "invalid_entry_id",
+            "duplicate_entry_id",
+            "unsorted_entries"
+        ]
+    );
+}
+
+#[test]
+fn overlapping_files_match_once_and_keep_late_hits() {
+    let tmp = TempDir::new().unwrap();
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut shared = reg.entries[0].clone();
+    let mut other = shared.clone();
+    other.id = "ffi/z".into();
+    other.sources[0].path = "z.cc".into();
+    let files = ["a.cc", "b.cc", "c.cc", "z.cc", "a.cc", "b.cc"].map(String::from);
+    shared.sources = files[..3]
+        .iter()
+        .map(|file| {
+            let mut source = shared.sources[0].clone();
+            source.path.clone_from(file);
+            source
+        })
+        .collect();
+    reg.entries = (0..8)
+        .map(|i| {
+            let mut entry = shared.clone();
+            entry.id = format!("ffi/{i}");
+            entry
+        })
+        .collect();
+    reg.entries.push(other);
+    let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
+    // Scan every source once, then skip early indexed positions by ID and name.
+    assert!(matcher
+        .match_target(&[], &["unlisted.cc".into()], None, tmp.path())
+        .is_empty());
+    let first = matcher.match_target(&[], &files[..1], None, tmp.path());
+    assert_eq!(first.len(), 8);
+    let indexed = matcher.match_target(&["ffi/1".into()], &files[..1], Some("ffi/0"), tmp.path());
+    assert_eq!(indexed, first);
+    let hits = matcher.match_target(&[], &files, None, tmp.path());
+    assert_eq!(hits, reg.entries.iter().collect::<Vec<_>>());
+    assert_eq!(
+        matcher
+            .match_target(&[], &files[..3], None, tmp.path())
+            .len(),
+        8
+    );
 }
