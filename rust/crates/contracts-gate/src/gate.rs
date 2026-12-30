@@ -24,12 +24,12 @@ use contracts_boundaries::{
 use contracts_frontend_rust::{validate_coverage, WorkspaceCoverageReport};
 use contracts_incremental::{
     compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
-    load_replay_bundle, replay_bundle, BudgetEvaluation, BudgetThresholds, BundleManifest,
-    EquivalenceReport, ProofScope, ReplayOptions,
+    replay_bundle_with_manifest, BudgetEvaluation, BudgetThresholds, BundleManifest,
+    BundledTargetVerdict, EquivalenceReport, ProofScope, ReplayOptions,
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, reject_symlink_ancestors,
-    AnnotationStatus, ExitCode, ProfileConfig, ProgressRecord, ProofStatus,
+    AnnotationStatus, ExitCode, ProfileConfig, ProgressRecord, ProofStatus, SchemaError,
 };
 use contracts_sidecar::{
     scan_and_parse, ScanOptions, SidecarFile, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
@@ -626,6 +626,62 @@ fn resolve_boundary_registry_path(
     )))
 }
 
+// Keep the original row order for duplicate checks, Rust name matching and diagnostics.
+struct ReportedTarget<'a> {
+    target_id: &'a str,
+    qualified_name: &'a str,
+    source_file: &'a String,
+    annotation_status: AnnotationStatus,
+    proof_status: ProofStatus,
+    assumptions: &'a [String],
+    progress: Option<&'a ProgressRecord>,
+}
+
+struct ReportedProfile<'a> {
+    status: &'a str,
+    configuration_fingerprint: Option<String>,
+    unobserved_source_files: &'a [String],
+    functions: Vec<ReportedTarget<'a>>,
+}
+
+#[derive(Default)]
+struct ReplayTargets<'a> {
+    unindexed: &'a [BundledTargetVerdict],
+    runs: BTreeMap<&'a str, Vec<&'a [BundledTargetVerdict]>>,
+}
+
+impl<'a> ReplayTargets<'a> {
+    fn new(targets: &'a [BundledTargetVerdict], requests: usize) -> Self {
+        let mut rows = Self::default();
+        if requests <= 1 {
+            rows.unindexed = targets;
+        } else {
+            // Sealing normally produces one run per profile. Keep disjoint runs
+            // in encounter order for manifests that were supplied unsorted.
+            for run in targets.chunk_by(|a, b| a.profile_id == b.profile_id) {
+                rows.runs.entry(&run[0].profile_id).or_default().push(run);
+            }
+        }
+        rows
+    }
+
+    fn for_profile<'b>(
+        &'b self,
+        id: &'b str,
+    ) -> impl Iterator<Item = &'a BundledTargetVerdict> + 'b {
+        self.unindexed
+            .iter()
+            .filter(move |t| t.profile_id == id)
+            .chain(
+                self.runs
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|run| run.iter()),
+            )
+    }
+}
+
 struct LiveTargetInfo {
     qualified_name: String,
     source_file: String,
@@ -849,14 +905,19 @@ fn has_live_rust_sources(
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let rust_extension = path.extension().and_then(|s| s.to_str()) == Some("rs");
+            if !rust_extension && entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                continue;
+            }
             let Ok(rel) = path.strip_prefix(repo_root) else {
                 continue;
             };
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            if exclude_prefixes
-                .iter()
-                .any(|p| rel_posix == *p || rel_posix.starts_with(&format!("{p}/")))
-            {
+            if exclude_prefixes.iter().any(|p| {
+                rel_posix
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            }) {
                 continue;
             }
             let Ok(emeta) = fs::symlink_metadata(&path) else {
@@ -867,9 +928,7 @@ fn has_live_rust_sources(
             }
             if emeta.file_type().is_dir() {
                 stack.push(path);
-            } else if emeta.file_type().is_file()
-                && path.extension().and_then(|s| s.to_str()) == Some("rs")
-            {
+            } else if emeta.file_type().is_file() && rust_extension {
                 return true;
             }
         }
@@ -1088,8 +1147,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
 
     if let Some(ref clean_path) = req.clean_reference_bundle {
-        replay_bundle(clean_path, &replay_opts)?;
-        let (_, _, manifest) = load_replay_bundle(clean_path)?;
+        let (_, manifest) = replay_bundle_with_manifest(clean_path, &replay_opts)?;
         if manifest.targets.iter().any(|t| t.cache_hit) {
             return Err(GateError::Integrity(
                 "clean reference contains cached proof results".to_string(),
@@ -1145,8 +1203,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     }
 
     if let Some(ref inc_path) = req.incremental_bundle {
-        replay_bundle(inc_path, &replay_opts)?;
-        let (_, _, manifest) = load_replay_bundle(inc_path)?;
+        let (_, manifest) = replay_bundle_with_manifest(inc_path, &replay_opts)?;
         if manifest.proof_scope != ProofScope::Full {
             return Err(GateError::Integrity(format!(
                 "incremental_bundle must have proof_scope `full` for coverage gating (got `{}`)",
@@ -1263,8 +1320,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     }
 
     // 6. Assemble per-profile reports from explicit `profile_reports` and/or replay bundles.
-    let mut reports_by_pid: BTreeMap<String, ProfileReportInput> = BTreeMap::new();
+    let mut reports_by_pid: BTreeMap<&str, ReportedProfile<'_>> = BTreeMap::new();
     if let Some(ref explicit_reports) = req.profile_reports {
+        let replay = inc_manifest.as_ref().map(|bundle| {
+            (
+                bundle,
+                ReplayTargets::new(&bundle.targets, explicit_reports.len()),
+            )
+        });
         for pr in explicit_reports {
             if pr.id.trim().is_empty() {
                 return Err(GateError::InvalidInput(
@@ -1277,7 +1340,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     pr.id, pr.status
                 )));
             }
-            if reports_by_pid.contains_key(&pr.id) {
+            if reports_by_pid.contains_key(pr.id.as_str()) {
                 return Err(GateError::InvalidInput(format!(
                     "duplicate profile report for `{}`",
                     pr.id
@@ -1321,11 +1384,9 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             }
             // A caller-supplied summary cannot overwrite a replayed outcome,
             // omit its assumptions or add a claim absent from the bundle.
-            if let Some(bundle) = inc_manifest.as_ref() {
-                let rows: BTreeMap<_, _> = bundle
-                    .targets
-                    .iter()
-                    .filter(|t| t.profile_id == pr.id)
+            if let Some((bundle, targets)) = &replay {
+                let rows: BTreeMap<_, _> = targets
+                    .for_profile(&pr.id)
                     .map(|t| (t.target_id.as_str(), t))
                     .collect();
                 if bundle
@@ -1353,12 +1414,31 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     );
                 }
             }
-            let mut normalized = pr.clone();
-            normalized.configuration_fingerprint = fp;
-            reports_by_pid.insert(pr.id.clone(), normalized);
+            reports_by_pid.insert(
+                &pr.id,
+                ReportedProfile {
+                    status: &pr.status,
+                    configuration_fingerprint: fp,
+                    unobserved_source_files: &pr.unobserved_source_files,
+                    functions: pr
+                        .functions
+                        .iter()
+                        .map(|f| ReportedTarget {
+                            target_id: &f.target_id,
+                            qualified_name: &f.qualified_name,
+                            source_file: &f.source_file,
+                            annotation_status: f.annotation_status,
+                            proof_status: f.proof_status,
+                            assumptions: &f.assumptions,
+                            progress: f.progress.as_ref(),
+                        })
+                        .collect(),
+                },
+            );
         }
     } else if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
         // Derive per-profile inputs directly from the verified replay bundle.
+        let replay = ReplayTargets::new(&bundle.targets, bundle.profiles.len());
         for (pid, pcfg) in &bundle.profiles {
             if !matches!(
                 pcfg.status.as_str(),
@@ -1369,33 +1449,25 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     pcfg.status
                 )));
             }
-            let fns: Vec<ProfileReportTarget> = bundle
-                .targets
-                .iter()
-                .filter(|t| t.profile_id == *pid)
-                .map(|t| ProfileReportTarget {
-                    target_id: t.target_id.clone(),
-                    qualified_name: t.qualified_name.clone(),
-                    source_file: t.source_file.clone(),
+            let functions = replay
+                .for_profile(pid)
+                .map(|t| ReportedTarget {
+                    target_id: &t.target_id,
+                    qualified_name: &t.qualified_name,
+                    source_file: &t.source_file,
                     annotation_status: t.annotation_status,
                     proof_status: t.outcome,
-                    assumptions: t.assumptions.clone(),
-                    progress: Some(t.progress.clone()),
+                    assumptions: &t.assumptions,
+                    progress: Some(&t.progress),
                 })
                 .collect();
             reports_by_pid.insert(
-                pid.clone(),
-                ProfileReportInput {
-                    id: pid.clone(),
-                    status: pcfg.status.clone(),
-                    std: pcfg.std.clone(),
-                    mode: pcfg.mode.clone(),
-                    configuration: Some(pcfg.configuration.clone()),
+                pid,
+                ReportedProfile {
+                    status: &pcfg.status,
                     configuration_fingerprint: Some(pcfg.configuration_fingerprint.clone()),
-                    source_revision: bundle.source_revision.clone(),
-                    source_dirty: bundle.source_dirty,
-                    unobserved_source_files: Vec::new(),
-                    functions: fns,
+                    unobserved_source_files: &[],
+                    functions,
                 },
             );
         }
@@ -1453,7 +1525,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             .count();
         let live_pending = live_targets.len() - live_ready;
 
-        let Some(pr) = reports_by_pid.get(pid) else {
+        let Some(pr) = reports_by_pid.remove(pid.as_str()) else {
             unexamined_profiles.push(pid.clone());
             blockers.push(
                 GateBlocker::incomplete(
@@ -1477,7 +1549,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             continue;
         };
 
-        match pr.status.as_str() {
+        match pr.status {
             "unexamined" => {
                 unexamined_profiles.push(pid.clone());
                 blockers.push(
@@ -1530,15 +1602,19 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         }
 
         // Index reported functions for this profile & reject duplicates.
-        let mut reported_by_tid: BTreeMap<&str, &ProfileReportTarget> = BTreeMap::new();
+        let mut reported_by_tid = BTreeMap::new();
+        let mut reported_by_qname = BTreeMap::new();
         for f in &pr.functions {
-            if reported_by_tid.insert(f.target_id.as_str(), f).is_some() {
+            if reported_by_tid.insert(f.target_id, f).is_some() {
                 return Err(GateError::Integrity(format!(
                     "duplicate target_id `{}` in profile `{pid}` report",
                     f.target_id
                 )));
             }
-            if let Some(ref prog) = f.progress {
+            if using_rust_inventory {
+                reported_by_qname.entry(f.qualified_name).or_insert(f);
+            }
+            if let Some(prog) = f.progress {
                 if let Err(e) = prog.validate() {
                     blockers.push(
                         GateBlocker::policy(
@@ -1546,7 +1622,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             format!("profile `{pid}` target `{}`: {e}", f.target_id),
                         )
                         .with_profile(pid.clone())
-                        .with_target(f.target_id.clone()),
+                        .with_target(f.target_id),
                     );
                 }
                 if prog.outcome == ProofStatus::Proved {
@@ -1559,7 +1635,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             ),
                         )
                         .with_profile(pid.clone())
-                        .with_target(f.target_id.clone()),
+                        .with_target(f.target_id),
                     );
                 }
             }
@@ -1578,7 +1654,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         ),
                     )
                     .with_profile(pid.clone())
-                    .with_target(f.target_id.clone()),
+                    .with_target(f.target_id),
                 );
             }
             if f.proof_status == ProofStatus::Proved && !f.assumptions.is_empty() {
@@ -1592,7 +1668,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         ),
                     )
                     .with_profile(pid.clone())
-                    .with_target(f.target_id.clone()),
+                    .with_target(f.target_id),
                 );
             }
             if !f.assumptions.is_empty() {
@@ -1602,13 +1678,6 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
         // Reconcile EVERY live target (C++ sidecar or Rust workspace definition)
         // against this examined profile.
-        let mut reported_by_qname: BTreeMap<&str, &ProfileReportTarget> = BTreeMap::new();
-        for f in &pr.functions {
-            reported_by_qname
-                .entry(f.qualified_name.as_str())
-                .or_insert(f);
-        }
-
         let mut missing_live = 0usize;
         let mut pending_live = 0usize;
         let mut checked_count = 0usize;
@@ -1618,7 +1687,9 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         for (tid, live_t) in live_targets {
             let matched_rep = reported_by_tid.get(tid.as_str()).copied().or_else(|| {
                 if !live_t.require_exact_source_file {
-                    reported_by_qname.get(live_t.qualified_name.as_str()).copied()
+                    reported_by_qname
+                        .get(live_t.qualified_name.as_str())
+                        .copied()
                 } else {
                     None
                 }
@@ -1646,11 +1717,13 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     }
                 }
                 Some(rep) => {
-                    matched_reported_ids.insert(rep.target_id.as_str());
+                    if using_rust_inventory {
+                        matched_reported_ids.insert(rep.target_id);
+                    }
                     // Enforce exact qualified_name (and source_file for sidecars) to prevent spoofing!
                     if rep.qualified_name != live_t.qualified_name
                         || (live_t.require_exact_source_file
-                            && rep.source_file != live_t.source_file)
+                            && rep.source_file != &live_t.source_file)
                     {
                         return Err(GateError::Integrity(format!(
                             "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live inventory has (`{}`, `{}`)",
@@ -1683,7 +1756,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             rep.proof_status,
                             ProofStatus::Conditional | ProofStatus::Proved
                         )
-                        && !accepted_bundle_inputs.contains(&(pid.as_str(), rep.target_id.as_str()));
+                        && !accepted_bundle_inputs.contains(&(pid.as_str(), rep.target_id));
                     let outcome = if rejected {
                         ProofStatus::Unproved
                     } else {
@@ -1716,12 +1789,15 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         }
                     }
 
-                    // Match EVERY live target against #219 boundary registry regardless of whether
-                    // rep.assumptions is empty, populating exact assumption categories/descriptions!
+                    // Only the generated audit needs these rows, including targets
+                    // with no reported assumptions. Explicit reports are evaluated below.
+                    if req.boundary_report.is_some() {
+                        continue;
+                    }
                     let boundary_file = if live_t.require_exact_source_file {
                         &live_t.source_file
                     } else {
-                        &rep.source_file
+                        rep.source_file
                     };
                     let matched = matcher.match_target(
                         std::slice::from_ref(&live_t.qualified_name),
@@ -1760,7 +1836,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             "file": boundary_file,
                             "verdict": outcome.to_string(),
                             "assumptions": assumption_objs,
-                            "progress": rep.progress.as_ref().map(|p| json!({
+                            "progress": rep.progress.map(|p| json!({
                                 "outcome": p.outcome.to_string(),
                                 "discharged_by_safety": p.discharged_by_safety,
                                 "premises": p.premises,
@@ -1802,7 +1878,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         if using_rust_inventory {
             let mut unknown_count = 0usize;
             for rep in &pr.functions {
-                if !matched_reported_ids.contains(rep.target_id.as_str()) {
+                if !matched_reported_ids.contains(rep.target_id) {
                     unknown_count += 1;
                     if unknown_count <= 20 {
                         blockers.push(
@@ -1814,7 +1890,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                                 ),
                             )
                             .with_profile(pid.clone())
-                            .with_target(rep.target_id.clone()),
+                            .with_target(rep.target_id),
                         );
                     }
                 }
@@ -1834,14 +1910,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
         profile_summaries.push(ProfileGateSummary {
             profile_id: pid.clone(),
-            status: pr.status.clone(),
-            configuration_fingerprint: pr.configuration_fingerprint.clone(),
+            status: pr.status.to_owned(),
+            configuration_fingerprint: pr.configuration_fingerprint,
             live_expected_targets: live_targets.len(),
             ready_targets: live_ready,
             pending_targets: live_pending,
             checked_targets: checked_count,
             missing_live_targets: missing_live,
-            unobserved_source_files: pr.unobserved_source_files.clone(),
+            unobserved_source_files: pr.unobserved_source_files.to_vec(),
             verdict_counts,
         });
     }
@@ -2010,8 +2086,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         report_sha256: String::new(),
     };
 
-    let digest_payload = serde_json::to_value(&report)?;
-    report.report_sha256 = canonical_json_sha256(&digest_payload)?;
+    report.report_sha256 = canonical_json_sha256(&report).map_err(|err| match err {
+        SchemaError::Json(source) => GateError::Json(source),
+        other => GateError::Schema(other),
+    })?;
     Ok(report)
 }
 
@@ -2094,6 +2172,29 @@ fn no_change_budget(
         ));
     };
     Ok(evaluate_budgets(cold, Some(warm), None, thresholds)?)
+}
+
+#[cfg(test)]
+mod rust_source_tests {
+    use super::*;
+
+    #[test]
+    fn rust_source_detection_keeps_directory_and_exclusion_semantics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let roots = ["src".to_string()];
+        fs::create_dir_all(repo.join("src/core")).unwrap();
+        fs::create_dir_all(repo.join("src/core2")).unwrap();
+        fs::write(repo.join("src/core/lib.rs"), "").unwrap();
+        fs::write(repo.join("src/core2/lib.rs.bak"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../core/lib.rs", repo.join("src/core2/link.rs")).unwrap();
+
+        let excluded = ["src/core".to_string()];
+        assert!(!has_live_rust_sources(repo, &roots, &excluded));
+        fs::write(repo.join("src/core2/lib.rs"), "").unwrap();
+        assert!(has_live_rust_sources(repo, &roots, &excluded));
+    }
 }
 
 #[cfg(test)]

@@ -390,6 +390,49 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
         .iter()
         .any(|b| b.code == "profile-replay-mismatch"));
 
+    // The digest covers the canonical report with its digest field still empty.
+    let mut payload = serde_json::to_value(&mismatch).unwrap();
+    payload["report_sha256"] = json!("");
+    assert_eq!(
+        mismatch.report_sha256,
+        canonical_json_sha256(&payload).unwrap()
+    );
+
+    // A valid manifest can interleave profiles. Both supplied and derived reports
+    // must still account for every row. Keep a failing input on each path.
+    let manifest_path = inc_dir.join(contracts_incremental::BUNDLE_MANIFEST_FILENAME);
+    let original = fs::read(&manifest_path).unwrap();
+    let mut manifest: contracts_incremental::BundleManifest =
+        serde_json::from_slice(&original).unwrap();
+    assert_ne!(
+        manifest.targets[1].profile_id,
+        manifest.targets[2].profile_id
+    );
+    manifest.targets.swap(1, 2);
+    manifest.bundle_sha256 = manifest.compute_bundle_sha256().unwrap();
+    atomic_write_json(&manifest_path, &manifest).unwrap();
+    let interleaved = evaluate_coverage_gate(&promoted).unwrap();
+    assert_eq!(interleaved.blockers, mismatch.blockers);
+    let mut single = req.clone();
+    single.profile_reports.as_mut().unwrap().truncate(1);
+    let partial = evaluate_coverage_gate(&single).unwrap();
+    assert!(!partial.whole_project_complete);
+    assert!(!partial
+        .blockers
+        .iter()
+        .any(|b| b.code == "profile-replay-mismatch"));
+
+    let mut derived = req.clone();
+    derived.profile_reports = None;
+    derived.top_level_source_dirty = true;
+    let dirty = evaluate_coverage_gate(&derived).unwrap();
+    assert_eq!(dirty.profiles, pass_rep.profiles);
+    assert!(dirty
+        .blockers
+        .iter()
+        .any(|b| b.code == "dirty-working-tree"));
+    fs::write(&manifest_path, original).unwrap();
+
     let mut substituted = req.clone();
     substituted.require_seastar_registry = true;
     assert!(matches!(
@@ -666,6 +709,20 @@ fn review_cycle1_findings_5_6_7_8_10_regressions() {
         "expected missing_required_assumption blocker: {:?}",
         rep_no_assump.blockers
     );
+
+    // Even an invalid explicit report replaces the generated audit only.
+    let mut explicit = req_no_assump.clone();
+    explicit.boundary_report = Some(Value::Null);
+    let invalid = evaluate_coverage_gate(&explicit).unwrap();
+    assert_eq!(invalid.profiles, rep_no_assump.profiles);
+    assert!(invalid
+        .blockers
+        .iter()
+        .any(|b| b.code == "boundary/invalid_report_type"));
+    assert!(!invalid
+        .blockers
+        .iter()
+        .any(|b| b.code == "boundary/missing_required_assumption"));
 
     // 6b. Spoofing qualified_name or source_file in profile_reports fails closed with Exit 2 (Integrity)!
     let mut spoofed = make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]);
