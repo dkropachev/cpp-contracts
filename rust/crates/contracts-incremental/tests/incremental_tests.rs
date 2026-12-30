@@ -263,7 +263,7 @@ fn demo_toolchain() -> ToolchainIdentity {
 
 fn full_scope_passing_checker(
     closure: &contracts_incremental::TargetDependencyClosure,
-    key_inputs: &CacheKeyInputs,
+    key_inputs: &contracts_incremental::PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
     let mut out = default_source_contract_check(closure, key_inputs)?;
     let verdict_sha = sha256_bytes(format!("verdict:{}", closure.target_id).as_bytes());
@@ -675,6 +675,9 @@ fn cache_store_fails_closed_on_tamper_cross_profile_swap_and_symlinks() {
     let mut gen_in = BTreeMap::new();
     gen_in.insert("seed".to_string(), json!("deterministic-v1"));
 
+    let expected_key = key_dev.compute_key().unwrap();
+    let key_dev = key_dev.prepare().unwrap();
+    assert_eq!(key_dev.key(), expected_key);
     let entry = CacheEntry::build(
         &key_dev,
         AnnotationStatus::Ready,
@@ -706,10 +709,16 @@ fn cache_store_fails_closed_on_tamper_cross_profile_swap_and_symlinks() {
 
     // 2. Cross-profile cache swap: copy a valid dev entry under debug's key filename -> rejected!
     store.store(&key_dev, &entry).unwrap();
-    let mut key_debug = key_dev.clone();
+    let mut key_debug = key_dev.inputs().clone();
     key_debug.profile_id = "c++23-debug".to_string();
     key_debug.profile_configuration_fingerprint = "f".repeat(64);
-    let debug_path = store.entry_path(&key_debug.compute_key().unwrap()).unwrap();
+    let key_debug = key_debug.prepare().unwrap();
+    let debug_path = store.entry_path(key_debug.key()).unwrap();
+    assert!(matches!(
+        store.store(&key_debug, &entry),
+        Err(IncrementalError::Integrity(_))
+    ));
+    assert!(!debug_path.exists());
     fs::copy(&saved_path, &debug_path).unwrap();
     assert!(matches!(
         store.lookup(&key_debug),
@@ -1084,6 +1093,7 @@ fn review_cycle1_findings_1_2_3_4_9_11_12_regressions() {
         assumptions: vec![],
         progress_premises: vec!["scheduler:fair".to_string()],
     };
+    let key_in = key_in.prepare().unwrap();
     let make_full_checks = |verdict: &str, extra_status: Option<&str>| {
         let mut checks = BTreeMap::new();
         checks.insert(

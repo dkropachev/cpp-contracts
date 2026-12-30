@@ -493,7 +493,7 @@ pub fn run_seastar_full_verification(
     catalog.recheck_projections(opts.max_workers)?;
     let check_target =
         |closure: &contracts_incremental::TargetDependencyClosure,
-         inputs: &contracts_incremental::CacheKeyInputs| catalog.check(closure, inputs);
+         inputs: &contracts_incremental::PreparedCacheKey| catalog.check(closure, inputs);
 
     // Cold / Clean pass across all 6 profiles × 310 sidecar-backed sources (53,736 entries).
     // Drop each large 53k-target BundleManifest immediately after recording its scalar telemetry

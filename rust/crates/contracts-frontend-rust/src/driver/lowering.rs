@@ -302,7 +302,7 @@ fn shared_expr_type(expr: &SharedExpr) -> &SharedType {
 struct Body<'a> {
     width: u16,
     parameters: BTreeMap<&'a str, &'a SharedParameter>,
-    pure_callees: &'a BTreeMap<String, SharedVerificationUnit>,
+    pure_callees: &'a BTreeMap<&'a str, &'a SharedVerificationUnit>,
     slots: BTreeMap<String, SharedExpr>,
     has_invokes: bool,
     next: usize,
@@ -743,6 +743,12 @@ fn projections_are_readonly(projections: &[Value]) -> bool {
         .all(|p| p.get("exclusive").and_then(Value::as_bool) == Some(false))
 }
 
+pub(super) fn needs_separate_verification() -> Translation {
+    unsupported("control flow, dependencies or state need separate verification")
+}
+
+/// Only unresolved dependencies can benefit from another pass. Return None
+/// for these so their diagnostic is built once if lowering never succeeds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn translate(
     f: &RawRustFunction,
@@ -752,18 +758,22 @@ pub(super) fn translate(
     profile: &str,
     receipt: &str,
     width: u16,
-    pure_callees: &BTreeMap<String, SharedVerificationUnit>,
-) -> Result<Translation> {
+    pure_callees: &BTreeMap<&str, &SharedVerificationUnit>,
+) -> Result<Option<Translation>> {
     if let Some(reason) = &f.unsupported_reason {
-        return Ok(unsupported(reason));
+        return Ok(Some(unsupported(reason)));
     }
     let Some(source_sha256) = source_sha256 else {
-        return Ok(unsupported("missing compiler source text"));
+        return Ok(Some(unsupported("missing compiler source text")));
     };
-    let all_deps_inlinable = f
-        .dependencies
-        .iter()
-        .all(|d| d.kind == "internal" && pure_callees.contains_key(&d.def_hash));
+    for dependency in &f.dependencies {
+        if dependency.kind != "internal" {
+            return Ok(Some(needs_separate_verification()));
+        }
+        if !pure_callees.contains_key(dependency.def_hash.as_str()) {
+            return Ok(None);
+        }
+    }
     let has_tagged_result = f
         .result_variants
         .as_array()
@@ -781,13 +791,11 @@ pub(super) fn translate(
         && f.induction.is_null()
         && f.unrolled_backedges == 0
         && !f.body.is_null();
-    if !all_deps_inlinable || !pure_scalar_shape {
-        return Ok(unsupported(
-            "control flow, dependencies or state need separate verification",
-        ));
+    if !pure_scalar_shape {
+        return Ok(Some(needs_separate_verification()));
     }
     let Some(return_type) = ty(&f.result_type, width)? else {
-        return Ok(unsupported("non-scalar result"));
+        return Ok(Some(unsupported("non-scalar result")));
     };
     let mut parameters = Vec::new();
     let mut param_ids: Vec<&str> = Vec::new();
@@ -796,7 +804,7 @@ pub(super) fn translate(
             if !body_uses_param(&f.body, &p.id) {
                 continue;
             }
-            return Ok(unsupported("non-scalar parameter"));
+            return Ok(Some(unsupported("non-scalar parameter")));
         };
         if p.name.is_empty()
             || matches!(p.name.as_str(), "_" | "result")
@@ -807,7 +815,7 @@ pub(super) fn translate(
             if !body_uses_param(&f.body, &p.id) {
                 continue;
             }
-            return Ok(unsupported("missing or ambiguous parameter name"));
+            return Ok(Some(unsupported("missing or ambiguous parameter name")));
         }
         let source_type = p.ty["source_type"].as_str().unwrap_or("bool").into();
         param_ids.push(p.id.as_str());
@@ -832,7 +840,7 @@ pub(super) fn translate(
     };
     let expr = body.stmt(&f.body, &return_type)?;
     let Some(mut contract) = contract(annotation, &parameters, &return_type, width) else {
-        return Ok(unsupported("unresolved contract annotation"));
+        return Ok(Some(unsupported("unresolved contract annotation")));
     };
     if annotation.is_some() {
         let push_variant_inv = |name: &str, variants: &[Value], requires: &mut Vec<String>| {
@@ -921,7 +929,7 @@ pub(super) fn translate(
         fingerprint: String::new(),
     }
     .seal()?;
-    Ok(Translation::Shared {
+    Ok(Some(Translation::Shared {
         unit: Box::new(unit),
-    })
+    }))
 }

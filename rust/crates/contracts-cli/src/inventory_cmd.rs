@@ -9,8 +9,8 @@
 mod rust;
 
 use contracts_frontend_cpp::{
-    load_compile_commands, merge_cross_profile_variants, CombinedDurableInventory, LibClang,
-    ProfileInventory, ProfileSpec, ScopeFilter,
+    load_compile_commands, CombinedDurableInventory, CppFrontendError, LibClang, ProfileInventory,
+    ProfileSpec, ScopeFilter,
 };
 use contracts_frontend_rust::{
     inventory_workspace_coverage, partition_feature_space, FeatureSpace, PinnedDriver,
@@ -266,6 +266,40 @@ pub fn run<W1: Write, W2: Write>(
     }
 }
 
+// The CLI builds profiles and their functions from ID-keyed BTreeMaps.
+// Validate those invariants before creating a run. Only the durable writer
+// needs to compute binding keys and materialize cross-profile variants.
+fn cpp_unexamined_profiles(profiles: &[ProfileInventory]) -> Result<Vec<String>, CppFrontendError> {
+    if let Some(pair) = profiles.windows(2).find(|p| p[0].id >= p[1].id) {
+        return Err(CppFrontendError::Durable(if pair[0].id == pair[1].id {
+            format!("duplicate profile `{}` in multi-profile merge", pair[1].id)
+        } else {
+            "unordered profile IDs".into()
+        }));
+    }
+
+    let mut unexamined = Vec::new();
+    for profile in profiles {
+        if profile.status == "unexamined" {
+            unexamined.push(profile.id.clone());
+        }
+        if profile.status != "inventoried" {
+            continue;
+        }
+        if let Some(pair) = profile.functions.windows(2).find(|f| f[0].id >= f[1].id) {
+            return Err(CppFrontendError::Durable(if pair[0].id == pair[1].id {
+                format!(
+                    "duplicate function id `{}` within profile `{}`",
+                    pair[1].id, profile.id
+                )
+            } else {
+                format!("unordered function IDs within profile `{}`", profile.id)
+            }));
+        }
+    }
+    Ok(unexamined)
+}
+
 fn run_cpp_inventory<W1: Write, W2: Write>(
     ctx: &InventoryContext<'_>,
     out: &mut W1,
@@ -411,8 +445,8 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
         profile_inventories.push(inv);
     }
 
-    let merged = match merge_cross_profile_variants(&profile_inventories) {
-        Ok(m) => m,
+    let unexamined_profiles = match cpp_unexamined_profiles(&profile_inventories) {
+        Ok(ids) => ids,
         Err(e) => {
             let _ = writeln!(err, "contracts inventory: cross-profile merge failed: {e}");
             return ExitCode::ToolOrIntegrityError;
@@ -544,7 +578,7 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
         total_functions,
         total_records,
         profiles: profile_summaries,
-        unexamined_profiles: merged.unexamined_profiles,
+        unexamined_profiles,
         unobserved_source_files: all_unobserved.into_iter().collect(),
     };
 

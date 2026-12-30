@@ -136,7 +136,35 @@ struct CanonicalKeyPayload<'a> {
     transitive_headers_sha256: &'a str,
 }
 
+/// Immutable inputs paired with the key derived from them. Only
+/// `CacheKeyInputs::prepare` constructs this pair, never the cache file.
+#[derive(Debug)]
+pub struct PreparedCacheKey {
+    inputs: CacheKeyInputs,
+    key: String,
+}
+
+impl PreparedCacheKey {
+    pub fn inputs(&self) -> &CacheKeyInputs {
+        &self.inputs
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn into_key(self) -> String {
+        self.key
+    }
+}
+
 impl CacheKeyInputs {
+    /// Validate and derive the key once for lookup, entry construction and storage.
+    pub fn prepare(self) -> Result<PreparedCacheKey, IncrementalError> {
+        let key = self.compute_key()?;
+        Ok(PreparedCacheKey { inputs: self, key })
+    }
+
     /// Validate every field fail-closed and return canonical `pik:v1:<hex64>`.
     pub fn compute_key(&self) -> Result<String, IncrementalError> {
         self.validate()?;
@@ -409,7 +437,7 @@ impl CacheEntry {
     /// Construct a sealed `CacheEntry` from validated key inputs and proof results.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
-        key_inputs: &CacheKeyInputs,
+        prepared: &PreparedCacheKey,
         annotation_status: AnnotationStatus,
         outcome: ProofStatus,
         progress: ProgressRecord,
@@ -417,14 +445,14 @@ impl CacheEntry {
         obligations: BTreeMap<String, String>,
         generated_inputs: BTreeMap<String, Value>,
     ) -> Result<Self, IncrementalError> {
-        let key = key_inputs.compute_key()?;
+        let key_inputs = prepared.inputs();
         let sorted_assumptions = canonical_sorted_dedup(&key_inputs.assumptions);
         let mut normalized_progress = progress;
         normalized_progress.premises = canonical_sorted_dedup(&key_inputs.progress_premises);
 
         let mut entry = Self {
             schema_version: CACHE_SCHEMA_VERSION,
-            proof_input_key: key,
+            proof_input_key: prepared.key.clone(),
             profile_id: key_inputs.profile_id.clone(),
             profile_configuration_fingerprint: key_inputs.profile_configuration_fingerprint.clone(),
             target_id: key_inputs.target_id.clone(),
@@ -596,17 +624,17 @@ impl CacheStore {
     /// Persist a validated `CacheEntry` atomically, refusing symlinks.
     pub fn store(
         &self,
-        key_inputs: &CacheKeyInputs,
+        prepared: &PreparedCacheKey,
         entry: &CacheEntry,
     ) -> Result<PathBuf, IncrementalError> {
-        let expected_key = key_inputs.compute_key()?;
+        let expected_key = prepared.key();
         if entry.proof_input_key != expected_key {
             return Err(IncrementalError::Integrity(format!(
                 "cache entry proof_input_key `{}` does not match computed key `{expected_key}`",
                 entry.proof_input_key
             )));
         }
-        self.verify_entry_matches_inputs(entry, key_inputs, &expected_key)?;
+        self.verify_entry_matches_inputs(entry, prepared.inputs(), expected_key)?;
         entry.validate_semantics()?;
 
         let expected_sha = entry.compute_record_sha256()?;
@@ -618,21 +646,24 @@ impl CacheStore {
         }
 
         reject_symlink_ancestors(&self.version_dir, Some(&self.root))?;
-        let path = self.entry_path(&expected_key)?;
+        let path = self.entry_path(expected_key)?;
         atomic_write_json(&path, entry)?;
         Ok(path)
     }
 
-    /// Look up a cached entry by `key_inputs`.
+    /// Look up a cached entry by its prepared key and verify it against the inputs.
     ///
     /// - Returns `Ok(None)` ONLY when no entry file exists for this key.
     /// - Returns `Err(IncrementalError::Integrity(_))` fail-closed if the file
     ///   is a symlink, corrupt JSON, has unknown fields, fails `record_sha256`
     ///   recomputation (tampered!), fails any key-dimension check (cross-profile
     ///   swap, stale digest, altered assumptions/premises), or fails soundness/receipt checks!
-    pub fn lookup(&self, key_inputs: &CacheKeyInputs) -> Result<Option<CacheEntry>, IncrementalError> {
-        let expected_key = key_inputs.compute_key()?;
-        let path = self.entry_path(&expected_key)?;
+    pub fn lookup(
+        &self,
+        prepared: &PreparedCacheKey,
+    ) -> Result<Option<CacheEntry>, IncrementalError> {
+        let expected_key = prepared.key();
+        let path = self.entry_path(expected_key)?;
 
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -671,7 +702,7 @@ impl CacheStore {
             )));
         }
 
-        self.verify_entry_matches_inputs(&entry, key_inputs, &expected_key)?;
+        self.verify_entry_matches_inputs(&entry, prepared.inputs(), expected_key)?;
         entry.validate_semantics()?;
 
         Ok(Some(entry))

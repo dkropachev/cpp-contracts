@@ -26,9 +26,9 @@
 use contracts_boundaries::{build_compliant_template, load_registry};
 use contracts_incremental::{
     contracts_verify, contracts_verify_source_check, replay_bundle, run_incremental_pass_parallel,
-    verify_incremental_equivalence, CacheKeyInputs, CacheStore, CheckReceipt, IncrementalError,
-    IncrementalPassConfig, ProofScope, ReplayOptions, TargetCheckOutput, TargetDependencyClosure,
-    ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+    verify_incremental_equivalence, CacheStore, CheckReceipt, IncrementalError,
+    IncrementalPassConfig, PreparedCacheKey, ProofScope, ReplayOptions, TargetCheckOutput,
+    TargetDependencyClosure, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, sha256_bytes, AnnotationStatus, ProfileConfig,
@@ -552,16 +552,16 @@ fn control_toolchain() -> ToolchainIdentity {
 
 fn control_full_checker(
     closure: &TargetDependencyClosure,
-    key_inputs: &CacheKeyInputs,
+    prepared: &PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
-    let mut out = contracts_verify_source_check(closure, key_inputs)?;
-    let outcome = if !key_inputs.assumptions.is_empty() {
+    let mut out = contracts_verify_source_check(closure, prepared)?;
+    let outcome = if !prepared.inputs().assumptions.is_empty() {
         ProofStatus::Conditional
     } else {
         ProofStatus::Proved
     };
     let verdict_sha = sha256_bytes(format!("verdict:{}:{outcome}", closure.target_id).as_bytes());
-    let thm_sha = sha256_bytes(format!("theorem:{}", key_inputs.theorem_digest).as_bytes());
+    let thm_sha = sha256_bytes(format!("theorem:{}", prepared.inputs().theorem_digest).as_bytes());
     let mut retained = BTreeMap::new();
     retained.insert("checked-artifacts/checked".to_string(), verdict_sha.clone());
     retained.insert("checked-artifacts/checked.verdict".to_string(), verdict_sha);
