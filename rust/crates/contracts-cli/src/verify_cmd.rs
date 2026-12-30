@@ -760,6 +760,17 @@ fn verify_rust_manifest(
     let mut cell_summaries: Vec<String> = Vec::new();
     let mut verified_dep_crates = BTreeSet::new();
     let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct TargetBuildKey {
+        cargo_profile: String,
+        pkg: String,
+        target_label: String,
+        pkg_features: Vec<String>,
+        no_default: bool,
+        cfgs: Vec<String>,
+        rustflags: Vec<String>,
+    }
+    let mut verified_target_builds: BTreeSet<TargetBuildKey> = BTreeSet::new();
 
     for (cell_idx, ((prof_label, cargo_profile), (cell_features, cell_no_default))) in
         run_cells.enumerate()
@@ -808,6 +819,22 @@ fn verify_rust_manifest(
                             pkg_features.push(rf.clone());
                         }
                     }
+                }
+            }
+            pkg_features.sort();
+            pkg_features.dedup();
+            if args.feature_plan {
+                let build_key = TargetBuildKey {
+                    cargo_profile: cargo_profile.clone(),
+                    pkg: pkg.clone(),
+                    target_label: target_kind.label(),
+                    pkg_features: pkg_features.clone(),
+                    no_default: *cell_no_default,
+                    cfgs: cell_cfgs.clone(),
+                    rustflags: cell_rustflags.clone(),
+                };
+                if !verified_target_builds.insert(build_key) {
+                    continue;
                 }
             }
             // Always clean only `pkg` when reusing a shared target dir so `RUSTC_WRAPPER`
