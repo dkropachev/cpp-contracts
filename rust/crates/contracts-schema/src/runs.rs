@@ -415,6 +415,19 @@ pub fn load_run_manifest(run_dir: &Path) -> Result<RunManifest, SchemaError> {
 /// 3. Exact cryptographic match of `terminal_seal`.
 /// 4. Exact SHA-256 match and valid JSON object structure for every listed artifact.
 pub fn validate_run_seal(run_dir: &Path) -> Result<ValidatedRun, SchemaError> {
+    validate_run_seal_with_bytes(run_dir, |_| false).map(|(run, _)| run)
+}
+
+/// Original bytes of sealed artifacts, keyed by the exact artifact filename.
+pub type RunArtifactBytes = BTreeMap<String, Vec<u8>>;
+
+/// Validate the entire run as in [`validate_run_seal`]. When `retain_bytes`
+/// selects the sealed manifest, also return the exact buffers hashed and
+/// parsed during validation. No artifact data is returned on failure.
+pub fn validate_run_seal_with_bytes(
+    run_dir: &Path,
+    retain_bytes: impl FnOnce(&RunManifest) -> bool,
+) -> Result<(ValidatedRun, RunArtifactBytes), SchemaError> {
     let manifest = load_run_manifest(run_dir)?;
 
     match manifest.state {
@@ -486,6 +499,8 @@ pub fn validate_run_seal(run_dir: &Path) -> Result<ValidatedRun, SchemaError> {
         )));
     }
 
+    let retain_bytes = retain_bytes(&manifest);
+    let mut raw = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     for (name, expected_digest) in &manifest.artifacts {
         if !is_valid_artifact_filename(name) {
@@ -513,12 +528,16 @@ pub fn validate_run_seal(run_dir: &Path) -> Result<ValidatedRun, SchemaError> {
                 "artifact `{name}` must be a JSON object"
             )));
         }
+        if retain_bytes {
+            raw.insert(name.clone(), bytes);
+        }
         artifacts.insert(name.clone(), parsed);
     }
 
-    Ok(ValidatedRun {
+    let run = ValidatedRun {
         directory: run_dir.to_path_buf(),
         manifest,
         artifacts,
-    })
+    };
+    Ok((run, raw))
 }

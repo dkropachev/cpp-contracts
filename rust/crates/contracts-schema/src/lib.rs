@@ -35,7 +35,8 @@ pub use reports::{
     REPORT_SCHEMA_VERSION,
 };
 pub use runs::{
-    compute_terminal_seal, load_run_manifest, validate_run_seal, RunManager, RunManifest, RunState,
-    ValidatedRun, RUN_KIND, RUN_MANIFEST_FILENAME, RUN_SCHEMA_VERSION,
+    compute_terminal_seal, load_run_manifest, validate_run_seal, validate_run_seal_with_bytes,
+    RunArtifactBytes, RunManager, RunManifest, RunState, ValidatedRun, RUN_KIND,
+    RUN_MANIFEST_FILENAME, RUN_SCHEMA_VERSION,
 };
 pub use status::{AnnotationStatus, BoundaryVerdict, ProgressRecord, ProofStatus};

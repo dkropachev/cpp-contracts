@@ -20,11 +20,12 @@ pub use budgets::{
 };
 pub use bundle::{
     compare_clean_and_incremental, export_replay_bundle, export_replay_bundle_from_run,
-    inspect_replay_bundle, load_replay_bundle, replay_bundle, verify_incremental_equivalence,
-    BundleInspection, BundleManifest, BundledFileRecord, BundledFileRole, BundledProfileConfig,
-    BundledTargetVerdict, EquivalenceMismatch, EquivalenceReport, IncrementalEquivalenceReport,
-    ReplayOptions, ReplayReport, ToolchainIdentity, BUNDLE_MANIFEST_FILENAME,
-    INCREMENTAL_EQUIVALENCE_REPORT_KIND, REPLAY_BUNDLE_KIND, REPLAY_BUNDLE_SCHEMA_VERSION,
+    inspect_replay_bundle, load_replay_bundle, replay_bundle, replay_bundle_with_manifest,
+    verify_incremental_equivalence, BundleInspection, BundleManifest, BundledFileRecord,
+    BundledFileRole, BundledProfileConfig, BundledTargetVerdict, EquivalenceMismatch,
+    EquivalenceReport, IncrementalEquivalenceReport, ReplayOptions, ReplayReport,
+    ToolchainIdentity, BUNDLE_MANIFEST_FILENAME, INCREMENTAL_EQUIVALENCE_REPORT_KIND,
+    REPLAY_BUNDLE_KIND, REPLAY_BUNDLE_SCHEMA_VERSION,
 };
 pub use cache::{
     parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CacheEntry,
