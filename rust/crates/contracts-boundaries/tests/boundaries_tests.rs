@@ -14,66 +14,7 @@ fn fixture_seastar_toml_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/seastar-boundaries.toml")
 }
 
-const NATIVE_BOUNDARIES_TOML: &str = r#"
-schema_version = 1
-kind = "boundary-registry"
-repository = "example/demo"
-
-[scope]
-policy_statement = "Explicit trust and impossibility boundaries; never unconditional proved; safety never discharges progress."
-
-[[categories]]
-id = "impossibility"
-title = "Impossible unconditional guarantees"
-description = "Environment-dependent or undecidable properties."
-
-[[categories]]
-id = "ffi"
-title = "External FFI"
-description = "Third-party C libraries."
-
-[[categories]]
-id = "syscall_and_kernel"
-title = "Kernel and syscalls"
-description = "OS syscall boundaries."
-
-[[categories]]
-id = "compiler_and_toolchain"
-title = "Compiler pipeline"
-description = "Unverified optimizing compiler passes."
-
-[[categories]]
-id = "callback_and_policy"
-title = "Caller callbacks"
-description = "Arbitrary caller-supplied callbacks."
-
-[[entries]]
-id = "ffi/openssl-tls"
-category = "ffi"
-title = "OpenSSL TLS transport"
-boundary_kind = "external-trusted-component"
-target_patterns = ["demo::tls::*", "re:^demo::ssl_.*"]
-rationale = "OpenSSL C library lies outside first-party source verification."
-strongest_achievable_guarantee = "Conditional on OpenSSL ABI and memory-safety contract."
-allowed_verdicts = ["conditional", "unsupported"]
-forbidden_verdicts = ["proved"]
-
-[[entries.sources]]
-path = "src/tls.cc"
-generated = false
-scope = "whole-file"
-
-[[entries.required_assumptions]]
-id = "openssl_abi_contract"
-category = "external_ffi_abi"
-description = "OpenSSL obeys documented buffer bounds and error codes."
-discharge_path = "Audit or formally verify OpenSSL TLS implementation."
-
-[entries.progress_policy]
-discharged_by_safety = false
-requires_separate_progress_premises = true
-note = "TLS handshake completion requires peer network liveness."
-"#;
+const NATIVE_BOUNDARIES_TOML: &str = include_str!("fixtures/native-boundaries.toml");
 
 #[test]
 fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml() {

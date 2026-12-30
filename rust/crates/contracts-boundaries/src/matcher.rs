@@ -313,12 +313,12 @@ enum Pattern {
     Glob(Vec<char>, Option<Vec<char>>),
 }
 
-struct Rule {
+struct NameRule {
     id: String,
     patterns: Vec<Pattern>,
 }
 
-impl Rule {
+impl NameRule {
     fn new(entry: &BoundaryEntry) -> Self {
         // Registry validation rejects invalid expressions before verification.
         let patterns = entry
@@ -358,21 +358,11 @@ impl Rule {
 
 /// Return true on an ID, glob or regex match, including template-stripped names.
 pub fn entry_matches_target_name(entry: &BoundaryEntry, target_name: &str) -> bool {
-    let rule = Rule::new(entry);
+    let rule = NameRule::new(entry);
     target_name_candidates(target_name)
         .into_iter()
         .map(Candidate::new)
         .any(|c| rule.matches(&c))
-}
-
-fn registry_generated_paths(registry: &BoundaryRegistry) -> HashSet<String> {
-    registry
-        .entries
-        .iter()
-        .flat_map(|e| &e.sources)
-        .filter(|s| s.generated && !s.path.trim().is_empty())
-        .map(|s| s.path.clone())
-        .collect()
 }
 
 fn extract_generated_relpath(rel_posix: &str, generated_paths: &HashSet<String>) -> Option<String> {
@@ -534,6 +524,11 @@ pub fn normalize_target_source_path(
     Ok(rel)
 }
 
+struct Rule {
+    name: NameRule,
+    has_whole_file: bool,
+}
+
 type WholeFileIndex<'a> = HashMap<&'a str, Vec<usize>>;
 
 /// Prepared once for a validated registry. Do not cache normalized paths
@@ -549,17 +544,35 @@ pub struct BoundaryMatcher<'a> {
 
 impl<'a> BoundaryMatcher<'a> {
     pub fn new(registry: &'a BoundaryRegistry) -> Self {
+        let mut generated_paths = HashSet::new();
+        let rules = registry
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut has_whole_file = false;
+                for source in &entry.sources {
+                    if source.generated && !source.path.trim().is_empty() {
+                        generated_paths.insert(source.path.clone());
+                    }
+                    has_whole_file |= source.scope == "whole-file";
+                }
+                Rule {
+                    name: NameRule::new(entry),
+                    has_whole_file,
+                }
+            })
+            .collect();
         Self {
             registry,
             saw_single_file: AtomicBool::new(false),
             whole_files: OnceLock::new(),
-            rules: registry.entries.iter().map(Rule::new).collect(),
+            rules,
             entries_by_id: registry
                 .entries
                 .iter()
                 .map(|e| (e.id.as_str(), e))
                 .collect(),
-            generated_paths: registry_generated_paths(registry),
+            generated_paths,
         }
     }
 
@@ -587,6 +600,9 @@ impl<'a> BoundaryMatcher<'a> {
         Some(self.whole_files.get_or_init(|| {
             let mut files = WholeFileIndex::new();
             for (index, entry) in self.registry.entries.iter().enumerate() {
+                if !self.rules[index].has_whole_file {
+                    continue;
+                }
                 for source in &entry.sources {
                     if source.scope == "whole-file" {
                         files.entry(&source.path).or_default().push(index);
@@ -661,7 +677,10 @@ impl<'a> BoundaryMatcher<'a> {
             if seen.contains(entry.id.as_str()) {
                 continue;
             }
-            if names.iter().any(|c| self.rules[index].matches(c)) || matches_file(index, entry) {
+            let rule = &self.rules[index];
+            if names.iter().any(|c| rule.name.matches(c))
+                || (rule.has_whole_file && matches_file(index, entry))
+            {
                 matched.push(entry);
                 seen.insert(entry.id.as_str());
             }
@@ -684,4 +703,34 @@ pub fn match_target_boundaries<'a>(
         explicit_boundary_id,
         repo_root,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_registry_toml;
+
+    #[test]
+    fn only_repeated_single_file_membership_queries_build_the_index() {
+        let mut registry =
+            parse_registry_toml(include_str!("../tests/fixtures/native-boundaries.toml")).unwrap();
+        let mut symbol = registry.entries[0].clone();
+        symbol.id = "ffi/symbol".into();
+        symbol.sources[0].scope = "symbol-scoped".into();
+        symbol.target_patterns = vec!["symbol".into()];
+        registry.entries.push(symbol);
+        let matcher = BoundaryMatcher::new(&registry);
+        let root = Path::new(".");
+        let files = ["src/tls.cc".into(), "other.cc".into()];
+        for _ in 0..2 {
+            matcher.match_target(&["demo::tls::send".into()], &files[..1], None, root);
+            matcher.match_target(&[], &files, None, root);
+        }
+        assert!(!matcher.saw_single_file.load(Ordering::Relaxed));
+        for indexed in [false, true] {
+            let hits = matcher.match_target(&[], &files[..1], None, root);
+            assert_eq!(hits, [&registry.entries[0]]);
+            assert_eq!(matcher.whole_files.get().is_some(), indexed);
+        }
+    }
 }
