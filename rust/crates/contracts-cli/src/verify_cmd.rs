@@ -16,7 +16,8 @@ use contracts_schema::{
     ContractsConfig, ExitCode, ProofStatus, RunManager,
 };
 use contracts_verify::{
-    rust_mir::source::verify_rust_extraction_verdicts, RustMirProofCache, VerificationEngine,
+    rust_mir::source::{verify_dep_extraction_verdicts, verify_rust_extraction_verdicts},
+    RustMirProofCache, VerificationEngine,
     VerificationReceipt, VerificationTarget,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -947,7 +948,7 @@ fn verify_rust_manifest(
                             cargo_profile,
                         )
                         .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
-                        let dep_verdicts = verify_rust_extraction_verdicts(
+                        let dep_verdicts = verify_dep_extraction_verdicts(
                             &dep_report,
                             engine,
                             args.target.as_deref(),

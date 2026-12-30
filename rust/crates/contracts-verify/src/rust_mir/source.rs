@@ -9,7 +9,7 @@
 //!   constructive `Scalar.antt` + Rattle `.rt` dual-traversal, real dual-kernel AnTT,
 //!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
 
-use contracts_frontend_rust::{RustDefinition, RustExtractionReport, Translation};
+use contracts_frontend_rust::{ContractMetadata, RustDefinition, RustExtractionReport, Translation};
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -186,7 +186,7 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<VerificationReceipt, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
     VerificationReceipt::build(
         format!("rust-source:{}", report.extraction.crate_name),
         profile_label,
@@ -203,11 +203,150 @@ pub fn verify_rust_extraction_verdicts<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
     for verdict in &verdicts {
         validate_target_verdict(verdict)?;
     }
     Ok(verdicts)
+}
+
+/// Verify an extracted external pure-Rust dependency crate requested via `--verify-dep`
+/// (#503 C-2). Unlike primary workspace crates (which fail closed on missing inline
+/// `#[contract(...)]` annotations), upstream dependency crates cannot carry inline
+/// annotations; safe-Rust functions are discharged via real dual-kernel AnTT structural
+/// MIR verification (`ensures(true)` if panic-free, `exits(unwind)` if safe unwind-only),
+/// while `unsafe` dependency functions remain honestly `Unsupported`.
+pub fn verify_dep_extraction_verdicts<E: AnTTExecutor + Sync>(
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    target_filter: Option<&str>,
+    cache: Option<&RustMirProofCache>,
+) -> Result<Vec<TargetVerdict>, VerifyError> {
+    let verdicts = verify_definitions(report, engine, target_filter, cache, true)?;
+    for verdict in &verdicts {
+        validate_target_verdict(verdict)?;
+    }
+    Ok(verdicts)
+}
+
+fn synthetic_dep_meta(unwind: bool) -> ContractMetadata {
+    ContractMetadata {
+        schema_version: 1,
+        macro_version: "0.1.0".to_string(),
+        requires: Vec::new(),
+        ensures: if unwind {
+            Vec::new()
+        } else {
+            vec!["true".to_string()]
+        },
+        modifies: Vec::new(),
+        ordering: None,
+        exits: if unwind {
+            Some("unwind".to_string())
+        } else {
+            None
+        },
+        decreases: None,
+        progress: None,
+        unsafe_boundary: None,
+        excluded_derives: Vec::new(),
+    }
+}
+
+fn verify_one_dep_definition<E: AnTTExecutor>(
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+) -> Result<TargetVerdict, VerifyError> {
+    if def.annotation.is_some() {
+        return verify_one_definition(def, report, engine);
+    }
+    let raw = &report.extraction.functions[def.function_index];
+    let source_file = raw.source.begin.file.clone();
+    let has_unsafe = raw.is_unsafe
+        || raw
+            .mir_safety
+            .get("has_unsafe_block")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    if has_unsafe || !raw.mir_safety.is_object() {
+        let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+        let verdict = TargetVerdict {
+            target_id: def.id.clone(),
+            qualified_name: raw.qualified_name.clone(),
+            source_file,
+            domain: VerificationDomain::Exits,
+            family: DomainFamily::Verification,
+            annotation_status: AnnotationStatus::Ready,
+            proof_status: ProofStatus::Unsupported,
+            theorem_names: Vec::new(),
+            active_boundaries: Vec::new(),
+            progress,
+            async_progress: None,
+            antt_receipt: None,
+            diagnostic: Some(
+                "--verify-dep: unsafe or non-MIR dependency function remains an unverified #340 boundary"
+                    .to_string(),
+            ),
+        };
+        validate_target_verdict(&verdict)?;
+        return Ok(verdict);
+    }
+
+    // Attempt strict panic-free structural MIR verification first; if the safe-Rust
+    // dependency body contains runtime panics/asserts, fall back to safe unwind-only
+    // UB-freedom verification (`exits(unwind)`). Both emit real dual-kernel AnTT receipts.
+    let panic_free_meta = synthetic_dep_meta(false);
+    if let Some(verdict) = super::structural::try_verify_structural_rust_function(
+        raw,
+        &def.id,
+        &panic_free_meta,
+        engine,
+    )? {
+        if matches!(
+            verdict.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) {
+            validate_target_verdict(&verdict)?;
+            return Ok(verdict);
+        }
+    }
+    let unwind_meta = synthetic_dep_meta(true);
+    if let Some(verdict) = super::structural::try_verify_structural_rust_function(
+        raw,
+        &def.id,
+        &unwind_meta,
+        engine,
+    )? {
+        if matches!(
+            verdict.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) {
+            validate_target_verdict(&verdict)?;
+            return Ok(verdict);
+        }
+    }
+
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+    let verdict = TargetVerdict {
+        target_id: def.id.clone(),
+        qualified_name: raw.qualified_name.clone(),
+        source_file,
+        domain: VerificationDomain::Exits,
+        family: DomainFamily::Verification,
+        annotation_status: AnnotationStatus::Ready,
+        proof_status: ProofStatus::Unsupported,
+        theorem_names: Vec::new(),
+        active_boundaries: Vec::new(),
+        progress,
+        async_progress: None,
+        antt_receipt: None,
+        diagnostic: Some(
+            "--verify-dep: dependency function outside safe-Rust structural MIR subset".to_string(),
+        ),
+    };
+    validate_target_verdict(&verdict)?;
+    Ok(verdict)
 }
 
 fn verify_definitions<E: AnTTExecutor + Sync>(
@@ -215,6 +354,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     engine: &VerificationEngine<E>,
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
+    is_dep_crate: bool,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
     if report.units.len() != report.extraction.functions.len() {
         return Err(VerifyError::RustMir(format!(
@@ -252,7 +392,11 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         }));
     }
 
-    let annotated_count = selected.iter().filter(|d| d.annotation.is_some()).count();
+    let annotated_count = if is_dep_crate {
+        selected.len()
+    } else {
+        selected.iter().filter(|d| d.annotation.is_some()).count()
+    };
     let max_workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -263,10 +407,18 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         max_workers.min(selected.len())
     };
 
+    let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
+        if is_dep_crate {
+            verify_one_dep_definition(def, report, engine)
+        } else {
+            verify_one_with_cache(def, report, engine, cache)
+        }
+    };
+
     let mut verdicts = if workers <= 1 {
         let mut out = Vec::with_capacity(selected.len());
         for def in &selected {
-            out.push(verify_one_with_cache(def, report, engine, cache)?);
+            out.push(run_one(def)?);
         }
         out
     } else {
@@ -280,7 +432,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                     if idx >= selected.len() {
                         break;
                     }
-                    let res = verify_one_with_cache(selected[idx], report, engine, cache);
+                    let res = run_one(selected[idx]);
                     *slots[idx].lock().unwrap() = Some(res);
                 });
             }
@@ -871,5 +1023,87 @@ mod tests {
             matches!(err, VerifyError::IntegrityViolation(_)),
             "expected IntegrityViolation, got {err:?}"
         );
+    }
+
+    #[test]
+    fn verify_dep_discharges_safe_rust_and_keeps_unsafe_unsupported() {
+        let mut safe_raw = make_raw_fn(
+            "safe_fn",
+            "1111-0001",
+            1,
+            Vec::new(),
+            false,
+            "unsupported",
+            Some("unit"),
+        );
+        safe_raw.source = span_for_text("deps/dep_demo-0.1.0/src/lib.rs", 1, "fn safe_fn() {}");
+        safe_raw.source_text = Some("fn safe_fn() {}".into());
+        safe_raw.parameters.clear();
+        safe_raw.body = Value::Null;
+        safe_raw.crate_name = "dep_demo".into();
+        safe_raw.qualified_name = "dep_demo::safe_fn".into();
+        safe_raw.mir_safety = json!({
+            "block_count": 1,
+            "is_acyclic": true,
+            "has_normal_return": true,
+            "has_unsafe_block": false,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "callee_qualified_names": [],
+            "verified_sysroot_callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": []
+        });
+        let mut unsafe_raw = safe_raw.clone();
+        unsafe_raw.def_path = "unsafe_fn".into();
+        unsafe_raw.qualified_name = "dep_demo::unsafe_fn".into();
+        unsafe_raw.def_hash = "1111-0002".into();
+        unsafe_raw.is_unsafe = true;
+
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f91";
+        let mut cfg = vec![
+            ("panic".into(), Some("unwind".into())),
+            ("target_pointer_width".into(), Some("64".into())),
+            ("debug_assertions".into(), None),
+            ("overflow_checks".into(), None),
+        ];
+        cfg.sort();
+        let raw = RawDriverExtraction {
+            schema_version: 1,
+            kind: "rust-mir-extraction".into(),
+            driver_version: "0.1.0".into(),
+            mir_stage: "mir_drops_elaborated_and_const_checked".into(),
+            nonce: nonce.into(),
+            crate_name: "dep_demo".into(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            opt_level: "No".into(),
+            panic: "unwind".into(),
+            cfg,
+            overflow_checks: true,
+            debug_assertions: true,
+            features: Vec::new(),
+            source_files: vec!["deps/dep_demo-0.1.0/src/lib.rs".into()],
+            pointer_width: 64,
+            rustc_args: vec!["--crate-name".into(), "dep_demo".into()],
+            functions: vec![safe_raw, unsafe_raw],
+            events: Value::Null,
+        };
+        let raw_json = serde_json::to_string(&raw).unwrap();
+        let report = parse_driver_output(&raw_json, nonce, "dev").unwrap();
+
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        // Primary crate mode stays fail-closed (both Pending/Unproved).
+        let primary = verify_rust_extraction_verdicts(&report, &engine, None, None).unwrap();
+        assert_eq!(primary[0].proof_status, ProofStatus::Unproved);
+        assert_eq!(primary[1].proof_status, ProofStatus::Unproved);
+
+        // --verify-dep mode discharges safe-Rust MIR and keeps unsafe Unsupported.
+        let dep = verify_dep_extraction_verdicts(&report, &engine, None, None).unwrap();
+        assert_eq!(dep[0].proof_status, ProofStatus::Proved);
+        assert!(dep[0].antt_receipt.is_some());
+        assert_eq!(dep[1].proof_status, ProofStatus::Unsupported);
     }
 }
