@@ -189,6 +189,8 @@ impl RustMirProofCache {
                     for (k, v) in map.iter_mut() {
                         if (k == "def_hash" || k == "coroutine") && v.is_string() {
                             *v = serde_json::Value::String(String::new());
+                        } else if (k == "definition_id" || k == "substitution_id") && v.is_u64() {
+                            *v = serde_json::Value::from(0u64);
                         } else {
                             strip_svh_hashes(v);
                         }
