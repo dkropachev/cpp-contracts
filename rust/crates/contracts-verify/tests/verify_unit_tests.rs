@@ -10,7 +10,8 @@ use contracts_verify::{
     classify_with_boundaries, emit_antt_project, validate_target_verdict, ActiveBoundary,
     AnTTExecutor, AsyncProgressReport, AsyncProgressSpec, DomainFamily, InternalDependency,
     MutationOutcome, MutationSuite, ObligationSpec, PremiseCategory, ProgressObligationKind,
-    SchedulingPremise, TargetVerdict, VerificationDomain, VerificationEngine, VerifyError,
+    SchedulingPremise, TargetVerdict, VerificationDomain, VerificationEngine, VerificationReceipt,
+    VerifyError,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -270,6 +271,35 @@ fn boundary_registry_caps_verdict_at_conditional_and_rejects_promotion() {
     assert!(!verdict.active_boundaries.is_empty());
     assert_eq!(verdict.proof_status, ProofStatus::Conditional);
 
+    // A batch shares the registry rules, but each target still gets its own ordered matches.
+    let mut pending = target.clone();
+    pending.annotation_status = AnnotationStatus::Pending;
+    pending.active_boundaries = verdict.active_boundaries.clone();
+    pending.active_boundaries[0].reason = "explicit boundary takes precedence".into();
+    let mut blocked = target.clone();
+    blocked.source_file = "unrelated.cpp".into();
+    blocked.internal_dependencies.push(InternalDependency {
+        target_id: "internal::callee".into(),
+        verified: false,
+        used_as_axiom: false,
+    });
+    target.annotation_status = AnnotationStatus::Pending;
+    let targets = [pending, blocked, target];
+    let batch = engine.verify_targets("boundary", "unit", &targets).unwrap();
+    assert_eq!(
+        batch.verdicts[0].active_boundaries,
+        targets[0].active_boundaries
+    );
+    assert_eq!(
+        batch.verdicts[1],
+        engine.verify_target(&targets[1]).unwrap()
+    );
+    assert_eq!(
+        batch.verdicts[2].active_boundaries,
+        verdict.active_boundaries
+    );
+    batch.verify_integrity().unwrap();
+
     // Explicitly verify classify_with_boundaries caps Proved -> Conditional, never upgrades Violated.
     assert_eq!(
         classify_with_boundaries(ProofStatus::Proved, &verdict.active_boundaries),
@@ -439,6 +469,43 @@ impl AnTTExecutor for RejectedReceiptExecutor {
         receipt.receipt_sha256 = receipt.compute_sha256()?;
         Ok(receipt)
     }
+}
+
+#[test]
+fn corrupt_nested_receipts_are_rejected_at_each_input_boundary() {
+    struct CorruptExecutor(DualKernelVerdict);
+
+    impl AnTTExecutor for CorruptExecutor {
+        fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+            let mut receipt = StrictMockExecutor.execute(project)?;
+            receipt.verdict = self.0;
+            receipt.tools.antt_version.push_str("-tampered");
+            Ok(receipt)
+        }
+    }
+
+    let target = canonical_domain_target(VerificationDomain::Scalar);
+    for outcome in [
+        DualKernelVerdict::Passed,
+        DualKernelVerdict::Rejected,
+        DualKernelVerdict::ToolError,
+    ] {
+        let engine = VerificationEngine::new(CorruptExecutor(outcome));
+        assert!(matches!(
+            engine.verify_target(&target),
+            Err(VerifyError::AnTT(AnTTError::ReceiptIntegrity(_)))
+        ));
+    }
+
+    let engine = VerificationEngine::new(RejectedReceiptExecutor);
+    let mut batch = engine.verify_targets("one", "unit", &[target]).unwrap();
+    let verdict = &mut batch.verdicts[0];
+    let receipt = verdict.antt_receipt.as_mut().unwrap();
+    receipt.tools.antt_version.push_str("-tampered");
+    assert!(validate_target_verdict(verdict).is_err());
+    assert!(VerificationReceipt::build("one", "unit", vec![verdict.clone()]).is_err());
+    batch.receipt_sha256 = batch.compute_sha256().unwrap();
+    assert!(batch.verify_integrity().is_err());
 }
 
 #[test]

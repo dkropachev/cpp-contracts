@@ -2,7 +2,7 @@
 //! annotation/proof separation, and safety/progress separation validator.
 
 use contracts_antt::DualKernelVerdict;
-use contracts_boundaries::{match_target_boundaries, BoundaryRegistry};
+use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
 use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -35,12 +35,34 @@ pub fn attach_registry_boundaries(
     registry: &BoundaryRegistry,
     repo_root: &Path,
 ) -> Vec<ActiveBoundary> {
-    let mut active = target.active_boundaries.clone();
-    let mut seen: BTreeSet<String> = active.iter().map(|b| b.boundary_id.clone()).collect();
-    let names = vec![target.qualified_name.clone(), target.id.clone()];
-    let sources = vec![target.source_file.clone()];
-    for entry in match_target_boundaries(registry, &names, &sources, None, repo_root) {
-        if seen.insert(entry.id.clone()) {
+    attach_target_boundaries(target, &BoundaryMatcher::new(registry), repo_root)
+}
+
+pub(crate) fn attach_target_boundaries(
+    target: &VerificationTarget,
+    matcher: &BoundaryMatcher<'_>,
+    repo_root: &Path,
+) -> Vec<ActiveBoundary> {
+    match_active_boundaries(
+        matcher,
+        repo_root,
+        &[target.qualified_name.clone(), target.id.clone()],
+        std::slice::from_ref(&target.source_file),
+        &target.active_boundaries,
+    )
+}
+
+pub(crate) fn match_active_boundaries(
+    matcher: &BoundaryMatcher<'_>,
+    repo_root: &Path,
+    names: &[String],
+    sources: &[String],
+    existing: &[ActiveBoundary],
+) -> Vec<ActiveBoundary> {
+    let mut active = existing.to_vec();
+    let mut seen: BTreeSet<&str> = existing.iter().map(|b| b.boundary_id.as_str()).collect();
+    for entry in matcher.match_target(names, sources, None, repo_root) {
+        if seen.insert(entry.id.as_str()) {
             let assumption_text = entry
                 .required_assumptions
                 .iter()
@@ -258,6 +280,16 @@ pub fn validate_async_progress_report(ap: &AsyncProgressReport) -> Result<(), Ve
 /// 5. Whenever `proof_status` is `Proved` or `Conditional`, `antt_receipt` MUST be `Some(r)`
 ///    with `r.verdict == DualKernelVerdict::Passed` and valid cryptographic integrity
 pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyError> {
+    validate_verdict_structure(verdict)?;
+    if let Some(receipt) = &verdict.antt_receipt {
+        receipt.verify_integrity()?;
+    }
+    Ok(())
+}
+
+/// The engine may call this directly only when moving a checked receipt unchanged
+/// into a new verdict. Use `validate_target_verdict` for all incoming verdicts.
+pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), VerifyError> {
     // 1. Safety NEVER discharges progress; async progress is NEVER unconditionally `proved`,
     //    and Tier 0 synchronous `proved` termination must carry zero premises.
     if verdict.progress.discharged_by_safety {
@@ -325,7 +357,7 @@ pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyErro
         }
     }
 
-    // 5. Require passing, cryptographically valid AnTT receipt for any Proved/Conditional verdict.
+    // 5. Require a passing AnTT receipt for any Proved/Conditional verdict.
     if matches!(
         verdict.proof_status,
         ProofStatus::Proved | ProofStatus::Conditional
@@ -342,9 +374,6 @@ pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyErro
                 verdict.target_id, verdict.proof_status, receipt.verdict
             )));
         }
-        receipt.verify_integrity()?;
-    } else if let Some(ref receipt) = verdict.antt_receipt {
-        receipt.verify_integrity()?;
     }
 
     Ok(())
