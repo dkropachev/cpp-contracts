@@ -282,6 +282,10 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "contract_invariant_valid",
             "use cpp_contracts_macros::contract_invariant;\n#[contract_invariant(self.count > 0 && self.len <= self.cap)]\npub struct Ring { pub count: u16, pub len: usize, pub cap: usize }\n",
         ),
+        (
+            "extern_contract_valid",
+            "cpp_contracts_macros::extern_contract! {\n    #[boundary(id = \"ffi/tls-provider\", safety = \"external C TLS library\")]\n    extern crate openssl;\n    #[boundary(id = \"runtime/executor\", safety = \"async runtime spawn\")]\n    fn tokio::spawn;\n}\n",
+        ),
     ];
     for (name, code) in positive_cases {
         let output = run_rustc_snippet(name, code);

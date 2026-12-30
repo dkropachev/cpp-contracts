@@ -1142,6 +1142,56 @@ fn verify_effects_exits<E: AnTTExecutor>(
         )?));
     }
 
+    // C-2 (#503): Validate `extern_contract!` declarations against `boundaries.toml`
+    // and fail closed on undeclared external crate calls when enforcement is active.
+    let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
+    if let Some(eb) = raw
+        .mir_safety
+        .get("extern_boundaries")
+        .and_then(Value::as_object)
+    {
+        let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(matched) = eb.get("matched").and_then(Value::as_array) {
+            for m in matched {
+                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty() {
+                    if let Some((reg, _)) = engine.boundaries() {
+                        if !reg.entries.iter().any(|e| e.id == id) {
+                            return Ok(Some(violated_verdict(
+                                engine,
+                                raw,
+                                target_id,
+                                VerificationDomain::Exits,
+                                &[format!(
+                                    "C-2 extern_contract! boundary id `{id}` is not registered in boundaries.toml"
+                                )],
+                            )?));
+                        }
+                    }
+                    extern_matched_boundaries.push((id.to_string(), safety.to_string()));
+                }
+            }
+        }
+        if enforced {
+            if let Some(undeclared) = eb.get("undeclared").and_then(Value::as_array) {
+                if !undeclared.is_empty() {
+                    let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
+                    return Ok(Some(violated_verdict(
+                        engine,
+                        raw,
+                        target_id,
+                        VerificationDomain::Exits,
+                        &[format!(
+                            "C-2 extern_contract! fail-closed: undeclared external crate call(s): {}",
+                            list.join(", ")
+                        )],
+                    )?));
+                }
+            }
+        }
+    }
+
     // U3: fail closed if a boundary registry is loaded and does not contain `unsafe_boundary.id`.
     if let Some(ub) = u3_spec {
         if let Some((reg, _)) = engine.boundaries() {
@@ -1279,6 +1329,20 @@ fn verify_effects_exits<E: AnTTExecutor>(
             reason: "caller-lifetime-outlives-obligation".to_string(),
             assumption_text: "U2+U4 verified strict covariance, region-erased layout equality, zero ptr-arith, and zero panics via LifetimeTokens.antt; because signature is `unsafe fn`, caller must guarantee backing storage outlives the erased lifetime".to_string(),
         });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+
+    if !extern_matched_boundaries.is_empty() {
+        for (id, safety) in &extern_matched_boundaries {
+            verdict.active_boundaries.push(crate::model::ActiveBoundary {
+                boundary_id: id.clone(),
+                category: "ffi".to_string(),
+                reason: "extern-contract-boundary".to_string(),
+                assumption_text: format!("C-2 extern_contract! boundary `{id}`: {safety}"),
+            });
+        }
         if verdict.proof_status == ProofStatus::Proved {
             verdict.proof_status = ProofStatus::Conditional;
         }
@@ -1949,5 +2013,35 @@ mod tests {
                 .unwrap()
                 .expect("should refute broken struct invariant");
         assert_eq!(v_inv_bad.proof_status, ProofStatus::Violated);
+
+        // C-2 (#503) positive & negative fail-closed tests:
+        // 1. Matched extern_contract! boundary strictly caps caller at Conditional (never Proved)
+        let mut ext_ok = pure.clone();
+        ext_ok.mir_safety["extern_boundaries"] = json!({
+            "enforced": true,
+            "matched": [{"id": "ffi/tls-provider", "safety": "external C TLS library"}],
+            "undeclared": []
+        });
+        let v_ext_ok = try_verify_structural_rust_function(&ext_ok, "ms19", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should accept matched extern_contract! boundary as Conditional");
+        assert_eq!(v_ext_ok.proof_status, ProofStatus::Conditional);
+        assert!(v_ext_ok
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "ffi/tls-provider"));
+
+        // 2. Undeclared external crate call when enforced -> Violated fail-closed
+        let mut ext_bad = pure.clone();
+        ext_bad.mir_safety["extern_boundaries"] = json!({
+            "enforced": true,
+            "matched": [],
+            "undeclared": ["mystery_ffi::raw_call"]
+        });
+        let v_ext_bad =
+            try_verify_structural_rust_function(&ext_bad, "ms20", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should fail closed on undeclared external crate call");
+        assert_eq!(v_ext_bad.proof_status, ProofStatus::Violated);
     }
 }

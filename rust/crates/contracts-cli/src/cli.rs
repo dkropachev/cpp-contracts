@@ -567,6 +567,10 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub feature_plan: bool,
 
+    /// Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph (#503 C-2)
+    #[arg(long, value_delimiter = ',')]
+    pub verify_dep: Vec<String>,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,

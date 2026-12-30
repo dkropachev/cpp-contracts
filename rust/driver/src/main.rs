@@ -4103,6 +4103,7 @@ fn extract_mir_safety<'tcx>(
     body: &Body<'tcx>,
     contract_docs: &[String],
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
+    extern_contracts: &safety_analysis::ExternContractTable,
 ) -> Json {
     use std::collections::{BTreeSet, VecDeque};
 
@@ -4144,6 +4145,8 @@ fn extract_mir_safety<'tcx>(
     let mut callee_qualified_names: BTreeSet<String> = BTreeSet::new();
     let mut verified_sysroot_callees: BTreeSet<String> = BTreeSet::new();
     let mut verified_uninhabited_unwraps: BTreeSet<String> = BTreeSet::new();
+    let mut matched_extern_boundaries: BTreeMap<String, String> = BTreeMap::new();
+    let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
     let mut local_drop_callees: Vec<String> = Vec::new();
     let mut has_external_drop = false;
@@ -4299,6 +4302,17 @@ fn extract_mir_safety<'tcx>(
                             ) {
                                 verified_sysroot_callees.insert(display_path);
                                 verified_sysroot_callees.insert(qname);
+                            } else if !callee_id.is_local() {
+                                let krate_name = tcx.crate_name(callee_id.krate);
+                                let ks = krate_name.as_str();
+                                if !matches!(ks, "core" | "alloc" | "std" | "proc_macro") {
+                                    if let Some(eb) = extern_contracts.match_callee(ks, &qname) {
+                                        matched_extern_boundaries
+                                            .insert(eb.id.clone(), eb.safety.clone());
+                                    } else if !extern_contracts.is_empty() {
+                                        undeclared_extern_callees.insert(qname);
+                                    }
+                                }
                             }
                         }
                     }
@@ -4348,7 +4362,14 @@ fn extract_mir_safety<'tcx>(
                     ("missing", Json::Bool(true)),
                 ])
             } else {
-                let child = extract_mir_safety(tcx, local, &mir.borrow(), &[], sysroot_cache);
+                let child = extract_mir_safety(
+                    tcx,
+                    local,
+                    &mir.borrow(),
+                    &[],
+                    sysroot_cache,
+                    extern_contracts,
+                );
                 Json::obj(vec![
                     ("def_path", Json::Str(def_path)),
                     ("mir_safety", child),
@@ -4410,6 +4431,30 @@ fn extract_mir_safety<'tcx>(
         (
             "verified_uninhabited_unwraps",
             Json::Arr(verified_uninhabited_unwraps.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "extern_boundaries",
+            Json::obj(vec![
+                ("enforced", Json::Bool(!extern_contracts.is_empty())),
+                (
+                    "matched",
+                    Json::Arr(
+                        matched_extern_boundaries
+                            .into_iter()
+                            .map(|(id, safety)| {
+                                Json::obj(vec![
+                                    ("id", Json::Str(id)),
+                                    ("safety", Json::Str(safety)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "undeclared",
+                    Json::Arr(undeclared_extern_callees.into_iter().map(Json::Str).collect()),
+                ),
+            ]),
         ),
         (
             "normal_drops",
@@ -4729,6 +4774,7 @@ fn extract_function<'tcx>(
     local_def_id: LocalDefId,
     trait_contracts: &safety_analysis::TraitContractTable,
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
+    extern_contracts: &safety_analysis::ExternContractTable,
 ) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
@@ -5161,7 +5207,14 @@ fn extract_function<'tcx>(
         ("is_unsafe", Json::Bool(is_unsafe)),
         (
             "mir_safety",
-            extract_mir_safety(tcx, local_def_id, &body, &contracts, sysroot_cache),
+            extract_mir_safety(
+                tcx,
+                local_def_id,
+                &body,
+                &contracts,
+                sysroot_cache,
+                extern_contracts,
+            ),
         ),
         ("is_async", Json::Bool(is_async)),
         ("is_generic", Json::Bool(is_generic)),
@@ -5238,14 +5291,19 @@ impl Callbacks for ExtractCallbacks {
             ("coverage", coverage::collect(tcx))
         } else {
             let trait_contracts = safety_analysis::TraitContractTable::collect(tcx);
+            let extern_contracts = safety_analysis::ExternContractTable::collect(tcx);
             let mut sysroot_cache: HashMap<rustc_span::def_id::DefId, bool> = HashMap::new();
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();
             for local_def_id in tcx.hir_body_owners() {
-                if let Some(mut fn_json) =
-                    extract_function(tcx, local_def_id, &trait_contracts, &mut sysroot_cache)
-                {
+                if let Some(mut fn_json) = extract_function(
+                    tcx,
+                    local_def_id,
+                    &trait_contracts,
+                    &mut sysroot_cache,
+                    &extern_contracts,
+                ) {
                     if let Json::Obj(fields) = &mut fn_json {
                         if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
                             selected.push((local_def_id, functions.len()));
