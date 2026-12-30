@@ -689,3 +689,39 @@ fn order_checks_skip_invalid_values_and_keep_duplicate_diagnostics() {
         ]
     );
 }
+
+#[test]
+fn overlapping_files_mark_each_rule_once_and_keep_late_hits() {
+    let tmp = TempDir::new().unwrap();
+    let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut shared = reg.entries[0].clone();
+    let mut other = shared.clone();
+    other.id = "ffi/z".into();
+    other.sources[0].path = "z.cc".into();
+    let files = ["a.cc", "b.cc", "c.cc", "z.cc", "a.cc", "b.cc"].map(String::from);
+    shared.sources = files[..3]
+        .iter()
+        .map(|file| {
+            let mut source = shared.sources[0].clone();
+            source.path.clone_from(file);
+            source
+        })
+        .collect();
+    reg.entries = (0..8)
+        .map(|i| {
+            let mut entry = shared.clone();
+            entry.id = format!("ffi/{i}");
+            entry
+        })
+        .collect();
+    reg.entries.push(other);
+    let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
+    let hits = matcher.match_target(&[], &files, None, tmp.path());
+    assert_eq!(hits, reg.entries.iter().collect::<Vec<_>>());
+    assert_eq!(
+        matcher
+            .match_target(&[], &files[..3], None, tmp.path())
+            .len(),
+        8
+    );
+}

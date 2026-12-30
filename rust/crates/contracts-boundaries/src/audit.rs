@@ -444,9 +444,9 @@ impl BoundaryMatcher<'_> {
     }
 }
 
-fn evaluate_report_inner(
-    registry: &BoundaryRegistry,
-    prepared: Option<&BoundaryMatcher<'_>>,
+fn evaluate_report_inner<'a>(
+    registry: &'a BoundaryRegistry,
+    prepared: Option<&BoundaryMatcher<'a>>,
     report: &Value,
     repo_root: &Path,
     validate_registry_paths: bool,

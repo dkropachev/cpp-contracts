@@ -532,32 +532,44 @@ pub fn normalize_target_source_path(
     Ok(rel)
 }
 
+#[derive(Default)]
+struct WholeFileIndex<'a> {
+    by_path: HashMap<&'a str, Vec<usize>>,
+    rule_count: usize,
+}
+
+impl<'a> WholeFileIndex<'a> {
+    fn new(registry: &'a BoundaryRegistry) -> Self {
+        let mut files = Self::default();
+        for (index, entry) in registry.entries.iter().enumerate() {
+            let mut whole_file = false;
+            for source in &entry.sources {
+                if source.scope == "whole-file" {
+                    files.by_path.entry(&source.path).or_default().push(index);
+                    whole_file = true;
+                }
+            }
+            files.rule_count += usize::from(whole_file);
+        }
+        files
+    }
+}
+
 /// Prepared once for a validated registry. Do not cache normalized paths
 /// across lookups. The meaning of a path depends on the live filesystem.
 pub struct BoundaryMatcher<'a> {
     registry: &'a BoundaryRegistry,
     rules: Vec<Rule>,
-    whole_file_rules: HashMap<&'a str, Vec<usize>>,
+    whole_files: OnceLock<WholeFileIndex<'a>>,
     entries_by_id: HashMap<&'a str, &'a BoundaryEntry>,
     generated_paths: HashSet<String>,
 }
 
 impl<'a> BoundaryMatcher<'a> {
     pub fn new(registry: &'a BoundaryRegistry) -> Self {
-        let mut whole_file_rules: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (index, entry) in registry.entries.iter().enumerate() {
-            for source in &entry.sources {
-                if source.scope == "whole-file" {
-                    whole_file_rules
-                        .entry(&source.path)
-                        .or_default()
-                        .push(index);
-                }
-            }
-        }
         Self {
             registry,
-            whole_file_rules,
+            whole_files: OnceLock::new(),
             rules: registry.entries.iter().map(Rule::new).collect(),
             entries_by_id: registry
                 .entries
@@ -580,6 +592,44 @@ impl<'a> BoundaryMatcher<'a> {
         normalize_target_source_path(source_file, repo_root, &self.generated_paths)
     }
 
+    fn matching_files(&self, source_files: &[String], repo_root: &Path) -> Vec<bool> {
+        let mut matched = Vec::new();
+        if source_files.is_empty() {
+            return matched;
+        }
+        // Only index immutable registry paths. Resolve every supplied path afresh.
+        let files = self
+            .whole_files
+            .get_or_init(|| WholeFileIndex::new(self.registry));
+        let mut remaining = files.rule_count;
+        if remaining == 0 {
+            return matched;
+        }
+        let mut seen_paths = HashSet::new();
+        for raw in source_files {
+            let Ok(path) = self.normalize_source_path(raw, repo_root) else {
+                continue;
+            };
+            if remaining == 0 {
+                continue;
+            }
+            let Some((&key, indices)) = files.by_path.get_key_value(path.as_str()) else {
+                continue;
+            };
+            if source_files.len() > 1 && !seen_paths.insert(key) {
+                continue;
+            }
+            matched.resize(self.rules.len(), false);
+            for &index in indices {
+                if !matched[index] {
+                    matched[index] = true;
+                    remaining -= 1;
+                }
+            }
+        }
+        matched
+    }
+
     pub fn match_target(
         &self,
         target_names: &[String],
@@ -587,26 +637,7 @@ impl<'a> BoundaryMatcher<'a> {
         explicit_boundary_id: Option<&str>,
         repo_root: &Path,
     ) -> Vec<&'a BoundaryEntry> {
-        // Only the registry paths are indexed. Resolve target paths afresh, and
-        // only allocate a membership mask when a whole-file source matches.
-        let mut file_matches = Vec::new();
-        if !self.whole_file_rules.is_empty() {
-            let mut seen_paths = HashSet::new();
-            for raw in source_files {
-                let Ok(path) = self.normalize_source_path(raw, repo_root) else {
-                    continue;
-                };
-                if let Some((&key, indices)) = self.whole_file_rules.get_key_value(path.as_str()) {
-                    if source_files.len() > 1 && !seen_paths.insert(key) {
-                        continue;
-                    }
-                    file_matches.resize(self.rules.len(), false);
-                    for &index in indices {
-                        file_matches[index] = true;
-                    }
-                }
-            }
-        }
+        let file_matches = self.matching_files(source_files, repo_root);
         let explicit = explicit_boundary_id.and_then(|id| self.entries_by_id.get(id).copied());
         matching_entries(self.registry, target_names, explicit, |index, _, names| {
             names.iter().any(|c| self.rules[index].matches(c))
