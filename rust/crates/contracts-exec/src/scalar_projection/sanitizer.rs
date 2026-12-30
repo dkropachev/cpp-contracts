@@ -25,7 +25,14 @@ pub(super) fn relocations(
                 && !s.is_executable()
                 && (location.addend as usize) < s.sh_size
         })
-        || runtime.r_type != 4
+    {
+        return Err(bad());
+    }
+    runtime_call(runtime, call, handler)
+}
+
+pub(super) fn runtime_call(runtime: &ElfRelocation, call: usize, handler: &str) -> Result<()> {
+    if runtime.r_type != 4
         || runtime.offset_in_function != call
         || runtime.patch_width != 4
         || runtime.symbol_name != handler

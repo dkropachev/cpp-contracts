@@ -231,6 +231,26 @@ fn checked_build_rejects_changed_artifacts_and_receipts() {
             );
         }
     }
+    if proof.report()["source"]["binding"]["backend"]["shadow_guard"].is_object() {
+        for record in &proofs {
+            for path in [
+                "/source/binding/backend/shadow_guard/receiver_handler",
+                "/source/binding/backend/shadow_guard/shadow_handler",
+                "/source/binding/backend/shadow_guard/descriptor",
+                "/source/binding/backend/access/offset",
+                "/source/binding/backend/body/code",
+                "/source/binding/premises",
+                "/bridge/dual_kernel/shown_theorems",
+            ] {
+                let mut changed = record.report().clone();
+                *changed.pointer_mut(path).unwrap() = Value::Null;
+                assert!(
+                    contracts_verify::projection::check_record(&changed).is_err(),
+                    "{path}"
+                );
+            }
+        }
+    }
     if proof.report()["source"]["kind"] == "zero-count-projection" {
         for (path, value) in [
             ("/source/binding/backend/guards/0/handler", json!(0)),
@@ -2843,5 +2863,75 @@ fn zero_count_checks_every_byte_of_the_debug_specialization() {
         data[off + i] ^= 1;
         fs::write(&image, data).unwrap();
         check(ExitCode::ToolOrIntegrityError);
+    }
+}
+
+#[test]
+fn debug_word_load_binds_receiver_address_shadow_and_field() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let body = "namespace demo {
+struct view {
+ unsigned long start;
+ unsigned long count;
+ unsigned long begin() const { return start; }
+ unsigned long size() const { return count; }
+};
+auto a = &view::begin;
+auto b = &view::size;
+}
+int main() { return 0; }
+";
+    fs::write(root.join("include/view.cc"), body).unwrap();
+    let mut sidecar = String::new();
+    let mut methods = vec![];
+    for (prefix, name, field) in [("a", "begin", "start"), ("b", "size", "count")] {
+        let id = format!("clang:{}", prefix.repeat(64));
+        let offset = body.find(&format!("{name}()")).unwrap();
+        let line = body[..offset].lines().count();
+        let column = offset - body[..offset].rfind('\n').unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":line,"column":column,"offset":offset},
+            "ownership":"definition","canonical_signature":"unsigned long () const","qualifiers":{"const":true,"static":false,"exception_specification":0,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        sidecar.push_str(&format!("//@ target demo::view::{name}() const\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ requires true\n//@ ensures result == self.{field}\n//@ throws false\n//@ modifies nothing\nunsigned long contract_{}(const view& self);\n\n",prefix.repeat(20)));
+        methods.push(json!({"target_id":id,"field":field}));
+    }
+    fs::write(root.join("include/view.cc.contracts.hpp"), sidecar).unwrap();
+    fs::write(
+        root.join("spec.json"),
+        json!({"methods":methods}).to_string(),
+    )
+    .unwrap();
+    let check = build_mode(root, true);
+    let report = check(ExitCode::Pass);
+    let image = root.join("app");
+    let original = fs::read(&image).unwrap();
+    for (i, (len, sites)) in [
+        (102, [30, 70, 73, 79, 85, 95]),
+        (110, [30, 70, 78, 87, 93, 103]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let b = &report["projections"][i]["binding"]["backend"];
+        let loc = &b["linked_image"]["locations"][0];
+        assert_eq!(loc["size"], *len);
+        assert_eq!(b["access"]["offset"], i * 8);
+        let offset = loc["file_offset"].as_u64().unwrap() as usize;
+        for site in sites {
+            let mut changed = original.clone();
+            changed[offset + site] ^= 1;
+            fs::write(&image, changed).unwrap();
+            check(ExitCode::ToolOrIntegrityError);
+        }
     }
 }

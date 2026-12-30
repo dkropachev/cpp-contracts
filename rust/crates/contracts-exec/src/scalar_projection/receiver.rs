@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
 
-const HANDLER: &str = "__ubsan_handle_type_mismatch_v1";
+pub(super) const HANDLER: &str = "__ubsan_handle_type_mismatch_v1";
 pub const PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to eight bytes. The System V return address is valid and the 40 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
 
 pub const STORAGE_PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to four bytes. The System V return address is valid and the 24 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
@@ -28,6 +28,7 @@ pub enum Method {
     Unsigned(unsigned::Literal),
     Pointer(pointer::Method),
     Empty(Empty),
+    Load(super::Field),
 }
 
 impl Method {
@@ -54,6 +55,7 @@ impl Method {
                 entry: unsigned::Entry::Method(name),
                 ..
             }) => Ok((symbol, name, true)),
+            Self::Load(f) => Ok((&f.symbol, &f.receiver, f.inline)),
             Self::Boolean(f) => Ok((&f.symbol, &f.receiver, true)),
             Self::Pointer(f) if f.inline || matches!(f.value, pointer::Returned::Literal(_)) => {
                 Ok((&f.symbol, &f.receiver, f.inline))
@@ -83,7 +85,12 @@ impl Method {
         }
     }
 
-    fn llvm(&self, layout: &str, record: &Record, ir: &str) -> Result<Option<(String, usize)>> {
+    pub(super) fn llvm(
+        &self,
+        layout: &str,
+        record: &Record,
+        ir: &str,
+    ) -> Result<Option<(String, usize)>> {
         let (symbol, _, inline) = self.definition()?;
         let integer;
         let mut operation = String::new();
@@ -104,6 +111,10 @@ impl Method {
                 ("noundef ptr", "ptr %5".into())
             }
             Self::Pointer(_) => ("noundef ptr", "ptr null".into()),
+            Self::Load(f) => {
+                operation = super::load::operation(f, layout, ir)?;
+                ("noundef i64", "i64 %13".into())
+            }
             Self::Empty(_) => ("void", "void".into()),
         };
         let linkage = if inline {
@@ -133,7 +144,7 @@ impl Method {
             ));
             spill(&arg.name);
             ""
-        } else if matches!(self, Self::Storage(_)) {
+        } else if matches!(self, Self::Storage(_) | Self::Load(_)) {
             ""
         } else {
             " unnamed_addr"
@@ -198,22 +209,7 @@ cont:                                             ; preds = %handler.type_mismat
     fn encoding(&self) -> Result<(Vec<u8>, usize)> {
         let extra = self.parameter().is_some();
         let stack = if extra { 32 } else { 16 };
-        let saved = if extra { 0xe8 } else { 0xf0 };
-        let mut bytes = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, stack, 0x48, 0x89, 0x7d, 0xf8,
-        ];
-        if extra {
-            bytes.extend([0x48, 0x89, 0x75, 0xf0]);
-        }
-        bytes.extend([0x48, 0x8b, 0x4d, 0xf8, 0x48, 0x89, 0x4d, saved]);
-        bytes.extend(hex::decode("4883f9000f95c04883e1").map_err(|_| bad())?);
-        bytes.push(self.alignment() - 1);
-        bytes.extend(hex::decode("4883f9000f94c120c8a8017513").map_err(|_| bad())?);
-        bytes.extend([0x48, 0x8b, 0x75, saved, 0x48, 0xbf]);
-        let data = bytes.len();
-        bytes.extend([0; 8]);
-        bytes.push(0xe8);
-        bytes.extend([0; 4]);
+        let (mut bytes, data) = receiver_prefix(extra, stack, self.alignment())?;
         match self {
             Self::Unsigned(f) => bytes.extend(f.return_bytes()?),
             Self::Boolean(c) => {
@@ -229,6 +225,7 @@ cont:                                             ; preds = %handler.type_mismat
             // add the independently checked byte displacement.
             Self::Storage(_) => bytes.extend([0x48, 0x8b, 0x45, 0xf0, 0x48, 0x83, 0xc0, 4]),
             Self::Empty(_) => (),
+            Self::Load(_) => return Err(bad()),
         }
         bytes.extend([0x48, 0x83, 0xc4, stack, 0x5d, 0xc3]);
         Ok((bytes, data))
@@ -239,6 +236,26 @@ cont:                                             ; preds = %handler.type_mismat
 // bytes. The next is an unpacked union with four-byte alignment, so
 // System V places it at byte four. Recompute that alignment from LLVM
 // types independently of the two Clang layout lookups.
+pub(super) fn receiver_prefix(extra: bool, stack: u8, alignment: u8) -> Result<(Vec<u8>, usize)> {
+    let saved = if extra { 0xe8 } else { 0xf0 };
+    let mut bytes = vec![
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, stack, 0x48, 0x89, 0x7d, 0xf8,
+    ];
+    if extra {
+        bytes.extend([0x48, 0x89, 0x75, 0xf0]);
+    }
+    bytes.extend([0x48, 0x8b, 0x4d, 0xf8, 0x48, 0x89, 0x4d, saved]);
+    bytes.extend(hex::decode("4883f9000f95c04883e1").map_err(|_| bad())?);
+    bytes.push(alignment - 1);
+    bytes.extend(hex::decode("4883f9000f94c120c8a8017513").map_err(|_| bad())?);
+    bytes.extend([0x48, 0x8b, 0x75, saved, 0x48, 0xbf]);
+    let data = bytes.len();
+    bytes.extend([0; 8]);
+    bytes.push(0xe8);
+    bytes.extend([0; 4]);
+    Ok((bytes, data))
+}
+
 fn storage_type(f: &reference::Reference, layout: &str, ir: &str) -> Result<String> {
     let union = f.anonymous_union.as_ref().ok_or_else(bad)?;
     let (storage, _) = super::record_layout_for(layout, union, None, true)?;
