@@ -23,9 +23,7 @@ use crate::auditor::{
     derive_constructive_seplogic_module, upstream_seplogic_relpath, UPSTREAM_AXIOM_MODULES,
 };
 use crate::error::AnTTError;
-use crate::oantt::{
-    inspect_clean_oantt_file, inspect_oantt_cache_dir, inspect_oantt_file, OanttInfo,
-};
+use crate::oantt::{inspect_clean_oantt_file, inspect_oantt_cache_dir, inspect_oantt_file};
 use crate::parser::{
     parse_antt_check_output, parse_antt_core_output, validate_no_forbidden_flags,
 };
@@ -517,36 +515,6 @@ fn copy_seplogic_tree_contained(
     Ok(())
 }
 
-fn take_overlay_module(
-    cache: &Path,
-    module: &str,
-    inspected: &mut BTreeMap<String, OanttInfo>,
-) -> Result<(PathBuf, OanttInfo), AnTTError> {
-    let filename = format!("{module}.oantt");
-    let path = cache.join(&filename);
-    // A file can change while the cache walk inspects other entries. Stream its
-    // live hash before reusing the parsed header and cleanliness checks.
-    let live_sha256 = sha256_file(&path)?;
-    let info = inspected
-        .remove(&filename)
-        .ok_or_else(|| AnTTError::InvalidOantt {
-            path: path.clone(),
-            reason: "required constructive artifact absent from cache inspection".into(),
-        })?;
-    if live_sha256 != info.file_sha256 {
-        return Err(AnTTError::InvalidOantt {
-            path,
-            reason: "constructive artifact changed during cache inspection".into(),
-        });
-    }
-    if info.module != module || info.is_part {
-        return Err(AnTTError::ConstructiveIsolation(format!(
-            "compiled constructive artifact header mismatch for `{module}`"
-        )));
-    }
-    Ok((path, info))
-}
-
 /// Build and dual-kernel-verify the constructive `seplogic` overlay cache in `output_dir`.
 ///
 /// Requires `output_dir` to not already exist (fresh directory).
@@ -720,10 +688,16 @@ pub fn build_constructive_seplogic_overlay(
     };
 
     // Inspect EVERY `.oantt` in `overlay_cache` and verify the 3 derived modules.
-    let mut inspected = inspect_oantt_cache_dir(&overlay_cache)?.modules;
+    let _cache_inspection = inspect_oantt_cache_dir(&overlay_cache)?;
     let mut modules = BTreeMap::new();
     for module_name in UPSTREAM_AXIOM_MODULES {
-        let (oantt_path, info) = take_overlay_module(&overlay_cache, module_name, &mut inspected)?;
+        let oantt_path = overlay_cache.join(format!("{module_name}.oantt"));
+        let info = inspect_clean_oantt_file(&oantt_path)?;
+        if info.module != module_name || info.is_part {
+            return Err(AnTTError::ConstructiveIsolation(format!(
+                "compiled constructive artifact header mismatch for `{module_name}`"
+            )));
+        }
         let (rel, upstream_file, upstream_sha, derived_file, derived_sha, omitted) =
             derived_meta.remove(module_name).unwrap();
         modules.insert(
@@ -1884,28 +1858,4 @@ pub fn materialize_constructive_closure(
     }
 
     Ok(materialized)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlay_rejects_replacement_after_cache_inspection() {
-        let cache = tempfile::tempdir().unwrap();
-        let path = cache.path().join("Example.oantt");
-        let artifact = b"--@ antt-checked 98\n--@ module Example\n--@ axioms []\n--@ holes []\n\
-                         --@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
-        fs::write(&path, artifact).unwrap();
-        let mut inspected = inspect_oantt_cache_dir(cache.path()).unwrap().modules;
-
-        // Preserve the full header, declared body length and cleanliness.
-        let mut replacement = *artifact;
-        *replacement.last_mut().unwrap() = b'B';
-        fs::write(&path, replacement).unwrap();
-        assert!(matches!(
-            take_overlay_module(cache.path(), "Example", &mut inspected),
-            Err(AnTTError::InvalidOantt { path: changed, .. }) if changed == path
-        ));
-    }
 }

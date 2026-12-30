@@ -2633,7 +2633,12 @@ where
     F: FnMut() -> Result<SharedVerificationUnit, VerifyError>,
     E: AnTTExecutor,
 {
-    verify_shared_snapshots(extract_fn, executor, active_boundaries, ir_functions)
+    verify_shared_snapshots(
+        extract_fn,
+        executor,
+        |_| Ok(active_boundaries),
+        ir_functions,
+    )
 }
 
 /// Live extractors return independent owned snapshots. For an already extracted
@@ -2641,12 +2646,13 @@ where
 pub(crate) fn verify_shared_snapshots<U: Borrow<SharedVerificationUnit>, E: AnTTExecutor>(
     mut extract_fn: impl FnMut() -> Result<U, VerifyError>,
     executor: &E,
-    active_boundaries: Vec<ActiveBoundary>,
+    boundaries_for: impl FnOnce(&SharedVerificationUnit) -> Result<Vec<ActiveBoundary>, VerifyError>,
     ir_functions: Option<&[IrFunction]>,
 ) -> Result<SharedVerificationVerdict, VerifyError> {
     let before = extract_fn()?;
     let unit_before = before.borrow();
     unit_before.validate()?;
+    let active_boundaries = boundaries_for(unit_before)?;
     let fp_before = unit_before.fingerprint.clone();
 
     // Pending annotations NEVER enter the prover and stay `Unproved`.

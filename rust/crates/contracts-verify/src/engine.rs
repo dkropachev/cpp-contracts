@@ -354,7 +354,8 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
 
     /// Verify a real extracted C++ or Rust `SharedVerificationUnit` end-to-end
     /// with fresh before/after extraction integrity checks, optional C++ IR
-    /// counterexample execution, and `#219` boundary enforcement.
+    /// counterexample execution, and `#219` boundary enforcement. The initial
+    /// preview must agree with the validated pre-proof snapshot.
     pub fn verify_shared_unit_fresh<F>(
         &self,
         mut extract_fn: F,
@@ -363,11 +364,19 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
     where
         F: FnMut() -> Result<SharedVerificationUnit, VerifyError>,
     {
-        let boundaries = self.shared_unit_boundaries(&extract_fn()?);
-        crate::shared_scalar::verify_shared_unit_fresh(
+        let preview = extract_fn()?;
+        crate::shared_scalar::verify_shared_snapshots(
             extract_fn,
             &self.executor,
-            boundaries,
+            move |unit| {
+                if preview != *unit {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "freshness violation for `{}`: unit changed after boundary preview",
+                        unit.id
+                    )));
+                }
+                Ok(self.shared_unit_boundaries(unit))
+            },
             ir_functions,
         )
     }
@@ -381,7 +390,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         crate::shared_scalar::verify_shared_snapshots(
             || Ok(unit),
             &self.executor,
-            self.shared_unit_boundaries(unit),
+            |snapshot| Ok(self.shared_unit_boundaries(snapshot)),
             ir_functions,
         )
     }
