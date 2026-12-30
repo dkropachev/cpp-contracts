@@ -20,14 +20,21 @@ use crate::model::TargetVerdict;
 const DELEGATED_BOUNDARY_ID: &str = "mir-exits-delegated-callees";
 
 #[derive(Debug, Default)]
-struct FunctionClosureInfo {
+struct FunctionClosureInfo<'a> {
     is_acyclic: bool,
     has_external_drop: bool,
-    unresolved_callees: BTreeSet<String>,
-    local_drops: BTreeSet<String>,
+    unresolved_callees: BTreeSet<&'a str>,
+    local_drops: BTreeSet<&'a str>,
+    candidates: Vec<usize>,
 }
 
-fn collect_closure_info(mir_safety: &Value, info: &mut FunctionClosureInfo) {
+impl<'a> FunctionClosureInfo<'a> {
+    fn dependencies(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.unresolved_callees.union(&self.local_drops).copied()
+    }
+}
+
+fn collect_closure_info<'a>(mir_safety: &'a Value, info: &mut FunctionClosureInfo<'a>) {
     if !mir_safety
         .get("is_acyclic")
         .and_then(Value::as_bool)
@@ -47,13 +54,13 @@ fn collect_closure_info(mir_safety: &Value, info: &mut FunctionClosureInfo) {
     {
         for q in qnames.iter().filter_map(Value::as_str) {
             if !q.is_empty() && !verified_sysroot.contains(q) {
-                info.unresolved_callees.insert(q.to_string());
+                info.unresolved_callees.insert(q);
             }
         }
     } else if let Some(callees) = mir_safety.get("callees").and_then(Value::as_array) {
         for c in callees.iter().filter_map(Value::as_str) {
             if !c.is_empty() && !verified_sysroot.contains(c) {
-                info.unresolved_callees.insert(c.to_string());
+                info.unresolved_callees.insert(c);
             }
         }
     }
@@ -69,7 +76,7 @@ fn collect_closure_info(mir_safety: &Value, info: &mut FunctionClosureInfo) {
         if let Some(lds) = dgi.get("local_drops").and_then(Value::as_array) {
             for ld in lds.iter().filter_map(Value::as_str) {
                 if !ld.is_empty() {
-                    info.local_drops.insert(ld.to_string());
+                    info.local_drops.insert(ld);
                 }
             }
         }
@@ -90,86 +97,74 @@ fn collect_closure_info(mir_safety: &Value, info: &mut FunctionClosureInfo) {
     }
 }
 
-/// Detect every node participating in a cycle (SCC of size > 1 or self-loop)
-/// using iterative/recursive Tarjan's SCC algorithm.
-fn find_cyclic_nodes(graph: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+type Graph<'a> = BTreeMap<&'a str, FunctionClosureInfo<'a>>;
+
+/// Tarjan completes dependencies before callers. Emit only singleton components
+/// without self-loops, since recursive functions are never promotion candidates.
+fn acyclic_order<'a>(graph: &Graph<'a>) -> Vec<&'a str> {
+    #[derive(Default)]
     struct State<'a> {
-        graph: &'a BTreeMap<String, BTreeSet<String>>,
-        index: usize,
-        indices: BTreeMap<String, usize>,
-        lowlink: BTreeMap<String, usize>,
-        on_stack: BTreeSet<String>,
-        stack: Vec<String>,
-        cyclic: BTreeSet<String>,
+        indices: BTreeMap<&'a str, usize>,
+        lowlink: BTreeMap<&'a str, usize>,
+        on_stack: BTreeSet<&'a str>,
+        stack: Vec<&'a str>,
+        order: Vec<&'a str>,
     }
 
-    fn strongconnect(v: &str, st: &mut State<'_>) {
-        let idx = st.index;
-        st.index += 1;
-        st.indices.insert(v.to_string(), idx);
-        st.lowlink.insert(v.to_string(), idx);
-        st.stack.push(v.to_string());
-        st.on_stack.insert(v.to_string());
+    fn strongconnect<'a>(v: &'a str, graph: &Graph<'a>, st: &mut State<'a>) {
+        let idx = st.indices.len();
+        st.indices.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.stack.push(v);
+        st.on_stack.insert(v);
 
-        let neighbors: Vec<String> = st
-            .graph
-            .get(v)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
-        for w in neighbors {
-            if !st.graph.contains_key(&w) {
+        let mut self_loop = false;
+        for w in graph[v].dependencies() {
+            if w == v {
+                self_loop = true;
                 continue;
             }
-            if !st.indices.contains_key(&w) {
-                strongconnect(&w, st);
-                let low_w = st.lowlink[&w];
-                let low_v = st.lowlink.get_mut(v).unwrap();
-                *low_v = (*low_v).min(low_w);
-            } else if st.on_stack.contains(&w) {
-                let idx_w = st.indices[&w];
-                let low_v = st.lowlink.get_mut(v).unwrap();
-                *low_v = (*low_v).min(idx_w);
+            if !graph.contains_key(w) {
+                continue;
             }
+            let low_w = if !st.indices.contains_key(w) {
+                strongconnect(w, graph, st);
+                st.lowlink[w]
+            } else if st.on_stack.contains(w) {
+                st.indices[w]
+            } else {
+                continue;
+            };
+            let low_v = st.lowlink.get_mut(v).unwrap();
+            *low_v = (*low_v).min(low_w);
         }
 
-        if st.lowlink[v] == st.indices[v] {
-            let mut scc = Vec::new();
+        if st.lowlink[v] == idx {
+            if !self_loop && st.stack.last() == Some(&v) {
+                st.order.push(v);
+            }
             while let Some(w) = st.stack.pop() {
-                st.on_stack.remove(&w);
-                let done = w == v;
-                scc.push(w);
-                if done {
+                st.on_stack.remove(w);
+                if w == v {
                     break;
                 }
             }
-            if scc.len() > 1 {
-                for node in scc {
-                    st.cyclic.insert(node);
-                }
-            } else if let Some(only) = scc.first() {
-                if st.graph.get(only).is_some_and(|n| n.contains(only)) {
-                    st.cyclic.insert(only.clone());
-                }
-            }
         }
     }
 
-    let mut st = State {
-        graph,
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        on_stack: BTreeSet::new(),
-        stack: Vec::new(),
-        cyclic: BTreeSet::new(),
-    };
-    let keys: Vec<String> = graph.keys().cloned().collect();
-    for k in keys {
-        if !st.indices.contains_key(&k) {
-            strongconnect(&k, &mut st);
+    let mut st = State::default();
+    for &v in graph.keys() {
+        if !st.indices.contains_key(v) {
+            strongconnect(v, graph, &mut st);
         }
     }
-    st.cyclic
+    st.order
+}
+
+fn is_candidate(v: &TargetVerdict) -> bool {
+    v.proof_status == ProofStatus::Conditional
+        && v.active_boundaries.len() == 1
+        && v.active_boundaries[0].boundary_id == DELEGATED_BOUNDARY_ID
 }
 
 /// Apply sound bottom-up SCC/topological call-graph & drop closure across one or more
@@ -178,7 +173,11 @@ pub fn apply_workspace_call_graph_closure(
     verdicts: &mut [TargetVerdict],
     extractions: &[&RustExtractionReport],
 ) -> usize {
-    let mut info_by_qname: BTreeMap<String, FunctionClosureInfo> = BTreeMap::new();
+    if !verdicts.iter().any(is_candidate) {
+        return 0;
+    }
+
+    let mut graph = Graph::new();
     for report in extractions {
         for raw in &report.extraction.functions {
             if !raw.mir_safety.is_object() {
@@ -186,88 +185,61 @@ pub fn apply_workspace_call_graph_closure(
             }
             let mut info = FunctionClosureInfo {
                 is_acyclic: true,
-                has_external_drop: false,
-                unresolved_callees: BTreeSet::new(),
-                local_drops: BTreeSet::new(),
+                ..Default::default()
             };
             collect_closure_info(&raw.mir_safety, &mut info);
-            info_by_qname.insert(raw.qualified_name.clone(), info);
+            graph.insert(&raw.qualified_name, info);
         }
     }
 
-    // Build dependency graph (callees + local drops) for SCC cycle detection.
-    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (qname, info) in &info_by_qname {
-        let mut deps = info.unresolved_callees.clone();
-        deps.extend(info.local_drops.iter().cloned());
-        graph.insert(qname.clone(), deps);
-    }
-    let cyclic = find_cyclic_nodes(&graph);
-
-    // Seed initially proved qualified names (including scalar/stateful/structural Proved).
-    let mut proved_set: BTreeSet<String> = verdicts
-        .iter()
-        .filter(|v| v.proof_status == ProofStatus::Proved && v.active_boundaries.is_empty())
-        .map(|v| v.qualified_name.clone())
-        .collect();
-
-    let mut promoted_count = 0usize;
-    loop {
-        let mut changed = false;
-        for v in verdicts.iter_mut() {
-            if v.proof_status != ProofStatus::Conditional {
-                continue;
-            }
-            // Only eligible if the SOLE active boundary is `mir-exits-delegated-callees`
-            // (never bypass `boundaries.toml`, U3 unsafe_boundary, mem::forget, or exits(unwind)!).
-            if v.active_boundaries.len() != 1
-                || v.active_boundaries[0].boundary_id != DELEGATED_BOUNDARY_ID
-            {
-                continue;
-            }
-            if cyclic.contains(&v.qualified_name) {
-                continue;
-            }
-            let Some(info) = info_by_qname.get(&v.qualified_name) else {
-                continue;
-            };
-            if !info.is_acyclic || info.has_external_drop {
-                continue;
-            }
-            let all_callees_proved = info
-                .unresolved_callees
-                .iter()
-                .all(|c| proved_set.contains(c));
-            let all_drops_proved = info.local_drops.iter().all(|d| proved_set.contains(d));
-            if all_callees_proved && all_drops_proved {
-                v.active_boundaries.clear();
-                v.proof_status = ProofStatus::Proved;
-                // C-3 (#504) Tier 0: Acyclic synchronous function whose entire call graph is
-                // acyclic & proved terminating achieves unconditional Tier 0 termination
-                // (independently proved from CFG + call-graph acyclicity; discharged_by_safety == false).
-                if v.progress.outcome == ProofStatus::Unproved && v.progress.premises.is_empty() {
-                    if let Ok(prog) =
-                        crate::classify::build_progress_record(ProofStatus::Proved, Vec::new())
-                    {
-                        v.progress = prog;
-                    }
-                }
-                let extra = format!(
-                    " [B-2 call-graph closure discharged {} callee(s) and {} local drop(s)]",
-                    info.unresolved_callees.len(),
-                    info.local_drops.len()
-                );
-                match v.diagnostic {
-                    Some(ref mut d) => d.push_str(&extra),
-                    None => v.diagnostic = Some(extra),
-                }
-                proved_set.insert(v.qualified_name.clone());
-                promoted_count += 1;
-                changed = true;
+    // Preserve every verdict index for duplicate names. Seed proofs even when
+    // there is no local MIR summary or the function participates in a cycle.
+    let mut proved = BTreeSet::new();
+    for (idx, v) in verdicts.iter().enumerate() {
+        if v.proof_status == ProofStatus::Proved && v.active_boundaries.is_empty() {
+            proved.insert(v.qualified_name.clone());
+        } else if is_candidate(v) {
+            if let Some(info) = graph.get_mut(v.qualified_name.as_str()) {
+                info.candidates.push(idx);
             }
         }
-        if !changed {
-            break;
+    }
+
+    let mut promoted_count = 0;
+    for name in acyclic_order(&graph) {
+        let info = &graph[name];
+        if info.candidates.is_empty()
+            || !info.is_acyclic
+            || info.has_external_drop
+            || !info.dependencies().all(|dep| proved.contains(dep))
+        {
+            continue;
+        }
+        proved.insert(name.to_owned());
+        for &idx in &info.candidates {
+            let v = &mut verdicts[idx];
+            v.active_boundaries.clear();
+            v.proof_status = ProofStatus::Proved;
+            // C-3 (#504) Tier 0: Acyclic synchronous function whose entire call graph is
+            // acyclic & proved terminating achieves unconditional Tier 0 termination
+            // (independently proved from CFG + call-graph acyclicity; discharged_by_safety == false).
+            if v.progress.outcome == ProofStatus::Unproved && v.progress.premises.is_empty() {
+                if let Ok(prog) =
+                    crate::classify::build_progress_record(ProofStatus::Proved, Vec::new())
+                {
+                    v.progress = prog;
+                }
+            }
+            let extra = format!(
+                " [B-2 call-graph closure discharged {} callee(s) and {} local drop(s)]",
+                info.unresolved_callees.len(),
+                info.local_drops.len()
+            );
+            match v.diagnostic {
+                Some(ref mut d) => d.push_str(&extra),
+                None => v.diagnostic = Some(extra),
+            }
+            promoted_count += 1;
         }
     }
 
@@ -401,18 +373,95 @@ mod tests {
 
     #[test]
     fn tarjan_detects_direct_and_mutual_recursion_only() {
-        let mut g = BTreeMap::new();
-        g.insert("leaf".into(), BTreeSet::new());
-        g.insert("caller".into(), BTreeSet::from(["leaf".into()]));
-        g.insert("self_rec".into(), BTreeSet::from(["self_rec".into()]));
-        g.insert("mut_a".into(), BTreeSet::from(["mut_b".into()]));
-        g.insert("mut_b".into(), BTreeSet::from(["mut_a".into()]));
-        let cyc = find_cyclic_nodes(&g);
-        assert!(!cyc.contains("leaf"));
-        assert!(!cyc.contains("caller"));
-        assert!(cyc.contains("self_rec"));
-        assert!(cyc.contains("mut_a"));
-        assert!(cyc.contains("mut_b"));
+        let mut graph = Graph::new();
+        for (name, dep) in [
+            ("leaf", "external"),
+            ("caller", "leaf"),
+            ("self_rec", "self_rec"),
+            ("mut_a", "mut_b"),
+            ("mut_b", "mut_a"),
+        ] {
+            graph.insert(
+                name,
+                FunctionClosureInfo {
+                    unresolved_callees: BTreeSet::from([dep]),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(acyclic_order(&graph), ["leaf", "caller"]);
+    }
+
+    #[test]
+    fn caller_first_chain_promotes_duplicates_but_never_extra_boundaries_or_cycles() {
+        let report = mk_report(
+            "demo",
+            vec![
+                mk_raw_fn(
+                    "outer",
+                    json!({
+                        "is_acyclic": true,
+                        "closures": [{"mir_safety": {
+                            "is_acyclic": true, "callee_qualified_names": ["inner"]
+                        }}]
+                    }),
+                ),
+                mk_raw_fn(
+                    "inner",
+                    json!({
+                        "is_acyclic": true, "drop_glue_info": {"local_drops": ["drop"]}
+                    }),
+                ),
+                mk_raw_fn("drop", json!({"is_acyclic": true, "callees": ["leaf"]})),
+                mk_raw_fn(
+                    "recursive",
+                    json!({
+                        "is_acyclic": true, "drop_glue_info": {"local_drops": ["recursive"]}
+                    }),
+                ),
+            ],
+        );
+        let candidate =
+            |name| mk_verdict(name, ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID));
+        let mut blocked = candidate("inner");
+        blocked
+            .active_boundaries
+            .push(blocked.active_boundaries[0].clone());
+        let mut verdicts = vec![
+            candidate("outer"),
+            candidate("inner"),
+            blocked.clone(),
+            candidate("inner"),
+            candidate("drop"),
+            mk_verdict("leaf", ProofStatus::Proved, None),
+            candidate("recursive"),
+            mk_verdict("recursive", ProofStatus::Proved, None),
+        ];
+
+        assert_eq!(
+            apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
+            4
+        );
+        assert_eq!(verdicts[2], blocked);
+        assert_eq!(verdicts[6], candidate("recursive"));
+        for i in [0, 1, 3, 4] {
+            assert_eq!(verdicts[i].proof_status, ProofStatus::Proved);
+            assert!(verdicts[i].active_boundaries.is_empty());
+            assert_eq!(verdicts[i].progress.outcome, ProofStatus::Proved);
+            assert!(!verdicts[i].progress.discharged_by_safety);
+        }
+        assert!(verdicts[1]
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("1 local drop(s)"));
+        let once = verdicts.clone();
+        assert_eq!(
+            apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
+            0
+        );
+        assert_eq!(verdicts, once);
+        assert!(!verdicts[..6].iter().any(is_candidate));
     }
 
     #[test]

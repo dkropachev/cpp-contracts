@@ -235,6 +235,12 @@ Runs source-linked verification through BOTH `antt` and `antt-core` (dual-kernel
 
 When `--manifest-path <Cargo.toml>` is supplied, `contracts verify` invokes the pinned `cpp-contracts-rustc-driver` (`nightly-2026-08-20`) with a fresh extraction nonce on the selected Cargo package(s), lowers every inline `#[contract(...)]` scalar function to `SharedVerificationUnit` + `Scalar.antt` + Rattle `.rt`, refutes broken contracts with concrete counterexamples (`violated`), discharges supported functions through dual-kernel AnTT, and honestly leaves unannotated definitions `pending`/`unproved` and unsupported MIR bodies `unsupported`.
 
+Rust MIR verification caches only annotated definitions. It derives each unannotated
+verdict directly from the fresh extraction and counts it as a cache miss in
+`--budget-report`, including on warm runs. With `--feature-plan`, verification plans
+feature requests once per invocation and extracts each profile and feature combination
+separately.
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--suite <NAME>` | `all` | Verification suite (`all`, `verification`, `lifetime`, `async`, `preservation`, or domain name). |

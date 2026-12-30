@@ -16,7 +16,7 @@ use contracts_schema::{
     ContractsConfig, ExitCode, ProofStatus, RunManager,
 };
 use contracts_verify::{
-    verify_rust_extraction_report_with_cache, RustMirProofCache, VerificationEngine,
+    rust_mir::source::verify_rust_extraction_verdicts, RustMirProofCache, VerificationEngine,
     VerificationReceipt, VerificationTarget,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -711,11 +711,18 @@ fn verify_rust_manifest(
             profiles.push(("rust-dev".to_string(), "dev".to_string()));
             profiles.push(("rust-release".to_string(), "release".to_string()));
         }
+        // With Cargo unification probes disabled, only fingerprints and labels
+        // depend on the profile. Share just the projected requests for this run.
+        let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
         let mut cells = Vec::new();
         for (prof_label, cargo_prof) in profiles {
-            let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &prof_label)?;
-            for (feats, no_def) in planned {
-                cells.push((prof_label.clone(), cargo_prof.clone(), feats, no_def));
+            for (feats, no_def) in &planned {
+                cells.push((
+                    prof_label.clone(),
+                    cargo_prof.clone(),
+                    feats.clone(),
+                    *no_def,
+                ));
             }
         }
         cells
@@ -890,17 +897,20 @@ fn verify_rust_manifest(
                     cell_features.join("+")
                 }
             );
-            let pkg_receipt = verify_rust_extraction_report_with_cache(
+            let pkg_verdicts = verify_rust_extraction_verdicts(
                 &extraction,
                 engine,
-                &cell_profile_tag,
                 args.target.as_deref(),
                 proof_cache.as_ref(),
             )
             .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
-            cell_summaries.push(cell_profile_tag.clone());
-            cell_verdicts.extend(pkg_receipt.verdicts);
-            cell_extractions.push(extraction);
+            cell_summaries.push(cell_profile_tag);
+            cell_verdicts.extend(pkg_verdicts);
+            if args.target.is_none() {
+                cell_extractions.push(extraction);
+            } else {
+                drop(extraction);
+            }
 
             // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
             if !args.verify_dep.is_empty() {
@@ -916,16 +926,17 @@ fn verify_rust_manifest(
                             cargo_profile,
                         )
                         .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
-                        let dep_receipt = verify_rust_extraction_report_with_cache(
+                        let dep_verdicts = verify_rust_extraction_verdicts(
                             &dep_report,
                             engine,
-                            &cell_profile_tag,
                             args.target.as_deref(),
                             proof_cache.as_ref(),
                         )
                         .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
-                        cell_verdicts.extend(dep_receipt.verdicts);
-                        cell_extractions.push(dep_report);
+                        cell_verdicts.extend(dep_verdicts);
+                        if args.target.is_none() {
+                            cell_extractions.push(dep_report);
+                        }
                     }
                 }
             }
@@ -1305,6 +1316,52 @@ pub fn run<W1: Write, W2: Write>(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn manifest_feature_requests_are_profile_independent_with_required_bin_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+extra = []
+
+[[bin]]
+name = "example-bin"
+path = "src/main.rs"
+required-features = ["extra"]
+"#,
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            r#"fn main() { println!("{}", cfg!(feature = "extra")); }"#,
+        )
+        .unwrap();
+        let targets = resolve_manifest_targets(&manifest, None, false, true, false, false).unwrap();
+        assert_eq!(
+            targets,
+            [(
+                "demo".into(),
+                RustTargetKind::Bin("example-bin".into()),
+                vec!["extra".into()]
+            )]
+        );
+        let cli = Cli::try_parse_from(["contracts", "verify", "--feature-plan"]).unwrap();
+        let plan = |profile| crate::features_cmd::compute_feature_plan_cells(&cli, root, profile);
+        let dev = plan("rust-dev").unwrap();
+        assert_eq!(dev, plan("rust-release").unwrap());
+        assert!(dev.contains(&(vec![], true)));
+        assert!(dev.contains(&(vec![], false)));
+        assert!(dev.contains(&(vec!["demo/extra".into()], true)));
+    }
 
     #[test]
     fn delegated_verify_args_forward_caching_and_budget_flags() {
