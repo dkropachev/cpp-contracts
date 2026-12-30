@@ -366,12 +366,21 @@ pub(crate) fn fair_cyclic_components<'a, E: Borrow<Transition>>(
         if component.len() == 1 && !edges[&start].iter().any(|e| e.borrow().to == start) {
             return None;
         }
-        let members: BTreeSet<_> = component.iter().copied().collect();
+        // Fairness visits states in ID order. Keep the original order intact
+        // for deadline diagnostics and borrow already sorted components.
+        let mut sorted;
+        let members = if component.is_sorted() {
+            component
+        } else {
+            sorted = component.clone();
+            sorted.sort_unstable();
+            &sorted
+        };
         let internal = |s: &StateId| {
             edges[s]
                 .iter()
                 .map(Borrow::borrow)
-                .filter(|e| members.contains(&e.to))
+                .filter(|e| members.binary_search(&e.to).is_ok())
         };
         let mut witnesses = Vec::new();
         for premise in premises {

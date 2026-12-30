@@ -402,7 +402,7 @@ fn compose(
     requires: &Names,
     check: impl FnOnce() -> Result<Finding>,
 ) -> Result<Finding> {
-    let mut assumptions = Names::new();
+    let mut assumptions = BTreeSet::new();
     for name in requires {
         let Some(f) = checked.get(name) else {
             return Err(VerifyError::Temporal(format!("unknown service {name}")));
@@ -410,14 +410,16 @@ fn compose(
         if !f.passed() {
             return Ok(Finding::unsupported(format!("unverified provider {name}")));
         }
-        for assumption in &f.assumptions {
-            if !assumptions.contains(assumption) {
-                assumptions.insert(assumption.clone());
-            }
+        if requires.len() == 1 {
+            let mut result = check()?;
+            result.assumptions.clone_from(&f.assumptions);
+            return Ok(result);
         }
+        // Merge borrowed names before cloning overlapping provider assumptions.
+        assumptions.extend(f.assumptions.iter());
     }
     let mut f = check()?;
-    f.assumptions = assumptions;
+    f.assumptions = assumptions.into_iter().cloned().collect();
     Ok(f)
 }
 
