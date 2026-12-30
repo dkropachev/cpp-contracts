@@ -2,6 +2,8 @@
 //! Member names are used only for matching and never enter AnTT source.
 mod direct;
 mod empty;
+mod field_model;
+pub use field_model::field_model;
 use contracts_frontend_cpp::members::{
     copyable_value_type, enum_like_type, lvalue_ref_type, scalar, unsigned_scalar, value_type,
     Initial, Member, Predicate, Read,
