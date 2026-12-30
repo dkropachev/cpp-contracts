@@ -1773,6 +1773,24 @@ name and octet type. The checker rejects bit-fields, explicit alignment,
 packing and `[[no_unique_address]]` on that field. The caller must
 establish that one variant is active and its first field is initialized.
 
+For an inline integer byte reversal, add a rule such as
+`{"target_id": "clang:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "byte_reverse": 32}`.
+The width can be 16, 32 or 64. The input and result must have the same
+signed or unsigned type on x86-64 Linux LP64. A pure function with input
+`x` requires `true`, modifies nothing and throws no exceptions. Declare
+`endian_swap_32_bijection(x, result) -> bool` and use the corresponding
+predicate as the sole postcondition. Replace 32 with the selected width.
+
+The source probe follows Clang declaration identities through inline
+wrappers. It checks disjoint whole-byte masks and shifts in internal
+helpers. A recognized Clang byte-swap intrinsic or a C networking
+declaration has an explicit semantics premise. Check `check.path` and
+`binding.premises` for the actual boundary. A signed conversion must
+preserve the same-width bit pattern. The kernels check each output
+byte for arbitrary input bytes and prove that a second application
+restores each byte. These rules supply source evidence only and reject
+`--check-lowering`.
+
 For an inline specialization that counts leading or trailing zeros,
 add a rule of this form to the same array.
 

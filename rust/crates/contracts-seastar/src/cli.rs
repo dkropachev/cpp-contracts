@@ -69,7 +69,7 @@ pub enum Command {
         json: bool,
     },
 
-    /// Check finite decision tables and zero-count bounds from contracts/decisions.json.
+    /// Check decision tables, zero-count bounds and byte reversals from contracts/decisions.json.
     Decisions {
         #[arg(long)]
         profile: String,
