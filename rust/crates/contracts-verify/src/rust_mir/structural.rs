@@ -868,6 +868,16 @@ fn audit_mir_safety_summary(
                 .push(format!("{label}: MIR CFG has no reachable normal return"));
         }
     }
+    if let Some(inv_errs) = summary
+        .get("invariant_exit_violations")
+        .and_then(Value::as_array)
+    {
+        for e in inv_errs.iter().filter_map(Value::as_str) {
+            audit.violations.push(format!(
+                "{label}: struct invariant violated on exit: {e}"
+            ));
+        }
+    }
     if let Some(asserts) = summary.get("asserts").and_then(Value::as_array) {
         for a in asserts {
             let bb = a.get("block").and_then(Value::as_u64).unwrap_or(0);
@@ -1909,5 +1919,35 @@ mod tests {
             .active_boundaries
             .iter()
             .any(|b| b.boundary_id == "ffi-callback-boundary"));
+
+        // B-3 (#501) positive & negative mutation tests:
+        // 1. Precondition-guarded panic-freedom: `requires(n > 0)` discharges division assert -> Proved
+        let mut pre_meta = structural_meta();
+        pre_meta.requires = vec!["n > 0".into()];
+        let mut pre_ok = pure.clone();
+        pre_ok.mir_safety["discharged_asserts"] = json!(1);
+        pre_ok.mir_safety["verified_uninhabited_unwraps"] = json!(["core::result::Result::<u32, core::convert::Infallible>::unwrap"]);
+        let v_pre_ok = try_verify_structural_rust_function(&pre_ok, "ms16", &pre_meta, &engine)
+            .unwrap()
+            .expect("should verify precondition-guarded panic-freedom");
+        assert_eq!(v_pre_ok.proof_status, ProofStatus::Proved);
+
+        // 2. Weakened precondition / loosened bound leaves undischarged assert -> Violated
+        let mut pre_weak = pure.clone();
+        pre_weak.mir_safety["asserts"] = json!([{"block": 1, "kind": "DivisionByZero"}]);
+        let v_pre_bad = try_verify_structural_rust_function(&pre_weak, "ms17", &pre_meta, &engine)
+            .unwrap()
+            .expect("should refute undischarged assert when precondition is weakened");
+        assert_eq!(v_pre_bad.proof_status, ProofStatus::Violated);
+
+        // 3. Broken struct invariant on exit -> Violated
+        let mut inv_broken = pure.clone();
+        inv_broken.mir_safety["invariant_exit_violations"] =
+            json!(["self.shard_count > 0 not preserved at return"]);
+        let v_inv_bad =
+            try_verify_structural_rust_function(&inv_broken, "ms18", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should refute broken struct invariant");
+        assert_eq!(v_inv_bad.proof_status, ProofStatus::Violated);
     }
 }

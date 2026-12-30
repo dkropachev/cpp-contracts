@@ -278,6 +278,10 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "unsafe_boundary_valid",
             "use cpp_contracts_macros::contract;\n#[contract(ensures(true), unsafe_boundary(id = \"ffi-1\", safety = \"pointer valid for handle lifetime\"))]\npub fn f() {}\n",
         ),
+        (
+            "contract_invariant_valid",
+            "use cpp_contracts_macros::contract_invariant;\n#[contract_invariant(self.count > 0 && self.len <= self.cap)]\npub struct Ring { pub count: u16, pub len: usize, pub cap: usize }\n",
+        ),
     ];
     for (name, code) in positive_cases {
         let output = run_rustc_snippet(name, code);
