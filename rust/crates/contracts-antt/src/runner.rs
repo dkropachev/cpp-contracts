@@ -7,11 +7,12 @@ use contracts_schema::{
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -128,7 +129,7 @@ impl AnTTToolchain {
 }
 
 /// Specification of a self-contained AnTT verification project to stage and verify.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnTTProjectInput {
     pub project_name: String,
     /// Project-relative paths beneath `src/`, e.g. `"src/Scalar.antt"`, `"src/Lib.antt"`.
@@ -669,15 +670,30 @@ pub(crate) fn run_process_with_timeout(
     run_command_isolated(program, args, cwd, env_overrides, true, timeout)
 }
 
+// The map lock protects lookup only. Workers checking unrelated projects never
+// wait for each other's kernels, even when many targets share one obligation.
+type ProjectCache = Mutex<HashMap<AnTTProjectInput, Arc<Mutex<Option<AnTTReceipt>>>>>;
+
 /// Fail-closed dual-kernel `antt` + `antt-core --kernel both` runner.
 #[derive(Debug, Clone)]
 pub struct AnTTRunner {
     toolchain: AnTTToolchain,
+    projects: Option<Arc<ProjectCache>>,
 }
 
 impl AnTTRunner {
     pub fn new(toolchain: AnTTToolchain) -> Self {
-        Self { toolchain }
+        Self {
+            toolchain,
+            projects: None,
+        }
+    }
+
+    /// Share successful checks of identical projects within one invocation.
+    /// The caller must keep the toolchain and its standard libraries fixed.
+    pub fn with_project_cache(mut self) -> Self {
+        self.projects = Some(Arc::default());
+        self
     }
 
     pub fn discover() -> Result<Self, AnTTError> {
@@ -721,6 +737,29 @@ impl AnTTRunner {
     /// constructive violation, corrupt `.oantt`, axiom/hole detection, or missing
     /// dual-kernel transcript token.
     pub fn verify_project(&self, input: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+        // Extra mounts point to mutable files outside the project input.
+        let Some(projects) = self
+            .projects
+            .as_ref()
+            .filter(|_| input.extra_mounts.is_empty())
+        else {
+            return self.check_project(input);
+        };
+        let slot = {
+            let mut projects = projects.lock().expect("project cache poisoned");
+            projects.entry(input.clone()).or_default().clone()
+        };
+        let mut cached = slot.lock().expect("project check poisoned");
+        if let Some(receipt) = cached.as_ref() {
+            return Ok(receipt.clone());
+        }
+        // check_project returns only integrity-checked, passing receipts.
+        let receipt = self.check_project(input)?;
+        *cached = Some(receipt.clone());
+        Ok(receipt)
+    }
+
+    fn check_project(&self, input: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
         validate_project_name(&input.project_name)?;
         if input.files.is_empty() {
             return Err(AnTTError::Toolchain(

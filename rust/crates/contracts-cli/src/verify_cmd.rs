@@ -1223,7 +1223,11 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let mut engine = VerificationEngine::new(AnTTRunner::new(toolchain.clone()));
+    let mut runner = AnTTRunner::new(toolchain.clone());
+    if args.manifest_path.is_some() && args.spec.is_none() && !args.no_cache {
+        runner = runner.with_project_cache();
+    }
+    let mut engine = VerificationEngine::new(runner);
 
     // Load explicit or config-declared `#219` boundary registry, failing closed on symlinks!
     let boundary_path = if let Some(ref explicit) = args.boundaries {
