@@ -251,6 +251,14 @@ impl PrimaryRead {
             .filter(|v| v["kind"] == "FieldDecl" && v["name"] == *field);
         let declaration = fields.next()?;
         let field_type = ty(declaration)?;
+        // A scalar lvalue-to-rvalue conversion drops top-level const.
+        // Preserve the declaration type in the receipt and still require
+        // the exact const-qualified lvalue on the resolved member access.
+        let value_type = if direct_scalar {
+            field_type.strip_prefix("const ").unwrap_or(field_type)
+        } else {
+            field_type
+        };
         let mut pointee_type = None;
         if indirect {
             // The pointer must come from the same declared field. Only a
@@ -292,8 +300,8 @@ impl PrimaryRead {
             {
                 return None;
             }
-        } else if (!pointer && !scalar(field_type))
-            || ty(load)? != field_type
+        } else if (!pointer && !scalar(value_type))
+            || ty(load)? != value_type
             || load["kind"] != "ImplicitCastExpr"
             || load["castKind"] != "LValueToRValue"
         {
@@ -303,7 +311,7 @@ impl PrimaryRead {
         let access_type = match (is_const && !mutable, pointer || indirect) {
             (false, _) => field_type.to_owned(),
             (true, true) => format!("{field_type}const"),
-            (true, false) => format!("const {field_type}"),
+            (true, false) => format!("const {value_type}"),
         };
         let receiver_type = ty(this)?.strip_suffix(" *")?;
         let receiver_type = if is_const {

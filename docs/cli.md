@@ -507,8 +507,10 @@ and a matching sidecar equation. Unknown expressions produce no evidence.
 
 A primary class template or a direct nested class can return a fixed
 scalar field in a const method. The verifier checks the field identity,
-receiver, declared type and load in the primary definition. A virtual
-override can supply this evidence only for its own body. Establishing
+receiver, declared type and load in the primary definition. Reading a
+const scalar by value keeps the declared qualifier in the receipt.
+Only the loaded value drops that qualifier. Volatile reads remain
+unsupported. A virtual override can supply this evidence only for its own body. Establishing
 which implementation a call dispatches to is a separate obligation.
 
 A class template can expose a concrete unsigned field from a nested
