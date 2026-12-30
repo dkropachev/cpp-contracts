@@ -1,12 +1,14 @@
 //! Coverage is independent of scalar lowering. Observe both generic MIR (before
 //! inlining) and the actual codegen instance graph in the same rustc session.
 use super::*;
+use crate::safety_analysis::{ExternContractTable, TraitContractTable};
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{
     visit::Visitor as MirVisitor, AggregateKind, Const, ConstOperand, Location,
 };
 use rustc_middle::mono::{CollectionMode, MonoItem};
 use rustc_span::def_id::DefId;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -158,7 +160,12 @@ fn return_error<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
 }
 
 #[allow(deprecated)]
-fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
+fn definition(
+    tcx: TyCtxt<'_>,
+    local: LocalDefId,
+    trait_contracts: &OnceCell<TraitContractTable>,
+    extern_contracts: &OnceCell<ExternContractTable>,
+) -> Json {
     let def = local.to_def_id();
     let kind = tcx.def_kind(def);
     let has_body = tcx.mir_keys(()).contains(&local);
@@ -213,15 +220,13 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             .is_stolen()
     {
         // Reuse the normal extractor's projection and signature for type checking.
-        let trait_contracts = crate::safety_analysis::TraitContractTable::collect(tcx);
-        let extern_contracts = crate::safety_analysis::ExternContractTable::collect(tcx);
         let mut sysroot_cache = std::collections::HashMap::new();
         let Json::Obj(mut receipt) = extract_function(
             tcx,
             local,
-            &trait_contracts,
+            trait_contracts.get_or_init(|| TraitContractTable::collect(tcx)),
             &mut sysroot_cache,
-            &extern_contracts,
+            extern_contracts.get_or_init(|| ExternContractTable::collect(tcx)),
         )
         .unwrap()
         else {
@@ -247,9 +252,9 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         }
     } else {
         if function {
-            let trait_contracts = crate::safety_analysis::TraitContractTable::collect(tcx);
+            let traits = trait_contracts.get_or_init(|| TraitContractTable::collect(tcx));
             assert!(
-                extract_doc_contracts(tcx, local, &trait_contracts).is_empty(),
+                extract_doc_contracts(tcx, local, traits).is_empty(),
                 "annotated body consumed before checking"
             );
         }
@@ -413,6 +418,10 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
     };
     let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
+    // Each table scans the crate. Consumed bodies need only the trait table,
+    // and crates without function bodies need neither.
+    let trait_contracts = OnceCell::new();
+    let extern_contracts = OnceCell::new();
     for local in tcx.iter_local_def_id() {
         // Ask each defining crate independently. A downstream DefPath may
         // use a preferred reexport and differ from this canonical path.
@@ -484,7 +493,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                     | DefKind::GlobalAsm
             )
         {
-            let mut row = definition(tcx, local);
+            let mut row = definition(tcx, local, &trait_contracts, &extern_contracts);
             if let Some(frames) = coroutines.remove(&local) {
                 let Json::Obj(fields) = &mut row else {
                     unreachable!()
