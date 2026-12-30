@@ -7,6 +7,7 @@
 //!   callback dispatch, trait/generic specialization, and external-call discharge.
 
 pub mod async_mir;
+pub mod cache;
 pub mod closure;
 pub mod concurrency;
 pub mod functional;
@@ -15,6 +16,10 @@ pub mod progress;
 pub mod scalar;
 pub mod source;
 pub mod structural;
+
+pub use cache::{
+    RustMirCacheStats, RustMirProofCache, RUST_MIR_CACHE_KEY_PREFIX, RUST_MIR_CACHE_SCHEMA_VERSION,
+};
 
 pub use async_mir::{
     check_boolean_poll_progress, check_coroutine_frame, check_nested_future_progress,
@@ -41,7 +46,7 @@ pub use scalar::{
     CollectionBoundsResult, MirScalarPreservationReport, SliceBoundsSpec, StructFieldSpec,
     StructuredCheckResult, StructuredValueSpec,
 };
-pub use source::verify_rust_extraction_report;
+pub use source::{verify_rust_extraction_report, verify_rust_extraction_report_with_cache};
 pub use functional::{
     verify_async_protocol_refinement, verify_codec_roundtrip_spec, verify_collection_buffer_spec,
     verify_generic_specialization_spec, verify_map_semantics_spec,

@@ -571,6 +571,22 @@ pub struct VerifyArgs {
     #[arg(long, value_delimiter = ',')]
     pub verify_dep: Vec<String>,
 
+    /// Optional shared Cargo target directory reused across feature cells/profiles (#527 G-1)
+    #[arg(long)]
+    pub target_dir: Option<PathBuf>,
+
+    /// Optional content-addressed Rust MIR proof cache directory (#527 G-1)
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable the Rust MIR proof cache and force cold re-verification (#527 G-1)
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Optional path to write sealed incremental cache & `contracts.toml` budget telemetry JSON (#527 G-1)
+    #[arg(long)]
+    pub budget_report: Option<PathBuf>,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,

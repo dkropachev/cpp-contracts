@@ -14,6 +14,7 @@ use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use super::cache::RustMirProofCache;
 use crate::classify::{build_progress_record, validate_target_verdict};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
@@ -119,6 +120,26 @@ fn verify_one_definition<E: AnTTExecutor>(
     }
 }
 
+fn verify_one_with_cache<E: AnTTExecutor>(
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    cache: Option<&RustMirProofCache>,
+) -> Result<TargetVerdict, VerifyError> {
+    if let Some(store) = cache {
+        let key = store.compute_key(def, report)?;
+        if let Some(cached) = store.lookup(&key)? {
+            store.record_hit();
+            return Ok(cached);
+        }
+        let verdict = verify_one_definition(def, report, engine)?;
+        store.record_miss();
+        store.store(&key, &verdict)?;
+        return Ok(verdict);
+    }
+    verify_one_definition(def, report, engine)
+}
+
 /// Verify all compiler-extracted definitions in a `RustExtractionReport` through
 /// `engine`, returning a sealed `VerificationReceipt`.
 ///
@@ -132,6 +153,22 @@ pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
     engine: &VerificationEngine<E>,
     profile_label: &str,
     target_filter: Option<&str>,
+) -> Result<VerificationReceipt, VerifyError> {
+    verify_rust_extraction_report_with_cache(report, engine, profile_label, target_filter, None)
+}
+
+/// Verify all compiler-extracted definitions in a `RustExtractionReport` through
+/// `engine` with optional fail-closed content-addressed proof caching (#527 G-1).
+///
+/// Cached entries store pre-closure `TargetVerdict`s keyed by fresh MIR, contract,
+/// profile, boundary-registry, and toolchain digests; workspace call-graph closure
+/// (`B-2`) always runs freshly over the full cell after lookup/verification.
+pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    profile_label: &str,
+    target_filter: Option<&str>,
+    cache: Option<&RustMirProofCache>,
 ) -> Result<VerificationReceipt, VerifyError> {
     if report.units.len() != report.extraction.functions.len() {
         return Err(VerifyError::RustMir(format!(
@@ -183,7 +220,7 @@ pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
     let mut verdicts = if workers <= 1 {
         let mut out = Vec::with_capacity(selected.len());
         for def in &selected {
-            out.push(verify_one_definition(def, report, engine)?);
+            out.push(verify_one_with_cache(def, report, engine, cache)?);
         }
         out
     } else {
@@ -197,7 +234,7 @@ pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
                     if idx >= selected.len() {
                         break;
                     }
-                    let res = verify_one_definition(selected[idx], report, engine);
+                    let res = verify_one_with_cache(selected[idx], report, engine, cache);
                     *slots[idx].lock().unwrap() = Some(res);
                 });
             }
@@ -585,5 +622,139 @@ mod tests {
             ProofStatus::Unproved
         );
         assert_eq!(all.overall_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn rust_mir_proof_cache_reuses_unchanged_and_fails_closed_on_tamper_or_change() {
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let make_report = |profile: &str, opt_level: &str, overflow_checks: bool, ensures: &str| {
+            let mut cfg = vec![
+                ("panic".into(), Some("unwind".into())),
+                ("target_pointer_width".into(), Some("64".into())),
+            ];
+            if overflow_checks {
+                cfg.push(("debug_assertions".into(), None));
+                cfg.push(("overflow_checks".into(), None));
+            }
+            cfg.sort();
+            let raw = RawDriverExtraction {
+                schema_version: 1,
+                kind: "rust-mir-extraction".to_string(),
+                driver_version: "0.1.0".to_string(),
+                mir_stage: "mir_drops_elaborated_and_const_checked".to_string(),
+                nonce: nonce.to_string(),
+                crate_name: "demo".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                opt_level: opt_level.to_string(),
+                panic: "unwind".to_string(),
+                cfg,
+                overflow_checks,
+                debug_assertions: overflow_checks,
+                features: Vec::new(),
+                source_files: vec!["src/lib.rs".to_string()],
+                pointer_width: 64,
+                rustc_args: vec!["--crate-name".into(), "demo".into()],
+                functions: vec![make_raw_fn(
+                    "good_inc",
+                    "1111-0001",
+                    1,
+                    vec![encode_doc(&["true"], &[ensures])],
+                    true,
+                    "extracted",
+                    None,
+                )],
+                events: Value::Null,
+            };
+            let raw_json = serde_json::to_string(&raw).unwrap();
+            parse_driver_output(&raw_json, nonce, profile).unwrap()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+
+        let rep_dev = make_report("dev", "No", true, "result == x.wrapping_add(1)");
+        let r1 = verify_rust_extraction_report_with_cache(
+            &rep_dev,
+            &engine,
+            "rust-dev",
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(r1.overall_status, ProofStatus::Proved);
+        assert_eq!(cache.stats(10).cache_hits, 0);
+        assert_eq!(cache.stats(10).cache_misses, 1);
+
+        // Warm hit on identical MIR + profile + contract.
+        cache.reset_stats();
+        let r2 = verify_rust_extraction_report_with_cache(
+            &rep_dev,
+            &engine,
+            "rust-dev",
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(r1.receipt_sha256, r2.receipt_sha256);
+        assert_eq!(cache.stats(5).cache_hits, 1);
+        assert_eq!(cache.stats(5).cache_misses, 0);
+
+        // Profile change (`opt_level` / `overflow_checks`) invalidates key -> cache miss.
+        cache.reset_stats();
+        let rep_rel = make_report("release", "Aggressive", false, "result == x.wrapping_add(1)");
+        let _ = verify_rust_extraction_report_with_cache(
+            &rep_rel,
+            &engine,
+            "rust-release",
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(5).cache_hits, 0);
+        assert_eq!(cache.stats(5).cache_misses, 1);
+
+        // Contract change invalidates key -> cache miss + Violated.
+        cache.reset_stats();
+        let rep_bad = make_report("dev", "No", true, "result == x");
+        let r_bad = verify_rust_extraction_report_with_cache(
+            &rep_bad,
+            &engine,
+            "rust-dev",
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(r_bad.overall_status, ProofStatus::Violated);
+        assert_eq!(cache.stats(5).cache_hits, 0);
+        assert_eq!(cache.stats(5).cache_misses, 1);
+
+        // Tampering with an on-disk cache entry must fail closed!
+        let key = cache.compute_key(&rep_dev.units[0], &rep_dev).unwrap();
+        let hex = key.strip_prefix("rmc:v1:").unwrap();
+        let entry_file = cache
+            .store_dir()
+            .join(&hex[..2])
+            .join(format!("{hex}.json"));
+        let mut text = std::fs::read_to_string(&entry_file).unwrap();
+        text = text.replace("demo::good_inc", "demo::tampered_inc");
+        std::fs::write(&entry_file, text).unwrap();
+        let err = verify_rust_extraction_report_with_cache(
+            &rep_dev,
+            &engine,
+            "rust-dev",
+            None,
+            Some(&cache),
+        )
+        .expect_err("tampered cache entry must fail closed");
+        assert!(
+            matches!(err, VerifyError::IntegrityViolation(_)),
+            "expected IntegrityViolation, got {err:?}"
+        );
     }
 }

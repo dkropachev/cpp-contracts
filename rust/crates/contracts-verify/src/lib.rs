@@ -50,7 +50,10 @@ pub use mutate::{
     MutationCaseResult, MutationKind, MutationOutcome, MutationReport, MutationSuite, Mutator,
     ALLOWED_MUTATION_SUITES,
 };
-pub use rust_mir::verify_rust_extraction_report;
+pub use rust_mir::{
+    verify_rust_extraction_report, verify_rust_extraction_report_with_cache, RustMirCacheStats,
+    RustMirProofCache,
+};
 pub use stateful::{
     try_verify_builder_field_postcondition, try_verify_stateful_rust_function,
     verify_cpp_member_opaque_frame, verify_opaque_sibling_field_frame, OpaqueFieldFrameResult,
