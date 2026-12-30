@@ -734,3 +734,40 @@ fn fixed_scalar_read_retains_inventory_expressions() {
     block.bind.template_context[0]["constraints"] = json!([]);
     assert!(!primary_read_contract(&block, member, &eq, read));
 }
+
+#[test]
+fn primary_scalar_read_drops_const_only_on_the_value() {
+    let mut ast = declaration();
+    let record = &mut ast["inner"][0]["inner"];
+    record[0]["type"] =
+        json!({"qualType":"const size_t","desugaredQualType":"const unsigned long"});
+    record[1]["virtual"] = json!(true);
+    record[1]["inner"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"OverrideAttr"}));
+    assert!(complete(&target(), &ast));
+    let block = parse(&target());
+    let stream = serde_json::to_vec_pretty(&ast).unwrap();
+    let batch =
+        extract_with_primary_methods(Path::new("/repo"), stream.as_slice(), &[&block]).unwrap();
+    let proof = json!(batch.primary[&block.bind.id]);
+    assert_eq!(proof["field_type"], "const unsigned long");
+    assert_eq!(proof["result_type"], "unsigned long");
+    for (path, ty) in [
+        ("/inner/0/inner/0", "const volatile unsigned long"),
+        ("/inner/0/inner/0", "const long"),
+        (
+            "/inner/0/inner/1/inner/0/inner/0/inner/0",
+            "const unsigned long",
+        ),
+        (
+            "/inner/0/inner/1/inner/0/inner/0/inner/0/inner/0",
+            "unsigned long",
+        ),
+    ] {
+        let mut wrong = ast.clone();
+        wrong.pointer_mut(path).unwrap()["type"]["desugaredQualType"] = json!(ty);
+        assert!(!complete(&target(), &wrong), "{path}: {ty}");
+    }
+}
