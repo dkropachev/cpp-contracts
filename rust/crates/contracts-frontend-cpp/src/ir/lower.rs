@@ -7,7 +7,7 @@
 
 use contracts_schema::canonical_json_sha256;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ pub fn dump_clang_ast_json(
     working_dir: &Path,
     source_file: &Path,
     arguments: &[String],
-    overlay: Option<&FrozenVfsOverlay>,
+    overlay: Option<&FrozenVfsOverlay<'_>>,
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<Value, CppFrontendError> {
@@ -458,17 +458,18 @@ impl<'a> FunctionLowerer<'a> {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "referencedDecl missing id".to_string())?;
-                let Some(var) = self.variables.get(r_jid).cloned() else {
+                let Some(var) = self.variables.get(r_jid) else {
                     return Err("global/static state requires a storage extension".to_string());
                 };
                 if !self.local_ids.contains(&var.id) {
                     return Err("global/static state requires a storage extension".to_string());
                 }
+                let variable = var.id.clone();
                 Ok(IrPlace::Variable {
                     id: self.next_id(),
                     source: self.span_of(node),
                     ty,
-                    variable: var.id,
+                    variable,
                 })
             }
             "UnaryOperator" if node.get("opcode").and_then(Value::as_str) == Some("*") => {
@@ -489,6 +490,15 @@ impl<'a> FunctionLowerer<'a> {
                 })
             }
             _ => Err(format!("place requires an extension: {kind}")),
+        }
+    }
+
+    // Only for freshly lowered operands. We checked both children before emitting
+    // a pure-operands binary. Imported IR has no such guarantee.
+    fn operand_is_effectful(expr: &IrExpr) -> bool {
+        match expr {
+            IrExpr::Binary { evaluation, .. } if evaluation == "pure-operands" => false,
+            _ => expr.is_effectful(),
         }
     }
 
@@ -725,7 +735,8 @@ impl<'a> FunctionLowerer<'a> {
                 ) {
                     return Err(format!("binary operator requires an extension: {op}"));
                 }
-                if !matches!(op, "&&" | "||" | ",") && (left.is_effectful() || right.is_effectful())
+                if !matches!(op, "&&" | "||" | ",")
+                    && (Self::operand_is_effectful(&left) || Self::operand_is_effectful(&right))
                 {
                     return Err(
                         "unsequenced effectful operands require an evaluation-order extension"
@@ -1263,6 +1274,15 @@ pub fn lower_clang_ast_json(
     ast: &Value,
     source_file: &str,
 ) -> Result<Vec<IrFunction>, CppFrontendError> {
+    let functions = lower_functions(ast, source_file)?;
+    for function in &functions {
+        validate_ir_function(function)?;
+    }
+    Ok(functions)
+}
+
+// Each caller validates the result, either directly or as part of a complete report.
+fn lower_functions(ast: &Value, source_file: &str) -> Result<Vec<IrFunction>, CppFrontendError> {
     if ast.get("kind").and_then(Value::as_str) != Some("TranslationUnitDecl") {
         return Err(CppFrontendError::Ir(
             "lower_clang_ast_json expects a TranslationUnitDecl JSON root".to_string(),
@@ -1306,7 +1326,7 @@ pub fn lower_clang_ast_json(
             if lowered_map.contains_key(&cf.canonical_id) {
                 continue;
             }
-            let mut func = IrFunction {
+            let func = IrFunction {
                 id: cf.canonical_id.clone(),
                 usr,
                 qualified_name: cf.qualified_name.clone(),
@@ -1321,7 +1341,6 @@ pub fn lower_clang_ast_json(
                 dependencies: Vec::new(),
                 ir_fingerprint: String::new(),
             };
-            func.ir_fingerprint = compute_function_ir_fingerprint(&func)?;
             lowered_map.insert(func.id.clone(), func);
             continue;
         }
@@ -1352,7 +1371,7 @@ pub fn lower_clang_ast_json(
             Ok((parameters, result_type, body, deps))
         })();
 
-        let mut func = match lower_attempt {
+        let func = match lower_attempt {
             Ok((parameters, result_type, body, dependencies)) => IrFunction {
                 id: cf.canonical_id.clone(),
                 usr,
@@ -1384,48 +1403,53 @@ pub fn lower_clang_ast_json(
                 ir_fingerprint: String::new(),
             },
         };
-        func.ir_fingerprint = compute_function_ir_fingerprint(&func)?;
-        lowered_map.insert(func.id.clone(), func);
-    }
-
-    // Fixed-point propagation of `closure_status` across internal call edges.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let snapshot: BTreeMap<String, ExtractionStatus> = lowered_map
-            .iter()
-            .map(|(id, f)| (id.clone(), f.closure_status))
-            .collect();
-        for func in lowered_map.values_mut() {
-            if func.closure_status != ExtractionStatus::Extracted {
-                continue;
-            }
-            let mut new_status = ExtractionStatus::Extracted;
-            for dep in &func.dependencies {
-                match snapshot.get(dep) {
-                    Some(ExtractionStatus::Extracted) => {}
-                    Some(ExtractionStatus::Unsupported) => {
-                        new_status = ExtractionStatus::Unsupported;
-                        break;
-                    }
-                    Some(ExtractionStatus::Incomplete) | None => {
-                        new_status = ExtractionStatus::Incomplete;
-                    }
-                }
-            }
-            if new_status != func.closure_status {
-                func.closure_status = new_status;
-                func.ir_fingerprint = compute_function_ir_fingerprint(func)?;
-                changed = true;
-            }
+        if let Some(displaced) = lowered_map.insert(func.id.clone(), func) {
+            // Preserve serialization errors even in definitions replaced by a later one.
+            compute_function_ir_fingerprint(&displaced)?;
         }
     }
 
-    let funcs: Vec<IrFunction> = lowered_map.into_values().collect();
-    for f in &funcs {
-        validate_ir_function(f)?;
+    let mut functions: Vec<_> = lowered_map.into_values().collect();
+    propagate_closure_status(&mut functions);
+    for function in &mut functions {
+        function.ir_fingerprint = compute_function_ir_fingerprint(function)?;
     }
-    Ok(funcs)
+    Ok(functions)
+}
+
+// Functions are sorted by canonical ID. The nearest failing dependency wins.
+// Queue unsupported seeds first so they also win ties at each subsequent depth.
+fn propagate_closure_status(functions: &mut [IrFunction]) {
+    use ExtractionStatus::{Extracted, Incomplete, Unsupported};
+
+    let missing = functions.len();
+    let mut callers = vec![Vec::new(); functions.len() + 1];
+    let mut pending = VecDeque::new();
+    for (index, function) in functions.iter().enumerate() {
+        match function.closure_status {
+            Unsupported => pending.push_front((index, Unsupported)),
+            Incomplete => pending.push_back((index, Incomplete)),
+            Extracted => {
+                for dep in &function.dependencies {
+                    let target = functions
+                        .binary_search_by(|f| f.id.cmp(dep))
+                        .unwrap_or(missing);
+                    callers[target].push(index);
+                }
+            }
+        }
+    }
+    if !callers[missing].is_empty() {
+        pending.push_back((missing, Incomplete));
+    }
+    while let Some((target, status)) = pending.pop_front() {
+        for &caller in &callers[target] {
+            if functions[caller].closure_status == Extracted {
+                functions[caller].closure_status = status;
+                pending.push_back((caller, status));
+            }
+        }
+    }
 }
 
 /// Convenience end-to-end helper: run `clang++ -fsyntax-only -Xclang -ast-dump=json`
@@ -1448,7 +1472,7 @@ pub fn extract_scalar_ir_from_file(
         64 * 1024 * 1024,
     )?;
     let source_key = source_file.to_string_lossy().into_owned();
-    let functions = lower_clang_ast_json(&ast, &source_key)?;
+    let functions = lower_functions(&ast, &source_key)?;
     let impl_id = ir_implementation_identity()?;
     let report = IrReport {
         schema_version: IR_SCHEMA_VERSION,

@@ -10,10 +10,12 @@
 use contracts_schema::{canonical_json_sha256, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -556,14 +558,14 @@ pub struct VfsOverlayReceipt {
 /// Owned temporary directory holding read-only (`0o400`) frozen source buffers
 /// and a Clang `-ivfsoverlay` `overlay.json`.
 #[derive(Debug)]
-pub struct FrozenVfsOverlay {
+pub struct FrozenVfsOverlay<'a> {
     root_dir: PathBuf,
     overlay_path: PathBuf,
-    owned_files: BTreeMap<String, Vec<u8>>,
+    owned_files: BTreeMap<String, Cow<'a, [u8]>>,
     receipt: VfsOverlayReceipt,
 }
 
-impl Drop for FrozenVfsOverlay {
+impl Drop for FrozenVfsOverlay<'_> {
     fn drop(&mut self) {
         // Restore write bit on 0o400 files so cleanup always succeeds cleanly.
         if let Ok(entries) = fs::read_dir(&self.root_dir) {
@@ -577,7 +579,7 @@ impl Drop for FrozenVfsOverlay {
 
 static OVERLAY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-impl FrozenVfsOverlay {
+impl FrozenVfsOverlay<'static> {
     /// Materialize a frozen `-ivfsoverlay` JSON overlay from `virtual_to_physical`
     /// mappings and `physical_buffers` byte snapshots.
     ///
@@ -591,6 +593,24 @@ impl FrozenVfsOverlay {
         physical_buffers: &BTreeMap<String, Vec<u8>>,
         max_bytes: usize,
         fallthrough: bool,
+    ) -> Result<Self, CppFrontendError> {
+        Self::build(
+            virtual_to_physical,
+            physical_buffers,
+            max_bytes,
+            fallthrough,
+            |data| Cow::Owned(data.to_vec()),
+        )
+    }
+}
+
+impl<'a> FrozenVfsOverlay<'a> {
+    fn build<'b>(
+        virtual_to_physical: &BTreeMap<String, String>,
+        physical_buffers: &'b BTreeMap<String, Vec<u8>>,
+        max_bytes: usize,
+        fallthrough: bool,
+        snapshot: impl Fn(&'b [u8]) -> Cow<'a, [u8]>,
     ) -> Result<Self, CppFrontendError> {
         let mut total_bytes = 0usize;
         for (phys, data) in physical_buffers {
@@ -656,7 +676,7 @@ impl FrozenVfsOverlay {
             })?;
             backing_paths.insert(phys.clone(), backing.to_string_lossy().into_owned());
             phys_hashes.insert(phys.clone(), sha256_bytes(data));
-            owned_files.insert(fname, data.clone());
+            owned_files.insert(fname, snapshot(data));
         }
 
         let mut roots = Vec::with_capacity(virtual_to_physical.len());
@@ -694,7 +714,7 @@ impl FrozenVfsOverlay {
             },
         )?;
         let overlay_sha256 = sha256_bytes(&overlay_bytes);
-        owned_files.insert("overlay.json".to_string(), overlay_bytes);
+        owned_files.insert("overlay.json".to_string(), Cow::Owned(overlay_bytes));
 
         let receipt = VfsOverlayReceipt {
             fallthrough,
@@ -781,7 +801,7 @@ impl FrozenVfsOverlay {
                 path: p.clone(),
                 source,
             })?;
-            if &actual != expected_bytes {
+            if actual.as_slice() != expected_bytes.as_ref() {
                 return Err(CppFrontendError::NativeReplay(format!(
                     "frozen VFS backing file `{name}` was mutated during capture"
                 )));
@@ -919,10 +939,17 @@ pub fn find_embed_candidates(file: &str, bytes: &[u8]) -> Vec<EmbedCandidate> {
     out
 }
 
+type RawTokenHashes = BTreeMap<(String, u32, u32), Vec<Option<bool>>>;
+
 /// Parse Clang's `-Xclang -dump-raw-tokens` stderr output for `hash '#'` / `hash '%:'`
 /// lines, returning a map from `(path, line, col)` to every observed `StartOfLine` flag.
 pub fn parse_raw_token_hashes(raw_stderr: &str) -> BTreeMap<(String, u32, u32), Vec<Option<bool>>> {
-    let mut map: BTreeMap<(String, u32, u32), Vec<Option<bool>>> = BTreeMap::new();
+    let mut hashes = RawTokenHashes::new();
+    append_raw_token_hashes(&mut hashes, raw_stderr);
+    hashes
+}
+
+fn append_raw_token_hashes(map: &mut RawTokenHashes, raw_stderr: &str) {
     for line in raw_stderr.lines() {
         let rest = if let Some(r) = line.strip_prefix("hash '#'") {
             r
@@ -963,7 +990,6 @@ pub fn parse_raw_token_hashes(raw_stderr: &str) -> BTreeMap<(String, u32, u32), 
             .or_default()
             .push(flag);
     }
-    map
 }
 
 /// Validate candidate `#embed` locations against Clang `-dump-raw-tokens` output.
@@ -978,7 +1004,18 @@ pub fn check_embed_raw_tokens(
     raw_stderr: &str,
     checked_files: usize,
 ) -> Result<EmbedGuardReceipt, CppFrontendError> {
-    let hashes = parse_raw_token_hashes(raw_stderr);
+    check_embed_hashes(
+        candidates,
+        &parse_raw_token_hashes(raw_stderr),
+        checked_files,
+    )
+}
+
+fn check_embed_hashes(
+    candidates: &[EmbedCandidate],
+    hashes: &RawTokenHashes,
+    checked_files: usize,
+) -> Result<EmbedGuardReceipt, CppFrontendError> {
     let mut records = Vec::new();
     for cand in candidates {
         let key = (cand.file.clone(), cand.line, cand.column);
@@ -1038,12 +1075,10 @@ pub fn run_embed_raw_token_guard(
         });
     }
 
-    let virt_map: BTreeMap<String, String> = buffers
-        .keys()
-        .map(|k| (k.clone(), k.clone()))
-        .collect();
-    let overlay = FrozenVfsOverlay::create(&virt_map, buffers, max_bytes, false)?;
-    let mut combined_stderr = String::new();
+    let virt_map: BTreeMap<String, String> =
+        buffers.keys().map(|k| (k.clone(), k.clone())).collect();
+    let overlay = FrozenVfsOverlay::build(&virt_map, buffers, max_bytes, false, Cow::Borrowed)?;
+    let mut hashes = RawTokenHashes::new();
     for file in &candidate_files {
         let mut args: Vec<String> = arguments.to_vec();
         args.push("-ivfsoverlay".to_string());
@@ -1066,11 +1101,11 @@ pub fn run_embed_raw_token_guard(
                 "native semantic-read lexer emitted unexpected stdout".to_string(),
             ));
         }
-        combined_stderr.push_str(&stderr);
-        combined_stderr.push('\n');
+        // Treat each dump as LF-terminated, including a possible final CR.
+        append_raw_token_hashes(&mut hashes, stderr.strip_suffix('\r').unwrap_or(&stderr));
     }
     overlay.verify_intact()?;
-    check_embed_raw_tokens(&all_candidates, &combined_stderr, buffers.len())
+    check_embed_hashes(&all_candidates, &hashes, buffers.len())
 }
 
 // ============================================================================
@@ -1534,12 +1569,37 @@ pub struct QueryDiagPoint {
     pub column: u32,
 }
 
-/// Parsed `clang-query` match sections: `sections[section_idx][match_idx] = diagnostic_lines`.
-pub type QuerySections = Vec<Vec<Vec<String>>>;
+/// Validated `clang-query` match sections backed by the original stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySections {
+    raw: String,
+    sections: Vec<Vec<Vec<Range<usize>>>>,
+}
+
+impl QuerySections {
+    /// Exact output bytes as UTF-8, including the original line endings.
+    pub fn raw_output(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    pub fn match_count(&self, section: usize) -> Option<usize> {
+        self.sections.get(section).map(Vec::len)
+    }
+
+    /// Borrow the diagnostic lines of a match, using zero-based indices.
+    pub fn match_lines(&self, section: usize, index: usize) -> Option<impl Iterator<Item = &str>> {
+        let lines = self.sections.get(section)?.get(index)?;
+        Some(lines.iter().map(|range| &self.raw[range.clone()]))
+    }
+}
 
 /// Parse `clang-query` raw stdout into exact match sections (`Match #1:`..`N matches.`).
 pub fn parse_clang_query_sections(
-    text: &str,
+    text: String,
     expected_sections: usize,
 ) -> Result<QuerySections, CppFrontendError> {
     if text.contains('\0') || text.contains('\x1b') {
@@ -1547,12 +1607,22 @@ pub fn parse_clang_query_sections(
             "native role transport contains unsupported control characters".to_string(),
         ));
     }
-    let mut sections: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut current: Option<Vec<String>> = None;
-
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Match #").and_then(|s| s.strip_suffix(':')) {
+    let mut sections = Vec::new();
+    let mut records = Vec::new();
+    let mut current = None;
+    let mut cursor = 0;
+    for physical in text.split_inclusive('\n') {
+        let start = cursor;
+        cursor += physical.len();
+        // Match str::lines: a lone CR is content.
+        let line = physical
+            .strip_suffix("\r\n")
+            .or_else(|| physical.strip_suffix('\n'))
+            .unwrap_or(physical);
+        if let Some(rest) = line
+            .strip_prefix("Match #")
+            .and_then(|s| s.strip_suffix(':'))
+        {
             if let Ok(num) = rest.parse::<usize>() {
                 if let Some(rec) = current.take() {
                     records.push(rec);
@@ -1587,7 +1657,7 @@ pub fn parse_clang_query_sections(
             }
         }
         if let Some(ref mut rec) = current {
-            rec.push(line.to_string());
+            rec.push(start..start + line.len());
         } else if !line.is_empty() {
             return Err(CppFrontendError::NativeReplay(format!(
                 "native role transport has unexpected output outside a match: `{line}`"
@@ -1601,7 +1671,10 @@ pub fn parse_clang_query_sections(
             sections.len()
         )));
     }
-    Ok(sections)
+    Ok(QuerySections {
+        raw: text,
+        sections,
+    })
 }
 
 fn parse_note_line(line: &str) -> Option<(QueryDiagPoint, &str)> {
@@ -1633,8 +1706,8 @@ fn parse_note_line(line: &str) -> Option<(QueryDiagPoint, &str)> {
 }
 
 /// Parse diagnostic lines for one `clang-query` match into `binding_name -> expansion stack`.
-pub fn parse_clang_query_diagnostic(
-    lines: &[String],
+pub fn parse_clang_query_diagnostic<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
     expected_bindings: &[&str],
 ) -> Result<BTreeMap<String, Vec<QueryDiagPoint>>, CppFrontendError> {
     let expected: BTreeSet<&str> = expected_bindings.iter().copied().collect();
@@ -1712,7 +1785,7 @@ pub struct NativeQueryReceipt {
 }
 
 /// Invoke `clang-query` against a `FrozenVfsOverlay`, validate its match sections,
-/// and return `(raw_stdout, parsed_sections, sealed_receipt)`.
+/// and return the parsed sections (including raw stdout) and sealed receipt.
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_clang_query(
     clang_query_bin: &Path,
@@ -1721,10 +1794,10 @@ pub fn invoke_clang_query(
     arguments: &[String],
     queries: &[String],
     transport_id: &str,
-    overlay: &FrozenVfsOverlay,
+    overlay: &FrozenVfsOverlay<'_>,
     timeout: Duration,
     max_bytes: usize,
-) -> Result<(String, QuerySections, NativeQueryReceipt), CppFrontendError> {
+) -> Result<(QuerySections, NativeQueryReceipt), CppFrontendError> {
     validate_replay_arguments(arguments)?;
     let expected_sections = validate_clang_query_commands(queries, transport_id)?;
     overlay.verify_intact()?;
@@ -1755,8 +1828,8 @@ pub fn invoke_clang_query(
     let raw_output = String::from_utf8(raw_bytes).map_err(|_| {
         CppFrontendError::NativeReplay("native query transport output is not UTF-8".to_string())
     })?;
-    let sections = parse_clang_query_sections(&raw_output, expected_sections)?;
-    let raw_output_sha256 = sha256_bytes(raw_output.as_bytes());
+    let sections = parse_clang_query_sections(raw_output, expected_sections)?;
+    let raw_output_sha256 = sha256_bytes(sections.raw_output().as_bytes());
     let vfs = overlay.receipt().clone();
 
     let fingerprint = canonical_json_sha256(&(
@@ -1784,5 +1857,70 @@ pub fn invoke_clang_query(
         fingerprint,
     };
 
-    Ok((raw_output, sections, receipt))
+    Ok((sections, receipt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_overlay_borrows_source_but_still_checks_every_byte() {
+        let buffers = BTreeMap::from([("/source.cc".to_string(), b"int x;".to_vec())]);
+        let mappings = BTreeMap::from([("/source.cc".to_string(), "/source.cc".to_string())]);
+        let owned = FrozenVfsOverlay::create(&mappings, &buffers, 1024, false).unwrap();
+        {
+            let overlay =
+                FrozenVfsOverlay::build(&mappings, &buffers, 1024, false, Cow::Borrowed).unwrap();
+            assert!(matches!(overlay.owned_files["buffer-0"], Cow::Borrowed(_)));
+            assert!(matches!(overlay.owned_files["overlay.json"], Cow::Owned(_)));
+            overlay.verify_intact().unwrap();
+            let backing = overlay.root_dir().join("buffer-0");
+            fs::set_permissions(&backing, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(backing, b"int y;").unwrap();
+            assert!(overlay.verify_intact().is_err());
+        }
+        drop(buffers);
+        owned.verify_intact().unwrap();
+    }
+
+    #[test]
+    fn token_ownership_is_unique_across_dumps() {
+        let candidates = find_embed_candidates("a:b.cc", b"#embed");
+        let mut hashes = RawTokenHashes::new();
+        append_raw_token_hashes(&mut hashes, "hash '#'\tLoc=<a:b.cc:1:1>");
+        check_embed_hashes(&candidates, &hashes, 2).unwrap();
+        append_raw_token_hashes(&mut hashes, "hash '%:' [Unknown]\tLoc=<a:b.cc:1:1>\r\n");
+        let err = check_embed_hashes(&candidates, &hashes, 2).unwrap_err();
+        assert!(err.to_string().contains("ambiguous #embed ownership"));
+    }
+
+    #[test]
+    fn match_lines_borrow_exact_utf8_spans_across_sections() {
+        let text = "0 matches.\r\nMatch #1:\nMatch #2:\r\n\r\nπ\r\r\n  end \n2 matches.";
+        let raw = text.to_owned();
+        let original = raw.as_ptr();
+        let sections = parse_clang_query_sections(raw, 2).unwrap();
+        assert_eq!(sections.raw_output().as_ptr(), original);
+        assert_eq!(sections.raw_output(), text);
+        assert_eq!(sections.section_count(), 2);
+        assert_eq!(sections.match_count(0), Some(0));
+        assert_eq!(sections.match_count(1), Some(2));
+        assert_eq!(sections.match_lines(1, 0).unwrap().count(), 0);
+        let lines: Vec<_> = sections.match_lines(1, 1).unwrap().collect();
+        assert_eq!(lines, ["", "π\r", "  end "]);
+        assert_eq!(
+            lines[1].as_ptr(),
+            sections.raw_output()[text.find('π').unwrap()..].as_ptr()
+        );
+        assert!(sections.match_lines(1, 2).is_none());
+        for malformed in [
+            "0 matches.\r",
+            "Match #1:\n0 matches.",
+            "Match #1:\na",
+            "0 matches.\n\x1b",
+        ] {
+            assert!(parse_clang_query_sections(malformed.to_owned(), 1).is_err());
+        }
+    }
 }
