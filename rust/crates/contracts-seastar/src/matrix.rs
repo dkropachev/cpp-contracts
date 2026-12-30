@@ -56,6 +56,7 @@ pub struct SeastarExecutableMatrixResult {
     pub pilot_runs: Vec<SeastarMatrixPilotSummary>,
     pub bitfield_getter_checks: BTreeMap<String, serde_json::Value>,
     pub frame_header_method_checks: BTreeMap<String, serde_json::Value>,
+    pub bitops_and_byteorder_checks: BTreeMap<String, serde_json::Value>,
     pub replayed_receipts: Vec<String>,
     pub matrix_report: MatrixEvaluationReport,
     pub progress: ProgressRecord,
@@ -187,6 +188,216 @@ fn check_frame_header_methods(
                 "whole_project_complete": false,
                 "header_sha256": header_sha,
                 "batch": batch,
+            }),
+        );
+    }
+    Ok(out)
+}
+
+const BITOPS_BYTEORDER_SYMBOLS: &[&str] = &[
+    "seastar_clz_u32",
+    "seastar_clz_u64",
+    "seastar_ctz_u32",
+    "seastar_ctz_u64",
+    "seastar_log2ceil_u64",
+    "seastar_log2floor_u64",
+    "seastar_ntohq",
+    "seastar_htonq",
+    "seastar_net_ntoh_u16",
+    "seastar_net_ntoh_u32",
+    "seastar_net_hton_u64",
+];
+
+const BITOPS_BYTEORDER_HARNESS: &str = r#"#include <cstdint>
+#include <seastar/core/bitops.hh>
+#include <seastar/net/byteorder.hh>
+
+extern "C" {
+__attribute__((noinline)) unsigned seastar_clz_u32(unsigned x) {
+    return seastar::count_leading_zeros(x);
+}
+__attribute__((noinline)) unsigned seastar_clz_u64(unsigned long long x) {
+    return seastar::count_leading_zeros(x);
+}
+__attribute__((noinline)) unsigned seastar_ctz_u32(unsigned x) {
+    return seastar::count_trailing_zeros(x);
+}
+__attribute__((noinline)) unsigned seastar_ctz_u64(unsigned long long x) {
+    return seastar::count_trailing_zeros(x);
+}
+__attribute__((noinline)) unsigned seastar_log2ceil_u64(uint64_t x) {
+    return seastar::log2ceil(x);
+}
+__attribute__((noinline)) unsigned seastar_log2floor_u64(uint64_t x) {
+    return seastar::log2floor(x);
+}
+__attribute__((noinline)) uint64_t seastar_ntohq(uint64_t x) {
+    return seastar::ntohq(x);
+}
+__attribute__((noinline)) uint64_t seastar_htonq(uint64_t x) {
+    return seastar::htonq(x);
+}
+__attribute__((noinline)) uint16_t seastar_net_ntoh_u16(uint16_t x) {
+    return seastar::net::ntoh(x);
+}
+__attribute__((noinline)) uint32_t seastar_net_ntoh_u32(uint32_t x) {
+    return seastar::net::ntoh(x);
+}
+__attribute__((noinline)) uint64_t seastar_net_hton_u64(uint64_t x) {
+    return seastar::net::hton(x);
+}
+}
+
+int main() {
+    volatile uint64_t acc = seastar_clz_u32(1u) + seastar_clz_u64(1ull)
+        + seastar_ctz_u32(1u) + seastar_ctz_u64(1ull)
+        + seastar_log2ceil_u64(16ull) + seastar_log2floor_u64(16ull)
+        + seastar_ntohq(1ull) + seastar_htonq(1ull)
+        + seastar_net_ntoh_u16(1u) + seastar_net_ntoh_u32(1u)
+        + seastar_net_hton_u64(1ull);
+    return acc == 0 ? 1 : 0;
+}
+"#;
+
+/// Compile and inspect Seastar's `<seastar/core/bitops.hh>` and
+/// `<seastar/net/byteorder.hh>` across all 6 declared profiles, checking both
+/// the ELF64 relocatable object symbols and the linked PIE ELF64 envelope via
+/// the shared `contracts_exec::rust_m2::linkage::inspect_elf64_envelope`.
+fn check_bitops_and_byteorder(
+    seastar_root: &Path,
+    work_dir: &Path,
+    clang_bin: Option<&Path>,
+) -> Result<BTreeMap<String, serde_json::Value>, SeastarError> {
+    let compiler_path = match clang_bin {
+        Some(p) => p.to_path_buf(),
+        None => contracts_exec::llvm_ir::discover_compiler("clang++")?,
+    };
+    let compiler = contracts_exec::llvm_ir::probe_compiler_identity(&compiler_path)?;
+    let bitops_path = strict_contained_path(seastar_root, "include/seastar/core/bitops.hh")?;
+    let byteorder_path = strict_contained_path(seastar_root, "include/seastar/net/byteorder.hh")?;
+    let bitops_sha = contracts_schema::sha256_file(&bitops_path)?;
+    let byteorder_sha = contracts_schema::sha256_file(&byteorder_path)?;
+    let mut out = BTreeMap::new();
+
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        let flags = crate::gate::flags(profile)?;
+        let sub = work_dir.join(format!("bitops-byteorder-{profile}"));
+        if sub.exists() {
+            fs::remove_dir_all(&sub).map_err(|source| SeastarError::Io {
+                path: sub.clone(),
+                source,
+            })?;
+        }
+        fs::create_dir_all(&sub).map_err(|source| SeastarError::Io {
+            path: sub.clone(),
+            source,
+        })?;
+        let src_path = sub.join("bitops_byteorder.cc");
+        let obj_path = sub.join("bitops_byteorder.o");
+        let exe_path = sub.join("bitops_byteorder");
+        fs::write(&src_path, BITOPS_BYTEORDER_HARNESS).map_err(|source| SeastarError::Io {
+            path: src_path.clone(),
+            source,
+        })?;
+
+        // 1. Compile relocatable ELF64 object (.o) with exact profile flags + -fPIE.
+        let compile_out = contracts_exec::llvm_ir::compiler_command(&compiler)
+            .args(&flags)
+            .arg("-fPIE")
+            .arg("-I")
+            .arg(seastar_root.join("include"))
+            .arg("-c")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| SeastarError::Matrix(format!("failed to invoke clang++ for bitops/byteorder in {profile}: {e}")))?;
+        if !compile_out.status.success() {
+            return Err(SeastarError::Matrix(format!(
+                "bitops/byteorder compilation failed in {profile}: {}",
+                String::from_utf8_lossy(&compile_out.stderr)
+            )));
+        }
+
+        // 2. Link PIE executable and inspect via shared ELF64 linkage envelope verifier.
+        let link_out = contracts_exec::llvm_ir::compiler_command(&compiler)
+            .args(&flags)
+            .arg("-pie")
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .map_err(|e| SeastarError::Matrix(format!("failed to link bitops/byteorder PIE in {profile}: {e}")))?;
+        if !link_out.status.success() {
+            return Err(SeastarError::Matrix(format!(
+                "bitops/byteorder PIE link failed in {profile}: {}",
+                String::from_utf8_lossy(&link_out.stderr)
+            )));
+        }
+
+        let obj_bytes = contracts_schema::read_regular_bytes(&obj_path)?;
+        let elf_obj = contracts_exec::target_x86_64::parse_elf64_object_bytes(
+            &obj_bytes,
+            &obj_path.display().to_string(),
+        )?;
+        let mut symbols = BTreeMap::new();
+        for &sym in BITOPS_BYTEORDER_SYMBOLS {
+            let func = elf_obj.functions.get(sym).ok_or_else(|| {
+                SeastarError::Matrix(format!(
+                    "missing expected symbol `{sym}` in compiled bitops/byteorder ELF64 object for {profile}"
+                ))
+            })?;
+            if func.raw_bytes.is_empty() {
+                return Err(SeastarError::Matrix(format!(
+                    "empty machine code for `{sym}` in {profile}"
+                )));
+            }
+            symbols.insert(
+                sym.to_string(),
+                serde_json::json!({
+                    "byte_len": func.size,
+                    "code_sha256": func.bytes_sha256,
+                }),
+            );
+        }
+
+        let exe_bytes = contracts_schema::read_regular_bytes(&exe_path)?;
+        let envelope = contracts_exec::rust_m2::linkage::inspect_elf64_envelope(&exe_bytes)?;
+        if !envelope.entry_in_executable_segment
+            || !envelope.has_gnu_stack
+            || envelope.executable_stack
+            || !envelope.has_eh_frame
+        {
+            return Err(SeastarError::Matrix(format!(
+                "bitops/byteorder PIE envelope check failed in {profile}: entry_exec={}, gnu_stack={}, exec_stack={}, eh_frame={}",
+                envelope.entry_in_executable_segment,
+                envelope.has_gnu_stack,
+                envelope.executable_stack,
+                envelope.has_eh_frame
+            )));
+        }
+
+        if contracts_schema::sha256_file(&bitops_path)? != bitops_sha
+            || contracts_schema::sha256_file(&byteorder_path)? != byteorder_sha
+        {
+            return Err(SeastarError::Matrix(
+                "bitops.hh or byteorder.hh changed during M2 check".into(),
+            ));
+        }
+
+        out.insert(
+            profile.to_string(),
+            serde_json::json!({
+                "profile": profile,
+                "status": "conditional",
+                "executable_outcome": "unproved",
+                "whole_project_complete": false,
+                "bitops_header_sha256": bitops_sha,
+                "byteorder_header_sha256": byteorder_sha,
+                "object_sha256": sha256_bytes(&obj_bytes),
+                "symbol_count": symbols.len(),
+                "symbols": symbols,
+                "linked_envelope": envelope,
             }),
         );
     }
@@ -466,9 +677,11 @@ pub fn run_seastar_executable_matrix(
         check_bitfield_getters(seastar_root, work_dir, clang_bin.as_deref())?;
     let frame_header_method_checks =
         check_frame_header_methods(seastar_root, work_dir, clang_bin.as_deref())?;
+    let bitops_and_byteorder_checks =
+        check_bitops_and_byteorder(seastar_root, work_dir, clang_bin.as_deref())?;
 
     let mut result = SeastarExecutableMatrixResult {
-        schema_version: 5,
+        schema_version: 6,
         kind: "seastar-executable-matrix-report".to_string(),
         overall_verdict: matrix_report.overall_verdict,
         unconditional_proved: false,
@@ -479,6 +692,7 @@ pub fn run_seastar_executable_matrix(
         pilot_runs: pilot_summaries,
         bitfield_getter_checks,
         frame_header_method_checks,
+        bitops_and_byteorder_checks,
         replayed_receipts,
         progress: matrix_report.progress.clone(),
         matrix_report,
@@ -612,5 +826,26 @@ fn real_frame_header_methods() {
                 .len(),
             2
         );
+    }
+}
+
+#[test]
+fn real_bitops_and_byteorder_m2_all_profiles() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let checks = check_bitops_and_byteorder(&root, work.path(), None).unwrap();
+    assert_eq!(checks.len(), 6);
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        let entry = &checks[profile];
+        assert_eq!(entry["status"], "conditional");
+        assert_eq!(entry["executable_outcome"], "unproved");
+        assert_eq!(entry["whole_project_complete"], false);
+        assert_eq!(entry["symbol_count"], BITOPS_BYTEORDER_SYMBOLS.len());
+        assert_eq!(entry["linked_envelope"]["entry_in_executable_segment"], true);
+        assert_eq!(entry["linked_envelope"]["executable_stack"], false);
+        assert_eq!(entry["linked_envelope"]["has_eh_frame"], true);
     }
 }

@@ -28,6 +28,7 @@ mod obligations;
 pub mod pilot;
 mod probes;
 mod production;
+mod protocol_progress;
 mod scoped;
 mod sources;
 mod subsystems;
