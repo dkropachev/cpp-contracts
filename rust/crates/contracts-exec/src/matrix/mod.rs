@@ -45,7 +45,7 @@ pub const SEASTAR_DECLARED_PROFILES: [&str; 6] = [
     "c++26-release",
 ];
 
-/// Declared Linux x86-64 Rust driver build profiles.
+/// Declared Linux x86-64 Rust build profiles.
 pub const RUST_DECLARED_PROFILES: [&str; 2] = ["dev", "release"];
 
 /// The 5 ordered executable assurance stages per matrix cell.

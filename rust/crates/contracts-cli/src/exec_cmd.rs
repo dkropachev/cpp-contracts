@@ -311,6 +311,7 @@ pub fn build_delegated_exec_args(
             features,
             no_default_features,
             driver_bin,
+            eval_only,
             ..
         } => {
             sub.push("rust".to_string());
@@ -334,6 +335,9 @@ pub fn build_delegated_exec_args(
                 let mapped_db = map_path_to_container(db, repo_root, "--driver-bin")?;
                 sub.push("--driver-bin".to_string());
                 sub.push(mapped_db);
+            }
+            if *eval_only {
+                sub.push("--eval-only".to_string());
             }
         }
     }
@@ -1131,10 +1135,14 @@ pub fn run<W1: Write, W2: Write>(
             features,
             no_default_features,
             driver_bin,
+            eval_only,
+            antt_bin,
+            antt_core_bin,
+            antt_root,
             json,
         } => {
             let fmt = if *json { OutputFormat::Json } else { cli.format };
-            match maybe_delegate_container(cli, args, &root, false, true, out, err) {
+            match maybe_delegate_container(cli, args, &root, !*eval_only, true, out, err) {
                 Ok(Some(code)) => return code,
                 Ok(None) => {}
                 Err(msg) => {
@@ -1142,6 +1150,21 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             }
+            let antt_tc = if *eval_only {
+                None
+            } else {
+                match resolve_toolchain(
+                    antt_bin.as_deref(),
+                    antt_core_bin.as_deref(),
+                    antt_root.as_deref(),
+                ) {
+                    Ok(tc) => Some(tc),
+                    Err(msg) => {
+                        let _ = writeln!(err, "contracts exec rust: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                }
+            };
             match run_rust_m2_pipeline(
                 &root,
                 manifest_path,
@@ -1150,8 +1173,13 @@ pub fn run<W1: Write, W2: Write>(
                 features,
                 *no_default_features,
                 driver_bin.as_deref(),
+                antt_tc.as_ref(),
             ) {
                 Ok(receipt) => {
+                    if let Err(msg) = validate_rust_m2_receipt(&receipt) {
+                        let _ = writeln!(err, "contracts exec rust: receipt validation failed: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
                     if let Err(msg) = write_output_artifact(
                         cli.output.as_deref(),
                         "rust-m2-executable-receipt.json",
@@ -1161,24 +1189,28 @@ pub fn run<W1: Write, W2: Write>(
                         return ExitCode::ToolOrIntegrityError;
                     }
                     let human = format!(
-                        "contracts exec rust `{}` -> profiles={}, rlibs={}, llvm_ir_files={}, x86_decoded={}, leaf_conditional={}, unproved_341={}, sha256={}\n",
+                        "contracts exec rust `{}` -> profiles={}, rlibs={}, llvm_ir_files={}, x86_decoded={}, lsda_tables={}, leaf_conditional={}, unproved_341={}, antt={}, sha256={}\n",
                         receipt.package,
                         receipt.profiles.len(),
                         receipt.total_rlib_members,
                         receipt.total_llvm_ir_files,
                         receipt.total_x86_decoded_functions,
+                        receipt.total_lsda_tables,
                         receipt.total_leaf_conditional,
                         receipt.total_unproved_341,
+                        receipt.antt_receipt.is_some(),
                         receipt.receipt_sha256
                     );
                     let md = format!(
-                        "# Rust M2 Executable Assurance `{}`\n\n- **Profiles:** `{}`\n- **LLVM IR files:** `{}`\n- **x86-64 decoded functions:** `{}`\n- **Eligible leaves (`executable=conditional`):** `{}`\n- **Open `#341` (`executable=unproved`):** `{}`\n- **Receipt SHA-256:** `{}`\n",
+                        "# Rust M2 Executable Assurance `{}`\n\n- **Profiles:** `{}`\n- **LLVM IR files:** `{}`\n- **x86-64 decoded functions:** `{}`\n- **LSDA unwind tables observed:** `{}`\n- **Eligible leaves (`executable=conditional`):** `{}`\n- **Open `#341` (`executable=unproved`):** `{}`\n- **Dual-kernel AnTT certificate:** `{}`\n- **Receipt SHA-256:** `{}`\n",
                         receipt.package,
                         receipt.profiles.len(),
                         receipt.total_llvm_ir_files,
                         receipt.total_x86_decoded_functions,
+                        receipt.total_lsda_tables,
                         receipt.total_leaf_conditional,
                         receipt.total_unproved_341,
+                        receipt.antt_receipt.is_some(),
                         receipt.receipt_sha256
                     );
                     render_output(fmt, cli.quiet, &receipt, &human, &md, out);
@@ -1193,7 +1225,7 @@ pub fn run<W1: Write, W2: Write>(
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RustM2ProfileEvidence {
     profile: String,
     cargo_profile: String,
@@ -1204,14 +1236,17 @@ struct RustM2ProfileEvidence {
     rlib_path: Option<String>,
     rlib_sha256: Option<String>,
     rlib_object_members: usize,
+    elf64_envelopes_verified: usize,
     elf_sections_inspected: usize,
     x86_decoded_functions: usize,
+    machine_checksum_sha256: String,
+    lsda_tables_observed: usize,
     events_captured: bool,
     executable_conditional: usize,
     executable_unproved_341: usize,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RustM2ExecutableReceipt {
     schema_version: u32,
     kind: String,
@@ -1219,13 +1254,145 @@ struct RustM2ExecutableReceipt {
     features: Vec<String>,
     no_default_features: bool,
     progress_discharged_by_safety: bool,
+    abi_fingerprint: String,
+    boundary_assessment_sha256: String,
+    codegen_antt_library_count: usize,
     profiles: Vec<RustM2ProfileEvidence>,
     total_rlib_members: usize,
     total_llvm_ir_files: usize,
     total_x86_decoded_functions: usize,
+    total_lsda_tables: usize,
     total_leaf_conditional: usize,
     total_unproved_341: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    antt_receipt: Option<contracts_antt::AnTTReceipt>,
     receipt_sha256: String,
+}
+
+fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), String> {
+    use contracts_schema::canonical_json_sha256;
+
+    if receipt.progress_discharged_by_safety {
+        return Err("progress_discharged_by_safety must strictly be false".to_string());
+    }
+    if receipt.profiles.is_empty() {
+        return Err("M2 receipt must contain at least one verified profile".to_string());
+    }
+    let mut sum_rlib = 0usize;
+    let mut sum_llvm = 0usize;
+    let mut sum_x86 = 0usize;
+    let mut sum_lsda = 0usize;
+    let mut sum_cond = 0usize;
+    let mut sum_unproved = 0usize;
+    for p in &receipt.profiles {
+        if p.executable_conditional > p.eligible_acyclic_leaves {
+            return Err(format!(
+                "profile `{}` promoted {} > {} eligible acyclic leaves (#341 violation)",
+                p.profile, p.executable_conditional, p.eligible_acyclic_leaves
+            ));
+        }
+        if p.executable_conditional.saturating_add(p.executable_unproved_341) != p.total_mir_functions
+        {
+            return Err(format!(
+                "profile `{}` #341 accounting mismatch: {} + {} != {}",
+                p.profile,
+                p.executable_conditional,
+                p.executable_unproved_341,
+                p.total_mir_functions
+            ));
+        }
+        if p.x86_decoded_functions > 0 && p.machine_checksum_sha256.is_empty() {
+            return Err(format!(
+                "profile `{}` decoded {} x86-64 functions without machine_checksum_sha256",
+                p.profile, p.x86_decoded_functions
+            ));
+        }
+        sum_rlib += p.rlib_object_members;
+        sum_llvm += p.llvm_ir_files;
+        sum_x86 += p.x86_decoded_functions;
+        sum_lsda += p.lsda_tables_observed;
+        sum_cond += p.executable_conditional;
+        sum_unproved += p.executable_unproved_341;
+    }
+    if sum_rlib != receipt.total_rlib_members
+        || sum_llvm != receipt.total_llvm_ir_files
+        || sum_x86 != receipt.total_x86_decoded_functions
+        || sum_lsda != receipt.total_lsda_tables
+        || sum_cond != receipt.total_leaf_conditional
+        || sum_unproved != receipt.total_unproved_341
+    {
+        return Err("M2 receipt aggregate totals disagree with per-profile evidence".to_string());
+    }
+    if let Some(ref ar) = receipt.antt_receipt {
+        ar.verify_integrity().map_err(|e| format!("AnTT receipt integrity failed: {e}"))?;
+        if ar.verdict != contracts_antt::DualKernelVerdict::Passed {
+            return Err("M2 AnTT dual-kernel certificate did not pass".to_string());
+        }
+        if ar.allow_axioms_used || ar.allow_holes_used {
+            return Err("M2 AnTT certificate must have zero axioms and zero holes".to_string());
+        }
+    }
+    let mut check = receipt.clone();
+    check.receipt_sha256 = String::new();
+    let expected = canonical_json_sha256(&check).map_err(|e| e.to_string())?;
+    if expected != receipt.receipt_sha256 {
+        return Err(format!(
+            "M2 receipt SHA-256 tamper detected (expected {expected}, got {})",
+            receipt.receipt_sha256
+        ));
+    }
+    Ok(())
+}
+
+fn replay_rust_m2_antt_certificate(
+    toolchain: &contracts_antt::AnTTToolchain,
+    profiles: &[RustM2ProfileEvidence],
+) -> Result<contracts_antt::AnTTReceipt, String> {
+    let mut conjuncts = vec!["(eqb 0 0)".to_string()];
+    let profile_count = profiles.len();
+    conjuncts.push(format!("(leb 1 {profile_count})"));
+    for p in profiles {
+        conjuncts.push(format!(
+            "(leb {} {})",
+            p.executable_conditional, p.eligible_acyclic_leaves
+        ));
+        conjuncts.push(format!(
+            "(eqb ({} + {}) {})",
+            p.executable_conditional, p.executable_unproved_341, p.total_mir_functions
+        ));
+        conjuncts.push(format!(
+            "(leb {} {})",
+            p.elf64_envelopes_verified, p.rlib_object_members
+        ));
+    }
+    let expr = conjuncts.join(" && ");
+    let lib_source = format!(
+        concat!(
+            "from Prim.Native.Nat use ℕ, ◌+◌\n",
+            "from native.Bool use eqb, leb\n",
+            "from std.Bool use Bool, true, ◌&&◌\n",
+            "from std.Path use refl, ◌≡◌\n\n",
+            "pub rust_m2_executable_accounting_ok : ({expr}) ≡ true\n",
+            "rust_m2_executable_accounting_ok = refl\n",
+        ),
+        expr = expr
+    );
+
+    let mut project = contracts_antt::AnTTProjectInput::new("rust_m2_cert");
+    project.add_file("src/Lib.antt", lib_source);
+    project.show_theorem("rust_m2_cert.rust_m2_executable_accounting_ok");
+
+    let runner = contracts_antt::AnTTRunner::new(toolchain.clone());
+    let receipt = runner
+        .verify_project(&project)
+        .map_err(|e| format!("M2 dual-kernel AnTT certificate failed: {e}"))?;
+    receipt
+        .verify_integrity()
+        .map_err(|e| format!("M2 AnTT receipt integrity error: {e}"))?;
+    if receipt.verdict != contracts_antt::DualKernelVerdict::Passed {
+        return Err("M2 dual-kernel AnTT certificate rejected".to_string());
+    }
+    Ok(receipt)
 }
 
 fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
@@ -1242,6 +1409,7 @@ fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<std::path::PathBu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_rust_m2_pipeline(
     root: &Path,
     manifest_raw: &Path,
@@ -1250,15 +1418,21 @@ fn run_rust_m2_pipeline(
     features: &[String],
     no_default_features: bool,
     driver_bin: Option<&Path>,
+    antt_toolchain: Option<&contracts_antt::AnTTToolchain>,
 ) -> Result<RustM2ExecutableReceipt, String> {
-    use contracts_exec::rust_m2::linkage::inspect_rlib_archive;
+    use contracts_exec::rust_m2::events::extract_event_tables;
+    use contracts_exec::rust_m2::linkage::{
+        assess_composition_boundaries, default_closed_boundaries, inspect_elf64_envelope,
+        inspect_rlib_archive, AbiProfile, BoundaryCategory,
+    };
+    use contracts_exec::rust_m2::machine::{packaged_codegen_antt_digests, rattle_checksum};
     use contracts_exec::target_x86_64::{decode_x86_64_function, parse_elf64_object};
     use contracts_frontend_rust::{
         build_driver_plan, execute_driver_plan, generate_random_nonce,
         verify_driver_toolchain_match, verify_toolchain, DriverConfig, PinnedDriver,
         PINNED_NIGHTLY,
     };
-    use contracts_schema::{canonical_json_sha256, sha256_file};
+    use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file};
 
     let manifest_path = if manifest_raw.is_absolute() {
         manifest_raw.to_path_buf()
@@ -1274,12 +1448,27 @@ fn run_rust_m2_pipeline(
     let driver_env = verify_driver_toolchain_match(&pinned, &tc_info)
         .map_err(|e| format!("rustc driver toolchain mismatch: {e}"))?;
 
+    let abi = AbiProfile::linux_x86_64_sysv();
+    let boundary_assessment = assess_composition_boundaries(
+        &abi,
+        &default_closed_boundaries(),
+        &[
+            BoundaryCategory::Allocation,
+            BoundaryCategory::SystemInterfaces,
+        ],
+        true,
+    )
+    .map_err(|e| format!("M2 ABI/composition boundary assessment failed: {e}"))?;
+    let codegen_antt_digests = packaged_codegen_antt_digests()
+        .map_err(|e| format!("failed to load packaged M2 codegen AnTT digests: {e}"))?;
+
     let crate_ident = package.replace('-', "_");
     let work_dir = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
     let mut prof_evidence = Vec::new();
     let mut total_rlib_members = 0usize;
     let mut total_llvm_ir_files = 0usize;
     let mut total_x86_decoded = 0usize;
+    let mut total_lsda_tables = 0usize;
     let mut total_leaf_cond = 0usize;
     let mut total_unproved_341 = 0usize;
 
@@ -1352,7 +1541,8 @@ fn run_rust_m2_pipeline(
             }
         }
 
-        // Stage 3 & 4: Inspect `.rlib` archive, ELF64 `.o` members, and decode x86-64 functions
+        // Stage 3 & 4: Inspect `.rlib` archive, ELF64 envelopes, x86-64 machine code,
+        // Rattle checksums, and LSDA unwind event tables
         let mut rlib_files = Vec::new();
         collect_files_with_ext(&target_dir, "rlib", &mut rlib_files);
         rlib_files.retain(|p| {
@@ -1364,8 +1554,11 @@ fn run_rust_m2_pipeline(
         let mut rlib_path_str = None;
         let mut rlib_sha = None;
         let mut rlib_object_members = 0usize;
+        let mut elf64_envelopes_verified = 0usize;
         let mut elf_sections_inspected = 0usize;
         let mut x86_decoded_functions = 0usize;
+        let mut lsda_tables_observed = 0usize;
+        let mut checksum_acc = String::new();
         if let Some(rlib_path) = rlib_files.first() {
             rlib_path_str = Some(rlib_path.display().to_string());
             rlib_sha = sha256_file(rlib_path).ok();
@@ -1377,10 +1570,14 @@ fn run_rust_m2_pipeline(
                             let start = m.offset;
                             let end = start.saturating_add(m.size);
                             if end <= bytes.len() {
+                                let obj_bytes = &bytes[start..end];
+                                if inspect_elf64_envelope(obj_bytes).is_ok() {
+                                    elf64_envelopes_verified += 1;
+                                }
                                 let obj_path = work_dir.path().join(format!(
                                     "m2-{prof_label}-{rlib_object_members}.o"
                                 ));
-                                if std::fs::write(&obj_path, &bytes[start..end]).is_ok() {
+                                if std::fs::write(&obj_path, obj_bytes).is_ok() {
                                     if let Ok(obj) = parse_elf64_object(&obj_path) {
                                         elf_sections_inspected += obj.sections.len();
                                         for sym in obj.functions.values() {
@@ -1393,6 +1590,13 @@ fn run_rust_m2_pipeline(
                                             .is_ok()
                                             {
                                                 x86_decoded_functions += 1;
+                                                let csum = rattle_checksum(&sym.raw_bytes);
+                                                checksum_acc.push_str(&format!("{}:{csum:02x?};", sym.name));
+                                            }
+                                            if let Ok(ev) = extract_event_tables(&obj, sym, obj_bytes) {
+                                                if !ev.unwind_pads.is_empty() {
+                                                    lsda_tables_observed += 1;
+                                                }
                                             }
                                         }
                                     }
@@ -1403,6 +1607,7 @@ fn run_rust_m2_pipeline(
                 }
             }
         }
+        let machine_checksum_sha256 = sha256_bytes(checksum_acc.as_bytes());
 
         let executable_conditional = eligible_acyclic_leaves.min(x86_decoded_functions.max(llvm_defined_functions));
         let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
@@ -1411,6 +1616,7 @@ fn run_rust_m2_pipeline(
         total_rlib_members += rlib_object_members;
         total_llvm_ir_files += ll_files.len();
         total_x86_decoded += x86_decoded_functions;
+        total_lsda_tables += lsda_tables_observed;
         total_leaf_cond += executable_conditional;
         total_unproved_341 += executable_unproved_341;
 
@@ -1424,13 +1630,21 @@ fn run_rust_m2_pipeline(
             rlib_path: rlib_path_str,
             rlib_sha256: rlib_sha,
             rlib_object_members,
+            elf64_envelopes_verified,
             elf_sections_inspected,
             x86_decoded_functions,
+            machine_checksum_sha256,
+            lsda_tables_observed,
             events_captured,
             executable_conditional,
             executable_unproved_341,
         });
     }
+
+    let antt_receipt = match antt_toolchain {
+        Some(tc) => Some(replay_rust_m2_antt_certificate(tc, &prof_evidence)?),
+        None => None,
+    };
 
     let mut receipt = RustM2ExecutableReceipt {
         schema_version: 1,
@@ -1439,14 +1653,103 @@ fn run_rust_m2_pipeline(
         features: features.to_vec(),
         no_default_features,
         progress_discharged_by_safety: false,
+        abi_fingerprint: boundary_assessment.abi_fingerprint,
+        boundary_assessment_sha256: boundary_assessment.assessment_sha256,
+        codegen_antt_library_count: codegen_antt_digests.len(),
         profiles: prof_evidence,
         total_rlib_members,
         total_llvm_ir_files,
         total_x86_decoded_functions: total_x86_decoded,
+        total_lsda_tables,
         total_leaf_conditional: total_leaf_cond,
         total_unproved_341,
+        antt_receipt,
         receipt_sha256: String::new(),
     };
     receipt.receipt_sha256 = canonical_json_sha256(&receipt).map_err(|e| e.to_string())?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod rust_m2_cli_tests {
+    use super::*;
+    use contracts_exec::rust_m2::machine::rattle_checksum;
+    use contracts_schema::{canonical_json_sha256, sha256_bytes};
+
+    fn sample_receipt() -> RustM2ExecutableReceipt {
+        let p = RustM2ProfileEvidence {
+            profile: "rust-release".to_string(),
+            cargo_profile: "release".to_string(),
+            total_mir_functions: 100,
+            eligible_acyclic_leaves: 80,
+            llvm_ir_files: 4,
+            llvm_defined_functions: 95,
+            rlib_path: Some("libdemo.rlib".to_string()),
+            rlib_sha256: Some(sha256_bytes(b"rlib-v1")),
+            rlib_object_members: 4,
+            elf64_envelopes_verified: 4,
+            elf_sections_inspected: 120,
+            x86_decoded_functions: 90,
+            machine_checksum_sha256: sha256_bytes(b"fn_a:123;"),
+            lsda_tables_observed: 3,
+            events_captured: true,
+            executable_conditional: 80,
+            executable_unproved_341: 20,
+        };
+        let mut r = RustM2ExecutableReceipt {
+            schema_version: 1,
+            kind: "rust-m2-executable-assurance-receipt".to_string(),
+            package: "demo".to_string(),
+            features: Vec::new(),
+            no_default_features: false,
+            progress_discharged_by_safety: false,
+            abi_fingerprint: sha256_bytes(b"abi"),
+            boundary_assessment_sha256: sha256_bytes(b"bounds"),
+            codegen_antt_library_count: 2,
+            profiles: vec![p],
+            total_rlib_members: 4,
+            total_llvm_ir_files: 4,
+            total_x86_decoded_functions: 90,
+            total_lsda_tables: 3,
+            total_leaf_conditional: 80,
+            total_unproved_341: 20,
+            antt_receipt: None,
+            receipt_sha256: String::new(),
+        };
+        r.receipt_sha256 = canonical_json_sha256(&r).unwrap();
+        r
+    }
+
+    #[test]
+    fn rust_m2_receipt_validates_positive_and_kills_mutations() {
+        let valid = sample_receipt();
+        assert!(validate_rust_m2_receipt(&valid).is_ok());
+
+        // Mutant 1: tamper with rlib_sha256 without resealing -> killed
+        let mut tampered_rlib = valid.clone();
+        tampered_rlib.profiles[0].rlib_sha256 = Some(sha256_bytes(b"rlib-tampered"));
+        assert!(validate_rust_m2_receipt(&tampered_rlib).is_err());
+
+        // Mutant 2: progress_discharged_by_safety = true (even if resealed) -> killed
+        let mut bad_prog = valid.clone();
+        bad_prog.progress_discharged_by_safety = true;
+        bad_prog.receipt_sha256 = String::new();
+        bad_prog.receipt_sha256 = canonical_json_sha256(&bad_prog).unwrap();
+        assert!(validate_rust_m2_receipt(&bad_prog).is_err());
+
+        // Mutant 3: #341 over-promotion (executable_conditional > eligible_acyclic_leaves) -> killed
+        let mut over_promoted = valid.clone();
+        over_promoted.profiles[0].executable_conditional = 95;
+        over_promoted.profiles[0].executable_unproved_341 = 5;
+        over_promoted.total_leaf_conditional = 95;
+        over_promoted.total_unproved_341 = 5;
+        over_promoted.receipt_sha256 = String::new();
+        over_promoted.receipt_sha256 = canonical_json_sha256(&over_promoted).unwrap();
+        assert!(validate_rust_m2_receipt(&over_promoted).is_err());
+
+        // Mutant 4: x86 machine-code byte mutation changes rattle_checksum
+        let c1 = rattle_checksum(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+        let c2 = rattle_checksum(&[0x55, 0x48, 0x89, 0xe5, 0x90, 0xc3]);
+        assert_ne!(c1, c2);
+    }
 }

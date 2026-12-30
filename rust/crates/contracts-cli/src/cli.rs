@@ -923,6 +923,18 @@ pub enum ExecCommand {
         /// Explicit path to pinned `cpp-contracts-rustc-driver` binary
         #[arg(long)]
         driver_bin: Option<PathBuf>,
+        /// Skip dual-kernel AnTT certificate replay (inspect LLVM IR, ELF64, x86-64, and `#341` accounting only)
+        #[arg(long)]
+        eval_only: bool,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
         /// Emit canonical JSON output
         #[arg(long)]
         json: bool,

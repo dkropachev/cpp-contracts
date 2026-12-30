@@ -1238,7 +1238,7 @@ fn rust_m2_executable_matrix_orchestrator_positive_and_negative_controls() {
             "def::execute".to_string(),
             RustRootCellEntry {
                 definition_id: "def::execute".to_string(),
-                name: Some("demo::Session::execute".to_string()),
+                name: Some("demo::Service::handle".to_string()),
                 emitted_instances: vec!["cgu1:inst_exec".to_string()],
                 linked_instances: vec!["cgu1:inst_exec".to_string()],
                 outcome: ProofStatus::Unproved,
@@ -1257,7 +1257,7 @@ fn rust_m2_executable_matrix_orchestrator_positive_and_negative_controls() {
             primed_semantic_digest: sem,
             required_operations: vec![
                 "demo::Mode::is_mode".to_string(),
-                "demo::Session::execute".to_string(),
+                "demo::Service::handle".to_string(),
             ],
             roots,
             runtime_inventory: rt,
@@ -1266,7 +1266,7 @@ fn rust_m2_executable_matrix_orchestrator_positive_and_negative_controls() {
     };
 
     let input = RustExecutableMatrixInput {
-        matrix_id: "rust-driver-exec-matrix".to_string(),
+        matrix_id: "rust-exec-matrix".to_string(),
         space: space.clone(),
         requests: vec![req_default.clone(), req_tls.clone()],
         cells: vec![
