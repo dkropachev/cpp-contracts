@@ -13,16 +13,17 @@
 use chrono::Utc;
 use contracts_boundaries::{parse_registry_toml, registry_digest, validate_registry};
 use contracts_schema::{
-    atomic_write_bytes, atomic_write_json, canonical_json_sha256, is_normalized_relpath,
-    is_valid_sha256_hex, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
-    sha256_bytes, strict_contained_path, validate_run_seal, AnnotationStatus, ProgressRecord,
-    ProofStatus,
+    atomic_write_bytes, canonical_json_sha256, is_normalized_relpath, is_valid_sha256_hex,
+    read_regular_bytes, read_regular_to_string, reject_symlink_ancestors, sha256_bytes,
+    strict_contained_path, validate_run_seal, AnnotationStatus, ProgressRecord, ProofStatus,
 };
 use contracts_sidecar::{trace_transitive_includes, DEFAULT_INCLUDE_DIRS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::budgets::PhaseTelemetry;
@@ -252,54 +253,128 @@ pub struct BundleManifest {
     pub bundle_sha256: String,
 }
 
-#[derive(Serialize)]
-struct BundleManifestForHash<'a> {
-    boundary_entry_count: usize,
-    boundary_registry_path: &'a str,
-    boundary_registry_sha256: &'a str,
-    created_at: &'a str,
-    files: &'a BTreeMap<String, BundledFileRecord>,
-    kind: &'a str,
-    overall_verdict: ProofStatus,
-    profiles: &'a BTreeMap<String, BundledProfileConfig>,
-    progress: &'a ProgressRecord,
-    project_manifest_path: Option<&'a str>,
-    project_manifest_sha256: Option<&'a str>,
-    proof_scope: ProofScope,
-    schema_version: u32,
-    source_dirty: bool,
-    source_revision: Option<&'a str>,
-    strategy: &'a str,
-    targets: &'a [BundledTargetVerdict],
-    telemetry: Option<&'a PhaseTelemetry>,
-    toolchain: &'a ToolchainIdentity,
+fn write_canonical_json<T: Serialize + ?Sized, W: Write>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), IncrementalError> {
+    let mut v = serde_json::to_value(value)?;
+    v.sort_all_objects();
+    serde_json::to_writer(writer, &v)?;
+    Ok(())
+}
+
+fn stream_write_manifest_atomic(
+    path: &Path,
+    manifest: &BundleManifest,
+) -> Result<(), IncrementalError> {
+    reject_symlink_ancestors(path, None)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(IncrementalError::Integrity(format!(
+                "refusing to overwrite symlink `{}`",
+                path.display()
+            )));
+        }
+    }
+    let parent = path.parent().ok_or_else(|| {
+        IncrementalError::Integrity(format!("manifest path `{}` has no parent", path.display()))
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bundle.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<(), IncrementalError> {
+        let file = fs::File::create(&tmp_path).map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        serde_json::to_writer_pretty(&mut writer, manifest)?;
+        writer.write_all(b"\n").map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        writer.flush().map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    fs::rename(&tmp_path, path).map_err(|source| IncrementalError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
 }
 
 impl BundleManifest {
-    /// Compute canonical SHA-256 over the manifest body (excluding `bundle_sha256`).
+    /// Compute canonical SHA-256 over the manifest body (excluding `bundle_sha256`)
+    /// by streaming each target individually into SHA-256 so large 50k+ target
+    /// manifests never materialize a multi-gigabyte intermediate `serde_json::Value`.
     pub fn compute_bundle_sha256(&self) -> Result<String, IncrementalError> {
-        let body = BundleManifestForHash {
-            boundary_entry_count: self.boundary_entry_count,
-            boundary_registry_path: &self.boundary_registry_path,
-            boundary_registry_sha256: &self.boundary_registry_sha256,
-            created_at: &self.created_at,
-            files: &self.files,
-            kind: &self.kind,
-            overall_verdict: self.overall_verdict,
-            profiles: &self.profiles,
-            progress: &self.progress,
-            project_manifest_path: self.project_manifest_path.as_deref(),
-            project_manifest_sha256: self.project_manifest_sha256.as_deref(),
-            proof_scope: self.proof_scope,
-            schema_version: self.schema_version,
-            source_dirty: self.source_dirty,
-            source_revision: self.source_revision.as_deref(),
-            strategy: &self.strategy,
-            targets: &self.targets,
-            telemetry: self.telemetry.as_ref(),
-            toolchain: &self.toolchain,
-        };
-        Ok(canonical_json_sha256(&body)?)
+        let mut digest = Sha256::new();
+        let write_field =
+            |d: &mut Sha256, comma: bool, key: &str| -> Result<(), IncrementalError> {
+                if comma {
+                    d.update(b",");
+                }
+                serde_json::to_writer(&mut *d, key)?;
+                d.update(b":");
+                Ok(())
+            };
+        digest.update(b"{");
+        write_field(&mut digest, false, "boundary_entry_count")?;
+        write_canonical_json(&mut digest, &self.boundary_entry_count)?;
+        write_field(&mut digest, true, "boundary_registry_path")?;
+        write_canonical_json(&mut digest, &self.boundary_registry_path)?;
+        write_field(&mut digest, true, "boundary_registry_sha256")?;
+        write_canonical_json(&mut digest, &self.boundary_registry_sha256)?;
+        write_field(&mut digest, true, "created_at")?;
+        write_canonical_json(&mut digest, &self.created_at)?;
+        write_field(&mut digest, true, "files")?;
+        write_canonical_json(&mut digest, &self.files)?;
+        write_field(&mut digest, true, "kind")?;
+        write_canonical_json(&mut digest, &self.kind)?;
+        write_field(&mut digest, true, "overall_verdict")?;
+        write_canonical_json(&mut digest, &self.overall_verdict)?;
+        write_field(&mut digest, true, "profiles")?;
+        write_canonical_json(&mut digest, &self.profiles)?;
+        write_field(&mut digest, true, "progress")?;
+        write_canonical_json(&mut digest, &self.progress)?;
+        write_field(&mut digest, true, "project_manifest_path")?;
+        write_canonical_json(&mut digest, &self.project_manifest_path)?;
+        write_field(&mut digest, true, "project_manifest_sha256")?;
+        write_canonical_json(&mut digest, &self.project_manifest_sha256)?;
+        write_field(&mut digest, true, "proof_scope")?;
+        write_canonical_json(&mut digest, &self.proof_scope)?;
+        write_field(&mut digest, true, "schema_version")?;
+        write_canonical_json(&mut digest, &self.schema_version)?;
+        write_field(&mut digest, true, "source_dirty")?;
+        write_canonical_json(&mut digest, &self.source_dirty)?;
+        write_field(&mut digest, true, "source_revision")?;
+        write_canonical_json(&mut digest, &self.source_revision)?;
+        write_field(&mut digest, true, "strategy")?;
+        write_canonical_json(&mut digest, &self.strategy)?;
+        write_field(&mut digest, true, "targets")?;
+        digest.update(b"[");
+        for (idx, target) in self.targets.iter().enumerate() {
+            if idx > 0 {
+                digest.update(b",");
+            }
+            write_canonical_json(&mut digest, target)?;
+        }
+        digest.update(b"]");
+        write_field(&mut digest, true, "telemetry")?;
+        write_canonical_json(&mut digest, &self.telemetry)?;
+        write_field(&mut digest, true, "toolchain")?;
+        write_canonical_json(&mut digest, &self.toolchain)?;
+        digest.update(b"}");
+        Ok(hex::encode(digest.finalize()))
     }
 
     /// Recompute `target_sha256` for all targets and `bundle_sha256` for the manifest.
@@ -482,7 +557,7 @@ pub fn export_replay_bundle(
 
     manifest.seal()?;
     let manifest_path = strict_contained_path(out_dir, BUNDLE_MANIFEST_FILENAME)?;
-    atomic_write_json(&manifest_path, &manifest)?;
+    stream_write_manifest_atomic(&manifest_path, &manifest)?;
     Ok(manifest)
 }
 

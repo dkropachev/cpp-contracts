@@ -491,7 +491,9 @@ pub(crate) fn verify(
     tu_outputs.sort_by(|a, b| a.relpath.cmp(&b.relpath));
 
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
-    let mut source_dep_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut dep_path_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dep_path_table: Vec<String> = Vec::new();
+    let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for out in tu_outputs {
         let before = verified_items.len();
         for (id, summary) in out.summaries {
@@ -524,7 +526,21 @@ pub(crate) fn verify(
             }
         }
         if verified_items.len() > before {
-            source_dep_keys.insert(out.relpath.clone(), out.deps.into_keys().collect());
+            let indices = out
+                .deps
+                .into_keys()
+                .map(|key| {
+                    if let Some(&idx) = dep_path_to_idx.get(&key) {
+                        idx
+                    } else {
+                        let idx = dep_path_table.len();
+                        dep_path_table.push(key.clone());
+                        dep_path_to_idx.insert(key, idx);
+                        idx
+                    }
+                })
+                .collect();
+            source_dep_indices.insert(out.relpath.clone(), indices);
             source_probes.insert(out.relpath, out.include);
         }
     }
@@ -795,7 +811,8 @@ pub(crate) fn verify(
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
         "source_probes": source_probes,
-        "source_dep_keys": source_dep_keys,
+        "dep_path_table": dep_path_table,
+        "source_dep_indices": source_dep_indices,
         "class_counts": class_counts,
         "closure_summary": closure_summary,
         "progress_summary": progress_summary,
@@ -933,12 +950,18 @@ pub(crate) fn replay(
     let probes = ev["source_probes"]
         .as_object()
         .ok_or_else(|| fail("missing exits source_probes"))?;
-    let dep_keys = ev["source_dep_keys"]
+    let dep_table: Vec<&str> = ev["dep_path_table"]
+        .as_array()
+        .ok_or_else(|| fail("missing exits dep_path_table"))?
+        .iter()
+        .map(|v| v.as_str().ok_or_else(|| fail("invalid exits dep_path_table entry")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let dep_indices = ev["source_dep_indices"]
         .as_object()
-        .ok_or_else(|| fail("missing exits source_dep_keys"))?;
-    if probes.len() != dep_keys.len() {
+        .ok_or_else(|| fail("missing exits source_dep_indices"))?;
+    if probes.len() != dep_indices.len() {
         return Err(fail(format!(
-            "exits source_probes/source_dep_keys mismatch in {profile}"
+            "exits source_probes/source_dep_indices mismatch in {profile}"
         )));
     }
 
@@ -969,15 +992,18 @@ pub(crate) fn replay(
                 "exits source file changed for {rel} in {profile}, repeat extraction"
             )));
         }
-        let keys = dep_keys
+        let indices = dep_indices
             .get(rel)
             .and_then(Value::as_array)
-            .ok_or_else(|| fail(format!("missing exits dep keys for {rel} in {profile}")))?;
+            .ok_or_else(|| fail(format!("missing exits dep indices for {rel} in {profile}")))?;
         let mut live_deps = BTreeMap::new();
-        for key_val in keys {
-            let key = key_val
-                .as_str()
-                .ok_or_else(|| fail("invalid exits dep key"))?;
+        for idx_val in indices {
+            let idx = idx_val
+                .as_u64()
+                .ok_or_else(|| fail("invalid exits dep index"))? as usize;
+            let key = *dep_table
+                .get(idx)
+                .ok_or_else(|| fail("out-of-bounds exits dep index"))?;
             let dep_sha = match sha_cache.get(key) {
                 Some(sha) => sha.clone(),
                 None => {
