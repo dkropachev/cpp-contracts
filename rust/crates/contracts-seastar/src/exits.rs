@@ -13,7 +13,7 @@ use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
 use contracts_exec::{
     cpp_m2::{
         build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuArtifacts,
-        CppM2PreservationObligation,
+        CppM2PreservationObligation, SymbolBindingKind,
     },
     llvm_ir::extract::{
         compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
@@ -1392,6 +1392,30 @@ pub(crate) fn verify(
             }) => func_violations.push(format!(
                 "getter field mismatch ({observed_field} != {expected_field}): {qualified_name} ({target_id})"
             )),
+            Err(CppFunctionalViolation::ReturnParamMismatch {
+                target_id,
+                qualified_name,
+                expected_param,
+                observed_param,
+            }) => func_violations.push(format!(
+                "return parameter mismatch ({observed_param} != {expected_param}): {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::PreservedFieldMutated {
+                target_id,
+                qualified_name,
+                field,
+            }) => func_violations.push(format!(
+                "preserved field `{field}` mutated despite `self.{field} == old(self.{field})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::UnwrittenFieldEnsures {
+                target_id,
+                qualified_name,
+                expected_field,
+                observed_fields,
+            }) => func_violations.push(format!(
+                "ensures field `{expected_field}` was not written/initialized (observed {:?}): {qualified_name} ({target_id})",
+                observed_fields
+            )),
         }
     }
     if !func_violations.is_empty() {
@@ -1433,6 +1457,8 @@ pub(crate) fn verify(
                             "contract_sha256": o.block_sha256,
                             "ast_body_sha256": o.ast_body_sha256,
                             "family": o.family,
+                            "shared_ir_sha256": o.shared_ir_sha256,
+                            "shared_ir_clause_count": o.shared_ir_clauses.len(),
                         })
                     }).collect::<Vec<_>>(),
                 });
@@ -1573,12 +1599,18 @@ pub(crate) fn verify(
         let Some(tu_arts) = m2_tu_artifacts.get(unit_key) else {
             continue;
         };
+        let binding = tu_arts.resolve_symbol_binding(
+            &item.sidecar.source_relpath,
+            item.summary.line,
+            &item.target.qualified_name,
+        );
         let mut premises = BTreeSet::from([
             "compiler/ordinary-clang-seastar-executable".to_string(),
             format!(
-                "Authentic pinned Clang LLVM IR ({}) and x86-64 ELF64 object ({}) verified via dual-kernel Preservation.antt::refines.",
+                "Authentic pinned Clang LLVM IR ({}) and x86-64 ELF64 object ({}) verified via dual-kernel Preservation.antt::refines [symbol-binding={}].",
                 &tu_arts.llvm_ir_sha256[..16],
-                &tu_arts.object_sha256[..16]
+                &tu_arts.object_sha256[..16],
+                binding.kind.as_str(),
             ),
         ]);
         for b in &item.obligation.matched_boundaries {
@@ -1596,6 +1628,9 @@ pub(crate) fn verify(
                 source_contract_receipt_sha256: sc_receipt,
                 llvm_ir_sha256: tu_arts.llvm_ir_sha256.clone(),
                 object_sha256: tu_arts.object_sha256.clone(),
+                symbol_binding_kind: Some(binding.kind),
+                elf_symbol_name: binding.elf_symbol_name,
+                elf_symbol_sha256: binding.elf_symbol_sha256,
                 tracked_raii_slots: item.summary.destructor_types.len(),
                 has_coroutine: item.summary.has_coroutine,
                 matched_boundaries: item.obligation.matched_boundaries.clone(),
@@ -1636,6 +1671,9 @@ pub(crate) fn verify(
                         "block_sha256": o.block_sha256,
                         "llvm_ir_sha256": o.llvm_ir_sha256,
                         "object_sha256": o.object_sha256,
+                        "symbol_binding_kind": o.symbol_binding_kind,
+                        "elf_symbol_name": o.elf_symbol_name,
+                        "elf_symbol_sha256": o.elf_symbol_sha256,
                     })).collect::<Vec<_>>(),
                 });
                 let res = (|| -> Result<(usize, Value, Vec<String>, String, String), SeastarError> {
@@ -1692,9 +1730,26 @@ pub(crate) fn verify(
             m2_theorems.push((thm, lib_sha256.clone(), chunk_receipt_sha256.clone()));
         }
     }
+    let direct_elf_symbols = m2_items
+        .iter()
+        .filter(|(_, o)| o.symbol_binding_kind == Some(SymbolBindingKind::DirectElfSymbol))
+        .count();
+    let inlined_dwarf_subprograms = m2_items
+        .iter()
+        .filter(|(_, o)| o.symbol_binding_kind == Some(SymbolBindingKind::InlinedDwarfSubprogram))
+        .count();
+    let uninstantiated_template_units = m2_items
+        .iter()
+        .filter(|(_, o)| {
+            o.symbol_binding_kind == Some(SymbolBindingKind::UninstantiatedTemplateUnit)
+        })
+        .count();
     let m2_summary = json!({
         "compiled_units": m2_tu_artifacts.len(),
         "verified_targets": m2_items.len(),
+        "direct_elf_symbols": direct_elf_symbols,
+        "inlined_dwarf_subprograms": inlined_dwarf_subprograms,
+        "uninstantiated_template_units": uninstantiated_template_units,
         "total_llvm_defined_functions": m2_tu_artifacts.values().map(|a| a.llvm_defined_functions).sum::<usize>(),
         "total_elf_symbols": m2_tu_artifacts.values().map(|a| a.elf_symbol_count).sum::<usize>(),
         "total_elf_text_bytes": m2_tu_artifacts.values().map(|a| a.elf_text_bytes).sum::<usize>(),
@@ -1737,11 +1792,20 @@ pub(crate) fn verify(
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
     for ((_, obl), (thm, lib_sha256, chunk_receipt_sha256)) in m2_items.into_iter().zip(m2_theorems) {
-        let claims = BTreeSet::from([
+        let mut claims = BTreeSet::from([
             thm.clone(),
             format!("llvm-ir-sha256:{}", obl.llvm_ir_sha256),
             format!("elf64-object-sha256:{}", obl.object_sha256),
         ]);
+        if let Some(kind) = obl.symbol_binding_kind {
+            claims.insert(format!("symbol-binding:{}", kind.as_str()));
+        }
+        if let Some(sym) = &obl.elf_symbol_name {
+            claims.insert(format!("elf64-symbol:{sym}"));
+        }
+        if let Some(sym_sha) = &obl.elf_symbol_sha256 {
+            claims.insert(format!("elf64-symbol-sha256:{sym_sha}"));
+        }
         let witness = M2PreservationWitness {
             profile_id: obl.profile_id,
             target_id: obl.target_id,
@@ -1749,6 +1813,9 @@ pub(crate) fn verify(
             block_sha256: obl.block_sha256,
             llvm_ir_sha256: obl.llvm_ir_sha256,
             object_sha256: obl.object_sha256,
+            symbol_binding_kind: obl.symbol_binding_kind.map(|k| k.as_str().to_string()),
+            elf_symbol_name: obl.elf_symbol_name,
+            elf_symbol_sha256: obl.elf_symbol_sha256,
             antt_lib_sha256: lib_sha256,
             antt_receipt_sha256: chunk_receipt_sha256,
             theorem_name: thm,

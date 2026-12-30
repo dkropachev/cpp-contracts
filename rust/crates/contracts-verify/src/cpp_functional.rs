@@ -1,10 +1,13 @@
-//! Generic C++ AST -> Shared IR L3 functional contract verifier (`#541`).
+//! Generic C++ AST -> Shared IR (`contracts-ir`) L3 functional contract verifier (`#541`, `#577`).
 //!
 //! Covers all 7 generic functional specification families (mirroring
 //! `rust_mir/functional.rs` #499) directly from real Clang AST extraction
 //! (`CppExitSummary` + `CppFunctionalAst`) and concrete sidecar contracts
-//! (`TargetSpecRichness::ConcreteFunctional`), discharging batched constructive
-//! theorems via dual-kernel AnTT (`verification/Structured.antt` +
+//! (`TargetSpecRichness::ConcreteFunctional`), lowering parsed `//@ ensures`
+//! clauses into validated `contracts_ir::SharedExpr` obligations (especially
+//! deepening `ScalarAndValueEquation`, `StatefulFieldMutation`, and
+//! `ConstructorAndStructInit`), and discharging batched constructive theorems
+//! via dual-kernel AnTT (`verification/Structured.antt` +
 //! `verification/Bounds.antt`, zero axioms, zero holes).
 //!
 //! Fail-closed soundness guarantees:
@@ -12,12 +15,17 @@
 //!   declarations are NEVER admitted as L3 `Kind::SourceContract` proofs.
 //! - Opaque placeholder sidecars (`spec_richness() != ConcreteFunctional`) are
 //!   NEVER admitted to L3 (anti-vanity invariant).
-//! - Direct AST-vs-contract contradictions (`return nullptr` under
-//!   `ensures result != nullptr`, receiver field mutation under
-//!   `ensures self == old(self)`, or mismatched single-field return) fail closed.
+//! - Direct AST-vs-Shared-IR contradictions (`return nullptr` under
+//!   `ensures result != nullptr`, receiver mutation under
+//!   `ensures self == old(self)`, preserved field mutation under
+//!   `self.<f> == old(self.<f>)`, mismatched field/param return, or missing
+//!   field initialization/write under `self.<f> == <rhs>`) fail closed.
 
 use contracts_antt::AnTTProjectInput;
 use contracts_frontend_cpp::exits::CppExitSummary;
+use contracts_ir::{
+    ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedExpr, SharedType,
+};
 use contracts_schema::canonical_json_sha256;
 use contracts_sidecar::{TargetBlock, TargetSpecRichness};
 use serde::{Deserialize, Serialize};
@@ -55,6 +63,29 @@ impl CppFunctionalFamily {
     }
 }
 
+/// Structured classification of a parsed `//@ ensures` conjunct lowered into `contracts_ir::SharedExpr`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LoweredClauseKind {
+    ResultEqualsField { field: String },
+    ResultEqualsParam { param: String },
+    FieldAssignedParam { field: String, param: String },
+    FieldAssignedLiteral { field: String, literal: String },
+    FieldPreserved { field: String },
+    ResultNonNull,
+    SelfUnchanged,
+    ResultIsSelfRef,
+}
+
+/// One parsed `//@ ensures` conjunct lowered to a validated `contracts_ir::SharedExpr`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoweredFunctionalClause {
+    pub source_text: String,
+    pub clause: LoweredClauseKind,
+    pub shared_expr: SharedExpr,
+}
+
 /// Fail-closed functional contradiction between real Clang AST and sidecar contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CppFunctionalViolation {
@@ -72,10 +103,27 @@ pub enum CppFunctionalViolation {
         expected_field: String,
         observed_field: String,
     },
+    ReturnParamMismatch {
+        target_id: String,
+        qualified_name: String,
+        expected_param: String,
+        observed_param: String,
+    },
+    PreservedFieldMutated {
+        target_id: String,
+        qualified_name: String,
+        field: String,
+    },
+    UnwrittenFieldEnsures {
+        target_id: String,
+        qualified_name: String,
+        expected_field: String,
+        observed_fields: BTreeSet<String>,
+    },
 }
 
 /// Verified per-target L3 functional obligation ready for batched dual-kernel AnTT discharge.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CppFunctionalObligation {
     pub target_id: String,
     pub qualified_name: String,
@@ -84,49 +132,421 @@ pub struct CppFunctionalObligation {
     pub tracked_clauses: usize,
     pub ast_body_sha256: String,
     pub block_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_ir_clauses: Vec<LoweredFunctionalClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ir_sha256: Option<String>,
     pub matched_boundaries: BTreeSet<String>,
     pub premises: BTreeSet<String>,
 }
 
-fn ensures_claims_nonnull_result(target: &TargetBlock) -> bool {
-    target.ensures().iter().any(|c| {
-        let t = c.text.trim();
-        t == "result != nullptr"
-            || t.starts_with("result != nullptr &&")
-            || t.ends_with("&& result != nullptr")
-    })
+fn is_plain_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn ensures_claims_unchanged_self(target: &TargetBlock) -> bool {
-    target.ensures().iter().any(|c| {
-        let t = c.text.trim();
-        t == "self == old(self)"
-            || t.starts_with("self == old(self) &&")
-            || t.ends_with("&& self == old(self)")
-    })
+fn is_reserved_rhs_ident(s: &str) -> bool {
+    matches!(s, "true" | "false" | "nullptr" | "self" | "result" | "old")
 }
 
-fn ensures_single_field_return(target: &TargetBlock) -> Option<String> {
-    for c in target.ensures() {
-        let t = c.text.trim();
-        if let Some(rest) = t.strip_prefix("result == ") {
-            let clean = rest
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .trim();
-            if let Some(field) = clean.strip_prefix("self.") {
-                if !field.is_empty()
-                    && field
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut encloses_all = true;
+            for (idx, ch) in t.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && idx + 1 < t.len() {
+                            encloses_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if encloses_all && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+fn split_top_level_conjuncts(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'&' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                let piece = text[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn split_top_level_cmp(text: &str) -> Option<(&str, &'static str, &str)> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'=' if depth == 0 && bytes[i + 1] == b'=' => {
+                return Some((text[..i].trim(), "==", text[i + 2..].trim()));
+            }
+            b'!' if depth == 0 && bytes[i + 1] == b'=' => {
+                return Some((text[..i].trim(), "!=", text[i + 2..].trim()));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_self_field(expr: &str) -> Option<&str> {
+    let clean = strip_outer_parens(expr);
+    let field = clean
+        .strip_prefix("self.")
+        .or_else(|| clean.strip_prefix("self->"))?;
+    is_plain_ident(field).then_some(field)
+}
+
+fn extract_old_self_field(expr: &str) -> Option<&str> {
+    let clean = strip_outer_parens(expr);
+    if let Some(inner) = clean.strip_prefix("old(").and_then(|s| s.strip_suffix(')')) {
+        return extract_self_field(inner);
+    }
+    let field = clean
+        .strip_prefix("old(self).")
+        .or_else(|| clean.strip_prefix("old(self)->"))?;
+    is_plain_ident(field).then_some(field)
+}
+
+fn parse_literal_value(expr: &str) -> Option<(Value, SharedType, String)> {
+    let clean = strip_outer_parens(expr);
+    if clean == "true" {
+        return Some((Value::Bool(true), SharedType::bool_type(), "true".into()));
+    }
+    if clean == "false" {
+        return Some((Value::Bool(false), SharedType::bool_type(), "false".into()));
+    }
+    if clean == "nullptr" {
+        return Some((
+            Value::Null,
+            SharedType::Pointer {
+                pointee: None,
+                is_const: false,
+                source_type: Some("nullptr_t".into()),
+            },
+            "nullptr".into(),
+        ));
+    }
+    let trimmed = clean.trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Some((
+            Value::from(n),
+            SharedType::integer(64, n < 0, Some("int64_t".into())),
+            clean.into(),
+        ));
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return Some((
+            Value::from(n),
+            SharedType::integer(64, false, Some("uint64_t".into())),
+            clean.into(),
+        ));
+    }
+    None
+}
+
+fn self_record_type() -> SharedType {
+    SharedType::Record {
+        id: "self".into(),
+        name: "Self".into(),
+        source_type: Some("self".into()),
+    }
+}
+
+fn opaque_value_type() -> SharedType {
+    SharedType::Opaque {
+        source_type: "cpp-value".into(),
+    }
+}
+
+fn cmp_expr(op: &str, left: SharedExpr, right: SharedExpr) -> SharedExpr {
+    SharedExpr::Binary {
+        operator: op.into(),
+        left: Box::new(left),
+        right: Box::new(right),
+        ty: SharedType::bool_type(),
+        domain: ExprDomain {
+            arithmetic: ArithmeticDomain::NonArithmetic,
+            ty: SharedType::bool_type(),
+            overflow: OverflowMode::NotApplicable,
+        },
+        requires: Vec::new(),
+        outcomes: vec![OutcomeKind::Normal],
+    }
+}
+
+fn field_project_expr(receiver_name: &str, field: &str) -> SharedExpr {
+    SharedExpr::FieldProject {
+        receiver: Box::new(SharedExpr::Parameter {
+            name: receiver_name.into(),
+            ty: self_record_type(),
+        }),
+        field: field.into(),
+        opaque_siblings: Vec::new(),
+        ty: opaque_value_type(),
+    }
+}
+
+fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
+    let clean = strip_outer_parens(raw);
+    let (lhs_raw, op, rhs_raw) = split_top_level_cmp(clean)?;
+    let lhs = strip_outer_parens(lhs_raw);
+    let rhs = strip_outer_parens(rhs_raw);
+
+    let (clause, shared_expr) = match op {
+        "!=" => {
+            if (lhs == "result" && rhs == "nullptr") || (lhs == "nullptr" && rhs == "result") {
+                let ptr_ty = SharedType::Pointer {
+                    pointee: None,
+                    is_const: false,
+                    source_type: Some("ptr".into()),
+                };
+                (
+                    LoweredClauseKind::ResultNonNull,
+                    cmp_expr(
+                        "!=",
+                        SharedExpr::Parameter {
+                            name: "result".into(),
+                            ty: ptr_ty.clone(),
+                        },
+                        SharedExpr::Literal {
+                            value: Value::Null,
+                            ty: ptr_ty,
+                        },
+                    ),
+                )
+            } else {
+                return None;
+            }
+        }
+        "==" => {
+            if (lhs == "self" && rhs == "old(self)") || (lhs == "old(self)" && rhs == "self") {
+                (
+                    LoweredClauseKind::SelfUnchanged,
+                    cmp_expr(
+                        "==",
+                        SharedExpr::Parameter {
+                            name: "self".into(),
+                            ty: self_record_type(),
+                        },
+                        SharedExpr::Parameter {
+                            name: "old(self)".into(),
+                            ty: self_record_type(),
+                        },
+                    ),
+                )
+            } else if (lhs == "&result" && rhs == "&self") || (lhs == "&self" && rhs == "&result") {
+                (
+                    LoweredClauseKind::ResultIsSelfRef,
+                    cmp_expr(
+                        "==",
+                        SharedExpr::Parameter {
+                            name: "result".into(),
+                            ty: self_record_type(),
+                        },
+                        SharedExpr::Parameter {
+                            name: "self".into(),
+                            ty: self_record_type(),
+                        },
+                    ),
+                )
+            } else if lhs == "result" {
+                if let Some(field) = extract_self_field(rhs).or_else(|| extract_old_self_field(rhs))
                 {
-                    return Some(field.to_string());
+                    (
+                        LoweredClauseKind::ResultEqualsField {
+                            field: field.to_string(),
+                        },
+                        cmp_expr(
+                            "==",
+                            SharedExpr::Parameter {
+                                name: "result".into(),
+                                ty: opaque_value_type(),
+                            },
+                            field_project_expr("self", field),
+                        ),
+                    )
+                } else if is_plain_ident(rhs) && !is_reserved_rhs_ident(rhs) {
+                    (
+                        LoweredClauseKind::ResultEqualsParam {
+                            param: rhs.to_string(),
+                        },
+                        cmp_expr(
+                            "==",
+                            SharedExpr::Parameter {
+                                name: "result".into(),
+                                ty: opaque_value_type(),
+                            },
+                            SharedExpr::Parameter {
+                                name: rhs.into(),
+                                ty: opaque_value_type(),
+                            },
+                        ),
+                    )
+                } else {
+                    return None;
+                }
+            } else if rhs == "result" {
+                if let Some(field) = extract_self_field(lhs).or_else(|| extract_old_self_field(lhs))
+                {
+                    (
+                        LoweredClauseKind::ResultEqualsField {
+                            field: field.to_string(),
+                        },
+                        cmp_expr(
+                            "==",
+                            SharedExpr::Parameter {
+                                name: "result".into(),
+                                ty: opaque_value_type(),
+                            },
+                            field_project_expr("self", field),
+                        ),
+                    )
+                } else if is_plain_ident(lhs) && !is_reserved_rhs_ident(lhs) {
+                    (
+                        LoweredClauseKind::ResultEqualsParam {
+                            param: lhs.to_string(),
+                        },
+                        cmp_expr(
+                            "==",
+                            SharedExpr::Parameter {
+                                name: "result".into(),
+                                ty: opaque_value_type(),
+                            },
+                            SharedExpr::Parameter {
+                                name: lhs.into(),
+                                ty: opaque_value_type(),
+                            },
+                        ),
+                    )
+                } else {
+                    return None;
+                }
+            } else {
+                let field = extract_self_field(lhs)?;
+                if extract_old_self_field(rhs) == Some(field) {
+                    (
+                        LoweredClauseKind::FieldPreserved {
+                            field: field.to_string(),
+                        },
+                        cmp_expr(
+                            "==",
+                            field_project_expr("self", field),
+                            field_project_expr("old(self)", field),
+                        ),
+                    )
+                } else if let Some((val, ty, lit_str)) = parse_literal_value(rhs) {
+                    (
+                        LoweredClauseKind::FieldAssignedLiteral {
+                            field: field.to_string(),
+                            literal: lit_str,
+                        },
+                        SharedExpr::StructUpdate {
+                            base: Box::new(SharedExpr::Parameter {
+                                name: "self".into(),
+                                ty: self_record_type(),
+                            }),
+                            field: field.to_string(),
+                            value: Box::new(SharedExpr::Literal { value: val, ty }),
+                            preserved_opaque_fields: Vec::new(),
+                            ty: self_record_type(),
+                        },
+                    )
+                } else if is_plain_ident(rhs) && !is_reserved_rhs_ident(rhs) {
+                    (
+                        LoweredClauseKind::FieldAssignedParam {
+                            field: field.to_string(),
+                            param: rhs.to_string(),
+                        },
+                        SharedExpr::StructUpdate {
+                            base: Box::new(SharedExpr::Parameter {
+                                name: "self".into(),
+                                ty: self_record_type(),
+                            }),
+                            field: field.to_string(),
+                            value: Box::new(SharedExpr::Parameter {
+                                name: rhs.into(),
+                                ty: opaque_value_type(),
+                            }),
+                            preserved_opaque_fields: Vec::new(),
+                            ty: self_record_type(),
+                        },
+                    )
+                } else {
+                    return None;
                 }
             }
         }
+        _ => return None,
+    };
+
+    // Fail-closed validation of every lowered `contracts_ir::SharedExpr`.
+    if shared_expr.validate("cpp_functional.ensures").is_err() {
+        return None;
     }
-    None
+
+    Some(LoweredFunctionalClause {
+        source_text: clean.to_string(),
+        clause,
+        shared_expr,
+    })
+}
+
+/// Lower all recognized `//@ ensures` clauses of `target` into validated
+/// `contracts_ir::SharedExpr` functional verification clauses.
+pub fn lower_ensures_to_shared_ir(target: &TargetBlock) -> Vec<LoweredFunctionalClause> {
+    let mut lowered = Vec::new();
+    for ensures in target.ensures() {
+        for conjunct in split_top_level_conjuncts(ensures.text.trim()) {
+            if let Some(item) = lower_single_conjunct(conjunct) {
+                lowered.push(item);
+            }
+        }
+    }
+    lowered
 }
 
 /// Audit a compiler-extracted C++ AST (`CppExitSummary`) against its concrete L2
@@ -147,40 +567,105 @@ pub fn audit_cpp_functional(
         return Ok(None);
     }
 
-    // Fail-closed contradiction check 1: `return nullptr` vs `ensures result != nullptr`.
-    if ensures_claims_nonnull_result(target) && summary.functional.returns_null_literal {
-        return Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
-            target_id: target.bind.id.clone(),
-            qualified_name: target.qualified_name.clone(),
-        });
-    }
+    let shared_ir_clauses = lower_ensures_to_shared_ir(target);
+    let no_delegated_callees = summary.first_party_callees.is_empty()
+        && summary.std_callees.is_empty()
+        && summary.external_callees.is_empty();
 
-    // Fail-closed contradiction check 2: receiver mutation vs `ensures self == old(self)`.
-    if ensures_claims_unchanged_self(target) && summary.functional.mutates_receiver {
-        return Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
-            target_id: target.bind.id.clone(),
-            qualified_name: target.qualified_name.clone(),
-        });
-    }
-
-    // Fail-closed contradiction check 3: single-field getter mismatch.
-    if let Some(expected_field) = ensures_single_field_return(target) {
-        let returned_fields: Vec<&str> = summary
-            .functional
-            .return_kinds
-            .iter()
-            .filter_map(|k| k.strip_prefix("field:"))
-            .collect();
-        if summary.functional.return_kinds.len() == 1
-            && returned_fields.len() == 1
-            && returned_fields[0] != expected_field
-        {
-            return Err(CppFunctionalViolation::ReturnFieldMismatch {
-                target_id: target.bind.id.clone(),
-                qualified_name: target.qualified_name.clone(),
-                expected_field,
-                observed_field: returned_fields[0].to_string(),
-            });
+    // Fail-closed checks of every lowered Shared-IR clause directly against `CppFunctionalAst`.
+    for lowered in &shared_ir_clauses {
+        match &lowered.clause {
+            LoweredClauseKind::ResultNonNull | LoweredClauseKind::ResultIsSelfRef => {
+                if summary.functional.returns_null_literal {
+                    return Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::SelfUnchanged => {
+                if summary.functional.mutates_receiver {
+                    return Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::FieldPreserved { field } => {
+                if summary.functional.written_fields.contains(field) {
+                    return Err(CppFunctionalViolation::PreservedFieldMutated {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        field: field.clone(),
+                    });
+                }
+            }
+            LoweredClauseKind::ResultEqualsField { field } => {
+                let returned_fields: Vec<&str> = summary
+                    .functional
+                    .return_kinds
+                    .iter()
+                    .filter_map(|k| k.strip_prefix("field:"))
+                    .collect();
+                if !summary.functional.return_kinds.is_empty()
+                    && returned_fields.len() == summary.functional.return_kinds.len()
+                    && !returned_fields.contains(&field.as_str())
+                {
+                    return Err(CppFunctionalViolation::ReturnFieldMismatch {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        expected_field: field.clone(),
+                        observed_field: returned_fields[0].to_string(),
+                    });
+                }
+            }
+            LoweredClauseKind::ResultEqualsParam { param } => {
+                let returned_params: Vec<&str> = summary
+                    .functional
+                    .return_kinds
+                    .iter()
+                    .filter_map(|k| k.strip_prefix("param:"))
+                    .collect();
+                if summary.functional.return_kinds.len() == 1
+                    && returned_params.len() == 1
+                    && returned_params[0] != param
+                {
+                    return Err(CppFunctionalViolation::ReturnParamMismatch {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        expected_param: param.clone(),
+                        observed_param: returned_params[0].to_string(),
+                    });
+                }
+            }
+            LoweredClauseKind::FieldAssignedParam { field, .. }
+            | LoweredClauseKind::FieldAssignedLiteral { field, .. } => {
+                if !summary.is_defaulted && no_delegated_callees {
+                    let touches_expected = summary.functional.written_fields.contains(field)
+                        || summary.functional.ctor_initialized_fields.contains(field);
+                    if !touches_expected {
+                        let is_ctor = summary.kind == "CXXConstructorDecl";
+                        let contradicts_ctor = is_ctor
+                            && (!summary.functional.ctor_initialized_fields.is_empty()
+                                || !summary.functional.written_fields.is_empty()
+                                || summary.stmt_count == 0);
+                        let contradicts_method = !is_ctor
+                            && (!summary.functional.written_fields.is_empty()
+                                || !summary.functional.mutates_receiver);
+                        if contradicts_ctor || contradicts_method {
+                            let mut observed_fields = summary.functional.written_fields.clone();
+                            observed_fields
+                                .extend(summary.functional.ctor_initialized_fields.iter().cloned());
+                            return Err(CppFunctionalViolation::UnwrittenFieldEnsures {
+                                target_id: target.bind.id.clone(),
+                                qualified_name: target.qualified_name.clone(),
+                                expected_field: field.clone(),
+                                observed_fields,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -212,6 +697,9 @@ pub fn audit_cpp_functional(
 
     let mut premises = BTreeSet::new();
     premises.insert("source-ast-functional:executable-preservation-required-for-full".to_string());
+    if !shared_ir_clauses.is_empty() {
+        premises.insert("shared-ir:contracts-ir-ensures-lowered".to_string());
+    }
     if !closure_verified {
         premises.insert("modular-callee-contracts-assumed".to_string());
     }
@@ -228,14 +716,37 @@ pub fn audit_cpp_functional(
         premises.insert(format!("boundary:{bid}"));
     }
 
+    let lowered_field_count = shared_ir_clauses
+        .iter()
+        .filter_map(|c| match &c.clause {
+            LoweredClauseKind::ResultEqualsField { field }
+            | LoweredClauseKind::FieldAssignedParam { field, .. }
+            | LoweredClauseKind::FieldAssignedLiteral { field, .. }
+            | LoweredClauseKind::FieldPreserved { field } => Some(field.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+
     let field_count = summary
         .functional
         .written_fields
         .len()
         .max(summary.functional.read_fields.len())
         .max(summary.functional.ctor_initialized_fields.len())
+        .max(lowered_field_count)
         .min(MAX_TRACKED_CELLS);
-    let clause_count = target.ensures().len().max(target.models().len()).max(1);
+    let clause_count = target
+        .ensures()
+        .len()
+        .max(target.models().len())
+        .max(shared_ir_clauses.len())
+        .max(1);
+    let shared_ir_sha256 = if shared_ir_clauses.is_empty() {
+        None
+    } else {
+        canonical_json_sha256(&shared_ir_clauses).ok()
+    };
 
     Ok(Some(CppFunctionalObligation {
         target_id: target.bind.id.clone(),
@@ -245,6 +756,8 @@ pub fn audit_cpp_functional(
         tracked_clauses: clause_count.min(MAX_TRACKED_CELLS),
         ast_body_sha256: summary.ast_body_sha256.clone(),
         block_sha256: target.block_sha256.clone(),
+        shared_ir_clauses,
+        shared_ir_sha256,
         matched_boundaries: matched_boundaries.clone(),
         premises,
     }))
@@ -279,20 +792,25 @@ pub fn emit_functional_theorem(obligation: &CppFunctionalObligation, idx: usize)
 }
 
 /// Build a self-contained dual-kernel `AnTTProjectInput` for a batch of L3
-/// `CppFunctionalObligation`s, binding `evidence` via SHA-256 and staging
-/// packaged `verification/Structured` and `verification/Bounds`.
+/// `CppFunctionalObligation`s, binding `evidence` and all lowered `contracts-ir`
+/// obligation digests via SHA-256 and staging packaged `verification/Structured`
+/// and `verification/Bounds`.
 pub fn build_cpp_functional_project(
     project_name: &str,
     evidence: &Value,
     obligations: &[CppFunctionalObligation],
 ) -> Result<AnTTProjectInput, VerifyError> {
-    let digest = canonical_json_sha256(evidence)?;
+    let shared_ir_digests: Vec<Option<&str>> = obligations
+        .iter()
+        .map(|o| o.shared_ir_sha256.as_deref())
+        .collect();
+    let digest = canonical_json_sha256(&(evidence, &shared_ir_digests))?;
     let mut project = AnTTProjectInput::new(project_name);
     project.add_packaged_library("verification/Structured")?;
     project.add_packaged_library("verification/Bounds")?;
 
     let mut lib = format!(
-        "-- Bound C++ L3 functional contract evidence digest: {digest}\n\
+        "-- Bound C++ L3 functional contract + Shared-IR evidence digest: {digest}\n\
          pub mod Structured\n\
          pub mod Bounds\n\
          from std.Bool use Bool, true, false, ◌&&◌\n\
@@ -400,8 +918,8 @@ mod tests {
             }
         );
 
-        // 3. Receiver mutation contradicts `ensures self == old(self)`.
-        let t_const = sample_target("self == old(self)", "");
+        // 3. Receiver mutation contradicts `ensures self == old(self)` (even inside conjunction).
+        let t_const = sample_target("(result == true || result == false) && self == old(self)", "");
         let mut s_mut = base_summary();
         s_mut.functional.mutates_receiver = true;
         assert_eq!(
@@ -413,7 +931,7 @@ mod tests {
         );
 
         // 4. Single-field return mismatch contradicts `ensures result == self._a`.
-        let t_field = sample_target("result == self._a", "");
+        let t_field = sample_target("result == self._a && self == old(self)", "");
         let mut s_wrong = base_summary();
         s_wrong.functional.return_kinds.insert("field:_b".into());
         assert_eq!(
@@ -426,7 +944,7 @@ mod tests {
             }
         );
 
-        // 5. Consistent concrete spec succeeds and builds a valid dual-kernel AnTT project.
+        // 5. Consistent concrete scalar/getter spec lowers to validated SharedExprs and succeeds.
         let mut s_ok = base_summary();
         s_ok.functional.return_kinds.insert("field:_a".into());
         s_ok.functional.read_fields.insert("_a".into());
@@ -434,6 +952,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(obl.family, CppFunctionalFamily::ScalarAndValueEquation);
+        assert_eq!(obl.shared_ir_clauses.len(), 2);
+        assert!(obl.shared_ir_sha256.is_some());
+        assert_eq!(
+            obl.shared_ir_clauses[0].clause,
+            LoweredClauseKind::ResultEqualsField {
+                field: "_a".into()
+            }
+        );
+        assert_eq!(
+            obl.shared_ir_clauses[1].clause,
+            LoweredClauseKind::SelfUnchanged
+        );
         let proj = build_cpp_functional_project(
             "cpp_func_test",
             &serde_json::json!({"ok": true}),
@@ -444,22 +974,133 @@ mod tests {
     }
 
     #[test]
+    fn deepens_stateful_mutation_ctor_init_and_param_return_via_shared_ir() {
+        // 1. StatefulFieldMutation: setter `self._val == x` lowers to `SharedExpr::StructUpdate`.
+        let t_setter = sample_target("self._val == x && self._keep == old(self._keep)", "");
+        let mut s_setter = base_summary();
+        s_setter.functional.mutates_receiver = true;
+        s_setter.functional.written_fields.insert("_val".into());
+        let obl_set = audit_cpp_functional(&t_setter, &s_setter, true, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(obl_set.family, CppFunctionalFamily::StatefulFieldMutation);
+        assert_eq!(obl_set.shared_ir_clauses.len(), 2);
+        assert!(matches!(
+            obl_set.shared_ir_clauses[0].shared_expr,
+            SharedExpr::StructUpdate { .. }
+        ));
+        assert!(obl_set.shared_ir_sha256.is_some());
+
+        // Negative control: mutating preserved field `_keep` fails closed!
+        let mut s_clobber = s_setter.clone();
+        s_clobber.functional.written_fields.insert("_keep".into());
+        assert_eq!(
+            audit_cpp_functional(&t_setter, &s_clobber, true, &BTreeSet::new()).unwrap_err(),
+            CppFunctionalViolation::PreservedFieldMutated {
+                target_id: "clang:func_sample".into(),
+                qualified_name: "seastar::sample::fn".into(),
+                field: "_keep".into(),
+            }
+        );
+
+        // Negative control: setter writes `_other` instead of `_val` fails closed!
+        let mut s_wrong_write = base_summary();
+        s_wrong_write.functional.mutates_receiver = true;
+        s_wrong_write.functional.written_fields.insert("_other".into());
+        assert_eq!(
+            audit_cpp_functional(&t_setter, &s_wrong_write, true, &BTreeSet::new()).unwrap_err(),
+            CppFunctionalViolation::UnwrittenFieldEnsures {
+                target_id: "clang:func_sample".into(),
+                qualified_name: "seastar::sample::fn".into(),
+                expected_field: "_val".into(),
+                observed_fields: BTreeSet::from(["_other".into()]),
+            }
+        );
+
+        // 2. ConstructorAndStructInit: ctor initializes `_a` and `_done == true`.
+        let t_ctor = sample_target("self._a == a && self._done == true", "");
+        let mut s_ctor = base_summary();
+        s_ctor.kind = "CXXConstructorDecl".into();
+        s_ctor.functional.ctor_initialized_fields.insert("_a".into());
+        s_ctor
+            .functional
+            .ctor_initialized_fields
+            .insert("_done".into());
+        let obl_ctor = audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(obl_ctor.family, CppFunctionalFamily::ConstructorAndStructInit);
+        assert_eq!(obl_ctor.shared_ir_clauses.len(), 2);
+
+        // Negative control: ctor misses `_done` initialization -> fails closed!
+        let mut s_ctor_missing = base_summary();
+        s_ctor_missing.kind = "CXXConstructorDecl".into();
+        s_ctor_missing
+            .functional
+            .ctor_initialized_fields
+            .insert("_a".into());
+        assert_eq!(
+            audit_cpp_functional(&t_ctor, &s_ctor_missing, true, &BTreeSet::new()).unwrap_err(),
+            CppFunctionalViolation::UnwrittenFieldEnsures {
+                target_id: "clang:func_sample".into(),
+                qualified_name: "seastar::sample::fn".into(),
+                expected_field: "_done".into(),
+                observed_fields: BTreeSet::from(["_a".into()]),
+            }
+        );
+
+        // 3. Scalar parameter return mismatch fails closed!
+        let t_param = sample_target("result == x", "");
+        let mut s_param_bad = base_summary();
+        s_param_bad.functional.return_kinds.insert("param:y".into());
+        assert_eq!(
+            audit_cpp_functional(&t_param, &s_param_bad, true, &BTreeSet::new()).unwrap_err(),
+            CppFunctionalViolation::ReturnParamMismatch {
+                target_id: "clang:func_sample".into(),
+                qualified_name: "seastar::sample::fn".into(),
+                expected_param: "x".into(),
+                observed_param: "y".into(),
+            }
+        );
+    }
+
+    #[test]
     fn dual_kernel_verifies_cpp_functional_project() {
         if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
             return;
         }
         let runner = contracts_antt::AnTTRunner::discover().unwrap();
-        let t = sample_target("result == self._a", "");
-        let mut s = base_summary();
-        s.functional.return_kinds.insert("field:_a".into());
-        s.functional.read_fields.insert("_a".into());
-        let obl = audit_cpp_functional(&t, &s, true, &BTreeSet::new())
+        let t_get = sample_target("result == self._a && self == old(self)", "");
+        let mut s_get = base_summary();
+        s_get.functional.return_kinds.insert("field:_a".into());
+        s_get.functional.read_fields.insert("_a".into());
+        let obl_get = audit_cpp_functional(&t_get, &s_get, true, &BTreeSet::new())
             .unwrap()
             .unwrap();
+
+        let t_set = sample_target("self._val == x", "");
+        let mut s_set = base_summary();
+        s_set.functional.mutates_receiver = true;
+        s_set.functional.written_fields.insert("_val".into());
+        let obl_set = audit_cpp_functional(&t_set, &s_set, true, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+
+        let t_ctor = sample_target("self._init == true", "");
+        let mut s_ctor = base_summary();
+        s_ctor.kind = "CXXConstructorDecl".into();
+        s_ctor
+            .functional
+            .ctor_initialized_fields
+            .insert("_init".into());
+        let obl_ctor = audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+
         let proj = build_cpp_functional_project(
             "cpp_func_live",
             &serde_json::json!({"profile": "c++23-dev"}),
-            &[obl],
+            &[obl_get, obl_set, obl_ctor],
         )
         .unwrap();
         let receipt = runner.verify_project(&proj).unwrap();
@@ -467,6 +1108,6 @@ mod tests {
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
         assert!(!receipt.allow_axioms_used);
         assert!(!receipt.allow_holes_used);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 1);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 3);
     }
 }
