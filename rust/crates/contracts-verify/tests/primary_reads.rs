@@ -714,3 +714,23 @@ fn selected_override_and_nested_scalar_read_keep_their_owner() {
     nested["inner"][0]["inner"][0]["tagUsed"] = json!("union");
     assert!(!complete(&source, &nested));
 }
+
+#[test]
+fn fixed_scalar_read_retains_inventory_expressions() {
+    let mut block = parse(&target());
+    let constraints = json!([
+        {"kind":"expression","ast":{"kind":"RequiresExpr","children":[]}},
+        {"kind":"requires-expression","tokens":["requires","{","f","(","x",")",";","}"]}
+    ]);
+    block.bind.template_context[0]["constraints"] = constraints.clone();
+    let ast = serde_json::to_vec_pretty(&declaration()).unwrap();
+    let batch =
+        extract_with_primary_methods(Path::new("/repo"), ast.as_slice(), &[&block]).unwrap();
+    let read = &batch.primary[&block.bind.id];
+    assert_eq!(json!(read)["template_constraints"], constraints);
+    let member = &batch.members[&block.bind.id];
+    let eq = equation(member, "result == self.count").unwrap();
+    assert!(primary_read_contract(&block, member, &eq, read));
+    block.bind.template_context[0]["constraints"] = json!([]);
+    assert!(!primary_read_contract(&block, member, &eq, read));
+}
