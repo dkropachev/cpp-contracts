@@ -784,6 +784,9 @@ pub(crate) fn verify(
     }
 
     let inc_tree_sha = include_tree_sha256(root, &flags)?;
+    let verified_count = target_records.len();
+    let exit_targets_sha256 = canonical_json_sha256(&target_records)?;
+    drop(target_records);
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
@@ -796,8 +799,8 @@ pub(crate) fn verify(
         "class_counts": class_counts,
         "closure_summary": closure_summary,
         "progress_summary": progress_summary,
-        "verified_count": target_records.len(),
-        "exit_targets": target_records,
+        "verified_count": verified_count,
+        "exit_targets_sha256": exit_targets_sha256,
     });
     let report = json!({
         "status": "conditional",

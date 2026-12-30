@@ -136,49 +136,32 @@ pub fn audit_cpp_exit(
     };
 
     let mut premises = BTreeSet::new();
-    premises.insert(
-        "The Clang AST exit extraction represents the bound C++ definition in this profile; source-level exit/cleanup safety does not discharge executable preservation without independent M2 checks.".to_string(),
-    );
+    premises.insert("source-ast-exit-only:executable-preservation-unproved".to_string());
     if !summary.first_party_callees.is_empty() || !summary.std_callees.is_empty() {
-        premises.insert(
-            "Delegated first-party and C++ standard library callees are assumed UB-free and exception-consistent pending interprocedural call-graph closure (#500 B-2).".to_string(),
-        );
+        premises.insert("delegated-callees-unclosed".to_string());
     }
     if !summary.external_callees.is_empty() {
-        premises.insert(
-            "External/FFI callees outside first-party source lie under explicit #219 boundary assumptions and never promote to unconditional proved.".to_string(),
-        );
+        premises.insert("external-ffi-boundary:#219".to_string());
     }
     if summary.has_inline_asm {
-        premises.insert(
-            "Inline assembly statements lie under explicit #219 kernel/hardware boundary assumptions pinned by ast_body_sha256.".to_string(),
-        );
+        premises.insert("inline-asm-boundary:#219".to_string());
     }
     if summary.has_raw_cast || summary.has_new_delete {
-        premises.insert(
-            "Raw pointer casts and dynamic allocation operations preserve object lifetime and alignment invariants.".to_string(),
-        );
+        premises.insert("raw-pointer-and-alloc-invariants".to_string());
     }
     if !summary.is_noexcept || summary.has_throw_expr || !forbids_throw {
-        premises.insert(
-            "Runtime exception paths unwind cleanly via LIFO RAII destruction; exception-freedom remains unproved.".to_string(),
-        );
+        premises.insert("unwind-raii:exception-freedom remains unproved".to_string());
     }
     if summary.has_loops {
-        premises.insert(
-            "Loop termination and progress are NOT discharged by safety verification (progress.discharged_by_safety == false).".to_string(),
-        );
+        premises.insert("loops:progress.discharged_by_safety == false".to_string());
     }
     if summary.has_coroutine {
         premises.insert(
-            "Coroutine suspension/frame lowering is conditional on compiler/llvm-coroutine-lowering-and-halo (#219); coroutine progress is NOT discharged by safety (progress.discharged_by_safety == false).".to_string(),
+            "compiler/llvm-coroutine-lowering-and-halo (#219); progress.discharged_by_safety == false".to_string(),
         );
     }
     for bid in &matched_boundaries {
-        premises.insert(format!(
-            "Active #219 registry boundary `{bid}` (ast_body_sha256={}).",
-            summary.ast_body_sha256
-        ));
+        premises.insert(format!("boundary:{bid}"));
     }
 
     Ok(Some(CppExitObligation {

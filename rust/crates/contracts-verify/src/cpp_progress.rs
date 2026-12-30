@@ -74,12 +74,8 @@ pub fn classify_cpp_progress(
             .iter()
             .map(|p| format!("fairness-premise:{p}"))
             .collect();
-        premises.insert(
-            "progress.discharged_by_safety == false; coroutine resumption requires cooperative shard reactor fairness (runnable_eventually_polled, wake_eventually_delivered) and awaited futures/peers eventually completing or cancelling.".to_string(),
-        );
-        premises.insert(
-            "Coroutine suspension lowering is conditional on compiler/llvm-coroutine-lowering-and-halo (#219).".to_string(),
-        );
+        premises.insert("progress.discharged_by_safety == false; tier1-coroutine-fairness".to_string());
+        premises.insert("compiler/llvm-coroutine-lowering-and-halo (#219)".to_string());
         return Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
@@ -97,17 +93,11 @@ pub fn classify_cpp_progress(
     }
 
     let mut premises = BTreeSet::new();
-    premises.insert(
-        "progress.discharged_by_safety == false; Tier 0 termination established independently from Clang CFG acyclicity via Temporal.antt::descend.".to_string(),
-    );
+    premises.insert("progress.discharged_by_safety == false; tier0-acyclic-descend".to_string());
     if is_closure_closed {
-        premises.insert(
-            "All transitive local callees are SCC-acyclic under bounded call depth (closure-verified).".to_string(),
-        );
+        premises.insert("closure-verified:bounded-call-depth".to_string());
     } else {
-        premises.insert(
-            "Delegated callees and destructors terminate in finite steps (pending full interprocedural stdlib/external termination closure).".to_string(),
-        );
+        premises.insert("delegated-callees-terminate".to_string());
     }
 
     Some(CppProgressObligation {
