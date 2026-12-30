@@ -1377,13 +1377,25 @@ fn constructor_with_enums(
                             let f_ty = strip_top_const(raw_f_ty);
                             if assignable_type(f_ty) {
                                 if let Some(initial) = one(n).and_then(|value| {
-                                    parse_initial_with_enums(value, f_ty, &ids, enums).or_else(|| {
-                                        (value_type(f_ty) && !scalar(f_ty))
-                                            .then(|| {
-                                                parse_addr_of_ref_initial(value, f_ty, &ref_ids)
-                                            })
-                                            .flatten()
-                                    })
+                                    parse_initial_with_enums(value, f_ty, &ids, enums)
+                                        .or_else(|| {
+                                            // Older Clang versions (e.g. Clang 18) emit `CXXDefaultInitExpr`
+                                            // without an inline child expression; resolve from the enclosing
+                                            // record's literal in-class field initializers instead.
+                                            (value["kind"] == "CXXDefaultInitExpr"
+                                                && children(value).is_empty())
+                                                .then(|| record_defaults.get(&fname).cloned())
+                                                .flatten()
+                                        })
+                                        .or_else(|| {
+                                            (value_type(f_ty) && !scalar(f_ty))
+                                                .then(|| {
+                                                    parse_addr_of_ref_initial(
+                                                        value, f_ty, &ref_ids,
+                                                    )
+                                                })
+                                                .flatten()
+                                        })
                                 }) {
                                     fields.insert(fname, initial);
                                     continue;
