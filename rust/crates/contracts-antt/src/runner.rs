@@ -6,6 +6,7 @@ use contracts_schema::{
     reject_symlink_ancestors, sha256_bytes, sha256_file, to_pretty_canonical_json_string,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -526,8 +527,13 @@ fn terminate_process_group(child: &mut std::process::Child) {
 }
 
 fn decode_output(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+    match String::from_utf8_lossy(&bytes) {
+        Cow::Borrowed(text) if std::ptr::eq(text.as_bytes(), bytes.as_slice()) => {
+            // SAFETY: The entire unchanged allocation is the byte slice of a valid str.
+            unsafe { String::from_utf8_unchecked(bytes) }
+        }
+        decoded => decoded.into_owned(),
+    }
 }
 
 /// Execute an external command without a shell inside its own Unix session /
