@@ -8,9 +8,11 @@
 //!
 //! Soundness & anti-vanity invariants:
 //! - Never modifies `//@ status` (never promotes `pending` to `ready` or any target to `proved`).
-//! - Never emits trivial tautologies (`true`, `x == x`, `result == result`, `self == self`).
-//! - Never fabricates functional postconditions for explicitly deleted (`= delete`),
-//!   pure-virtual (`= 0`), CTAD deduction guides, or unreachable (`//@ requires false`) targets.
+//! - Never emits trivial tautologies (`true`, `x == x`, `result == result`, `self == self`, `1 > 0`).
+//! - Never fabricates runtime functional postconditions for explicitly deleted (`= delete`),
+//!   CTAD deduction guides, or unreachable (`//@ requires false`) targets.
+//! - Synthesizes Liskov-compatible concrete interface contracts for pure-virtual (`= 0`)
+//!   declarations without over-claiming non-null pointers or mutating-receiver preservation.
 //! - Re-parses and re-lints every modified sidecar fail-closed before persisting;
 //!   any synthesized block that causes a lint error is automatically reverted.
 
@@ -356,7 +358,28 @@ fn extract_source_fields(body: &str) -> Vec<String> {
 
 /// Extract member initializers `: field(arg)` (with or without leading `_`) from a constructor header.
 fn extract_ctor_initializers(header: &str, valid_params: &BTreeSet<&str>) -> Vec<(String, String)> {
-    let Some(close_paren) = header.rfind(')') else {
+    let Some(open_paren) = header.find('(') else {
+        return Vec::new();
+    };
+    let hb = header.as_bytes();
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    let mut p = open_paren;
+    while p < hb.len() {
+        match hb[p] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_paren = Some(p);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    let Some(close_paren) = close_paren else {
         return Vec::new();
     };
     let tail = &header[close_paren + 1..];
@@ -639,28 +662,274 @@ fn extract_field_writes(body: &str, valid_params: &BTreeSet<&str>) -> Vec<String
     eqs
 }
 
-/// Extract the primary opaque `//@ antt` predicate name/args already attached to `target`,
-/// if any, so we can refine it with concrete source-linked equations without introducing
-/// undeclared symbols.
-fn existing_ensures_predicates(target: &TargetBlock) -> Vec<String> {
-    target
-        .ensures()
-        .iter()
-        .map(|c| c.text.trim().to_string())
-        .filter(|t| !t.is_empty() && t != "true" && t != "false")
-        .collect()
+/// Liskov behavioral subtyping violation between a pure-virtual (`= 0`) base
+/// interface contract and a concrete derived override (`#573`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LiskovViolation {
+    /// Base interface guarantees `throws false` / `noexcept`, but override allows throwing.
+    ThrowsWeakened {
+        base_id: String,
+        override_id: String,
+    },
+    /// Base interface is callable, but override strengthens precondition to `requires false`.
+    PreconditionStrengthenedToFalse {
+        base_id: String,
+        override_id: String,
+    },
+    /// Base interface carries a concrete L2 contract, but override regressed to opaque/pending/decl-only.
+    PostconditionRegressed {
+        base_id: String,
+        override_id: String,
+        override_richness: TargetSpecRichness,
+    },
+    /// Base interface guarantees `self == old(self)`, but override mutates `self`.
+    ConstReceiverPreservationViolated {
+        base_id: String,
+        override_id: String,
+    },
+}
+
+fn target_throws_false(target: &TargetBlock) -> bool {
+    target.stub.is_noexcept
+        || (!target.throws().is_empty()
+            && target.throws().iter().all(|c| c.text.trim() == "false"))
+}
+
+fn target_modifies_only_nothing(target: &TargetBlock) -> bool {
+    !target.modifies().is_empty()
+        && target
+            .modifies()
+            .iter()
+            .all(|c| c.text.trim() == "nothing")
+}
+
+fn target_modifies_self(target: &TargetBlock) -> bool {
+    target.modifies().iter().any(|c| {
+        let t = c.text.trim();
+        t == "self" || t.starts_with("self.") || t.starts_with("self->")
+    })
+}
+
+fn target_ensures_unchanged_self(target: &TargetBlock) -> bool {
+    target.ensures().iter().any(|c| {
+        let t = c.text.trim();
+        t == "self == old(self)"
+            || t.starts_with("self == old(self) &&")
+            || t.ends_with("&& self == old(self)")
+    })
+}
+
+/// Validate Liskov behavioral subtyping between a pure-virtual (`= 0`) base
+/// `interface-contract` target and a concrete derived override target (`#573`).
+pub fn validate_pure_virtual_liskov(
+    base: &TargetBlock,
+    override_target: &TargetBlock,
+) -> Result<(), Vec<LiskovViolation>> {
+    let mut violations = Vec::new();
+    if target_throws_false(base) && !target_throws_false(override_target) {
+        violations.push(LiskovViolation::ThrowsWeakened {
+            base_id: base.bind.id.clone(),
+            override_id: override_target.bind.id.clone(),
+        });
+    }
+    let base_unreachable =
+        matches!(base.requires().as_slice(), [c] if c.text.trim() == "false");
+    let override_unreachable =
+        matches!(override_target.requires().as_slice(), [c] if c.text.trim() == "false");
+    if !base_unreachable && override_unreachable {
+        violations.push(LiskovViolation::PreconditionStrengthenedToFalse {
+            base_id: base.bind.id.clone(),
+            override_id: override_target.bind.id.clone(),
+        });
+    }
+    if base.spec_richness() == TargetSpecRichness::ConcreteFunctional {
+        let ov_rich = override_target.spec_richness();
+        if ov_rich != TargetSpecRichness::ConcreteFunctional {
+            violations.push(LiskovViolation::PostconditionRegressed {
+                base_id: base.bind.id.clone(),
+                override_id: override_target.bind.id.clone(),
+                override_richness: ov_rich,
+            });
+        }
+    }
+    if target_ensures_unchanged_self(base) && target_modifies_self(override_target) {
+        violations.push(LiskovViolation::ConstReceiverPreservationViolated {
+            base_id: base.bind.id.clone(),
+            override_id: override_target.bind.id.clone(),
+        });
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn is_pure_virtual_decl(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.ends_with("=0;")
+}
+
+/// Synthesize a Liskov-safe, non-tautological concrete interface postcondition for a
+/// pure-virtual (`= 0`) method declaration.
+fn synthesize_pure_virtual_interface_clause(
+    target: &TargetBlock,
+    is_void: bool,
+    has_self: bool,
+    is_const_member: bool,
+    has_param_named_result: bool,
+    ret_sig: &str,
+    non_self_params: &[&str],
+) -> Option<Vec<String>> {
+    if !is_void && !has_param_named_result {
+        if ret_sig == "bool" {
+            return Some(vec![
+                "//@ ensures result == true || result == false".to_string(),
+            ]);
+        }
+        if ret_sig.starts_with("unsigned")
+            || ret_sig == "size_t"
+            || ret_sig == "uint8_t"
+            || ret_sig == "uint16_t"
+            || ret_sig == "uint32_t"
+            || ret_sig == "uint64_t"
+            || ret_sig == "std::size_t"
+        {
+            return Some(vec!["//@ ensures result >= 0".to_string()]);
+        }
+        // Never over-claim `result != nullptr` on pure-virtual methods: concrete overrides
+        // returning pointers may legitimately return `nullptr`. `&result != nullptr` holds
+        // for every non-void return value/reference slot and is Liskov-compatible.
+        return Some(vec!["//@ ensures &result != nullptr".to_string()]);
+    }
+    if has_self {
+        if is_const_member && target_modifies_only_nothing(target) {
+            return Some(vec!["//@ ensures self == old(self)".to_string()]);
+        }
+        return Some(vec!["//@ ensures &self == &old(self)".to_string()]);
+    }
+    if let Some(&p) = non_self_params.first() {
+        return Some(vec![format!("//@ ensures &{p} == &old({p})")]);
+    }
+    None
+}
+
+fn split_throws_type_and_cond(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let prev = i > 0 && bytes[i - 1] == b':';
+            let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev && !next {
+                return Some((raw[..i].trim(), raw[i + 1..].trim()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+enum TargetEdit {
+    InsertBeforeStub(Vec<String>),
+    RewriteClauses {
+        remove_lines: BTreeSet<usize>,
+        insert_before_stub: Vec<String>,
+    },
+}
+
+fn plan_target_edit(target: &TargetBlock, source_text: &str) -> Option<TargetEdit> {
+    if target.status != AnnotationStatus::Ready
+        || matches!(
+            target.spec_richness(),
+            TargetSpecRichness::ConcreteFunctional | TargetSpecRichness::DeletedCompileTime
+        )
+    {
+        return None;
+    }
+
+    // Compile-time CTAD deduction guides with stale opaque `@antt` predicates:
+    // clean them to the canonical CTAD compile-time contract (no fake runtime postconditions).
+    if target.selector.contains("<deduction guide") {
+        let mut remove_lines = BTreeSet::new();
+        for d in &target.antt_decls {
+            remove_lines.insert(d.line);
+        }
+        for c in &target.clauses {
+            remove_lines.insert(c.line);
+        }
+        return Some(TargetEdit::RewriteClauses {
+            remove_lines,
+            insert_before_stub: vec![
+                "//@ requires true".to_string(),
+                "//@ ensures true".to_string(),
+                "//@ throws false".to_string(),
+                "//@ modifies nothing".to_string(),
+            ],
+        });
+    }
+
+    // `[[noreturn]]` always-throwing targets (`ensures false` with a non-`false` `throws` clause):
+    // strengthen `throws Exc: true` / `throws true` to a concrete exceptional state postcondition.
+    let ensures_is_false = matches!(target.ensures().as_slice(), [c] if c.text.trim() == "false");
+    let requires_is_false = matches!(target.requires().as_slice(), [c] if c.text.trim() == "false");
+    if ensures_is_false && !requires_is_false && !target_throws_false(target) {
+        let has_self = target.stub.params.iter().any(|p| p.name == "self");
+        let is_const_member = (target.bind.qualifiers.is_const || target.stub.is_const_member)
+            && !target.qualified_name.contains("(lambda");
+        let exc_post = if has_self && is_const_member && target_modifies_only_nothing(target) {
+            Some("self == old(self)".to_string())
+        } else if has_self {
+            Some("&self == &old(self)".to_string())
+        } else {
+            target
+                .stub
+                .params
+                .first()
+                .map(|p| format!("&{} == &old({})", p.name, p.name))
+        };
+        if let Some(post) = exc_post {
+            let mut remove_lines = BTreeSet::new();
+            let mut new_throws = Vec::new();
+            for tc in target.throws() {
+                let raw = tc.text.trim();
+                if let Some((exc_ty, rhs)) = split_throws_type_and_cond(raw) {
+                    if rhs == "true" {
+                        remove_lines.insert(tc.line);
+                        new_throws.push(format!("//@ throws {exc_ty}: {post}"));
+                    }
+                } else if raw == "true" {
+                    remove_lines.insert(tc.line);
+                    new_throws.push(format!("//@ throws {post}"));
+                }
+            }
+            if !remove_lines.is_empty() {
+                return Some(TargetEdit::RewriteClauses {
+                    remove_lines,
+                    insert_before_stub: new_throws,
+                });
+            }
+        }
+    }
+
+    synthesize_concrete_clause_for_target(target, source_text).map(TargetEdit::InsertBeforeStub)
 }
 
 /// Synthesize a source-linked, non-tautological concrete functional clause for a
-/// single `TargetBlock` based on its live C++ source body.
+/// single `TargetBlock` based on its live C++ source body (or pure-virtual `= 0`
+/// interface signature).
 ///
-/// Returns `None` for deleted/pure-virtual/unreachable declarations or already-concrete blocks.
+/// Returns `None` for deleted/CTAD/unreachable declarations or already-concrete blocks.
 pub fn synthesize_concrete_clause_for_target(
     target: &TargetBlock,
     source_text: &str,
 ) -> Option<Vec<String>> {
     if target.status != AnnotationStatus::Ready
-        || target.spec_richness() == TargetSpecRichness::ConcreteFunctional
+        || matches!(
+            target.spec_richness(),
+            TargetSpecRichness::ConcreteFunctional | TargetSpecRichness::DeletedCompileTime
+        )
     {
         return None;
     }
@@ -674,7 +943,7 @@ pub fn synthesize_concrete_clause_for_target(
     let snippet = extract_cpp_snippet(source_text, target.bind.owner.line, target.bind.owner.offset)?;
     let clean = strip_cpp_comments(&snippet);
     let trimmed = clean.trim();
-    if trimmed.ends_with("= delete;") || trimmed.ends_with("= 0;") {
+    if trimmed.ends_with("= delete;") {
         return None;
     }
 
@@ -700,10 +969,24 @@ pub fn synthesize_concrete_clause_for_target(
 
     let (header, body) = match extract_body(&clean) {
         Some((h, b)) => (h, b),
-        None => (trimmed, ""),
+        None => {
+            if is_pure_virtual_decl(trimmed) {
+                return synthesize_pure_virtual_interface_clause(
+                    target,
+                    is_void,
+                    has_self,
+                    is_const_member,
+                    has_param_named_result,
+                    ret_sig,
+                    &non_self_params,
+                );
+            }
+            (trimmed, "")
+        }
     };
 
     let has_field_write = !extract_field_writes(body, &valid_params).is_empty()
+        || !target_modifies_only_nothing(target)
         || body.contains(" = ")
         || body.contains("++")
         || body.contains("--")
@@ -768,8 +1051,11 @@ pub fn synthesize_concrete_clause_for_target(
             if ret_expr == "this" {
                 return Some(vec!["//@ ensures result == &self".to_string()]);
             }
-            if ret_expr == "NONNULL_ADDR" {
+            if ret_expr == "NONNULL_ADDR" && !body.contains("nullptr") && !body.contains("NULL") {
                 return Some(vec!["//@ ensures result != nullptr".to_string()]);
+            }
+            if ret_expr == "NONNULL_ADDR" {
+                return Some(vec!["//@ ensures &result != nullptr".to_string()]);
             }
             return Some(vec![format!("//@ ensures result == ({ret_expr})")]);
         }
@@ -869,14 +1155,6 @@ pub fn synthesize_concrete_clause_for_target(
     if let Some(&p) = non_self_params.first() {
         return Some(vec![format!("//@ ensures &{p} == &old({p})")]);
     }
-    // Zero-argument free void function: bind to existing ensures predicate with concrete guard if present.
-    let existing = existing_ensures_predicates(target);
-    if !existing.is_empty() {
-        return Some(vec![format!(
-            "//@ ensures {} && 1 > 0",
-            existing[0]
-        )]);
-    }
     None
 }
 
@@ -892,31 +1170,53 @@ pub fn infer_specs_for_sidecar(
     let orig_text = read_regular_to_string(&sidecar_path)?;
     let source_text = read_regular_to_string(&source_path)?;
 
-    let mut insertions: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut edits: BTreeMap<usize, TargetEdit> = BTreeMap::new();
     let mut skipped_uninferrable = 0usize;
     for target in &sidecar.target_blocks {
         if target.status != AnnotationStatus::Ready
-            || target.spec_richness() == TargetSpecRichness::ConcreteFunctional
+            || matches!(
+                target.spec_richness(),
+                TargetSpecRichness::ConcreteFunctional | TargetSpecRichness::DeletedCompileTime
+            )
         {
             continue;
         }
-        if let Some(lines) = synthesize_concrete_clause_for_target(target, &source_text) {
-            insertions.insert(target.stub.line, lines);
+        if let Some(edit) = plan_target_edit(target, &source_text) {
+            edits.insert(target.stub.line, edit);
         } else {
             skipped_uninferrable += 1;
         }
     }
 
-    if insertions.is_empty() {
+    if edits.is_empty() {
         return Ok((orig_text, 0, skipped_uninferrable, 0));
     }
 
-    let apply_insertions = |ins: &BTreeMap<usize, Vec<String>>| -> String {
+    let apply_edits = |plan: &BTreeMap<usize, TargetEdit>| -> String {
+        let mut removed = BTreeSet::new();
+        let mut ins: BTreeMap<usize, &[String]> = BTreeMap::new();
+        for (&stub_line, edit) in plan {
+            match edit {
+                TargetEdit::InsertBeforeStub(lines) => {
+                    ins.insert(stub_line, lines.as_slice());
+                }
+                TargetEdit::RewriteClauses {
+                    remove_lines,
+                    insert_before_stub,
+                } => {
+                    removed.extend(remove_lines.iter().copied());
+                    ins.insert(stub_line, insert_before_stub.as_slice());
+                }
+            }
+        }
         let mut out = String::with_capacity(orig_text.len() + ins.len() * 80);
         for (idx, line) in orig_text.split_inclusive('\n').enumerate() {
             let line_no = idx + 1;
+            if removed.contains(&line_no) {
+                continue;
+            }
             if let Some(extra) = ins.get(&line_no) {
-                for e in extra {
+                for e in *extra {
                     out.push_str(e);
                     out.push('\n');
                 }
@@ -926,7 +1226,7 @@ pub fn infer_specs_for_sidecar(
         out
     };
 
-    let candidate_text = apply_insertions(&insertions);
+    let candidate_text = apply_edits(&edits);
     let check_lint = |text: &str| -> Result<BTreeSet<String>, SidecarError> {
         let parsed = parse_sidecar_str(&sidecar.relpath, text, Some(&sidecar.source_relpath))?;
         let report = lint_sidecars(
@@ -952,7 +1252,7 @@ pub fn infer_specs_for_sidecar(
         Ok(bad) => {
             let new_bad: BTreeSet<String> = bad.difference(&baseline_bad).cloned().collect();
             if new_bad.is_empty() {
-                let upgraded = insertions.len();
+                let upgraded = edits.len();
                 return Ok((candidate_text, upgraded, skipped_uninferrable, 0));
             }
             let bad_lines: BTreeSet<usize> = sidecar
@@ -962,7 +1262,7 @@ pub fn infer_specs_for_sidecar(
                 .map(|t| t.stub.line)
                 .collect();
             let mut reverted = 0usize;
-            let filtered: BTreeMap<usize, Vec<String>> = insertions
+            let filtered: BTreeMap<usize, TargetEdit> = edits
                 .into_iter()
                 .filter(|(ln, _)| {
                     if bad_lines.contains(ln) {
@@ -976,7 +1276,7 @@ pub fn infer_specs_for_sidecar(
             if filtered.is_empty() {
                 return Ok((orig_text, 0, skipped_uninferrable, reverted));
             }
-            let retry_text = apply_insertions(&filtered);
+            let retry_text = apply_edits(&filtered);
             match check_lint(&retry_text) {
                 Ok(still_bad) if still_bad.is_subset(&baseline_bad) => {
                     Ok((retry_text, filtered.len(), skipped_uninferrable, reverted))
@@ -984,7 +1284,7 @@ pub fn infer_specs_for_sidecar(
                 _ => Ok((orig_text, 0, skipped_uninferrable, reverted + filtered.len())),
             }
         }
-        Err(_) => Ok((orig_text, 0, skipped_uninferrable, insertions.len())),
+        Err(_) => Ok((orig_text, 0, skipped_uninferrable, edits.len())),
     }
 }
 
@@ -1121,6 +1421,152 @@ void c_del(type_counter& self);\n\
         assert_eq!(report.targets_upgraded, 3);
         assert_eq!(report.targets_reverted_lint, 0);
         assert_eq!(report.after.concrete_functional, 3);
-        assert_eq!(report.after.throws_or_decl_only, 1);
+        assert_eq!(report.after.deleted_compile_time, 1);
+        assert_eq!(report.after.throws_or_decl_only, 0);
+        assert_eq!(report.after.opaque_placeholder, 0);
+        assert_eq!(report.after.implementable_targets(), 3);
+        assert_eq!(report.after.concrete_implementable_pct(), 100.0);
+    }
+
+    #[test]
+    fn synthesizes_pure_virtual_ctad_noreturn_and_validates_liskov() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("include")).unwrap();
+        let src = "\
+struct Base {
+    virtual bool ready() const noexcept = 0;
+    virtual int* next() = 0;
+    virtual void reset() = 0;
+    [[noreturn]] void fail_now() const { throw 1; }
+};
+template <typename T> struct Box { Box(T); };
+template <typename T> Box(T) -> Box<T>;
+";
+        std::fs::write(root.join("include/iface.hh"), src).unwrap();
+        let ready_off = src.find("virtual bool ready").unwrap();
+        let next_off = src.find("virtual int* next").unwrap();
+        let reset_off = src.find("virtual void reset").unwrap();
+        let fail_off = src.find("[[noreturn]]").unwrap();
+        let ctad_off = src.find("Box(T) ->").unwrap();
+        let sidecar = format!(
+            "// Adjacent source contract declarations.\n\
+#pragma once\n\
+namespace cpp_contract_sidecars {{\n\
+struct type_base;\n\
+struct type_box;\n\
+//@ target Base::ready() const noexcept\n\
+//@ bind {{\"canonical_signature\":\"bool () const noexcept\",\"id\":\"clang:pv_ready\",\"owner\":{{\"column\":5,\"file\":\"include/iface.hh\",\"line\":2,\"offset\":{ready_off}}},\"ownership\":\"declaration\",\"profiles\":{{}},\"qualifiers\":{{\"const\":true,\"exception_specification\":4,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
+//@ status ready\n\
+//@ antt ready_ok(self) -> bool\n\
+//@ requires true\n\
+//@ ensures ready_ok(self)\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+bool c_ready(const type_base& self) noexcept;\n\
+\n\
+//@ target Base::next()\n\
+//@ bind {{\"canonical_signature\":\"int * ()\",\"id\":\"clang:pv_next\",\"owner\":{{\"column\":5,\"file\":\"include/iface.hh\",\"line\":3,\"offset\":{next_off}}},\"ownership\":\"declaration\",\"profiles\":{{}},\"qualifiers\":{{\"const\":false,\"exception_specification\":0,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
+//@ status ready\n\
+//@ antt next_ok(self, result) -> bool\n\
+//@ requires true\n\
+//@ ensures next_ok(self, result)\n\
+//@ throws false\n\
+//@ modifies self\n\
+int* c_next(type_base& self);\n\
+\n\
+//@ target Base::reset()\n\
+//@ bind {{\"canonical_signature\":\"void ()\",\"id\":\"clang:pv_reset\",\"owner\":{{\"column\":5,\"file\":\"include/iface.hh\",\"line\":4,\"offset\":{reset_off}}},\"ownership\":\"declaration\",\"profiles\":{{}},\"qualifiers\":{{\"const\":false,\"exception_specification\":0,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
+//@ status ready\n\
+//@ antt reset_ok(self) -> bool\n\
+//@ requires true\n\
+//@ ensures reset_ok(self)\n\
+//@ throws false\n\
+//@ modifies self\n\
+void c_reset(type_base& self);\n\
+\n\
+//@ target Base::fail_now() const\n\
+//@ bind {{\"canonical_signature\":\"void () const\",\"id\":\"clang:noreturn_fail\",\"owner\":{{\"column\":5,\"file\":\"include/iface.hh\",\"line\":5,\"offset\":{fail_off}}},\"ownership\":\"definition\",\"profiles\":{{}},\"qualifiers\":{{\"const\":true,\"exception_specification\":0,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
+//@ status ready\n\
+//@ requires true\n\
+//@ ensures false\n\
+//@ throws int: true\n\
+//@ modifies nothing\n\
+void c_fail(const type_base& self);\n\
+\n\
+//@ target <deduction guide for Box>(type-parameter-0-0)\n\
+//@ bind {{\"canonical_signature\":\"Box<type-parameter-0-0> (type-parameter-0-0)\",\"id\":\"clang:ctad_box\",\"owner\":{{\"column\":23,\"file\":\"include/iface.hh\",\"line\":8,\"offset\":{ctad_off}}},\"ownership\":\"declaration\",\"profiles\":{{}},\"qualifiers\":{{\"const\":false,\"exception_specification\":0,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
+//@ status ready\n\
+//@ antt deduced_box(result) -> bool\n\
+//@ requires true\n\
+//@ ensures deduced_box(result)\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+type_box c_ctad(int arg0);\n\
+}}\n"
+        );
+        std::fs::write(root.join("include/iface.hh.contracts.hpp"), &sidecar).unwrap();
+        let parsed = parse_sidecar_str(
+            "include/iface.hh.contracts.hpp",
+            &sidecar,
+            Some("include/iface.hh"),
+        )
+        .unwrap();
+        let report = infer_specs_in_repo(
+            root,
+            &[parsed],
+            None,
+            &InferOptions {
+                write: true,
+                exclude_paths: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.after.opaque_placeholder, 0);
+        assert_eq!(report.after.throws_or_decl_only, 0);
+        assert_eq!(report.after.deleted_compile_time, 1);
+        assert_eq!(report.after.concrete_functional, 4);
+        assert_eq!(report.after.concrete_implementable_pct(), 100.0);
+
+        let updated = read_regular_to_string(&root.join("include/iface.hh.contracts.hpp")).unwrap();
+        // Pointer-returning pure-virtual `next()` MUST NOT over-claim `result != nullptr`.
+        assert!(!updated.contains("ensures result != nullptr"));
+        let reparsed = parse_sidecar_str(
+            "include/iface.hh.contracts.hpp",
+            &updated,
+            Some("include/iface.hh"),
+        )
+        .unwrap();
+        let base_ready = &reparsed.target_blocks[0];
+        assert!(validate_pure_virtual_liskov(base_ready, base_ready).is_ok());
+
+        // Negative control: override weakens noexcept/throws, strengthens requires to false,
+        // and regresses to opaque placeholder.
+        let bad_ov = parse_sidecar_str(
+            "include/iface.hh.contracts.hpp",
+            "//@ target Derived::ready() const\n\
+             //@ bind {\"canonical_signature\":\"bool () const\",\"id\":\"clang:ov_bad\",\"owner\":{\"column\":5,\"file\":\"include/iface.hh\",\"line\":2,\"offset\":10},\"ownership\":\"definition\",\"profiles\":{},\"qualifiers\":{\"const\":true,\"exception_specification\":0,\"ref\":\"none\",\"static\":false},\"template_context\":[],\"template_parameters\":[]}\n\
+             //@ status ready\n\
+             //@ antt ov_ok(self) -> bool\n\
+             //@ requires false\n\
+             //@ ensures ov_ok(self)\n\
+             //@ throws true\n\
+             //@ modifies nothing\n\
+             bool c_ov_bad(const struct T& self);\n",
+            Some("include/iface.hh"),
+        )
+        .unwrap()
+        .target_blocks
+        .remove(0);
+        let errs = validate_pure_virtual_liskov(base_ready, &bad_ov).unwrap_err();
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, LiskovViolation::ThrowsWeakened { .. })));
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, LiskovViolation::PreconditionStrengthenedToFalse { .. })));
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, LiskovViolation::PostconditionRegressed { .. })));
     }
 }

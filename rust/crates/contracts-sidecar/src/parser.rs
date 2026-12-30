@@ -408,6 +408,24 @@ impl TargetBlock {
             .collect()
     }
 
+    /// Whether this target block is an explicit compile-time non-callable declaration
+    /// (`= delete`: `requires false`, `ensures false`, `throws false`, or a compile-time
+    /// CTAD `<deduction guide` without opaque `@antt` placeholders).
+    pub fn is_deleted_compile_time(&self) -> bool {
+        if self.status != AnnotationStatus::Ready
+            || !self.models().is_empty()
+            || !self.antt_decls.is_empty()
+        {
+            return false;
+        }
+        let is_deleted_contract =
+            matches!(self.requires().as_slice(), [c] if c.text.trim() == "false")
+                && matches!(self.ensures().as_slice(), [c] if c.text.trim() == "false")
+                && matches!(self.throws().as_slice(), [c] if c.text.trim() == "false");
+        let is_ctad = self.selector.contains("<deduction guide");
+        is_deleted_contract || is_ctad
+    }
+
     /// Classify the L2 specification richness of this target block (anti-vanity metric).
     pub fn spec_richness(&self) -> TargetSpecRichness {
         if self.status != AnnotationStatus::Ready {
@@ -433,19 +451,22 @@ impl TargetBlock {
                 )
             })
             .collect();
-        if functional.is_empty() {
-            return if antt_names.is_empty() {
-                TargetSpecRichness::ThrowsOrDeclOnly
-            } else {
-                TargetSpecRichness::OpaquePlaceholder
-            };
-        }
-        let has_concrete = functional
+        let has_concrete_functional = functional
             .iter()
             .any(|c| clause_is_concrete_functional(&c.text, &antt_names));
-        if has_concrete {
-            TargetSpecRichness::ConcreteFunctional
-        } else if !antt_names.is_empty() {
+        let has_concrete_throws = self.throws().iter().any(|c| {
+            let body = split_throws_type_and_cond(&c.text)
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(&c.text);
+            clause_is_concrete_functional(body, &antt_names)
+        });
+        if has_concrete_functional || has_concrete_throws {
+            return TargetSpecRichness::ConcreteFunctional;
+        }
+        if self.is_deleted_compile_time() {
+            return TargetSpecRichness::DeletedCompileTime;
+        }
+        if !antt_names.is_empty() {
             TargetSpecRichness::OpaquePlaceholder
         } else {
             TargetSpecRichness::ThrowsOrDeclOnly
@@ -462,6 +483,9 @@ pub enum TargetSpecRichness {
     ConcreteFunctional,
     /// Relies solely on opaque `//@ antt` predicate placeholders without concrete functional equations.
     OpaquePlaceholder,
+    /// Compile-time-only non-callable declaration (`= delete` / `requires false && ensures false`,
+    /// or CTAD deduction guide) excluded from the implementable L2 denominator.
+    DeletedCompileTime,
     /// Carries only exception/modifies/declaration metadata (or trivial `true`/`false` clauses).
     ThrowsOrDeclOnly,
     /// Target is still `pending` annotation.
@@ -475,6 +499,8 @@ pub struct SpecRichnessSummary {
     pub total_targets: usize,
     pub concrete_functional: usize,
     pub opaque_placeholder: usize,
+    #[serde(default)]
+    pub deleted_compile_time: usize,
     pub throws_or_decl_only: usize,
     pub pending: usize,
 }
@@ -487,6 +513,23 @@ impl SpecRichnessSummary {
             self.concrete_functional as f64 / self.total_targets as f64
         }
     }
+
+    pub fn implementable_targets(&self) -> usize {
+        self.total_targets.saturating_sub(self.deleted_compile_time)
+    }
+
+    pub fn concrete_implementable_ratio(&self) -> f64 {
+        let denom = self.implementable_targets();
+        if denom == 0 {
+            0.0
+        } else {
+            self.concrete_functional as f64 / denom as f64
+        }
+    }
+
+    pub fn concrete_implementable_pct(&self) -> f64 {
+        (self.concrete_implementable_ratio() * 1000.0).round() / 10.0
+    }
 }
 
 /// Aggregate L2 specification richness across all parsed sidecar files.
@@ -498,12 +541,29 @@ pub fn summarize_spec_richness(sidecars: &[SidecarFile]) -> SpecRichnessSummary 
             match target.spec_richness() {
                 TargetSpecRichness::ConcreteFunctional => out.concrete_functional += 1,
                 TargetSpecRichness::OpaquePlaceholder => out.opaque_placeholder += 1,
+                TargetSpecRichness::DeletedCompileTime => out.deleted_compile_time += 1,
                 TargetSpecRichness::ThrowsOrDeclOnly => out.throws_or_decl_only += 1,
                 TargetSpecRichness::Pending => out.pending += 1,
             }
         }
     }
     out
+}
+
+fn split_throws_type_and_cond(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let prev = i > 0 && bytes[i - 1] == b':';
+            let next = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev && !next {
+                return Some((raw[..i].trim(), raw[i + 1..].trim()));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn is_opaque_antt_call(expr: &str, antt_names: &std::collections::BTreeSet<&str>) -> bool {

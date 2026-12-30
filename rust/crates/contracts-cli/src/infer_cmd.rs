@@ -101,13 +101,21 @@ pub fn run<W1: Write, W2: Write>(
             );
             let _ = writeln!(
                 out,
-                "  L2 concrete spec ratio: {:.1}% ({}/{}) -> {:.1}% ({}/{})",
-                report.before.concrete_ratio() * 100.0,
+                "  L2 concrete spec ratio: {:.1}% impl ({}/{}, raw {:.1}% of {}, opaque={}, deleted/ct={}) -> {:.1}% impl ({}/{}, raw {:.1}% of {}, opaque={}, deleted/ct={})",
+                report.before.concrete_implementable_pct(),
                 report.before.concrete_functional,
+                report.before.implementable_targets(),
+                report.before.concrete_ratio() * 100.0,
                 report.before.total_targets,
-                report.after.concrete_ratio() * 100.0,
+                report.before.opaque_placeholder,
+                report.before.deleted_compile_time,
+                report.after.concrete_implementable_pct(),
                 report.after.concrete_functional,
+                report.after.implementable_targets(),
+                report.after.concrete_ratio() * 100.0,
                 report.after.total_targets,
+                report.after.opaque_placeholder,
+                report.after.deleted_compile_time,
             );
         }
     }

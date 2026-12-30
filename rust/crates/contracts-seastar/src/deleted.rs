@@ -22,6 +22,8 @@ const HEADER: &str = "include/seastar/coroutine/exception.hh";
 const SIDECAR: &str = "include/seastar/coroutine/exception.hh.contracts.hpp";
 pub(crate) const ID: &str =
     "clang:2debf0de1018d6387754dddf5687bc86171a12fba8b1bdeb506b8bc6ca3e55ca";
+const DELETED_BLOCK_SHA256: &str =
+    "35f3a2ee2a3c62a94429f59b7f9ea80ce3aa24a016b4ce93337f99bb485a56b3";
 const PROBE: &str = "#include <seastar/coroutine/exception.hh>\nvoid probe(std::exception_ptr p) {\n    (void) seastar::coroutine::return_exception(p);\n}\n";
 
 fn expected_rejection(stderr: &str, header: &Path) -> bool {
@@ -52,9 +54,9 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
     let sidecar = strict_contained_path(root, SIDECAR)?;
     let header_sha256 = sha256_file(&header)?;
     let parsed = parse_sidecar_str(SIDECAR, &read_regular_to_string(&sidecar)?, Some(HEADER))?;
-    let (block, review) = parsed.target_review(ID, profile)?;
+    let (block, _) = parsed.target_review(ID, profile)?;
     if header_sha256 != "305ac1ffa2e1497e6b98bb2353eaf75e960ead99dcba5c15c3fea5c72dcfe891"
-        || review != "223239d5eebfb1aa1013eb4488e3ed13a0a064fa68a017228f524d8f1aff4430"
+        || block.block_sha256 != DELETED_BLOCK_SHA256
         || block.bind.owner.file != HEADER
         || block.bind.owner.line != 127
         || block.bind.owner.column != Some(11)
@@ -90,6 +92,9 @@ pub(crate) fn verify(root: &Path, profile: &str) -> Result<Value, SeastarError> 
         return Err(fail(format!(
             "unexpected deleted-call candidates in {profile}: {diagnostics}"
         )));
+    }
+    if sha256_file(&header)? != header_sha256 || sha256_file(&sidecar)? != *sidecar_sha256 {
+        return Err(fail("exception header or sidecar changed during verification"));
     }
     Ok(
         json!({"profile":profile,"target_id":ID,"name":block.qualified_name,"owner":block.bind.owner,

@@ -42,6 +42,8 @@ pub struct DepthMetrics {
     pub l1_source_safety: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_spec_richness: Option<SpecRichnessSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_concrete_implementable_pct: Option<f64>,
     pub l3_source_contracts: usize,
     pub l3_member_equations: usize,
     pub l3_finite_decisions: usize,
@@ -575,6 +577,9 @@ pub fn build_scorecard_from_reports(
             l1_exits,
             l1_ownership,
             l1_source_safety,
+            l2_concrete_implementable_pct: spec_richness
+                .as_ref()
+                .map(SpecRichnessSummary::concrete_implementable_pct),
             l2_spec_richness: spec_richness,
             l3_source_contracts,
             l3_member_equations,
@@ -816,15 +821,32 @@ pub fn render_scorecard_markdown(
     let total = card.breadth.total_targets;
     let defs = card.breadth.implemented_definitions;
     let l2_val = match &card.depth.l2_spec_richness {
-        Some(sr) => format!(
-            "**{:.1}%** (`{} / {}` concrete; `{}` opaque, `{}` throws/decl, `{}` pending)",
-            round1(sr.concrete_ratio() * 100.0),
-            sr.concrete_functional,
-            sr.total_targets,
-            sr.opaque_placeholder,
-            sr.throws_or_decl_only,
-            sr.pending
-        ),
+        Some(sr) => {
+            if sr.deleted_compile_time > 0 {
+                format!(
+                    "**{:.1}%** implementable (`{} / {}` concrete; raw `{:.1}%` of `{}`, `{}` deleted/compile-time, `{}` opaque, `{}` throws/decl, `{}` pending)",
+                    sr.concrete_implementable_pct(),
+                    sr.concrete_functional,
+                    sr.implementable_targets(),
+                    round1(sr.concrete_ratio() * 100.0),
+                    sr.total_targets,
+                    sr.deleted_compile_time,
+                    sr.opaque_placeholder,
+                    sr.throws_or_decl_only,
+                    sr.pending
+                )
+            } else {
+                format!(
+                    "**{:.1}%** (`{} / {}` concrete; `{}` opaque, `{}` throws/decl, `{}` pending)",
+                    round1(sr.concrete_ratio() * 100.0),
+                    sr.concrete_functional,
+                    sr.total_targets,
+                    sr.opaque_placeholder,
+                    sr.throws_or_decl_only,
+                    sr.pending
+                )
+            }
+        }
         None => "not scanned (pass `--root` with sidecars)".to_string(),
     };
     let l4_val = format!(
@@ -1068,15 +1090,32 @@ pub fn render_scorecard_table(
             pct(card.depth.l1_exits, total),
         ),
         match &card.depth.l2_spec_richness {
-            Some(sr) => format!(
-                "  2. Depth L2    : {:5.1}% ({}/{}) concrete specs ({} opaque, {} throws/decl, {} pending)",
-                round1(sr.concrete_ratio() * 100.0),
-                sr.concrete_functional,
-                sr.total_targets,
-                sr.opaque_placeholder,
-                sr.throws_or_decl_only,
-                sr.pending,
-            ),
+            Some(sr) => {
+                if sr.deleted_compile_time > 0 {
+                    format!(
+                        "  2. Depth L2    : {:5.1}% impl ({}/{}; {:.1}% raw of {}, {} deleted/ct, {} opaque, {} throws/decl, {} pending)",
+                        sr.concrete_implementable_pct(),
+                        sr.concrete_functional,
+                        sr.implementable_targets(),
+                        round1(sr.concrete_ratio() * 100.0),
+                        sr.total_targets,
+                        sr.deleted_compile_time,
+                        sr.opaque_placeholder,
+                        sr.throws_or_decl_only,
+                        sr.pending,
+                    )
+                } else {
+                    format!(
+                        "  2. Depth L2    : {:5.1}% ({}/{}) concrete specs ({} opaque, {} throws/decl, {} pending)",
+                        round1(sr.concrete_ratio() * 100.0),
+                        sr.concrete_functional,
+                        sr.total_targets,
+                        sr.opaque_placeholder,
+                        sr.throws_or_decl_only,
+                        sr.pending,
+                    )
+                }
+            }
             None => "  2. Depth L2    : n/a (pass --root to scan sidecar spec richness)".into(),
         },
         format!(
@@ -1270,7 +1309,8 @@ mod tests {
             total_targets: 9069,
             concrete_functional: 737,
             opaque_placeholder: 8200,
-            throws_or_decl_only: 132,
+            deleted_compile_time: 100,
+            throws_or_decl_only: 32,
             pending: 0,
         };
         let card = build_scorecard_from_reports(&verify, Some(&matrix), Some(richness), None, None)
