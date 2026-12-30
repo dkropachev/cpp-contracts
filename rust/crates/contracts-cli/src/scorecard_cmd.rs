@@ -7,12 +7,13 @@ use contracts_gate::{
 };
 use contracts_schema::{
     atomic_write_text, discover_config, load_config, read_regular_to_string, ContractsConfig,
-    ExitCode, SchemaError,
+    ExitCode, ProjectLanguage, SchemaError,
 };
 use contracts_sidecar::{
     scanner::scan_files, summarize_spec_richness, ScanOptions, SpecRichnessSummary,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -36,6 +37,87 @@ fn try_load_optional_config(cli: &Cli, root: &Path) -> Result<Option<ContractsCo
     }
 }
 
+fn scan_rust_contract_attributes_in_file(text: &str, out: &mut SpecRichnessSummary) {
+    let bytes = text.as_bytes();
+    let needle = b"#[cpp_contracts_macros::contract(";
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let body: String = text[start..j - 1]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                out.total_targets += 1;
+                if body == "ensures(true)" {
+                    out.opaque_placeholder += 1;
+                } else if body == "exits(unwind)" {
+                    out.throws_or_decl_only += 1;
+                } else {
+                    out.concrete_functional += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn walk_rust_sources_for_richness(
+    root: &Path,
+    dir: &Path,
+    exclude_prefixes: &[String],
+    out: &mut SpecRichnessSummary,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to stat `{}`: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        if dir.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let text = read_regular_to_string(dir)
+                .map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?;
+            scan_rust_contract_attributes_in_file(&text, out);
+        }
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read dir `{}`: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if let Ok(rel) = entry.strip_prefix(root) {
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if exclude_prefixes
+                .iter()
+                .any(|p| rel_posix == *p || rel_posix.starts_with(&format!("{p}/")))
+            {
+                continue;
+            }
+        }
+        walk_rust_sources_for_richness(root, &entry, exclude_prefixes, out)?;
+    }
+    Ok(())
+}
+
 fn scan_repo_spec_richness(
     root: &Path,
     cfg: Option<&ContractsConfig>,
@@ -43,6 +125,36 @@ fn scan_repo_spec_richness(
     let Some(c) = cfg else {
         return Ok(None);
     };
+    if c.project.language == ProjectLanguage::Rust {
+        let mut summary = SpecRichnessSummary {
+            total_targets: 0,
+            concrete_functional: 0,
+            opaque_placeholder: 0,
+            deleted_compile_time: 0,
+            throws_or_decl_only: 0,
+            pending: 0,
+        };
+        let roots = if c.project.source_roots.is_empty() {
+            vec![".".to_string()]
+        } else {
+            c.project.source_roots.clone()
+        };
+        for sr in &roots {
+            let target = root.join(sr);
+            if target.exists() {
+                walk_rust_sources_for_richness(
+                    root,
+                    &target,
+                    &c.project.exclude_prefixes,
+                    &mut summary,
+                )?;
+            }
+        }
+        if summary.total_targets == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(summary));
+    }
     let sidecars = scan_files(
         root,
         &ScanOptions {
@@ -83,8 +195,31 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let matrix_val: Option<Value> = match &args.matrix {
-        Some(path) => {
+    let matrix_val: Option<Value> = if args.matrix.is_empty() {
+        None
+    } else if args.matrix.len() == 1 {
+        let path = &args.matrix[0];
+        let raw = match read_regular_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts scorecard: failed to read matrix report `{}`: {e}",
+                    path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: invalid matrix JSON: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        let mut receipts = Vec::with_capacity(args.matrix.len());
+        for path in &args.matrix {
             let raw = match read_regular_to_string(path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -96,15 +231,23 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            match serde_json::from_str(&raw) {
-                Ok(v) => Some(v),
+            let v: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(err, "contracts scorecard: invalid matrix JSON: {e}");
+                    let _ = writeln!(
+                        err,
+                        "contracts scorecard: invalid matrix JSON in `{}`: {e}",
+                        path.display()
+                    );
                     return ExitCode::ToolOrIntegrityError;
                 }
-            }
+            };
+            receipts.push(v);
         }
-        None => None,
+        Some(json!({
+            "kind": "rust-m2-matrix-bundle",
+            "receipts": receipts,
+        }))
     };
 
     let mut project_name = args.project.clone();
@@ -241,4 +384,42 @@ pub fn run<W1: Write, W2: Write>(
     }
 
     ExitCode::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_attribute_scanner_classifies_functional_exit_only_and_unwind() {
+        let src = r#"
+#[cpp_contracts_macros::contract(ensures(result >= 0))]
+fn f1() -> i32 { 1 }
+
+#[cpp_contracts_macros::contract(ensures(true))]
+fn f2() {}
+
+#[cpp_contracts_macros::contract(exits(unwind))]
+fn f3() { panic!(); }
+
+#[cpp_contracts_macros::contract(
+    requires(n > 0),
+    decreases(n)
+)]
+fn f4(n: usize) -> usize { n }
+"#;
+        let mut summary = SpecRichnessSummary {
+            total_targets: 0,
+            concrete_functional: 0,
+            opaque_placeholder: 0,
+            deleted_compile_time: 0,
+            throws_or_decl_only: 0,
+            pending: 0,
+        };
+        scan_rust_contract_attributes_in_file(src, &mut summary);
+        assert_eq!(summary.total_targets, 4);
+        assert_eq!(summary.concrete_functional, 2);
+        assert_eq!(summary.opaque_placeholder, 1);
+        assert_eq!(summary.throws_or_decl_only, 1);
+    }
 }

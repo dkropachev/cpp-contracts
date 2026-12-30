@@ -968,9 +968,9 @@ pub struct ScorecardArgs {
     #[arg(long)]
     pub verify: PathBuf,
 
-    /// Optional path to executable matrix JSON report (`matrix-summary.json`)
+    /// Optional path(s) to executable matrix JSON report (`matrix-summary.json` or Rust M2 `exec rust` receipt(s); may be repeated)
     #[arg(long)]
-    pub matrix: Option<PathBuf>,
+    pub matrix: Vec<PathBuf>,
 
     /// Optional path to a prior baseline scorecard JSON for delta comparison
     #[arg(long)]

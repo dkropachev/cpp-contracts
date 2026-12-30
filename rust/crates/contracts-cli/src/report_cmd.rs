@@ -7,10 +7,13 @@
 //! exiting `1` when `--require-completed` or `--require-success` is violated).
 
 use contracts_schema::canonical::into_pretty_canonical_json_string;
-use contracts_schema::reports::{validate_report_value, CombinedReport, ReportBatch, ReportKind};
+use contracts_schema::reports::{
+    validate_report_value, CombinedReport, ReportBatch, ReportEnvelope, ReportKind,
+    ReportProvenance,
+};
 use contracts_schema::{
-    read_regular_to_string, to_pretty_canonical_json_string, validate_run_seal, ExitCode,
-    RunState, ValidatedRun,
+    read_regular_to_string, to_pretty_canonical_json_string, validate_run_seal, BoundaryVerdict,
+    ExitCode, ProgressRecord, ProofStatus, RunState, ValidatedRun,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -40,6 +43,254 @@ fn is_envelope_candidate(val: &Value) -> bool {
         && obj.contains_key("provenance")
         && obj.contains_key("outcome")
         && obj.contains_key("progress")
+}
+
+fn has_illegal_soundness_flags(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            for k in ["discharged_by_safety", "progress_discharged_by_safety"] {
+                if map.get(k).and_then(Value::as_bool) == Some(true) {
+                    return Err(format!("report violated `{k} == false`"));
+                }
+            }
+            for k in ["allow_axioms_used", "allow_holes_used"] {
+                if map.get(k).and_then(Value::as_bool) == Some(true) {
+                    return Err(format!("report violated `{k} == false`"));
+                }
+            }
+            for child in map.values() {
+                has_illegal_soundness_flags(child)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                has_illegal_soundness_flags(child)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_boundary_verdict(s: &str) -> BoundaryVerdict {
+    match s {
+        "proved" => BoundaryVerdict::Proved,
+        "conditional" => BoundaryVerdict::Conditional,
+        "violated" => BoundaryVerdict::Violated,
+        "unsupported" => BoundaryVerdict::Unsupported,
+        "tool-error" => BoundaryVerdict::ToolError,
+        _ => BoundaryVerdict::Unproved,
+    }
+}
+
+/// Normalize standalone native Rust `contracts-verification-report` and
+/// `rust-m2-executable-assurance-receipt` JSON artifacts into validated
+/// `schema_version = 1` `ReportEnvelope` values for `contracts report --combine`.
+/// All other inputs pass through untouched to fail-closed `ReportBatch` validation.
+fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
+    let kind = val.get("kind").and_then(Value::as_str);
+    match kind {
+        Some("contracts-verification-report") => {
+            if val.get("schema_version").and_then(Value::as_u64) != Some(1) {
+                return Err("contracts-verification-report requires schema_version=1".into());
+            }
+            has_illegal_soundness_flags(&val)?;
+            let target_count = val
+                .get("target_count")
+                .and_then(Value::as_u64)
+                .ok_or("contracts-verification-report missing `target_count`")?;
+            let proved = val.get("proved_count").and_then(Value::as_u64).unwrap_or(0);
+            let conditional = val
+                .get("conditional_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let unsupported = val
+                .get("unsupported_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let unproved = val
+                .get("unproved_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let violated = val
+                .get("violated_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tool_error = val
+                .get("tool_error_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if proved + conditional + unsupported + unproved + violated + tool_error != target_count
+            {
+                return Err(
+                    "contracts-verification-report verdict counts do not sum to target_count"
+                        .into(),
+                );
+            }
+            let overall_str = val
+                .get("overall_status")
+                .and_then(Value::as_str)
+                .ok_or("contracts-verification-report missing `overall_status`")?;
+            let profile = val
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .split(':')
+                .next()
+                .unwrap_or("default")
+                .to_string();
+            let mut progress_violated = false;
+            let mut has_cond_progress = false;
+            let mut premises = std::collections::BTreeSet::new();
+            if let Some(verdicts) = val.get("verdicts").and_then(Value::as_array) {
+                if verdicts.len() as u64 != target_count {
+                    return Err(
+                        "contracts-verification-report verdicts.len() != target_count".into(),
+                    );
+                }
+                for v in verdicts {
+                    if let Some(p) = v.get("progress") {
+                        match p.get("outcome").and_then(Value::as_str) {
+                            Some("violated") => progress_violated = true,
+                            Some("conditional") => {
+                                has_cond_progress = true;
+                                if let Some(arr) = p.get("premises").and_then(Value::as_array) {
+                                    for item in arr.iter().filter_map(Value::as_str) {
+                                        premises.insert(item.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let outcome = if progress_violated {
+                BoundaryVerdict::Violated
+            } else {
+                parse_boundary_verdict(overall_str)
+            };
+            let progress = if progress_violated {
+                ProgressRecord {
+                    outcome: ProofStatus::Violated,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                }
+            } else if has_cond_progress {
+                ProgressRecord {
+                    outcome: ProofStatus::Conditional,
+                    discharged_by_safety: false,
+                    premises: premises.into_iter().collect(),
+                }
+            } else {
+                ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                }
+            };
+            let succeeded = target_count > 0
+                && unsupported == 0
+                && unproved == 0
+                && violated == 0
+                && tool_error == 0
+                && !progress_violated;
+            let mut prov = ReportProvenance::new("contracts-verify");
+            if !profile.trim().is_empty() {
+                prov.declared_profiles.push(profile.clone());
+                prov.examined_profiles.push(profile);
+            }
+            let rev = val
+                .get("source_revision")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            prov.source_revision = rev.clone();
+            let payload = json!({
+                "suite": val.get("suite").cloned().unwrap_or(Value::Null),
+                "profile": val.get("profile").cloned().unwrap_or(Value::Null),
+                "receipt_sha256": val.get("receipt_sha256").cloned().unwrap_or(Value::Null),
+                "target_count": target_count,
+                "proved_count": proved,
+                "conditional_count": conditional,
+                "unsupported_count": unsupported,
+                "unproved_count": unproved,
+                "violated_count": violated,
+                "tool_error_count": tool_error,
+            });
+            let env = ReportEnvelope::new(
+                ReportKind::RustProofSuite,
+                rev,
+                prov,
+                outcome,
+                progress,
+                true,
+                succeeded,
+                payload,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(env).map_err(|e| e.to_string())
+        }
+        Some("rust-m2-executable-assurance-receipt") => {
+            if val.get("schema_version").and_then(Value::as_u64) != Some(1) {
+                return Err(
+                    "rust-m2-executable-assurance-receipt requires schema_version=1".into(),
+                );
+            }
+            has_illegal_soundness_flags(&val)?;
+            let cert_verdict = val
+                .get("antt_receipt")
+                .and_then(|a| a.get("verdict"))
+                .and_then(Value::as_str);
+            let passed = cert_verdict == Some("passed");
+            let outcome = if passed {
+                BoundaryVerdict::Conditional
+            } else {
+                BoundaryVerdict::Violated
+            };
+            let mut prov = ReportProvenance::new("contracts-exec-rust");
+            if let Some(profs) = val.get("profiles").and_then(Value::as_array) {
+                for p in profs {
+                    if let Some(id) = p
+                        .get("profile")
+                        .or_else(|| p.get("id"))
+                        .and_then(Value::as_str)
+                    {
+                        prov.declared_profiles.push(id.to_string());
+                        prov.examined_profiles.push(id.to_string());
+                    }
+                }
+            }
+            let payload = json!({
+                "package": val.get("package").cloned().unwrap_or(Value::Null),
+                "receipt_sha256": val.get("receipt_sha256").cloned().unwrap_or(Value::Null),
+                "total_llvm_ir_files": val.get("total_llvm_ir_files").cloned().unwrap_or(json!(0)),
+                "total_rlib_members": val.get("total_rlib_members").cloned().unwrap_or(json!(0)),
+                "total_lsda_tables": val.get("total_lsda_tables").cloned().unwrap_or(json!(0)),
+                "total_x86_decoded_functions": val.get("total_x86_decoded_functions").cloned().unwrap_or(json!(0)),
+                "total_leaf_conditional": val.get("total_leaf_conditional").cloned().unwrap_or(json!(0)),
+                "total_unproved_341": val.get("total_unproved_341").cloned().unwrap_or(json!(0)),
+                "antt_verdict": cert_verdict,
+            });
+            let env = ReportEnvelope::new(
+                ReportKind::PreservationEvidenceSummary,
+                None,
+                prov,
+                outcome,
+                ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                },
+                true,
+                passed,
+                payload,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(env).map_err(|e| e.to_string())
+        }
+        _ => Ok(val),
+    }
 }
 
 fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding<'_>> {
@@ -195,6 +446,17 @@ pub fn run<W1: Write, W2: Write>(
                     let _ = writeln!(
                         err,
                         "contracts report: invalid JSON in `{}`: {e}",
+                        path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            let val = match normalize_report_for_combine(val) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts report: fail-closed report validation failed for `{}`: {e}",
                         path.display()
                     );
                     return ExitCode::ToolOrIntegrityError;

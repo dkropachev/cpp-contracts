@@ -1108,6 +1108,7 @@ pub fn verify_profile(
                         elf_symbol_name: binding.elf_symbol_name,
                         elf_symbol_sha256: binding.elf_symbol_sha256,
                         asm_witness: None,
+                        coro_witness: None,
                         tracked_raii_slots: item.summary.destructor_types.len(),
                         has_coroutine: item.summary.has_coroutine,
                         matched_boundaries: item.matched_boundaries.iter().cloned().collect(),
