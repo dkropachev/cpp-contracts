@@ -21,6 +21,6 @@ pub use model::{
 pub use validate::{
     build_flags_digest, deployment_manifest_digest, load_deployment_manifest,
     parse_deployment_manifest_toml, validate_aws_ami_id, validate_deployment_manifest,
-    validate_kernel_build_id, verify_manifest_kernel_conformance_receipt,
-    VerifiedKernelReceiptPin,
+    validate_deployment_manifest_with_attestations, validate_kernel_build_id,
+    verify_manifest_kernel_conformance_receipt, VerifiedKernelReceiptPin,
 };

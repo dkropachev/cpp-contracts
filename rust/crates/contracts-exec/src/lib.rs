@@ -19,6 +19,7 @@ pub mod coro_lowering;
 pub mod cpp_m2;
 pub mod declaration;
 pub mod deployment;
+pub mod ebpf;
 pub mod error;
 pub mod library;
 pub mod linked;
