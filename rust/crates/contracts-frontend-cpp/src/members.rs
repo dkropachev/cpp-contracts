@@ -4580,7 +4580,7 @@ fn walk_decl(
 fn inspect_chunk(
     root: &Path,
     part: &str,
-    files: &BTreeMap<PathBuf, Vec<String>>,
+    files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
     state: &mut Extraction,
 ) -> Result<(), serde_json::Error> {
@@ -4591,9 +4591,7 @@ fn inspect_chunk(
         return Ok(());
     };
     let path = Path::new(f);
-    let selected = files
-        .get(path)
-        .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets));
+    let selected = files.get(path).is_some_and(|offsets| offsets.matches(part));
     // The copied record or enum may live in another header with no target of its own.
     // Ignore unsupported unrelated declarations and leave their IDs unknown.
     let has_default = path.starts_with(root)
@@ -4689,15 +4687,9 @@ pub fn extract_with_primary_methods<R: BufRead>(
                 .or_insert(Some(*t));
         }
     }
-    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((path, _, _, offset), slot) in &wanted {
-        if slot.is_some() {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push(offset.to_string());
-        }
-    }
+    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
+        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
+    ));
     let mut state = Extraction::default();
     let mut chunk = String::new();
     loop {
@@ -4781,15 +4773,9 @@ pub fn extract(
                 .or_insert(Some(*t));
         }
     }
-    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((path, _, _, offset), slot) in &wanted {
-        if slot.is_some() {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push(offset.to_string());
-        }
-    }
+    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
+        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
+    ));
     let mut state = Extraction::default();
     for part in ast.split_inclusive("\n}\n") {
         inspect_chunk(root, part, &files, &wanted, &mut state)?;

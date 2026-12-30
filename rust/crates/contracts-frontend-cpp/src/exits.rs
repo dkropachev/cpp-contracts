@@ -782,7 +782,7 @@ fn inspect_chunk(
     part: &str,
     initial_file: &str,
     initial_line: Option<u64>,
-    files: &BTreeMap<PathBuf, Vec<String>>,
+    files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Vec<&TargetBlock>>,
     found: &mut BTreeMap<String, CppExitSummary>,
     poisoned: &mut BTreeSet<String>,
@@ -790,18 +790,18 @@ fn inspect_chunk(
     let matches_any = if !initial_file.is_empty() {
         files
             .get(Path::new(initial_file))
-            .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets))
+            .is_some_and(|offsets| offsets.matches(part))
             || (part.contains(root_marker)
                 && part
                     .split_once("\"file\": \"")
                     .and_then(|(_, r)| r.split_once('"'))
                     .and_then(|(f, _)| files.get(Path::new(f)))
-                    .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets)))
+                    .is_some_and(|offsets| offsets.matches(part)))
     } else {
         part.split_once("\"file\": \"")
             .and_then(|(_, r)| r.split_once('"'))
             .and_then(|(f, _)| files.get(Path::new(f)))
-            .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets))
+            .is_some_and(|offsets| offsets.matches(part))
     };
     if !matches_any {
         return Ok(());
@@ -857,16 +857,19 @@ pub fn extract_from_reader<R: BufRead>(
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, CppExitSummary>, CppFrontendError> {
     let mut wanted: BTreeMap<(PathBuf, u64, u64, u64), Vec<&TargetBlock>> = BTreeMap::new();
-    let mut files: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for &t in targets {
         let (Some(col), Some(offset)) = (t.bind.owner.column, t.bind.owner.offset) else {
             continue;
         };
         let path = root.join(&t.bind.owner.file);
-        let key = (path.clone(), t.bind.owner.line as u64, col, offset);
+        let key = (path, t.bind.owner.line as u64, col, offset);
         wanted.entry(key).or_default().push(t);
-        files.entry(path).or_default().push(offset.to_string());
     }
+    let files = crate::ast_json::OffsetIndex::by_file(
+        wanted
+            .keys()
+            .map(|(path, _, _, offset)| (path.as_path(), *offset)),
+    );
 
     let root_marker = root.to_string_lossy().into_owned();
     let mut found = BTreeMap::new();

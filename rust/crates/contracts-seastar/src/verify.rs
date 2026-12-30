@@ -183,6 +183,20 @@ fn probe_git_revision_and_dirty(repo_root: &Path) -> (String, bool) {
     (rev, dirty)
 }
 
+// The gate reopens both paths. Its equivalence result includes both bundle
+// digests and must describe exactly the snapshots reconciled with live checks.
+fn require_same_replays(
+    reconciled: &EquivalenceReport,
+    gate: Option<&EquivalenceReport>,
+) -> Result<(), SeastarError> {
+    if gate != Some(reconciled) {
+        return Err(SeastarError::FullVerify(
+            "coverage gate replay differs from reconciled bundles".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Execute Seastar's complete 6-profile source verification, clean-vs-incremental
 /// two-phase replay equivalence (`#186`), and complete-coverage CI gate (`#189`).
 pub fn run_seastar_full_verification(
@@ -597,6 +611,7 @@ pub fn run_seastar_full_verification(
     }
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
+    require_same_replays(&equivalence, gate_report.equivalence.as_ref())?;
 
     let progress = gate_report.progress.clone();
     let overall_verdict = gate_report.overall_verdict;
@@ -661,4 +676,26 @@ pub fn run_seastar_full_verification(
         &report.gate_report,
     )?;
     Ok(report)
+}
+
+#[test]
+fn gate_must_replay_both_reconciled_snapshots() {
+    let reconciled = EquivalenceReport {
+        schema_version: 1,
+        kind: "equivalence".into(),
+        equivalent: true,
+        clean_bundle_sha256: "1".repeat(64),
+        incremental_bundle_sha256: "2".repeat(64),
+        checked_profile_count: 1,
+        checked_target_pairs: 1,
+        mismatches: Vec::new(),
+    };
+    assert!(require_same_replays(&reconciled, Some(&reconciled)).is_ok());
+    assert!(require_same_replays(&reconciled, None).is_err());
+    let mut changed = reconciled.clone();
+    changed.incremental_bundle_sha256 = "3".repeat(64);
+    assert!(require_same_replays(&reconciled, Some(&changed)).is_err());
+    changed = reconciled.clone();
+    changed.clean_bundle_sha256 = "4".repeat(64);
+    assert!(require_same_replays(&reconciled, Some(&changed)).is_err());
 }
