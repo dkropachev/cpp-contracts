@@ -472,7 +472,7 @@ pub fn run_seastar_full_verification(
 
     // Bind the reviewed gate methods and the deleted declaration separately.
     let started = std::time::Instant::now();
-    let scoped = if let Some(pin) = &opts.reuse_scoped_sha256 {
+    let mut scoped = if let Some(pin) = &opts.reuse_scoped_sha256 {
         contracts_incremental::snapshot::restore(
             &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root, builds),
         )?
@@ -480,8 +480,13 @@ pub fn run_seastar_full_verification(
         crate::scoped::Scoped::extract(&root, &sidecars, &registry, runner, builds)?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
-    let mut catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
-    let mut scoped_only = scoped.entries.len();
+    let scoped_snapshot_sha256 = match &opts.reuse_scoped_sha256 {
+        Some(pin) => pin.clone(),
+        None => contracts_incremental::snapshot::save(&snapshot_path, &before, &scoped)?,
+    };
+    let scoped_entries = std::mem::take(&mut scoped.entries);
+    let mut scoped_only = scoped_entries.len();
+    let mut catalog = contracts_incremental::obligations::Catalog::new(scoped_entries)?;
     for proof in projections {
         scoped_only -= usize::from(catalog.add_projection(proof)?);
     }
@@ -594,10 +599,6 @@ pub fn run_seastar_full_verification(
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
 
-    let scoped_snapshot_sha256 = match &opts.reuse_scoped_sha256 {
-        Some(pin) => pin.clone(),
-        None => contracts_incremental::snapshot::save(&snapshot_path, &before, &scoped)?,
-    };
     let progress = gate_report.progress.clone();
     let overall_verdict = gate_report.overall_verdict;
     let unconditional_proved = gate_report.unconditional_proved;
