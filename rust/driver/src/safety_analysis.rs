@@ -1943,3 +1943,92 @@ pub(crate) fn extract_entry_bound_hints(
     }
     hints
 }
+
+// ---------------------------------------------------------------------------
+// C-2 (#503): `extern_contract!` crate-level external boundary table
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExternBoundaryEntry {
+    pub(crate) kind: String,   // "crate" | "fn"
+    pub(crate) target: String, // e.g. "openssl" or "openssl::ssl::Ssl::new"
+    pub(crate) id: String,
+    pub(crate) safety: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExternContractTable {
+    pub(crate) entries: Vec<ExternBoundaryEntry>,
+}
+
+impl ExternContractTable {
+    #[allow(deprecated)]
+    pub(crate) fn collect(tcx: TyCtxt<'_>) -> Self {
+        let mut entries = Vec::new();
+        for local in tcx.iter_local_def_id() {
+            if !matches!(tcx.def_kind(local), rustc_hir::def::DefKind::Const { .. }) {
+                continue;
+            }
+            for attr in tcx.get_all_attrs(local) {
+                let Some(doc_sym) = attr.doc_str() else {
+                    continue;
+                };
+                let Some(encoded) = doc_sym.as_str().strip_prefix("cpp-contracts-extern:v1:") else {
+                    continue;
+                };
+                let Some(raw_bytes) = decode_base64(encoded) else {
+                    continue;
+                };
+                let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+                    continue;
+                };
+                let Some(val) = parse_mini_json(&raw_text) else {
+                    continue;
+                };
+                let Some(arr) = val
+                    .as_obj()
+                    .and_then(|o| o.get("entries"))
+                    .and_then(MiniJson::as_arr)
+                else {
+                    continue;
+                };
+                for item in arr {
+                    let Some(obj) = item.as_obj() else {
+                        continue;
+                    };
+                    let (Some(kind), Some(target), Some(id), Some(safety)) = (
+                        obj.get("kind").and_then(MiniJson::as_str),
+                        obj.get("target").and_then(MiniJson::as_str),
+                        obj.get("id").and_then(MiniJson::as_str),
+                        obj.get("safety").and_then(MiniJson::as_str),
+                    ) else {
+                        continue;
+                    };
+                    entries.push(ExternBoundaryEntry {
+                        kind: kind.to_string(),
+                        target: target.to_string(),
+                        id: id.to_string(),
+                        safety: safety.to_string(),
+                    });
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub(crate) fn match_callee(&self, krate: &str, qualified_path: &str) -> Option<&ExternBoundaryEntry> {
+        for e in &self.entries {
+            if e.kind == "crate" && e.target == krate {
+                return Some(e);
+            }
+            if e.kind == "fn" && (qualified_path == e.target || qualified_path.starts_with(&format!("{}::", e.target))) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}

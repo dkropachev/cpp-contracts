@@ -291,6 +291,10 @@ pub fn build_delegated_verify_args(
     if args.feature_plan {
         sub.push("--feature-plan".to_string());
     }
+    if !args.verify_dep.is_empty() {
+        sub.push("--verify-dep".to_string());
+        sub.push(args.verify_dep.join(","));
+    }
     Ok(sub)
 }
 
@@ -463,9 +467,13 @@ fn verify_rust_manifest(
 
     let work_dir =
         tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
+    let deps_out_dir = work_dir.path().join("deps");
+    fs::create_dir_all(&deps_out_dir)
+        .map_err(|e| format!("failed to create deps extraction dir: {e}"))?;
 
     let mut all_verdicts = Vec::new();
     let mut cell_summaries: Vec<String> = Vec::new();
+    let mut verified_dep_crates = std::collections::BTreeSet::new();
     for (cell_idx, (prof_label, cargo_profile, cell_features, cell_no_default)) in
         run_cells.iter().enumerate()
     {
@@ -494,7 +502,7 @@ fn verify_rust_manifest(
                 target_dir: pkg_target_dir,
                 coverage_mode: false,
             };
-            let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
+            let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce.clone())
                 .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
             for (k, v) in &driver_env {
                 plan.env.insert(k.clone(), v.clone());
@@ -503,6 +511,19 @@ fn verify_rust_manifest(
                 plan.env.insert(
                     "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
                     "1".to_string(),
+                );
+            }
+            if !args.verify_dep.is_empty() {
+                let dep_list: Vec<String> = args
+                    .verify_dep
+                    .iter()
+                    .map(|d| d.replace('-', "_"))
+                    .collect();
+                plan.env
+                    .insert("CPP_CONTRACTS_RUST_VERIFY_DEPS".to_string(), dep_list.join(","));
+                plan.env.insert(
+                    "CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR".to_string(),
+                    deps_out_dir.to_string_lossy().to_string(),
                 );
             }
             let extraction = execute_driver_plan(&plan, cargo_profile)
@@ -525,9 +546,36 @@ fn verify_rust_manifest(
                 args.target.as_deref(),
             )
             .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
-            cell_summaries.push(cell_profile_tag);
+            cell_summaries.push(cell_profile_tag.clone());
             cell_verdicts.extend(pkg_receipt.verdicts);
             cell_extractions.push(extraction);
+
+            // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
+            if !args.verify_dep.is_empty() {
+                for dep in &args.verify_dep {
+                    let dep_crate = dep.replace('-', "_");
+                    let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
+                    if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
+                        let dep_text = read_regular_to_string(&dep_json)
+                            .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
+                        let dep_report = contracts_frontend_rust::parse_driver_output(
+                            &dep_text,
+                            &nonce,
+                            cargo_profile,
+                        )
+                        .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                        let dep_receipt = verify_rust_extraction_report(
+                            &dep_report,
+                            engine,
+                            &cell_profile_tag,
+                            args.target.as_deref(),
+                        )
+                        .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
+                        cell_verdicts.extend(dep_receipt.verdicts);
+                        cell_extractions.push(dep_report);
+                    }
+                }
+            }
         }
 
         if cell_extractions.len() > 1 && args.target.is_none() {

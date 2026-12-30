@@ -1658,6 +1658,181 @@ pub fn trait_contract(input: TokenStream) -> TokenStream {
     out
 }
 
+/// Declare an explicit `#340` external crate or FFI boundary specification bound
+/// to a validated entry in `contracts/boundaries.toml` (#503 C-2).
+///
+/// Example:
+/// ```ignore
+/// cpp_contracts_macros::extern_contract! {
+///     #[boundary(id = "ffi/tls-openssl-and-rustls", safety = "OpenSSL C FFI")]
+///     extern crate openssl;
+/// }
+/// ```
+#[proc_macro]
+pub fn extern_contract(input: TokenStream) -> TokenStream {
+    let trees = flatten_none_groups(&input);
+    let mut entries: Vec<(String, String, String, String)> = Vec::new(); // (kind, target, id, safety)
+    let mut i = 0;
+    while i < trees.len() {
+        let mut boundary: Option<ParsedUnsafeBoundary> = None;
+        while i < trees.len() {
+            if let TokenTree::Punct(p) = &trees[i] {
+                if p.as_char() == '#' {
+                    if let Some(TokenTree::Group(attr_g)) = trees.get(i + 1) {
+                        if attr_g.delimiter() == Delimiter::Bracket {
+                            let attr_trees = flatten_none_groups(&attr_g.stream());
+                            let is_boundary = matches!(
+                                attr_trees.first(),
+                                Some(TokenTree::Ident(id)) if id.to_string() == "boundary"
+                            );
+                            if is_boundary {
+                                let Some(arg_g) = attr_trees.iter().find_map(|t| match t {
+                                    TokenTree::Group(g)
+                                        if g.delimiter() == Delimiter::Parenthesis =>
+                                    {
+                                        Some(g)
+                                    }
+                                    _ => None,
+                                }) else {
+                                    return Error::new(
+                                        attr_g.span(),
+                                        "`#[boundary(...)]` requires `id = \"...\", safety = \"...\"`",
+                                    )
+                                    .into_compile_error();
+                                };
+                                match parse_unsafe_boundary_clause(arg_g) {
+                                    Ok(parsed) => {
+                                        if boundary.replace(parsed).is_some() {
+                                            return Error::new(
+                                                attr_g.span(),
+                                                "duplicate `#[boundary(...)]` in `extern_contract!`",
+                                            )
+                                            .into_compile_error();
+                                        }
+                                    }
+                                    Err(err) => return err.into_compile_error(),
+                                }
+                            }
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let Some(ub) = boundary else {
+            let sp = trees.get(i).map(|t| t.span()).unwrap_or_else(Span::call_site);
+            return Error::new(
+                sp,
+                "`extern_contract!` entry requires `#[boundary(id = \"...\", safety = \"...\")]`",
+            )
+            .into_compile_error();
+        };
+        let (kind, target_span) = match trees.get(i) {
+            Some(TokenTree::Ident(id)) if id.to_string() == "extern" => {
+                i += 1;
+                match trees.get(i) {
+                    Some(TokenTree::Ident(k)) if k.to_string() == "crate" => {
+                        let sp = k.span();
+                        i += 1;
+                        ("crate", sp)
+                    }
+                    Some(other) => {
+                        return Error::new(other.span(), "expected `crate` after `extern` in `extern_contract!`")
+                            .into_compile_error();
+                    }
+                    None => {
+                        return Error::new(id.span(), "expected `crate <name>;` after `extern`")
+                            .into_compile_error();
+                    }
+                }
+            }
+            Some(TokenTree::Ident(id)) if id.to_string() == "fn" => {
+                let sp = id.span();
+                i += 1;
+                ("fn", sp)
+            }
+            Some(other) => {
+                return Error::new(
+                    other.span(),
+                    "expected `extern crate <name>;` or `fn <path>;` in `extern_contract!`",
+                )
+                .into_compile_error();
+            }
+            None => break,
+        };
+        let mut target = String::new();
+        while let Some(tok) = trees.get(i) {
+            match tok {
+                TokenTree::Punct(p) if p.as_char() == ';' => {
+                    i += 1;
+                    break;
+                }
+                TokenTree::Ident(seg) => {
+                    target.push_str(&seg.to_string());
+                    i += 1;
+                }
+                TokenTree::Punct(p) if p.as_char() == ':' => {
+                    target.push(':');
+                    i += 1;
+                }
+                other => {
+                    return Error::new(
+                        other.span(),
+                        "unexpected token in `extern_contract!` target path",
+                    )
+                    .into_compile_error();
+                }
+            }
+        }
+        if target.trim().is_empty() {
+            return Error::new(target_span, "empty target in `extern_contract!`")
+                .into_compile_error();
+        }
+        entries.push((kind.to_string(), target, ub.id, ub.safety));
+    }
+    if entries.is_empty() {
+        return Error::new(
+            Span::call_site(),
+            "`extern_contract!` requires at least one boundary entry",
+        )
+        .into_compile_error();
+    }
+    let items_json = entries
+        .iter()
+        .map(|(k, t, id, safety)| {
+            format!(
+                r#"{{"id":{},"kind":{},"safety":{},"target":{}}}"#,
+                json_escape(id),
+                json_escape(k),
+                json_escape(safety),
+                json_escape(t)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let payload = format!(
+        r#"{{"entries":[{items_json}],"macro_version":{},"schema_version":1}}"#,
+        json_escape(MACRO_VERSION)
+    );
+    let doc_value = format!(
+        "cpp-contracts-extern:v1:{}",
+        encode_base64(payload.as_bytes())
+    );
+    let mut out = build_doc_attr(&doc_value);
+    out.extend([
+        TokenTree::Ident(Ident::new("const", Span::call_site())),
+        TokenTree::Ident(Ident::new("_", Span::call_site())),
+        TokenTree::Punct(Punct::new(':', Spacing::Alone)),
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, TokenStream::new())),
+        TokenTree::Punct(Punct::new('=', Spacing::Alone)),
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, TokenStream::new())),
+        TokenTree::Punct(Punct::new(';', Spacing::Alone)),
+    ]);
+    out
+}
+
 /// Attach a versioned, inert representation invariant to a `struct` or `enum`.
 ///
 /// The invariant expression is assumed upon entry to methods taking `self` /
