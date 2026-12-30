@@ -3,10 +3,13 @@
 //! itself can supply that authority. This store never issues full proof hits.
 use crate::IncrementalError;
 use contracts_schema::{
-    atomic_write_text, canonical_json_sha256, is_valid_sha256_hex, read_regular_bytes,
-    reject_symlink_ancestors, sha256_bytes, to_pretty_canonical_json_string,
+    canonical_json_sha256, is_valid_sha256_hex, read_regular_bytes, reject_symlink_ancestors,
+    sha256_bytes,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
@@ -17,19 +20,86 @@ struct Snapshot<T> {
     evidence: T,
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn save<T: Serialize>(
     path: &Path,
     context: &impl Serialize,
     evidence: &T,
 ) -> Result<String, IncrementalError> {
     reject_symlink_ancestors(path, None)?;
-    let encoded = to_pretty_canonical_json_string(&Snapshot {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(IncrementalError::Integrity(format!(
+                "refusing to overwrite symlink `{}`",
+                path.display()
+            )));
+        }
+    }
+    let parent = path.parent().ok_or_else(|| {
+        IncrementalError::Integrity(format!("snapshot path `{}` has no parent", path.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|source| IncrementalError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snapshot.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let snapshot = Snapshot {
         schema_version: 1,
         context_sha256: canonical_json_sha256(context)?,
         evidence,
+    };
+    let write_res = (|| -> Result<String, IncrementalError> {
+        let file = fs::File::create(&tmp_path).map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        let mut writer = HashingWriter {
+            inner: BufWriter::with_capacity(256 * 1024, file),
+            hasher: Sha256::new(),
+        };
+        serde_json::to_writer(&mut writer, &snapshot)?;
+        writer.write_all(b"\n").map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        writer.flush().map_err(|source| IncrementalError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        Ok(hex::encode(writer.hasher.finalize()))
+    })();
+    let digest = match write_res {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    fs::rename(&tmp_path, path).map_err(|source| IncrementalError::Io {
+        path: path.to_path_buf(),
+        source,
     })?;
-    atomic_write_text(path, &encoded)?;
-    Ok(sha256_bytes(encoded.as_bytes()))
+    Ok(digest)
 }
 
 /// The caller supplies both the current static context and an adapter that
