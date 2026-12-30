@@ -1,6 +1,7 @@
 mod arguments;
 mod codegen;
 mod live;
+mod network;
 mod plan;
 mod pointer;
 mod receiver;
@@ -87,6 +88,7 @@ enum Selection {
     Constant(ConstantSpec),
     Unsigned(UnsignedSpec),
     Zeros(crate::decision::zeros::Rule),
+    Network(network::Spec),
     Pointer(pointer::Spec),
     Empty(EmptySpec),
     Arguments(arguments::Spec),
@@ -104,6 +106,7 @@ impl Selection {
     fn unit<'a>(&'a self, owner: &'a str) -> &'a str {
         match self {
             Self::Nullable(_) => owner,
+            Self::Network(spec) => &spec.translation_unit,
             Self::Zeros(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
             Self::Inline(spec) => &spec.translation_unit,
             Self::Reference(spec) => spec.translation_unit.as_deref().unwrap_or(owner),
@@ -860,6 +863,7 @@ fn verify_in_plan(
         Selection::Inline(s) => vec![&s.target_id],
         Selection::Constant(s) => vec![&s.target_id],
         Selection::Unsigned(s) => vec![&s.target_id],
+        Selection::Network(s) => vec![&s.target_id],
         Selection::Zeros(s) => vec![&s.target_id],
         Selection::Pointer(s) => vec![&s.target_id],
         Selection::Reference(s) => vec![&s.target_id],
@@ -938,6 +942,7 @@ fn verify_in_plan(
             Selection::Arguments(_)
                 | Selection::Scalar { .. }
                 | Selection::Unsigned(_)
+                | Selection::Network(_)
                 | Selection::Zeros(_)
                 | Selection::Empty(_)
                 | Selection::Pointer(_)
@@ -974,6 +979,7 @@ fn verify_in_plan(
         Ok((output.stdout, dependencies(&root, &unit, &dep, "unit:")?))
     };
     let ns = match &selection {
+        Selection::Network(_) => &first.qualified_name,
         Selection::Reference(spec) if spec.function_local => {
             if unit != source {
                 return Err("a local reference must be defined in its producing file".into());
@@ -1065,6 +1071,18 @@ fn verify_in_plan(
     let layout = generated.layout.as_str();
     let ir = generated.ir.as_str();
     let (backends, premises) = match &selection {
+        Selection::Network(spec) => {
+            if !debug {
+                return Err("network projection requires Debug".into());
+            }
+            let roots = contracts_frontend_cpp::parse_ast_roots(std::str::from_utf8(&ast)?)?;
+            let conversion = spec
+                .definition(first, &source, &roots)
+                .ok_or("unsupported network conversion")?;
+            let backend =
+                contracts_exec::scalar_projection::network::check(conversion, ir, &rebuilt, image)?;
+            (vec![backend], network::premises())
+        }
         Selection::Zeros(rule) => {
             if !debug {
                 return Err("zero-count projection requires Debug".into());
@@ -1332,6 +1350,7 @@ fn verify_in_plan(
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Unsigned(spec) => json!(spec),
+            Selection::Network(spec) => json!(spec),
             Selection::Zeros(spec) => json!(spec),
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
@@ -1402,6 +1421,10 @@ fn verify_in_plan(
             "directory":build,"sidecar":sc.relpath,"name":t.qualified_name,"database_sha256":db_sha,"arguments":args,
             "preprocessed_sha256":expanded_sha,"dependencies_sha256":deps_sha,"backend":backend,"premises":premises});
         let (kind, project) = match &selection {
+            Selection::Network(_) => (
+                "network-order-projection",
+                network::project(&binding, false)?,
+            ),
             Selection::Zeros(_) => ("zero-count-projection", zeros::project(&binding, false)?),
             Selection::Inline(spec) => {
                 let kind = if spec.inline_site.and_pointer_or.is_some() {
@@ -1474,6 +1497,7 @@ fn verify_in_plan(
         Selection::Nullable(_)
         | Selection::Inline(_)
         | Selection::Unsigned(_)
+        | Selection::Network(_)
         | Selection::Zeros(_)
         | Selection::Constant(_)
         | Selection::Pointer(_)
@@ -1559,6 +1583,18 @@ impl Checked {
                 "The normalized value is the field read into the return register or the argument written to the field, with canonical Boolean bytes.",
                 "The Rattle theorem covers identity on this input. The mapping relies on checked Clang and System V instruction forms."]
             })).collect::<Vec<_>>()
+        } else if source["kind"] == "network-order-projection" {
+            let bridge = run(network::project(&source, true)?)?;
+            let binding = canonical_json_sha256(&(&source, &bridge))?;
+            let backend = crate::getter_backend::reflection(
+                binding,
+                network::top(&source["binding"])?,
+                work,
+                cache,
+            )?;
+            vec![
+                json!({"source":source,"bridge":bridge,"backend":backend,"assumptions":network::ASSUMPTIONS}),
+            ]
         } else if source["kind"] == "zero-count-projection" {
             let bridge = run(zeros::project(&source, true)?)?;
             let binding = canonical_json_sha256(&(&source, &bridge))?;
@@ -1709,6 +1745,7 @@ impl Checked {
             Selection::Inline(spec) => json!(spec),
             Selection::Constant(spec) => json!(spec),
             Selection::Unsigned(spec) => json!(spec),
+            Selection::Network(spec) => json!(spec),
             Selection::Zeros(spec) => json!(spec),
             Selection::Pointer(spec) => json!(spec),
             Selection::Pair(spec) => json!(spec),
@@ -1845,11 +1882,24 @@ pub fn check_record(report: &Value) -> Result<()> {
                 files,
             )
         }
+        Some("network-order-projection") => {
+            if report["assumptions"] != json!(network::ASSUMPTIONS) {
+                return Err("changed network assumptions".into());
+            }
+            let files = crate::getter_backend::index_sources(&pair, Some(network::top(b)?));
+            (
+                pair,
+                "generated-byte-index",
+                network::project(b, false)?,
+                network::project(source, true)?,
+                files,
+            )
+        }
         Some("zero-count-projection") => {
             if report["assumptions"] != json!(zeros::ASSUMPTIONS) {
                 return Err("changed count assumptions".into());
             }
-            let files = crate::getter_backend::count_sources(&pair, zeros::top(b)?);
+            let files = crate::getter_backend::index_sources(&pair, zeros::top(b)?);
             (
                 pair,
                 "generated-zero-count",

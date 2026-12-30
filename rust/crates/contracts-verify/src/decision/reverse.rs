@@ -12,9 +12,9 @@ use std::{collections::BTreeMap, path::Path};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Rule {
+pub(crate) struct Rule {
     pub target_id: String,
-    byte_reverse: u8,
+    pub(crate) byte_reverse: u8,
 }
 
 fn ty(n: &Value) -> Option<&str> {
@@ -323,12 +323,11 @@ impl<'a> Definitions<'a> {
     }
 }
 
+pub(crate) const PLATFORM: &str = "The bound x86-64 Linux LP64 target uses eight-bit bytes and two's complement. Same-width signed and unsigned conversions preserve all representation bits.";
+pub(crate) const NETWORK: &str = "The resolved C network conversion runs with its standard little-endian platform semantics without interposition, other effects or exceptions.";
+
 impl Rule {
-    fn resolve(
-        &self,
-        t: &TargetBlock,
-        defs: &Definitions<'_>,
-    ) -> Option<(Vec<usize>, Vec<String>)> {
+    pub(crate) fn check_target(&self, t: &TargetBlock, n: &Value) -> Option<()> {
         let bits = self.byte_reverse;
         let word = unsigned(bits)?;
         let [param] = t.stub.params.as_slice() else {
@@ -367,23 +366,17 @@ impl Rule {
         {
             return None;
         }
-        let functions = &defs.0;
         let owner = &t.bind.owner;
-        let offset = owner.offset?;
-        let mut defs = functions.values().filter(|f| {
-            f.name == t.qualified_name && f.in_header && f.node["loc"]["offset"] == offset
-        });
-        let f = defs.next()?;
-        let n = f.node;
         let (arg, _) = signature(n)?;
         let spelling = arg["type"]["qualType"].as_str()?;
         let ty = ty(arg)?;
-        if defs.next().is_some()
+        if n["kind"] != "FunctionDecl"
+            || n["loc"]["offset"] != owner.offset?
             || n["loc"]["line"] != owner.line
             || n["loc"]["col"] != owner.column?
             || arg["name"] != param.name
             || !(ty == word || ty == word.strip_prefix("unsigned ")?)
-            || t.selector != format!("{}({ty})", f.name)
+            || t.selector != format!("{}({ty})", t.qualified_name)
             || !(param.raw_type == ty
                 || param.raw_type == spelling
                 || param.raw_type == contracts_sidecar::type_alias_name(spelling))
@@ -391,6 +384,26 @@ impl Rule {
         {
             return None;
         }
+        Some(())
+    }
+
+    fn resolve(
+        &self,
+        t: &TargetBlock,
+        defs: &Definitions<'_>,
+    ) -> Option<(Vec<usize>, Vec<String>)> {
+        let bits = self.byte_reverse;
+        let functions = &defs.0;
+        let owner = &t.bind.owner;
+        let offset = owner.offset?;
+        let mut defs = functions.values().filter(|f| {
+            f.name == t.qualified_name && f.in_header && f.node["loc"]["offset"] == offset
+        });
+        let f = defs.next()?;
+        if defs.next().is_some() {
+            return None;
+        }
+        self.check_target(t, f.node)?;
         let mut path = vec![];
         let lanes = permutation(f, functions, bits, &mut path)?
             .into_iter()
@@ -410,44 +423,17 @@ impl Rule {
                 t.qualified_name, t.bind.id
             ))
         })?;
-        let mut premises=vec!["The bound x86-64 Linux LP64 target uses eight-bit bytes and two's complement. Same-width signed and unsigned conversions preserve all representation bits."];
+        let mut premises = vec![PLATFORM];
         let boundary = path.last().ok_or_else(|| bad("missing conversion"))?;
         if boundary.starts_with("__builtin_bswap") {
             premises.push("The resolved Clang byte-swap intrinsic reverses the bytes of its unsigned argument without other effects.");
         } else if matches!(boundary.as_str(), "htons" | "ntohs" | "htonl" | "ntohl") {
-            premises.push("The resolved C network conversion runs with its standard little-endian platform semantics without interposition, other effects or exceptions.");
+            premises.push(NETWORK);
         }
         binding["premises"] = json!(premises);
         let check =
             json!({"rule":self,"symbol":path[0],"path":path,"lanes":lanes,"counterexamples":[]});
-        let mut project = AnTTProjectInput::new("byte_reverse");
-        let mut mapping = "octets".to_owned();
-        for (i, j) in lanes.iter().enumerate() {
-            mapping = format!("put ({mapping}) {i} (octets {j})");
-        }
-        let mut code = format!(
-            "
-abbrev pub reverse_bytes : (ℕ → ℕ) → (ℕ → ℕ)
-reverse_bytes octets = {mapping}
-"
-        );
-        for i in 0..lanes.len() {
-            let j = lanes.len() - 1 - i;
-            code.push_str(&format!(
-                "
-pub lane_{i} : (word : ℕ → ℕ) → reverse_bytes word {i} ≡ word {j}
-lane_{i} word = refl
-pub restore_{i} : (word : ℕ → ℕ) → reverse_bytes (reverse_bytes word) {i} ≡ word {i}
-restore_{i} word = refl
-"
-            ));
-            project.show_theorem(format!("byte_reverse.lane_{i}"));
-            project.show_theorem(format!("byte_reverse.restore_{i}"));
-        }
-        project.add_file(
-            "src/Lib.antt",
-            crate::members::source_text(&json!({"binding":binding,"check":check}), &code)?,
-        );
+        let project = project(&json!({"binding":binding,"check":check}), &lanes)?;
         let receipt = AnTTRunner::discover()?.verify_project(&project)?;
         receipt.verify_integrity()?;
         if receipt.verdict != DualKernelVerdict::Passed
@@ -462,4 +448,69 @@ restore_{i} word = refl
             json!({"binding":binding,"check":check,"antt_receipt":receipt,"status":"conditional","executable_outcome":"unproved"}),
         )
     }
+}
+
+pub(crate) fn project(input: &Value, lanes: &[usize]) -> Result<AnTTProjectInput, VerifyError> {
+    let mut project = AnTTProjectInput::new("byte_reverse");
+    let mut mapping = "octets".to_owned();
+    for (i, j) in lanes.iter().enumerate() {
+        mapping = format!("put ({mapping}) {i} (octets {j})");
+    }
+    let mut code = format!(
+        "
+abbrev pub reverse_bytes : (ℕ → ℕ) → (ℕ → ℕ)
+reverse_bytes octets = {mapping}
+"
+    );
+    for i in 0..lanes.len() {
+        let j = lanes.len() - 1 - i;
+        code.push_str(&format!(
+            "
+pub lane_{i} : (word : ℕ → ℕ) → reverse_bytes word {i} ≡ word {j}
+lane_{i} word = refl
+pub restore_{i} : (word : ℕ → ℕ) → reverse_bytes (reverse_bytes word) {i} ≡ word {i}
+restore_{i} word = refl
+"
+        ));
+        project.show_theorem(format!("byte_reverse.lane_{i}"));
+        project.show_theorem(format!("byte_reverse.restore_{i}"));
+    }
+    project.add_file("src/Lib.antt", crate::members::source_text(input, &code)?);
+    Ok(project)
+}
+
+/// In a filtered production AST the C declaration itself is outside
+/// the dump. Require a direct reference and verify the C symbol, type,
+/// undefined relocation and the dynamic import on the compiled side.
+pub(crate) fn direct_call(node: &Value, bits: u8) -> Option<&str> {
+    let (arg, call) = signature(node)?;
+    let word = unsigned(bits)?;
+    if ty(arg)? != word
+        || node.get("storageClass").is_some()
+        || call["kind"] != "CallExpr"
+        || ty(call)? != word
+    {
+        return None;
+    }
+    let [callee, param] = children(call) else {
+        return None;
+    };
+    read(param, arg)?;
+    let r = child(callee)?;
+    let decl = &r["referencedDecl"];
+    let name = decl["name"].as_str()?;
+    if callee["kind"] != "ImplicitCastExpr"
+        || callee["castKind"] != "FunctionToPointerDecay"
+        || r["kind"] != "DeclRefExpr"
+        || decl["kind"] != "FunctionDecl"
+        || !decl["id"].is_string()
+        || ty(decl)? != format!("uint{bits}_t (uint{bits}_t) noexcept(true)")
+        || !matches!(
+            (bits, name),
+            (16, "htons" | "ntohs") | (32, "htonl" | "ntohl")
+        )
+    {
+        return None;
+    }
+    Some(name)
 }
