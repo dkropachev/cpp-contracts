@@ -18,8 +18,8 @@
 //! - Clean-vs-incremental replay bundle integrity (exit `2`) and equivalence (exit `1`).
 
 use contracts_boundaries::{
-    build_compliant_template, diff_registries, evaluate_report, load_registry, BoundaryMatcher,
-    BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
+    build_compliant_template, diff_registries, load_registry, BoundaryMatcher, BoundaryRegistry,
+    PolicyViolation, SEASTAR_REGISTRY_KIND,
 };
 use contracts_frontend_rust::{validate_coverage, WorkspaceCoverageReport};
 use contracts_incremental::{
@@ -1846,7 +1846,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         });
     }
 
-    // 9. Evaluate #219 boundary report via `contracts_boundaries::evaluate_report`.
+    // 9. Evaluate the #219 boundary report using the prepared registry matcher.
     // Normalize `<repo>/` and `<workspace>/` path aliases in boundary report targets
     // so prefixed whole-file paths can never evade boundary matching.
     let mut effective_boundary_report = match &req.boundary_report {
@@ -1864,8 +1864,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
     normalize_boundary_report_path_aliases(&mut effective_boundary_report);
 
-    let eval_rep = evaluate_report(
-        &registry,
+    let eval_rep = matcher.evaluate_report(
         &effective_boundary_report,
         &req.repo_root,
         req.validate_boundary_paths,

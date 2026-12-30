@@ -453,9 +453,7 @@ pub fn validate_registry(
                         }
                     }
                 }
-                let mut sorted_src = src_order.clone();
-                sorted_src.sort_unstable();
-                if src_order != sorted_src {
+                if !src_order.is_sorted() {
                     violations.push(
                         PolicyViolation::new(
                             "unsorted_sources",
@@ -740,9 +738,7 @@ pub fn validate_registry(
             }
         }
 
-        let mut sorted_ids = entry_ids_in_order.clone();
-        sorted_ids.sort_unstable();
-        if entry_ids_in_order != sorted_ids {
+        if !entry_ids_in_order.is_sorted() {
             violations.push(PolicyViolation::new(
                 "unsorted_entries",
                 "entries must be deterministically sorted by id",

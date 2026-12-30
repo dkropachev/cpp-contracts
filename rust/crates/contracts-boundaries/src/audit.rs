@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::error::{BoundaryError, PolicyViolation};
-use crate::matcher::{normalize_target_source_path, registry_generated_paths, BoundaryMatcher};
+use crate::matcher::BoundaryMatcher;
 use crate::model::{BoundaryEntry, BoundaryRegistry, ALL_VERDICTS, ANNOTATION_READINESS_STATUSES};
-use crate::validate::{registry_digest, validate_registry};
+use crate::validate::validate_registry;
 
 const WEAKENING_BOOL_FLAGS: &[&str] = &[
     "weakened",
@@ -144,9 +144,12 @@ fn validate_progress_block(
     }
 }
 
-fn validate_assumptions(
+type AssumptionIndex<'a> = HashMap<&'a str, &'a Map<String, Value>>;
+
+fn validate_assumptions<'a>(
     entry: &BoundaryEntry,
-    reported_assumptions: Option<&Value>,
+    reported_assumptions: Option<&'a Value>,
+    index: &mut Option<AssumptionIndex<'a>>,
     target: Option<&str>,
     violations: &mut Vec<PolicyViolation>,
 ) {
@@ -176,34 +179,39 @@ fn validate_assumptions(
         return;
     }
 
-    let mut by_id: HashMap<&str, &Map<String, Value>> = HashMap::new();
-    for (idx, item) in arr.iter().enumerate() {
-        let Some(obj) = item.as_object() else {
-            push(
-                violations,
-                "invalid_assumption_entry",
-                format!(
-                    "assumptions[{idx}] must be a structured object with id, category, and description"
-                ),
-            );
-            continue;
-        };
-        let Some(aid) = is_nonempty_str(obj.get("id")) else {
-            push(
-                violations,
-                "invalid_assumption_entry",
-                format!("assumptions[{idx}].id must be a non-empty string"),
-            );
-            continue;
-        };
-        if by_id.insert(aid, obj).is_some() {
-            push(
-                violations,
-                "duplicate_reported_assumption",
-                format!("duplicate reported assumption id: {aid}"),
-            );
+    let before_scan = violations.len();
+    let by_id = index.get_or_insert_with(|| {
+        let mut by_id = HashMap::new();
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                push(
+                    violations,
+                    "invalid_assumption_entry",
+                    format!(
+                        "assumptions[{idx}] must be a structured object with id, category, and description"
+                    ),
+                );
+                continue;
+            };
+            let Some(aid) = is_nonempty_str(obj.get("id")) else {
+                push(
+                    violations,
+                    "invalid_assumption_entry",
+                    format!("assumptions[{idx}].id must be a non-empty string"),
+                );
+                continue;
+            };
+            if by_id.insert(aid, obj).is_some() {
+                push(
+                    violations,
+                    "duplicate_reported_assumption",
+                    format!("duplicate reported assumption id: {aid}"),
+                );
+            }
         }
-    }
+        by_id
+    });
+    let malformed = violations.len() != before_scan;
 
     for req in &entry.required_assumptions {
         let Some(reported) = by_id.get(req.id.as_str()) else {
@@ -299,11 +307,18 @@ fn validate_assumptions(
             }
         }
     }
+
+    // A malformed list must emit its structural errors for each boundary.
+    // Requirement failures above are specific to this entry and do not affect reuse.
+    if malformed {
+        *index = None;
+    }
 }
 
-fn check_verdict_against_entry(
+fn check_verdict_against_entry<'a>(
     entry: &BoundaryEntry,
-    record: &Map<String, Value>,
+    record: &'a Map<String, Value>,
+    assumption_index: &mut Option<AssumptionIndex<'a>>,
     target_name: Option<&str>,
     violations: &mut Vec<PolicyViolation>,
 ) {
@@ -368,7 +383,13 @@ fn check_verdict_against_entry(
             }
 
             if v == "conditional" {
-                validate_assumptions(entry, record.get("assumptions"), target_name, violations);
+                validate_assumptions(
+                    entry,
+                    record.get("assumptions"),
+                    assumption_index,
+                    target_name,
+                    violations,
+                );
             }
 
             let requires_progress = entry.progress_policy.requires_separate_progress_premises;
@@ -401,12 +422,36 @@ pub fn evaluate_report(
     repo_root: &Path,
     validate_registry_paths: bool,
 ) -> Result<EvaluationReport, BoundaryError> {
-    let reg_sha = if validate_registry_paths {
-        validate_registry(registry, repo_root, true)?.registry_sha256
-    } else {
-        validate_registry(registry, repo_root, false)?;
-        registry_digest(registry)?
-    };
+    evaluate_report_inner(registry, None, report, repo_root, validate_registry_paths)
+}
+
+impl BoundaryMatcher<'_> {
+    /// Evaluate against this matcher's registry. Revalidate the registry and
+    /// any requested filesystem paths on every call.
+    pub fn evaluate_report(
+        &self,
+        report: &Value,
+        repo_root: &Path,
+        validate_registry_paths: bool,
+    ) -> Result<EvaluationReport, BoundaryError> {
+        evaluate_report_inner(
+            self.registry(),
+            Some(self),
+            report,
+            repo_root,
+            validate_registry_paths,
+        )
+    }
+}
+
+fn evaluate_report_inner(
+    registry: &BoundaryRegistry,
+    prepared: Option<&BoundaryMatcher<'_>>,
+    report: &Value,
+    repo_root: &Path,
+    validate_registry_paths: bool,
+) -> Result<EvaluationReport, BoundaryError> {
+    let reg_sha = validate_registry(registry, repo_root, validate_registry_paths)?.registry_sha256;
 
     let mut violations: Vec<PolicyViolation> = Vec::new();
     let Some(report_obj) = report.as_object() else {
@@ -526,7 +571,13 @@ pub fn evaluate_report(
                         );
                     }
                     Some(record) => {
-                        check_verdict_against_entry(reg_entry, record, None, &mut violations);
+                        check_verdict_against_entry(
+                            reg_entry,
+                            record,
+                            &mut None,
+                            None,
+                            &mut violations,
+                        );
                     }
                 }
             }
@@ -534,8 +585,6 @@ pub fn evaluate_report(
     }
 
     // 4. Validate optional report["targets"] against cataloged boundaries
-    let generated_paths = registry_generated_paths(registry);
-    let matcher = BoundaryMatcher::new(registry);
     let mut checked_targets = 0usize;
     if let Some(raw_targets_val) = report_obj.get("targets") {
         match raw_targets_val.as_array() {
@@ -545,7 +594,16 @@ pub fn evaluate_report(
                     "report.targets must be a list when present",
                 ));
             }
+            Some(raw_targets) if raw_targets.is_empty() => {}
             Some(raw_targets) => {
+                let local;
+                let matcher = match prepared {
+                    Some(matcher) => matcher,
+                    None => {
+                        local = BoundaryMatcher::new(registry);
+                        &local
+                    }
+                };
                 for (idx, target_val) in raw_targets.iter().enumerate() {
                     let Some(target_rec) = target_val.as_object() else {
                         violations.push(PolicyViolation::new(
@@ -615,11 +673,7 @@ pub fn evaluate_report(
                             if !val.is_null() {
                                 match val.as_str() {
                                     Some(raw_path) => {
-                                        match normalize_target_source_path(
-                                            raw_path,
-                                            repo_root,
-                                            &generated_paths,
-                                        ) {
+                                        match matcher.normalize_source_path(raw_path, repo_root) {
                                             Ok(canonical) => {
                                                 file_aliases.insert(key, canonical);
                                             }
@@ -703,10 +757,12 @@ pub fn evaluate_report(
                     );
 
                     if !matched.is_empty() {
+                        let mut assumption_index = None;
                         for reg_entry in matched {
                             check_verdict_against_entry(
                                 reg_entry,
                                 target_rec,
+                                &mut assumption_index,
                                 Some(&display_name),
                                 &mut violations,
                             );
