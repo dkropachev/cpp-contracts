@@ -1,6 +1,6 @@
 //! Packaged & SHA-256 pinned `.antt` libraries embedded directly into `contracts-antt`.
 //!
-//! All 25 verification, lifetime, asynchronous, and preservation `.antt` modules
+//! All 26 verification, lifetime, asynchronous, and preservation `.antt` modules
 //! are embedded verbatim via `include_str!` alongside their pinned `manifest.json`
 //! SHA-256 digests.
 
@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::auditor::require_constructive_source;
 use crate::error::AnTTError;
 
-/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 25 `.antt` modules.
+/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 26 `.antt` modules.
 pub const EMBEDDED_MANIFEST_JSON: &str = include_str!("../antt/manifest.json");
 
 /// On-disk/embedded manifest entry for a packaged `.antt` library.
@@ -48,7 +48,7 @@ pub struct PackagedLibrary {
     pub content: &'static str,
 }
 
-/// All 25 packaged `.antt` libraries across verification, lifetime, asynchronous,
+/// All 26 packaged `.antt` libraries across verification, lifetime, asynchronous,
 /// and preservation domains, embedded verbatim at compile time.
 pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     PackagedLibrary {
@@ -196,6 +196,14 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
         content: include_str!("../antt/verification/Interference.antt"),
     },
     PackagedLibrary {
+        id: "verification/LifetimeTokens",
+        domain: "verification",
+        module_name: "LifetimeTokens",
+        relative_path: "verification/LifetimeTokens.antt",
+        is_template: false,
+        content: include_str!("../antt/verification/LifetimeTokens.antt"),
+    },
+    PackagedLibrary {
         id: "verification/Loans",
         domain: "verification",
         module_name: "Loans",
@@ -253,7 +261,7 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     },
 ];
 
-/// Return all 25 packaged `.antt` libraries.
+/// Return all 26 packaged `.antt` libraries.
 pub fn all_packaged_libraries() -> &'static [PackagedLibrary] {
     PACKAGED_LIBRARIES
 }

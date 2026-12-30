@@ -22,6 +22,7 @@ mod events;
 mod ownership;
 mod loans;
 mod origins;
+mod safety_analysis;
 
 extern crate rustc_abi;
 extern crate rustc_ast;
@@ -2300,7 +2301,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             && !self.tcx.asyncness(*callee_def_id).is_async()
                             && self.tcx.fn_sig(*callee_def_id).instantiate_identity().skip_binder().safety()
                                 != Safety::Unsafe
-                            && !extract_doc_contracts(self.tcx, local).is_empty()
+                            && !extract_doc_contracts(self.tcx, local, &safety_analysis::TraitContractTable::empty()).is_empty()
                     }) {
                         let Some(next) = *target else {
                             return Err("non-returning call requires an outcome proof".into());
@@ -4267,10 +4268,28 @@ fn extract_mir_safety<'tcx>(
         })
         .collect();
 
+    let mir_sha256 = safety_analysis::compute_mir_sha256(tcx, body);
+    let sig_is_unsafe = matches!(
+        tcx.def_kind(local_def_id),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) && tcx
+        .fn_sig(local_def_id)
+        .instantiate_identity()
+        .skip_binder()
+        .safety()
+        .is_unsafe();
+    let covariant_lifetime_erasure = if has_unsafe_block || sig_is_unsafe {
+        safety_analysis::analyze_covariant_lifetime_erasure(tcx, local_def_id, body)
+    } else {
+        Json::Null
+    };
+
     let _ = discharged_assert_blocks;
 
     Json::obj(vec![
         ("has_unsafe_block", Json::Bool(has_unsafe_block)),
+        ("mir_sha256", Json::Str(mir_sha256)),
+        ("covariant_lifetime_erasure", covariant_lifetime_erasure),
         ("has_uninhabited_param", Json::Bool(has_uninhabited_param)),
         ("block_count", Json::Uint(reachable.len() as u128)),
         ("has_normal_return", Json::Bool(has_normal_return)),
@@ -4294,18 +4313,12 @@ fn extract_mir_safety<'tcx>(
     ])
 }
 
-#[allow(deprecated)]
-fn extract_doc_contracts(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Vec<String> {
-    let mut out = Vec::new();
-    for attr in tcx.get_all_attrs(local_def_id) {
-        if let Some(doc) = attr.doc_str() {
-            let s = doc.as_str();
-            if s.starts_with("cpp_contracts_meta_v1:") {
-                out.push(s.to_owned());
-            }
-        }
-    }
-    out
+fn extract_doc_contracts(
+    tcx: TyCtxt<'_>,
+    local_def_id: LocalDefId,
+    trait_contracts: &safety_analysis::TraitContractTable,
+) -> Vec<String> {
+    safety_analysis::extract_doc_contracts_with_traits(tcx, local_def_id, trait_contracts)
 }
 
 // A parameter can be flattened only when its accessed scalar state is captured
@@ -4592,7 +4605,11 @@ fn slice_offsets<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<u128> {
     offsets
 }
 
-fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option<Json> {
+fn extract_function<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    trait_contracts: &safety_analysis::TraitContractTable,
+) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
     if !matches!(def_kind, rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn) {
@@ -4606,7 +4623,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     // def_span stops at the signature. Evidence must also change on a
     // body-only edit, even when the typed MIR happens to stay identical.
     let span = tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local_def_id));
-    let contracts = extract_doc_contracts(tcx, local_def_id);
+    let contracts = extract_doc_contracts(tcx, local_def_id, trait_contracts);
     let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
@@ -5100,11 +5117,12 @@ impl Callbacks for ExtractCallbacks {
         let (field, records) = if self.coverage {
             ("coverage", coverage::collect(tcx))
         } else {
+            let trait_contracts = safety_analysis::TraitContractTable::collect(tcx);
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();
             for local_def_id in tcx.hir_body_owners() {
-                if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
+                if let Some(mut fn_json) = extract_function(tcx, local_def_id, &trait_contracts) {
                     if let Json::Obj(fields) = &mut fn_json {
                         if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
                             selected.push((local_def_id, functions.len()));
