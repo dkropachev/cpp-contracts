@@ -27,6 +27,10 @@ pub use includes::{
     IncludeDelimiter, IncludeDirective, PinnedHeader, TransitiveIncludesResult,
     DEFAULT_INCLUDE_DIRS,
 };
+pub use infer::{
+    infer_specs_for_sidecar, infer_specs_in_repo, synthesize_concrete_clause_for_target,
+    validate_pure_virtual_liskov, InferOptions, InferReport, LiskovViolation,
+};
 pub use parser::{
     parse_cpp_stub, parse_progress_clause_text, parse_sidecar_str, qualified_name_from_selector,
     summarize_spec_richness, verify_monotonic_preservation, verify_structural_preservation,

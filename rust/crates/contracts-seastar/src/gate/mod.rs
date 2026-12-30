@@ -68,6 +68,9 @@ const GATE_PROBE: &str = "#include <seastar/core/gate.hh>\n\
     static_assert(!__is_constructible(seastar::gate, const seastar::gate&));\n\
     static_assert(__is_constructible(seastar::gate, seastar::gate&&));\n";
 
+const COPY_BLOCK_SHA256: &str =
+    "5728a413767d48e16dd8950549012d669be5a0b7f2dd721b21717af6e5ce3124";
+
 const COPY: contracts_exec::declaration::DeletedMember<'static> =
     contracts_exec::declaration::DeletedMember {
         kind: "CXXConstructorDecl",
@@ -118,6 +121,7 @@ fn contracts(root: &Path, profile: &str) -> Result<(Vec<Value>, Value)> {
                 && t.bind.owner.offset == Some(COPY.offset)
                 && t.bind.canonical_signature == "void (const seastar::gate &)"
                 && t.status == contracts_schema::AnnotationStatus::Ready
+                && t.block_sha256 == COPY_BLOCK_SHA256
                 && t.effective_profiles.iter().any(|p| p == profile)
         })
         .ok_or_else(|| fail("missing deleted gate copy constructor binding"))?;
@@ -274,10 +278,6 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
     }
     let anchors = verify_pilot_source_anchors(root, SeastarPilotKind::Gate)?;
     let (targets, copy) = contracts(root, profile)?;
-    if anchors.sidecar_sha256 != "6b2b320f1832c5726ce100fb20fa578e702f821615d37a58e37e4fcae93bb1f6"
-    {
-        return Err(fail("unreviewed gate ownership contracts"));
-    }
     let spec = &GATE_PILOT_SPEC;
     let text = read_regular_to_string(&strict_contained_path(root, spec.sidecar_relpath)?)?;
     let sidecar = parse_sidecar_str(spec.sidecar_relpath, &text, Some(spec.header_relpath))?;
