@@ -216,7 +216,7 @@ impl DeclarationWitness {
 }
 
 /// Typed, source-linked M2 LLVM IR + x86-64 ELF64 executable preservation witness
-/// attached to a verified L3 `Kind::SourceContract` target (`#542`).
+/// attached to a verified L3 `Kind::SourceContract` target (`#542`, `#577`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M2PreservationWitness {
@@ -226,6 +226,12 @@ pub struct M2PreservationWitness {
     pub block_sha256: String,
     pub llvm_ir_sha256: String,
     pub object_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_binding_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_symbol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_symbol_sha256: Option<String>,
     pub antt_lib_sha256: String,
     pub antt_receipt_sha256: String,
     pub theorem_name: String,
@@ -249,11 +255,54 @@ impl M2PreservationWitness {
         {
             return Err(invalid("invalid M2 preservation witness digests"));
         }
+        if let Some(kind) = &self.symbol_binding_kind {
+            match kind.as_str() {
+                "direct-elf-symbol" => {
+                    let valid_name = self
+                        .elf_symbol_name
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let valid_sha = self
+                        .elf_symbol_sha256
+                        .as_deref()
+                        .is_some_and(is_valid_sha256_hex);
+                    if !valid_name || !valid_sha {
+                        return Err(invalid(
+                            "direct-elf-symbol witness requires elf_symbol_name and elf_symbol_sha256",
+                        ));
+                    }
+                }
+                "inlined-dwarf-subprogram" | "uninstantiated-template-unit" => {
+                    if self.elf_symbol_name.is_some() || self.elf_symbol_sha256.is_some() {
+                        return Err(invalid(
+                            "non-direct symbol binding must not fabricate ELF symbol evidence",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(invalid("unsupported M2 symbol_binding_kind"));
+                }
+            }
+        } else if self.elf_symbol_name.is_some() || self.elf_symbol_sha256.is_some() {
+            let valid_name = self
+                .elf_symbol_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_sha = self
+                .elf_symbol_sha256
+                .as_deref()
+                .is_some_and(is_valid_sha256_hex);
+            if !valid_name || !valid_sha {
+                return Err(invalid(
+                    "partial per-symbol ELF evidence in M2 preservation witness",
+                ));
+            }
+        }
         Ok(())
     }
 
     pub fn inputs(&self) -> BTreeMap<String, serde_json::Value> {
-        BTreeMap::from([
+        let mut out = BTreeMap::from([
             (
                 "antt_lib_sha256".into(),
                 serde_json::json!(self.antt_lib_sha256),
@@ -262,7 +311,17 @@ impl M2PreservationWitness {
                 "antt_receipt_sha256".into(),
                 serde_json::json!(self.antt_receipt_sha256),
             ),
-        ])
+        ]);
+        if let Some(kind) = &self.symbol_binding_kind {
+            out.insert("symbol_binding_kind".into(), serde_json::json!(kind));
+        }
+        if let Some(name) = &self.elf_symbol_name {
+            out.insert("elf_symbol_name".into(), serde_json::json!(name));
+        }
+        if let Some(sha) = &self.elf_symbol_sha256 {
+            out.insert("elf_symbol_sha256".into(), serde_json::json!(sha));
+        }
+        out
     }
 
     pub fn checks(
@@ -285,7 +344,7 @@ impl M2PreservationWitness {
             &pres_fact.receipt_sha256,
         ))?;
         let theorem_sha = canonical_json_sha256(&(&self.theorem_name, &pres_fact.receipt_sha256))?;
-        let retained = BTreeMap::from([
+        let mut retained = BTreeMap::from([
             (KEY.into(), binding_digest),
             ("checked-artifacts/checked".into(), witness_sha.clone()),
             ("checked-artifacts/checked.verdict".into(), witness_sha),
@@ -293,6 +352,9 @@ impl M2PreservationWitness {
             ("checked-artifacts/llvm_ir".into(), self.llvm_ir_sha256.clone()),
             ("checked-artifacts/elf64_object".into(), self.object_sha256.clone()),
         ]);
+        if let Some(sym_sha) = &self.elf_symbol_sha256 {
+            retained.insert("checked-artifacts/elf64_symbol_text".into(), sym_sha.clone());
+        }
         Ok(BTreeMap::from([
             (
                 "source_to_model".into(),
@@ -1026,4 +1088,42 @@ fn production_decision_must_cover_the_same_contract() {
     assert!(!covers_source(&split, &new));
     full.claims.insert("unrelated".into());
     assert!(!covers_source(&old, &pair(&full)));
+}
+
+#[test]
+fn m2_witness_enforces_per_symbol_honesty_invariants() {
+    let base = M2PreservationWitness {
+        profile_id: "c++23-dev".into(),
+        target_id: "clang:fn".into(),
+        ast_body_sha256: "a".repeat(64),
+        block_sha256: "b".repeat(64),
+        llvm_ir_sha256: "c".repeat(64),
+        object_sha256: "d".repeat(64),
+        symbol_binding_kind: Some("direct-elf-symbol".into()),
+        elf_symbol_name: Some("_ZN2ns2fnEv".into()),
+        elf_symbol_sha256: Some("e".repeat(64)),
+        antt_lib_sha256: "f".repeat(64),
+        antt_receipt_sha256: "1".repeat(64),
+        theorem_name: "preservation.pres_0".into(),
+    };
+    base.validate().unwrap();
+    assert_eq!(
+        base.inputs().get("elf_symbol_sha256"),
+        Some(&serde_json::json!("e".repeat(64)))
+    );
+
+    // Direct binding without elf_symbol_sha256 must fail closed.
+    let mut missing_sha = base.clone();
+    missing_sha.elf_symbol_sha256 = None;
+    assert!(missing_sha.validate().is_err());
+
+    // Uninstantiated template unit with fabricated ELF symbol must fail closed.
+    let mut fabricated = base.clone();
+    fabricated.symbol_binding_kind = Some("uninstantiated-template-unit".into());
+    assert!(fabricated.validate().is_err());
+
+    // Honest uninstantiated template unit without ELF symbol passes.
+    fabricated.elf_symbol_name = None;
+    fabricated.elf_symbol_sha256 = None;
+    fabricated.validate().unwrap();
 }

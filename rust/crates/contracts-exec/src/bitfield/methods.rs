@@ -342,8 +342,13 @@ pub fn compile_record_methods(
     include: &Path,
     spec: &RecordMethods<'_>,
 ) -> Result<Value> {
-    if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
-        return Err(invalid());
+    let debug = flags.iter().any(|f| f.starts_with("-fsanitize="));
+    if debug {
+        for sanitizer in ["address", "undefined", "vptr"] {
+            if !flags.contains(&format!("-fsanitize={sanitizer}")) {
+                return Err(invalid());
+            }
+        }
     }
     let (header, record, predicate, length_method) =
         (spec.header, spec.record, spec.predicate, spec.length_method);
@@ -366,12 +371,15 @@ pub fn compile_record_methods(
     {
         return Err(invalid());
     }
-    let source = format!(
+    let mut source = format!(
         "#include <{header}>\n\
          #include <cstdint>\n\
          extern \"C\" bool check_predicate({record} &x) {{ return x.{predicate}(); }}\n\
          extern \"C\" uint64_t check_length({record} &x) {{ return x.{length_method}(); }}\n"
     );
+    if debug {
+        source.push_str("int main() {return 0;}\n");
+    }
     std::fs::create_dir_all(work).map_err(|e| ExecError::Extraction(e.to_string()))?;
     contracts_schema::atomic_write_bytes(&work.join("methods.cc"), source.as_bytes())?;
 
@@ -392,6 +400,42 @@ pub fn compile_record_methods(
         }
         String::from_utf8(out.stdout).map_err(|_| invalid())
     };
+
+    if debug {
+        let dump = invoke(
+            &[
+                "-fPIE",
+                "-g0",
+                "-Xclang",
+                "-fdump-record-layouts",
+                "-S",
+                "-emit-llvm",
+                "methods.cc",
+                "-o",
+                "methods.ll",
+            ],
+            true,
+        )?;
+        invoke(&["-fPIE", "-c", "-O2", "methods.ll", "-o", "methods.o"], false)?;
+        invoke(
+            &[
+                "-pie",
+                "-fsanitize=address,undefined,vptr",
+                "methods.o",
+                "-o",
+                "methods.pie",
+            ],
+            false,
+        )?;
+        let mut result = super::sanitized::verify_methods(work, &dump, spec)?;
+        if read_regular_to_string(&work.join("methods.cc"))? != source {
+            return Err(invalid());
+        }
+        result["probe"] = json!(source);
+        result["compiler"] = json!(compiler);
+        result["flags"] = json!(flags);
+        return Ok(result);
+    }
 
     let dump = invoke(
         &[

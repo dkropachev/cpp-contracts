@@ -139,9 +139,6 @@ fn check_frame_header_methods(
     let mut out = BTreeMap::new();
     for &profile in SEASTAR_DECLARED_PROFILES {
         let flags = crate::gate::flags(profile)?;
-        if flags.iter().any(|f| f.starts_with("-fsanitize=")) {
-            continue;
-        }
         let sub = work_dir.join(format!("frame-header-methods-{profile}"));
         if sub.exists() {
             fs::remove_dir_all(&sub).map_err(|source| SeastarError::Io {
@@ -812,20 +809,24 @@ fn real_frame_header_methods() {
     let root = PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
     let work = tempfile::tempdir().unwrap();
     let checks = check_frame_header_methods(&root, work.path(), None).unwrap();
-    assert_eq!(checks.len(), 4);
-    for profile in ["c++23-dev", "c++23-release", "c++26-dev", "c++26-release"] {
+    assert_eq!(checks.len(), 6);
+    for &profile in SEASTAR_DECLARED_PROFILES {
         let entry = &checks[profile];
         assert_eq!(entry["status"], "conditional");
         assert_eq!(entry["executable_outcome"], "unproved");
         assert_eq!(entry["whole_project_complete"], false);
         assert_eq!(entry["batch"]["methods"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            entry["batch"]["linked_image"]["locations"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        let locations = entry["batch"]["linked_image"]["locations"]
+            .as_array()
+            .unwrap();
+        if profile.ends_with("-debug") {
+            assert_eq!(locations.len(), 4);
+            assert_eq!(entry["batch"]["sanitizers"]["shadow_reads"], 2);
+            assert_eq!(entry["batch"]["sanitizers"]["shadow_values"], 256);
+        } else {
+            assert_eq!(locations.len(), 2);
+            assert!(entry["batch"].get("sanitizers").is_none());
+        }
     }
 }
 
