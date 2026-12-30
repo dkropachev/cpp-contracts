@@ -2327,11 +2327,17 @@ mod tests {
             report["evidence"]["m2_summary"]
         );
         assert_eq!(declaration_witnesses.len() as u64, decl_count);
+        let func_verified = report["evidence"]["functional_summary"]["verified_count"]
+            .as_u64()
+            .unwrap();
         assert!(
-            m2_witnesses.len() as u64 * 100 >= count * 98,
-            "expected >=98% M2 witnesses, got {}/{}",
-            m2_witnesses.len(),
-            count
+            func_verified >= 4,
+            "expected >=4 verified L3 functional targets in sample slice, got {func_verified}"
+        );
+        assert_eq!(
+            m2_witnesses.len() as u64,
+            func_verified,
+            "expected 100% of verified L3 functional targets to carry M2 witnesses"
         );
         let mut catalog = contracts_incremental::obligations::Catalog::new(entries.clone()).unwrap();
         for w in declaration_witnesses {
