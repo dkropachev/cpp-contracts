@@ -11,8 +11,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::attestation::{validate_external_attestation, ExternalProofAttestation};
 use crate::deployment::model::{
-    DeploymentManifest, DeploymentManifestValidationSummary,
+    DeploymentManifest, DeploymentManifestValidationSummary, LibraryTrustStatus,
     ALLOWED_ELIMINABLE_UNEXAMINED_BOUNDARIES, DEPLOYMENT_MANIFEST_KIND,
     DEPLOYMENT_MANIFEST_SCHEMA_VERSION, SUPPORTED_DEPLOYMENT_ARCHES,
 };
@@ -94,10 +95,34 @@ fn flag_contradicts_arch(flag: &str, target_arch: &str) -> bool {
     }
 }
 
-/// Validate all schema, architecture, compiler, platform, digest, and boundary
-/// invariants of a `DeploymentManifest` fail-closed.
+/// Validate all schema, architecture, compiler, platform, digest, external
+/// attestation, and boundary invariants of a `DeploymentManifest` fail-closed.
+///
+/// Any `linked_libraries` or `static_archives` entry with
+/// `trust_status = "external-attested"` MUST resolve to a validated
+/// `ExternalProofAttestation` whose `library_elf_sha256` matches the linked
+/// artifact's exact SHA-256 digest (unless external attestation file paths are
+/// declared in `external_attestation_files` for disk-backed resolution).
 pub fn validate_deployment_manifest(
     manifest: &DeploymentManifest,
+) -> Result<DeploymentManifestValidationSummary, BoundaryError> {
+    validate_deployment_manifest_inner(manifest, &[], manifest.external_attestation_files.is_empty())
+}
+
+/// Validate a `DeploymentManifest` fail-closed together with externally loaded
+/// `ExternalProofAttestation`s (enforcing that EVERY `external-attested` linked
+/// library/archive resolves to a validated attestation with an exact SHA-256 match).
+pub fn validate_deployment_manifest_with_attestations(
+    manifest: &DeploymentManifest,
+    extra_attestations: &[ExternalProofAttestation],
+) -> Result<DeploymentManifestValidationSummary, BoundaryError> {
+    validate_deployment_manifest_inner(manifest, extra_attestations, true)
+}
+
+fn validate_deployment_manifest_inner(
+    manifest: &DeploymentManifest,
+    extra_attestations: &[ExternalProofAttestation],
+    require_attestation_resolution: bool,
 ) -> Result<DeploymentManifestValidationSummary, BoundaryError> {
     let mut violations: Vec<PolicyViolation> = Vec::new();
 
@@ -350,6 +375,124 @@ pub fn validate_deployment_manifest(
                 )
                 .with_boundary(boundary_id.clone()),
             );
+        }
+    }
+
+    for (idx, p) in manifest.external_attestation_files.iter().enumerate() {
+        if p.trim().is_empty() {
+            violations.push(PolicyViolation::new(
+                "empty_external_attestation_file",
+                format!("external_attestation_files[{idx}] must not be blank"),
+            ));
+        }
+    }
+    for (idx, p) in manifest.dependency_import_receipts.iter().enumerate() {
+        if p.trim().is_empty() {
+            violations.push(PolicyViolation::new(
+                "empty_dependency_import_receipt_path",
+                format!("dependency_import_receipts[{idx}] must not be blank"),
+            ));
+        }
+    }
+
+    // Validate all inline + externally supplied ExternalProofAttestations fail-closed.
+    let mut seen_att_ids = BTreeSet::new();
+    let mut valid_attestations: Vec<&ExternalProofAttestation> = Vec::new();
+    for att in manifest
+        .external_attestations
+        .iter()
+        .chain(extra_attestations.iter())
+    {
+        if !seen_att_ids.insert(att.id.as_str()) {
+            // Avoid double-counting if caller passed inline attestations in `extra_attestations` too.
+            if manifest.external_attestations.iter().any(|m| m == att)
+                && extra_attestations.iter().any(|e| e == att)
+            {
+                continue;
+            }
+            violations.push(
+                PolicyViolation::new(
+                    "duplicate_external_attestation_id",
+                    format!("duplicate external attestation id `{}`", att.id),
+                )
+                .with_boundary(att.id.clone()),
+            );
+            continue;
+        }
+        match validate_external_attestation(att) {
+            Ok(_) => valid_attestations.push(att),
+            Err(err) => violations.extend(err.violations().iter().cloned()),
+        }
+    }
+
+    if require_attestation_resolution {
+        for lib in &manifest.linked_libraries {
+            if lib.trust_status == LibraryTrustStatus::ExternalAttested {
+                let by_name: Vec<&&ExternalProofAttestation> = valid_attestations
+                    .iter()
+                    .filter(|a| a.soname == lib.soname || a.library_name == lib.soname)
+                    .collect();
+                if by_name.is_empty() {
+                    violations.push(
+                        PolicyViolation::new(
+                            "missing_external_attestation",
+                            format!(
+                                "linked library `{}` has trust_status=\"external-attested\" but no validated ExternalProofAttestation was provided for it",
+                                lib.soname
+                            ),
+                        )
+                        .with_target(lib.soname.clone()),
+                    );
+                } else if !by_name
+                    .iter()
+                    .any(|a| a.library_elf_sha256 == lib.elf_sha256)
+                {
+                    violations.push(
+                        PolicyViolation::new(
+                            "external_attestation_sha256_mismatch",
+                            format!(
+                                "linked library `{}` has elf_sha256 `{}` which does not match any validated ExternalProofAttestation library_elf_sha256",
+                                lib.soname, lib.elf_sha256
+                            ),
+                        )
+                        .with_target(lib.soname.clone()),
+                    );
+                }
+            }
+        }
+        for arch in &manifest.static_archives {
+            if arch.trust_status == LibraryTrustStatus::ExternalAttested {
+                let by_name: Vec<&&ExternalProofAttestation> = valid_attestations
+                    .iter()
+                    .filter(|a| a.soname == arch.name || a.library_name == arch.name)
+                    .collect();
+                if by_name.is_empty() {
+                    violations.push(
+                        PolicyViolation::new(
+                            "missing_external_attestation",
+                            format!(
+                                "static archive `{}` has trust_status=\"external-attested\" but no validated ExternalProofAttestation was provided for it",
+                                arch.name
+                            ),
+                        )
+                        .with_target(arch.name.clone()),
+                    );
+                } else if !by_name
+                    .iter()
+                    .any(|a| a.library_elf_sha256 == arch.archive_sha256)
+                {
+                    violations.push(
+                        PolicyViolation::new(
+                            "external_attestation_sha256_mismatch",
+                            format!(
+                                "static archive `{}` has archive_sha256 `{}` which does not match any validated ExternalProofAttestation library_elf_sha256",
+                                arch.name, arch.archive_sha256
+                            ),
+                        )
+                        .with_target(arch.name.clone()),
+                    );
+                }
+            }
         }
     }
 

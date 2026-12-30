@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::attestation::validate_external_attestation;
 use crate::error::{BoundaryError, PolicyViolation};
 use crate::model::{
     BoundaryClass, BoundaryEntry, BoundaryRegistry, ALLOWED_BOUNDARY_VERDICTS, ALL_VERDICTS,
@@ -826,6 +827,24 @@ pub fn validate_registry(
                         .with_boundary("compiler/ordinary-clang-seastar-executable"),
                     );
                 }
+            }
+        }
+    }
+
+    if !registry.external_attestations.is_empty() {
+        let mut seen_att_ids = BTreeSet::new();
+        for att in &registry.external_attestations {
+            if !seen_att_ids.insert(att.id.as_str()) {
+                violations.push(
+                    PolicyViolation::new(
+                        "duplicate_external_attestation_id",
+                        format!("duplicate external attestation id `{}` in boundary registry", att.id),
+                    )
+                    .with_boundary(att.id.clone()),
+                );
+            }
+            if let Err(err) = validate_external_attestation(att) {
+                violations.extend(err.violations().iter().cloned());
             }
         }
     }

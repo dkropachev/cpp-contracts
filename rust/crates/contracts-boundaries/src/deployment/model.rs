@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::ExternalProofAttestation;
+
 /// Supported `deployment-manifest.toml` schema version.
 pub const DEPLOYMENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -96,6 +98,12 @@ pub struct PinnedDynamicLibrary {
     pub elf_sha256: String,
     /// Trust classification of this dependency.
     pub trust_status: LibraryTrustStatus,
+    /// Optional explicit pinned symbol list for `pinned-tcb` libraries (e.g., `glibc`/`libstdc++`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_symbols: Vec<String>,
+    /// Optional verified caller ABI contracts upheld across this library boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_abi_contracts: Vec<String>,
 }
 
 /// Exact SHA-256 digest pin for a statically linked `.a` archive dependency.
@@ -110,6 +118,12 @@ pub struct PinnedStaticArchive {
     pub archive_sha256: String,
     /// Trust classification of this archive.
     pub trust_status: LibraryTrustStatus,
+    /// Optional explicit pinned symbol list for `pinned-tcb` archives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_symbols: Vec<String>,
+    /// Optional verified caller ABI contracts upheld across this archive boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_abi_contracts: Vec<String>,
 }
 
 /// Top-level Deployment Environment Manifest (`contracts/deployment-manifest.toml`).
@@ -131,6 +145,15 @@ pub struct DeploymentManifest {
     pub static_archives: Vec<PinnedStaticArchive>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eliminated_unexamined_boundaries: Vec<String>,
+    /// Optional inline external formal proof attestations (`#600`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_attestations: Vec<ExternalProofAttestation>,
+    /// Optional paths to standalone external attestation `.toml`/`.json` files (`#600`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_attestation_files: Vec<String>,
+    /// Optional paths to WS-3 `DependencyImportReceipt` JSON files (`#600`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_import_receipts: Vec<String>,
 }
 
 /// Deterministic validation summary for a `DeploymentManifest`.

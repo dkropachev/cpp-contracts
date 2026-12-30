@@ -9,6 +9,7 @@
 use contracts_antt::AnTTRunner;
 use contracts_exec::concurrency_lowering::run_concurrency_lowering_pipeline;
 use contracts_exec::coro_lowering::compile_and_validate_coroutine_source;
+use contracts_exec::ebpf::{verify_ebpf_elf_object, EbpfVerifyOptions};
 use contracts_exec::llvm_ir::{
     discover_compiler, extract_llvm_ir, extract_validation_fixture, probe_compiler_identity,
     verify_llvm_correspondence_dual_kernel, BuildProfile, SourceFunctionSpec,
@@ -151,7 +152,8 @@ pub fn build_delegated_exec_args(
         | ExecCommand::Pilot { json, .. }
         | ExecCommand::Verify { json, .. }
         | ExecCommand::Matrix { json, .. }
-        | ExecCommand::Rust { json, .. } => *json,
+        | ExecCommand::Rust { json, .. }
+        | ExecCommand::Ebpf { json, .. } => *json,
     };
     let fmt = if sub_json { OutputFormat::Json } else { cli.format };
 
@@ -385,6 +387,31 @@ pub fn build_delegated_exec_args(
             }
             if *eval_only {
                 sub.push("--eval-only".to_string());
+            }
+        }
+        ExecCommand::Ebpf {
+            object,
+            program,
+            allowed_helpers,
+            output,
+            ..
+        } => {
+            sub.push("ebpf".to_string());
+            let mapped = map_path_to_container(object, repo_root, "--object")?;
+            sub.push("--object".to_string());
+            sub.push(mapped);
+            if let Some(ref prog) = program {
+                sub.push("--program".to_string());
+                sub.push(prog.clone());
+            }
+            for hid in allowed_helpers {
+                sub.push("--allowed-helper".to_string());
+                sub.push(hid.to_string());
+            }
+            if let Some(ref out_path) = output {
+                let mapped_out = map_path_to_container(out_path, repo_root, "--output")?;
+                sub.push("--output".to_string());
+                sub.push(mapped_out);
             }
         }
     }
@@ -1466,6 +1493,89 @@ pub fn run<W1: Write, W2: Write>(
                 }
                 Err(msg) => {
                     let _ = writeln!(err, "contracts exec rust: {msg}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
+        ExecCommand::Ebpf {
+            object,
+            program,
+            allowed_helpers,
+            output,
+            json,
+        } => {
+            let fmt = if *json { OutputFormat::Json } else { cli.format };
+            match maybe_delegate_container(cli, args, &root, false, true, out, err) {
+                Ok(Some(code)) => return code,
+                Ok(None) => {}
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec ebpf: {msg}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+            let obj_path = if object.is_absolute() || object.exists() {
+                object.clone()
+            } else {
+                let joined = root.join(object);
+                if joined.exists() {
+                    joined
+                } else {
+                    object.clone()
+                }
+            };
+            let opts = EbpfVerifyOptions {
+                program_section: program.clone(),
+                allowed_helpers: allowed_helpers.iter().copied().collect(),
+                ..EbpfVerifyOptions::default()
+            };
+            match verify_ebpf_elf_object(&obj_path, &opts) {
+                Ok(witness) => {
+                    let effective_out = output.as_deref().or(cli.output.as_deref());
+                    if let Err(msg) = write_output_artifact(
+                        effective_out,
+                        "ebpf-verification-witness.json",
+                        &witness,
+                    ) {
+                        let _ = writeln!(err, "contracts exec ebpf: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                    let human = format!(
+                        "contracts exec ebpf `{}` (section=`{}`): {} (insns={}, packet_accesses={}, max_pkt_off={}, bounded_loops={}, helpers={:?}, violations={}, bytecode_sha256={}, fingerprint={})\n",
+                        witness.object_path,
+                        witness.program_section,
+                        if witness.passed { "PASSED" } else { "FAILED" },
+                        witness.instruction_count,
+                        witness.packet_access_count,
+                        witness.max_verified_packet_offset,
+                        witness.bounded_loop_count,
+                        witness.invoked_helpers,
+                        witness.violations.len(),
+                        &witness.bytecode_sha256[..16],
+                        &witness.witness_fingerprint[..16]
+                    );
+                    let md = format!(
+                        "# eBPF Verification Witness (`{}`)\n\n- **Status:** `{}`\n- **Section:** `{}`\n- **Instructions:** `{}`\n- **Packet Accesses:** `{}` (max verified offset `{}`)\n- **Bounded Loops:** `{}`\n- **Invoked Helpers:** `{:?}`\n- **Violations:** `{}`\n- **Bytecode SHA-256:** `{}`\n- **Witness Fingerprint:** `{}`\n",
+                        witness.object_path,
+                        if witness.passed { "PASSED" } else { "FAILED" },
+                        witness.program_section,
+                        witness.instruction_count,
+                        witness.packet_access_count,
+                        witness.max_verified_packet_offset,
+                        witness.bounded_loop_count,
+                        witness.invoked_helpers,
+                        witness.violations.len(),
+                        witness.bytecode_sha256,
+                        witness.witness_fingerprint
+                    );
+                    render_output(fmt, cli.quiet, &witness, &human, &md, out);
+                    if witness.passed {
+                        ExitCode::Pass
+                    } else {
+                        ExitCode::GateFailed
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "contracts exec ebpf: {e}");
                     ExitCode::ToolOrIntegrityError
                 }
             }

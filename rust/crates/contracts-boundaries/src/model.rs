@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::ExternalProofAttestation;
+
 /// Supported boundary registry schema version.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 
@@ -179,6 +181,9 @@ pub struct BoundaryRegistry {
     pub verdict_vocabulary: Option<VerdictVocabulary>,
     pub categories: Vec<CategoryDef>,
     pub entries: Vec<BoundaryEntry>,
+    /// Optional inline external formal proof attestations (`#600`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_attestations: Vec<ExternalProofAttestation>,
 }
 
 impl BoundaryRegistry {

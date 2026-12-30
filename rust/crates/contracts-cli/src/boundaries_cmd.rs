@@ -1,12 +1,14 @@
-//! `contracts boundaries validate|audit|diff`.
+//! `contracts boundaries validate|audit|diff|audit-tcb`.
 
+use contracts_boundaries::deployment::parse_deployment_manifest_toml;
 use contracts_boundaries::{
-    diff_registries, evaluate_report, load_registry, BoundaryError, DiffReport, EvaluationReport,
-    ValidationSummary,
+    diff_registries, evaluate_report, generate_tcb_manifest, load_external_attestation,
+    load_registry, AuditedTcbManifest, BoundaryError, DiffReport, EvaluationReport,
+    TcbAuditOptions, ValidationSummary,
 };
 use contracts_schema::{
-    discover_config, load_config, read_regular_to_string, to_pretty_canonical_json_string,
-    ExitCode,
+    atomic_write_json, discover_config, load_config, read_regular_to_string,
+    reject_symlink_ancestors, to_pretty_canonical_json_string, DependencyImportReceipt, ExitCode,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -207,6 +209,167 @@ pub fn run<W1: Write, W2: Write>(
             } else {
                 ExitCode::GateFailed
             }
+        }
+
+        BoundariesCommand::AuditTcb {
+            manifest,
+            attestations,
+            dependency_receipts,
+            verify_live_files,
+            output,
+            json,
+        } => {
+            let fmt = if *json { OutputFormat::Json } else { cli.format };
+            let manifest_path = if manifest.is_absolute() || manifest.exists() {
+                manifest.clone()
+            } else {
+                let joined = root.join(manifest);
+                if joined.exists() {
+                    joined
+                } else {
+                    manifest.clone()
+                }
+            };
+            let text = match read_regular_to_string(&manifest_path) {
+                Ok(t) => t,
+                Err(e) => {
+                    let err = BoundaryError::from(e);
+                    write_error(fmt, &err, out, err_sink);
+                    return boundary_error_exit(&err);
+                }
+            };
+            let dep_manifest = match parse_deployment_manifest_toml(&text) {
+                Ok(m) => m,
+                Err(e) => {
+                    write_error(fmt, &e, out, err_sink);
+                    return boundary_error_exit(&e);
+                }
+            };
+
+            let mut loaded_atts = Vec::with_capacity(attestations.len());
+            for att_path in attestations {
+                let resolved = if att_path.is_absolute() || att_path.exists() {
+                    att_path.clone()
+                } else {
+                    root.join(att_path)
+                };
+                match load_external_attestation(&resolved) {
+                    Ok((att, _)) => loaded_atts.push(att),
+                    Err(e) => {
+                        write_error(fmt, &e, out, err_sink);
+                        return boundary_error_exit(&e);
+                    }
+                }
+            }
+
+            let mut loaded_receipts = Vec::with_capacity(dependency_receipts.len());
+            for rec_path in dependency_receipts {
+                let resolved = if rec_path.is_absolute() || rec_path.exists() {
+                    rec_path.clone()
+                } else {
+                    root.join(rec_path)
+                };
+                let raw = match read_regular_to_string(&resolved) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let err = BoundaryError::from(e);
+                        write_error(fmt, &err, out, err_sink);
+                        return boundary_error_exit(&err);
+                    }
+                };
+                match serde_json::from_str::<DependencyImportReceipt>(&raw) {
+                    Ok(rec) => loaded_receipts.push(rec),
+                    Err(e) => {
+                        let err = BoundaryError::from(e);
+                        write_error(fmt, &err, out, err_sink);
+                        return boundary_error_exit(&err);
+                    }
+                }
+            }
+
+            let opts = TcbAuditOptions {
+                attestations: loaded_atts,
+                dependency_receipts: loaded_receipts,
+                manifest_dir: manifest_path.parent().map(Path::to_path_buf),
+                verify_live_files: *verify_live_files,
+            };
+
+            match generate_tcb_manifest(&dep_manifest, &opts) {
+                Ok(tcb) => {
+                    let effective_out = output.as_deref().or(cli.output.as_deref());
+                    if let Some(dest) = effective_out {
+                        if let Err(e) = reject_symlink_ancestors(dest, None)
+                            .and_then(|()| atomic_write_json(dest, &tcb))
+                        {
+                            let _ = writeln!(
+                                err_sink,
+                                "contracts boundaries audit-tcb: failed to write `{}`: {e}",
+                                dest.display()
+                            );
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    }
+                    render_tcb_manifest(fmt, &tcb, out);
+                    ExitCode::Pass
+                }
+                Err(e) => {
+                    write_error(fmt, &e, out, err_sink);
+                    boundary_error_exit(&e)
+                }
+            }
+        }
+    }
+}
+
+fn render_tcb_manifest<W: Write>(fmt: OutputFormat, tcb: &AuditedTcbManifest, out: &mut W) {
+    match fmt {
+        OutputFormat::Json => {
+            if let Ok(s) = to_pretty_canonical_json_string(tcb) {
+                let _ = write!(out, "{s}");
+            }
+        }
+        OutputFormat::Markdown => {
+            let _ = writeln!(out, "## Audited Runtime TCB Manifest\n");
+            let _ = writeln!(out, "| Metric | Value |");
+            let _ = writeln!(out, "| --- | --- |");
+            let _ = writeln!(out, "| Target Arch | `{}` |", tcb.target_arch);
+            let _ = writeln!(out, "| Build Profile | `{}` |", tcb.build_profile);
+            let _ = writeln!(
+                out,
+                "| Total Linked Binaries | `{}` |",
+                tcb.counts.total_linked_binaries
+            );
+            let _ = writeln!(
+                out,
+                "| `composed-verified` | `{}` |",
+                tcb.counts.composed_verified_count
+            );
+            let _ = writeln!(
+                out,
+                "| `external-attested` | `{}` |",
+                tcb.counts.external_attested_count
+            );
+            let _ = writeln!(out, "| `pinned-tcb` | `{}` |", tcb.counts.pinned_tcb_count);
+            let _ = writeln!(
+                out,
+                "| `unconditional_proved` | `{}` |",
+                tcb.unconditional_proved
+            );
+            let _ = writeln!(out, "| Fingerprint | `{}` |", tcb.manifest_fingerprint);
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "Audited runtime TCB manifest PASSED (arch={}, profile={}, total={}, composed-verified={}, external-attested={}, pinned-tcb={}, unconditional_proved={}, fingerprint={})",
+                tcb.target_arch,
+                tcb.build_profile,
+                tcb.counts.total_linked_binaries,
+                tcb.counts.composed_verified_count,
+                tcb.counts.external_attested_count,
+                tcb.counts.pinned_tcb_count,
+                tcb.unconditional_proved,
+                &tcb.manifest_fingerprint[..16]
+            );
         }
     }
 }

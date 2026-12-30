@@ -15,11 +15,15 @@
 //!   `unconditional_proved` remains `false` whenever any `pinned-tcb` / `external-attested`
 //!   library, dynamic loader, or kernel boundary remains (honoring WS-0).
 
+use contracts_boundaries::attestation::{
+    load_external_attestation, validate_external_attestation, ExternalProofAttestation,
+};
 use contracts_boundaries::deployment::{
     build_flags_digest, deployment_manifest_digest, load_deployment_manifest,
-    verify_manifest_kernel_conformance_receipt, CompilerPin, DeploymentManifest,
-    DeploymentPlatform, LibraryTrustStatus, VerifiedKernelReceiptPin,
-    BINARY_DEPLOYMENT_CERTIFICATE_KIND, BINARY_DEPLOYMENT_CERTIFICATE_SCHEMA_VERSION,
+    validate_deployment_manifest_with_attestations, verify_manifest_kernel_conformance_receipt,
+    CompilerPin, DeploymentManifest, DeploymentPlatform, LibraryTrustStatus,
+    VerifiedKernelReceiptPin, BINARY_DEPLOYMENT_CERTIFICATE_KIND,
+    BINARY_DEPLOYMENT_CERTIFICATE_SCHEMA_VERSION,
 };
 use contracts_boundaries::PolicyViolation;
 use contracts_schema::{
@@ -1240,6 +1244,48 @@ pub fn verify_linked_binary_deployment(
 
     let mut violations: Vec<PolicyViolation> = Vec::new();
     let expected_machine = expected_elf_machine(&manifest.target_arch)?;
+
+    // 0. Resolve any external formal proof attestations declared in the manifest and
+    // verify every `trust_status = "external-attested"` dependency against them fail-closed.
+    let mut loaded_attestations: Vec<ExternalProofAttestation> = Vec::new();
+    for att_ref in &manifest.external_attestation_files {
+        let att_path = resolve_manifest_relative(manifest_dir, att_ref);
+        match load_external_attestation(&att_path) {
+            Ok((att, _)) => loaded_attestations.push(att),
+            Err(err) => {
+                if err.violations().is_empty() {
+                    violations.push(PolicyViolation::new(
+                        "external_attestation_load_error",
+                        format!(
+                            "failed to load external attestation `{}`: {err}",
+                            att_path.display()
+                        ),
+                    ));
+                } else {
+                    violations.extend(err.violations().iter().cloned());
+                }
+            }
+        }
+    }
+    for att in &manifest.external_attestations {
+        if let Err(err) = validate_external_attestation(att) {
+            violations.extend(err.violations().iter().cloned());
+        }
+    }
+    if !loaded_attestations.is_empty() || !manifest.external_attestation_files.is_empty() {
+        if let Err(err) =
+            validate_deployment_manifest_with_attestations(&manifest, &loaded_attestations)
+        {
+            if err.violations().is_empty() {
+                violations.push(PolicyViolation::new(
+                    "external_attestation_validation_error",
+                    err.to_string(),
+                ));
+            } else {
+                violations.extend(err.violations().iter().cloned());
+            }
+        }
+    }
 
     // 1. ELF64 machine, entry, and memory-protection hygiene.
     if elf.machine != expected_machine {

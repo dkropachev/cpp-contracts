@@ -442,6 +442,33 @@ pub enum BoundariesCommand {
         #[arg(long)]
         no_path_check: bool,
     },
+
+    /// Generate and validate an audited runtime TCB manifest from a deployment manifest (#600)
+    AuditTcb {
+        /// Path to deployment-manifest.toml
+        #[arg(long)]
+        manifest: PathBuf,
+
+        /// Optional external formal proof attestation TOML/JSON file (repeatable)
+        #[arg(long = "attestation", value_name = "PATH")]
+        attestations: Vec<PathBuf>,
+
+        /// Optional WS-3 DependencyImportReceipt JSON file (repeatable)
+        #[arg(long = "dependency-receipt", value_name = "PATH")]
+        dependency_receipts: Vec<PathBuf>,
+
+        /// Verify live on-disk ELF/archive SHA-256 digests of every linked binary
+        #[arg(long)]
+        verify_live_files: bool,
+
+        /// Optional output path to write the sealed AuditedTcbManifest JSON
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Emit canonical JSON output (shorthand for `--format json`)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1230,6 +1257,24 @@ pub enum ExecCommand {
         /// Explicit path to AnTT standard library root
         #[arg(long)]
         antt_root: Option<PathBuf>,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify an eBPF ELF64 (EM_BPF=247) object fail-closed and emit a SHA-256-sealed witness (#600)
+    Ebpf {
+        /// Path to Clang-compiled eBPF ELF64 `.o` object
+        #[arg(long)]
+        object: PathBuf,
+        /// Optional ELF section name of the BPF program (e.g., `xdp`, `tc`, `.text`)
+        #[arg(long)]
+        program: Option<String>,
+        /// Approved BPF helper numeric ID (repeatable; deny-by-default if omitted)
+        #[arg(long = "allowed-helper", value_name = "ID")]
+        allowed_helpers: Vec<i32>,
+        /// Optional output path to write the sealed EbpfVerificationWitness JSON
+        #[arg(long)]
+        output: Option<PathBuf>,
         /// Emit canonical JSON output
         #[arg(long)]
         json: bool,
