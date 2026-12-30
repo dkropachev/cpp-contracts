@@ -1367,6 +1367,8 @@ fn verify_in_plan(
                 .ok_or("missing receiver premises")?
                 .push(json!(if matches!(selection, Selection::Reference(_)) {
                     sanitized::STORAGE_PREMISE
+                } else if backend["record"]["record_align"] == 16 {
+                    sanitized::ALIGNED_EMPTY_PREMISE
                 } else {
                     sanitized::PREMISE
                 }));

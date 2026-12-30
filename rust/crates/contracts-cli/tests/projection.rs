@@ -943,6 +943,17 @@ struct flags : base {
         }
         fs::write(&path, &image).unwrap();
     }
+    for (index, lhs, ok, wrong) in [
+        (0, "result == true", "result", "!result"),
+        (1, "result == false", "!result", "result"),
+    ] {
+        fs::write(&spec, specs[index].to_string()).unwrap();
+        fs::write(&side, contracts.replace(lhs, ok)).unwrap();
+        debug(ExitCode::Pass);
+        fs::write(&side, contracts.replace(lhs, wrong)).unwrap();
+        debug(ExitCode::ToolOrIntegrityError);
+    }
+    fs::write(&side, &contracts).unwrap();
     fs::write(&spec, specs[2].to_string()).unwrap();
     debug(ExitCode::ToolOrIntegrityError);
     fs::write(&config, dev).unwrap();
@@ -2933,5 +2944,80 @@ int main() { return 0; }
             fs::write(&image, changed).unwrap();
             check(ExitCode::ToolOrIntegrityError);
         }
+    }
+}
+
+#[test]
+fn debug_empty_method_binds_each_preserved_field_and_alignment() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("contracts")).unwrap();
+    fs::create_dir(root.join("include")).unwrap();
+    configure(root);
+    let config = root.join("contracts.toml");
+    let dev = fs::read_to_string(&config).unwrap();
+    fs::write(&config, dev.replace("mode = \"dev\"", "mode = \"debug\"")).unwrap();
+    let side = root.join("include/view.cc.contracts.hpp");
+    let spec = root.join("spec.json");
+    let image = root.join("app");
+    let id = format!("clang:{}", "a".repeat(64));
+    for (word, mask) in [("unsigned long", 7), ("__int128", 15)] {
+        let body = format!(
+            "namespace demo {{
+struct view {{
+ {word} first;
+ bool second;
+ void done() noexcept {{}}
+}};
+auto keep = &view::done;
+}}
+int main() {{ return 0; }}
+"
+        );
+        fs::write(root.join("include/view.cc"), &body).unwrap();
+        let offset = body.find("done(").unwrap();
+        let bind = json!({"id":id,"owner":{"file":"include/view.cc","line":5,"column":7,"offset":offset},
+            "ownership":"definition","canonical_signature":"void () noexcept","qualifiers":{"const":false,"static":false,"exception_specification":4,"ref":"none"},
+            "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+        let contract = format!("//@ target demo::view::done() noexcept\n//@ bind {bind}\n//@ status ready\n//@ requires true\n//@ ensures self.first == old(self.first)\n//@ ensures self.second == old(self.second)\n//@ throws false\n//@ modifies nothing\nvoid contract_aaaaaaaaaaaaaaaaaaaa(view& self) noexcept;\n");
+        fs::write(&side, &contract).unwrap();
+        fs::write(
+            &spec,
+            json!({"target_id":id,"preserves":["first","second"]}).to_string(),
+        )
+        .unwrap();
+        let check = build_mode(root, true);
+        let report = check(ExitCode::Pass);
+        let backend = &report["binding"]["backend"];
+        assert_eq!(backend["record"]["record_align"], mask + 1);
+        let loc = &backend["linked_image"]["locations"][0];
+        assert_eq!(loc["size"], 69);
+        let pos = loc["file_offset"].as_u64().unwrap() as usize;
+        let original = fs::read(&image).unwrap();
+        assert_eq!(original[pos + 30], mask);
+        let fail = ExitCode::ToolOrIntegrityError;
+        for site in [30, 43, 59, 68] {
+            let mut altered = original.clone();
+            altered[pos + site] ^= 8;
+            fs::write(&image, altered).unwrap();
+            check(fail);
+        }
+        fs::write(&image, original).unwrap();
+        fs::write(
+            &side,
+            contract.replace("old(self.second)", "old(self.first)"),
+        )
+        .unwrap();
+        check(fail);
+        fs::write(&side, &contract).unwrap();
+        fs::write(
+            &spec,
+            json!({"target_id":id,"preserves":["first"]}).to_string(),
+        )
+        .unwrap();
+        check(fail);
     }
 }

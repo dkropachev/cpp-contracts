@@ -1325,10 +1325,15 @@ handlers. It assumes the shadow mapping and excludes invalid accesses.
 #### Checking a sanitized receiver in Debug
 
 For a Boolean literal, an inline null pointer return, a short string
-literal or an empty method with entry conditions, the checker recognizes
-one Clang UBSan receiver check. The empty method may take one record
-reference. The exact LLVM
-and x86-64 sequences test for a nonzero address with three zero low bits.
+literal or an empty method, the checker recognizes one Clang UBSan
+receiver check. Boolean literals support both equality and the equivalent
+`result` or `!result` postcondition. For a parameterless inline method,
+list all fields in `preserves` in clause order. A method with an entry
+invariant may also take one record reference when defined out of line.
+
+The LLVM and x86-64 sequences check a nonzero receiver address. The
+alignment mask must match the record layout. The usual mask is 7.
+A parameterless empty inline method on a 16-byte aligned record uses 15.
 The checker verifies the conditional jump, both sanitizer relocations, the
 linked writable descriptor mapping and the direct call target
 `__ubsan_handle_type_mismatch_v1`. The report records the offsets and
@@ -1342,8 +1347,9 @@ full MOVABS immediate and requires it to fit the 32-bit address model.
 The proof covers the address and nullness. It assumes the loaded mapping
 is stable and leaves dereferences and pointer provenance to callers.
 
-The caller supplies a live receiver aligned to eight bytes and 40 bytes
-of private writable stack below a valid return address. The bridge checks
+The caller supplies a live receiver aligned as specified by the record
+and private writable stack below a valid return address. Check the
+premises for the required stack size (24 or 40 bytes). The bridge checks
 the branch decision and preservation of the saved base and return address.
 The result applies only on the path that skips the call. It makes no claim
 about invalid receivers, descriptor contents or sanitizer runtime behavior.
