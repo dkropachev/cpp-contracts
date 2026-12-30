@@ -310,3 +310,172 @@ fn zero_count_binds_the_specialization_positive_domain_and_adjustment() {
         run(fail);
     }
 }
+
+#[test]
+fn byte_reversal_follows_the_selected_definition_and_exact_permutation() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    configure(root);
+    let id = format!("clang:{}", "c".repeat(64));
+    let header = root.join("include/reverse.hh");
+    let side = root.join("include/reverse.hh.contracts.hpp");
+    let spec = root.join("contracts/decisions.json");
+    let source = "namespace demo {
+using word = unsigned int;
+inline word flip(word v) { return __builtin_bswap32(v); }
+inline int convert(int x) { return flip(x); }
+}
+";
+    let offset = source.find("convert(").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/reverse.hh","line":4,"column":offset-source[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"int (int)",
+        "qualifiers":{"const":false,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::convert(int)\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt endian_swap_32_bijection(x, result) -> bool\n//@ requires true\n//@ ensures endian_swap_32_bijection(x, result)\n//@ throws false\n//@ modifies nothing\nint contract_cccccccccccccccccccc(int x);\n");
+    fs::write(
+        &spec,
+        json!([{"target_id":id,"byte_reverse":32}]).to_string(),
+    )
+    .unwrap();
+    fs::write(&side, &contract).unwrap();
+    let run = |text: &str, expected| {
+        fs::write(&header, text).unwrap();
+        let (mut out, mut err) = (vec![], vec![]);
+        let exit = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "decisions",
+                "--profile",
+                "demo",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(exit, expected, "{}", String::from_utf8_lossy(&err));
+        if exit == ExitCode::Pass {
+            let report: Value = serde_json::from_slice(&out).unwrap();
+            let item = &report["checks"][&id];
+            assert_eq!(item["check"]["lanes"], json!([3, 2, 1, 0]));
+            assert_eq!(item["executable_outcome"], "unproved");
+            assert_eq!(item["antt_receipt"]["dual_kernel"]["axioms_none_count"], 8);
+        }
+    };
+    run(source, ExitCode::Pass);
+    let fail = ExitCode::ToolOrIntegrityError;
+    for (a, b) in [
+        ("flip(x)", "flip(1)"),
+        ("flip(x)", "flip(x) + 1"),
+        ("flip(x)", "flip(flip(x))"),
+        ("bswap32", "bswap16"),
+        ("flip(x)", "convert(x)"),
+    ] {
+        run(&source.replace(a, b), fail);
+    }
+    // Keep the bound wrapper location fixed when mutating the helper.
+    let masked = source.replace(
+        "inline word flip(word v) { return __builtin_bswap32(v); }",
+        "static inline word flip(word v) { return ((v & 0xff000000U) >> 24) | ((v & 0x00ff0000U) >> 8) | ((v & 0x0000ff00U) << 8) | ((v & 0x000000ffU) << 24); }",
+    );
+    let mut mask_bind = bind.clone();
+    mask_bind["owner"]["offset"] = json!(masked.find("convert(").unwrap());
+    fs::write(
+        &side,
+        contract.replace(&bind.to_string(), &mask_bind.to_string()),
+    )
+    .unwrap();
+    run(&masked, ExitCode::Pass);
+    for (a, b) in [
+        ("0xff000000", "0xf0000000"),
+        ("0x00ff0000", "0xff000000"),
+        (">> 24", ">> 16"),
+        ("<< 24", "<< 23"),
+        ("<< 24", "<< 32"),
+        ("<< 8", ">> 8"),
+        (" | ", " + "),
+    ] {
+        run(&masked.replace(a, b), fail);
+    }
+    for (a, b) in [
+        (
+            "int contract_cccccccccccccccccccc(int x)",
+            "float contract_cccccccccccccccccccc(float x)",
+        ),
+        ("target demo::convert(int)", "target demo::convert(short)"),
+        ("throws false", "throws true"),
+        ("modifies nothing", "modifies x"),
+        ("32_bijection", "16_bijection"),
+        ("requires true", "requires false"),
+    ] {
+        fs::write(&side, contract.replace(a, b)).unwrap();
+        run(source, fail);
+    }
+}
+
+#[test]
+fn byte_reversal_checks_the_signed_promotions_before_truncation() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    configure(root);
+    let id = format!("clang:{}", "c".repeat(64));
+    let source = "namespace demo {
+using word = unsigned short;
+static inline word swap(word x) { return ((x & 255) << 8) | (x >> 8); }
+}
+";
+    let offset = source.find("swap(").unwrap();
+    let bind = json!({"id":id,"owner":{"file":"include/reverse.hh","line":3,"column":offset-source[..offset].rfind('\n').unwrap(),"offset":offset},
+        "ownership":"definition","canonical_signature":"unsigned short (unsigned short)",
+        "qualifiers":{"const":false,"static":false,"exception_specification":0,"ref":"none"},
+        "profiles":{"demo":{}},"template_parameters":[],"template_context":[]});
+    let contract=format!("//@ target demo::swap(unsigned short)\n//@ bind {bind}\n//@ status ready\n//@ pure\n//@ antt endian_swap_16_bijection(x, result) -> bool\n//@ requires true\n//@ ensures endian_swap_16_bijection(x, result)\n//@ throws false\n//@ modifies nothing\nword contract_cccccccccccccccccccc(word x);\n");
+    fs::write(
+        root.join("contracts/decisions.json"),
+        json!([{"target_id":id,"byte_reverse":16}]).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("include/reverse.hh.contracts.hpp"), contract).unwrap();
+    for (expr, expected) in [
+        ("x & 255", ExitCode::Pass),
+        (
+            "(x & 255) | ((x & 255) << 16)",
+            ExitCode::ToolOrIntegrityError,
+        ),
+        (
+            "(x & 255) | ((x & 255) << 24)",
+            ExitCode::ToolOrIntegrityError,
+        ),
+        ("x & 127", ExitCode::ToolOrIntegrityError),
+    ] {
+        fs::write(
+            root.join("include/reverse.hh"),
+            source.replace("x & 255", expr),
+        )
+        .unwrap();
+        let (mut out, mut err) = (vec![], vec![]);
+        let actual = contracts_cli::run_with_io(
+            [
+                "contracts",
+                "--root",
+                root.to_str().unwrap(),
+                "--container",
+                "never",
+                "decisions",
+                "--profile",
+                "demo",
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(actual, expected, "{}", String::from_utf8_lossy(&err));
+    }
+}

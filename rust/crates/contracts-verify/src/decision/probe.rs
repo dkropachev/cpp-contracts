@@ -20,6 +20,7 @@ use std::{path::Path, process::Command};
 enum Request {
     Boolean(Rule),
     Count(super::zeros::Rule),
+    Reverse(super::reverse::Rule),
 }
 
 pub struct Probe<'a> {
@@ -51,10 +52,12 @@ impl Probe<'_> {
             },
         )?;
         let mut reports = std::collections::BTreeMap::new();
+        let mut groups = std::collections::BTreeMap::new();
         for rule in rules {
             let id = match &rule {
                 Request::Boolean(r) => &r.target_id,
                 Request::Count(r) => &r.target_id,
+                Request::Reverse(r) => &r.target_id,
             };
             let mut targets = sidecars
                 .iter()
@@ -70,6 +73,16 @@ impl Probe<'_> {
             }
             let report = match rule {
                 Request::Boolean(rule) => self.run(&command, sc, t, rule, lowering)?,
+                Request::Reverse(rule) => {
+                    if lowering.is_some() {
+                        return Err(bad("byte reversal requires a source probe"));
+                    }
+                    let (_, batch) = groups
+                        .entry(&sc.source_relpath)
+                        .or_insert_with(|| (sc, Vec::new()));
+                    batch.push((rule, t));
+                    continue;
+                }
                 Request::Count(rule) => {
                     if lowering.is_some() {
                         return Err(bad("zero count lowering is not supported"));
@@ -91,6 +104,34 @@ impl Probe<'_> {
                 }
             };
             reports.insert(t.bind.id.clone(), report);
+        }
+        for (sc, batch) in groups.into_values() {
+            let target = command()
+                .args(self.flags)
+                .arg("-print-target-triple")
+                .output()?;
+            if !target.status.success() || target.stdout != b"x86_64-unknown-linux-gnu\n" {
+                return Err(bad("byte reversal needs x86-64 Linux LP64"));
+            }
+            // Keep the complete translation unit so declaration IDs can
+            // connect the C++ call to a definition or C linkage boundary.
+            self.inspect_scope(&command, sc, batch[0].1, None, |header, ast, binding| {
+                let unit: Value = serde_json::from_str(ast)?;
+                let defs = super::reverse::Definitions::parse(header, &unit)?;
+                for (rule, t) in batch {
+                    if t.bind.owner.file != sc.source_relpath || reports.contains_key(&t.bind.id) {
+                        return Err(bad("invalid or duplicate byte reversal target"));
+                    }
+                    let mut b = binding.clone();
+                    b["target_id"] = json!(t.bind.id);
+                    b["owner"] = json!(t.bind.owner);
+                    b["name"] = json!(t.qualified_name);
+                    b["block_sha256"] = json!(t.block_sha256);
+                    let report = rule.prove(t, &defs, b)?;
+                    reports.insert(t.bind.id.clone(), report);
+                }
+                Ok(Value::Null)
+            })?;
         }
         if read_regular_to_string(&spec)? != text {
             return Err(bad("decision rules changed"));
@@ -196,6 +237,17 @@ impl Probe<'_> {
         scope: &str,
         check: impl FnOnce(&Path, &str, Value) -> Result<Value, VerifyError>,
     ) -> Result<Value, VerifyError> {
+        self.inspect_scope(command, sidecar, t, Some(scope), check)
+    }
+
+    fn inspect_scope(
+        &self,
+        command: impl Fn() -> Command,
+        sidecar: &SidecarFile,
+        t: &TargetBlock,
+        scope: Option<&str>,
+        check: impl FnOnce(&Path, &str, Value) -> Result<Value, VerifyError>,
+    ) -> Result<Value, VerifyError> {
         if sidecar.source_relpath != t.bind.owner.file
             || !t.effective_profiles.iter().any(|p| p == self.profile)
         {
@@ -215,7 +267,7 @@ impl Probe<'_> {
         {
             return Err(bad("unsupported include spelling"));
         }
-        if scope.is_empty() {
+        if scope.is_some_and(str::is_empty) {
             return Err(bad("empty namespace"));
         }
         let source = format!("#include <{name}>\n");
@@ -229,9 +281,14 @@ impl Probe<'_> {
         let unit = temp.path().join("probe.cc");
         let dep = temp.path().join("probe.d");
         std::fs::write(&unit, &source)?;
-        let output = new_command()
-            .args(["-Xclang", "-ast-dump=json", "-Xclang"])
-            .arg(format!("-ast-dump-filter={scope}"))
+        let mut compiler = new_command();
+        compiler.args(["-Xclang", "-ast-dump=json"]);
+        if let Some(scope) = scope {
+            compiler
+                .arg("-Xclang")
+                .arg(format!("-ast-dump-filter={scope}"));
+        }
+        let output = compiler
             .args(["-fsyntax-only", "-MD", "-MT", "decision", "-MF"])
             .arg(&dep)
             .arg(&unit)
