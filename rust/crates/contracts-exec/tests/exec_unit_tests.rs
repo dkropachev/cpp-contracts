@@ -632,7 +632,7 @@ fn matrix_evaluator_positive_and_adversarial_negative_controls() {
     assert_eq!(invalid.overall_verdict, MatrixVerdict::Violated);
 
     // Positive 2: Rust 2-profile matrix without external boundaries -> CompleteProved
-    let rust_m = build_canonical_matrix_fixture(MatrixRepoKind::RustDriver, false);
+    let rust_m = build_canonical_matrix_fixture(MatrixRepoKind::Rust, false);
     let rep_r = evaluate_executable_matrix(&rust_m, Some(&rust_m)).unwrap();
     assert_eq!(rep_r.overall_verdict, MatrixVerdict::CompleteProved);
 

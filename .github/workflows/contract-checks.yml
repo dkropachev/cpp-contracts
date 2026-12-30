@@ -79,7 +79,7 @@ jobs:
           cargo build --locked --manifest-path rust/cargo-contracts/Cargo.toml
           ./rust/target/debug/cargo-contracts --help >/dev/null
           ./rust/target/debug/cargo-contracts doctor --format json >/dev/null
-          ./rust/target/debug/cargo-contracts exec matrix --repo rust-driver --eval-only --json >/dev/null
+          ./rust/target/debug/cargo-contracts exec matrix --repo rust --eval-only --json >/dev/null
           cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
             exec matrix --eval-only --json >/dev/null
           cargo test --manifest-path examples/downstream-rust/Cargo.toml
@@ -261,7 +261,7 @@ jobs:
               "$CLI" --container never exec x86 --json > build/ci/proof/exec-x86.json
               "$CLI" --container never exec conc --json > build/ci/proof/exec-conc.json
               "$CLI" --container never exec matrix --json > build/ci/proof/exec-matrix.json
-              "$CLI" --container never exec matrix --repo rust-driver --json > build/ci/proof/exec-matrix-rust.json
+              "$CLI" --container never exec matrix --repo rust --json > build/ci/proof/exec-matrix-rust.json
             '
       - name: Retain container proof evidence
         if: always()

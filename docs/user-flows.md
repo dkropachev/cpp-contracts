@@ -221,7 +221,7 @@ cargo contracts inventory --profile rust-dev \
 cargo contracts verify --manifest-path examples/downstream-rust/Cargo.toml \
   --driver-bin rust/driver/target/debug/cpp-contracts-rustc-driver \
   --profile rust-dev --json
-cargo contracts exec matrix --repo rust-driver --json
+cargo contracts exec matrix --repo rust --json
 
 # 4. Complete-coverage gate reconciled against a live Rust WorkspaceCoverageReport
 cargo contracts gate --all-profiles \

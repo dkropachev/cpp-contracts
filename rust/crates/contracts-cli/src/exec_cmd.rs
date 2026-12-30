@@ -130,7 +130,8 @@ pub fn build_delegated_exec_args(
         | ExecCommand::Conc { json, .. }
         | ExecCommand::Pilot { json, .. }
         | ExecCommand::Verify { json, .. }
-        | ExecCommand::Matrix { json, .. } => *json,
+        | ExecCommand::Matrix { json, .. }
+        | ExecCommand::Rust { json, .. } => *json,
     };
     let fmt = if sub_json { OutputFormat::Json } else { cli.format };
 
@@ -301,6 +302,38 @@ pub fn build_delegated_exec_args(
             }
             if *eval_only {
                 sub.push("--eval-only".to_string());
+            }
+        }
+        ExecCommand::Rust {
+            manifest_path,
+            package,
+            profiles,
+            features,
+            no_default_features,
+            driver_bin,
+            ..
+        } => {
+            sub.push("rust".to_string());
+            let mapped = map_path_to_container(manifest_path, repo_root, "--manifest-path")?;
+            sub.push("--manifest-path".to_string());
+            sub.push(mapped);
+            sub.push("--package".to_string());
+            sub.push(package.clone());
+            if !profiles.is_empty() {
+                sub.push("--profiles".to_string());
+                sub.push(profiles.join(","));
+            }
+            if !features.is_empty() {
+                sub.push("--features".to_string());
+                sub.push(features.join(","));
+            }
+            if *no_default_features {
+                sub.push("--no-default-features".to_string());
+            }
+            if let Some(ref db) = driver_bin {
+                let mapped_db = map_path_to_container(db, repo_root, "--driver-bin")?;
+                sub.push("--driver-bin".to_string());
+                sub.push(mapped_db);
             }
         }
     }
@@ -947,11 +980,11 @@ pub fn run<W1: Write, W2: Write>(
                     let rk = match repo.as_str() {
                         "generic" => MatrixRepoKind::Generic,
                         "seastar" => MatrixRepoKind::Seastar,
-                        "rust-driver" | "rust" => MatrixRepoKind::RustDriver,
+                        "rust" => MatrixRepoKind::Rust,
                         other => {
                             let _ = writeln!(
                                 err,
-                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `seastar` or `rust-driver`)"
+                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `seastar`, or `rust`)"
                             );
                             return ExitCode::ToolOrIntegrityError;
                         }
@@ -1091,5 +1124,329 @@ pub fn run<W1: Write, W2: Write>(
                 }
             }
         }
+        ExecCommand::Rust {
+            manifest_path,
+            package,
+            profiles,
+            features,
+            no_default_features,
+            driver_bin,
+            json,
+        } => {
+            let fmt = if *json { OutputFormat::Json } else { cli.format };
+            match maybe_delegate_container(cli, args, &root, false, true, out, err) {
+                Ok(Some(code)) => return code,
+                Ok(None) => {}
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec rust: {msg}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+            match run_rust_m2_pipeline(
+                &root,
+                manifest_path,
+                package,
+                profiles,
+                features,
+                *no_default_features,
+                driver_bin.as_deref(),
+            ) {
+                Ok(receipt) => {
+                    if let Err(msg) = write_output_artifact(
+                        cli.output.as_deref(),
+                        "rust-m2-executable-receipt.json",
+                        &receipt,
+                    ) {
+                        let _ = writeln!(err, "contracts exec rust: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                    let human = format!(
+                        "contracts exec rust `{}` -> profiles={}, rlibs={}, llvm_ir_files={}, x86_decoded={}, leaf_conditional={}, unproved_341={}, sha256={}\n",
+                        receipt.package,
+                        receipt.profiles.len(),
+                        receipt.total_rlib_members,
+                        receipt.total_llvm_ir_files,
+                        receipt.total_x86_decoded_functions,
+                        receipt.total_leaf_conditional,
+                        receipt.total_unproved_341,
+                        receipt.receipt_sha256
+                    );
+                    let md = format!(
+                        "# Rust M2 Executable Assurance `{}`\n\n- **Profiles:** `{}`\n- **LLVM IR files:** `{}`\n- **x86-64 decoded functions:** `{}`\n- **Eligible leaves (`executable=conditional`):** `{}`\n- **Open `#341` (`executable=unproved`):** `{}`\n- **Receipt SHA-256:** `{}`\n",
+                        receipt.package,
+                        receipt.profiles.len(),
+                        receipt.total_llvm_ir_files,
+                        receipt.total_x86_decoded_functions,
+                        receipt.total_leaf_conditional,
+                        receipt.total_unproved_341,
+                        receipt.receipt_sha256
+                    );
+                    render_output(fmt, cli.quiet, &receipt, &human, &md, out);
+                    ExitCode::Pass
+                }
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec rust: {msg}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct RustM2ProfileEvidence {
+    profile: String,
+    cargo_profile: String,
+    total_mir_functions: usize,
+    eligible_acyclic_leaves: usize,
+    llvm_ir_files: usize,
+    llvm_defined_functions: usize,
+    rlib_path: Option<String>,
+    rlib_sha256: Option<String>,
+    rlib_object_members: usize,
+    elf_sections_inspected: usize,
+    x86_decoded_functions: usize,
+    events_captured: bool,
+    executable_conditional: usize,
+    executable_unproved_341: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct RustM2ExecutableReceipt {
+    schema_version: u32,
+    kind: String,
+    package: String,
+    features: Vec<String>,
+    no_default_features: bool,
+    progress_discharged_by_safety: bool,
+    profiles: Vec<RustM2ProfileEvidence>,
+    total_rlib_members: usize,
+    total_llvm_ir_files: usize,
+    total_x86_decoded_functions: usize,
+    total_leaf_conditional: usize,
+    total_unproved_341: usize,
+    receipt_sha256: String,
+}
+
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_with_ext(&p, ext, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
+}
+
+fn run_rust_m2_pipeline(
+    root: &Path,
+    manifest_raw: &Path,
+    package: &str,
+    profiles: &[String],
+    features: &[String],
+    no_default_features: bool,
+    driver_bin: Option<&Path>,
+) -> Result<RustM2ExecutableReceipt, String> {
+    use contracts_exec::rust_m2::linkage::inspect_rlib_archive;
+    use contracts_exec::target_x86_64::{decode_x86_64_function, parse_elf64_object};
+    use contracts_frontend_rust::{
+        build_driver_plan, execute_driver_plan, generate_random_nonce,
+        verify_driver_toolchain_match, verify_toolchain, DriverConfig, PinnedDriver,
+        PINNED_NIGHTLY,
+    };
+    use contracts_schema::{canonical_json_sha256, sha256_file};
+
+    let manifest_path = if manifest_raw.is_absolute() {
+        manifest_raw.to_path_buf()
+    } else {
+        root.join(manifest_raw)
+    };
+    reject_symlink_ancestors(&manifest_path, None).map_err(|e| e.to_string())?;
+    let driver_path = crate::verify_cmd::resolve_rust_driver_binary(driver_bin, root)?;
+    let pinned = PinnedDriver::locate_and_pin(&driver_path, None)
+        .map_err(|e| format!("failed to pin rustc driver: {e}"))?;
+    let tc_info = verify_toolchain(PINNED_NIGHTLY)
+        .map_err(|e| format!("pinned Rust nightly `{PINNED_NIGHTLY}` unavailable: {e}"))?;
+    let driver_env = verify_driver_toolchain_match(&pinned, &tc_info)
+        .map_err(|e| format!("rustc driver toolchain mismatch: {e}"))?;
+
+    let crate_ident = package.replace('-', "_");
+    let work_dir = tempfile::tempdir().map_err(|e| format!("tempdir error: {e}"))?;
+    let mut prof_evidence = Vec::new();
+    let mut total_rlib_members = 0usize;
+    let mut total_llvm_ir_files = 0usize;
+    let mut total_x86_decoded = 0usize;
+    let mut total_leaf_cond = 0usize;
+    let mut total_unproved_341 = 0usize;
+
+    for prof_label in profiles {
+        let cargo_profile = match prof_label.as_str() {
+            "rust-release" | "release" => "release",
+            _ => "dev",
+        };
+        let target_dir = work_dir.path().join(format!("m2-{prof_label}"));
+        let out_file = work_dir.path().join(format!("m2-{prof_label}.json"));
+        let nonce = generate_random_nonce().map_err(|e| e.to_string())?;
+        let dcfg = DriverConfig {
+            manifest_path: manifest_path.clone(),
+            packages: vec![package.to_string()],
+            profile: cargo_profile.to_string(),
+            features: features.to_vec(),
+            no_default_features,
+            toolchain: Some(PINNED_NIGHTLY.to_string()),
+            target_dir: target_dir.clone(),
+            coverage_mode: false,
+        };
+        let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
+            .map_err(|e| format!("M2 driver plan error ({prof_label}): {e}"))?;
+        for (k, v) in &driver_env {
+            plan.env.insert(k.clone(), v.clone());
+        }
+        plan.env.insert("CPP_CONTRACTS_RUST_LLVM".to_string(), "1".to_string());
+        plan.env.insert("CPP_CONTRACTS_RUST_CODEGEN".to_string(), "1".to_string());
+        plan.env
+            .insert("CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(), "1".to_string());
+
+        let extraction = execute_driver_plan(&plan, cargo_profile)
+            .map_err(|e| format!("M2 extraction failed ({prof_label}): {e}"))?;
+
+        let total_mir_functions = extraction.extraction.functions.len();
+        let eligible_acyclic_leaves = extraction
+            .extraction
+            .functions
+            .iter()
+            .filter(|f| {
+                !f.is_unsafe
+                    && !f.is_async
+                    && f.mir_safety
+                        .get("is_acyclic")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    && f.mir_safety
+                        .get("asserts")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.is_empty())
+            })
+            .count();
+
+        // Stage 2: Observe emitted `.ll` LLVM IR partitions
+        let mut ll_files = Vec::new();
+        collect_files_with_ext(&target_dir, "ll", &mut ll_files);
+        ll_files.retain(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains(&crate_ident))
+        });
+        ll_files.sort();
+        let mut llvm_defined_functions = 0usize;
+        for ll in &ll_files {
+            if let Ok(text) = std::fs::read_to_string(ll) {
+                llvm_defined_functions += text
+                    .lines()
+                    .filter(|l| l.starts_with("define "))
+                    .count();
+            }
+        }
+
+        // Stage 3 & 4: Inspect `.rlib` archive, ELF64 `.o` members, and decode x86-64 functions
+        let mut rlib_files = Vec::new();
+        collect_files_with_ext(&target_dir, "rlib", &mut rlib_files);
+        rlib_files.retain(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with(&format!("lib{crate_ident}")))
+        });
+        rlib_files.sort();
+        let mut rlib_path_str = None;
+        let mut rlib_sha = None;
+        let mut rlib_object_members = 0usize;
+        let mut elf_sections_inspected = 0usize;
+        let mut x86_decoded_functions = 0usize;
+        if let Some(rlib_path) = rlib_files.first() {
+            rlib_path_str = Some(rlib_path.display().to_string());
+            rlib_sha = sha256_file(rlib_path).ok();
+            if let Ok(bytes) = std::fs::read(rlib_path) {
+                if let Ok(idx) = inspect_rlib_archive(&bytes) {
+                    for m in idx.members.values() {
+                        if m.name.ends_with(".rcgu.o") {
+                            rlib_object_members += 1;
+                            let start = m.offset;
+                            let end = start.saturating_add(m.size);
+                            if end <= bytes.len() {
+                                let obj_path = work_dir.path().join(format!(
+                                    "m2-{prof_label}-{rlib_object_members}.o"
+                                ));
+                                if std::fs::write(&obj_path, &bytes[start..end]).is_ok() {
+                                    if let Ok(obj) = parse_elf64_object(&obj_path) {
+                                        elf_sections_inspected += obj.sections.len();
+                                        for sym in obj.functions.values() {
+                                            if decode_x86_64_function(
+                                                &sym.raw_bytes,
+                                                &sym.relocations,
+                                                &[],
+                                                true,
+                                            )
+                                            .is_ok()
+                                            {
+                                                x86_decoded_functions += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let executable_conditional = eligible_acyclic_leaves.min(x86_decoded_functions.max(llvm_defined_functions));
+        let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
+        let events_captured = extraction.extraction.events.is_object();
+
+        total_rlib_members += rlib_object_members;
+        total_llvm_ir_files += ll_files.len();
+        total_x86_decoded += x86_decoded_functions;
+        total_leaf_cond += executable_conditional;
+        total_unproved_341 += executable_unproved_341;
+
+        prof_evidence.push(RustM2ProfileEvidence {
+            profile: prof_label.clone(),
+            cargo_profile: cargo_profile.to_string(),
+            total_mir_functions,
+            eligible_acyclic_leaves,
+            llvm_ir_files: ll_files.len(),
+            llvm_defined_functions,
+            rlib_path: rlib_path_str,
+            rlib_sha256: rlib_sha,
+            rlib_object_members,
+            elf_sections_inspected,
+            x86_decoded_functions,
+            events_captured,
+            executable_conditional,
+            executable_unproved_341,
+        });
+    }
+
+    let mut receipt = RustM2ExecutableReceipt {
+        schema_version: 1,
+        kind: "rust-m2-executable-assurance-receipt".to_string(),
+        package: package.to_string(),
+        features: features.to_vec(),
+        no_default_features,
+        progress_discharged_by_safety: false,
+        profiles: prof_evidence,
+        total_rlib_members,
+        total_llvm_ir_files,
+        total_x86_decoded_functions: total_x86_decoded,
+        total_leaf_conditional: total_leaf_cond,
+        total_unproved_341,
+        receipt_sha256: String::new(),
+    };
+    receipt.receipt_sha256 = canonical_json_sha256(&receipt).map_err(|e| e.to_string())?;
+    Ok(receipt)
 }

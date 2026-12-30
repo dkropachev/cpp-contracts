@@ -1463,7 +1463,7 @@ fn cli_exec_subcommands_matrix_and_verify_fail_closed() {
         "exec",
         "matrix",
         "--repo",
-        "rust-driver",
+        "rust",
         "--eval-only",
     ]);
     assert_eq!(mdcode, ExitCode::Pass, "err={mderr}");

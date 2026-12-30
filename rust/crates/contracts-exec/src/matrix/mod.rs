@@ -143,7 +143,7 @@ impl MatrixVerdict {
 pub enum MatrixRepoKind {
     Generic,
     Seastar,
-    RustDriver,
+    Rust,
 }
 
 impl MatrixRepoKind {
@@ -154,7 +154,7 @@ impl MatrixRepoKind {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            Self::RustDriver => RUST_DECLARED_PROFILES
+            Self::Rust => RUST_DECLARED_PROFILES
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
@@ -1344,7 +1344,7 @@ pub fn build_canonical_matrix_fixture(
     let root_id = match repo_kind {
         MatrixRepoKind::Generic => "example::entry".to_string(),
         MatrixRepoKind::Seastar => "seastar::gate::try_enter".to_string(),
-        MatrixRepoKind::RustDriver => "scylla::Session::query_unpaged".to_string(),
+        MatrixRepoKind::Rust => "example_crate::entry".to_string(),
     };
     let boundary_id = match repo_kind {
         MatrixRepoKind::Seastar => "compiler/ordinary-clang-seastar-executable",
@@ -1387,7 +1387,7 @@ pub fn build_canonical_matrix_fixture(
         let feats = match repo_kind {
             MatrixRepoKind::Generic => Vec::new(),
             MatrixRepoKind::Seastar => vec!["openssl".to_string()],
-            MatrixRepoKind::RustDriver => vec!["openssl-010".to_string(), "metrics".to_string()],
+            MatrixRepoKind::Rust => vec!["feature_a".to_string(), "feature_b".to_string()],
         };
         let mk_stage = |stage: MatrixStageKind, ev_kind: &str, in_d: &str, out_d: &str| {
             MatrixStageEvidence {

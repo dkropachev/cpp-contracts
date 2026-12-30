@@ -329,7 +329,8 @@ contracts exec x86    [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--o
 contracts exec conc   [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 contracts exec pilot  --name <NAME> [--profile <ID>] [--json] [--clang-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 contracts exec verify --receipt <PATH> [--pilot <NAME>] [--expected-profile <ID>] [--json]
-contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <seastar|rust-driver>] [--profile <ID>] [--eval-only] [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <generic|seastar|rust>] [--profile <ID>] [--eval-only] [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+contracts exec rust   --manifest-path <PATH> --package <NAME> [--profiles <LIST>] [--features <LIST>] [--no-default-features] [--driver-bin <PATH>] [--json]
 ```
 
 | Subcommand | Pipeline Stage |
