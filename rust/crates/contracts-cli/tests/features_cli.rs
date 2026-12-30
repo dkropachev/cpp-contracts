@@ -215,3 +215,83 @@ fn cli_features_analyze_and_plan_use_contracts_toml_and_eliminate_dead_axes() {
     assert_eq!(pinned["strategy"], "user-pinned");
     assert_eq!(pinned["planned_builds"].as_array().unwrap().len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn live_matrix_shares_metadata_but_rechecks_manifest_and_resolves_each_graph() {
+    use contracts_frontend_rust::PINNED_NIGHTLY;
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(PINNED_NIGHTLY))
+        && std::env::var("RUSTC_DRIVER_REQUIRE_LIVE").as_deref() != Ok("1")
+        && std::env::var("ANTT_REQUIRE_REAL_TOOLS").as_deref() != Ok("1")
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    create_demo_workspace(root);
+
+    // Trace the real pinned Cargo subprocesses without changing the test process environment.
+    let wrapper = root.join("cargo");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+export PATH="$ORIGINAL_PATH"
+case "$1" in
+    +*) echo "$2" >> "$TRACE" ;;
+esac
+cargo "$@"
+if [ "$2" = build ] && [ -n "${CHANGE_MANIFEST:-}" ]; then
+    echo '# edited' >> "$CHANGE_MANIFEST"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let trace = root.join("trace");
+    let mut analyze = Command::new(env!("CARGO_BIN_EXE_contracts"));
+    analyze
+        .current_dir(root)
+        .args([
+            "features",
+            "analyze",
+            "--container",
+            "never",
+            "--format",
+            "json",
+        ])
+        .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", root)
+        .env("TRACE", &trace)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CHANGE_MANIFEST");
+    let out = analyze.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fim: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(fim["active_axes"].as_array().unwrap().len(), 3);
+    assert_eq!(fim["proof_status"], "unproved");
+    assert_eq!(
+        fs::read_to_string(&trace).unwrap(),
+        "metadata\nbuild\nbuild\nbuild\nbuild\nbuild\n"
+    );
+
+    fs::remove_file(&trace).unwrap();
+    let out = analyze
+        .env("CHANGE_MANIFEST", root.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("manifest changed during feature probing")
+    );
+    assert_eq!(fs::read_to_string(trace).unwrap(), "metadata\nbuild\n");
+}

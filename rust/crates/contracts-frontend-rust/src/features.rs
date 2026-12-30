@@ -1317,12 +1317,62 @@ pub fn probe_features(
     defaults: bool,
     toolchain: Option<&str>,
 ) -> Result<CargoUnitGraph, RustFrontendError> {
-    let _ = read_regular_to_string(manifest_path)?;
-    let manifest = std::fs::canonicalize(manifest_path).map_err(|source| RustFrontendError::Io {
-        path: manifest_path.to_path_buf(),
-        source,
-    })?;
+    feature_probe(manifest_path, packages, profile, toolchain)(features, defaults)
+}
+
+/// Share only pinned workspace discovery within a matrix. Each request still checks
+/// the original manifest and resolves a fresh unit graph, including repeated requests.
+pub(crate) fn feature_probe<'a>(
+    manifest_path: &'a Path,
+    packages: &'a [String],
+    profile: &'a str,
+    toolchain: Option<&'a str>,
+) -> impl FnMut(&[String], bool) -> Result<CargoUnitGraph, RustFrontendError> + 'a {
     let tc = toolchain.unwrap_or(PINNED_NIGHTLY);
+    struct Workspace {
+        manifest: PathBuf,
+        contents: String,
+        root: PathBuf,
+    }
+
+    let mut workspace: Option<Workspace> = None;
+    move |features, defaults| {
+        let contents = read_regular_to_string(manifest_path)?;
+        let manifest =
+            std::fs::canonicalize(manifest_path).map_err(|source| RustFrontendError::Io {
+                path: manifest_path.to_path_buf(),
+                source,
+            })?;
+        let ws = if let Some(ws) = &workspace {
+            if ws.manifest != manifest || ws.contents != contents {
+                return Err(RustFrontendError::Feature(format!(
+                    "Cargo manifest changed during feature probing: {}",
+                    manifest_path.display()
+                )));
+            }
+            ws
+        } else {
+            workspace.insert(Workspace {
+                root: probe_workspace_root(&manifest, tc)?,
+                manifest,
+                contents,
+            })
+        };
+        let command = library_command(
+            &ws.manifest,
+            &ws.root.join("build/.probe"),
+            packages,
+            profile,
+            features,
+            defaults,
+            Some(tc),
+        )?;
+        let env = BTreeMap::from([("CARGO_INCREMENTAL".to_string(), "0".to_string())]);
+        resolve_units(&command, &ws.root, &env)
+    }
+}
+
+fn probe_workspace_root(manifest: &Path, tc: &str) -> Result<PathBuf, RustFrontendError> {
     if !is_safe_cargo_identifier(tc) {
         return Err(RustFrontendError::Feature(format!(
             "invalid Rust toolchain {tc:?}"
@@ -1337,7 +1387,7 @@ pub fn probe_features(
             "1",
             "--manifest-path",
         ])
-        .arg(&manifest)
+        .arg(manifest)
         .output()
         .map_err(|source| RustFrontendError::Io {
             path: PathBuf::from("cargo"),
@@ -1350,27 +1400,10 @@ pub fn probe_features(
         )));
     }
     let meta: Value = serde_json::from_slice(&meta_out.stdout)?;
-    let root = meta
-        .get("workspace_root")
+    meta.get("workspace_root")
         .and_then(Value::as_str)
         .map(PathBuf::from)
-        .ok_or_else(|| {
-            RustFrontendError::Feature("cargo metadata missing `workspace_root`".into())
-        })?;
-
-    let probe_target = root.join("build").join(".probe");
-    let command = library_command(
-        &manifest,
-        &probe_target,
-        packages,
-        profile,
-        features,
-        defaults,
-        Some(tc),
-    )?;
-    let mut env = BTreeMap::new();
-    env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
-    resolve_units(&command, &root, &env)
+        .ok_or_else(|| RustFrontendError::Feature("cargo metadata missing `workspace_root`".into()))
 }
 
 type ArtifactReconcileKey = (String, String, Vec<String>, Vec<String>, String, bool, bool);
