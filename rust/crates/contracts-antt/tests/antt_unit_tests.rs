@@ -308,9 +308,7 @@ passed
 }
 
 #[cfg(unix)]
-#[test]
-fn runner_end_to_end_with_mock_tools_and_adversarial_rejection() {
-    let tmp = TempDir::new().unwrap();
+fn test_project(tmp: &TempDir) -> (AnTTRunner, AnTTProjectInput) {
     let mock_antt = tmp.path().join("mock-antt");
     let mock_core = tmp.path().join("mock-antt-core");
     let mock_root = tmp.path().join("antt-root");
@@ -322,6 +320,7 @@ if [ "$1" = "--version" ]; then
   echo "antt 0.0.0 (mock-test)"
   exit 0
 fi
+echo check >> "$0.calls"
 printf -- '--@ antt-checked 98\n--@ module obligations\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA' > "$ANTT_CACHE_DIR/obligations.oantt"
 echo "src/Lib.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes"
 exit 0
@@ -340,11 +339,7 @@ exit 0
     fs::set_permissions(&mock_antt, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&mock_core, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let runner = AnTTRunner::new(AnTTToolchain::explicit(
-        mock_antt.clone(),
-        mock_core.clone(),
-        mock_root.clone(),
-    ));
+    let runner = AnTTRunner::new(AnTTToolchain::explicit(mock_antt, mock_core, mock_root));
 
     let mut input = AnTTProjectInput::new("obligations");
     input.add_file(
@@ -352,6 +347,70 @@ exit 0
         "from std.Path use refl, ◌≡◌\npub source_contract : 0 ≡ 0\nsource_contract = refl\n",
     );
     input.show_theorem("obligations.source_contract");
+    (runner, input)
+}
+
+#[cfg(unix)]
+#[test]
+fn project_cache_shares_only_identical_successes_within_one_run() {
+    let tmp = TempDir::new().unwrap();
+    let (runner, input) = test_project(&tmp);
+    let checks = || {
+        fs::read_to_string(tmp.path().join("mock-antt.calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let shared = runner.clone().with_project_cache();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                shared
+                    .verify_project(&input)
+                    .unwrap()
+                    .verify_integrity()
+                    .unwrap()
+            });
+        }
+    });
+    assert_eq!(checks(), 1);
+
+    let mut changed = input.clone();
+    changed.files.get_mut("src/Lib.antt").unwrap().push('\n');
+    shared.verify_project(&changed).unwrap();
+    assert_eq!(checks(), 2);
+
+    let mut missing = input.clone();
+    missing.show_theorem("obligations.missing");
+    for _ in 0..2 {
+        assert!(shared.verify_project(&missing).is_err());
+    }
+    assert_eq!(checks(), 4);
+
+    let mut mounted = input.clone();
+    mounted
+        .extra_mounts
+        .insert("extra".into(), tmp.path().into());
+    for _ in 0..2 {
+        shared.verify_project(&mounted).unwrap();
+    }
+    assert_eq!(checks(), 6);
+
+    runner
+        .clone()
+        .with_project_cache()
+        .verify_project(&input)
+        .unwrap();
+    runner.verify_project(&input).unwrap();
+    runner.verify_project(&input).unwrap();
+    assert_eq!(checks(), 9);
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_end_to_end_with_mock_tools_and_adversarial_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let (runner, input) = test_project(&tmp);
 
     let receipt = runner.verify_project(&input).unwrap();
     assert_eq!(receipt.verdict, DualKernelVerdict::Passed);
@@ -381,7 +440,9 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&forged_core, fs::Permissions::from_mode(0o755)).unwrap();
-    let bad_runner = AnTTRunner::new(AnTTToolchain::explicit(mock_antt, forged_core, mock_root));
+    let mut toolchain = runner.toolchain().clone();
+    toolchain.antt_core_bin = forged_core;
+    let bad_runner = AnTTRunner::new(toolchain);
     assert!(matches!(
         bad_runner.verify_project(&input),
         Err(AnTTError::DualKernelFailed { .. })

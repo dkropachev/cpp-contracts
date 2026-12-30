@@ -610,7 +610,7 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Disable the Rust MIR proof cache and force cold re-verification (#527 G-1)
+    /// Disable Rust MIR caching and sharing of identical AnTT checks within this run
     #[arg(long)]
     pub no_cache: bool,
 

@@ -241,6 +241,14 @@ verdict directly from the fresh extraction and counts it as a cache miss in
 feature requests once per invocation and extracts each profile and feature combination
 separately.
 
+Within one Rust verification run, targets that generate identical AnTT projects
+share a successful dual-kernel check. The comparison includes all source files,
+library IDs, requested theorems, native extensions and the project name. Projects
+with external mounts always run independently. Each target keeps its own MIR
+evidence, boundary classification and verdict. This in-memory reuse does not
+count as a MIR cache hit in `--budget-report`. Use `--no-cache` to disable both
+forms of reuse.
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--suite <NAME>` | `all` | Verification suite (`all`, `verification`, `lifetime`, `async`, `preservation`, or domain name). |
