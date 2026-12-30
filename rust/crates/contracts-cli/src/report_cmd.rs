@@ -122,7 +122,7 @@ pub fn run<W1: Write, W2: Write>(
 
     // Validate optional sealed run directory first.
     let validated_run = if let Some(ref run_dir) = args.run {
-        let validated = match validate_run_seal(run_dir) {
+        let mut validated = match validate_run_seal(run_dir) {
             Ok(v) => v,
             Err(e) => {
                 let _ = writeln!(
@@ -134,10 +134,12 @@ pub fn run<W1: Write, W2: Write>(
             }
         };
         // Validate any embedded native ReportEnvelope artifacts fail-closed.
-        for (name, val) in &validated.artifacts {
+        for (name, val) in &mut validated.artifacts {
             if is_envelope_candidate(val) {
                 let result = match &mut batch {
-                    Some(batch) => batch.push(Cow::Borrowed(val)),
+                    // Combined output only needs the checked envelopes. Run-only
+                    // output still renders the original sealed artifacts.
+                    Some(batch) => batch.push(Cow::Owned(val.take())),
                     None => validate_report_value(val).map(drop),
                 };
                 if let Err(e) = result {

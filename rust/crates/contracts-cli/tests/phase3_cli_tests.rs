@@ -116,6 +116,19 @@ fn report_combines_embedded_and_external_inputs_in_order_and_stops_on_invalid_in
     run.add_artifact("misc.json", &json!({"kind": "other"}))
         .unwrap();
     run.finish(ExitCode::Pass).unwrap();
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "report",
+        "--run",
+        run.directory().to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    let rendered: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rendered["artifacts"]["a.json"], report(1));
+    assert_eq!(rendered["artifacts"]["z.json"], report(2));
+
     let external = root.join("external.json");
     atomic_write_json(&external, &report(3)).unwrap();
     let ext = external.to_str().unwrap();
