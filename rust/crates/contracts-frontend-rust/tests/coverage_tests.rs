@@ -594,6 +594,7 @@ fn live_pinned_toolchain_and_workspace_coverage_on_fixtures() {
         ensure_driver_built(PINNED_NIGHTLY, &driver_manifest, None)
             .expect("ensure_driver_built must build/verify pinned driver");
     assert_eq!(built_tc.toolchain, PINNED_NIGHTLY);
+    check_coverage_contract_tables(&pinned_driver);
     let driver_bin = pinned_driver.path;
 
     // Live locked dev+release workspace coverage on tests/fixtures/exits/
@@ -622,4 +623,82 @@ fn live_pinned_toolchain_and_workspace_coverage_on_fixtures() {
     assert_eq!(ws_report.packages.len(), 2);
     assert_eq!(ws_report.whole_driver, ProofStatus::Unproved);
     validate_coverage(&ws_report, None).expect("rust_workspace coverage must validate");
+}
+
+fn check_coverage_contract_tables(driver: &PinnedDriver) {
+    // Both impls inherit a trait contract from a declaration after the methods.
+    // A non-impl in between must not inherit it.
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let macros = repo_root().join("rust/contracts-macros");
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "coverage-tables"
+version = "0.1.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+[dependencies]
+cpp-contracts-macros = {{ path = {macros:?} }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lib.rs"),
+        r#"
+pub trait Identity { fn identity(x: u32) -> u32; }
+impl Identity for u8 { fn identity(x: u32) -> u32 { x } }
+pub fn identity(x: u32) -> u32 { x }
+impl Identity for u16 { fn identity(x: u32) -> u32 { x } }
+
+cpp_contracts_macros::trait_contract! {
+    trait Identity {
+        #[contract(ensures(result == x))]
+        fn identity(x: u32) -> u32;
+    }
+}
+cpp_contracts_macros::extern_contract! {
+    #[boundary(id = "runtime/spawn", safety = "runtime task handoff")]
+    fn std::thread::spawn;
+}
+"#,
+    )
+    .unwrap();
+    let out = dir.join("coverage");
+    let nonce = contracts_frontend_rust::generate_random_nonce().unwrap();
+    let status = std::process::Command::new("cargo")
+        .current_dir(dir)
+        .args([&format!("+{PINNED_NIGHTLY}"), "build", "--lib", "--offline"])
+        .env("RUSTC_WRAPPER", &driver.path)
+        .env("CPP_CONTRACTS_RUST_TARGET_CRATE", "coverage_tables")
+        .env("CPP_CONTRACTS_RUST_COVERAGE", "1")
+        .env("CPP_CONTRACTS_RUST_EXTRACT_OUT", &out)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_NONCE", &nonce)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let receipts = read_coverage_directory(&out, &nonce).unwrap();
+    assert_eq!(receipts.len(), 1);
+    let definitions = receipts[0].payload["coverage"]["definitions"]
+        .as_array()
+        .unwrap();
+    let mut inherited = 0;
+    let mut direct = 0;
+    for row in definitions.iter().filter(|r| !r["scalar"].is_null()) {
+        let scalar = &row["scalar"];
+        let docs = scalar["contract_docs"].as_array().unwrap();
+        if row["implements"].is_null() {
+            assert!(docs.is_empty());
+            direct += 1;
+        } else {
+            assert_eq!(docs.len(), 1);
+            inherited += 1;
+        }
+        assert_eq!(scalar["mir_safety"]["extern_boundaries"]["enforced"], true);
+    }
+    assert_eq!((inherited, direct), (2, 1));
 }
