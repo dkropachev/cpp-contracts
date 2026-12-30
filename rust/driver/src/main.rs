@@ -4079,6 +4079,7 @@ fn extract_mir_safety<'tcx>(
     local_def_id: LocalDefId,
     body: &Body<'tcx>,
     contract_docs: &[String],
+    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
 ) -> Json {
     use std::collections::{BTreeSet, VecDeque};
 
@@ -4088,6 +4089,7 @@ fn extract_mir_safety<'tcx>(
         .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty));
     let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
     let exit_states = analyze_mir_intervals(tcx, local_def_id, body, contract_docs);
+    let is_acyclic = safety_analysis::cfg_is_acyclic(body);
 
     // Compute reachable normal basic blocks from START_BLOCK.
     let mut reachable: HashSet<BasicBlock> = HashSet::new();
@@ -4116,7 +4118,11 @@ fn extract_mir_safety<'tcx>(
     let mut discharged_assert_blocks: HashSet<BasicBlock> = HashSet::new();
     let mut non_exhaustive_unreachables = Vec::new();
     let mut callees: BTreeSet<String> = BTreeSet::new();
+    let mut callee_qualified_names: BTreeSet<String> = BTreeSet::new();
+    let mut verified_sysroot_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
+    let mut local_drop_callees: Vec<String> = Vec::new();
+    let mut has_external_drop = false;
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
     let mut closures: Vec<LocalDefId> = Vec::new();
@@ -4221,16 +4227,44 @@ fn extract_mir_safety<'tcx>(
                 }
             }
             TerminatorKind::Call { func, .. } => {
-                if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
-                    callees.insert(tcx.def_path_str(*callee_id));
+                if let TyKind::FnDef(callee_id, callee_args) = func.ty(body, tcx).kind() {
+                    let callee_args_ref = callee_args.skip_binder();
+                    let display_path = tcx.def_path_str(*callee_id);
+                    let qname = safety_analysis::resolve_callee_qualified_name(
+                        tcx,
+                        typing_env,
+                        *callee_id,
+                        callee_args_ref,
+                    );
+                    callees.insert(display_path.clone());
+                    callee_qualified_names.insert(qname.clone());
+                    if safety_analysis::verify_sysroot_callee_mir(
+                        tcx,
+                        *callee_id,
+                        sysroot_cache,
+                        0,
+                    ) {
+                        verified_sysroot_callees.insert(display_path);
+                        verified_sysroot_callees.insert(qname);
+                    }
                 } else {
                     callees.insert("<indirect-call>".into());
+                    callee_qualified_names.insert("<indirect-call>".into());
                 }
             }
             TerminatorKind::Drop { place, .. } => {
                 let drop_ty = place.ty(body, tcx).ty;
                 if drop_ty.needs_drop(tcx, typing_env) {
                     normal_drops.insert(drop_ty.to_string());
+                    let mut visited = HashSet::new();
+                    safety_analysis::collect_drop_glue_info(
+                        tcx,
+                        typing_env,
+                        drop_ty,
+                        &mut local_drop_callees,
+                        &mut has_external_drop,
+                        &mut visited,
+                    );
                 }
             }
             TerminatorKind::InlineAsm { .. } => {
@@ -4259,7 +4293,7 @@ fn extract_mir_safety<'tcx>(
                     ("missing", Json::Bool(true)),
                 ])
             } else {
-                let child = extract_mir_safety(tcx, local, &mir.borrow(), &[]);
+                let child = extract_mir_safety(tcx, local, &mir.borrow(), &[], sysroot_cache);
                 Json::obj(vec![
                     ("def_path", Json::Str(def_path)),
                     ("mir_safety", child),
@@ -4311,9 +4345,28 @@ fn extract_mir_safety<'tcx>(
             Json::Arr(callees.into_iter().map(Json::Str).collect()),
         ),
         (
+            "callee_qualified_names",
+            Json::Arr(callee_qualified_names.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "verified_sysroot_callees",
+            Json::Arr(verified_sysroot_callees.into_iter().map(Json::Str).collect()),
+        ),
+        (
             "normal_drops",
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
         ),
+        (
+            "drop_glue_info",
+            Json::obj(vec![
+                (
+                    "local_drops",
+                    Json::Arr(local_drop_callees.into_iter().map(Json::Str).collect()),
+                ),
+                ("has_external_drop", Json::Bool(has_external_drop)),
+            ]),
+        ),
+        ("is_acyclic", Json::Bool(is_acyclic)),
         ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),
@@ -4616,6 +4669,7 @@ fn extract_function<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
     trait_contracts: &safety_analysis::TraitContractTable,
+    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
 ) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
@@ -5048,7 +5102,7 @@ fn extract_function<'tcx>(
         ("is_unsafe", Json::Bool(is_unsafe)),
         (
             "mir_safety",
-            extract_mir_safety(tcx, local_def_id, &body, &contracts),
+            extract_mir_safety(tcx, local_def_id, &body, &contracts, sysroot_cache),
         ),
         ("is_async", Json::Bool(is_async)),
         ("is_generic", Json::Bool(is_generic)),
@@ -5125,11 +5179,14 @@ impl Callbacks for ExtractCallbacks {
             ("coverage", coverage::collect(tcx))
         } else {
             let trait_contracts = safety_analysis::TraitContractTable::collect(tcx);
+            let mut sysroot_cache: HashMap<rustc_span::def_id::DefId, bool> = HashMap::new();
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();
             for local_def_id in tcx.hir_body_owners() {
-                if let Some(mut fn_json) = extract_function(tcx, local_def_id, &trait_contracts) {
+                if let Some(mut fn_json) =
+                    extract_function(tcx, local_def_id, &trait_contracts, &mut sysroot_cache)
+                {
                     if let Json::Obj(fields) = &mut fn_json {
                         if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
                             selected.push((local_def_id, functions.len()));

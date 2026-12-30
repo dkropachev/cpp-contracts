@@ -180,7 +180,7 @@ pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
         max_workers.min(selected.len())
     };
 
-    let verdicts = if workers <= 1 {
+    let mut verdicts = if workers <= 1 {
         let mut out = Vec::with_capacity(selected.len());
         for def in &selected {
             out.push(verify_one_definition(def, report, engine)?);
@@ -212,6 +212,12 @@ pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
         }
         out
     };
+
+    // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
+    // (promotes pure acyclic caller chains from Conditional to Proved).
+    if target_filter.is_none() {
+        crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);
+    }
 
     VerificationReceipt::build(
         format!("rust-source:{}", report.extraction.crate_name),

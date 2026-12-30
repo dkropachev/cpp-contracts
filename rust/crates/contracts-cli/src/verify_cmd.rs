@@ -412,6 +412,7 @@ fn verify_rust_manifest(
         tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
 
     let mut all_verdicts = Vec::new();
+    let mut all_extractions = Vec::new();
     for pkg in &packages {
         let pkg_target_dir = work_dir.path().join(format!("target-{pkg}"));
         let out_file = work_dir.path().join(format!("extract-{pkg}.json"));
@@ -448,6 +449,15 @@ fn verify_rust_manifest(
         )
         .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
         all_verdicts.extend(pkg_receipt.verdicts);
+        all_extractions.push(extraction);
+    }
+
+    if all_extractions.len() > 1 && args.target.is_none() {
+        let refs: Vec<&_> = all_extractions.iter().collect();
+        contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
+            &mut all_verdicts,
+            &refs,
+        );
     }
 
     let suite_label = if packages.len() == 1 {

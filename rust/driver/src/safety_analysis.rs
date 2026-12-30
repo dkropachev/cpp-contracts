@@ -1420,3 +1420,315 @@ pub(crate) fn analyze_mem_forget_paths<'tcx>(
 // B-2 (#500): Pinned Rust sysroot `core`/`alloc` MIR verification, concrete
 // trait impl resolution, drop-glue closure, and CFG acyclicity check
 // ---------------------------------------------------------------------------
+
+const PURE_SAFE_INTRINSICS: &[&str] = &[
+    "bswap",
+    "cttz",
+    "cttz_nonzero",
+    "ctlz",
+    "ctlz_nonzero",
+    "ctpop",
+    "bitreverse",
+    "saturating_add",
+    "saturating_sub",
+    "rotate_left",
+    "rotate_right",
+    "discriminant_value",
+    "size_of",
+    "align_of",
+    "min_align_of",
+    "needs_drop",
+    "type_id",
+    "black_box",
+    "likely",
+    "unlikely",
+    "select_unpredictable",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "carrying_mul_add",
+    "add_with_overflow",
+    "sub_with_overflow",
+    "mul_with_overflow",
+    "three_way_compare",
+];
+
+fn is_pure_safe_intrinsic(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("core::intrinsics::") else {
+        return false;
+    };
+    let name = rest.split("::").next().unwrap_or(rest);
+    PURE_SAFE_INTRINSICS.contains(&name)
+}
+
+fn is_forbidden_sysroot_callee(path: &str) -> bool {
+    is_panicking_callee_path(path)
+        || is_mem_forget_callee(path)
+        || path.contains("::alloc::")
+        || path.contains("RawVec")
+        || path.contains("__rust_alloc")
+        || path.contains("exchange_malloc")
+        || path.contains("::unchecked_")
+        || path.contains("::transmute")
+        || path.contains("::copy_nonoverlapping")
+        || path.contains("::write_bytes")
+        || path.contains("::volatile_")
+        || path.contains("::atomic_")
+        || path.contains("::offset")
+        || path.contains("::ptr::read")
+        || path.contains("::ptr::write")
+        || path.contains("::fmt::")
+        || path.contains("::io::")
+        || path.contains("::sys::")
+}
+
+/// Check whether a MIR CFG (normal non-cleanup blocks reachable from START_BLOCK) is acyclic.
+pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
+    if body.basic_blocks.is_empty() || body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        return true;
+    }
+    // 0 = unvisited, 1 = on current DFS stack, 2 = finished
+    let mut color: HashMap<BasicBlock, u8> = HashMap::new();
+    let mut stack: Vec<(BasicBlock, Vec<BasicBlock>, usize)> = Vec::new();
+    let start_succs: Vec<BasicBlock> = body.basic_blocks[mir::START_BLOCK]
+        .terminator()
+        .successors()
+        .filter(|s| !body.basic_blocks[*s].is_cleanup)
+        .collect();
+    color.insert(mir::START_BLOCK, 1);
+    stack.push((mir::START_BLOCK, start_succs, 0));
+
+    while let Some((bb, succs, idx)) = stack.last_mut() {
+        if *idx < succs.len() {
+            let next = succs[*idx];
+            *idx += 1;
+            match color.get(&next).copied().unwrap_or(0) {
+                1 => return false, // backedge found!
+                0 => {
+                    color.insert(next, 1);
+                    let next_succs: Vec<BasicBlock> = body.basic_blocks[next]
+                        .terminator()
+                        .successors()
+                        .filter(|s| !body.basic_blocks[*s].is_cleanup)
+                        .collect();
+                    stack.push((next, next_succs, 0));
+                }
+                _ => {}
+            }
+        } else {
+            color.insert(*bb, 2);
+            stack.pop();
+        }
+    }
+    true
+}
+
+/// Verify from real pinned Rust sysroot MIR (`tcx.optimized_mir`) that a `core`/`alloc`
+/// callee is pure, acyclic, allocation-free, assert-free, and panic-free (#500 B-2).
+pub(crate) fn verify_sysroot_callee_mir<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee_id: DefId,
+    cache: &mut HashMap<DefId, bool>,
+    depth: usize,
+) -> bool {
+    if let Some(&cached) = cache.get(&callee_id) {
+        return cached;
+    }
+    if depth > 6 {
+        return false;
+    }
+    let krate = tcx.crate_name(callee_id.krate);
+    let krate_str = krate.as_str();
+    if krate_str != "core" && krate_str != "alloc" {
+        return false;
+    }
+    let path = tcx.def_path_str(callee_id);
+    if is_pure_safe_intrinsic(&path) {
+        cache.insert(callee_id, true);
+        return true;
+    }
+    if is_forbidden_sysroot_callee(&path) {
+        cache.insert(callee_id, false);
+        return false;
+    }
+    if !tcx.is_mir_available(callee_id) {
+        cache.insert(callee_id, false);
+        return false;
+    }
+    // Prevent cycle during recursive checking (fail-closed on recursive sysroot fns).
+    cache.insert(callee_id, false);
+
+    let body = tcx.optimized_mir(callee_id);
+    if !cfg_is_acyclic(body) {
+        return false;
+    }
+    let typing_env = ty::TypingEnv::fully_monomorphized();
+    let mut reachable = HashSet::new();
+    let mut queue = VecDeque::new();
+    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        reachable.insert(mir::START_BLOCK);
+        queue.push_back(mir::START_BLOCK);
+    }
+    while let Some(bb) = queue.pop_front() {
+        for succ in body.basic_blocks[bb].terminator().successors() {
+            if !body.basic_blocks[succ].is_cleanup && reachable.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    let mut has_return = false;
+    for bb in body.basic_blocks.indices() {
+        if !reachable.contains(&bb) {
+            continue;
+        }
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                if matches!(assign.1, Rvalue::BinaryOp(BinOp::Offset, _)) {
+                    return false;
+                }
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Return => has_return = true,
+            TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { .. }
+            | TerminatorKind::FalseEdge { .. }
+            | TerminatorKind::FalseUnwind { .. } => {}
+            TerminatorKind::Assert { .. }
+            | TerminatorKind::InlineAsm { .. }
+            | TerminatorKind::Unreachable
+            | TerminatorKind::Yield { .. }
+            | TerminatorKind::CoroutineDrop
+            | TerminatorKind::TailCall { .. }
+            | TerminatorKind::UnwindResume
+            | TerminatorKind::UnwindTerminate(_) => {
+                return false;
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let dty = place.ty(body, tcx).ty;
+                // Only accept trivially non-dropping values inside verified pure sysroot helpers.
+                if dty.needs_drop(tcx, typing_env) {
+                    return false;
+                }
+            }
+            TerminatorKind::Call { func, .. } => {
+                let TyKind::FnDef(sub_id, _) = func.ty(body, tcx).kind() else {
+                    return false;
+                };
+                if !verify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let ok = has_return;
+    cache.insert(callee_id, ok);
+    ok
+}
+
+/// Resolve a callee `DefId` + generic args to its concrete implementation qualified name
+/// (`crate_name::def_path`) whenever monomorphic or sealed/crate-internal impl resolution succeeds.
+pub(crate) fn resolve_callee_qualified_name<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    callee_id: DefId,
+    callee_args: ty::GenericArgsRef<'tcx>,
+) -> String {
+    let resolved_id = ty::Instance::try_resolve(tcx, typing_env, callee_id, callee_args)
+        .ok()
+        .flatten()
+        .map(|inst| inst.def_id())
+        .unwrap_or(callee_id);
+    let krate = tcx.crate_name(resolved_id.krate);
+    let path = tcx.def_path_str(resolved_id);
+    if path.starts_with(&format!("{krate}::")) {
+        path
+    } else {
+        format!("{krate}::{path}")
+    }
+}
+
+/// Collect workspace-local `Drop::drop` callees and detect external/allocator drops
+/// for a dropped type `ty` (#500 B-2).
+pub(crate) fn collect_drop_glue_info<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+    local_drops: &mut Vec<String>,
+    has_external_drop: &mut bool,
+    visited: &mut HashSet<DefId>,
+) {
+    if !ty.needs_drop(tcx, typing_env) {
+        return;
+    }
+    match ty.kind() {
+        TyKind::Adt(adt_def, args) => {
+            let def_id = adt_def.did();
+            let krate = tcx.crate_name(def_id.krate);
+            let krate_str = krate.as_str();
+            if let Some(dtor) = adt_def.destructor(tcx) {
+                if dtor.did.is_local() {
+                    let qname = format!(
+                        "{}::{}",
+                        tcx.crate_name(dtor.did.krate),
+                        tcx.def_path_str(dtor.did)
+                    );
+                    if !local_drops.contains(&qname) {
+                        local_drops.push(qname);
+                    }
+                } else {
+                    // External crate / stdlib / alloc destructor (e.g. Vec, Box, String, Arc)
+                    *has_external_drop = true;
+                }
+            } else if matches!(krate_str, "core" | "alloc" | "std") {
+                // Non-destructed stdlib wrapper with dropping fields — recurse into type args
+                for arg in args.types() {
+                    collect_drop_glue_info(
+                        tcx,
+                        typing_env,
+                        arg,
+                        local_drops,
+                        has_external_drop,
+                        visited,
+                    );
+                }
+                return;
+            }
+            if visited.insert(def_id) {
+                for variant in adt_def.variants() {
+                    for field in &variant.fields {
+                        let fty = field.ty(tcx, args).skip_norm_wip();
+                        collect_drop_glue_info(
+                            tcx,
+                            typing_env,
+                            fty,
+                            local_drops,
+                            has_external_drop,
+                            visited,
+                        );
+                    }
+                }
+            }
+        }
+        TyKind::Tuple(elems) => {
+            for e in elems.iter() {
+                collect_drop_glue_info(tcx, typing_env, e, local_drops, has_external_drop, visited);
+            }
+        }
+        TyKind::Array(elem, _) | TyKind::Slice(elem) => {
+            collect_drop_glue_info(tcx, typing_env, *elem, local_drops, has_external_drop, visited);
+        }
+        // Generic type parameter, trait object, closure, or coroutine with unknown drop glue
+        _ => {
+            *has_external_drop = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// B-3 (#501): Uninhabited-Err unwrap detection + precondition & struct-invariant
+// bound extraction for panic-freedom discharge
+// ---------------------------------------------------------------------------
