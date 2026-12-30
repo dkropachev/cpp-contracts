@@ -1716,14 +1716,7 @@ impl LibClang {
         if parent.kind != CX_CURSOR_TRANSLATION_UNIT {
             return false;
         }
-        matches!(
-            parents
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice(),
-            ["std"] | ["__1", "std"] | ["__cxx11", "std"]
-        )
+        parents.last().map(String::as_str) == Some("std")
     }
 
     fn is_system_std_exchange(&self, cursor: CXCursor) -> bool {

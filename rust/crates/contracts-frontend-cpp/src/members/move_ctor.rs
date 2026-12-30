@@ -472,3 +472,175 @@ pub(super) fn extract_swap_field(
         sites: vec![(owner_file.to_owned(), offset)],
     })
 }
+
+fn is_operator_assign_callee(callee: &Value) -> bool {
+    let inner = if callee["kind"] == "ImplicitCastExpr"
+        && callee["castKind"] == "FunctionToPointerDecay"
+    {
+        let Some(c) = one(callee) else {
+            return false;
+        };
+        strip_noop(c)
+    } else {
+        strip_noop(callee)
+    };
+    match inner["kind"].as_str() {
+        Some("DeclRefExpr") => inner["referencedDecl"]["name"] == "operator=",
+        Some("UnresolvedLookupExpr") => inner["name"] == "operator=",
+        _ => false,
+    }
+}
+
+/// Lower RAII move-assignment operators of the form:
+/// ```cpp
+/// T& operator=(T&& x) noexcept {
+///     if (this != &x) {
+///         _p = x._p;                 // paired with x._p = nullptr;
+///         _n = std::exchange(x._n, 0);
+///         _other = std::move(x._other); // non-interfering sibling field
+///     }
+///     return *this;
+/// }
+/// ```
+/// Requires `&self != &x` at contract verification time. Any `std::exchange`
+/// call records its source offset for `libclang` verification before promotion.
+pub(super) fn extract_move_assign(
+    nodes: &[Value],
+    record: &str,
+    fluent: bool,
+    templated: bool,
+    owner_file: &str,
+) -> Option<ExchangeCandidate> {
+    let [param, body] = nodes else {
+        return None;
+    };
+    if param["kind"] != "ParmVarDecl" || body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let param_name = param["name"].as_str().filter(|s| !s.is_empty())?;
+    let param_id = param["id"].as_str().filter(|s| !s.is_empty())?;
+    let param_ty = ty(param)?;
+    if param_ty.contains("volatile")
+        || param_ty.starts_with("const ")
+        || !param_ty.ends_with(" &&")
+    {
+        return None;
+    }
+    let stmts = children(body);
+    let if_stmt = if fluent {
+        let [s, ret] = stmts else {
+            return None;
+        };
+        if !is_return_deref_this(ret, record, templated) {
+            return None;
+        }
+        s
+    } else {
+        let [s] = stmts else {
+            return None;
+        };
+        s
+    };
+    if if_stmt["kind"] != "IfStmt" || if_stmt["hasElse"] == true {
+        return None;
+    }
+    let [cond, then_stmt] = children(if_stmt) else {
+        return None;
+    };
+    if !is_this_ne_addr_of_param(cond, param_id, record, templated) {
+        return None;
+    }
+    let then_stmts = if then_stmt["kind"] == "CompoundStmt" {
+        children(then_stmt)
+    } else {
+        std::slice::from_ref(then_stmt)
+    };
+    let mut copied: BTreeMap<String, String> = BTreeMap::new();
+    let mut transfers: BTreeMap<String, Initial> = BTreeMap::new();
+    let mut sites: Vec<(String, u64)> = Vec::new();
+    let mut assigned_self_fields: BTreeSet<String> = BTreeSet::new();
+    let mut siblings: Vec<&Value> = Vec::new();
+    for stmt in then_stmts {
+        let cur = unwrap_temp_and_noop(stmt);
+        if cur["kind"] == "BinaryOperator" && cur["opcode"] == "=" {
+            let [lhs, rhs] = children(cur) else {
+                return None;
+            };
+            let lhs_clean = strip_noop(lhs);
+            if let Some(fname) = param_member_name(lhs_clean, param_id) {
+                let f_ty = copied.remove(fname)?;
+                let reset = parse_reset_literal(rhs, &f_ty)?;
+                if transfers.insert(fname.to_owned(), reset).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if !has_this(lhs_clean) || !receiver_matches_mode(lhs_clean, record, templated) {
+                return None;
+            }
+            let fname = member_path(lhs_clean)?;
+            if fname.contains('.') || !assigned_self_fields.insert(fname.clone()) {
+                return None;
+            }
+            if let Some(raw_f_ty) = ty(lhs_clean) {
+                if !raw_f_ty.contains("volatile") {
+                    let f_ty = strip_top_const(raw_f_ty);
+                    if value_type(f_ty) {
+                        if is_param_field_copy(rhs, param_id, &fname, f_ty) {
+                            copied.insert(fname, f_ty.to_owned());
+                            continue;
+                        }
+                        if !owner_file.is_empty() {
+                            if let Some((offset, reset)) =
+                                parse_param_exchange_init(rhs, param_id, &fname, f_ty)
+                            {
+                                transfers.insert(fname, reset);
+                                sites.push((owner_file.to_owned(), offset));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if has_this(rhs) {
+                return None;
+            }
+            siblings.push(rhs);
+        } else if cur["kind"] == "CXXOperatorCallExpr" {
+            let [callee, lhs, rhs] = children(cur) else {
+                return None;
+            };
+            if !is_operator_assign_callee(callee) {
+                return None;
+            }
+            let lhs_clean = strip_noop(lhs);
+            if !has_this(lhs_clean) || !receiver_matches_mode(lhs_clean, record, templated) {
+                return None;
+            }
+            let fname = member_path(lhs_clean)?;
+            if fname.contains('.') || !assigned_self_fields.insert(fname) || has_this(rhs) {
+                return None;
+            }
+            siblings.push(rhs);
+        } else {
+            return None;
+        }
+    }
+    if transfers.is_empty() {
+        return None;
+    }
+    let transferred_names: BTreeSet<String> = transfers.keys().cloned().collect();
+    if siblings
+        .iter()
+        .any(|s| references_transferred_field(s, param_id, &transferred_names))
+    {
+        return None;
+    }
+    Some(ExchangeCandidate {
+        member: Member::MoveAssign {
+            param: param_name.to_owned(),
+            transfers,
+        },
+        sites,
+    })
+}

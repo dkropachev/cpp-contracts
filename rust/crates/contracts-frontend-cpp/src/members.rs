@@ -164,6 +164,10 @@ pub enum Member {
         param: String,
         transfers: BTreeMap<String, Initial>,
     },
+    MoveAssign {
+        param: String,
+        transfers: BTreeMap<String, Initial>,
+    },
     ExchangeField {
         field: String,
         parameters: Vec<String>,
@@ -1031,6 +1035,11 @@ fn parse_initial_with_enums(
         }
         return None;
     }
+    // Dependent pointer initializers like `T* _ptr = nullptr;` omit Clang's
+    // `NullToPointer` cast and have type `std::nullptr_t` directly.
+    if expected_ty.ends_with(" *") && value_type(expected_ty) && is_nullptr_literal(value) {
+        return Some(Initial::Zero);
+    }
     let val_raw = ty(value)?;
     if val_raw.contains("volatile") {
         return None;
@@ -1248,7 +1257,64 @@ fn parse_addr_of_ref_initial(
 
 #[cfg(test)]
 fn constructor(nodes: &[Value]) -> Option<Member> {
-    constructor_with_enums(nodes, "", false, &BTreeMap::new())
+    constructor_with_enums(nodes, "", false, &BTreeMap::new(), &BTreeMap::new())
+}
+
+fn record_default_inits(record: &Value, enums: &BTreeMap<String, u128>) -> BTreeMap<String, Initial> {
+    if !matches!(
+        record["kind"].as_str(),
+        Some(
+            "CXXRecordDecl"
+                | "ClassTemplateSpecializationDecl"
+                | "ClassTemplatePartialSpecializationDecl"
+        )
+    ) || record["completeDefinition"] != true
+        || record["tagUsed"] == "union"
+    {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for field in children(record) {
+        if field["kind"] != "FieldDecl" || field["hasInClassInitializer"] != true {
+            continue;
+        }
+        // Any sibling in-class initializer referencing `this` could observe or
+        // mutate other members during construction; conservatively bail out.
+        let init_nodes: Vec<&Value> = children(field)
+            .iter()
+            .filter(|c| {
+                c["kind"]
+                    .as_str()
+                    .is_some_and(|k| k != "FullComment" && !k.ends_with("Attr"))
+            })
+            .collect();
+        if init_nodes.iter().any(|n| has_this(n)) {
+            return BTreeMap::new();
+        }
+        if field["isBitfield"] == true || field["isImplicit"] == true {
+            continue;
+        }
+        let [init_expr] = init_nodes.as_slice() else {
+            continue;
+        };
+        let Some(fname) = field["name"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(raw_ty) = ty(field) else {
+            continue;
+        };
+        if raw_ty.contains("volatile") {
+            continue;
+        }
+        let f_ty = strip_top_const(raw_ty);
+        if !direct_assignable_type(f_ty) {
+            continue;
+        }
+        if let Some(initial) = parse_initial_with_enums(init_expr, f_ty, &[], enums) {
+            out.insert(fname.to_owned(), initial);
+        }
+    }
+    out
 }
 
 fn constructor_with_enums(
@@ -1256,6 +1322,7 @@ fn constructor_with_enums(
     record: &str,
     templated: bool,
     enums: &BTreeMap<String, u128>,
+    record_defaults: &BTreeMap<String, Initial>,
 ) -> Option<Member> {
     let (body, initializers) = nodes.split_last()?;
     if body["kind"] != "CompoundStmt" {
@@ -1359,6 +1426,11 @@ fn constructor_with_enums(
                     .flatten()
             })?;
             fields.insert(fname, initial);
+        }
+    }
+    for (fname, initial) in record_defaults {
+        if !seen_fields.contains(fname) {
+            fields.insert(fname.clone(), initial.clone());
         }
     }
     (!fields.is_empty()).then_some(Member::Constructor { parameters, fields })
@@ -1716,6 +1788,12 @@ fn cleanup(n: &Value) -> Option<Member> {
 // Clang AST confirmation of zero bases and only scalar/pointer/reference fields.
 fn cleanup_with(n: &Value, empty_teardown: bool) -> Option<Member> {
     let executable = strip_comments(children(n));
+    if n["explicitlyDefaulted"] == "default"
+        && n["explicitlyDeleted"] != true
+        && executable.is_empty()
+    {
+        return empty_teardown.then_some(Member::EmptyDestructor);
+    }
     let [body] = executable.as_slice() else {
         return None;
     };
@@ -3606,6 +3684,7 @@ pub fn lower(block: &TargetBlock, node: &Value) -> Option<Member> {
         &BTreeMap::new(),
         &BTreeSet::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         false,
         "",
     )
@@ -3770,6 +3849,7 @@ fn lower_with_assignments(
     enums: &BTreeMap<String, u128>,
     enum_types: &BTreeSet<String>,
     nested_fields: &BTreeMap<(String, String), String>,
+    record_defaults: &BTreeMap<String, Initial>,
     empty_teardown: bool,
     owner_file: &str,
 ) -> Option<move_ctor::ExchangeCandidate> {
@@ -3844,6 +3924,15 @@ fn lower_with_assignments(
                                 templated,
                                 owner_file,
                             )
+                            .or_else(|| {
+                                move_ctor::extract_move_assign(
+                                    &executable,
+                                    record,
+                                    false,
+                                    templated,
+                                    owner_file,
+                                )
+                            })
                         })
                         .flatten()
                 });
@@ -3855,7 +3944,10 @@ fn lower_with_assignments(
                         && result_ty
                             .strip_suffix(" &")
                             .and_then(|r| strip_template_args(r.trim_start_matches("const ")))
-                            .is_some_and(|stripped| stripped == record));
+                            .is_some_and(|stripped| {
+                                same_qualified_name(record, &stripped)
+                                    || same_qualified_name(&stripped, record)
+                            }));
                 if same_ref_target_type(record, result_ty) {
                     if let Some(fluent) = setter_with_enums(
                         &executable,
@@ -3876,7 +3968,16 @@ fn lower_with_assignments(
                         true,
                         templated,
                         owner_file,
-                    ) {
+                    )
+                    .or_else(|| {
+                        move_ctor::extract_move_assign(
+                            &executable,
+                            record,
+                            true,
+                            templated,
+                            owner_file,
+                        )
+                    }) {
                         return Some(cand);
                     }
                 }
@@ -4212,7 +4313,7 @@ fn lower_with_assignments(
             Some(direct(Member::Getter(lowered)))
         }
         "CXXConstructorDecl" => {
-            if block.bind.qualifiers.is_static {
+            if block.bind.qualifiers.is_static || node["explicitlyDeleted"] == true {
                 return None;
             }
             let executable = strip_comments(children(node));
@@ -4222,8 +4323,18 @@ fn lower_with_assignments(
                 .map(|(r, _)| r)
                 .unwrap_or("");
             let templated = !block.bind.template_context.is_empty();
-            move_ctor::extract(&executable, owner_file)
-                .or_else(|| constructor_with_enums(&executable, record, templated, enums).map(direct))
+            if node["explicitlyDefaulted"] == "default" {
+                return (executable.is_empty() && !record_defaults.is_empty()).then(|| {
+                    direct(Member::Constructor {
+                        parameters: Vec::new(),
+                        fields: record_defaults.clone(),
+                    })
+                });
+            }
+            move_ctor::extract(&executable, owner_file).or_else(|| {
+                constructor_with_enums(&executable, record, templated, enums, record_defaults)
+                    .map(direct)
+            })
         }
         "CXXDestructorDecl" => {
             if block.bind.qualifiers.is_static {
@@ -4274,6 +4385,7 @@ fn walk_decl(
     root: &Path,
     in_specialization: bool,
     skip_decls: bool,
+    record_defaults: &BTreeMap<String, Initial>,
     empty_teardown: bool,
     cur_file: &mut String,
     cur_line: &mut Option<u64>,
@@ -4333,6 +4445,7 @@ fn walk_decl(
                                 &state.enums,
                                 &state.enum_types,
                                 &state.nested_fields,
+                                record_defaults,
                                 empty_teardown,
                                 &owner_rel,
                             );
@@ -4412,6 +4525,7 @@ fn walk_decl(
         None
     };
     let child_parent = owner.as_deref().map_or(parent, primary::Parent::Outer).descend(n);
+    let child_defaults = record_default_inits(n, &state.enums);
     let child_empty_teardown = has_empty_teardown(n);
     let is_lambda_expr = n["kind"] == "LambdaExpr";
     for child in children(n) {
@@ -4426,6 +4540,7 @@ fn walk_decl(
             root,
             child_spec,
             child_skip,
+            &child_defaults,
             child_empty_teardown,
             cur_file,
             cur_line,
@@ -4490,12 +4605,14 @@ fn inspect_chunk(
     }
     let mut cur_file = file.to_owned();
     let mut cur_line = decl["loc"]["line"].as_u64();
+    let empty_defaults = BTreeMap::new();
     walk_decl(
         &decl,
         primary::Parent::Other,
         root,
         false,
         false,
+        &empty_defaults,
         false,
         &mut cur_file,
         &mut cur_line,
@@ -9976,6 +10093,432 @@ void n9();
                 assert!(
                     !batch13.members.contains_key(&id_for(l_bsh2)),
                     "shadowed pr485::std::swap must be rejected!"
+                );
+            }
+            // PR #488 E2E: namespaced template std::swap, MoveAssign (copy+reset &
+            // std::exchange), defaulted default ctors / in-class FieldDecl initializers,
+            // and defaulted empty destructors.
+            let src14 = inc_dir.join("pr488_e2e.hh");
+            let code14 = "\
+#include <utility>
+namespace pr488 {
+struct helper {
+    int h = 0;
+    helper() = default;
+    helper(const helper&) = default;
+    helper(helper&&) noexcept = default;
+    helper& operator=(helper&&) noexcept = default;
+    ~helper() {}
+};
+template <typename T>
+struct pipe_r {
+    T* _bufp;
+    pipe_r& operator=(pipe_r&& other) noexcept {
+        std::swap(_bufp, other._bufp);
+        return *this;
+    }
+};
+template <typename T>
+struct tbuf {
+    T* _buffer;
+    unsigned long _size;
+    helper _del;
+    tbuf& operator=(tbuf&& x) noexcept {
+        if (this != &x) {
+            _buffer = x._buffer;
+            _size = x._size;
+            _del = std::move(x._del);
+            x._buffer = nullptr;
+            x._size = 0;
+        }
+        return *this;
+    }
+};
+template <typename T>
+struct ostrm {
+    helper _del;
+    unsigned long _n;
+    bool _flag;
+    ostrm& operator=(ostrm&& o) noexcept {
+        if (this != &o) {
+            _del = std::move(o._del);
+            _n = std::exchange(o._n, 0);
+            _flag = std::exchange(o._flag, false);
+        }
+        return *this;
+    }
+};
+struct bad_no_guard {
+    unsigned long _n;
+    bad_no_guard& operator=(bad_no_guard&& o) noexcept {
+        _n = o._n;
+        o._n = 0;
+        return *this;
+    }
+};
+struct bad_touch {
+    unsigned long _n;
+    helper _del;
+    bad_touch& operator=(bad_touch&& o) noexcept {
+        if (this != &o) {
+            _n = o._n;
+            _del.h = static_cast<int>(o._n);
+            o._n = 0;
+        }
+        return *this;
+    }
+};
+namespace evil {
+template <typename T, typename U>
+T exchange(T& obj, U&& val) noexcept { T old = obj; obj = val; return old; }
+}
+struct bad_evil_ma {
+    unsigned long _n;
+    bad_evil_ma& operator=(bad_evil_ma&& o) noexcept {
+        if (this != &o) {
+            _n = evil::exchange(o._n, 0);
+        }
+        return *this;
+    }
+};
+struct fmap {
+    void* _addr = nullptr;
+    unsigned long _length = 0;
+    fmap() noexcept = default;
+    fmap(const fmap&) = default;
+};
+template <typename T>
+struct wptr {
+    T* _ptr = nullptr;
+    wptr() noexcept {}
+};
+template <typename F>
+struct defer_a {
+    F _f;
+    bool _cancelled = false;
+    defer_a(F&& f) noexcept : _f(static_cast<F&&>(f)) {}
+};
+struct bad_this_init {
+    int _a = 0;
+    void* _self = this;
+    bad_this_init() = default;
+};
+struct iface {
+    virtual ~iface() = default;
+};
+struct non_empty_dtor {
+    helper _h;
+    ~non_empty_dtor() = default;
+};
+}
+";
+            std::fs::write(&src14, code14).unwrap();
+            let dump14 = std::process::Command::new(clang)
+                .args([
+                    "-x",
+                    "c++",
+                    "-std=c++23",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr488::",
+                ])
+                .arg(&src14)
+                .output()
+                .unwrap();
+            assert!(dump14.status.success(), "{}", String::from_utf8_lossy(&dump14.stderr));
+            let locate14 = |needle: &str| {
+                let off = code14.find(needle).unwrap();
+                let before = &code14[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, (col, off))
+            };
+            let (l_pr, loc_pr) = locate14("operator=(pipe_r&& other)");
+            let (l_tb, loc_tb) = locate14("operator=(tbuf&& x)");
+            let (l_os, loc_os) = locate14("operator=(ostrm&& o)");
+            let (l_bng, loc_bng) = locate14("operator=(bad_no_guard&& o)");
+            let (l_bt, loc_bt) = locate14("operator=(bad_touch&& o)");
+            let (l_be, loc_be) = locate14("operator=(bad_evil_ma&& o)");
+            let (l_fm, loc_fm) = locate14("fmap() noexcept = default;");
+            let (l_fmc, loc_fmc) = locate14("fmap(const fmap&) = default;");
+            let (l_wp, loc_wp) = locate14("wptr() noexcept {}");
+            let (l_da, loc_da) = locate14("defer_a(F&& f)");
+            let (l_bti, loc_bti) = locate14("bad_this_init() = default;");
+            let (l_if, loc_if) = locate14("~iface() = default;");
+            let (l_ned, loc_ned) = locate14("~non_empty_dtor() = default;");
+            let tpl_ctx = |n: &str| {
+                serde_json::json!([{"constraints": [], "display_name": n, "kind": "ClassTemplate", "name": n, "usr": format!("u_{n}")}])
+            };
+            let sc14 = format!(
+                "\
+//@ target pr488::pipe_r::operator=(pr488::pipe_r<T> &&) noexcept
+//@ bind {{\"canonical_signature\": \"pipe_r<type-parameter-0-0> &(pipe_r<type-parameter-0-0> &&) noexcept\", \"id\": \"clang:p488_pr\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": {}, \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._bufp == old(other._bufp) && other._bufp == old(self._bufp)
+//@ throws false
+//@ modifies self
+//@ modifies other
+void* c1(void* self, void* other) noexcept;
+
+//@ target pr488::tbuf::operator=(pr488::tbuf<T> &&) noexcept
+//@ bind {{\"canonical_signature\": \"tbuf<type-parameter-0-0> &(tbuf<type-parameter-0-0> &&) noexcept\", \"id\": \"clang:p488_tb\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": {}, \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires &self != &x
+//@ ensures self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0
+//@ throws false
+//@ modifies self
+//@ modifies x
+void* c2(void* self, void* x) noexcept;
+
+//@ target pr488::ostrm::operator=(pr488::ostrm<T> &&) noexcept
+//@ bind {{\"canonical_signature\": \"ostrm<type-parameter-0-0> &(ostrm<type-parameter-0-0> &&) noexcept\", \"id\": \"clang:p488_os\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": {}, \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires &self != &o
+//@ ensures self._n == old(o._n) && o._n == 0 && self._flag == old(o._flag) && o._flag == false
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* c3(void* self, void* o) noexcept;
+
+//@ target pr488::bad_no_guard::operator=(pr488::bad_no_guard &&) noexcept
+//@ bind {{\"canonical_signature\": \"pr488::bad_no_guard &(pr488::bad_no_guard &&) noexcept\", \"id\": \"clang:p488_bng\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires &self != &o
+//@ ensures self._n == old(o._n) && o._n == 0
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* c4(void* self, void* o) noexcept;
+
+//@ target pr488::bad_touch::operator=(pr488::bad_touch &&) noexcept
+//@ bind {{\"canonical_signature\": \"pr488::bad_touch &(pr488::bad_touch &&) noexcept\", \"id\": \"clang:p488_bt\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires &self != &o
+//@ ensures self._n == old(o._n) && o._n == 0
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* c5(void* self, void* o) noexcept;
+
+//@ target pr488::bad_evil_ma::operator=(pr488::bad_evil_ma &&) noexcept
+//@ bind {{\"canonical_signature\": \"pr488::bad_evil_ma &(pr488::bad_evil_ma &&) noexcept\", \"id\": \"clang:p488_be\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires &self != &o
+//@ ensures self._n == old(o._n) && o._n == 0
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* c6(void* self, void* o) noexcept;
+
+//@ target pr488::fmap::fmap() noexcept
+//@ bind {{\"canonical_signature\": \"void () noexcept\", \"id\": \"clang:p488_fm\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._addr == nullptr && self._length == 0
+//@ throws false
+//@ modifies self
+void c7(void* self) noexcept;
+
+//@ target pr488::fmap::fmap(const pr488::fmap &)
+//@ bind {{\"canonical_signature\": \"void (const pr488::fmap &)\", \"id\": \"clang:p488_fmc\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 0, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._addr == nullptr && self._length == 0
+//@ throws false
+//@ modifies self
+void c8(void* self, const void* o);
+
+//@ target pr488::wptr::wptr() noexcept
+//@ bind {{\"canonical_signature\": \"void () noexcept\", \"id\": \"clang:p488_wp\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": {}, \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._ptr == nullptr
+//@ throws false
+//@ modifies self
+void c9(void* self) noexcept;
+
+//@ target pr488::defer_a::defer_a(F &&) noexcept
+//@ bind {{\"canonical_signature\": \"void (type-parameter-0-0 &&) noexcept\", \"id\": \"clang:p488_da\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 4, \"ref\": \"none\", \"static\": false}}, \"template_context\": {}, \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._cancelled == false
+//@ throws false
+//@ modifies self
+void c10(void* self, void* f) noexcept;
+
+//@ target pr488::bad_this_init::bad_this_init()
+//@ bind {{\"canonical_signature\": \"void ()\", \"id\": \"clang:p488_bti\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 0, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures self._a == 0
+//@ throws false
+//@ modifies self
+void c11(void* self);
+
+//@ target pr488::iface::~iface()
+//@ bind {{\"canonical_signature\": \"void ()\", \"id\": \"clang:p488_if\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 0, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures resources_released(self)
+//@ throws false
+//@ modifies self
+void c12(void* self);
+
+//@ target pr488::non_empty_dtor::~non_empty_dtor()
+//@ bind {{\"canonical_signature\": \"void ()\", \"id\": \"clang:p488_ned\", \"owner\": {{\"column\": {}, \"file\": \"include/pr488_e2e.hh\", \"line\": {}, \"offset\": {}}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 0, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": [], \"toolchain\": \"tc\"}}
+//@ status ready
+//@ requires true
+//@ ensures resources_released(self)
+//@ throws false
+//@ modifies self
+void c13(void* self);
+",
+                loc_pr.0, l_pr, loc_pr.1, tpl_ctx("pipe_r"),
+                loc_tb.0, l_tb, loc_tb.1, tpl_ctx("tbuf"),
+                loc_os.0, l_os, loc_os.1, tpl_ctx("ostrm"),
+                loc_bng.0, l_bng, loc_bng.1,
+                loc_bt.0, l_bt, loc_bt.1,
+                loc_be.0, l_be, loc_be.1,
+                loc_fm.0, l_fm, loc_fm.1,
+                loc_fmc.0, l_fmc, loc_fmc.1,
+                loc_wp.0, l_wp, loc_wp.1, tpl_ctx("wptr"),
+                loc_da.0, l_da, loc_da.1, tpl_ctx("defer_a"),
+                loc_bti.0, l_bti, loc_bti.1,
+                loc_if.0, l_if, loc_if.1,
+                loc_ned.0, l_ned, loc_ned.1,
+            );
+            let parsed14 = contracts_sidecar::parse_sidecar_str(
+                "include/pr488_e2e.hh.contracts.hpp",
+                &sc14,
+                Some("include/pr488_e2e.hh"),
+            )
+            .unwrap();
+            let refs14: Vec<&TargetBlock> = parsed14.target_blocks.iter().collect();
+            let mut batch14 = extract_with_primary_methods(
+                dir.path(),
+                std::io::Cursor::new(&dump14.stdout),
+                &refs14,
+            )
+            .unwrap();
+            assert_eq!(
+                batch14.members.get("clang:p488_tb"),
+                Some(&Member::MoveAssign {
+                    param: "x".into(),
+                    transfers: BTreeMap::from([
+                        ("_buffer".into(), Initial::Zero),
+                        ("_size".into(), Initial::Zero),
+                    ]),
+                })
+            );
+            assert_eq!(
+                batch14.members.get("clang:p488_fm"),
+                Some(&Member::Constructor {
+                    parameters: vec![],
+                    fields: BTreeMap::from([
+                        ("_addr".into(), Initial::Zero),
+                        ("_length".into(), Initial::Zero),
+                    ]),
+                })
+            );
+            assert_eq!(
+                batch14.members.get("clang:p488_wp"),
+                Some(&Member::Constructor {
+                    parameters: vec![],
+                    fields: BTreeMap::from([("_ptr".into(), Initial::Zero)]),
+                })
+            );
+            assert_eq!(
+                batch14.members.get("clang:p488_da"),
+                Some(&Member::Constructor {
+                    parameters: vec!["f".into()],
+                    fields: BTreeMap::from([("_cancelled".into(), Initial::Bool(false))]),
+                })
+            );
+            assert_eq!(
+                batch14.members.get("clang:p488_if"),
+                Some(&Member::EmptyDestructor)
+            );
+            for neg in [
+                "clang:p488_bng",
+                "clang:p488_bt",
+                "clang:p488_fmc",
+                "clang:p488_bti",
+                "clang:p488_ned",
+            ] {
+                assert!(!batch14.members.contains_key(neg), "{neg} should be rejected");
+            }
+            for pend in ["clang:p488_pr", "clang:p488_os", "clang:p488_be"] {
+                assert!(!batch14.members.contains_key(pend), "{pend} leaked before libclang");
+            }
+            if let Ok(lib) = crate::libclang::LibClang::load(None) {
+                let scope = crate::ScopeFilter::new(
+                    dir.path(),
+                    vec!["include".into()],
+                    vec![],
+                )
+                .unwrap();
+                let profile = crate::ProfileSpec::new("c++23-test", "c++23", "", vec![]);
+                let entry = crate::CompileCommandEntry {
+                    directory: dir.path().to_owned(),
+                    file: src14.clone(),
+                    rel_path: Some("include/pr488_e2e.hh".into()),
+                    cleaned_args: vec!["-x".into(), "c++".into()],
+                    is_header_probe: false,
+                    exclusion_reason: None,
+                    context_id: "c++23-test".into(),
+                };
+                let inv = lib.extract_translation_unit(&entry, &profile, &scope).unwrap();
+                assert_eq!(inv.status, "parsed", "{:?}", inv.diagnostics);
+                let id_for = |line: usize| {
+                    inv.functions
+                        .iter()
+                        .find(|f| f.owner.line == line as u32)
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                let mut remapped = BTreeMap::new();
+                for (fake, line) in [
+                    ("clang:p488_pr", l_pr),
+                    ("clang:p488_os", l_os),
+                    ("clang:p488_be", l_be),
+                ] {
+                    if let Some(p) = batch14.pending_exchange.remove(fake) {
+                        remapped.insert(id_for(line), p);
+                    }
+                }
+                batch14.pending_exchange = remapped;
+                let deps: BTreeMap<String, String> = inv
+                    .dependencies
+                    .iter()
+                    .map(|d| (d.path.clone(), d.sha256.clone()))
+                    .collect();
+                batch14
+                    .resolve_canonical_types(&lib, &entry, &profile, &scope, &deps)
+                    .unwrap();
+                assert_eq!(
+                    batch14.members.get(&id_for(l_pr)),
+                    Some(&Member::SwapField {
+                        param: "other".into(),
+                        field: "_bufp".into(),
+                    })
+                );
+                assert_eq!(
+                    batch14.members.get(&id_for(l_os)),
+                    Some(&Member::MoveAssign {
+                        param: "o".into(),
+                        transfers: BTreeMap::from([
+                            ("_flag".into(), Initial::Bool(false)),
+                            ("_n".into(), Initial::Zero),
+                        ]),
+                    })
+                );
+                assert!(
+                    !batch14.members.contains_key(&id_for(l_be)),
+                    "evil::exchange in MoveAssign must be rejected!"
                 );
             }
         }
