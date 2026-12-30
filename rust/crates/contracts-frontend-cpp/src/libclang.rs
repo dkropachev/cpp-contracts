@@ -126,6 +126,28 @@ pub struct SourceLoc {
     pub offset: u32,
 }
 
+impl SourceLoc {
+    fn normalized(mut self, scope: &ScopeFilter) -> Self {
+        if let Some(relative) = scope.relative_posix(Path::new(&self.file)) {
+            self.file = relative;
+        }
+        self
+    }
+}
+
+// Reuse path resolution only within this expansion. Different spellings can
+// still refer to one file, so compare those after normalization.
+fn macro_range(start: SourceLoc, end: SourceLoc, scope: &ScopeFilter) -> Option<(SourceLoc, u32)> {
+    let same_path = start.file == end.file;
+    let start = start.normalized(scope);
+    let end_offset = end.offset;
+    if same_path || start.file == end.normalized(scope).file {
+        Some((start, end_offset))
+    } else {
+        None
+    }
+}
+
 /// Function qualifiers extracted from libclang.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -904,32 +926,31 @@ impl LibClang {
         for &child in &top_children {
             if self.cursor_kind_spelling(child) == "macro expansion" {
                 let extent = unsafe { (self.vt.clang_getCursorExtent)(child) };
-                let start = self.location_info(
+                let Some(start) = self.raw_location(
                     unsafe { (self.vt.clang_getRangeStart)(extent) },
                     false,
-                    scope,
-                );
-                let end = self.location_info(
+                ) else {
+                    continue;
+                };
+                let Some(end) = self.raw_location(
                     unsafe { (self.vt.clang_getRangeEnd)(extent) },
                     false,
-                    scope,
-                );
-                if let (Some(b), Some(e)) = (start, end) {
-                    if b.file == e.file {
-                        let name = self.cursor_spelling(child);
-                        macros_by_file
-                            .entry(b.file.clone())
-                            .or_default()
-                            .ranges
-                            .push(MacroOwner {
-                                name,
-                                file: b.file,
-                                line: b.line,
-                                column: b.column,
-                                begin_offset: b.offset,
-                                end_offset: e.offset,
-                            });
-                    }
+                ) else {
+                    continue;
+                };
+                if let Some((start, end_offset)) = macro_range(start, end, scope) {
+                    macros_by_file
+                        .entry(start.file.clone())
+                        .or_default()
+                        .ranges
+                        .push(MacroOwner {
+                            name: self.cursor_spelling(child),
+                            file: start.file,
+                            line: start.line,
+                            column: start.column,
+                            begin_offset: start.offset,
+                            end_offset,
+                        });
                 }
             }
         }
@@ -1196,6 +1217,10 @@ impl LibClang {
         spelling: bool,
         scope: &ScopeFilter,
     ) -> Option<SourceLoc> {
+        self.raw_location(loc, spelling).map(|l| l.normalized(scope))
+    }
+
+    fn raw_location(&self, loc: CXSourceLocation, spelling: bool) -> Option<SourceLoc> {
         let mut file: CXFile = ptr::null_mut();
         let mut line: c_uint = 0;
         let mut column: c_uint = 0;
@@ -1214,11 +1239,8 @@ impl LibClang {
         if raw_file.is_empty() {
             return None;
         }
-        let norm_file = scope
-            .relative_posix(Path::new(&raw_file))
-            .unwrap_or(raw_file);
         Some(SourceLoc {
-            file: norm_file,
+            file: raw_file,
             line,
             column,
             offset,
@@ -1616,17 +1638,19 @@ impl LibClang {
         } else {
             None
         };
-        let in_scope = owner.as_ref().is_some_and(|l| scope.is_rel_in_scope(&l.file));
+        let owner = owner.filter(|l| scope.is_rel_in_scope(&l.file));
         if system && !owner.as_ref().is_some_and(|l| {
-            in_scope && selected.contains(l.file.as_str()) && dep_hashes.contains_key(&l.file)
+            selected.contains(l.file.as_str()) && dep_hashes.contains_key(&l.file)
         }) {
             return Ok(());
         }
         let mut needs_body_walk = true;
         if candidate == Some(InventoryKind::Function) {
-            if walk.visited_functions.insert(cursor) && in_scope {
+            if let (true, Some(owner)) = (walk.visited_functions.insert(cursor), owner) {
                 if let Some((func, canon_cursor, walk_body)) = self.extract_function(
                     cursor,
+                    loc,
+                    owner,
                     kind,
                     is_lambda,
                     scope,
@@ -1665,15 +1689,15 @@ impl LibClang {
                 }
             }
         } else if candidate == Some(InventoryKind::Record) {
-            if walk.visited_records.insert(cursor) && in_scope {
-                if let Some(rec) =
-                    self.extract_record(cursor, kind, scope, &mut walk.parent_constraints)?
-                {
+            if let (true, Some(owner)) = (walk.visited_records.insert(cursor), owner) {
+                if let Some(rec) = self.extract_record(
+                    cursor, owner, kind, scope, &mut walk.parent_constraints,
+                )? {
                     records_map.entry(rec.id.clone()).or_insert(rec);
                 }
             }
         } else if candidate == Some(InventoryKind::Lambda)
-            && in_scope
+            && owner.is_some()
             && walk.visited_lambdas.insert(cursor)
         {
             let closure_ty = unsafe { (self.vt.clang_getCursorType)(cursor) };
@@ -1846,6 +1870,8 @@ impl LibClang {
     fn extract_function(
         &self,
         cursor: CXCursor,
+        loc: CXSourceLocation,
+        owner: SourceLoc,
         raw_kind: &str,
         is_lambda: bool,
         scope: &ScopeFilter,
@@ -1861,10 +1887,6 @@ impl LibClang {
             return Ok(None);
         }
 
-        let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
-        let Some(owner) = self.location_info(loc, false, scope) else {
-            return Ok(None);
-        };
         let spelling_location = self
             .location_info(loc, true, scope)
             .unwrap_or_else(|| owner.clone());
@@ -2092,6 +2114,7 @@ impl LibClang {
     fn extract_record(
         &self,
         cursor: CXCursor,
+        owner: SourceLoc,
         kind: &str,
         scope: &ScopeFilter,
         parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
@@ -2101,10 +2124,6 @@ impl LibClang {
         if usr.is_empty() {
             return Ok(None);
         }
-        let loc = unsafe { (self.vt.clang_getCursorLocation)(cursor) };
-        let Some(owner) = self.location_info(loc, false, scope) else {
-            return Ok(None);
-        };
 
         let contexts = self.semantic_contexts(cursor, scope, parent_constraints)?;
         let name = self.cursor_spelling(cursor);
@@ -2477,6 +2496,27 @@ fn merge_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_ranges_preserve_offsets_and_accept_equivalent_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = ScopeFilter::new(root.path(), vec![".".into()], vec![]).unwrap();
+        let at = |file: &str, offset| SourceLoc {
+            file: file.into(),
+            line: 1,
+            column: offset + 1,
+            offset,
+        };
+        let file = root.path().join("input.cc");
+        let path = file.to_str().unwrap();
+        for end in [path, "input.cc", "./input.cc"] {
+            assert_eq!(
+                macro_range(at(path, 7), at(end, 29), &scope),
+                Some((at("input.cc", 7), 29))
+            );
+        }
+        assert_eq!(macro_range(at(path, 7), at("other.cc", 29), &scope), None);
+    }
 
     #[test]
     fn macro_lookup_matches_inclusive_scan_in_encounter_order() {
