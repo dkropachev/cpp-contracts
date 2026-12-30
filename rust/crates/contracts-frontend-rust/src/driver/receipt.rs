@@ -6,7 +6,8 @@ use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceSpan};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use contracts_schema::{canonical_json_sha256, sha256_bytes, ProofStatus};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -524,12 +525,18 @@ pub fn parse_driver_output(
                 f.qualified_name
             )));
         }
-        let id = format!(
-            "rustc:{}",
-            canonical_json_sha256(
-                &json!({"crate_name":f.crate_name,"def_path":f.def_path,"def_hash":f.def_hash})
-            )?
-        );
+        #[derive(Serialize)]
+        struct DefinitionIdentity<'a> {
+            crate_name: &'a str,
+            def_hash: &'a str,
+            def_path: &'a str,
+        }
+        let identity = DefinitionIdentity {
+            crate_name: &f.crate_name,
+            def_hash: &f.def_hash,
+            def_path: &f.def_path,
+        };
+        let id = format!("rustc:{}", canonical_json_sha256(&identity)?);
         let annotation = metadata(&f.contract_docs)?;
         let source_sha256 = f
             .source_text
@@ -541,16 +548,21 @@ pub fn parse_driver_output(
     // Topological fixed-point lowering (bounded to 8 passes): pure leaf functions
     // lower first, then pure callers with internal-only dependencies inline those
     // exact compiler-extracted callee bodies (zero axioms, cycle-free by construction).
-    let mut pure_callees: BTreeMap<String, SharedVerificationUnit> = BTreeMap::new();
-    let mut translations: Vec<Option<Translation>> = vec![None; staged.len()];
-    for _pass in 0..8 {
+    // Slots own the final translations. Callers borrow published units while
+    // later passes fill only the slots still waiting for dependencies.
+    let translations = vec![OnceCell::new(); staged.len()];
+    let mut pure_callees = BTreeMap::new();
+    const MAX_PASSES: usize = 8;
+    for pass in 1..=MAX_PASSES {
+        let mut waiting = false;
         let mut newly_lowered = Vec::new();
         for (idx, (function_index, id, source_sha256, annotation)) in staged.iter().enumerate() {
-            if matches!(translations[idx], Some(Translation::Shared { .. })) {
+            let slot = &translations[idx];
+            if slot.get().is_some() {
                 continue;
             }
             let f = &extraction.functions[*function_index];
-            let tr = lowering::translate(
+            let Some(tr) = lowering::translate(
                 f,
                 id,
                 source_sha256.as_deref(),
@@ -559,18 +571,19 @@ pub fn parse_driver_output(
                 &receipt_sha256,
                 extraction.pointer_width,
                 &pure_callees,
-            )?;
-            if let Translation::Shared { ref unit } = tr {
-                newly_lowered.push((f.def_hash.clone(), (**unit).clone()));
+            )?
+            else {
+                waiting = true;
+                continue;
+            };
+            if let Translation::Shared { unit } = slot.get_or_init(|| tr) {
+                newly_lowered.push((f.def_hash.as_str(), unit.as_ref()));
             }
-            translations[idx] = Some(tr);
         }
-        if newly_lowered.is_empty() {
+        if !waiting || newly_lowered.is_empty() || pass == MAX_PASSES {
             break;
         }
-        for (hash, unit) in newly_lowered {
-            pure_callees.insert(hash, unit);
-        }
+        pure_callees.extend(newly_lowered);
     }
 
     let mut units = Vec::with_capacity(staged.len());
@@ -582,9 +595,9 @@ pub fn parse_driver_output(
             id,
             source_sha256,
             annotation,
-            translation: translation.unwrap_or_else(|| Translation::Unsupported {
-                reason: "control flow, dependencies or state need separate verification".into(),
-            }),
+            translation: translation
+                .into_inner()
+                .unwrap_or_else(lowering::needs_separate_verification),
         });
     }
     let kind = "rust-driver-extraction".to_owned();

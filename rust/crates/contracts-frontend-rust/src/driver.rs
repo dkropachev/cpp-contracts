@@ -81,7 +81,6 @@ impl PinnedDriver {
         driver_path: &Path,
         expected_sha256: Option<&str>,
     ) -> Result<Self, RustFrontendError> {
-        let _ = open_regular_no_symlink(driver_path)?;
         let actual = sha256_file(driver_path)?;
         if let Some(expected) = expected_sha256 {
             if !is_valid_sha256_hex(expected) {
@@ -1098,6 +1097,8 @@ pub fn execute_driver_plan(
     for (k, v) in &plan.env {
         cmd.env(k, v);
     }
+    // Ordinary extraction reads the receipt file. Only coverage uses Cargo's JSON stream.
+    cmd.stdout(std::process::Stdio::null());
     let output = cmd.output().map_err(|source| RustFrontendError::Io {
         path: PathBuf::from(&plan.program),
         source,
