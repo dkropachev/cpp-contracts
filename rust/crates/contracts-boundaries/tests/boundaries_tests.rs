@@ -534,11 +534,12 @@ fn whole_file_hits_keep_explicit_priority_registry_order_and_live_resolution() {
     explicit.id = "ffi/z".into();
     reg.entries.extend([second, symbol, explicit]);
     let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
-    let hits = matcher.match_target(
-        &["ffi/second".into()],
-        &["src/tls.cc".into(), "../bad".into(), "src/tls.cc".into()],
-        Some("ffi/z"),
-        root,
+    let names = ["ffi/second".into()];
+    let files = ["src/tls.cc".into(), "../bad".into(), "./src/tls.cc".into()];
+    let hits = matcher.match_target(&names, &files, Some("ffi/z"), root);
+    assert_eq!(
+        hits,
+        contracts_boundaries::match_target_boundaries(&reg, &names, &files, Some("ffi/z"), root)
     );
     assert_eq!(
         hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
@@ -580,6 +581,14 @@ fn prepared_audit_revalidates_registry_and_checks_file_aliases_even_for_symbol_s
     assert_eq!(eval.registry_sha256, registry_digest(&reg).unwrap());
     assert_eq!(eval.violations.len(), 1);
     assert_eq!(eval.violations[0].code, "invalid_target_source_path");
+
+    let mut whole_file = reg.clone();
+    whole_file.entries[0].sources[0].scope = "whole-file".into();
+    let files = ["build/gen/result.cc".into(), "gen/result.cc".into()];
+    let hits = contracts_boundaries::match_target_boundaries(&whole_file, &[], &files, None, root);
+    assert_eq!(hits, [&whole_file.entries[0]]);
+    let prepared = contracts_boundaries::BoundaryMatcher::new(&whole_file);
+    assert_eq!(hits, prepared.match_target(&[], &files, None, root));
 
     fs::remove_file(root.join("build.cc")).unwrap();
     let err = matcher
