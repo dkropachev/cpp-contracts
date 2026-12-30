@@ -62,7 +62,9 @@ pub struct PrimaryRead {
     #[serde(skip_serializing_if = "Option::is_none")]
     canonicalization: Option<super::dispatch::Canonicalization>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    template_constraints: Vec<crate::libclang::Constraint>,
+    // Keep the inventory's expressions intact. Only pointer and reference
+    // reads need an independent canonical cursor and token comparison.
+    template_constraints: Vec<Value>,
 }
 
 fn signature(sig: &str) -> Option<(&str, &str)> {
@@ -107,6 +109,8 @@ fn primary_record<'a>(
 impl PrimaryRead {
     pub fn matches(&self, block: &TargetBlock, member: &Member) -> bool {
         self.target_id == block.bind.id
+            && matches!(block.bind.template_context.as_slice(), [context]
+                if context["constraints"].as_array() == Some(&self.template_constraints))
             && self.block_sha256 == block.block_sha256
             && block
                 .qualified_name
@@ -362,7 +366,10 @@ impl CanonicalReadCandidate {
         if context.kind != "ClassTemplate"
             || context.usr.is_empty()
             || context.usr != self.context_usr
-            || context.constraints != self.read.template_constraints
+            || serde_json::to_value(&context.constraints)
+                .ok()?
+                .as_array()?
+                != &self.read.template_constraints
             || f.qualified_name != self.name
             || f.usr.is_empty()
             || f.ownership != "definition"
@@ -412,9 +419,9 @@ impl Operation {
             }
             _ => {
                 let mut read = PrimaryRead::check(parent, block, method, member)?;
-                read.template_constraints =
-                    serde_json::from_value(block.bind.template_context[0]["constraints"].clone())
-                        .ok()?;
+                read.template_constraints = block.bind.template_context[0]["constraints"]
+                    .as_array()?
+                    .clone();
                 if !fixed_pointer(&read.result_type) && !read.result_type.ends_with(" &") {
                     return Some(Self::Read(read));
                 }
