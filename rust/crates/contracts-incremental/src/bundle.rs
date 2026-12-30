@@ -571,14 +571,31 @@ fn pin_report_file(
     path: &Path,
     role: BundledFileRole,
 ) -> Result<String, IncrementalError> {
-    if let Some(pin) = files.get(rel) {
-        if pin.role == role && contents.contains_key(rel) {
+    let existing = files.get(rel).filter(|pin| pin.role == role);
+    if let Some(pin) = existing {
+        // A skipped C++ row may have pinned only its source. Recheck that
+        // source before pairing it with a sidecar that appeared later.
+        let complete = if role == BundledFileRole::Source && !rel.ends_with(".rs") {
+            let spec = format!("{rel}.contracts");
+            files
+                .get(&spec)
+                .is_some_and(|p| p.role == BundledFileRole::Sidecar)
+                && contents.contains_key(&spec)
+        } else {
+            true
+        };
+        if complete && contents.contains_key(rel) {
             return Ok(pin.sha256.clone());
         }
     }
 
     let bytes = read_regular_bytes(path)?;
     let sha = sha256_bytes(&bytes);
+    if existing.is_some_and(|pin| pin.sha256 != sha) {
+        return Err(IncrementalError::Integrity(format!(
+            "source file `{rel}` changed during report export"
+        )));
+    }
     let record = |name: &str, role| BundledFileRecord {
         relpath: name.to_owned(),
         bundle_relpath: format!("files/{name}"),
@@ -2178,4 +2195,31 @@ pub fn verify_incremental_equivalence(
         discrepancies: eq.mismatches,
         report_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_without_a_sidecar_must_still_match_when_the_sidecar_appears() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("a.hh");
+        fs::write(&source, "int a();").unwrap();
+        let mut files = BTreeMap::new();
+        let mut contents = BTreeMap::new();
+        let mut capture = || {
+            pin_report_file(
+                &mut files,
+                &mut contents,
+                "a.hh",
+                &source,
+                BundledFileRole::Source,
+            )
+        };
+        capture().unwrap();
+        fs::write(&source, "int b();").unwrap();
+        fs::write(root.path().join("a.hh.contracts"), "// pending").unwrap();
+        assert!(matches!(capture(), Err(IncrementalError::Integrity(_))));
+    }
 }
