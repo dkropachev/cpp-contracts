@@ -806,103 +806,159 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn explore(&mut self, pc: usize, state: AbsState) -> bool {
-        if !self.stats.violations.is_empty() && self.stats.violations.len() >= 32 {
-            return false;
-        }
-        if self.stats.explored_states >= self.opts.max_explored_states {
-            self.push_violation(
-                "state_space_limit_exceeded",
-                format!(
-                    "eBPF verification exceeded maximum abstract state cap ({})",
-                    self.opts.max_explored_states
-                ),
-            );
-            return false;
-        }
-
-        let key = (pc, state.clone());
-        if self.on_stack.contains(&key) {
-            self.push_violation(
-                "unbounded_loop_or_cycle",
-                format!("eBPF pc={pc}: unbounded cycle detected (re-entered identical abstract state)"),
-            );
-            return false;
-        }
-        if self.verified_safe.contains(&key) {
-            return true;
+    fn explore(&mut self, start_pc: usize, start_state: AbsState) -> bool {
+        enum DfsAction {
+            Enter {
+                pc: usize,
+                state: AbsState,
+                backedge: Option<(usize, usize)>,
+            },
+            Exit {
+                key: (usize, AbsState),
+                backedge: Option<(usize, usize)>,
+                vio_before: usize,
+            },
         }
 
-        self.stats.explored_states += 1;
-        self.on_stack.insert(key.clone());
+        let mut work_stack: Vec<DfsAction> = vec![DfsAction::Enter {
+            pc: start_pc,
+            state: start_state,
+            backedge: None,
+        }];
 
-        let ok = self.step(pc, state);
+        while let Some(action) = work_stack.pop() {
+            match action {
+                DfsAction::Exit {
+                    key,
+                    backedge,
+                    vio_before,
+                } => {
+                    self.on_stack.remove(&key);
+                    if let Some(edge) = backedge {
+                        if let Some(h) = self.backedge_history.get_mut(&edge) {
+                            h.pop();
+                            if h.is_empty() {
+                                self.backedge_history.remove(&edge);
+                            }
+                        }
+                    }
+                    if self.stats.violations.len() == vio_before && self.backedge_history.is_empty()
+                    {
+                        self.verified_safe.insert(key);
+                    }
+                }
+                DfsAction::Enter {
+                    pc,
+                    state,
+                    backedge,
+                } => {
+                    if self.stats.violations.len() >= 32 {
+                        continue;
+                    }
+                    if self.stats.explored_states >= self.opts.max_explored_states {
+                        self.push_violation(
+                            "state_space_limit_exceeded",
+                            format!(
+                                "eBPF verification exceeded maximum abstract state cap ({})",
+                                self.opts.max_explored_states
+                            ),
+                        );
+                        continue;
+                    }
 
-        self.on_stack.remove(&key);
-        if ok && self.backedge_history.is_empty() {
-            self.verified_safe.insert(key);
-        }
-        ok
-    }
+                    if let Some(edge) = backedge {
+                        let (from_pc, next_pc) = edge;
+                        let hist = self.backedge_history.entry(edge).or_default();
+                        if hist.len() >= self.opts.max_loop_iterations {
+                            self.push_violation(
+                                "unbounded_loop_or_cycle",
+                                format!(
+                                    "eBPF back-edge pc={from_pc}->{next_pc} exceeded finite loop bound ({} iterations)",
+                                    self.opts.max_loop_iterations
+                                ),
+                            );
+                            continue;
+                        }
+                        if let Some(prev) = hist.last() {
+                            if !has_monotone_counter_progress(prev, &state) {
+                                self.push_violation(
+                                    "unbounded_loop_or_cycle",
+                                    format!(
+                                        "eBPF back-edge pc={from_pc}->{next_pc} lacks a strictly progressing bounded scalar loop counter"
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    }
 
-    fn transition(&mut self, from_pc: usize, next_pc: usize, next_state: AbsState) -> bool {
-        if next_pc >= self.insns.len() {
-            self.push_violation(
-                "fallthrough_past_end",
-                format!(
-                    "eBPF pc={from_pc}: control flow falls off end of program without EXIT"
-                ),
-            );
-            return false;
-        }
+                    let key = (pc, state.clone());
+                    if self.on_stack.contains(&key) {
+                        self.push_violation(
+                            "unbounded_loop_or_cycle",
+                            format!(
+                                "eBPF pc={pc}: unbounded cycle detected (re-entered identical abstract state)"
+                            ),
+                        );
+                        continue;
+                    }
+                    if self.verified_safe.contains(&key) {
+                        continue;
+                    }
 
-        if next_pc <= from_pc {
-            // Backward edge: enforce finite bounded-loop termination with monotone counter progress.
-            let edge = (from_pc, next_pc);
-            let hist = self.backedge_history.entry(edge).or_default();
-            if hist.len() >= self.opts.max_loop_iterations {
-                self.push_violation(
-                    "unbounded_loop_or_cycle",
-                    format!(
-                        "eBPF back-edge pc={from_pc}->{next_pc} exceeded finite loop bound ({} iterations)",
-                        self.opts.max_loop_iterations
-                    ),
-                );
-                return false;
-            }
-            if let Some(prev) = hist.last() {
-                if !has_monotone_counter_progress(prev, &next_state) {
-                    self.push_violation(
-                        "unbounded_loop_or_cycle",
-                        format!(
-                            "eBPF back-edge pc={from_pc}->{next_pc} lacks a strictly progressing bounded scalar loop counter"
-                        ),
-                    );
-                    return false;
+                    self.stats.explored_states += 1;
+                    self.on_stack.insert(key.clone());
+                    if let Some(edge) = backedge {
+                        self.backedge_history
+                            .entry(edge)
+                            .or_default()
+                            .push(state.clone());
+                        self.stats.bounded_loop_backedges.insert(edge);
+                    }
+
+                    let vio_before = self.stats.violations.len();
+                    work_stack.push(DfsAction::Exit {
+                        key,
+                        backedge,
+                        vio_before,
+                    });
+
+                    let successors = self.step_successors(pc, state);
+                    for (next_pc, next_state) in successors.into_iter().rev() {
+                        if next_pc >= self.insns.len() {
+                            self.push_violation(
+                                "fallthrough_past_end",
+                                format!(
+                                    "eBPF pc={pc}: control flow falls off end of program without EXIT"
+                                ),
+                            );
+                            continue;
+                        }
+                        let next_backedge = if next_pc <= pc {
+                            Some((pc, next_pc))
+                        } else {
+                            None
+                        };
+                        work_stack.push(DfsAction::Enter {
+                            pc: next_pc,
+                            state: next_state,
+                            backedge: next_backedge,
+                        });
+                    }
                 }
             }
-            hist.push(next_state.clone());
-            self.stats.bounded_loop_backedges.insert(edge);
-            let res = self.explore(next_pc, next_state);
-            if let Some(h) = self.backedge_history.get_mut(&edge) {
-                h.pop();
-                if h.is_empty() {
-                    self.backedge_history.remove(&edge);
-                }
-            }
-            res
-        } else {
-            self.explore(next_pc, next_state)
         }
+
+        self.stats.violations.is_empty()
     }
 
-    fn step(&mut self, pc: usize, mut state: AbsState) -> bool {
+    fn step_successors(&mut self, pc: usize, mut state: AbsState) -> Vec<(usize, AbsState)> {
         let Some(insn) = self.insns.get(pc).and_then(|o| *o) else {
             self.push_violation(
                 "invalid_instruction_pc",
                 format!("eBPF reached invalid instruction slot pc={pc}"),
             );
-            return false;
+            return Vec::new();
         };
 
         let class = insn.opcode & 0x07;
@@ -912,22 +968,22 @@ impl<'a> Analyzer<'a> {
             BPF_LD => {
                 // Plain LD_IMM64 (verified during decode).
                 state.regs[insn.dst as usize] = RegVal::const_scalar(insn.imm64);
-                self.transition(pc, next_pc, state)
+                vec![(next_pc, state)]
             }
 
             BPF_LDX => {
                 let size = mem_access_size(insn.opcode).expect("validated size");
                 let base_val = state.regs[insn.src as usize];
-                let loaded = match self.check_memory_load(pc, base_val, insn.off as i64, size, &state)
-                {
-                    Ok(v) => v,
-                    Err((code, msg)) => {
-                        self.push_violation(code, msg);
-                        return false;
-                    }
-                };
+                let loaded =
+                    match self.check_memory_load(pc, base_val, insn.off as i64, size, &state) {
+                        Ok(v) => v,
+                        Err((code, msg)) => {
+                            self.push_violation(code, msg);
+                            return Vec::new();
+                        }
+                    };
                 state.regs[insn.dst as usize] = loaded;
-                self.transition(pc, next_pc, state)
+                vec![(next_pc, state)]
             }
 
             BPF_ST => {
@@ -937,9 +993,9 @@ impl<'a> Analyzer<'a> {
                     self.check_memory_store(pc, base_val, insn.off as i64, size, &mut state)
                 {
                     self.push_violation(code, msg);
-                    return false;
+                    return Vec::new();
                 }
-                self.transition(pc, next_pc, state)
+                vec![(next_pc, state)]
             }
 
             BPF_STX => {
@@ -948,7 +1004,7 @@ impl<'a> Analyzer<'a> {
                         "uninitialized_register_read",
                         format!("eBPF pc={pc}: STX reads uninitialized register r{}", insn.src),
                     );
-                    return false;
+                    return Vec::new();
                 }
                 let size = mem_access_size(insn.opcode).expect("validated size");
                 let base_val = state.regs[insn.dst as usize];
@@ -956,9 +1012,9 @@ impl<'a> Analyzer<'a> {
                     self.check_memory_store(pc, base_val, insn.off as i64, size, &mut state)
                 {
                     self.push_violation(code, msg);
-                    return false;
+                    return Vec::new();
                 }
-                self.transition(pc, next_pc, state)
+                vec![(next_pc, state)]
             }
 
             BPF_ALU | BPF_ALU64 => {
@@ -978,7 +1034,7 @@ impl<'a> Analyzer<'a> {
                                 insn.src
                             ),
                         );
-                        return false;
+                        return Vec::new();
                     }
                     v
                 } else {
@@ -997,7 +1053,7 @@ impl<'a> Analyzer<'a> {
                                 insn.dst
                             ),
                         );
-                        return false;
+                        return Vec::new();
                     }
                     v
                 };
@@ -1005,11 +1061,11 @@ impl<'a> Analyzer<'a> {
                 match eval_alu(pc, op, is_64, insn.off, lhs, rhs) {
                     Ok(res) => {
                         state.regs[insn.dst as usize] = res;
-                        self.transition(pc, next_pc, state)
+                        vec![(next_pc, state)]
                     }
                     Err((code, msg)) => {
                         self.push_violation(code, msg);
-                        false
+                        Vec::new()
                     }
                 }
             }
@@ -1024,11 +1080,9 @@ impl<'a> Analyzer<'a> {
                                     "uninitialized_r0_return",
                                     format!("eBPF pc={pc}: EXIT returns uninitialized R0"),
                                 );
-                                false
                             }
                             RegVal::Scalar { .. } => {
                                 self.stats.exit_pcs.insert(pc);
-                                true
                             }
                             other => {
                                 self.push_violation(
@@ -1037,9 +1091,9 @@ impl<'a> Analyzer<'a> {
                                         "eBPF pc={pc}: EXIT leaks non-scalar pointer value {other:?} in R0"
                                     ),
                                 );
-                                false
                             }
                         }
+                        Vec::new()
                     }
                     BPF_JA => {
                         let target = if class == BPF_JMP {
@@ -1047,7 +1101,7 @@ impl<'a> Analyzer<'a> {
                         } else {
                             (pc as isize + 1 + insn.imm as isize) as usize
                         };
-                        self.transition(pc, target, state)
+                        vec![(target, state)]
                     }
                     BPF_CALL => {
                         if insn.src != 0 {
@@ -1058,7 +1112,7 @@ impl<'a> Analyzer<'a> {
                                     insn.src
                                 ),
                             );
-                            return false;
+                            return Vec::new();
                         }
                         let helper_id = insn.imm;
                         if helper_id <= 0 || !self.opts.allowed_helpers.contains(&helper_id) {
@@ -1069,7 +1123,7 @@ impl<'a> Analyzer<'a> {
                                     self.opts.allowed_helpers
                                 ),
                             );
-                            return false;
+                            return Vec::new();
                         }
                         self.stats.invoked_helpers.insert(helper_id);
                         // Conservative BPF calling convention: R1..R5 clobbered, R0 = unknown scalar,
@@ -1079,7 +1133,7 @@ impl<'a> Analyzer<'a> {
                         }
                         state.regs[0] = RegVal::UNKNOWN_SCALAR;
                         state.packet_verified_len = 0;
-                        self.transition(pc, next_pc, state)
+                        vec![(next_pc, state)]
                     }
                     _ => {
                         let is_64 = class == BPF_JMP;
@@ -1093,7 +1147,7 @@ impl<'a> Analyzer<'a> {
                                     insn.dst
                                 ),
                             );
-                            return false;
+                            return Vec::new();
                         }
                         let rhs = if is_reg {
                             let v = state.regs[insn.src as usize];
@@ -1105,7 +1159,7 @@ impl<'a> Analyzer<'a> {
                                         insn.src
                                     ),
                                 );
-                                return false;
+                                return Vec::new();
                             }
                             v
                         } else {
@@ -1123,18 +1177,14 @@ impl<'a> Analyzer<'a> {
                             rhs,
                         );
 
-                        let mut all_ok = true;
+                        let mut out = Vec::with_capacity(2);
                         if let Some(taken_state) = taken_opt {
-                            if !self.transition(pc, target, taken_state) {
-                                all_ok = false;
-                            }
+                            out.push((target, taken_state));
                         }
                         if let Some(fall_state) = fall_opt {
-                            if !self.transition(pc, next_pc, fall_state) {
-                                all_ok = false;
-                            }
+                            out.push((next_pc, fall_state));
                         }
-                        all_ok
+                        out
                     }
                 }
             }
