@@ -8,7 +8,7 @@ Choose a single total u64 to u64 leaf and supply a Cargo target directory.
 
 ```sh
 cargo contracts exec x86 --lang rust --profile release --json
-cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-scylla
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```
 
 Run the workspace tests in the proof image with `nightly-2026-08-20`,

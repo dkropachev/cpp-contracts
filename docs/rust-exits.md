@@ -107,18 +107,17 @@ violates its exit law. A failed proof alone yields no counterexample.
 
 ## Decoder integration
 
-For [issue #159](https://github.com/dkropachev/cpp-contracts/issues/159),
-prepare the [driver checkout](https://github.com/dkropachev/scylla-rust-driver/commit/92a398bd935d2c5048ae7e9bf0a100b57e528926)
-as described in [workspace coverage](rust-coverage.md). Use its workspace
-manifest and package `scylla-cql-core` with the following selection.
+On a downstream workspace manifest and codec package (see
+[workspace coverage](rust-coverage.md)), you can select pure scalar decoder
+helpers with explicit witness inputs, for example:
 
 ```json
 {
-  "scylla_cql_core::frame::types::zig_zag_decode": {
+  "my_codec::frame::types::zig_zag_decode": {
     "ensures": "result == if arg1 % 2 == 0 { arg1 / 2 } else { 0 - arg1 / 2 - 1 }",
     "witness": [9223372036854775808]
   },
-  "scylla_cql_core::frame::types::vint_flags": {
+  "my_codec::frame::types::vint_flags": {
     "requires": "arg1 <= 8",
     "ensures": "result == if arg1 == 8 { 0 } else { (255u64 ^ (255u64 >> arg1)) << 8u32.wrapping_mul(arg1) }",
     "witness": [8]

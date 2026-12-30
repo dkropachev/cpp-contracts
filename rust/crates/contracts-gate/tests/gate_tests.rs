@@ -216,6 +216,22 @@ fn full_passing_checker(
         },
     );
     out.outcome = ProofStatus::Conditional;
+    out.generated_inputs.insert(
+        "antt_lib_sha256".to_string(),
+        json!(sha256_bytes(
+            format!("gate-test-prod-antt:{}:{}", closure.profile_id, closure.target_id).as_bytes()
+        )),
+    );
+    out.generated_inputs.insert(
+        "antt_receipt_sha256".to_string(),
+        json!(sha256_bytes(
+            format!(
+                "gate-test-prod-receipt:{}:{}",
+                closure.profile_id, closure.target_id
+            )
+            .as_bytes()
+        )),
+    );
     Ok(out)
 }
 
@@ -881,4 +897,452 @@ fn projects_must_supply_their_own_profiles() {
     let request = CoverageGateRequest::for_repo(root.path().to_owned());
     assert!(matches!(evaluate_coverage_gate(&request),
         Err(GateError::InvalidInput(message)) if message.contains("declared profile")));
+}
+
+#[test]
+fn generic_rust_gate_requires_live_inventory_and_rejects_fixtures_and_omissions() {
+    use contracts_frontend_rust::{
+        summarize_profile, CargoArtifactRecord, CargoUnitProfile, CoverageDefinition,
+        CoverageInvocation, CoveragePackageTarget, FrontendIdentity, ProfileCoverage,
+        WorkspaceCoverageReport, COVERAGE_KIND, COVERAGE_SCHEMA_VERSION,
+    };
+    use contracts_incremental::{
+        contracts_verify::{canonical_domain_target, emit_antt_project, VerificationDomain},
+        run_targets_incremental_parallel, DirectTargetPassConfig,
+    };
+    use contracts_schema::ProfileConfig;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("rust_demo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn add1(x: u32) -> u32 { x.wrapping_add(1) }\npub fn add2(x: u32) -> u32 { add1(x).wrapping_add(1) }\n",
+    )
+    .unwrap();
+    let boundary_toml = r#"
+schema_version = 1
+kind = "boundary-registry"
+repository = "demo/rust-crate"
+
+[scope]
+policy_statement = "Rust demo boundary policy"
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Compiler"
+description = "Compiler boundary"
+
+[[entries]]
+id = "compiler/unverified-rustc"
+category = "compiler_and_toolchain"
+title = "Unverified optimizing rustc"
+boundary_kind = "unverified-toolchain"
+target_patterns = ["ordinary_rustc::*"]
+rationale = "Optimizing rustc is unverified"
+strongest_achievable_guarantee = "conditional"
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/lib.rs"
+scope = "symbol-scoped"
+generated = false
+
+[[entries.required_assumptions]]
+id = "rustc_translation"
+category = "compiler_translation"
+description = "rustc preserves checked source semantics"
+discharge_path = "Checked M2 translation validation"
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = false
+note = "Safety never discharges progress"
+"#;
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+    fs::write(repo.join("contracts/boundaries.toml"), boundary_toml).unwrap();
+
+    let rev = "c".repeat(40);
+    let mut declared_profiles = BTreeMap::new();
+    let mut bundle_profiles = BTreeMap::new();
+    for (pid, mode) in [("rust-dev", "dev"), ("rust-release", "release")] {
+        declared_profiles.insert(
+            pid.to_string(),
+            ProfileConfig {
+                std: None,
+                mode: Some(mode.to_string()),
+                compile_commands: None,
+                target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+                features: Vec::new(),
+                cargo_profile: Some(mode.to_string()),
+            },
+        );
+        bundle_profiles.insert(
+            pid.to_string(),
+            json!({
+                "profile_id": pid,
+                "mode": mode,
+                "cargo_profile": mode,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": [],
+            }),
+        );
+    }
+
+    let make_cov = |annotate_second: bool| -> WorkspaceCoverageReport {
+        let mut profiles = Vec::new();
+        for prof_id in ["dev", "release"] {
+            let unit = format!("demo_crate-{prof_id}");
+            let mut invocations = BTreeMap::new();
+            invocations.insert(
+                unit.clone(),
+                CoverageInvocation {
+                    crate_hash: "1122334455667788".to_string(),
+                    crate_name: "demo_crate".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    pointer_width: 64,
+                    opt_level: if prof_id == "dev" { "No" } else { "Aggressive" }.to_string(),
+                    debug_assertions: prof_id == "dev",
+                    overflow_checks: prof_id == "dev",
+                    panic: "unwind".to_string(),
+                    features: Vec::new(),
+                    mir_stage: "mir_drops_elaborated_and_const_checked".to_string(),
+                    rustc_args: vec!["--crate-name".into(), "demo_crate".into()],
+                    inputs: BTreeMap::new(),
+                    imports: BTreeMap::new(),
+                    rlib_archive_sha256: None,
+                },
+            );
+            let mut defs = BTreeMap::new();
+            defs.insert(
+                "rustc:def_add1".to_string(),
+                CoverageDefinition {
+                    unit: unit.clone(),
+                    name: "demo_crate::add1".to_string(),
+                    kind: "Fn".to_string(),
+                    stage: "body".to_string(),
+                    visibility: Some("pub".to_string()),
+                    implements: None,
+                    expansion: Vec::new(),
+                    uses: Vec::new(),
+                    lowering_error: None,
+                    annotation: Some("ready".to_string()),
+                    outcome: "unproved".to_string(),
+                    rlib_artifact_sha256: None,
+                    boundaries: None,
+                },
+            );
+            defs.insert(
+                "rustc:def_add2".to_string(),
+                CoverageDefinition {
+                    unit: unit.clone(),
+                    name: "demo_crate::add2".to_string(),
+                    kind: "Fn".to_string(),
+                    stage: "body".to_string(),
+                    visibility: Some("pub".to_string()),
+                    implements: None,
+                    expansion: Vec::new(),
+                    uses: Vec::new(),
+                    lowering_error: None,
+                    annotation: if annotate_second {
+                        Some("ready".to_string())
+                    } else {
+                        None
+                    },
+                    outcome: "unproved".to_string(),
+                    rlib_artifact_sha256: None,
+                    boundaries: None,
+                },
+            );
+            let mut pc = ProfileCoverage {
+                id: prof_id.to_string(),
+                status: "inventoried".to_string(),
+                command: vec!["cargo".into(), "build".into()],
+                invocations,
+                artifacts: vec![CargoArtifactRecord {
+                    selected: true,
+                    package_id: "path+<workspace>/demo-crate#0.1.0".to_string(),
+                    crate_name: "demo_crate".to_string(),
+                    kind: vec!["lib".to_string()],
+                    features: Vec::new(),
+                    profile: CargoUnitProfile {
+                        name: prof_id.to_string(),
+                        opt_level: if prof_id == "dev" { "0" } else { "3" }.to_string(),
+                        debug_assertions: prof_id == "dev",
+                        overflow_checks: prof_id == "dev",
+                        extra: BTreeMap::new(),
+                    },
+                }],
+                definitions: defs,
+                instances: BTreeMap::new(),
+                reexports: Vec::new(),
+                declarations: BTreeMap::new(),
+                unsafe_impls: Vec::new(),
+                unit_graph: None,
+                counts: BTreeMap::new(),
+                roots: Vec::new(),
+                reachable_nodes: 0,
+                reachable_boundaries: 0,
+                edges: 0,
+            };
+            let summary = summarize_profile(&pc).unwrap();
+            pc.counts = summary.counts;
+            pc.roots = summary.roots;
+            pc.reachable_nodes = summary.reachable_nodes;
+            pc.reachable_boundaries = summary.reachable_boundaries;
+            pc.edges = summary.edges;
+            profiles.push(pc);
+        }
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "demo_crate".to_string(),
+            CoveragePackageTarget {
+                package: "demo-crate".to_string(),
+                version: "0.1.0".to_string(),
+                kind: vec!["lib".to_string()],
+                feature_map: BTreeMap::new(),
+                manifest: "Cargo.toml".to_string(),
+            },
+        );
+        let mut cov = WorkspaceCoverageReport {
+            kind: COVERAGE_KIND.to_string(),
+            schema_version: COVERAGE_SCHEMA_VERSION,
+            source_revision: Some(rev.clone()),
+            source_dirty: Some(false),
+            cargo_inputs: BTreeMap::new(),
+            compiler: "rustc 1.98.1".to_string(),
+            frontend: FrontendIdentity {
+                name: "rust-rustc-mir".to_string(),
+                version: "1.0.0".to_string(),
+                pinned_nightly: "nightly-2026-08-20".to_string(),
+                files: BTreeMap::new(),
+                fingerprint: sha256_bytes(b"frontend"),
+            },
+            packages,
+            profiles,
+            whole_driver: ProofStatus::Unproved,
+            fingerprint: String::new(),
+        };
+        cov.fingerprint = cov.compute_fingerprint().unwrap();
+        cov
+    };
+
+    let build_rust_bundles =
+        |tag: &str, targets: &[contracts_incremental::contracts_verify::VerificationTarget], antt_lib_override: Option<String>, include_proof_inputs: bool| {
+            let cache_dir = tmp.path().join(format!("cache_{tag}"));
+            let clean_dir = tmp.path().join(format!("clean_{tag}"));
+            let inc_dir = tmp.path().join(format!("inc_{tag}"));
+            let mut cfg = DirectTargetPassConfig {
+                repo_root: repo.clone(),
+                cache_dir,
+                bundle_out_dir: clean_dir.clone(),
+                profiles: bundle_profiles.clone(),
+                boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+                validate_boundary_paths: true,
+                strategy: "modular".to_string(),
+                proof_scope: ProofScope::Full,
+                toolchain: ToolchainIdentity {
+                    image: "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned".to_string(),
+                    lock_file: "environment/toolchain.lock.json".to_string(),
+                    lock_sha256: sha256_bytes(b"lock"),
+                    antt_kernel: "both".to_string(),
+                    allow_axioms: false,
+                    allow_holes: false,
+                    toolkit_digest: sha256_bytes(b"toolkit"),
+                },
+                source_revision: Some(rev.clone()),
+                source_dirty: false,
+                progress_premises: DEFAULT_PROGRESS_PREMISES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
+            let checker = |t: &contracts_incremental::contracts_verify::VerificationTarget,
+                           closure: &contracts_incremental::TargetDependencyClosure,
+                           key: &contracts_incremental::CacheKeyInputs| {
+                let mut generated_inputs = BTreeMap::new();
+                let rsha = sha256_bytes(format!("receipt:{}:{}", closure.profile_id, t.id).as_bytes());
+                if include_proof_inputs {
+                    let lib_sha = antt_lib_override.clone().unwrap_or_else(|| {
+                        sha256_bytes(format!("prod-rust-antt:{}:{}", closure.profile_id, t.id).as_bytes())
+                    });
+                    generated_inputs.insert("antt_lib_sha256".to_string(), json!(lib_sha));
+                    generated_inputs.insert("antt_receipt_sha256".to_string(), json!(rsha));
+                }
+                let mut checks = BTreeMap::new();
+                checks.insert(
+                    "source_to_model".to_string(),
+                    CheckReceipt {
+                        status: "checked".to_string(),
+                        log_sha256: None,
+                        selected_verdict: None,
+                        retained_artifacts: None,
+                    },
+                );
+                checks.insert(
+                    "source_contract".to_string(),
+                    CheckReceipt {
+                        status: "checked".to_string(),
+                        log_sha256: None,
+                        selected_verdict: None,
+                        retained_artifacts: None,
+                    },
+                );
+                checks.insert(
+                    "source_contract_kernel".to_string(),
+                    CheckReceipt {
+                        status: "checked".to_string(),
+                        log_sha256: Some(rsha.clone()),
+                        selected_verdict: None,
+                        retained_artifacts: None,
+                    },
+                );
+                let mut retained = BTreeMap::new();
+                retained.insert("checked-artifacts/checked".to_string(), rsha.clone());
+                retained.insert("checked-artifacts/checked.verdict".to_string(), rsha.clone());
+                retained.insert(
+                    "checked-artifacts/checked.theorem".to_string(),
+                    key.theorem_digest.clone(),
+                );
+                checks.insert(
+                    "ir_to_rattle_mir".to_string(),
+                    CheckReceipt {
+                        status: "checked".to_string(),
+                        log_sha256: Some(rsha.clone()),
+                        selected_verdict: Some("conditional".to_string()),
+                        retained_artifacts: Some(retained),
+                    },
+                );
+                checks.insert(
+                    "backend_action_graph".to_string(),
+                    CheckReceipt {
+                        status: "checked".to_string(),
+                        log_sha256: Some(rsha),
+                        selected_verdict: Some("conditional".to_string()),
+                        retained_artifacts: None,
+                    },
+                );
+                Ok(TargetCheckOutput {
+                    outcome: ProofStatus::Conditional,
+                    checks,
+                    obligations: BTreeMap::from([(format!("{}::scalar", t.id), "conditional".into())]),
+                    generated_inputs,
+                })
+            };
+            run_targets_incremental_parallel(&cfg, targets, 2, checker).unwrap();
+            cfg.bundle_out_dir = inc_dir.clone();
+            run_targets_incremental_parallel(&cfg, targets, 2, checker).unwrap();
+            (clean_dir, inc_dir)
+        };
+
+    let make_target = |id: &str, qname: &str| {
+        let mut t = canonical_domain_target(VerificationDomain::Scalar);
+        t.id = id.to_string();
+        t.qualified_name = qname.to_string();
+        t.source_file = "src/lib.rs".to_string();
+        t.annotation_status = AnnotationStatus::Ready;
+        t
+    };
+
+    let both_targets = vec![
+        make_target("rustc:def_add1", "demo_crate::add1"),
+        make_target("rustc:def_add2", "demo_crate::add2"),
+    ];
+    let (clean_ok, inc_ok) = build_rust_bundles("ok", &both_targets, None, true);
+
+    // 1. Positive: native Rust repo (zero C++ sidecars) with validated WorkspaceCoverageReport
+    //    covering all 2 definitions and real non-fixture AnTT proof inputs passes cleanly.
+    let mut req_ok = CoverageGateRequest::for_repo(repo.clone());
+    req_ok.declared_profiles = declared_profiles.clone();
+    req_ok.source_roots = vec!["src".to_string()];
+    req_ok.clean_reference_bundle = Some(clean_ok.clone());
+    req_ok.incremental_bundle = Some(inc_ok.clone());
+    req_ok.rust_coverage_report = Some(make_cov(true));
+    let rep_ok = evaluate_coverage_gate(&req_ok).unwrap();
+    assert_eq!(rep_ok.exit_code, 0, "blockers: {:?}", rep_ok.blockers);
+    assert!(rep_ok.whole_project_complete);
+    assert_eq!(rep_ok.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(rep_ok.annotation_readiness.total_targets, 2);
+    assert_eq!(rep_ok.annotation_readiness.ready, 2);
+    assert_eq!(rep_ok.annotation_readiness.pending, 0);
+
+    // 2. Negative: omitting WorkspaceCoverageReport when `.rs` files exist MUST fail closed!
+    let mut req_no_inv = req_ok.clone();
+    req_no_inv.rust_coverage_report = None;
+    let rep_no_inv = evaluate_coverage_gate(&req_no_inv).unwrap();
+    assert_eq!(rep_no_inv.exit_code, 1);
+    assert!(!rep_no_inv.whole_project_complete);
+    assert!(rep_no_inv
+        .blockers
+        .iter()
+        .any(|b| b.code == "missing-live-rust-inventory"));
+
+    // 3. Negative: unannotated Rust definition in WorkspaceCoverageReport MUST fail closed!
+    let mut req_unann = req_ok.clone();
+    req_unann.rust_coverage_report = Some(make_cov(false));
+    let rep_unann = evaluate_coverage_gate(&req_unann).unwrap();
+    assert_eq!(rep_unann.exit_code, 1);
+    assert!(!rep_unann.whole_project_complete);
+    assert_eq!(rep_unann.annotation_readiness.pending, 1);
+    assert!(rep_unann
+        .blockers
+        .iter()
+        .any(|b| b.code == "pending-annotations"));
+
+    // 4. Negative: omitting 1 live Rust definition from bundles MUST fail closed!
+    let (clean_sub, inc_sub) = build_rust_bundles("subset", &both_targets[..1], None, true);
+    let mut req_sub = req_ok.clone();
+    req_sub.clean_reference_bundle = Some(clean_sub);
+    req_sub.incremental_bundle = Some(inc_sub);
+    let rep_sub = evaluate_coverage_gate(&req_sub).unwrap();
+    assert_eq!(rep_sub.exit_code, 1);
+    assert!(!rep_sub.whole_project_complete);
+    assert!(rep_sub
+        .blockers
+        .iter()
+        .any(|b| b.code == "unchecked-covered-target"));
+
+    // 5. Negative: synthetic target ID absent from live Rust inventory MUST fail closed!
+    let mut with_fake = both_targets.clone();
+    with_fake.push(make_target("demo:antt:FakeModel", "demo_crate::fake_model"));
+    let (clean_fake, inc_fake) = build_rust_bundles("fake_id", &with_fake, None, true);
+    let mut req_fake = req_ok.clone();
+    req_fake.clean_reference_bundle = Some(clean_fake);
+    req_fake.incremental_bundle = Some(inc_fake);
+    let rep_fake = evaluate_coverage_gate(&req_fake).unwrap();
+    assert_eq!(rep_fake.exit_code, 1);
+    assert!(!rep_fake.whole_project_complete);
+    assert!(rep_fake
+        .blockers
+        .iter()
+        .any(|b| b.code == "unknown-target-not-in-live-inventory"));
+
+    // 6. Negative: canonical VerificationDomain fixture digest in a Rust bundle MUST fail closed!
+    let fixture_proj = emit_antt_project(&canonical_domain_target(VerificationDomain::Scalar)).unwrap();
+    let fixture_sha = sha256_bytes(fixture_proj.files["src/Lib.antt"].as_bytes());
+    let (clean_fix, inc_fix) = build_rust_bundles("fixture", &both_targets, Some(fixture_sha), true);
+    let mut req_fix = req_ok.clone();
+    req_fix.clean_reference_bundle = Some(clean_fix);
+    req_fix.incremental_bundle = Some(inc_fix);
+    let rep_fix = evaluate_coverage_gate(&req_fix).unwrap();
+    assert_eq!(rep_fix.exit_code, 1);
+    assert!(!rep_fix.whole_project_complete);
+    assert!(rep_fix
+        .blockers
+        .iter()
+        .any(|b| b.code == "domain-fixture-as-proof"));
+
+    // 7. Negative: missing antt_lib_sha256 / antt_receipt_sha256 in a Rust bundle MUST fail closed!
+    let (clean_miss, inc_miss) = build_rust_bundles("missing_in", &both_targets, None, false);
+    let mut req_miss = req_ok.clone();
+    req_miss.clean_reference_bundle = Some(clean_miss);
+    req_miss.incremental_bundle = Some(inc_miss);
+    let rep_miss = evaluate_coverage_gate(&req_miss).unwrap();
+    assert_eq!(rep_miss.exit_code, 1);
+    assert!(!rep_miss.whole_project_complete);
+    assert!(rep_miss
+        .blockers
+        .iter()
+        .any(|b| b.code == "missing-antt-proof-input"));
 }

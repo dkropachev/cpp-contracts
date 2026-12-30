@@ -232,7 +232,6 @@ dependencies = [
  "contracts-gate",
  "contracts-incremental",
  "contracts-schema",
- "contracts-scylla",
  "contracts-seastar",
  "contracts-sidecar",
  "contracts-verify",
@@ -299,6 +298,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "contracts-boundaries",
+ "contracts-frontend-rust",
  "contracts-incremental",
  "contracts-schema",
  "contracts-sidecar",
@@ -340,30 +340,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "toml",
-]
-
-[[package]]
-name = "contracts-scylla"
-version = "0.1.0"
-dependencies = [
- "base64",
- "clap",
- "contracts-antt",
- "contracts-boundaries",
- "contracts-exec",
- "contracts-frontend-rust",
- "contracts-gate",
- "contracts-incremental",
- "contracts-schema",
- "contracts-verify",
- "hex",
- "libc",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
  "toml",
 ]
 

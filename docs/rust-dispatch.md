@@ -157,7 +157,7 @@ and failed the same postcondition in both profiles.
 
 ```json
 {
-  "scylla_cql_core::serialize::row::SerializeRow::is_empty": {
+  "my_protocol::serialize::row::SerializeRow::is_empty": {
     "ensures": ["!result"]
   }
 }

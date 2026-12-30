@@ -28,7 +28,7 @@ export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
 ```
 
 Feature-space enumeration, Cargo feature-partition resolution, and matrix
-verification live natively in `contracts-frontend-rust` and `contracts-scylla`:
+verification live natively in `contracts-frontend-rust`:
 
 ```sh
 # Inspect the Scylla Rust driver feature domain and matrix jobs
@@ -59,7 +59,7 @@ give no permission to reuse a proof.
 ## Check the resolution partition
 
 `contracts-frontend-rust` resolves and validates the Cargo feature partition
-across both profiles (`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla`).
+across both profiles (`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust`).
 
 The second counter starts with the empty request. For each switch it
 adds the current count both to the existing set and to its union with
@@ -223,7 +223,7 @@ spelling in both profiles took 145.57 seconds with 786,144 KiB peak child
 RSS. Times include contention on a shared host. The application has no
 proof instrumentation.
 
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla` in the pinned image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust` in the pinned image.
 The fixture checks an actual renamed dependency and macro expansion,
 missing roots and invalid dependency edges, transitive feature changes,
 a rejected feature pair, modified contracts and assumptions, and a

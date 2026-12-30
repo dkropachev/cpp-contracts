@@ -66,12 +66,11 @@ jobs:
             proof-resources host --min-disk-gib 10 --output build/ci/host/host-preflight.json
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
             toolchain check --check-workflows .github/workflows --output build/ci/host/toolchain-check.json
-      - name: Format, lint, and test the entire stable Rust workspace
+      - name: Lint and test the entire stable Rust workspace
         env:
           SEASTAR_ROOT: ${{ github.workspace }}/build/seastar
         run: |
           set -euo pipefail
-          cargo fmt --manifest-path rust/Cargo.toml -p contracts-scylla --check
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --workspace --locked
       - name: Smoke-check CLI binaries and downstream Rust example
@@ -137,19 +136,13 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-      - name: Build pinned rustc_driver helper and test contracts-frontend-rust + contracts-scylla
+      - name: Build pinned rustc_driver helper and test contracts-frontend-rust
         env:
           RUSTC_DRIVER_REQUIRE_LIVE: "1"
         run: |
           set -euo pipefail
           cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
-          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-frontend-rust -p contracts-scylla
-      - name: Check native Scylla inventory and repeatability with the pinned compiler
-        env:
-          SCYLLA_RUSTC_DRIVER: ${{ github.workspace }}/rust/driver/target/debug/cpp-contracts-rustc-driver
-        run: |
-          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-scylla \
-            --test inventory -- --ignored --exact collect_with_native_wrapper
+          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-frontend-rust
 
   container-proof-suite:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}

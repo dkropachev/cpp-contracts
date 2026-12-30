@@ -406,19 +406,6 @@ pub fn build_ci_plan(
             offline,
             &[],
         )?);
-        steps.push(cargo_step(
-            "rust-scylla-fmt",
-            &[
-                "fmt",
-                "--manifest-path",
-                "rust/Cargo.toml",
-                "-p",
-                "contracts-scylla",
-                "--check",
-            ],
-            false,
-            &[],
-        )?);
         if lane == CiLane::Rust {
             steps.push(cargo_step(
                 "rust-workspace-clippy",

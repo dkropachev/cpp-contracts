@@ -149,8 +149,8 @@ a positive case. Set `require_negative_per_area` to true for production
 suites. The suite owns selection and requires fresh full verification.
 Do not combine this flag with source-component mode or an evidence store.
 
-The native Rust entry point is `cargo contracts verify --suite <NAME>` (and
-`contracts scylla` for the Scylla Rust driver suites).
+The native Rust entry point is `cargo contracts verify --suite <NAME>` (or
+`cargo contracts verify --manifest-path <Cargo.toml>` for live Rust crates).
 Pass a suite, workspace manifest, toolchain lock, fresh output directory
 under the workspace's `build/`, concrete `ProofTools`, a `counterexamples`
 mapping and the Cargo extraction options. Its `report.json` retains each

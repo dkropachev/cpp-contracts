@@ -204,14 +204,13 @@ full Rattle/Bazel MIR targets:
 Within `dkropachev/cpp-contracts`, [`.github/workflows/contract-checks.yml`](../.github/workflows/contract-checks.yml)
 runs three parallel jobs with Cargo/target caching and PR concurrency cancellation:
 
-- `host-checks`: workflow/toolchain policy verification, formatting (`contracts-scylla`),
+- `host-checks`: workflow/toolchain policy verification,
   workspace Clippy (`-D warnings`), workspace unit/integration tests (including
   `contracts-macros` and lifetime regressions), `cargo-contracts` smoke checks,
   `contracts-cli exec matrix --eval-only`, and `examples/downstream-rust`.
 - `nightly-driver-and-miri`: pinned `nightly-2026-08-20` with `rustc-dev` and Miri
   across the concurrency/collections/boundaries/exits fixtures, pinned
-  `cpp-contracts-rustc-driver` build, live `contracts-frontend-rust` +
-  `contracts-scylla` tests, and native Scylla inventory repeatability.
+  `cpp-contracts-rustc-driver` build, and live `contracts-frontend-rust` tests.
 - `container-proof-suite`: pulls the pinned accepted toolchain image once (in
   parallel with building `cpp-contracts-rustc-driver`), then runs all
   container-backed dual-kernel proof tests and `contracts-cli` verification,

@@ -151,7 +151,7 @@ contracts features shrink  --coverage <PATH> [--profile <dev|release>] [--consum
 contracts inventory [--all-profiles | --profile <ID>] \
   [--compilation-database <PATH>] [--durable] [--jobs <N>] \
   [--libclang <PATH>] [--driver <PATH>] [--driver-sha256 <HEX>] \
-  [--format <human|json>]
+  [--workspace-coverage <PATH>] [--format <human|json>]
 ```
 
 Extracts durable, cryptographically sealed inventories using parallel `libclang.so` parsing (C++) or pinned `cpp-contracts-rustc-driver` + Cargo feature partitioning (Rust).
@@ -166,6 +166,7 @@ Extracts durable, cryptographically sealed inventories using parallel `libclang.
 | `--libclang <PATH>` | Explicit pinned `libclang.so` path (overrides `LIBCLANG_LIBRARY`). |
 | `--driver <PATH>` | Explicit pinned `cpp-contracts-rustc-driver` binary (Rust projects). |
 | `--driver-sha256 <HEX>` | Expected 64-hex SHA-256 digest of the pinned rustc driver binary. |
+| `--workspace-coverage <PATH>` | Emit a sealed 2-profile Rust `WorkspaceCoverageReport` JSON consumable by `contracts gate --rust-coverage` and `contracts features shrink --coverage`. |
 
 ---
 
@@ -226,21 +227,24 @@ Combines `contracts-sidecar` linting, transitive `#include` closure resolution, 
 ```bash
 contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
   [--profile <ID>] [--target <FILTER>] \
-  [--manifest-path <PATH>] [--package <NAME>] [--json] \
+  [--manifest-path <PATH>] [--package <NAME>] [--driver-bin <PATH>] [--json] \
   [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 ```
 
 Runs source-linked verification through BOTH `antt` and `antt-core` (dual-kernel agreement required, zero axioms, zero holes), enforces `#219` boundary non-promotion, and seals receipts with `progress.discharged_by_safety = false`.
+
+When `--manifest-path <Cargo.toml>` is supplied, `contracts verify` invokes the pinned `cpp-contracts-rustc-driver` (`nightly-2026-08-20`) with a fresh extraction nonce on the selected Cargo package(s), lowers every inline `#[contract(...)]` scalar function to `SharedVerificationUnit` + `Scalar.antt` + Rattle `.rt`, refutes broken contracts with concrete counterexamples (`violated`), discharges supported functions through dual-kernel AnTT, and honestly leaves unannotated definitions `pending`/`unproved` and unsupported MIR bodies `unsupported`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--suite <NAME>` | `all` | Verification suite (`all`, `verification`, `lifetime`, `async`, `preservation`, or domain name). |
 | `--spec <PATH>` | none | Custom JSON verification target specification. |
 | `--boundaries <PATH>` | config | `#219` `boundaries.toml` registry to enforce. |
-| `--profile <ID>` | `default` | Profile label recorded in sealed receipts. |
+| `--profile <ID>` | `default` | Profile label recorded in sealed receipts (`rust-dev`/`dev` -> Cargo `dev`, `rust-release`/`release` -> Cargo `release`). |
 | `--target <FILTER>` | none | Filter targets by ID or substring. |
-| `--manifest-path <PATH>` | none | Cargo manifest path for Rust targets. |
-| `--package <NAME>` | none | Cargo package selector. |
+| `--manifest-path <PATH>` | none | Cargo manifest path for real source-linked Rust MIR extraction and verification. |
+| `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
+| `--driver-bin <PATH>` | env/PATH | Explicit path to pinned `cpp-contracts-rustc-driver` binary (overrides `CPP_CONTRACTS_DRIVER_BIN` / `PATH`). |
 | `--json` | `false` | Shorthand for `--format json`. |
 | `--antt-bin`, `--antt-core-bin`, `--antt-root` | env/PATH | Explicit binary/stdlib overrides (`ANTT_BIN`, `ANTT_CORE_BIN`, `ANTT_ROOT`). |
 
@@ -288,18 +292,20 @@ Runs the bounded PR incremental verification loop: `git diff` -> conservative tr
 ```bash
 contracts gate [--all-profiles] \
   [--clean-reference <BUNDLE>] [--incremental <BUNDLE>] \
-  [--profile-reports <PATH>] [--boundary-registry <PATH>] [--boundary-report <PATH>] \
+  [--profile-reports <PATH>] [--rust-coverage <PATH>] \
+  [--boundary-registry <PATH>] [--boundary-report <PATH>] \
   [--no-path-check] [--budget-check] \
   [--format <human|table|markdown|json|sarif>]
 ```
 
 Enforces whole-library release readiness across ALL declared profiles:
-- `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`, zero omitted live sidecar targets.
+- `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`, zero omitted live C++ sidecar targets or live Rust workspace definitions.
+- For Rust repositories (without C++ sidecars), `--rust-coverage <PATH>` supplies a validated compiler-extracted `WorkspaceCoverageReport`; every in-scope Rust definition is reconciled per profile, synthetic target IDs absent from the live inventory are rejected (`unknown-target-not-in-live-inventory`), and repositories containing live `.rs` files without a coverage inventory fail closed (`missing-live-rust-inventory`).
 - Distinct slot-consistent per-profile `configuration_fingerprint`s (rejects self-certification collisions with `exit 2`).
 - Consistent `source_revision` across all profiles (`exit 2` on conflict).
 - `#219` boundary non-promotion, anti-hollowing, and `progress.discharged_by_safety == false`.
-- Seastar requires all six Linux x86-64 profiles and both a clean reference and an incremental full proof bundle. The gate checks the bundled files against the live checkout and rejects cache hits in the clean reference. Explicit profile reports must match the replayed identities, outcomes, assumptions and progress records. Running without proof inputs shows the inventory gaps and returns exit 1.
-- Positive Seastar bundle outcomes require both the AnTT receipt digest and the digest of the checked `src/Lib.antt`. The 22 built-in domain examples are excluded from coverage even when relabeled. This check only recognizes known fixtures. It cannot establish correspondence between an arbitrary model and a C++ body.
+- Positive replay-bundle outcomes across **all** repositories (C++ and Rust) require both a valid `antt_receipt_sha256` and a valid `antt_lib_sha256` (`missing-antt-proof-input` otherwise). The 22 built-in canonical `VerificationDomain` fixtures are rejected from coverage even when relabeled (`domain-fixture-as-proof`).
+- Seastar additionally requires all six Linux x86-64 profiles and both a clean reference and an incremental full proof bundle. The gate checks the bundled files against the live checkout and rejects cache hits in the clean reference. Explicit profile reports must match the replayed identities, outcomes, assumptions and progress records. Running without proof inputs shows the inventory gaps and returns exit 1.
 
 ---
 
@@ -1731,24 +1737,6 @@ operations listed in the report. After close with `n` registrations, exactly
 underlying promise implementation, other callers, other translation units
 and compiled machine code remain outside this result. These receipts cannot
 satisfy the whole-library gate on their own.
-
----
-
-### `scylla` — Scylla Rust Driver Contract Suites (Linux)
-
-```bash
-contracts scylla run          <JOB> --verifier <PATH> --run-id <ID>
-contracts scylla gate         <source|full> --verifier <PATH> --run-id <ID> [--require-whole]
-contracts scylla validate     <JOB> <RECEIPT> --verifier <PATH> --run-id <ID>
-contracts scylla loaded       <DIR> --verifier <PATH> [--requests <PATH>] [--require-whole]
-contracts scylla collect      <DIR> --rustc-wrapper <PATH>
-contracts scylla backlog      <DIR>
-contracts scylla ledger       <source|full> <DIR>
-contracts scylla registration
-contracts scylla paging
-```
-
-Note: `contracts scylla` uses `contracts.toml` and `build/` under `--root`; `--config`, `--output`, and `--container always` are rejected fail-closed (`exit 2`).
 
 ---
 
