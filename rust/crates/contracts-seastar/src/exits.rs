@@ -20,8 +20,10 @@ use contracts_exec::{
     },
 };
 use contracts_frontend_cpp::{
-    exits::{extract_from_reader as extract_exits, CppExitSummary},
-    probe::{dependencies, snapshot_include, IncludeProbe},
+    exits::{
+        extract_from_reader_with_defs as extract_exits_with_defs, CppExitSummary, CrossTuDefIndex,
+    },
+    probe::{dependencies, snapshot_include_with_preamble, IncludeProbe},
 };
 use contracts_incremental::obligations::{
     DeclarationKind, DeclarationWitness, Evidence, Fact, Kind, M2PreservationWitness,
@@ -163,15 +165,60 @@ const PRIVATE_HEADER_OWNERS: &[(&str, &str)] = &[
     ("src/net/native-stack-impl.hh", "src/net/native-stack.cc"),
 ];
 
+/// LTTng-UST tracepoint headers whose `TRACEPOINT_EVENT` macro definitions only
+/// expand when included from their defining `.cc` translation units with
+/// `TRACEPOINT_CREATE_PROBES` and `TRACEPOINT_DEFINE` active.
+const TRACEPOINT_HEADER_OWNERS: &[(&str, &str)] = &[
+    (
+        "include/seastar/core/internal/io_trace_tp.h",
+        "src/core/io_trace.cc",
+    ),
+    (
+        "include/seastar/core/internal/reactor_trace_tp.h",
+        "src/core/reactor_trace.cc",
+    ),
+];
+
+/// Compatibility preamble used for `src/net/dns.cc` when the sidecar targets bind
+/// to the c-ares `< 1.34.0` branch (`do_sendv` and legacy `ares_socket_functions`
+/// callbacks) under a system c-ares `>= 1.34.0` header.
+const DNS_CARES_LEGACY_PREAMBLE: &str =
+    "#include <ares_version.h>\n#undef ARES_VERSION\n#define ARES_VERSION 0x012100\n";
+
 fn fail(s: impl ToString) -> SeastarError {
     SeastarError::FullVerify(s.to_string())
+}
+
+fn is_tracepoint_header(rel: &str) -> bool {
+    TRACEPOINT_HEADER_OWNERS.iter().any(|(hdr, _)| *hdr == rel)
 }
 
 fn probe_relpath(rel: &str) -> &str {
     PRIVATE_HEADER_OWNERS
         .iter()
+        .chain(TRACEPOINT_HEADER_OWNERS.iter())
         .find_map(|(hdr, owner)| (*hdr == rel).then_some(*owner))
         .unwrap_or(rel)
+}
+
+fn source_probe_preamble(rel: &str, targets: &[&TargetBlock]) -> &'static str {
+    if rel == "src/net/dns.cc"
+        && targets
+            .iter()
+            .any(|t| t.qualified_name.ends_with("::do_sendv"))
+    {
+        DNS_CARES_LEGACY_PREAMBLE
+    } else {
+        ""
+    }
+}
+
+fn is_allowed_source_probe(rel: &str, probe: &str) -> bool {
+    let base = format!("#include \"{}\"\n", probe_relpath(rel));
+    if probe == base {
+        return true;
+    }
+    rel == "src/net/dns.cc" && probe == format!("{DNS_CARES_LEGACY_PREAMBLE}{base}")
 }
 
 fn source_probe_inputs(
@@ -179,6 +226,7 @@ fn source_probe_inputs(
     compiler: &CompilerIdentity,
     flags: &[String],
     rel: &str,
+    preamble: &str,
 ) -> Result<IncludeProbe, SeastarError> {
     let mut cmd = compiler_command(compiler);
     cmd.args(flags)
@@ -188,7 +236,13 @@ fn source_probe_inputs(
         .arg(root.join("include"))
         .arg("-I")
         .arg(root.join("src"));
-    Ok(snapshot_include(root, &mut cmd, rel, probe_relpath(rel))?)
+    Ok(snapshot_include_with_preamble(
+        root,
+        &mut cmd,
+        rel,
+        probe_relpath(rel),
+        preamble,
+    )?)
 }
 
 struct TuExitOutput {
@@ -196,6 +250,8 @@ struct TuExitOutput {
     include: IncludeProbe,
     deps: BTreeMap<String, String>,
     summaries: BTreeMap<String, CppExitSummary>,
+    target_mangled_names: BTreeMap<String, String>,
+    cross_tu_defs: CrossTuDefIndex,
 }
 
 /// Hash the sorted directory tree of all project & generated include directories
@@ -353,7 +409,8 @@ fn run_source_tu_exits(
     rel: &str,
     targets: &[&TargetBlock],
 ) -> Result<TuExitOutput, SeastarError> {
-    let include = source_probe_inputs(root, compiler, flags, rel)?;
+    let preamble = source_probe_preamble(rel, targets);
+    let include = source_probe_inputs(root, compiler, flags, rel, preamble)?;
     let tmp = tempfile::tempdir().map_err(fail)?;
     let probe = tmp.path().join("src_exits.cc");
     let dep = tmp.path().join("src_exits.d");
@@ -361,7 +418,10 @@ fn run_source_tu_exits(
     std::fs::write(&probe, &include.probe).map_err(fail)?;
 
     let filters = ast_dump_filters_for_targets(targets);
+    let collect_defs_rel = rel.ends_with(".cc").then_some(rel);
     let mut summaries = BTreeMap::new();
+    let mut target_mangled_names = BTreeMap::new();
+    let mut cross_tu_defs = CrossTuDefIndex::default();
     let mut tu_deps = BTreeMap::new();
     for (pass_idx, filter) in filters.iter().enumerate() {
         let pass_targets: Vec<&TargetBlock> = targets
@@ -402,7 +462,13 @@ fn run_source_tu_exits(
             .stdout
             .take()
             .ok_or_else(|| fail("failed to capture source exits Clang AST stdout"))?;
-        let pass_found = extract_exits(root, BufReader::new(stdout), &pass_targets).map_err(fail)?;
+        let pass_out = extract_exits_with_defs(
+            root,
+            BufReader::new(stdout),
+            &pass_targets,
+            collect_defs_rel,
+        )
+        .map_err(fail)?;
         let status = child.wait().map_err(fail)?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -419,7 +485,9 @@ fn run_source_tu_exits(
             }
             tu_deps = deps;
         }
-        summaries.extend(pass_found);
+        summaries.extend(pass_out.summaries);
+        target_mangled_names.extend(pass_out.target_mangled_names);
+        cross_tu_defs.merge(pass_out.cross_tu_defs);
     }
 
     Ok(TuExitOutput {
@@ -427,7 +495,15 @@ fn run_source_tu_exits(
         include,
         deps: tu_deps,
         summaries,
+        target_mangled_names,
+        cross_tu_defs,
     })
+}
+
+struct CrossTuLink {
+    def_file: String,
+    def_line: u64,
+    def_source_sha256: String,
 }
 
 struct VerifiedExitItem<'a> {
@@ -436,6 +512,7 @@ struct VerifiedExitItem<'a> {
     source_sha256: String,
     summary: CppExitSummary,
     obligation: CppExitObligation,
+    cross_tu_def: Option<CrossTuLink>,
 }
 
 struct VerifiedDeclItem<'a> {
@@ -443,6 +520,7 @@ struct VerifiedDeclItem<'a> {
     sidecar: &'a SidecarFile,
     source_sha256: String,
     summary: CppExitSummary,
+    mangled_name: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,7 +561,22 @@ pub(crate) fn verify(
         if rel.contains(['>', '"', '\n', '\r']) {
             continue;
         }
-        if let Some(header) = rel.strip_prefix("include/") {
+        if is_tracepoint_header(rel) {
+            let mut list = Vec::new();
+            for t in &sc.target_blocks {
+                if t.status == AnnotationStatus::Ready
+                    && t.effective_profiles.iter().any(|p| p == profile)
+                    && !declaration_known.contains(&t.bind.id)
+                    && t.bind.owner.file == rel
+                {
+                    list.push(t);
+                    tu_target_index.insert(t.bind.id.clone(), (t, sc));
+                }
+            }
+            if !list.is_empty() {
+                tu_tasks.push((rel, list));
+            }
+        } else if let Some(header) = rel.strip_prefix("include/") {
             if !(header.ends_with(".hh") || header.ends_with(".h")) {
                 continue;
             }
@@ -568,6 +661,7 @@ pub(crate) fn verify(
             header_targets.values().map(|(t, _)| *t).collect();
         let filters = ast_dump_filters_for_targets(&all_target_refs);
         let mut summaries = BTreeMap::new();
+        let mut header_mangled_names = BTreeMap::new();
         let mut deps = BTreeMap::new();
         for (pass_idx, filter) in filters.iter().enumerate() {
             let pass_targets: Vec<&TargetBlock> = all_target_refs
@@ -603,8 +697,9 @@ pub(crate) fn verify(
                 .stdout
                 .take()
                 .ok_or_else(|| fail("failed to capture header exits Clang AST stdout"))?;
-            let pass_found =
-                extract_exits(root, BufReader::new(stdout), &pass_targets).map_err(fail)?;
+            let pass_out =
+                extract_exits_with_defs(root, BufReader::new(stdout), &pass_targets, None)
+                    .map_err(fail)?;
             let status = child.wait().map_err(fail)?;
             if !status.success() {
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -620,7 +715,8 @@ pub(crate) fn verify(
                     ));
                 }
             }
-            summaries.extend(pass_found);
+            summaries.extend(pass_out.summaries);
+            header_mangled_names.extend(pass_out.target_mangled_names);
         }
         header_dep_indices = intern_deps(&deps);
 
@@ -646,6 +742,7 @@ pub(crate) fn verify(
                     source_sha256: sha.clone(),
                     summary,
                     obligation,
+                    cross_tu_def: None,
                 }),
                 Ok(None) => {
                     if !existing_non_decl.contains(&id) {
@@ -654,6 +751,7 @@ pub(crate) fn verify(
                             sidecar: sc,
                             source_sha256: sha.clone(),
                             summary,
+                            mangled_name: header_mangled_names.remove(&id),
                         });
                     }
                 }
@@ -708,7 +806,11 @@ pub(crate) fn verify(
 
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
     let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for out in tu_outputs {
+    let mut cross_tu_index = CrossTuDefIndex::default();
+    let mut tu_probe_cache: BTreeMap<String, (IncludeProbe, BTreeMap<String, String>)> =
+        BTreeMap::new();
+    for mut out in tu_outputs {
+        cross_tu_index.merge(out.cross_tu_defs);
         let before = verified_items.len();
         let before_decl = decl_items.len();
         for (id, summary) in out.summaries {
@@ -730,6 +832,7 @@ pub(crate) fn verify(
                     source_sha256: out.include.source_sha256.clone(),
                     summary,
                     obligation,
+                    cross_tu_def: None,
                 }),
                 Ok(None) => {
                     if !existing_non_decl.contains(&id) {
@@ -738,6 +841,7 @@ pub(crate) fn verify(
                             sidecar: sc,
                             source_sha256: out.include.source_sha256.clone(),
                             summary,
+                            mangled_name: out.target_mangled_names.remove(&id),
                         });
                     }
                 }
@@ -752,9 +856,97 @@ pub(crate) fn verify(
         if verified_items.len() > before || decl_items.len() > before_decl {
             let indices = intern_deps(&out.deps);
             source_dep_indices.insert(out.relpath.clone(), indices);
-            source_probes.insert(out.relpath, out.include);
+            source_probes.insert(out.relpath.clone(), out.include.clone());
         }
+        tu_probe_cache.insert(out.relpath, (out.include, out.deps));
     }
+
+    // 2b. Cross-TU bodyless out-of-line declaration linking (#574 / U-3):
+    //     Promote bodyless declarations whose real implementation body exists
+    //     uniquely in a compiled `src/**/*.cc` TU, binding both the header and
+    //     the defining `.cc` TU SHA-256 + M2 CompiledTuArtifacts.
+    let mut remaining_decls: Vec<VerifiedDeclItem<'_>> = Vec::with_capacity(decl_items.len());
+    let mut cross_tu_links: BTreeMap<String, Value> = BTreeMap::new();
+    for item in decl_items {
+        let is_bodyless = !item.summary.has_body
+            && !item.summary.is_defaulted
+            && !item.summary.is_deleted
+            && !item.summary.is_pure_virtual;
+        if is_bodyless {
+            if let Some(def) = cross_tu_index.resolve(
+                item.target,
+                &item.summary,
+                item.mangled_name.as_deref(),
+            ) {
+                if let Some((def_include, def_deps)) = tu_probe_cache.get(&def.def_file) {
+                    let def_files = [
+                        item.sidecar.source_relpath.clone(),
+                        def.def_file.clone(),
+                    ];
+                    let matched: BTreeSet<String> = matcher
+                        .match_target(
+                            std::slice::from_ref(&item.target.qualified_name),
+                            &def_files,
+                            None,
+                            root,
+                        )
+                        .into_iter()
+                        .map(|e| e.id.clone())
+                        .collect();
+                    match audit_cpp_exit(item.target, &def.summary, matched) {
+                        Ok(Some(obligation)) => {
+                            if !source_probes.contains_key(&def.def_file) {
+                                let indices = intern_deps(def_deps);
+                                source_dep_indices.insert(def.def_file.clone(), indices);
+                                source_probes.insert(def.def_file.clone(), def_include.clone());
+                            }
+                            cross_tu_links.insert(
+                                item.target.bind.id.clone(),
+                                json!({
+                                    "decl_file": item.sidecar.source_relpath,
+                                    "decl_source_sha256": item.source_sha256,
+                                    "def_file": def.def_file,
+                                    "def_line": def.def_line,
+                                    "def_col": def.def_col,
+                                    "def_offset": def.def_offset,
+                                    "def_source_sha256": def_include.source_sha256,
+                                }),
+                            );
+                            verified_items.push(VerifiedExitItem {
+                                target: item.target,
+                                sidecar: item.sidecar,
+                                source_sha256: item.source_sha256,
+                                summary: def.summary.clone(),
+                                obligation,
+                                cross_tu_def: Some(CrossTuLink {
+                                    def_file: def.def_file.clone(),
+                                    def_line: def.def_line,
+                                    def_source_sha256: def_include.source_sha256.clone(),
+                                }),
+                            });
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
+                            target_id,
+                            qualified_name,
+                        }) => {
+                            violations.push(format!(
+                                "uncaught CXXThrowExpr under `//@ throws false` (cross-TU {}): {qualified_name} ({target_id})",
+                                def.def_file
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        remaining_decls.push(item);
+    }
+    let mut decl_items = remaining_decls;
+    let cross_tu_linked_count = cross_tu_links.len();
+    drop(tu_probe_cache);
+    drop(cross_tu_index);
 
     if !violations.is_empty() {
         return Err(fail(format!(
@@ -800,6 +992,9 @@ pub(crate) fn verify(
                         "target_id": i.target.bind.id,
                         "source_file": i.sidecar.source_relpath,
                         "source_sha256": i.source_sha256,
+                        "cross_tu_def_file": i.cross_tu_def.as_ref().map(|d| d.def_file.as_str()),
+                        "cross_tu_def_line": i.cross_tu_def.as_ref().map(|d| d.def_line),
+                        "cross_tu_def_sha256": i.cross_tu_def.as_ref().map(|d| d.def_source_sha256.as_str()),
                         "contract_sha256": i.target.block_sha256,
                         "ast_body_sha256": i.summary.ast_body_sha256,
                         "exit_class": i.obligation.exit_class,
@@ -1534,6 +1729,8 @@ pub(crate) fn verify(
                             "target_id": o.target_id,
                             "source_file": it.sidecar.source_relpath,
                             "source_sha256": it.source_sha256,
+                            "cross_tu_def_file": it.cross_tu_def.as_ref().map(|d| d.def_file.as_str()),
+                            "cross_tu_def_sha256": it.cross_tu_def.as_ref().map(|d| d.def_source_sha256.as_str()),
                             "contract_sha256": o.block_sha256,
                             "ast_body_sha256": o.ast_body_sha256,
                             "family": o.family,
@@ -1671,16 +1868,23 @@ pub(crate) fn verify(
         } else {
             continue;
         };
-        let unit_key = if item.sidecar.source_relpath.starts_with("include/") {
-            "__headers__"
-        } else {
+        let unit_key = if let Some(link) = &item.cross_tu_def {
+            probe_relpath(&link.def_file)
+        } else if source_probes.contains_key(&item.sidecar.source_relpath) {
             probe_relpath(&item.sidecar.source_relpath)
+        } else {
+            "__headers__"
         };
         let Some(tu_arts) = m2_tu_artifacts.get(unit_key) else {
             continue;
         };
+        let sym_source_file = item
+            .cross_tu_def
+            .as_ref()
+            .map(|d| d.def_file.as_str())
+            .unwrap_or(&item.sidecar.source_relpath);
         let binding = tu_arts.resolve_symbol_binding(
-            &item.sidecar.source_relpath,
+            sym_source_file,
             item.summary.line,
             &item.target.qualified_name,
         );
@@ -1855,6 +2059,8 @@ pub(crate) fn verify(
         "functional_summary": functional_summary,
         "m2_summary": m2_summary,
         "m2_tu_artifacts": m2_tu_artifacts,
+        "cross_tu_links": cross_tu_links,
+        "cross_tu_linked_count": cross_tu_linked_count,
         "verified_count": verified_count,
         "declaration_only_count": decl_count,
         "exit_targets_sha256": exit_targets_sha256,
@@ -1871,7 +2077,9 @@ pub(crate) fn verify(
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    for ((_, obl), (thm, lib_sha256, chunk_receipt_sha256)) in m2_items.into_iter().zip(m2_theorems) {
+    for ((item_idx, obl), (thm, lib_sha256, chunk_receipt_sha256)) in
+        m2_items.into_iter().zip(m2_theorems)
+    {
         let mut claims = BTreeSet::from([
             thm.clone(),
             format!("llvm-ir-sha256:{}", obl.llvm_ir_sha256),
@@ -1885,6 +2093,12 @@ pub(crate) fn verify(
         }
         if let Some(sym_sha) = &obl.elf_symbol_sha256 {
             claims.insert(format!("elf64-symbol-sha256:{sym_sha}"));
+        }
+        if let Some(link) = &verified_items[item_idx].cross_tu_def {
+            claims.insert(format!(
+                "cross-tu-definition:{}:{}",
+                link.def_file, link.def_line
+            ));
         }
         let witness = M2PreservationWitness {
             profile_id: obl.profile_id,
@@ -1943,6 +2157,22 @@ pub(crate) fn verify(
         if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
             return Err(fail("source or sidecar changed during exits verification"));
         }
+        if let Some(link) = &item.cross_tu_def {
+            let live_def = match checked_files.get(&link.def_file) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let sha = sha256_file(&strict_contained_path(root, &link.def_file)?)?;
+                    checked_files.insert(link.def_file.clone(), sha.clone());
+                    sha
+                }
+            };
+            if live_def != link.def_source_sha256 {
+                return Err(fail(format!(
+                    "cross-TU defining source {} changed during exits verification",
+                    link.def_file
+                )));
+            }
+        }
         let is_closed_acyclic = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
         let is_closed_concurrent = closure
             .closed_concurrent_protocol_nodes
@@ -1952,6 +2182,12 @@ pub(crate) fn verify(
             format!("exit-class:{}", item.obligation.exit_class.as_str()),
         ]);
         claims.insert(format!("ast-sha256:{}", item.summary.ast_body_sha256));
+        if let Some(link) = &item.cross_tu_def {
+            claims.insert(format!(
+                "cross-tu-definition:{}:{}",
+                link.def_file, link.def_line
+            ));
+        }
         if is_closed_acyclic {
             claims.insert("interprocedural-closure-verified".to_string());
         } else if is_closed_concurrent {
@@ -2004,11 +2240,17 @@ pub(crate) fn verify(
             );
         }
         if let Some((f_obl, f_thm)) = func_by_item_idx.remove(&item_idx) {
-            let f_claims = BTreeSet::from([
+            let mut f_claims = BTreeSet::from([
                 f_thm,
                 format!("functional-family:{}", f_obl.family.as_str()),
                 format!("ast-sha256:{}", f_obl.ast_body_sha256),
             ]);
+            if let Some(link) = &item.cross_tu_def {
+                f_claims.insert(format!(
+                    "cross-tu-definition:{}:{}",
+                    link.def_file, link.def_line
+                ));
+            }
             facts.insert(
                 Kind::SourceContract,
                 Fact {
@@ -2347,10 +2589,12 @@ pub(crate) fn replay(
     // and full transitive dependency closure SHA-256 (caching each unique file
     // hash once per profile replay).
     for (rel, entry) in probes {
-        let expected_probe = format!("#include \"{}\"\n", probe_relpath(rel));
-        if entry["probe"].as_str() != Some(expected_probe.as_str())
+        let probe_str = entry["probe"]
+            .as_str()
+            .ok_or_else(|| fail(format!("missing exits source probe for {rel} in {profile}")))?;
+        if !is_allowed_source_probe(rel, probe_str)
             || entry["probe_inputs"]["probe_sha256"].as_str()
-                != Some(sha256_bytes(expected_probe.as_bytes()).as_str())
+                != Some(sha256_bytes(probe_str.as_bytes()).as_str())
         {
             return Err(fail(format!(
                 "exits source probe mismatch for {rel} in {profile}"
@@ -2393,6 +2637,64 @@ pub(crate) fn replay(
             &mut sha_cache,
             &format!("exits source TU {rel} in {profile}"),
         )?;
+    }
+
+    // Verify every cross-TU declaration-to-definition link binds to a verified
+    // defining `.cc` TU probe and matching live SHA-256 for both files (#574).
+    if let Some(links) = ev.get("cross_tu_links").and_then(Value::as_object) {
+        for (target_id, link) in links {
+            let decl_file = link["decl_file"].as_str().ok_or_else(|| {
+                fail(format!(
+                    "missing cross-TU decl_file for {target_id} in {profile}"
+                ))
+            })?;
+            let decl_sha = link["decl_source_sha256"].as_str().ok_or_else(|| {
+                fail(format!(
+                    "missing cross-TU decl_source_sha256 for {target_id} in {profile}"
+                ))
+            })?;
+            let def_file = link["def_file"].as_str().ok_or_else(|| {
+                fail(format!(
+                    "missing cross-TU def_file for {target_id} in {profile}"
+                ))
+            })?;
+            let def_sha = link["def_source_sha256"].as_str().ok_or_else(|| {
+                fail(format!(
+                    "missing cross-TU def_source_sha256 for {target_id} in {profile}"
+                ))
+            })?;
+            if !probes.contains_key(def_file) {
+                return Err(fail(format!(
+                    "cross-TU defining TU {def_file} for {target_id} missing from source_probes in {profile}"
+                )));
+            }
+            let live_decl_sha = match sha_cache.get(decl_file) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let sha = sha256_file(&strict_contained_path(root, decl_file)?)?;
+                    sha_cache.insert(decl_file.to_string(), sha.clone());
+                    sha
+                }
+            };
+            if live_decl_sha != decl_sha {
+                return Err(fail(format!(
+                    "cross-TU declaration file {decl_file} changed for {target_id} in {profile}, repeat extraction"
+                )));
+            }
+            let live_def_sha = match sha_cache.get(def_file) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let sha = sha256_file(&strict_contained_path(root, def_file)?)?;
+                    sha_cache.insert(def_file.to_string(), sha.clone());
+                    sha
+                }
+            };
+            if live_def_sha != def_sha {
+                return Err(fail(format!(
+                    "cross-TU defining file {def_file} changed for {target_id} in {profile}, repeat extraction"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -2558,7 +2860,11 @@ mod tests {
         // replay, and tamper rejection end-to-end.
         let sample_sources: BTreeSet<&str> = BTreeSet::from([
             "include/seastar/core/abort_on_expiry.hh",
+            "include/seastar/core/condition-variable.hh",
+            "include/seastar/core/internal/io_trace_tp.h",
+            "include/seastar/core/unaligned.hh",
             "include/seastar/coroutine/all.hh",
+            "src/core/condition-variable.cc",
             "src/core/file.cc",
             "src/json/formatter.cc",
             "src/util/log.cc",
@@ -2590,10 +2896,38 @@ mod tests {
         .unwrap();
         let count = report["evidence"]["verified_count"].as_u64().unwrap();
         let decl_count = report["evidence"]["declaration_only_count"].as_u64().unwrap();
+        let cross_tu_linked = report["evidence"]["cross_tu_linked_count"]
+            .as_u64()
+            .unwrap();
         let classes = report["evidence"]["class_counts"].as_object().unwrap();
+        let expected_ids: BTreeMap<String, (String, String)> = sidecars
+            .iter()
+            .flat_map(|sc| {
+                sc.target_blocks
+                    .iter()
+                    .filter(|t| {
+                        t.status == AnnotationStatus::Ready
+                            && t.effective_profiles.iter().any(|p| p == "c++23-dev")
+                            && t.bind.owner.file == sc.source_relpath
+                    })
+                    .map(|t| {
+                        (
+                            t.bind.id.clone(),
+                            (sc.source_relpath.clone(), t.qualified_name.clone()),
+                        )
+                    })
+            })
+            .collect();
+        let covered_ids: BTreeSet<&str> = entries.iter().map(|e| e.target_id.as_str()).collect();
+        let missing: Vec<(&String, &(String, String))> = expected_ids
+            .iter()
+            .filter(|(id, _)| !covered_ids.contains(id.as_str()))
+            .collect();
         eprintln!(
-            "exits sample c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses), classes={}, closure={}, progress={}, functional={}, m2={}",
+            "exits c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses, {cross_tu_linked} cross-TU linked), missing={}/{}, classes={}, closure={}, progress={}, functional={}, m2={}",
             declaration_witnesses.len(),
+            missing.len(),
+            expected_ids.len(),
             report["evidence"]["class_counts"],
             report["evidence"]["closure_summary"],
             report["evidence"]["progress_summary"],
@@ -2604,6 +2938,49 @@ mod tests {
         let func_verified = report["evidence"]["functional_summary"]["verified_count"]
             .as_u64()
             .unwrap();
+        if !missing.is_empty() {
+            for (id, (file, name)) in missing.iter().take(60) {
+                eprintln!("  MISSING: {file} :: {name} ({id})");
+            }
+        }
+        let bodyless_decls_count = entries
+            .iter()
+            .filter(|e| {
+                e.facts.get(&Kind::Declaration).is_some_and(|f| {
+                    f.claims
+                        .contains("bodyless out-of-line or extern C++ declaration")
+                })
+            })
+            .count();
+        eprintln!(
+            "  bodyless_decls remaining = {bodyless_decls_count} (total decl_count = {decl_count}, cross_tu_linked = {cross_tu_linked})"
+        );
+        assert!(
+            cross_tu_linked > 0,
+            "expected cross-TU linked declarations in c++23-dev"
+        );
+        assert!(entries.iter().any(|e| {
+            e.facts
+                .get(&Kind::Exit)
+                .is_some_and(|f| f.claims.iter().any(|c| c.starts_with("cross-tu-definition:")))
+        }));
+        assert!(entries.iter().any(|e| {
+            e.source_file == "include/seastar/core/internal/io_trace_tp.h"
+                && e.facts.contains_key(&Kind::Exit)
+        }));
+        assert!(entries.iter().any(|e| {
+            e.source_file == "include/seastar/core/unaligned.hh"
+                && e.qualified_name.contains("::operator ")
+                && e.facts.contains_key(&Kind::Exit)
+        }));
+        if std::env::var_os("SEASTAR_EXITS_ALL").is_some() && builds.is_some() {
+            assert_eq!(
+                missing.len(),
+                0,
+                "expected 0 missing Breadth targets in c++23-dev, got {}",
+                missing.len()
+            );
+        }
         assert!(
             func_verified >= 4,
             "expected >=4 verified L3 functional targets in sample slice, got {func_verified}"
@@ -2657,14 +3034,14 @@ mod tests {
                     .contains("seastar_cpp_progress.tier1_omission_refutes")
         }));
         assert!(entries.iter().any(|e| {
-            e.facts[&Kind::Exit]
-                .claims
-                .contains("interprocedural-closure-verified")
+            e.facts
+                .get(&Kind::Exit)
+                .is_some_and(|f| f.claims.contains("interprocedural-closure-verified"))
         }));
         let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
         // Negative controls: tampering with header probe dependency digest, include tree digest,
-        // or source TU dependency closure digest must all fail replay.
+        // source TU dependency closure digest, or a cross-TU defining `.cc` digest must all fail replay.
         let mut tampered = report.clone();
         tampered["evidence"]["header_probe_inputs"]["dependencies_sha256"] = json!("0".repeat(64));
         assert!(replay(&root, &batch, &tampered).is_err());
@@ -2675,5 +3052,24 @@ mod tests {
         tampered_src["evidence"]["source_probes"]["src/core/file.cc"]["probe_inputs"]
             ["dependencies_sha256"] = json!("0".repeat(64));
         assert!(replay(&root, &batch, &tampered_src).is_err());
+        let first_link_id = report["evidence"]["cross_tu_links"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let mut tampered_def = report.clone();
+        tampered_def["evidence"]["cross_tu_links"][&first_link_id]["def_source_sha256"] =
+            json!("0".repeat(64));
+        assert!(replay(&root, &batch, &tampered_def).is_err());
+        let def_file = report["evidence"]["cross_tu_links"][&first_link_id]["def_file"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut tampered_def_tu = report.clone();
+        tampered_def_tu["evidence"]["source_probes"][&def_file]["source_sha256"] =
+            json!("0".repeat(64));
+        assert!(replay(&root, &batch, &tampered_def_tu).is_err());
     }
 }

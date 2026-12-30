@@ -73,12 +73,25 @@ pub fn snapshot_include(
     target: &str,
     owner: &str,
 ) -> Result<IncludeProbe, CppFrontendError> {
+    snapshot_include_with_preamble(root, compiler, target, owner, "")
+}
+
+/// Like [`snapshot_include`], prepending a deterministic preprocessor `preamble`
+/// (such as a library API compatibility macro) before `#include "{owner}"`.
+/// Both `target` and `owner` must still appear in the live dependency closure.
+pub fn snapshot_include_with_preamble(
+    root: &Path,
+    compiler: &mut Command,
+    target: &str,
+    owner: &str,
+    preamble: &str,
+) -> Result<IncludeProbe, CppFrontendError> {
     if owner.contains(['"', '\r', '\n']) {
         return Err(fail("invalid include name"));
     }
     let target_path = strict_contained_path(root, target)?;
     let owner_path = strict_contained_path(root, owner)?;
-    let probe = format!("#include \"{owner}\"\n");
+    let probe = format!("{preamble}#include \"{owner}\"\n");
     let (probe_inputs, deps) = snapshot_with_dependencies(root, compiler, &probe)?;
     let source_sha256 = sha256_file(&target_path)?;
     if deps.get(target) != Some(&source_sha256)
