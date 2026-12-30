@@ -639,6 +639,16 @@ dependent conversions, bitfields and volatile reads. The contract
 must match the expression and every caller requirement. A method in a
 specialization or an inlined caller needs separate evidence.
 
+A const Boolean method can test a raw pointer field for null, including
+in an explicit `operator bool`. The verifier checks the declaration,
+receiver and access even when the pointee depends on a template argument.
+For a dependent comparison, one operand must be the raw pointer field
+and the other must be `nullptr`. Neither can select a user-defined
+operator. The `primary_boolean.pointer_test` record reports the field
+type, mutability and Clang expression kind. The caller supplies a stable,
+initialized pointer value with null represented by zero. No pointee
+access follows from this check.
+
 For an empty, parameterless `void` method in the primary class or a
 directly nested class, the probe records `primary_empty`. Clang must
 show an empty compound statement in that definition. The frame proof
