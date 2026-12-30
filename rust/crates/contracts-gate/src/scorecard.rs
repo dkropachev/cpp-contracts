@@ -235,7 +235,13 @@ pub fn build_scorecard_from_reports(
                     .filter(|t| {
                         matches!(
                             t.get("outcome").and_then(Value::as_str),
-                            Some("proved" | "conditional")
+                            Some(
+                                "proved"
+                                    | "conditional"
+                                    | "non-callable"
+                                    | "interface-contract"
+                                    | "assumed-boundary"
+                            )
                         )
                     })
                     .count()
@@ -276,9 +282,24 @@ pub fn build_scorecard_from_reports(
     let examined_profiles = declared_profiles.saturating_sub(unexamined_profiles);
 
     // Axis 2: Depth L0–L4
+    // Keep L0 (`l0_declaration_only`) strictly disjoint from executable L1/L3/L4 counts
+    // so `non-callable`, `interface-contract`, and `assumed-boundary` NEVER inflate
+    // executable proof counts.
     let l0_declaration_only = ev_cov
         .and_then(|c| usize_at(c, &["declaration_only"]))
         .or_else(|| by_kind.and_then(|k| usize_at(k, &["declaration"])))
+        .or_else(|| {
+            verify.get("targets").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter(|t| {
+                        matches!(
+                            t.get("outcome").and_then(Value::as_str),
+                            Some("non-callable" | "interface-contract" | "assumed-boundary")
+                        )
+                    })
+                    .count()
+            })
+        })
         .unwrap_or(0);
     let l1_exits = by_kind
         .and_then(|k| usize_at(k, &["exit"]))
@@ -398,9 +419,16 @@ pub fn build_scorecard_from_reports(
         .get("unconditional_proved")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if unconditional_proved && boundary_entry_count > 0 {
+    let has_assumed_boundary = verify
+        .get("targets")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|t| t.get("outcome").and_then(Value::as_str) == Some("assumed-boundary"))
+        });
+    if unconditional_proved && (boundary_entry_count > 0 || has_assumed_boundary) {
         return Err(GateError::Integrity(
-            "scorecard rejected: unconditional_proved == true under active #219 boundaries".into(),
+            "scorecard rejected: unconditional_proved == true under active #219 boundaries or assumed-boundary targets".into(),
         ));
     }
     let overall_verdict = verify
@@ -1198,5 +1226,32 @@ mod tests {
         let mut bad_promo = verify.clone();
         bad_promo["unconditional_proved"] = json!(true);
         assert!(build_scorecard_from_reports(&bad_promo, None, None, None, None).is_err());
+
+        // Declaration verdicts (L0) stay strictly disjoint from executable L1/L3/L4 counts
+        // and assumed-boundary rejects unconditional_proved == true even with 0 registry entries.
+        let bundle_only = json!({
+            "overall_verdict": "conditional",
+            "unconditional_proved": false,
+            "whole_project_complete": true,
+            "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": [] },
+            "profiles": { "c++23-dev": {} },
+            "targets": [
+                { "outcome": "conditional" },
+                { "outcome": "non-callable" },
+                { "outcome": "interface-contract" },
+                { "outcome": "assumed-boundary" }
+            ]
+        });
+        let bcard = build_scorecard_from_reports(&bundle_only, None, None, None, None).unwrap();
+        assert_eq!(bcard.breadth.total_targets, 4);
+        assert_eq!(bcard.breadth.checked_targets, 4);
+        assert_eq!(bcard.depth.l0_declaration_only, 3);
+        assert_eq!(bcard.depth.l1_exits, 0);
+        assert_eq!(bcard.depth.l3_source_contracts, 0);
+        assert_eq!(bcard.depth.l4_source_and_preservation, 0);
+
+        let mut bad_assumed = bundle_only;
+        bad_assumed["unconditional_proved"] = json!(true);
+        assert!(build_scorecard_from_reports(&bad_assumed, None, None, None, None).is_err());
     }
 }

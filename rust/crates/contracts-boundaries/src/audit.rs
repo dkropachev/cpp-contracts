@@ -370,7 +370,11 @@ fn check_verdict_against_entry<'a>(
                 );
                 return;
             }
-            if !entry.allowed_verdicts.iter().any(|a| a == v) {
+            let explicitly_allowed = entry.allowed_verdicts.iter().any(|a| a == v);
+            let declaration_allowed_for_target = target_name.is_some()
+                && matches!(v, "non-callable" | "interface-contract" | "assumed-boundary")
+                && entry.allowed_verdicts.iter().any(|a| a == "conditional");
+            if !explicitly_allowed && !declaration_allowed_for_target {
                 push(
                     violations,
                     "disallowed_verdict",
@@ -382,7 +386,7 @@ fn check_verdict_against_entry<'a>(
                 return;
             }
 
-            if v == "conditional" {
+            if matches!(v, "conditional" | "assumed-boundary") {
                 validate_assumptions(
                     entry,
                     record.get("assumptions"),
@@ -402,12 +406,12 @@ fn check_verdict_against_entry<'a>(
                     &label,
                     violations,
                 );
-            } else if v == "conditional" && requires_progress {
+            } else if matches!(v, "conditional" | "assumed-boundary") && requires_progress {
                 push(
                     violations,
                     "missing_progress_separation",
                     format!(
-                        "{label} requires an explicit progress record with discharged_by_safety=false when verdict is 'conditional'"
+                        "{label} requires an explicit progress record with discharged_by_safety=false when verdict is '{v}'"
                     ),
                 );
             }
@@ -491,6 +495,28 @@ fn evaluate_report_inner<'a>(
                 ));
             }
         }
+    }
+
+    // 1b. Top-level unconditional_proved check: MUST be false whenever any #219 boundary
+    //     entry or assumed-boundary target exists.
+    if report_obj
+        .get("unconditional_proved")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && (!registry.entries.is_empty()
+            || report_obj
+                .get("targets")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|t| {
+                        t.get("verdict").and_then(Value::as_str) == Some("assumed-boundary")
+                    })
+                }))
+    {
+        violations.push(PolicyViolation::new(
+            "unconditional_proved_forbidden",
+            "report cannot claim unconditional_proved=true while cataloged #219 boundaries or assumed-boundary targets exist",
+        ));
     }
 
     // 2. Top-level progress separation check
@@ -775,6 +801,17 @@ fn evaluate_report_inner<'a>(
                                         "annotation_status_conflated_with_verdict",
                                         format!(
                                             "target {display_name:?} uses annotation readiness status {v:?} as a verdict"
+                                        ),
+                                    )
+                                    .with_target(&display_name),
+                                );
+                            }
+                            Some("assumed-boundary") => {
+                                violations.push(
+                                    PolicyViolation::new(
+                                        "unregistered_assumed_boundary",
+                                        format!(
+                                            "target {display_name:?} claims 'assumed-boundary' without matching any #219 boundary entry"
                                         ),
                                     )
                                     .with_target(&display_name),

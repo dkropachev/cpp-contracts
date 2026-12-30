@@ -1417,3 +1417,313 @@ note = "Safety never discharges progress"
         .iter()
         .any(|b| b.code == "missing-antt-proof-input"));
 }
+
+#[test]
+fn gate_discharges_declaration_verdicts_and_rejects_forged_fixtures_and_unsupported() {
+    use contracts_incremental::{
+        compute_profile_dependencies_from_pinned,
+        contracts_verify::{canonical_domain_target, emit_antt_project, VerificationDomain},
+        obligations::{Catalog, DeclarationKind, DeclarationWitness, Evidence, Fact, Kind},
+        parse_and_pin_selected_sources, run_incremental_pass, IncrementalPassConfig, ProofScope,
+        ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+    };
+    use contracts_schema::ProfileConfig;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("decl_gate_repo");
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+
+    let boundary_toml = r#"
+schema_version = 1
+kind = "boundary-registry"
+repository = "demo/decl-gate"
+
+[scope]
+policy_statement = "Declaration gate policy; progress.discharged_by_safety is always false."
+
+[[categories]]
+id = "ffi"
+title = "FFI"
+description = "External FFI boundaries"
+
+[[entries]]
+id = "ffi/c-ares"
+category = "ffi"
+title = "c-ares external library"
+boundary_kind = "external-trusted-component"
+target_patterns = ["demo::ffi::ares_*"]
+rationale = "External c-ares library lies outside first-party source verification."
+strongest_achievable_guarantee = "Assumed boundary under explicit ABI contract."
+allowed_verdicts = ["conditional", "assumed-boundary", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "include/demo/api.hh"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "c_ares_ffi_abi_contract"
+category = "external_ffi_abi"
+description = "Pinned c-ares obeys C ABI."
+discharge_path = "Verify external c-ares binary."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "FFI boundary safety never discharges liveness."
+"#;
+    fs::write(repo.join("contracts/boundaries.toml"), boundary_toml).unwrap();
+    fs::write(
+        repo.join("include/demo/api.hh"),
+        "#pragma once\nnamespace demo {\nstruct nc { nc(const nc&) = delete; };\nstruct iface { virtual void run() = 0; };\nnamespace ffi { extern \"C\" int ares_init(); }\n}\n",
+    )
+    .unwrap();
+
+    let tid_del = format!("clang:{}", "a".repeat(64));
+    let tid_pv = format!("clang:{}", "b".repeat(64));
+    let tid_ext = format!("clang:{}", "c".repeat(64));
+    let sidecar = format!(
+        "#pragma once\n\n\
+//@ target demo::nc::nc\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_del}\",\"canonical_signature\":\"void (const nc &)\",\"owner\":{{\"file\":\"include/demo/api.hh\",\"line\":3,\"column\":13,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+void nc_del();\n\n\
+//@ target demo::iface::run\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_pv}\",\"canonical_signature\":\"void ()\",\"owner\":{{\"file\":\"include/demo/api.hh\",\"line\":4,\"column\":29,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+void iface_run();\n\n\
+//@ target demo::ffi::ares_init\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_ext}\",\"canonical_signature\":\"int ()\",\"owner\":{{\"file\":\"include/demo/api.hh\",\"line\":5,\"column\":32,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+int ares_init();\n"
+    );
+    fs::write(repo.join("include/demo/api.hh.contracts.hpp"), sidecar).unwrap();
+
+    let rev = "d".repeat(40);
+    let pid = "c++23-dev".to_string();
+    let mut declared_profiles = BTreeMap::new();
+    declared_profiles.insert(
+        pid.clone(),
+        ProfileConfig {
+            std: Some("c++23".to_string()),
+            mode: Some("dev".to_string()),
+            compile_commands: None,
+            target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+            features: Vec::new(),
+            cargo_profile: None,
+            cfgs: Vec::new(),
+            rustflags: Vec::new(),
+        },
+    );
+    let mut bundle_profiles = BTreeMap::new();
+    bundle_profiles.insert(
+        pid.clone(),
+        json!({
+            "profile_id": pid,
+            "std": "c++23",
+            "mode": "dev",
+            "target_triple": "x86_64-unknown-linux-gnu",
+        }),
+    );
+
+    let selected = vec!["include/demo/api.hh".to_string()];
+    let include_dirs = vec!["include".to_string()];
+    let pinned = parse_and_pin_selected_sources(&repo, &selected, &include_dirs).unwrap();
+    let graphs = compute_profile_dependencies_from_pinned(
+        &pinned,
+        std::slice::from_ref(&pid),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let graph = &graphs[&pid];
+
+    let build_pair = |label: &str, antt_lib_sha: String| -> (std::path::PathBuf, std::path::PathBuf) {
+        let antt_receipt_sha = sha256_bytes(format!("receipt:{label}").as_bytes());
+        let decl_receipt_sha = sha256_bytes(format!("ast-batch:{label}").as_bytes());
+        let mut entries = Vec::new();
+        let mut witnesses = Vec::new();
+        for (tid, kind, claim) in [
+            (&tid_del, DeclarationKind::Deleted, "decl-kind:deleted"),
+            (&tid_pv, DeclarationKind::PureVirtual, "decl-kind:pure-virtual"),
+            (
+                &tid_ext,
+                DeclarationKind::ExternBoundary,
+                "decl-kind:extern-boundary",
+            ),
+        ] {
+            let c = &graph.targets[tid];
+            let ast_sha = sha256_bytes(format!("ast:{tid}").as_bytes());
+            entries.push(Evidence {
+                profile_id: pid.clone(),
+                target_id: c.target_id.clone(),
+                qualified_name: c.qualified_name.clone(),
+                source_file: c.source_relpath.clone(),
+                source_sha256: c.source_sha256.clone(),
+                sidecar_sha256: c.sidecar_sha256.clone(),
+                block_sha256: c.block_sha256.clone(),
+                facts: BTreeMap::from([(
+                    Kind::Declaration,
+                    Fact {
+                        receipt_sha256: decl_receipt_sha.clone(),
+                        claims: BTreeSet::from([claim.into(), format!("ast-sha256:{ast_sha}")]),
+                        premises: BTreeSet::new(),
+                    },
+                )]),
+            });
+            witnesses.push(DeclarationWitness {
+                profile_id: pid.clone(),
+                target_id: c.target_id.clone(),
+                decl_kind: kind,
+                ast_body_sha256: ast_sha,
+                block_sha256: c.block_sha256.clone(),
+                antt_lib_sha256: antt_lib_sha.clone(),
+                antt_receipt_sha256: antt_receipt_sha.clone(),
+            });
+        }
+        let mut catalog = Catalog::new(entries).unwrap();
+        for w in witnesses {
+            catalog.add_declaration_witness(w).unwrap();
+        }
+        let cache = tmp.path().join(format!("cache_{label}"));
+        let clean = tmp.path().join(format!("clean_{label}"));
+        let warm = tmp.path().join(format!("warm_{label}"));
+        let cfg = IncrementalPassConfig {
+            repo_root: repo.clone(),
+            cache_dir: cache,
+            bundle_out_dir: clean.clone(),
+            selected_sources: selected.clone(),
+            include_dirs: include_dirs.clone(),
+            profiles: bundle_profiles.clone(),
+            boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+            validate_boundary_paths: true,
+            strategy: "modular".to_string(),
+            proof_scope: ProofScope::Full,
+            toolchain: ToolchainIdentity {
+                image: "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned".to_string(),
+                lock_file: "contracts/toolchain.lock".to_string(),
+                lock_sha256: sha256_bytes(b"decl-gate-lock"),
+                antt_kernel: "both".to_string(),
+                allow_axioms: false,
+                allow_holes: false,
+                toolkit_digest: sha256_bytes(b"decl-gate-toolkit"),
+            },
+            source_revision: Some(rev.clone()),
+            source_dirty: false,
+            progress_premises: DEFAULT_PROGRESS_PREMISES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            incomplete_closure_targets: BTreeSet::new(),
+        };
+        let c_res = run_incremental_pass(&cfg, |c, k| catalog.check(c, k)).unwrap();
+        assert_eq!(c_res.stored_entries, 3);
+        let mut w_cfg = cfg;
+        w_cfg.bundle_out_dir = warm.clone();
+        let w_res = run_incremental_pass(&w_cfg, |c, k| catalog.check(c, k)).unwrap();
+        assert_eq!(w_res.cache_hits, 3);
+        (clean, warm)
+    };
+
+    // 1. Positive: NonCallable + InterfaceContract + #219-backed AssumedBoundary pass coverage gate
+    //    with 0 blockers, whole_project_complete=true, overall_verdict=Conditional, unconditional_proved=false.
+    let (clean_ok, warm_ok) = build_pair(
+        "ok",
+        sha256_bytes(b"-- genuine production declaration hygiene Lib.antt\n"),
+    );
+    let mut req = CoverageGateRequest::for_repo(repo.clone());
+    req.declared_profiles = declared_profiles.clone();
+    req.source_roots = vec!["include".to_string()];
+    req.clean_reference_bundle = Some(clean_ok);
+    req.incremental_bundle = Some(warm_ok);
+    let rep = evaluate_coverage_gate(&req).unwrap();
+    assert_eq!(rep.exit_code, 0, "blockers: {:?}", rep.blockers);
+    assert!(rep.whole_project_complete);
+    assert_eq!(rep.overall_verdict, ProofStatus::Conditional);
+    assert!(!rep.unconditional_proved);
+    assert_eq!(rep.profiles[0].checked_targets, 3);
+    assert_eq!(rep.profiles[0].verdict_counts.get("non-callable"), Some(&1));
+    assert_eq!(
+        rep.profiles[0].verdict_counts.get("interface-contract"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.profiles[0].verdict_counts.get("assumed-boundary"),
+        Some(&1)
+    );
+
+    // 2. Negative: Forging declaration verdicts with a canonical domain fixture digest fails closed!
+    let fixture_proj = emit_antt_project(&canonical_domain_target(VerificationDomain::Scalar)).unwrap();
+    let fixture_sha = sha256_bytes(fixture_proj.files["src/Lib.antt"].as_bytes());
+    let (clean_fix, warm_fix) = build_pair("fixture", fixture_sha);
+    let mut req_fix = req.clone();
+    req_fix.clean_reference_bundle = Some(clean_fix);
+    req_fix.incremental_bundle = Some(warm_fix);
+    let rep_fix = evaluate_coverage_gate(&req_fix).unwrap();
+    assert_eq!(rep_fix.exit_code, 1);
+    assert!(!rep_fix.whole_project_complete);
+    assert!(rep_fix
+        .blockers
+        .iter()
+        .any(|b| b.code == "domain-fixture-as-proof"));
+
+    // 3. Negative: Unsupported ALWAYS blocks whole_project_complete!
+    let mut req_unsup = CoverageGateRequest::for_repo(repo.clone());
+    req_unsup.declared_profiles = declared_profiles;
+    req_unsup.source_roots = vec!["include".to_string()];
+    req_unsup.profile_reports = Some(vec![ProfileReportInput {
+        id: pid.clone(),
+        status: "checked".to_string(),
+        std: Some("c++23".to_string()),
+        mode: Some("dev".to_string()),
+        configuration: Some(bundle_profiles[&pid].clone()),
+        configuration_fingerprint: Some(canonical_json_sha256(&bundle_profiles[&pid]).unwrap()),
+        source_revision: Some(rev),
+        source_dirty: false,
+        unobserved_source_files: Vec::new(),
+        functions: vec![
+            ProfileReportTarget {
+                target_id: tid_del,
+                qualified_name: "demo::nc::nc".to_string(),
+                source_file: "include/demo/api.hh".to_string(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::NonCallable,
+                assumptions: Vec::new(),
+                progress: None,
+            },
+            ProfileReportTarget {
+                target_id: tid_pv,
+                qualified_name: "demo::iface::run".to_string(),
+                source_file: "include/demo/api.hh".to_string(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Unsupported,
+                assumptions: Vec::new(),
+                progress: None,
+            },
+            ProfileReportTarget {
+                target_id: tid_ext,
+                qualified_name: "demo::ffi::ares_init".to_string(),
+                source_file: "include/demo/api.hh".to_string(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::AssumedBoundary,
+                assumptions: vec!["c_ares_ffi_abi_contract".to_string()],
+                progress: None,
+            },
+        ],
+    }]);
+    let rep_unsup = evaluate_coverage_gate(&req_unsup).unwrap();
+    assert_eq!(rep_unsup.exit_code, 1);
+    assert!(!rep_unsup.whole_project_complete);
+    assert_eq!(rep_unsup.overall_verdict, ProofStatus::Unsupported);
+    assert!(rep_unsup
+        .blockers
+        .iter()
+        .any(|b| b.code == "proof-not-passing"));
+}

@@ -54,6 +54,167 @@ pub struct Evidence {
     pub facts: BTreeMap<Kind, Fact>,
 }
 
+/// Single-meaning classification of a non-body declaration (`Kind::Declaration`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeclarationKind {
+    /// Explicitly deleted C++ declaration (`= delete`, `explicitlyDeleted == true`). Zero runtime code.
+    Deleted,
+    /// Pure-virtual / abstract interface declaration (`= 0` / bodyless trait method, `pure == true`).
+    PureVirtual,
+    /// Bodyless `extern` / foreign ABI declaration registered in `#219` `boundaries.toml`.
+    ExternBoundary,
+}
+
+impl DeclarationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::PureVirtual => "pure-virtual",
+            Self::ExternBoundary => "extern-boundary",
+        }
+    }
+}
+
+pub const DECL_WITNESS_KEY: &str = "declaration_witness";
+
+/// Typed, source-linked non-body declaration witness backed by Clang AST
+/// observation and a real dual-kernel AnTT declaration-hygiene receipt
+/// (0 axioms, 0 holes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclarationWitness {
+    pub profile_id: String,
+    pub target_id: String,
+    pub decl_kind: DeclarationKind,
+    pub ast_body_sha256: String,
+    pub block_sha256: String,
+    pub antt_lib_sha256: String,
+    pub antt_receipt_sha256: String,
+}
+
+impl DeclarationWitness {
+    pub fn validate(&self) -> Result<()> {
+        if self.profile_id.trim().is_empty()
+            || self.target_id.trim().is_empty()
+            || [
+                &self.ast_body_sha256,
+                &self.block_sha256,
+                &self.antt_lib_sha256,
+                &self.antt_receipt_sha256,
+            ]
+            .iter()
+            .any(|s| !is_valid_sha256_hex(s))
+        {
+            return Err(invalid("invalid declaration witness digests"));
+        }
+        Ok(())
+    }
+
+    /// Derive the single-meaning `ProofStatus` for this declaration under `ProofScope::Full`.
+    ///
+    /// An `ExternBoundary` discharges to `AssumedBoundary` ONLY when backed by a
+    /// matched `#219` boundary / non-empty assumptions; an unregistered bodyless
+    /// `extern` MUST stay `Unproved`.
+    pub const fn expected_outcome(&self, has_boundary_assumptions: bool) -> ProofStatus {
+        match self.decl_kind {
+            DeclarationKind::Deleted => ProofStatus::NonCallable,
+            DeclarationKind::PureVirtual => ProofStatus::InterfaceContract,
+            DeclarationKind::ExternBoundary => {
+                if has_boundary_assumptions {
+                    ProofStatus::AssumedBoundary
+                } else {
+                    ProofStatus::Unproved
+                }
+            }
+        }
+    }
+
+    pub fn inputs(&self) -> Result<BTreeMap<String, serde_json::Value>> {
+        self.validate()?;
+        Ok(BTreeMap::from([
+            (DECL_WITNESS_KEY.into(), serde_json::to_value(self)?),
+            (
+                "antt_lib_sha256".into(),
+                serde_json::json!(self.antt_lib_sha256),
+            ),
+            (
+                "antt_receipt_sha256".into(),
+                serde_json::json!(self.antt_receipt_sha256),
+            ),
+        ]))
+    }
+
+    pub fn checks(
+        &self,
+        evidence: &Evidence,
+        binding_digest: String,
+        outcome: ProofStatus,
+    ) -> Result<BTreeMap<String, CheckReceipt>> {
+        self.validate()?;
+        if !outcome.is_declaration_discharged() {
+            return Err(invalid(
+                "declaration witness checks require a discharged declaration verdict",
+            ));
+        }
+        let decl_fact = evidence
+            .facts
+            .get(&Kind::Declaration)
+            .ok_or_else(|| invalid("declaration witness requires Kind::Declaration"))?;
+        if evidence.facts.len() != 1 {
+            return Err(invalid(
+                "declaration witness cannot be mixed with executable evidence",
+            ));
+        }
+        let witness_sha = canonical_json_sha256(&(self, &decl_fact.receipt_sha256, outcome))?;
+        let retained = BTreeMap::from([
+            (KEY.into(), binding_digest),
+            ("checked-artifacts/declaration".into(), witness_sha.clone()),
+            ("checked-artifacts/declaration.verdict".into(), witness_sha),
+            ("checked-artifacts/ast_body".into(), self.ast_body_sha256.clone()),
+            ("checked-artifacts/antt_lib".into(), self.antt_lib_sha256.clone()),
+        ]);
+        Ok(BTreeMap::from([
+            (
+                "source_to_model".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.ast_body_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "source_contract".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.block_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "source_contract_kernel".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.antt_receipt_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "declaration_hygiene".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(decl_fact.receipt_sha256.clone()),
+                    selected_verdict: Some(outcome.to_string()),
+                    retained_artifacts: Some(retained),
+                },
+            ),
+        ]))
+    }
+}
+
 const KEY: &str = "target_obligations";
 
 fn covers_source(old: &BTreeMap<Kind, Fact>, new: &BTreeMap<Kind, Fact>) -> bool {
@@ -214,6 +375,64 @@ impl Evidence {
         })
     }
 
+    /// Compose a `Kind::Declaration`-only target with an authentic `DeclarationWitness`
+    /// and dual-kernel AnTT declaration-hygiene receipt under `ProofScope::Full`.
+    pub fn compose_declaration(
+        &self,
+        closure: &TargetDependencyClosure,
+        prepared: &PreparedCacheKey,
+        mut checks: BTreeMap<String, CheckReceipt>,
+        witness: &DeclarationWitness,
+        outcome: ProofStatus,
+    ) -> Result<TargetCheckOutput> {
+        let inputs = prepared.inputs();
+        if !self.matches(closure)
+            || inputs.dependency_fingerprint != closure.dependency_fingerprint
+            || inputs.transitive_headers_sha256 != closure.transitive_headers_sha256
+            || self.target_id != inputs.target_id
+            || self.profile_id != inputs.profile_id
+            || self.qualified_name != inputs.qualified_name
+            || self.source_sha256 != inputs.source_sha256
+            || self.sidecar_sha256 != inputs.sidecar_sha256
+        {
+            return Err(invalid("target obligation binding mismatch"));
+        }
+        if inputs.proof_scope != ProofScope::Full
+            || !self.facts.contains_key(&Kind::Declaration)
+            || self.facts.len() != 1
+            || witness.profile_id != self.profile_id
+            || witness.target_id != self.target_id
+            || witness.block_sha256 != self.block_sha256
+            || !outcome.is_declaration_discharged()
+            || witness.expected_outcome(!inputs.assumptions.is_empty()) != outcome
+        {
+            return Err(invalid("invalid declaration witness composition"));
+        }
+        let pik = prepared.key();
+        let binding_receipt = self.receipt(pik)?;
+        let binding_digest = binding_receipt
+            .log_sha256
+            .clone()
+            .ok_or_else(|| invalid("missing declaration obligation receipt"))?;
+        if checks.insert(KEY.into(), binding_receipt).is_some() {
+            return Err(invalid("duplicate obligation receipt"));
+        }
+        validate_required_check_receipts(&checks, inputs.proof_scope, outcome)?;
+        let mut expected_checks = witness.checks(self, binding_digest.clone(), outcome)?;
+        expected_checks.insert(KEY.into(), self.receipt(pik)?);
+        if checks != expected_checks {
+            return Err(invalid("declaration checks do not bind this witness"));
+        }
+        let mut generated_inputs = BTreeMap::from([(KEY.into(), serde_json::to_value(self)?)]);
+        generated_inputs.extend(witness.inputs()?);
+        Ok(TargetCheckOutput {
+            outcome,
+            checks,
+            obligations: BTreeMap::from([(KEY.into(), binding_digest)]),
+            generated_inputs,
+        })
+    }
+
     /// Check structural binding during ordinary replay. Reconciliation below
     /// additionally requires exact equality to the live adapter's evidence.
     pub fn from_row(row: &BundledTargetVerdict) -> Result<Option<Self>> {
@@ -227,7 +446,12 @@ impl Evidence {
             return Err(invalid("unbound production projection"));
         }
         let Some(value) = row.generated_inputs.get(KEY) else {
-            if row.checks.contains_key(KEY) || bound {
+            if row.checks.contains_key(KEY)
+                || bound
+                || row.generated_inputs.contains_key(DECL_WITNESS_KEY)
+                || row.checks.contains_key("declaration_hygiene")
+                || row.outcome.is_declaration_discharged()
+            {
                 return Err(invalid("missing target obligations"));
             }
             return Ok(None);
@@ -246,11 +470,48 @@ impl Evidence {
                     && e.facts.contains_key(&Kind::Preservation)))
             || (row.outcome == ProofStatus::Proved
                 && e.facts.values().any(|f| !f.premises.is_empty()))
+            || (row.outcome.is_declaration_discharged()
+                && !(e.facts.len() == 1 && e.facts.contains_key(&Kind::Declaration)))
         {
             return Err(invalid("invalid or promoted target obligation result"));
         }
         if matches!(row.outcome, ProofStatus::Conditional | ProofStatus::Proved) {
             e.check_handoff(&row.checks, &row.proof_input_key)?;
+        }
+        let decl_witness_val = row.generated_inputs.get(DECL_WITNESS_KEY);
+        if row.outcome.is_declaration_discharged() {
+            let Some(dw_val) = decl_witness_val else {
+                return Err(invalid(
+                    "discharged declaration outcome missing declaration_witness",
+                ));
+            };
+            let witness: DeclarationWitness = serde_json::from_value(dw_val.clone())?;
+            witness.validate()?;
+            let has_boundary =
+                !row.assumptions.is_empty() && !row.matched_boundaries.is_empty();
+            if witness.profile_id != e.profile_id
+                || witness.target_id != e.target_id
+                || witness.block_sha256 != e.block_sha256
+                || witness.expected_outcome(has_boundary) != row.outcome
+            {
+                return Err(invalid("declaration witness identity or verdict mismatch"));
+            }
+            let binding = e.receipt(&row.proof_input_key)?;
+            let binding_digest = binding
+                .log_sha256
+                .clone()
+                .ok_or_else(|| invalid("missing declaration obligation receipt"))?;
+            let mut expected_checks = witness.checks(&e, binding_digest, row.outcome)?;
+            expected_checks.insert(KEY.into(), binding);
+            let mut expected_inputs = BTreeMap::from([(KEY.into(), serde_json::to_value(&e)?)]);
+            expected_inputs.extend(witness.inputs()?);
+            if row.checks != expected_checks || row.generated_inputs != expected_inputs {
+                return Err(invalid("invalid declaration witness receipt binding"));
+            }
+        } else if decl_witness_val.is_some() || row.checks.contains_key("declaration_hygiene") {
+            return Err(invalid(
+                "declaration witness or hygiene receipt present on non-declaration verdict",
+            ));
         }
         if let Some(p) = projection {
             let binding = e.receipt(&row.proof_input_key)?;
@@ -328,6 +589,7 @@ pub struct Catalog {
     profiles: BTreeMap<String, BTreeMap<String, Evidence>>,
     reuse: Mutex<Reuse>,
     projections: BTreeMap<(String, String), contracts_verify::projection::Checked>,
+    declaration_witnesses: BTreeMap<(String, String), DeclarationWitness>,
 }
 
 impl Catalog {
@@ -355,9 +617,40 @@ impl Catalog {
             profiles,
             reuse: Mutex::default(),
             projections: BTreeMap::new(),
+            declaration_witnesses: BTreeMap::new(),
         })
     }
 
+    /// Attach a verified non-body declaration witness (`= delete`, `= 0`, or
+    /// bodyless `extern`) backed by a dual-kernel AnTT declaration-hygiene receipt
+    /// to an existing `Kind::Declaration`-only catalog target.
+    pub fn add_declaration_witness(&mut self, witness: DeclarationWitness) -> Result<()> {
+        witness.validate()?;
+        let key = (witness.profile_id.clone(), witness.target_id.clone());
+        let Some(entry) = self
+            .profiles
+            .get(&witness.profile_id)
+            .and_then(|m| m.get(&witness.target_id))
+        else {
+            return Err(invalid("declaration witness target missing from catalog"));
+        };
+        if !entry.facts.contains_key(&Kind::Declaration)
+            || entry.facts.len() != 1
+            || entry.block_sha256 != witness.block_sha256
+        {
+            return Err(invalid(
+                "declaration witness requires matching Kind::Declaration-only target",
+            ));
+        }
+        if let Some(prev) = self.declaration_witnesses.get(&key) {
+            if prev == &witness {
+                return Ok(());
+            }
+            return Err(invalid("conflicting declaration witness for target"));
+        }
+        self.declaration_witnesses.insert(key, witness);
+        Ok(())
+    }
     pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<bool> {
         let e = crate::projection::evidence(proof.report())?;
         e.validate()?;
@@ -435,6 +728,17 @@ impl Catalog {
                 .extend(crate::projection::inputs(proof.report())?);
             return Ok(out);
         }
+        if let Some(witness) = self.declaration_witnesses.get(&target) {
+            if inputs.proof_scope == ProofScope::Full {
+                let outcome = witness.expected_outcome(!inputs.assumptions.is_empty());
+                if outcome.is_declaration_discharged() {
+                    drop(cache);
+                    // Only CacheStore counts full reuse for discharged declaration targets.
+                    let checks = witness.checks(e, e.binding_digest(prepared)?, outcome)?;
+                    return e.compose_declaration(closure, prepared, checks, witness, outcome);
+                }
+            }
+        }
         let out = e.compose(closure, prepared, BTreeMap::new())?;
         cache
             .by_target
@@ -463,6 +767,18 @@ impl Catalog {
                         return Err(invalid("projection differs from live proof"));
                     }
                     stats.reused_targets += usize::from(row.cache_hit);
+                } else if let Some(witness) = self
+                    .declaration_witnesses
+                    .get(&(row.profile_id.clone(), row.target_id.clone()))
+                {
+                    if row.outcome.is_declaration_discharged() {
+                        if row.generated_inputs.get(DECL_WITNESS_KEY)
+                            != Some(&serde_json::to_value(witness)?)
+                        {
+                            return Err(invalid("declaration witness differs from live check"));
+                        }
+                        stats.reused_targets += usize::from(row.cache_hit);
+                    }
                 }
                 for kind in e.facts.keys() {
                     *stats.by_kind.entry(*kind).or_default() += 1;

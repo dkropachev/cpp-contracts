@@ -18,6 +18,9 @@ policy_statement = "Catalogs impossible unconditional guarantees, externally tru
 all = [
     "proved",
     "conditional",
+    "non-callable",
+    "interface-contract",
+    "assumed-boundary",
     "violated",
     "unproved",
     "unsupported",
@@ -26,6 +29,9 @@ all = [
 ]
 allowed_for_boundaries = [
     "conditional",
+    "non-callable",
+    "interface-contract",
+    "assumed-boundary",
     "unsupported",
     "unexamined",
 ]

@@ -735,10 +735,7 @@ fn check_bundle_proof_inputs<'a>(
     let fixtures = domain_fixture_digests()?;
     let mut failures = BTreeMap::<(&str, &str), (usize, &str)>::new();
     for target in &bundle.targets {
-        if !matches!(
-            target.outcome,
-            ProofStatus::Conditional | ProofStatus::Proved
-        ) {
+        if !target.outcome.is_discharged() {
             continue;
         }
         let Some(code) = bundle_proof_input_error(&target.generated_inputs, &fixtures) else {
@@ -1639,12 +1636,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     );
                 }
             }
-            if f.annotation_status == AnnotationStatus::Pending
-                && matches!(
-                    f.proof_status,
-                    ProofStatus::Proved | ProofStatus::Conditional
-                )
-            {
+            if f.annotation_status == AnnotationStatus::Pending && f.proof_status.is_discharged() {
                 blockers.push(
                     GateBlocker::policy(
                         "stage-conflation",
@@ -1752,10 +1744,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         }
                     }
                     let rejected = has_replay_bundle
-                        && matches!(
-                            rep.proof_status,
-                            ProofStatus::Conditional | ProofStatus::Proved
-                        )
+                        && rep.proof_status.is_discharged()
                         && !accepted_bundle_inputs.contains(&(pid.as_str(), rep.target_id));
                     let outcome = if rejected {
                         ProofStatus::Unproved
@@ -1765,11 +1754,49 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     *verdict_counts.entry(outcome.to_string()).or_insert(0) += 1;
                     all_verdicts.insert(outcome);
 
+                    let boundary_file = if live_t.require_exact_source_file {
+                        live_t.source_file.as_str()
+                    } else {
+                        rep.source_file
+                    };
+                    let needs_boundary_match =
+                        req.boundary_report.is_none() || outcome == ProofStatus::AssumedBoundary;
+                    let matched = if needs_boundary_match {
+                        matcher.match_target(
+                            std::slice::from_ref(&live_t.qualified_name),
+                            &[boundary_file.to_string()],
+                            None,
+                            &req.repo_root,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+
                     match outcome {
                         // The bundle proof-input validation above reports these failures by profile.
                         ProofStatus::Unproved if rejected => {}
-                        ProofStatus::Proved | ProofStatus::Conditional => {
+                        ProofStatus::Proved
+                        | ProofStatus::Conditional
+                        | ProofStatus::NonCallable
+                        | ProofStatus::InterfaceContract => {
                             checked_count += 1;
+                        }
+                        ProofStatus::AssumedBoundary => {
+                            if matched.is_empty() || rep.assumptions.is_empty() {
+                                blockers.push(
+                                    GateBlocker::policy(
+                                        "unregistered-assumed-boundary",
+                                        format!(
+                                            "target `{}` ({}) in profile `{pid}` claims `assumed-boundary` without a matched #219 boundary and explicit assumptions",
+                                            live_t.qualified_name, tid
+                                        ),
+                                    )
+                                    .with_profile(pid.clone())
+                                    .with_target(tid.clone()),
+                                );
+                            } else {
+                                checked_count += 1;
+                            }
                         }
                         ProofStatus::Unproved
                         | ProofStatus::Violated
@@ -1794,17 +1821,6 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     if req.boundary_report.is_some() {
                         continue;
                     }
-                    let boundary_file = if live_t.require_exact_source_file {
-                        &live_t.source_file
-                    } else {
-                        rep.source_file
-                    };
-                    let matched = matcher.match_target(
-                        std::slice::from_ref(&live_t.qualified_name),
-                        std::slice::from_ref(boundary_file),
-                        None,
-                        &req.repo_root,
-                    );
                     if !matched.is_empty() {
                         let mut req_assumption_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
                         for entry in &matched {
@@ -1959,13 +1975,15 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         }
     }
 
-    // Reject explicit claimed_verdict == Proved when boundaries or assumptions exist.
+    // Reject explicit claimed_verdict == Proved when boundaries, assumptions, or assumed-boundary targets exist.
     if req.claimed_verdict == Some(ProofStatus::Proved)
-        && (!registry.entries.is_empty() || any_assumptions)
+        && (!registry.entries.is_empty()
+            || any_assumptions
+            || all_verdicts.contains(&ProofStatus::AssumedBoundary))
     {
         blockers.push(GateBlocker::policy(
             "unconditional-proved-forbidden",
-            "claimed_verdict=`proved` is forbidden while cataloged #219 boundaries or active assumptions exist",
+            "claimed_verdict=`proved` is forbidden while cataloged #219 boundaries, active assumptions, or assumed-boundary targets exist",
         ));
     }
 
@@ -2036,6 +2054,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let unconditional_proved = overall_verdict == ProofStatus::Proved
         && registry.entries.is_empty()
         && !any_assumptions
+        && !all_verdicts.contains(&ProofStatus::AssumedBoundary)
         && whole_project_complete;
 
     let (status, exit_code) = if whole_project_complete {
@@ -2119,7 +2138,11 @@ fn compute_gate_overall_verdict(
     if has_blockers {
         return ProofStatus::Unproved;
     }
-    if has_boundaries || has_assumptions || verdicts.contains(&ProofStatus::Conditional) {
+    if has_boundaries
+        || has_assumptions
+        || verdicts.contains(&ProofStatus::Conditional)
+        || verdicts.contains(&ProofStatus::AssumedBoundary)
+    {
         return ProofStatus::Conditional;
     }
     ProofStatus::Proved

@@ -309,7 +309,11 @@ impl VerificationReceipt {
                 let level = match v.proof_status {
                     ProofStatus::Violated | ProofStatus::ToolError => "error",
                     ProofStatus::Unproved | ProofStatus::Unsupported => "warning",
-                    ProofStatus::Conditional | ProofStatus::Proved => "note",
+                    ProofStatus::Conditional
+                    | ProofStatus::Proved
+                    | ProofStatus::NonCallable
+                    | ProofStatus::InterfaceContract
+                    | ProofStatus::AssumedBoundary => "note",
                 };
                 json!({
                     "ruleId": format!("contracts.verify.{}", v.domain.as_str()),

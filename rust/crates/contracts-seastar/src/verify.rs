@@ -499,10 +499,14 @@ pub fn run_seastar_full_verification(
         None => contracts_incremental::snapshot::save(&snapshot_path, &before, &scoped)?,
     };
     let scoped_entries = std::mem::take(&mut scoped.entries);
+    let scoped_declaration_witnesses = std::mem::take(&mut scoped.declaration_witnesses);
     let mut scoped_only = scoped_entries.len();
     let mut catalog = contracts_incremental::obligations::Catalog::new(scoped_entries)?;
     for proof in projections {
         scoped_only -= usize::from(catalog.add_projection(proof)?);
+    }
+    for witness in scoped_declaration_witnesses {
+        catalog.add_declaration_witness(witness)?;
     }
     catalog.recheck_projections(opts.max_workers)?;
     let check_target =

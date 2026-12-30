@@ -292,6 +292,11 @@ pub fn validate_required_check_receipts(
     }
 
     if proof_scope == ProofScope::Full && matches!(outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+        if checks.contains_key("declaration_hygiene") {
+            return Err(IncrementalError::Validation(
+                "executable verdict cannot carry declaration_hygiene receipt".to_string(),
+            ));
+        }
         let mir = require_checked("ir_to_rattle_mir", false)?;
         let bag = require_checked("backend_action_graph", false)?;
         let mir_verdict = mir.selected_verdict.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
@@ -340,6 +345,59 @@ pub fn validate_required_check_receipts(
         {
             return Err(IncrementalError::Validation(
                 "retained_artifacts `checked-artifacts/checked` must match `checked-artifacts/checked.verdict`"
+                    .to_string(),
+            ));
+        }
+    } else if outcome.is_declaration_discharged() {
+        if proof_scope == ProofScope::SourceContracts {
+            return Err(IncrementalError::Validation(format!(
+                "source-contracts scope cannot carry declaration verdict `{outcome}`"
+            )));
+        }
+        if checks.contains_key("ir_to_rattle_mir") || checks.contains_key("backend_action_graph") {
+            return Err(IncrementalError::Validation(format!(
+                "non-body declaration outcome `{outcome}` cannot carry executable backend checks"
+            )));
+        }
+        let decl = require_checked("declaration_hygiene", true)?;
+        let decl_verdict = decl
+            .selected_verdict
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                IncrementalError::Validation(
+                    "declaration_hygiene receipt missing `selected_verdict`".to_string(),
+                )
+            })?;
+        let expected_verdict = outcome.to_string();
+        if decl_verdict != expected_verdict {
+            return Err(IncrementalError::Validation(format!(
+                "declaration_hygiene selected_verdict ({decl_verdict:?}) disagrees with target outcome `{outcome}`"
+            )));
+        }
+        let retained = decl.retained_artifacts.as_ref().ok_or_else(|| {
+            IncrementalError::Validation(
+                "declaration_hygiene receipt missing `retained_artifacts`".to_string(),
+            )
+        })?;
+        for req_key in [
+            "checked-artifacts/declaration",
+            "checked-artifacts/declaration.verdict",
+            "checked-artifacts/ast_body",
+            "checked-artifacts/antt_lib",
+        ] {
+            let digest = retained.get(req_key).ok_or_else(|| {
+                IncrementalError::Validation(format!(
+                    "declaration_hygiene retained_artifacts missing `{req_key}`"
+                ))
+            })?;
+            require_hex64(req_key, digest)?;
+        }
+        if retained.get("checked-artifacts/declaration")
+            != retained.get("checked-artifacts/declaration.verdict")
+        {
+            return Err(IncrementalError::Validation(
+                "declaration_hygiene retained_artifacts `checked-artifacts/declaration` must match `checked-artifacts/declaration.verdict`"
                     .to_string(),
             ));
         }
@@ -506,15 +564,21 @@ impl CacheEntry {
 
         match self.proof_scope {
             ProofScope::Full | ProofScope::SourceProofs => {
-                if !matches!(self.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                if !self.outcome.is_discharged() {
                     return Err(IncrementalError::Validation(format!(
-                        "cannot store non-passing outcome `{}` in `{}` evidence cache",
+                        "cannot store non-discharged outcome `{}` in `{}` evidence cache",
                         self.outcome, self.proof_scope
                     )));
                 }
                 if self.outcome == ProofStatus::Proved && !self.assumptions.is_empty() {
                     return Err(IncrementalError::Validation(
                         "cannot claim unconditional `proved` when external assumptions are non-empty"
+                            .to_string(),
+                    ));
+                }
+                if self.outcome == ProofStatus::AssumedBoundary && self.assumptions.is_empty() {
+                    return Err(IncrementalError::Validation(
+                        "cannot store `assumed-boundary` without explicit #219 boundary assumptions"
                             .to_string(),
                     ));
                 }

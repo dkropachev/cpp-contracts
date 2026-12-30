@@ -674,3 +674,110 @@ fn overlapping_files_match_once_and_keep_late_hits() {
         8
     );
 }
+
+#[test]
+fn declaration_verdicts_validate_on_boundaries_and_forbid_unregistered_or_unconditional_proved() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/tls.cc"), "extern \"C\" int ssl_init();\n").unwrap();
+
+    let reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+
+    // 1. Positive: non-callable, interface-contract, and #219-backed assumed-boundary pass audit.
+    let mut ok_report = build_compliant_template(&reg, true);
+    ok_report["unconditional_proved"] = json!(false);
+    ok_report["targets"] = json!([
+        {
+            "target": "demo::tls::session::session",
+            "file": "src/tls.cc",
+            "verdict": "non-callable"
+        },
+        {
+            "target": "demo::tls::iface::handshake",
+            "file": "src/tls.cc",
+            "verdict": "interface-contract"
+        },
+        {
+            "target": "demo::ssl_init",
+            "file": "src/tls.cc",
+            "verdict": "assumed-boundary",
+            "assumptions": [
+                {
+                    "id": "openssl_abi_contract",
+                    "category": "external_ffi_abi",
+                    "description": "OpenSSL obeys documented buffer bounds and error codes."
+                }
+            ],
+            "progress": {
+                "outcome": "unproved",
+                "discharged_by_safety": false,
+                "premises": ["peer network liveness"]
+            }
+        }
+    ]);
+    let eval_ok = evaluate_report(&reg, &ok_report, root, true).unwrap();
+    assert!(eval_ok.passed(), "violations: {:?}", eval_ok.violations);
+
+    // 2. Negative: assumed-boundary without required assumptions fails closed.
+    let mut missing_assump = build_compliant_template(&reg, true);
+    missing_assump["targets"] = json!([
+        {
+            "target": "demo::ssl_init",
+            "file": "src/tls.cc",
+            "verdict": "assumed-boundary",
+            "assumptions": []
+        }
+    ]);
+    let eval_miss = evaluate_report(&reg, &missing_assump, root, true).unwrap();
+    assert!(!eval_miss.passed());
+    assert!(eval_miss
+        .violations
+        .iter()
+        .any(|v| v.code == "missing_required_assumption"));
+
+    // 3. Negative: unregistered target claiming assumed-boundary fails closed.
+    let mut unreg = build_compliant_template(&reg, true);
+    unreg["targets"] = json!([
+        {
+            "target": "demo::unrelated_extern",
+            "verdict": "assumed-boundary"
+        }
+    ]);
+    let eval_unreg = evaluate_report(&reg, &unreg, root, true).unwrap();
+    assert!(!eval_unreg.passed());
+    assert!(eval_unreg
+        .violations
+        .iter()
+        .any(|v| v.code == "unregistered_assumed_boundary"));
+
+    // 4. Negative: unconditional_proved=true fails closed under #219 boundaries / assumed-boundary.
+    let mut bad_uncond = ok_report.clone();
+    bad_uncond["unconditional_proved"] = json!(true);
+    let eval_uncond = evaluate_report(&reg, &bad_uncond, root, true).unwrap();
+    assert!(!eval_uncond.passed());
+    assert!(eval_uncond
+        .violations
+        .iter()
+        .any(|v| v.code == "unconditional_proved_forbidden"));
+
+    // 5. Negative: ordinary_clang_seastar_executable still forbids all declaration verdicts.
+    let (seastar_reg, _) = load_registry(&fixture_seastar_toml_path(), root, false).unwrap();
+    let mut bad_clang = build_compliant_template(&seastar_reg, true);
+    bad_clang["targets"] = json!([
+        {
+            "target": "ordinary_clang_seastar_executable",
+            "verdict": "assumed-boundary"
+        },
+        {
+            "target": "ordinary_clang_seastar_executable",
+            "verdict": "non-callable"
+        }
+    ]);
+    let eval_clang = evaluate_report(&seastar_reg, &bad_clang, root, false).unwrap();
+    assert!(!eval_clang.passed());
+    assert!(eval_clang
+        .violations
+        .iter()
+        .any(|v| v.code == "disallowed_verdict"));
+}

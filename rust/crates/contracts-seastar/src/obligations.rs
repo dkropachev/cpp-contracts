@@ -46,6 +46,7 @@ pub fn checked(profile: &str, gate: &Value, deleted: &Value) -> Result<Vec<Evide
             gate_digest.clone(),
         ),
     ] {
+        let ast_sha = canonical_json_sha256(target)?;
         rows.push(Evidence {
             profile_id: profile.into(),
             target_id: text(&target["target_id"])?,
@@ -58,7 +59,11 @@ pub fn checked(profile: &str, gate: &Value, deleted: &Value) -> Result<Vec<Evide
                 Kind::Declaration,
                 Fact {
                     receipt_sha256: receipt,
-                    claims: BTreeSet::from([claim.into()]),
+                    claims: BTreeSet::from([
+                        claim.into(),
+                        "decl-kind:deleted".into(),
+                        format!("ast-sha256:{ast_sha}"),
+                    ]),
                     premises: BTreeSet::new(),
                 },
             )]),

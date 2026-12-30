@@ -312,11 +312,7 @@ pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), 
     verdict.progress.validate()?;
 
     // 2. Annotation readiness NEVER conflates with proof outcomes.
-    if verdict.annotation_status == AnnotationStatus::Pending
-        && matches!(
-            verdict.proof_status,
-            ProofStatus::Proved | ProofStatus::Conditional
-        )
+    if verdict.annotation_status == AnnotationStatus::Pending && verdict.proof_status.is_discharged()
     {
         return Err(VerifyError::PendingAnnotationPromotion {
             target: verdict.target_id.clone(),
@@ -324,12 +320,19 @@ pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), 
         });
     }
 
-    // 3. #219 boundary promotion forbidden.
+    // 3. #219 boundary promotion forbidden; assumed-boundary requires active #219 boundary.
     if verdict.proof_status == ProofStatus::Proved && !verdict.active_boundaries.is_empty() {
         return Err(VerifyError::BoundaryPromotionForbidden {
             target: verdict.target_id.clone(),
             count: verdict.active_boundaries.len(),
         });
+    }
+    if verdict.proof_status == ProofStatus::AssumedBoundary && verdict.active_boundaries.is_empty()
+    {
+        return Err(VerifyError::IntegrityViolation(format!(
+            "target `{}` cannot claim `assumed-boundary` without an active #219 boundary",
+            verdict.target_id
+        )));
     }
 
     // 4. Async progress separation & cross-field consistency.
@@ -357,11 +360,8 @@ pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), 
         }
     }
 
-    // 5. Require a passing AnTT receipt for any Proved/Conditional verdict.
-    if matches!(
-        verdict.proof_status,
-        ProofStatus::Proved | ProofStatus::Conditional
-    ) {
+    // 5. Require a passing AnTT receipt for any discharged verdict.
+    if verdict.proof_status.is_discharged() {
         let receipt = verdict.antt_receipt.as_ref().ok_or_else(|| {
             VerifyError::IntegrityViolation(format!(
                 "target `{}` with proof_status `{}` requires a verified AnTTReceipt",
@@ -389,11 +389,18 @@ pub fn aggregate_proof_status(verdicts: &[TargetVerdict]) -> ProofStatus {
         ProofStatus::Violated,
         ProofStatus::Unsupported,
         ProofStatus::Unproved,
-        ProofStatus::Conditional,
     ] {
         if verdicts.iter().any(|v| v.proof_status == worst) {
             return worst;
         }
+    }
+    if verdicts.iter().any(|v| {
+        matches!(
+            v.proof_status,
+            ProofStatus::Conditional | ProofStatus::AssumedBoundary
+        )
+    }) {
+        return ProofStatus::Conditional;
     }
     ProofStatus::Proved
 }

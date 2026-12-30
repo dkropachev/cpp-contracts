@@ -2,7 +2,10 @@
 //! independently trusted run pins the complete batch, including its claims.
 use crate::{coverage::SEASTAR_DECLARED_PROFILES, SeastarError};
 use contracts_antt::AnTTRunner;
-use contracts_incremental::{obligations::Evidence, IncrementalError};
+use contracts_incremental::{
+    obligations::{DeclarationWitness, Evidence},
+    IncrementalError,
+};
 use contracts_schema::{sha256_file, strict_contained_path};
 use contracts_sidecar::SidecarFile;
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,7 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scoped {
     pub entries: Vec<Evidence>,
+    pub declaration_witnesses: Vec<DeclarationWitness>,
     pub callback_reports: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
@@ -161,15 +165,26 @@ impl Scoped {
             );
         }
         let mut exit_reports = BTreeMap::new();
+        let mut declaration_witnesses = Vec::new();
         for &profile in SEASTAR_DECLARED_PROFILES {
             exit_reports.insert(
                 profile.to_owned(),
-                crate::exits::verify(root, sidecars, registry, runner, profile, &mut entries, builds)?,
+                crate::exits::verify(
+                    root,
+                    sidecars,
+                    registry,
+                    runner,
+                    profile,
+                    &mut entries,
+                    &mut declaration_witnesses,
+                    builds,
+                )?,
             );
         }
         Ok(Self {
             callback_reports,
             entries,
+            declaration_witnesses,
             gate_method_reports,
             deleted_overload_checks,
             deleted_declaration_reports,
