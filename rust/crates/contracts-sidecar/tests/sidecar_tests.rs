@@ -1871,3 +1871,132 @@ int contract_aa();"#
     assert!(diags[1].message.contains("shared` declared with arity 1"));
     assert!(diags[2].message.contains("local` declared with arity 2"));
 }
+
+#[test]
+fn parser_and_lint_validate_c3_progress_clauses_fail_closed() {
+    use contracts_sidecar::{ClauseKind, ContractClause, ProgressClauseSpec};
+
+    let bind = sample_bind_json(
+        "clang:9999999999999999999999999999999999999999999999999999999999999999",
+        "src/core/smp.cc",
+        101,
+        "void () noexcept",
+        false,
+        4,
+        &["c++23-dev"],
+    );
+
+    let make_doc = |progress_line: &str| {
+        wrap_sidecar(
+            "",
+            &format!(
+                "//@ target demo::smp::join_all() noexcept\n\
+                 //@ bind {bind}\n\
+                 //@ status ready\n\
+                 //@ antt threads_joinable() -> bool\n\
+                 //@ antt threads_joined() -> bool\n\
+                 //@ requires threads_joinable()\n\
+                 //@ ensures threads_joined()\n\
+                 //@ modifies global_threads\n\
+                 {progress_line}\n\
+                 //@ throws false\n\
+                 void contract_99999999999999999999() noexcept;"
+            ),
+        )
+    };
+
+    // 1. Valid single-premise C-3 progress clause
+    let ok_single = parse_sidecar_str(
+        "src/core/smp.cc.contracts.hpp",
+        &make_doc("//@ progress assumes(peer_eventually_signals_or_drops) eventually(thread_joined)"),
+        Some("src/core/smp.cc"),
+    )
+    .unwrap();
+    let tgt = &ok_single.target_blocks[0];
+    assert_eq!(tgt.progress_clauses().len(), 1);
+    assert_eq!(tgt.progress_clauses()[0].kind, ClauseKind::Progress);
+    assert_eq!(
+        tgt.parsed_progress_clauses().unwrap(),
+        vec![ProgressClauseSpec {
+            assumes: vec!["peer_eventually_signals_or_drops".into()],
+            eventually: "thread_joined".into(),
+        }]
+    );
+    let lint_ok = lint_sidecars(
+        std::slice::from_ref(&ok_single),
+        Vec::new(),
+        None,
+        &LintOptions::default(),
+    );
+    assert!(lint_ok.passed(), "{:?}", lint_ok.diagnostics);
+
+    // 2. Valid multi-premise C-3 progress clause (with optional comma between assumes and eventually)
+    let ok_multi = parse_sidecar_str(
+        "src/core/smp.cc.contracts.hpp",
+        &make_doc("//@ progress assumes(runnable_eventually_polled, peer_eventually_signals_or_drops), eventually(barrier_released)"),
+        Some("src/core/smp.cc"),
+    )
+    .unwrap();
+    assert_eq!(
+        ok_multi.target_blocks[0].parsed_progress_clauses().unwrap(),
+        vec![ProgressClauseSpec {
+            assumes: vec![
+                "runnable_eventually_polled".into(),
+                "peer_eventually_signals_or_drops".into(),
+            ],
+            eventually: "barrier_released".into(),
+        }]
+    );
+
+    // 3. Reject unknown premises, empty assumes, empty eventually, tautologies, duplicates, and malformed syntax
+    for bad in [
+        "//@ progress",
+        "//@ progress assumes() eventually(thread_joined)",
+        "//@ progress assumes(peer_eventually_signals_or_drops) eventually()",
+        "//@ progress assumes(fair_poll) eventually(thread_joined)",
+        "//@ progress assumes(true) eventually(thread_joined)",
+        "//@ progress assumes(peer_eventually_signals_or_drops) eventually(true)",
+        "//@ progress assumes(peer_eventually_signals_or_drops) eventually(false)",
+        "//@ progress assumes(peer_eventually_signals_or_drops, peer_eventually_signals_or_drops) eventually(thread_joined)",
+        "//@ progress assumes(peer_eventually_signals_or_drops, ) eventually(thread_joined)",
+        "//@ progress assumes(peer_eventually_signals_or_drops)",
+        "//@ progress eventually(thread_joined)",
+        "//@ progress assumes(peer_eventually_signals_or_drops) eventually(two words)",
+        "//@ progress assumes(peer_eventually_signals_or_drops) eventually(thread_joined) trailing",
+    ] {
+        let res = parse_sidecar_str(
+            "src/core/smp.cc.contracts.hpp",
+            &make_doc(bad),
+            Some("src/core/smp.cc"),
+        );
+        assert!(res.is_err(), "expected parser rejection for `{bad}`");
+    }
+
+    // 4. Reject //@ progress on //@ type blocks
+    let bad_type = wrap_sidecar(
+        "",
+        "//@ type {\"cpp\": \"demo::smp\", \"id\": \"abcd1234abcd1234abcd1234\", \"location\": {\"column\": 1, \"file\": \"src/core/smp.cc\", \"line\": 10, \"offset\": 10}}\n\
+         //@ progress assumes(peer_eventually_signals_or_drops) eventually(thread_joined)\n\
+         struct record_abcd1234abcd1234abcd;",
+    );
+    assert!(parse_sidecar_str(
+        "src/core/smp.cc.contracts.hpp",
+        &bad_type,
+        Some("src/core/smp.cc"),
+    )
+    .is_err());
+
+    // 5. Lint also rejects programmatically constructed invalid ClauseKind::Progress fail-closed
+    let mut mutated = ok_single.clone();
+    mutated.target_blocks[0].clauses.push(ContractClause {
+        kind: ClauseKind::Progress,
+        text: "assumes(unknown_fairness) eventually(done)".into(),
+        line: 99,
+    });
+    let rep = lint_sidecars(&[mutated], Vec::new(), None, &LintOptions::default());
+    assert!(!rep.passed());
+    assert!(rep
+        .diagnostics
+        .iter()
+        .any(|d| d.rule_id == "hygiene/invalid-progress-clause" && d.severity == LintSeverity::Error));
+}

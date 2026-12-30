@@ -2,26 +2,41 @@
 //! the constructive `asynchronous/Temporal.antt` library and `#504` C-3 premises.
 //!
 //! Strictly enforces `progress.discharged_by_safety == false` everywhere:
-//! - **Tier 0 (`AcyclicSyncTermination`)**: Synchronous, loop-free, non-coroutine
-//!   functions whose local call graph is SCC-acyclic, backed by `Temporal.antt::descend`
+//! - **Tier 0 (`AcyclicSyncTermination`, `BoundedLoopTermination`)**: Synchronous,
+//!   loop-free (or structurally bounded / `//@ decreases`) non-coroutine functions
+//!   whose local call graph is SCC-acyclic, backed by `Temporal.antt::descend`
 //!   with explicit finite-call-depth / callee-termination premises.
-//! - **Tier 1 (`CoroutineFairResumption`)**: Suspending C++20 coroutines backed by
-//!   BOTH `Temporal.antt::compose` (positive fair resumption) AND
+//! - **Tier 1 (`CoroutineFairResumption`, `FutureContinuationFairResumption`)**:
+//!   Suspending C++20 coroutines / `future<T>` continuations backed by BOTH
+//!   `Temporal.antt::compose` (positive fair resumption) AND
 //!   `Temporal.antt::propagate` (constructive omission counterexample proving
 //!   progress is refutable if reactor fairness premises are omitted) under
 //!   `TIER1_ASYNC_DEFAULT_PREMISES` (`runnable_eventually_polled`,
 //!   `wake_eventually_delivered`).
-//! - Functions with loops or unverified recursion receive `None` (progress stays
-//!   honestly unproved until explicit `decreases(rank)` / Tier 2 premises are supplied).
+//! - **Tier 2 (`ConcurrentSyncProtocol`)**: Explicit per-function concurrent/blocking
+//!   synchronization protocols carrying `//@ progress assumes(...) eventually(...)`
+//!   over the 6 canonical C-3 premises (`premise_temporal_formula`), discharged via
+//!   `Temporal.antt::compose` / `cases` + mandatory omission counterexample
+//!   `Temporal.antt::propagate` under `#219` `environment/scheduler-and-resource-starvation`.
+//! - Functions with unbounded loops, unverified recursion, or blocking thread sync
+//!   (`join`, `arrive_and_wait`) without explicit `//@ decreases` / `//@ progress`
+//!   clauses receive `Ok(None)` (progress stays honestly unproved).
 
-use contracts_antt::AnTTProjectInput;
+use contracts_antt::{AnTTError, AnTTProjectInput, DualKernelVerdict};
 use contracts_frontend_cpp::exits::CppExitSummary;
-use contracts_schema::{canonical_json_sha256, TIER1_ASYNC_DEFAULT_PREMISES};
+use contracts_schema::{
+    canonical_json_sha256, ProgressRecord, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES,
+};
+use contracts_sidecar::parse_progress_clause_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+use crate::classify::build_progress_record;
+use crate::cpp_stdlib::is_concurrent_sync_std_callee;
+use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
+pub use crate::temporal::premise_temporal_formula;
 
 /// Honest progress tier discharged via `asynchronous/Temporal.antt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +54,11 @@ pub enum CppProgressTier {
     /// Tier 1: `future<T>` continuation-passing async function under cooperative
     /// reactor fairness (`Temporal.antt::compose` + omission refutation `Temporal.antt::propagate`).
     FutureContinuationFairResumption,
+    /// Tier 2: explicit per-function concurrent/blocking synchronization protocol
+    /// (`//@ progress assumes(...) eventually(...)`) discharged via
+    /// `Temporal.antt::compose` / `cases` + mandatory omission counterexample
+    /// `Temporal.antt::propagate` (`discharged_by_safety == false`).
+    ConcurrentSyncProtocol,
 }
 
 impl CppProgressTier {
@@ -48,6 +68,7 @@ impl CppProgressTier {
             Self::BoundedLoopTermination => "tier0-bounded-loop-termination",
             Self::CoroutineFairResumption => "tier1-coroutine-fair-resumption",
             Self::FutureContinuationFairResumption => "tier1-future-continuation-fair-resumption",
+            Self::ConcurrentSyncProtocol => "tier2-concurrent-sync-protocol",
         }
     }
 }
@@ -59,7 +80,9 @@ pub struct CppProgressObligation {
     pub target_id: String,
     pub qualified_name: String,
     pub tier: CppProgressTier,
+    pub discharged_by_safety: bool,
     pub closure_verified: bool,
+    pub canonical_premises: BTreeSet<String>,
     pub premises: BTreeSet<String>,
 }
 
@@ -72,28 +95,82 @@ pub fn classify_cpp_progress(
     is_cyclic: bool,
     is_closure_closed: bool,
 ) -> Option<CppProgressObligation> {
-    classify_cpp_progress_with_decreases(
+    classify_cpp_progress_with_clauses(
         target_id,
         qualified_name,
         summary,
         is_cyclic,
         is_closure_closed,
+        false,
+        &[],
         &[],
     )
+    .expect("empty progress clauses cannot fail parsing")
 }
 
-/// Classify progress with optional explicit `//@ decreases <rank>` sidecar clauses.
-pub fn classify_cpp_progress_with_decreases(
+/// Classify progress with optional explicit `//@ decreases <rank>` and
+/// `//@ progress assumes(...) eventually(...)` sidecar clauses.
+///
+/// Fails closed with `Err(VerifyError::ProgressSeparation)` if any `//@ progress`
+/// clause is malformed or cites an unknown/non-canonical C-3 premise.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_cpp_progress_with_clauses(
     target_id: &str,
     qualified_name: &str,
     summary: &CppExitSummary,
     is_cyclic: bool,
-    is_closure_closed: bool,
+    is_acyclic_closure_closed: bool,
+    is_concurrent_protocol_closure_closed: bool,
     decreases_clauses: &[&str],
-) -> Option<CppProgressObligation> {
+    progress_clauses: &[&str],
+) -> Result<Option<CppProgressObligation>, VerifyError> {
     if summary.is_deleted || summary.is_pure_virtual || (!summary.has_body && !summary.is_defaulted)
     {
-        return None;
+        return Ok(None);
+    }
+
+    // Tier 2: Explicit per-function C-3 `//@ progress assumes(...) eventually(...)` clause.
+    // Checked first (mirroring Rust `evaluate_rust_function_progress`) so blocking sync
+    // functions (`std::thread::join`, `std::barrier::arrive_and_wait`) or explicitly annotated
+    // functions discharge cleanly as `ConcurrentSyncProtocol` via `Temporal.antt::compose` +
+    // mandatory omission refutation `Temporal.antt::propagate` (`discharged_by_safety == false`).
+    if !progress_clauses.is_empty() {
+        let mut canonical_premises = BTreeSet::new();
+        let mut premises = BTreeSet::new();
+        premises.insert(
+            "progress.discharged_by_safety == false; tier2-concurrent-sync-protocol".to_string(),
+        );
+        premises.insert("environment/scheduler-and-resource-starvation (#219)".to_string());
+        for raw in progress_clauses {
+            let spec = parse_progress_clause_text(raw).map_err(|msg| {
+                VerifyError::ProgressSeparation(format!(
+                    "invalid //@ progress clause on `{qualified_name}` ({target_id}): {msg}"
+                ))
+            })?;
+            for p in spec.assumes {
+                let Some(formula) = premise_temporal_formula(&p) else {
+                    return Err(VerifyError::ProgressSeparation(format!(
+                        "unknown C-3 progress premise `{p}` on `{qualified_name}` ({target_id})"
+                    )));
+                };
+                canonical_premises.insert(p.clone());
+                premises.insert(format!("fairness-premise:{p}"));
+                premises.insert(format!("temporal-formula:{p}:{formula}"));
+            }
+            premises.insert(format!("progress-eventually:{}", spec.eventually));
+        }
+        if is_concurrent_protocol_closure_closed {
+            premises.insert("closure-verified:concurrent-sync-protocol".to_string());
+        }
+        return Ok(Some(CppProgressObligation {
+            target_id: target_id.to_string(),
+            qualified_name: qualified_name.to_string(),
+            tier: CppProgressTier::ConcurrentSyncProtocol,
+            discharged_by_safety: false,
+            closure_verified: is_concurrent_protocol_closure_closed,
+            canonical_premises,
+            premises,
+        }));
     }
 
     let has_valid_decreases = decreases_clauses
@@ -102,30 +179,51 @@ pub fn classify_cpp_progress_with_decreases(
 
     if summary.has_coroutine {
         // Tier 1: suspending C++20 coroutine under Seastar cooperative reactor fairness.
+        let canonical_premises: BTreeSet<String> = TIER1_ASYNC_DEFAULT_PREMISES
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
         let mut premises: BTreeSet<String> = TIER1_ASYNC_DEFAULT_PREMISES
             .iter()
             .map(|p| format!("fairness-premise:{p}"))
             .collect();
         premises.insert("progress.discharged_by_safety == false; tier1-coroutine-fairness".to_string());
         premises.insert("compiler/llvm-coroutine-lowering-and-halo (#219)".to_string());
-        return Some(CppProgressObligation {
+        return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
             tier: CppProgressTier::CoroutineFairResumption,
+            discharged_by_safety: false,
             closure_verified: false,
+            canonical_premises,
             premises,
-        });
+        }));
     }
 
     // Inline assembly cannot claim AST-level termination without explicit premises.
     if summary.has_inline_asm {
-        return None;
+        return Ok(None);
+    }
+
+    // Blocking concurrent thread synchronization (`std::thread::join`,
+    // `std::barrier::arrive_and_wait`) without an explicit Tier 2 `//@ progress`
+    // clause MUST NOT receive Tier 0 termination; progress stays honestly unproved.
+    if summary
+        .std_callees
+        .iter()
+        .any(|c| is_concurrent_sync_std_callee(c))
+    {
+        return Ok(None);
     }
 
     // `future<T>` continuation-passing async functions (strictly gated on AST return type):
     // if acyclic, they terminate synchronously returning a future; if looping/combinator-based
     // without `goto`, discharge Tier 1 cooperative continuation fairness.
     if summary.returns_future && (summary.has_loops || is_cyclic) && !summary.has_goto {
+        let canonical_premises: BTreeSet<String> = TIER1_ASYNC_DEFAULT_PREMISES
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect();
         let mut premises: BTreeSet<String> = TIER1_ASYNC_DEFAULT_PREMISES
             .iter()
             .map(|p| format!("fairness-premise:{p}"))
@@ -134,24 +232,26 @@ pub fn classify_cpp_progress_with_decreases(
             "progress.discharged_by_safety == false; tier1-future-continuation-fairness"
                 .to_string(),
         );
-        return Some(CppProgressObligation {
+        return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
             tier: CppProgressTier::FutureContinuationFairResumption,
-            closure_verified: is_closure_closed,
+            discharged_by_safety: false,
+            closure_verified: is_acyclic_closure_closed,
+            canonical_premises,
             premises,
-        });
+        }));
     }
 
     // Goto-containing functions cannot claim Tier 0 termination without explicit `decreases`.
     if summary.has_goto && !has_valid_decreases {
-        return None;
+        return Ok(None);
     }
 
     // Cyclic recursion requires an explicit `//@ decreases <rank>` clause.
     if is_cyclic {
         if !has_valid_decreases {
-            return None;
+            return Ok(None);
         }
         let mut premises = BTreeSet::new();
         premises.insert("progress.discharged_by_safety == false; tier0-decreases-descend".to_string());
@@ -160,13 +260,15 @@ pub fn classify_cpp_progress_with_decreases(
                 premises.insert(format!("decreases-rank:{}", d.trim()));
             }
         }
-        return Some(CppProgressObligation {
+        return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
             tier: CppProgressTier::BoundedLoopTermination,
-            closure_verified: is_closure_closed,
+            discharged_by_safety: false,
+            closure_verified: is_acyclic_closure_closed,
+            canonical_premises: BTreeSet::new(),
             premises,
-        });
+        }));
     }
 
     // Loop-containing synchronous functions: admit ONLY when every loop is
@@ -176,7 +278,7 @@ pub fn classify_cpp_progress_with_decreases(
         let all_loops_bounded =
             summary.bounded_loop_count > 0 && summary.unbounded_loop_count == 0;
         if !all_loops_bounded && !has_valid_decreases {
-            return None;
+            return Ok(None);
         }
         let mut premises = BTreeSet::new();
         premises.insert(
@@ -193,42 +295,51 @@ pub fn classify_cpp_progress_with_decreases(
                 premises.insert(format!("decreases-rank:{}", d.trim()));
             }
         }
-        if is_closure_closed {
+        if is_acyclic_closure_closed {
             premises.insert("closure-verified:bounded-call-depth".to_string());
         } else {
             premises.insert("delegated-callees-terminate".to_string());
         }
-        return Some(CppProgressObligation {
+        return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
             tier: CppProgressTier::BoundedLoopTermination,
-            closure_verified: is_closure_closed,
+            discharged_by_safety: false,
+            closure_verified: is_acyclic_closure_closed,
+            canonical_premises: BTreeSet::new(),
             premises,
-        });
+        }));
     }
 
     let mut premises = BTreeSet::new();
     premises.insert("progress.discharged_by_safety == false; tier0-acyclic-descend".to_string());
-    if is_closure_closed {
+    if is_acyclic_closure_closed {
         premises.insert("closure-verified:bounded-call-depth".to_string());
     } else {
         premises.insert("delegated-callees-terminate".to_string());
     }
 
-    Some(CppProgressObligation {
+    Ok(Some(CppProgressObligation {
         target_id: target_id.to_string(),
         qualified_name: qualified_name.to_string(),
         tier: CppProgressTier::AcyclicSyncTermination,
-        closure_verified: is_closure_closed,
+        discharged_by_safety: false,
+        closure_verified: is_acyclic_closure_closed,
+        canonical_premises: BTreeSet::new(),
         premises,
-    })
+    }))
 }
 
 /// Build a self-contained dual-kernel `AnTTProjectInput` proving:
 /// 1. `tier0_acyclic_descends` (`Temporal.antt::descend`),
 /// 2. `tier1_coroutine_leads` (`Temporal.antt::compose`),
 /// 3. `tier1_omission_refutes` (`Temporal.antt::propagate` — constructive omission
-///    counterexample proving progress fails when required fairness premises are absent).
+///    counterexample proving progress fails when required fairness premises are absent),
+/// 4. `tier2_concurrent_sync_leads` (`Temporal.antt::compose` + `cases` over `Choice` —
+///    positive fair leads-to composition for Tier 2 concurrent-sync protocols),
+/// 5. `tier2_concurrent_sync_omission_refutes` (`Temporal.antt::propagate` — mandatory
+///    constructive omission counterexample proving progress is refutable if the C-3
+///    concurrent-sync premise is omitted).
 ///
 /// Cryptographically binds `evidence` via SHA-256 digest in `src/Lib.antt`.
 pub fn build_cpp_progress_project(
@@ -242,7 +353,7 @@ pub fn build_cpp_progress_project(
          from Prim.Native.Nat use ℕ, zero, suc\n\
          from std.Bool use true, false\n\
          from std.Path use ◌≡◌\n\
-         from {project_name}.Temporal use Leads, descend, compose, propagate\n\n\
+         from {project_name}.Temporal use Leads, Choice, descend, compose, cases, propagate\n\n\
          -- Tier 0: well-founded rank descent for acyclic synchronous C++ bodies\n\
          pub tier0_acyclic_descends : (work : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (work (suc n)) (work n)) → (n : ℕ) → Leads (work n) (work zero)\n\
          tier0_acyclic_descends work step n = descend work step n\n\n\
@@ -251,7 +362,13 @@ pub fn build_cpp_progress_project(
          tier1_coroutine_leads s1 s2 = compose s1 s2\n\n\
          -- Tier 1 omission counterexample: absent terminal state constructively refutes progress\n\
          pub tier1_omission_refutes : {{Start Done : ℕ → Type 0}} → Leads Start Done → ((t : ℕ) → Done t → false ≡ true) → (t : ℕ) → Start t → false ≡ true\n\
-         tier1_omission_refutes step blocked = propagate step blocked\n"
+         tier1_omission_refutes step blocked = propagate step blocked\n\n\
+         -- Tier 2: positive fair leads-to composition for concurrent sync protocols (`peer_eventually_signals_or_drops`)\n\
+         pub tier2_concurrent_sync_leads : {{Waiting Signaled Dropped Done : ℕ → Type 0}} → Leads Waiting (Choice Signaled Dropped) → Leads Signaled Done → Leads Dropped Done → Leads Waiting Done\n\
+         tier2_concurrent_sync_leads peer_step on_signal on_drop = compose peer_step (cases on_signal on_drop)\n\n\
+         -- Tier 2 omission counterexample: omitting the concurrent-sync premise leaves progress constructively refutable\n\
+         pub tier2_concurrent_sync_omission_refutes : {{Waiting Done : ℕ → Type 0}} → Leads Waiting Done → ((t : ℕ) → Done t → false ≡ true) → (t : ℕ) → Waiting t → false ≡ true\n\
+         tier2_concurrent_sync_omission_refutes step blocked = propagate step blocked\n"
     );
 
     let mut project = AnTTProjectInput::new(project_name);
@@ -260,7 +377,58 @@ pub fn build_cpp_progress_project(
     project.show_theorem(format!("{project_name}.tier0_acyclic_descends"));
     project.show_theorem(format!("{project_name}.tier1_coroutine_leads"));
     project.show_theorem(format!("{project_name}.tier1_omission_refutes"));
+    project.show_theorem(format!("{project_name}.tier2_concurrent_sync_leads"));
+    project.show_theorem(format!(
+        "{project_name}.tier2_concurrent_sync_omission_refutes"
+    ));
     Ok(project)
+}
+
+/// Verify a single C++ Tier 2 `ConcurrentSyncProtocol` obligation via
+/// `asynchronous/Temporal.antt` (`compose`/`cases` + mandatory omission
+/// counterexample `propagate`), rejecting unknown C-3 premises fail-closed
+/// and enforcing `progress.discharged_by_safety == false`.
+pub fn verify_cpp_concurrent_sync_progress<E: AnTTExecutor>(
+    engine: &VerificationEngine<E>,
+    premises: &[String],
+    eventually_state: &str,
+) -> Result<ProgressRecord, VerifyError> {
+    if premises.is_empty() || eventually_state.trim().is_empty() {
+        return Err(VerifyError::ProgressSeparation(
+            "Tier 2 ConcurrentSyncProtocol requires non-empty C-3 premises and eventually state"
+                .into(),
+        ));
+    }
+    let mut formulas = Vec::with_capacity(premises.len());
+    for p in premises {
+        let Some(formula) = premise_temporal_formula(p) else {
+            return Err(VerifyError::ProgressSeparation(format!(
+                "unknown C-3 progress premise `{p}`"
+            )));
+        };
+        formulas.push(format!("{p}: {formula}"));
+    }
+
+    let evidence = serde_json::json!({
+        "tier": CppProgressTier::ConcurrentSyncProtocol.as_str(),
+        "discharged_by_safety": false,
+        "premises": premises,
+        "temporal_formulas": formulas,
+        "eventually": eventually_state,
+    });
+    let project = build_cpp_progress_project("cpp_tier2_concurrent_sync", &evidence)?;
+
+    match engine.executor().execute(&project) {
+        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
+            receipt.verify_integrity()?;
+            build_progress_record(ProofStatus::Conditional, premises.to_vec())
+        }
+        Ok(_)
+        | Err(AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. }) => {
+            build_progress_record(ProofStatus::Violated, premises.to_vec())
+        }
+        Err(_) => build_progress_record(ProofStatus::ToolError, premises.to_vec()),
+    }
 }
 
 #[cfg(test)]
@@ -335,16 +503,64 @@ mod tests {
         assert_eq!(ob.tier, CppProgressTier::BoundedLoopTermination);
 
         // Explicit `//@ decreases` discharges unbounded loops and cyclic recursion.
-        let od = classify_cpp_progress_with_decreases(
+        let od = classify_cpp_progress_with_clauses(
             "id_dec",
             "seastar::dec",
             &s_loop,
             false,
             false,
+            false,
             &["n"],
+            &[],
         )
+        .unwrap()
         .unwrap();
         assert_eq!(od.tier, CppProgressTier::BoundedLoopTermination);
+        assert!(!od.discharged_by_safety);
+
+        // Blocking thread sync (`join` / `arrive_and_wait`) WITHOUT `//@ progress` MUST stay unproved!
+        let mut s_join = base_summary();
+        s_join.std_callees.insert("join".into());
+        assert!(classify_cpp_progress("id_join_unann", "seastar::join_worker", &s_join, false, false).is_none());
+
+        // Blocking thread sync WITH valid C-3 `//@ progress` discharges as Tier 2 ConcurrentSyncProtocol!
+        let ot2 = classify_cpp_progress_with_clauses(
+            "id_join_t2",
+            "seastar::join_worker",
+            &s_join,
+            false,
+            false,
+            true,
+            &[],
+            &["assumes(peer_eventually_signals_or_drops) eventually(thread_joined)"],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ot2.tier, CppProgressTier::ConcurrentSyncProtocol);
+        assert!(!ot2.discharged_by_safety);
+        assert!(ot2.closure_verified);
+        assert!(ot2
+            .canonical_premises
+            .contains("peer_eventually_signals_or_drops"));
+        assert!(ot2
+            .premises
+            .contains("fairness-premise:peer_eventually_signals_or_drops"));
+        assert!(ot2.premises.contains(
+            "temporal-formula:peer_eventually_signals_or_drops:Leads Waiting (Choice Signaled Dropped)"
+        ));
+
+        // Unknown C-3 premise fails closed!
+        assert!(classify_cpp_progress_with_clauses(
+            "id_join_bad",
+            "seastar::join_worker",
+            &s_join,
+            false,
+            false,
+            false,
+            &[],
+            &["assumes(made_up_fairness) eventually(thread_joined)"],
+        )
+        .is_err());
 
         // Future-returning looping function receives Tier 1 cooperative continuation fairness.
         let mut s_fut = base_summary();
@@ -360,12 +576,131 @@ mod tests {
         s_coro.suspension_points = 1;
         let o1 = classify_cpp_progress("id_coro", "seastar::coro", &s_coro, false, false).unwrap();
         assert_eq!(o1.tier, CppProgressTier::CoroutineFairResumption);
+        assert!(!o1.discharged_by_safety);
         assert!(o1
             .premises
             .contains("fairness-premise:runnable_eventually_polled"));
         assert!(o1
             .premises
             .contains("fairness-premise:wake_eventually_delivered"));
+    }
+
+    #[test]
+    fn shared_canonical_c3_premises_match_between_cpp_and_rust() {
+        for p in contracts_schema::ALL_PROGRESS_PREMISES {
+            assert_eq!(
+                premise_temporal_formula(p),
+                crate::rust_mir::progress::premise_temporal_formula(p)
+            );
+            assert!(premise_temporal_formula(p).is_some());
+        }
+        assert!(premise_temporal_formula("unknown_premise").is_none());
+    }
+
+    #[test]
+    fn verifies_tier2_concurrent_sync_protocol_with_omission_refutation() {
+        use contracts_antt::{
+            audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTReceipt, AnTTToolIdentity,
+            ModuleCheckLine, OanttReceiptEntry, ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,
+        };
+        use contracts_schema::sha256_bytes;
+        use std::collections::BTreeMap;
+
+        struct ConstructiveAuditExecutor;
+        impl AnTTExecutor for ConstructiveAuditExecutor {
+            fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+                let mut input_digests = BTreeMap::new();
+                for (k, v) in &project.files {
+                    audit_antt_source(v).map_err(|diagnostics| {
+                        AnTTError::ConstructiveAuditFailed {
+                            summary: "audit failed".into(),
+                            diagnostics,
+                        }
+                    })?;
+                    input_digests.insert(k.clone(), sha256_bytes(v.as_bytes()));
+                }
+                let mut oantt_digests = BTreeMap::new();
+                oantt_digests.insert(
+                    format!("{}.oantt", project.project_name),
+                    OanttReceiptEntry {
+                        module: project.project_name.clone(),
+                        format_version: 98,
+                        sha256: sha256_bytes(b"ATB2MOCK"),
+                        body_len: 8,
+                        axioms_count: 0,
+                        holes_count: 0,
+                        refused_count: 0,
+                    },
+                );
+                let mut receipt = AnTTReceipt {
+                    schema_version: ANTT_RECEIPT_SCHEMA_VERSION,
+                    kind: ANTT_RECEIPT_KIND.into(),
+                    project_name: project.project_name.clone(),
+                    allow_axioms_used: false,
+                    allow_holes_used: false,
+                    native_extensions: project.native_extensions.clone(),
+                    input_digests,
+                    library_digests: BTreeMap::new(),
+                    oantt_digests,
+                    tools: AnTTToolIdentity {
+                        antt_version: "antt 0.0.0 (stub)".into(),
+                        antt_sha256: sha256_bytes(b"antt"),
+                        antt_core_sha256: sha256_bytes(b"antt-core"),
+                    },
+                    elaboration: AnTTCheckSummary {
+                        exit_code: 0,
+                        modules_checked: 1,
+                        declarations_admitted: project.shown_theorems.len() as u64,
+                        declarations_rejected: 0,
+                        declarations_with_holes: 0,
+                        modules: vec![ModuleCheckLine {
+                            path: "src/Lib.antt".into(),
+                            admitted: project.shown_theorems.len() as u64,
+                            rejected: 0,
+                            with_holes: 0,
+                        }],
+                    },
+                    dual_kernel: AnTTCoreSummary {
+                        exit_code: 0,
+                        saw_kernel_new: true,
+                        saw_kernel_proved: true,
+                        items_checked: 6,
+                        shown_theorems: project.shown_theorems.clone(),
+                        axioms_none_count: project.shown_theorems.len(),
+                        terminal_passed: true,
+                    },
+                    verdict: DualKernelVerdict::Passed,
+                    receipt_sha256: String::new(),
+                };
+                receipt.receipt_sha256 = receipt.compute_sha256()?;
+                Ok(receipt)
+            }
+        }
+
+        let engine = VerificationEngine::new(ConstructiveAuditExecutor);
+        let rec = verify_cpp_concurrent_sync_progress(
+            &engine,
+            &["peer_eventually_signals_or_drops".to_string()],
+            "thread_joined",
+        )
+        .unwrap();
+        assert_eq!(rec.outcome, ProofStatus::Conditional);
+        assert!(!rec.discharged_by_safety);
+        assert_eq!(
+            rec.premises,
+            vec!["peer_eventually_signals_or_drops".to_string()]
+        );
+
+        // Reject unknown premise fail-closed
+        assert!(verify_cpp_concurrent_sync_progress(
+            &engine,
+            &["bogus_premise".to_string()],
+            "thread_joined",
+        )
+        .is_err());
+
+        // Reject empty premises fail-closed
+        assert!(verify_cpp_concurrent_sync_progress(&engine, &[], "thread_joined").is_err());
     }
 
     #[test]
@@ -376,7 +711,7 @@ mod tests {
         let runner = contracts_antt::AnTTRunner::discover().unwrap();
         let proj = build_cpp_progress_project(
             "cpp_progress_live",
-            &serde_json::json!({"profile": "c++23-dev", "tier0": 10, "tier1": 3}),
+            &serde_json::json!({"profile": "c++23-dev", "tier0": 10, "tier1": 3, "tier2": 2}),
         )
         .unwrap();
         let receipt = runner.verify_project(&proj).unwrap();
@@ -384,6 +719,14 @@ mod tests {
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
         assert!(!receipt.allow_axioms_used);
         assert!(!receipt.allow_holes_used);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 3);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 5);
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier2_concurrent_sync_leads".to_string()));
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier2_concurrent_sync_omission_refutes".to_string()));
     }
 }

@@ -78,7 +78,8 @@ pub use suite::{
 };
 pub use temporal::{
     check_fair_leads_to, check_fair_leads_to_with_omissions, check_invariant,
-    enforce_non_promotion_guard, verify_trace_certificate, FairLeadsToReport, FairnessPremise,
-    FiniteModel, InvariantOutcome, LassoWitness, MultiProfileOrchestrator, MultiProfileReport,
-    OmissionWitnessReport, ProfileVerificationSpec, StateId, TraceCertificate, Transition,
+    enforce_non_promotion_guard, premise_temporal_formula, verify_trace_certificate,
+    FairLeadsToReport, FairnessPremise, FiniteModel, InvariantOutcome, LassoWitness,
+    MultiProfileOrchestrator, MultiProfileReport, OmissionWitnessReport, ProfileVerificationSpec,
+    StateId, TraceCertificate, Transition,
 };

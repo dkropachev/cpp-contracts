@@ -43,10 +43,12 @@ use contracts_verify::{
         CppFunctionalViolation,
     },
     cpp_progress::{
-        build_cpp_progress_project, classify_cpp_progress_with_decreases, CppProgressObligation,
-        CppProgressTier,
+        build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
+        CppProgressObligation, CppProgressTier,
     },
-    cpp_stdlib::{is_audited_terminating_std_callee, normalize_cpp_type_name},
+    cpp_stdlib::{
+        is_audited_terminating_std_callee, is_concurrent_sync_std_callee, normalize_cpp_type_name,
+    },
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,6 +61,60 @@ use std::{
 };
 
 const CHUNK_SIZE: usize = 300;
+const SCHEDULER_STARVATION_BOUNDARY_ID: &str = "environment/scheduler-and-resource-starvation";
+
+/// Determine whether a C++ target calling blocking thread synchronization
+/// (`std::thread::join` / `std::barrier::arrive_and_wait`) satisfies BOTH:
+/// 1. a valid Tier 2 C-3 `//@ progress assumes(peer_eventually_signals_or_drops) eventually(...)`
+///    clause (with every listed premise in the 6 canonical C-3 premises), AND
+/// 2. the `#219` `environment/scheduler-and-resource-starvation` boundary (capping
+///    verdict at `Conditional`, `unconditional_proved == false`).
+///
+/// Returns `(has_concurrent_protocol_sync, has_unmodeled_std)`. If a target calls
+/// `join` or `arrive_and_wait` WITHOUT both requirements, `has_unmodeled_std` is
+/// `true` and `has_concurrent_protocol_sync` is `false` so it stays strictly unclosed.
+fn classify_concurrent_sync_closure_eligibility(
+    target: &TargetBlock,
+    summary: &CppExitSummary,
+    matched_boundaries: &BTreeSet<String>,
+) -> Result<(bool, bool), SeastarError> {
+    let has_concurrent_sync_std = summary
+        .std_callees
+        .iter()
+        .any(|c| is_concurrent_sync_std_callee(c));
+    let has_other_unmodeled_std = summary
+        .std_callees
+        .iter()
+        .any(|c| !is_audited_terminating_std_callee(c) && !is_concurrent_sync_std_callee(c));
+
+    let parsed_progress = target
+        .parsed_progress_clauses()
+        .map_err(|msg| fail(format!("invalid //@ progress on {}: {msg}", target.qualified_name)))?;
+    let mut has_peer_signal_premise = false;
+    for spec in &parsed_progress {
+        for p in &spec.assumes {
+            if premise_temporal_formula(p).is_none() {
+                return Err(fail(format!(
+                    "unknown C-3 progress premise `{p}` on {}",
+                    target.qualified_name
+                )));
+            }
+            if p == "peer_eventually_signals_or_drops" {
+                has_peer_signal_premise = true;
+            }
+        }
+    }
+
+    let has_scheduler_boundary = matched_boundaries.contains(SCHEDULER_STARVATION_BOUNDARY_ID);
+    let concurrent_sync_verified =
+        has_concurrent_sync_std && has_peer_signal_premise && has_scheduler_boundary;
+
+    if concurrent_sync_verified {
+        Ok((true, has_other_unmodeled_std))
+    } else {
+        Ok((false, has_other_unmodeled_std || has_concurrent_sync_std))
+    }
+}
 
 /// Hash the canonical JSON array in theorem order without retaining its records.
 struct ExitTargetDigest {
@@ -1116,11 +1172,12 @@ pub(crate) fn verify(
                     }
                 }
             }
-            let has_unmodeled_std = item
-                .summary
-                .std_callees
-                .iter()
-                .any(|c| !is_audited_terminating_std_callee(c));
+            let (has_concurrent_protocol_sync, has_unmodeled_std) =
+                classify_concurrent_sync_closure_eligibility(
+                    item.target,
+                    &item.summary,
+                    &item.obligation.matched_boundaries,
+                )?;
             // Process-spawning / blocking signal/process C calls (`fork`, `execve`,
             // `waitpid`, `kill`, `raise`) never close acyclically. Immediate finite
             // trap exits (`abort`, `_exit`) terminate in 1 step (`panicAbort` under
@@ -1141,18 +1198,19 @@ pub(crate) fn verify(
             let loops_well_founded = !item.summary.has_loops
                 || (item.summary.bounded_loop_count > 0 && item.summary.unbounded_loop_count == 0)
                 || has_valid_decreases;
-            CallGraphNode {
+            Ok(CallGraphNode {
                 id: item.target.bind.id.clone(),
                 is_acyclic: loops_well_founded
                     && (!item.summary.has_goto || has_valid_decreases)
                     && !item.summary.has_inline_asm,
                 has_external_callees: has_blocking_process_ext || has_unmodeled_std,
                 has_external_destructor: !item.summary.external_destructors.is_empty(),
+                has_concurrent_protocol_sync,
                 local_callees,
                 destructor_callees,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, SeastarError>>()?;
     let closure = compute_acyclic_closure(&cg_nodes, &initially_closed);
 
     // 3c. Independent three-tier C++ progress verification via `asynchronous/Temporal.antt`
@@ -1161,8 +1219,10 @@ pub(crate) fn verify(
         Vec::with_capacity(verified_items.len());
     let mut tier0_count = 0usize;
     let mut tier1_count = 0usize;
+    let mut tier2_count = 0usize;
     let mut unproved_progress_count = 0usize;
     let mut closed_verified_count = 0usize;
+    let mut closed_concurrent_protocol_verified_count = 0usize;
     let mut cyclic_verified_count = 0usize;
 
     let mut target_records = ExitTargetDigest::new();
@@ -1171,9 +1231,15 @@ pub(crate) fn verify(
             .entry(item.obligation.exit_class.as_str().to_string())
             .or_default() += 1;
         let is_cyclic = closure.cyclic_nodes.contains(&item.target.bind.id);
-        let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
-        if is_closed {
+        let is_closed_acyclic = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        let is_closed_concurrent = closure
+            .closed_concurrent_protocol_nodes
+            .contains(&item.target.bind.id);
+        if is_closed_acyclic {
             closed_verified_count += 1;
+        }
+        if is_closed_concurrent {
+            closed_concurrent_protocol_verified_count += 1;
         }
         if is_cyclic {
             cyclic_verified_count += 1;
@@ -1184,14 +1250,23 @@ pub(crate) fn verify(
             .iter()
             .map(|c| c.text.as_str())
             .collect();
-        let prog = classify_cpp_progress_with_decreases(
+        let prog_clauses: Vec<&str> = item
+            .target
+            .progress_clauses()
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        let prog = classify_cpp_progress_with_clauses(
             &item.target.bind.id,
             &item.target.qualified_name,
             &item.summary,
             is_cyclic,
-            is_closed,
+            is_closed_acyclic,
+            is_closed_concurrent,
             &dec_clauses,
-        );
+            &prog_clauses,
+        )
+        .map_err(fail)?;
         match prog.as_ref().map(|p| p.tier) {
             Some(CppProgressTier::AcyclicSyncTermination | CppProgressTier::BoundedLoopTermination) => {
                 tier0_count += 1
@@ -1200,6 +1275,7 @@ pub(crate) fn verify(
                 CppProgressTier::CoroutineFairResumption
                 | CppProgressTier::FutureContinuationFairResumption,
             ) => tier1_count += 1,
+            Some(CppProgressTier::ConcurrentSyncProtocol) => tier2_count += 1,
             None => unproved_progress_count += 1,
         }
         target_records.push(json!({
@@ -1212,7 +1288,8 @@ pub(crate) fn verify(
             "exit_class": item.obligation.exit_class,
             "ast_body_sha256": item.summary.ast_body_sha256,
             "matched_boundaries": item.obligation.matched_boundaries,
-            "closure_verified": is_closed,
+            "closure_verified": is_closed_acyclic,
+            "closure_concurrent_protocol_verified": is_closed_concurrent,
             "progress_tier": prog.as_ref().map(|p| p.tier.as_str()),
             "theorem": theorem,
         }))?;
@@ -1224,8 +1301,9 @@ pub(crate) fn verify(
         "discharged_by_safety": false,
         "tier0_count": tier0_count,
         "tier1_count": tier1_count,
+        "tier2_count": tier2_count,
         "unproved_progress_count": unproved_progress_count,
-        "total_progress_checked": tier0_count + tier1_count,
+        "total_progress_checked": tier0_count + tier1_count + tier2_count,
     });
         let mut sample_unmodeled_std = BTreeSet::new();
         let mut unclosed_loop = 0usize;
@@ -1233,9 +1311,7 @@ pub(crate) fn verify(
         let mut unclosed_dtor = 0usize;
         let mut unclosed_trans = 0usize;
         for (item, node) in verified_items.iter().zip(cg_nodes.iter()) {
-            if closure.closed_acyclic_nodes.contains(&node.id)
-                || closure.cyclic_nodes.contains(&node.id)
-            {
+            if closure.is_closed(&node.id) || closure.cyclic_nodes.contains(&node.id) {
                 continue;
             }
             if !node.is_acyclic {
@@ -1306,6 +1382,8 @@ pub(crate) fn verify(
             .collect();
         let closure_summary = json!({
             "closed_acyclic_count": closed_verified_count,
+            "closed_concurrent_protocol_count": closed_concurrent_protocol_verified_count,
+            "total_closed_count": closed_verified_count + closed_concurrent_protocol_verified_count,
             "cyclic_count": cyclic_verified_count,
             "initially_closed_seed_count": initially_closed.len(),
             "unclosed_loop": unclosed_loop,
@@ -1327,18 +1405,20 @@ pub(crate) fn verify(
     .map_err(fail)?;
     let progress_receipt = runner.verify_project(&progress_project)?;
     progress_receipt.verify_integrity()?;
+    let expected_progress_theorems = progress_project.shown_theorems.len();
     if progress_receipt.verdict != DualKernelVerdict::Passed
         || progress_receipt.tools.antt_sha256 != crate::ANTT_SHA256
         || progress_receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
         || progress_receipt.dual_kernel.shown_theorems != progress_project.shown_theorems
-        || progress_receipt.dual_kernel.axioms_none_count != 3
+        || progress_receipt.dual_kernel.axioms_none_count != expected_progress_theorems
         || progress_receipt.allow_axioms_used
         || progress_receipt.allow_holes_used
     {
         return Err(fail(format!(
-            "C++ progress dual-kernel AnTT verification failed in {profile} (verdict={:?}, axioms_none={}/3): {:?}",
+            "C++ progress dual-kernel AnTT verification failed in {profile} (verdict={:?}, axioms_none={}/{}): {:?}",
             progress_receipt.verdict,
             progress_receipt.dual_kernel.axioms_none_count,
+            expected_progress_theorems,
             progress_receipt.elaboration
         )));
     }
@@ -1796,14 +1876,19 @@ pub(crate) fn verify(
         if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
             return Err(fail("source or sidecar changed during exits verification"));
         }
-        let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        let is_closed_acyclic = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        let is_closed_concurrent = closure
+            .closed_concurrent_protocol_nodes
+            .contains(&item.target.bind.id);
         let mut claims = BTreeSet::from([
             theorem,
             format!("exit-class:{}", item.obligation.exit_class.as_str()),
         ]);
         claims.insert(format!("ast-sha256:{}", item.summary.ast_body_sha256));
-        if is_closed {
+        if is_closed_acyclic {
             claims.insert("interprocedural-closure-verified".to_string());
+        } else if is_closed_concurrent {
+            claims.insert("interprocedural-concurrent-protocol-closure-verified".to_string());
         }
         let mut facts = BTreeMap::from([(
             Kind::Exit,
@@ -1827,6 +1912,19 @@ pub(crate) fn verify(
                 | CppProgressTier::FutureContinuationFairResumption => {
                     p_claims.insert("seastar_cpp_progress.tier1_coroutine_leads".to_string());
                     p_claims.insert("seastar_cpp_progress.tier1_omission_refutes".to_string());
+                }
+                CppProgressTier::ConcurrentSyncProtocol => {
+                    p_claims.insert(
+                        "seastar_cpp_progress.tier2_concurrent_sync_leads".to_string(),
+                    );
+                    p_claims.insert(
+                        "seastar_cpp_progress.tier2_concurrent_sync_omission_refutes".to_string(),
+                    );
+                    if p.closure_verified {
+                        p_claims.insert(
+                            "interprocedural-concurrent-protocol-closure-verified".to_string(),
+                        );
+                    }
                 }
             }
             facts.insert(
@@ -2253,6 +2351,115 @@ mod tests {
                 (len, canonical_json_sha256(&records[..len]).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn concurrent_sync_requires_both_c3_progress_and_scheduler_boundary() {
+        let bind = json!({
+            "id": "clang:1111111111111111111111111111111111111111111111111111111111111111",
+            "canonical_signature": "void ()",
+            "owner": { "file": "src/core/smp.cc", "line": 42 },
+            "profiles": { "c++23-dev": {} }
+        });
+        let make_target = |extra_clauses: &str| {
+            let text = format!(
+                "#pragma once\nnamespace cpp_contract_sidecars {{\n\
+                 //@ target seastar::smp::join_all()\n\
+                 //@ bind {bind}\n\
+                 //@ status ready\n\
+                 {extra_clauses}\
+                 //@ throws false\n\
+                 void join_all() noexcept;\n}}\n"
+            );
+            contracts_sidecar::parse_sidecar_str(
+                "src/core/smp.cc.contracts.hpp",
+                &text,
+                Some("src/core/smp.cc"),
+            )
+            .unwrap()
+            .target_blocks
+            .remove(0)
+        };
+
+        let mut summary = CppExitSummary {
+            kind: "CXXMethodDecl".into(),
+            name: "join_all".into(),
+            signature: "void ()".into(),
+            owner_file: "src/core/smp.cc".into(),
+            line: 42,
+            column: 1,
+            offset: 100,
+            has_body: true,
+            is_defaulted: false,
+            is_deleted: false,
+            is_pure_virtual: false,
+            is_noexcept: true,
+            stmt_count: 2,
+            branch_count: 0,
+            raii_local_count: 0,
+            has_loops: false,
+            bounded_loop_count: 0,
+            unbounded_loop_count: 0,
+            has_goto: false,
+            has_throw_expr: false,
+            has_uncaught_throw: false,
+            has_try_catch: false,
+            has_inline_asm: false,
+            has_raw_cast: false,
+            has_new_delete: false,
+            has_coroutine: false,
+            returns_future: false,
+            is_directly_self_recursive: false,
+            suspension_points: 0,
+            first_party_callees: BTreeSet::new(),
+            qualified_first_party_callees: BTreeSet::new(),
+            callee_signatures: BTreeMap::new(),
+            destructor_types: BTreeSet::new(),
+            external_destructors: BTreeSet::new(),
+            std_callees: BTreeSet::from(["join".to_string(), "arrive_and_wait".to_string()]),
+            external_callees: BTreeSet::new(),
+            functional: Default::default(),
+            ast_body_sha256: "a".repeat(64),
+        };
+
+        let no_boundaries = BTreeSet::new();
+        let with_scheduler = BTreeSet::from([SCHEDULER_STARVATION_BOUNDARY_ID.to_string()]);
+        let t_no_prog = make_target("");
+        let t_with_prog = make_target(
+            "//@ progress assumes(peer_eventually_signals_or_drops) eventually(threads_joined)\n",
+        );
+
+        // 1. Neither progress nor boundary -> stays unclosed (has_unmodeled_std = true).
+        assert_eq!(
+            classify_concurrent_sync_closure_eligibility(&t_no_prog, &summary, &no_boundaries)
+                .unwrap(),
+            (false, true)
+        );
+        // 2. Boundary only, no progress -> stays unclosed!
+        assert_eq!(
+            classify_concurrent_sync_closure_eligibility(&t_no_prog, &summary, &with_scheduler)
+                .unwrap(),
+            (false, true)
+        );
+        // 3. Progress only, no #219 scheduler boundary -> stays unclosed!
+        assert_eq!(
+            classify_concurrent_sync_closure_eligibility(&t_with_prog, &summary, &no_boundaries)
+                .unwrap(),
+            (false, true)
+        );
+        // 4. Both verified C-3 progress AND #219 scheduler boundary -> admitted ONLY to concurrent-protocol tier!
+        assert_eq!(
+            classify_concurrent_sync_closure_eligibility(&t_with_prog, &summary, &with_scheduler)
+                .unwrap(),
+            (true, false)
+        );
+        // 5. If it ALSO calls an unrelated unmodeled blocking op (`wait`), stays unclosed!
+        summary.std_callees.insert("wait".into());
+        assert_eq!(
+            classify_concurrent_sync_closure_eligibility(&t_with_prog, &summary, &with_scheduler)
+                .unwrap(),
+            (true, true)
+        );
     }
 
     #[test]

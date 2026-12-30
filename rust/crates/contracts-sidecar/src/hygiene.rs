@@ -28,7 +28,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::error::SidecarError;
-use crate::parser::{find_param_list_parens, ClauseKind, SidecarFile, TargetBlock, TypeBlock};
+use crate::parser::{
+    find_param_list_parens, parse_progress_clause_text, ClauseKind, SidecarFile, TargetBlock,
+    TypeBlock,
+};
 
 /// Diagnostic severity level (aligned with SARIF v2.1.0 `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1128,6 +1131,24 @@ fn lint_sidecar_with_matcher(
                         ),
                     });
                 }
+            }
+        }
+
+        // 11b. Validate `//@ progress` C-3 clauses fail-closed (canonical premises & non-empty target state).
+        for prog in tgt.progress_clauses() {
+            if let Err(reason) = parse_progress_clause_text(&prog.text) {
+                diags.push(LintDiagnostic {
+                    severity: LintSeverity::Error,
+                    rule_id: "hygiene/invalid-progress-clause".to_string(),
+                    file: file.clone(),
+                    line: prog.line,
+                    target_id: tid.clone(),
+                    target_selector: sel.clone(),
+                    message: format!(
+                        "invalid //@ progress clause on `{}`: {reason}",
+                        tgt.selector
+                    ),
+                });
             }
         }
 

@@ -24,21 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::classify::build_progress_record;
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
-
-/// Canonical temporal step formula for each of the 6 reviewed C-3 premises.
-pub fn premise_temporal_formula(premise: &str) -> Option<&'static str> {
-    match premise {
-        "runnable_eventually_polled" => Some("Leads Runnable Polled"),
-        "wake_eventually_delivered" => Some("Leads Woken Runnable"),
-        "timer_eventually_fires" => Some("Leads Armed Fired"),
-        "peer_eventually_responds_or_closes" => {
-            Some("Leads Waiting (Choice Responded ClosedOrError)")
-        }
-        "peer_eventually_signals_or_drops" => Some("Leads Waiting (Choice Signaled Dropped)"),
-        "external_call_eventually_completes" => Some("Leads Entered Completed"),
-        _ => None,
-    }
-}
+pub use crate::temporal::premise_temporal_formula;
 
 /// Verify a Tier 0 `decreases(rank)` obligation through `asynchronous/Temporal.antt::descend`
 /// under BOTH AnTT kernels (zero axioms, zero holes), enforcing source-linked MIR
