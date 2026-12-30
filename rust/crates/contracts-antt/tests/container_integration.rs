@@ -34,6 +34,7 @@ fn real_dual_kernel_checks_all_25_packaged_antt_libraries() {
     // 1. All standalone modules in one library (`obligations`).
     let standalone_ids = [
         "verification/Boundary",
+        "verification/Bounds",
         "verification/Callback",
         "verification/Cleanup",
         "verification/Codec",
@@ -69,6 +70,7 @@ fn real_dual_kernel_checks_all_25_packaged_antt_libraries() {
     );
     standalone.add_file("src/Lib.antt", mod_lines);
     standalone.show_theorem("obligations.all_standalone_loaded");
+    standalone.show_theorem("obligations.Bounds.subrange_index");
     let r_standalone = runner
         .verify_project(&standalone)
         .expect("all 16 standalone packaged .antt modules must pass dual-kernel check");
@@ -199,8 +201,8 @@ increasing e0 = bottom
         .expect("Interference + Memory must pass");
     assert_eq!(r_interf.verdict, DualKernelVerdict::Passed);
 
-    // Confirm we covered all 29 packaged libraries!
-    assert_eq!(all_packaged_libraries().len(), 29);
+    // Confirm we covered all 30 packaged libraries!
+    assert_eq!(all_packaged_libraries().len(), 30);
 }
 
 #[test]
