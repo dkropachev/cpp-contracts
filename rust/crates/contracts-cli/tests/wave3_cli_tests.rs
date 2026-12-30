@@ -479,6 +479,11 @@ fn contracts_inventory_live_cpp_durable_and_check_libclang_when_available() {
         ExitCode::GateFailed,
         "selected profile with 0 in-scope TUs must fail closed (out={zero_tu_out})"
     );
+    let summary: Value = serde_json::from_str(&zero_tu_out).unwrap();
+    assert_eq!(
+        summary["unexamined_profiles"],
+        json!(["cpp23-dev", "cpp23-release"])
+    );
 }
 
 #[test]

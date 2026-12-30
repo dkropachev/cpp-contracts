@@ -1379,6 +1379,14 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
                 template<class T,class U> concept Pair = Ready<T> && Ready<U>;
                 template<Ready {param} = {default}> struct Box {{
                     int read() {{ return 1; }}
+                    int next() {{ return 2; }}
+                    template<Pair<{param}> U> struct Inner {{
+                        int left() {{ return 3; }}
+                        int right() {{ return 4; }}
+                    }};
+                }};
+                template<class T> struct Unconstrained {{
+                    int read() {{ return 3; }}
                 }};
                 template<typename {param}, Pair<{arg}> W> void connect(W) {{}}
                 template<class T, bool E = Ready<T>> void plain(T) {{}}
@@ -1402,6 +1410,19 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
     let record =
         json!({"kind":"type-constraint","concepts":["c:@N@demo@CT@Ready"],"tokens":["Ready"]});
     assert_eq!(json!(read.template_context[0].constraints), json!([record]));
+    assert_eq!(
+        read.template_context,
+        first["demo::Box::next"].template_context
+    );
+    let nested = &first["demo::Box::Inner::left"].template_context;
+    assert_eq!(*nested, first["demo::Box::Inner::right"].template_context);
+    assert_eq!(nested.len(), 2);
+    assert_eq!(nested[0], read.template_context[0]);
+    assert!(!nested[1].constraints.is_empty());
+    assert_ne!(nested[1].constraints, nested[0].constraints);
+    assert!(first["demo::Unconstrained::read"].template_context[0]
+        .constraints
+        .is_empty());
     let key = json!({"usr":read.usr,"canonical_type":"int ()","constraints":[],
         "template_constraints":[[record]],"anonymous_contexts":[]});
     assert_eq!(
