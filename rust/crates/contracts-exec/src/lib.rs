@@ -15,6 +15,7 @@
 
 pub mod bitfield;
 pub mod concurrency_lowering;
+pub mod cpp_m2;
 pub mod declaration;
 pub mod error;
 pub mod library;

@@ -223,7 +223,7 @@ fn strip_template_suffix(name: &str) -> &str {
     name.split('<').next().unwrap_or(name).trim()
 }
 
-fn classify_ctor_dtor(qualified_name: &str) -> (bool, bool, String) {
+pub(crate) fn classify_ctor_dtor(qualified_name: &str) -> (bool, bool, String) {
     let (owner_prefix, fn_name) = split_owner_and_fn(qualified_name);
     if fn_name.starts_with('~') {
         return (false, true, owner_prefix);

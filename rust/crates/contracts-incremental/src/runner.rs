@@ -707,6 +707,12 @@ where
             {
                 out.outcome = ProofStatus::Conditional;
             }
+            if cfg.proof_scope == ProofScope::Full
+                && out.outcome == ProofStatus::Unproved
+                && !matched_boundaries.is_empty()
+            {
+                out.outcome = ProofStatus::Unsupported;
+            }
             if out.outcome == ProofStatus::AssumedBoundary
                 && (assumptions.is_empty() || matched_boundaries.is_empty())
             {
@@ -1417,6 +1423,12 @@ where
             {
                 out.outcome = ProofStatus::Conditional;
             }
+            if cfg.proof_scope == ProofScope::Full
+                && out.outcome == ProofStatus::Unproved
+                && !item.matched_boundaries.is_empty()
+            {
+                out.outcome = ProofStatus::Unsupported;
+            }
             if out.outcome == ProofStatus::AssumedBoundary
                 && (item.assumptions.is_empty() || item.matched_boundaries.is_empty())
             {
@@ -2106,6 +2118,12 @@ where
             && (!item.assumptions.is_empty() || !item.matched_boundaries.is_empty())
         {
             out.outcome = ProofStatus::Conditional;
+        }
+        if cfg.proof_scope == ProofScope::Full
+            && out.outcome == ProofStatus::Unproved
+            && !item.matched_boundaries.is_empty()
+        {
+            out.outcome = ProofStatus::Unsupported;
         }
         if out.outcome == ProofStatus::AssumedBoundary
             && (item.assumptions.is_empty() || item.matched_boundaries.is_empty())

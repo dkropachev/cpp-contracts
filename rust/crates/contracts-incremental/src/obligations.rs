@@ -215,22 +215,155 @@ impl DeclarationWitness {
     }
 }
 
+/// Typed, source-linked M2 LLVM IR + x86-64 ELF64 executable preservation witness
+/// attached to a verified L3 `Kind::SourceContract` target (`#542`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M2PreservationWitness {
+    pub profile_id: String,
+    pub target_id: String,
+    pub ast_body_sha256: String,
+    pub block_sha256: String,
+    pub llvm_ir_sha256: String,
+    pub object_sha256: String,
+    pub antt_lib_sha256: String,
+    pub antt_receipt_sha256: String,
+    pub theorem_name: String,
+}
+
+impl M2PreservationWitness {
+    pub fn validate(&self) -> Result<()> {
+        if self.profile_id.trim().is_empty()
+            || self.target_id.trim().is_empty()
+            || self.theorem_name.trim().is_empty()
+            || [
+                &self.ast_body_sha256,
+                &self.block_sha256,
+                &self.llvm_ir_sha256,
+                &self.object_sha256,
+                &self.antt_lib_sha256,
+                &self.antt_receipt_sha256,
+            ]
+            .iter()
+            .any(|s| !is_valid_sha256_hex(s))
+        {
+            return Err(invalid("invalid M2 preservation witness digests"));
+        }
+        Ok(())
+    }
+
+    pub fn inputs(&self) -> BTreeMap<String, serde_json::Value> {
+        BTreeMap::from([
+            (
+                "antt_lib_sha256".into(),
+                serde_json::json!(self.antt_lib_sha256),
+            ),
+            (
+                "antt_receipt_sha256".into(),
+                serde_json::json!(self.antt_receipt_sha256),
+            ),
+        ])
+    }
+
+    pub fn checks(
+        &self,
+        evidence: &Evidence,
+        binding_digest: String,
+    ) -> Result<BTreeMap<String, CheckReceipt>> {
+        self.validate()?;
+        let source_fact = evidence
+            .facts
+            .get(&Kind::SourceContract)
+            .ok_or_else(|| invalid("M2 witness requires Kind::SourceContract"))?;
+        let pres_fact = evidence
+            .facts
+            .get(&Kind::Preservation)
+            .ok_or_else(|| invalid("M2 witness requires Kind::Preservation"))?;
+        let witness_sha = canonical_json_sha256(&(
+            self,
+            &source_fact.receipt_sha256,
+            &pres_fact.receipt_sha256,
+        ))?;
+        let theorem_sha = canonical_json_sha256(&(&self.theorem_name, &pres_fact.receipt_sha256))?;
+        let retained = BTreeMap::from([
+            (KEY.into(), binding_digest),
+            ("checked-artifacts/checked".into(), witness_sha.clone()),
+            ("checked-artifacts/checked.verdict".into(), witness_sha),
+            ("checked-artifacts/checked.theorem".into(), theorem_sha),
+            ("checked-artifacts/llvm_ir".into(), self.llvm_ir_sha256.clone()),
+            ("checked-artifacts/elf64_object".into(), self.object_sha256.clone()),
+        ]);
+        Ok(BTreeMap::from([
+            (
+                "source_to_model".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.ast_body_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "source_contract".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.block_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "source_contract_kernel".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(source_fact.receipt_sha256.clone()),
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            ),
+            (
+                "ir_to_rattle_mir".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(self.llvm_ir_sha256.clone()),
+                    selected_verdict: Some("conditional".into()),
+                    retained_artifacts: Some(retained.clone()),
+                },
+            ),
+            (
+                "backend_action_graph".into(),
+                CheckReceipt {
+                    status: "checked".into(),
+                    log_sha256: Some(pres_fact.receipt_sha256.clone()),
+                    selected_verdict: Some("conditional".into()),
+                    retained_artifacts: Some(retained),
+                },
+            ),
+        ]))
+    }
+}
+
 const KEY: &str = "target_obligations";
 
 fn covers_source(old: &BTreeMap<Kind, Fact>, new: &BTreeMap<Kind, Fact>) -> bool {
+    let old_core: BTreeMap<Kind, &Fact> = old
+        .iter()
+        .filter(|(k, _)| !matches!(k, Kind::Exit | Kind::Progress))
+        .map(|(k, v)| (*k, v))
+        .collect();
     if let Some(full) = new.get(&Kind::FiniteDecision) {
-        let Some(source) = old.get(&Kind::FiniteDecision) else {
+        let Some(&source) = old_core.get(&Kind::FiniteDecision) else {
             return false;
         };
-        return old.len() == 2
-            && old.get(&Kind::SourceContract) == Some(source)
+        return old_core.len() == 2
+            && old_core.get(&Kind::SourceContract) == Some(&source)
             && new.get(&Kind::SourceContract) == Some(full)
             && source.claims == full.claims
             && source.premises.is_subset(&full.premises);
     }
     new.contains_key(&Kind::MemberEquation)
-        && old.contains_key(&Kind::MemberEquation)
-        && old
+        && old_core.contains_key(&Kind::MemberEquation)
+        && old_core
             .keys()
             .all(|k| matches!(k, Kind::MemberEquation | Kind::SourceContract))
 }
@@ -525,7 +658,14 @@ impl Evidence {
             checks.insert(KEY.into(), binding);
             let mut inputs = crate::projection::inputs(p)?;
             inputs.insert(KEY.into(), serde_json::to_value(&e)?);
-            if crate::projection::evidence(p)? != e
+            let expected = crate::projection::evidence(p)?;
+            let mut e_without_aux = e.clone();
+            for aux in [Kind::Exit, Kind::Progress] {
+                if !expected.facts.contains_key(&aux) {
+                    e_without_aux.facts.remove(&aux);
+                }
+            }
+            if expected != e_without_aux
                 || row.outcome != ProofStatus::Conditional
                 || row.checks != checks
                 || row.generated_inputs != inputs
@@ -579,7 +719,9 @@ pub struct Statistics {
 
 #[derive(Default)]
 struct Reuse {
-    by_target: BTreeMap<(String, String), (String, TargetCheckOutput)>,
+    /// Store only the verified `proof_input_key` per target instead of cloning
+    /// hundreds of MiB of `TargetCheckOutput` JSON across 50k+ targets.
+    by_target: BTreeMap<(String, String), String>,
     hits: usize,
 }
 
@@ -590,6 +732,7 @@ pub struct Catalog {
     reuse: Mutex<Reuse>,
     projections: BTreeMap<(String, String), contracts_verify::projection::Checked>,
     declaration_witnesses: BTreeMap<(String, String), DeclarationWitness>,
+    m2_witnesses: BTreeMap<(String, String), M2PreservationWitness>,
 }
 
 impl Catalog {
@@ -618,6 +761,7 @@ impl Catalog {
             reuse: Mutex::default(),
             projections: BTreeMap::new(),
             declaration_witnesses: BTreeMap::new(),
+            m2_witnesses: BTreeMap::new(),
         })
     }
 
@@ -651,19 +795,60 @@ impl Catalog {
         self.declaration_witnesses.insert(key, witness);
         Ok(())
     }
+
+    /// Attach a verified M2 LLVM IR + x86-64 ELF64 preservation witness and
+    /// dual-kernel `Preservation.antt` fact to an existing L3 `Kind::SourceContract` target.
+    pub fn add_m2_preservation(
+        &mut self,
+        witness: M2PreservationWitness,
+        preservation_fact: Fact,
+    ) -> Result<()> {
+        witness.validate()?;
+        let key = (witness.profile_id.clone(), witness.target_id.clone());
+        let Some(entry) = self
+            .profiles
+            .get_mut(&witness.profile_id)
+            .and_then(|m| m.get_mut(&witness.target_id))
+        else {
+            return Err(invalid("M2 preservation target missing from catalog"));
+        };
+        if !entry.facts.contains_key(&Kind::SourceContract)
+            || entry.facts.contains_key(&Kind::Declaration)
+            || entry.block_sha256 != witness.block_sha256
+        {
+            return Err(invalid(
+                "M2 preservation requires matching L3 SourceContract target",
+            ));
+        }
+        if entry.facts.contains_key(&Kind::Preservation) {
+            return Ok(());
+        }
+        entry.facts.insert(Kind::Preservation, preservation_fact);
+        entry.validate()?;
+        self.m2_witnesses.insert(key, witness);
+        Ok(())
+    }
     pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<bool> {
-        let e = crate::projection::evidence(proof.report())?;
+        let mut e = crate::projection::evidence(proof.report())?;
         e.validate()?;
         let key = (e.profile_id.clone(), e.target_id.clone());
         // A scalar projection proves the equation and the entire contract.
-        // The source adapter may have established just the equation.
-        // Never discard a different obligation or admit duplicate preservation.
-        let existing = self.get(&key.0, &key.1);
-        if let Some(old) = existing {
+        // The source adapter may have established just the equation (plus
+        // complementary Exit/Progress facts). Never discard Exit/Progress or
+        // admit duplicate preservation.
+        let existing = self.get(&key.0, &key.1).cloned();
+        if let Some(old) = &existing {
             let mut same = e.clone();
             same.facts.clone_from(&old.facts);
             if *old != same || !covers_source(&old.facts, &e.facts) {
                 return Err(invalid("ambiguous production projection"));
+            }
+            for aux in [Kind::Exit, Kind::Progress] {
+                if let std::collections::btree_map::Entry::Vacant(slot) = e.facts.entry(aux) {
+                    if let Some(fact) = old.facts.get(&aux) {
+                        slot.insert(fact.clone());
+                    }
+                }
             }
         }
         let replaced = existing.is_some();
@@ -713,14 +898,16 @@ impl Catalog {
             .lock()
             .map_err(|_| invalid("obligation cache poisoned"))?;
         let target = (closure.profile_id.clone(), closure.target_id.clone());
-        if let Some((key, out)) = cache.by_target.get(&target).cloned() {
-            if key != pik {
+        if let Some(key) = cache.by_target.get(&target) {
+            if *key != pik {
                 return Err(invalid("inputs changed since live checks; rebuild catalog"));
             }
             cache.hits += 1;
-            return Ok(out);
+            drop(cache);
+            return e.compose(closure, prepared, BTreeMap::new());
         }
         if let Some(proof) = self.projections.get(&target) {
+            drop(cache);
             // Only CacheStore can count full reuse. No in-memory shortcut.
             let checks = crate::projection::checks(proof.report(), e.binding_digest(prepared)?)?;
             let mut out = e.compose(closure, prepared, checks)?;
@@ -739,11 +926,17 @@ impl Catalog {
                 }
             }
         }
-        let out = e.compose(closure, prepared, BTreeMap::new())?;
-        cache
-            .by_target
-            .insert(target, (pik.to_owned(), out.clone()));
-        Ok(out)
+        if let Some(witness) = self.m2_witnesses.get(&target) {
+            drop(cache);
+            // Only CacheStore counts full reuse for promoted M2 targets.
+            let checks = witness.checks(e, e.binding_digest(prepared)?)?;
+            let mut out = e.compose(closure, prepared, checks)?;
+            out.generated_inputs.extend(witness.inputs());
+            return Ok(out);
+        }
+        cache.by_target.insert(target, pik.to_owned());
+        drop(cache);
+        e.compose(closure, prepared, BTreeMap::new())
     }
 
     pub fn reconcile(&self, rows: &[BundledTargetVerdict]) -> Result<Statistics> {
@@ -779,6 +972,11 @@ impl Catalog {
                         }
                         stats.reused_targets += usize::from(row.cache_hit);
                     }
+                } else if self
+                    .m2_witnesses
+                    .contains_key(&(row.profile_id.clone(), row.target_id.clone()))
+                {
+                    stats.reused_targets += usize::from(row.cache_hit);
                 }
                 for kind in e.facts.keys() {
                     *stats.by_kind.entry(*kind).or_default() += 1;

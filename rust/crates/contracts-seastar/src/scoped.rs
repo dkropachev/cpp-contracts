@@ -3,7 +3,7 @@
 use crate::{coverage::SEASTAR_DECLARED_PROFILES, SeastarError};
 use contracts_antt::AnTTRunner;
 use contracts_incremental::{
-    obligations::{DeclarationWitness, Evidence},
+    obligations::{DeclarationWitness, Evidence, Fact, M2PreservationWitness},
     IncrementalError,
 };
 use contracts_schema::{sha256_file, strict_contained_path};
@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, path::Path};
 pub(crate) struct Scoped {
     pub entries: Vec<Evidence>,
     pub declaration_witnesses: Vec<DeclarationWitness>,
+    pub m2_witnesses: Vec<(M2PreservationWitness, Fact)>,
     pub callback_reports: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
@@ -166,6 +167,7 @@ impl Scoped {
         }
         let mut exit_reports = BTreeMap::new();
         let mut declaration_witnesses = Vec::new();
+        let mut m2_witnesses = Vec::new();
         for &profile in SEASTAR_DECLARED_PROFILES {
             exit_reports.insert(
                 profile.to_owned(),
@@ -177,6 +179,7 @@ impl Scoped {
                     profile,
                     &mut entries,
                     &mut declaration_witnesses,
+                    &mut m2_witnesses,
                     builds,
                 )?,
             );
@@ -185,6 +188,7 @@ impl Scoped {
             callback_reports,
             entries,
             declaration_witnesses,
+            m2_witnesses,
             gate_method_reports,
             deleted_overload_checks,
             deleted_declaration_reports,

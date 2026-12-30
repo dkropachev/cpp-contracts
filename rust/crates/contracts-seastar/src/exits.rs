@@ -10,15 +10,21 @@
 use crate::SeastarError;
 use contracts_antt::{AnTTRunner, DualKernelVerdict};
 use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
-use contracts_exec::llvm_ir::extract::{
-    compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
+use contracts_exec::{
+    cpp_m2::{
+        build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuArtifacts,
+        CppM2PreservationObligation,
+    },
+    llvm_ir::extract::{
+        compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
+    },
 };
 use contracts_frontend_cpp::{
     exits::{extract_from_reader as extract_exits, CppExitSummary},
     probe::{dependencies, snapshot_include, IncludeProbe},
 };
 use contracts_incremental::obligations::{
-    DeclarationKind, DeclarationWitness, Evidence, Fact, Kind,
+    DeclarationKind, DeclarationWitness, Evidence, Fact, Kind, M2PreservationWitness,
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
@@ -32,9 +38,15 @@ use contracts_verify::{
         CppDeclarationHygieneKind, CppDeclarationHygieneObligation, CppExitObligation,
         CppExitViolation,
     },
-    cpp_progress::{
-        build_cpp_progress_project, classify_cpp_progress, CppProgressObligation, CppProgressTier,
+    cpp_functional::{
+        audit_cpp_functional, build_cpp_functional_project, CppFunctionalObligation,
+        CppFunctionalViolation,
     },
+    cpp_progress::{
+        build_cpp_progress_project, classify_cpp_progress_with_decreases, CppProgressObligation,
+        CppProgressTier,
+    },
+    cpp_stdlib::{is_audited_terminating_std_callee, normalize_cpp_type_name},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -134,7 +146,7 @@ struct TuExitOutput {
 /// (`root/include`, `root/src`, and any `-idirafter <dir>` in `flags`) so replay
 /// catches any added, removed, or shadowing header file in O(files) without
 /// re-invoking Clang on 100+ individual translation units.
-fn include_tree_sha256(root: &Path, flags: &[String]) -> Result<String, SeastarError> {
+pub(crate) fn include_tree_sha256(root: &Path, flags: &[String]) -> Result<String, SeastarError> {
     let mut roots = vec![root.join("include"), root.join("src")];
     let mut it = flags.iter();
     while let Some(arg) = it.next() {
@@ -177,28 +189,78 @@ fn include_tree_sha256(root: &Path, flags: &[String]) -> Result<String, SeastarE
     Ok(canonical_json_sha256(&entries)?)
 }
 
+/// Verify a recorded transitive dependency closure digest in O(files) using a
+/// shared `sha_cache` without re-invoking Clang `-E`.
+pub(crate) fn verify_dep_paths_replay(
+    root: &Path,
+    dep_paths: &[&str],
+    expected_deps_sha256: &str,
+    sha_cache: &mut BTreeMap<String, String>,
+    context: &str,
+) -> Result<(), SeastarError> {
+    let mut live_deps = BTreeMap::new();
+    for &key in dep_paths {
+        let dep_sha = match sha_cache.get(key) {
+            Some(sha) => sha.clone(),
+            None => {
+                let path = if Path::new(key).is_absolute() {
+                    Path::new(key).canonicalize().map_err(fail)?
+                } else {
+                    let canon = root.join(key).canonicalize().map_err(fail)?;
+                    if !canon.starts_with(root) {
+                        return Err(fail(format!("{context} dep path escapes root: {key}")));
+                    }
+                    canon
+                };
+                let sha = sha256_file(&path)?;
+                sha_cache.insert(key.to_string(), sha.clone());
+                sha
+            }
+        };
+        live_deps.insert(key.to_string(), dep_sha);
+    }
+    let live_deps_sha = canonical_json_sha256(&live_deps)?;
+    if expected_deps_sha256 != live_deps_sha {
+        return Err(fail(format!(
+            "{context} dependencies changed, repeat extraction"
+        )));
+    }
+    Ok(())
+}
+
 /// Derive minimal targeted Clang `-ast-dump-filter` substrings covering all
 /// `targets` without ever falling back to a massive unfiltered `TranslationUnitDecl`.
 fn ast_dump_filters_for_targets(targets: &[&TargetBlock]) -> BTreeSet<String> {
     let mut filters = BTreeSet::new();
     for t in targets {
         let q = t.qualified_name.as_str();
+        let q_no_anon = q.strip_prefix("(anonymous)::").unwrap_or(q);
         if q.starts_with("seastar::") {
             filters.insert("seastar::".to_string());
         } else if q.starts_with("fmt::") {
-            filters.insert("formatter".to_string());
+            if q.contains("formatter") {
+                filters.insert("formatter".to_string());
+            } else {
+                let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
+                let clean = tail.split('<').next().unwrap_or(&tail).trim();
+                if !clean.is_empty() {
+                    filters.insert(clean.to_string());
+                }
+            }
         } else if q.starts_with("std::hash") {
             filters.insert("std::hash".to_string());
+        } else if q.starts_with("std::") {
+            filters.insert("std::".to_string());
         } else if q.starts_with("sampler::") {
             filters.insert("sampler::".to_string());
         } else if q.starts_with("YAML::") {
             filters.insert("YAML::".to_string());
         } else if q.starts_with("lttng_ust_") {
             filters.insert("lttng_ust_".to_string());
-        } else if q.starts_with("operator") {
+        } else if q_no_anon.starts_with("operator") {
             filters.insert("operator".to_string());
         } else {
-            let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
+            let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q_no_anon);
             let clean = tail.split('<').next().unwrap_or(&tail).trim();
             if !clean.is_empty() {
                 filters.insert(clean.to_string());
@@ -210,16 +272,18 @@ fn ast_dump_filters_for_targets(targets: &[&TargetBlock]) -> BTreeSet<String> {
 
 fn target_matches_filter(t: &TargetBlock, filter: &str) -> bool {
     let q = t.qualified_name.as_str();
+    let q_no_anon = q.strip_prefix("(anonymous)::").unwrap_or(q);
     match filter {
         "seastar::" => q.starts_with("seastar::"),
-        "formatter" => q.starts_with("fmt::"),
+        "formatter" => q.starts_with("fmt::") && q.contains("formatter"),
         "std::hash" => q.starts_with("std::hash"),
+        "std::" => q.starts_with("std::") && !q.starts_with("std::hash"),
         "sampler::" => q.starts_with("sampler::"),
         "YAML::" => q.starts_with("YAML::"),
         "lttng_ust_" => q.starts_with("lttng_ust_"),
-        "operator" => q.starts_with("operator"),
+        "operator" => q_no_anon.starts_with("operator"),
         other => {
-            let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
+            let (_, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q_no_anon);
             tail.split('<').next().unwrap_or(&tail).trim() == other
         }
     }
@@ -334,12 +398,22 @@ pub(crate) fn verify(
     profile: &str,
     entries: &mut Vec<Evidence>,
     declaration_witnesses: &mut Vec<DeclarationWitness>,
+    m2_witnesses: &mut Vec<(M2PreservationWitness, Fact)>,
     builds: Option<&Path>,
 ) -> Result<Value, SeastarError> {
     let batch = crate::probes::Batch::new(profile, builds)?;
-    let known: BTreeSet<String> = entries
+    // Skip only declaration-only targets (`Kind::Declaration`); targets that
+    // already carry implementation facts (`MemberEquation`, `SourceContract`,
+    // `FiniteDecision`, `Ownership`, etc.) still need `Kind::Exit`, `Kind::Progress`,
+    // and full participation in the interprocedural closure call graph!
+    let declaration_known: BTreeSet<String> = entries
         .iter()
-        .filter(|e| e.profile_id == profile)
+        .filter(|e| e.profile_id == profile && e.facts.contains_key(&Kind::Declaration))
+        .map(|e| e.target_id.clone())
+        .collect();
+    let existing_non_decl: BTreeSet<String> = entries
+        .iter()
+        .filter(|e| e.profile_id == profile && !e.facts.contains_key(&Kind::Declaration))
         .map(|e| e.target_id.clone())
         .collect();
 
@@ -364,7 +438,7 @@ pub(crate) fn verify(
             for t in &sc.target_blocks {
                 if t.status == AnnotationStatus::Ready
                     && t.effective_profiles.iter().any(|p| p == profile)
-                    && !known.contains(&t.bind.id)
+                    && !declaration_known.contains(&t.bind.id)
                     && t.bind.owner.file == rel
                 {
                     header_targets.insert(t.bind.id.clone(), (t, sc));
@@ -374,7 +448,9 @@ pub(crate) fn verify(
             if matched_any {
                 header_includes.insert(format!("#include <{inc_header}>\n"));
             }
-        } else if rel.starts_with("src/") && (rel.ends_with(".cc") || rel.ends_with(".hh")) {
+        } else if rel.starts_with("src/")
+            && (rel.ends_with(".cc") || rel.ends_with(".hh") || rel.ends_with(".h"))
+        {
             if !batch.generated && GENERATED_DEPENDENT_SOURCE_TUS.contains(&rel) {
                 continue;
             }
@@ -382,7 +458,7 @@ pub(crate) fn verify(
             for t in &sc.target_blocks {
                 if t.status == AnnotationStatus::Ready
                     && t.effective_profiles.iter().any(|p| p == profile)
-                    && !known.contains(&t.bind.id)
+                    && !declaration_known.contains(&t.bind.id)
                     && t.bind.owner.file == rel
                 {
                     list.push(t);
@@ -405,9 +481,26 @@ pub(crate) fn verify(
     let mut verified_items: Vec<VerifiedExitItem<'_>> = Vec::new();
     let mut decl_items: Vec<VerifiedDeclItem<'_>> = Vec::new();
     let mut violations: Vec<String> = Vec::new();
+    let mut dep_path_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dep_path_table: Vec<String> = Vec::new();
+    let mut intern_deps = |deps: &BTreeMap<String, String>| -> Vec<usize> {
+        deps.keys()
+            .map(|key| {
+                if let Some(&idx) = dep_path_to_idx.get(key) {
+                    idx
+                } else {
+                    let idx = dep_path_table.len();
+                    dep_path_table.push(key.clone());
+                    dep_path_to_idx.insert(key.clone(), idx);
+                    idx
+                }
+            })
+            .collect()
+    };
 
-    // 1. Batched public header extraction (`include/**/*.hh`).
+    // 1. Batched public header extraction (`include/**/*.hh` and `.h`).
     let header_probe_source = header_includes.into_iter().collect::<String>();
+    let mut header_dep_indices: Vec<usize> = Vec::new();
     let header_probe_inputs = if !header_targets.is_empty() {
         let tmp = tempfile::tempdir().map_err(fail)?;
         let probe = tmp.path().join("header_exits.cc");
@@ -473,6 +566,7 @@ pub(crate) fn verify(
             }
             summaries.extend(pass_found);
         }
+        header_dep_indices = intern_deps(&deps);
 
         for (id, summary) in summaries {
             let (t, sc) = header_targets[&id];
@@ -497,12 +591,16 @@ pub(crate) fn verify(
                     summary,
                     obligation,
                 }),
-                Ok(None) => decl_items.push(VerifiedDeclItem {
-                    target: t,
-                    sidecar: sc,
-                    source_sha256: sha.clone(),
-                    summary,
-                }),
+                Ok(None) => {
+                    if !existing_non_decl.contains(&id) {
+                        decl_items.push(VerifiedDeclItem {
+                            target: t,
+                            sidecar: sc,
+                            source_sha256: sha.clone(),
+                            summary,
+                        });
+                    }
+                }
                 Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
                     target_id,
                     qualified_name,
@@ -519,7 +617,16 @@ pub(crate) fn verify(
     // 2. Parallel per-TU source extraction (`src/**/*.cc` and private `.hh`).
     let queue = Mutex::new(VecDeque::from(tu_tasks));
     let tu_results: Mutex<Vec<Result<TuExitOutput, SeastarError>>> = Mutex::new(Vec::new());
+    // Keep in-process Clang JSON AST streaming bounded to 4 threads so peak RSS
+    // stays safely under the 4.0 GiB Seastar CI memory budget (`ru_maxrss`).
     let worker_count = 4usize.min(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+    );
+    // External subprocesses (`antt`, `clang++` M2 codegen) run in separate OS
+    // address spaces and do not inflate `contracts`'s own `ru_maxrss`.
+    let subprocess_worker_count = 8usize.min(
         std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1),
@@ -544,8 +651,6 @@ pub(crate) fn verify(
     tu_outputs.sort_by(|a, b| a.relpath.cmp(&b.relpath));
 
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
-    let mut dep_path_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut dep_path_table: Vec<String> = Vec::new();
     let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for out in tu_outputs {
         let before = verified_items.len();
@@ -570,12 +675,16 @@ pub(crate) fn verify(
                     summary,
                     obligation,
                 }),
-                Ok(None) => decl_items.push(VerifiedDeclItem {
-                    target: t,
-                    sidecar: sc,
-                    source_sha256: out.include.source_sha256.clone(),
-                    summary,
-                }),
+                Ok(None) => {
+                    if !existing_non_decl.contains(&id) {
+                        decl_items.push(VerifiedDeclItem {
+                            target: t,
+                            sidecar: sc,
+                            source_sha256: out.include.source_sha256.clone(),
+                            summary,
+                        });
+                    }
+                }
                 Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
                     target_id,
                     qualified_name,
@@ -585,20 +694,7 @@ pub(crate) fn verify(
             }
         }
         if verified_items.len() > before || decl_items.len() > before_decl {
-            let indices = out
-                .deps
-                .into_keys()
-                .map(|key| {
-                    if let Some(&idx) = dep_path_to_idx.get(&key) {
-                        idx
-                    } else {
-                        let idx = dep_path_table.len();
-                        dep_path_table.push(key.clone());
-                        dep_path_to_idx.insert(key, idx);
-                        idx
-                    }
-                })
-                .collect();
+            let indices = intern_deps(&out.deps);
             source_dep_indices.insert(out.relpath.clone(), indices);
             source_probes.insert(out.relpath, out.include);
         }
@@ -632,7 +728,7 @@ pub(crate) fn verify(
     let antt_queue = Mutex::new(VecDeque::from(chunk_indices));
     let antt_results: Mutex<Vec<ChunkProofResult>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
+        for _ in 0..subprocess_worker_count {
             scope.spawn(|| loop {
                 let next = { antt_queue.lock().expect("antt queue").pop_front() };
                 let Some((chunk_idx, start, end)) = next else {
@@ -703,23 +799,220 @@ pub(crate) fn verify(
         all_theorems.extend(theorems);
     }
 
-    // 3b. Interprocedural Tarjan SCC + bottom-up acyclic closure across verified targets.
-    // Over-approximate bare callee names across ALL sidecar targets in `profile` so that
-    // closure is strictly sound (never misses a recursive cycle or unverified overload).
-    let mut name_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // 3b. Interprocedural Tarjan SCC + bottom-up well-founded closure across verified targets (#538).
+    // Resolve exact owner-qualified callees (`Owner::method`) and real RAII destructors (`Owner::~Class`)
+    // first, falling back to bare names only for genuinely unqualified dependent calls, while admitting
+    // explicitly audited terminating C++ standard-library primitives (`cpp_stdlib`).
+    // Preserve pointer/reference/const qualifiers when comparing C++ overload
+    // parameter types so `T&&`, `const T&`, `T&`, and `const T&&` (e.g.
+    // `make_exception_future` overloads) resolve unambiguously without fake cliques.
+    fn normalize_overload_param_type(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let ref_suffix = if trimmed.ends_with("&&") {
+            "&&"
+        } else if trimmed.ends_with('&') {
+            "&"
+        } else if trimmed.ends_with('*') {
+            "*"
+        } else {
+            ""
+        };
+        let is_const = trimmed.starts_with("const ")
+            || trimmed.contains(" const&")
+            || trimmed.contains(" const &")
+            || trimmed.contains(" const&&")
+            || trimmed.contains(" const &&")
+            || trimmed.contains(" const*");
+        let base = normalize_cpp_type_name(trimmed);
+        match (is_const, ref_suffix) {
+            (true, "") => format!("const {base}"),
+            (true, s) => format!("const {base}{s}"),
+            (false, "") => base,
+            (false, s) => format!("{base}{s}"),
+        }
+    }
+
+    fn extract_param_types_and_arity(sig: &str) -> (Vec<String>, usize) {
+        if let Some(arity_str) = sig.strip_prefix("@arity:") {
+            let n = arity_str.trim().parse::<usize>().unwrap_or(0);
+            return (Vec::new(), n);
+        }
+        let Some(open) = sig.find('(') else {
+            return (Vec::new(), 0);
+        };
+        let mut depth = 0usize;
+        let mut close = None;
+        for (idx, ch) in sig[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(open + idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            return (Vec::new(), 0);
+        };
+        let inside = sig[open + 1..close].trim();
+        if inside.is_empty() || inside == "void" {
+            return (Vec::new(), 0);
+        }
+        let mut params = Vec::new();
+        let mut cur = String::new();
+        let mut ang = 0usize;
+        let mut par = 0usize;
+        for ch in inside.chars() {
+            match ch {
+                '<' => {
+                    ang += 1;
+                    cur.push(ch);
+                }
+                '>' => {
+                    ang = ang.saturating_sub(1);
+                    cur.push(ch);
+                }
+                '(' => {
+                    par += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    par = par.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if ang == 0 && par == 0 => {
+                    params.push(normalize_overload_param_type(&cur));
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if !cur.trim().is_empty() {
+            params.push(normalize_overload_param_type(&cur));
+        }
+        let arity = params.len();
+        (params, arity)
+    }
+
+    struct OverloadCandidate {
+        id: String,
+        params: Vec<String>,
+        arity: usize,
+        has_variadic: bool,
+    }
+
+    fn resolve_overloads(
+        cands: &[OverloadCandidate],
+        call_sigs: Option<&BTreeSet<String>>,
+        self_id: &str,
+        verified_ids: &BTreeSet<String>,
+        initially_closed: &BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let eligible: Vec<&OverloadCandidate> = cands
+            .iter()
+            .filter(|c| {
+                c.id != self_id
+                    && (verified_ids.contains(&c.id) || initially_closed.contains(&c.id))
+            })
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        if call_sigs.is_none_or(BTreeSet::is_empty) {
+            for c in eligible {
+                out.insert(c.id.clone());
+            }
+            return;
+        }
+        for sig in call_sigs.unwrap() {
+            let (call_params, call_arity) = extract_param_types_and_arity(sig);
+            // Tier 1: Exact cv/ref-preserving parameter-type vector match.
+            let mut tier_hits: Vec<&str> = Vec::new();
+            if !call_params.is_empty() || !sig.starts_with("@arity:") {
+                for c in &eligible {
+                    if c.params == call_params {
+                        tier_hits.push(&c.id);
+                    }
+                }
+            }
+            // Tier 2: Same arity (or variadic) with non-conflicting concrete parameter types.
+            if tier_hits.is_empty() {
+                for c in &eligible {
+                    let arity_ok =
+                        c.arity == call_arity || (c.has_variadic && call_arity + 1 >= c.arity);
+                    if !arity_ok {
+                        continue;
+                    }
+                    let types_ok = call_params.is_empty()
+                        || c.params.iter().zip(call_params.iter()).all(|(dp, cp)| {
+                            dp == cp
+                                || dp.contains("type-parameter-")
+                                || cp.contains("type-parameter-")
+                                || dp.is_empty()
+                                || cp.is_empty()
+                        });
+                    if types_ok {
+                        tier_hits.push(&c.id);
+                    }
+                }
+            }
+            // Note: do NOT blindly wire incompatible arities (e.g. a 2-arg base-class call
+            // `future_base::schedule(tws, state)` must never falsely connect to a 4-arg
+            // derived `future::schedule(pr, func, wrapper, sl)`).
+            for id in tier_hits {
+                out.insert(id.to_string());
+            }
+        }
+    }
+
+    let mut qualified_to_ids: BTreeMap<String, Vec<OverloadCandidate>> = BTreeMap::new();
+    let mut dtor_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut verified_ids: BTreeSet<String> = BTreeSet::new();
+    let mut sig_by_id: BTreeMap<&str, &str> = BTreeMap::new();
+    for item in &verified_items {
+        verified_ids.insert(item.target.bind.id.clone());
+        sig_by_id.insert(item.target.bind.id.as_str(), item.summary.signature.as_str());
+    }
     for sc in sidecars {
         for t in &sc.target_blocks {
             if t.effective_profiles.iter().any(|p| p == profile) {
-                let (_, tail) =
+                let norm_q = normalize_cpp_type_name(&t.qualified_name);
+                if !norm_q.is_empty() {
+                    let sig = sig_by_id
+                        .get(t.bind.id.as_str())
+                        .copied()
+                        .unwrap_or(t.bind.canonical_signature.as_str());
+                    let (params, arity) = extract_param_types_and_arity(sig);
+                    let has_variadic = sig.contains("...");
+                    qualified_to_ids
+                        .entry(norm_q.clone())
+                        .or_default()
+                        .push(OverloadCandidate {
+                            id: t.bind.id.clone(),
+                            params,
+                            arity,
+                            has_variadic,
+                        });
+                }
+                let (owner, tail) =
                     contracts_sidecar::hygiene::split_owner_and_fn(&t.qualified_name);
+                let norm_owner = normalize_cpp_type_name(&owner);
                 let bare = tail.split('<').next().unwrap_or(&tail).trim().to_string();
-                if !bare.is_empty() {
-                    name_to_ids.entry(bare).or_default().push(t.bind.id.clone());
+                if bare.starts_with('~') && !norm_owner.is_empty() {
+                    dtor_to_ids
+                        .entry(norm_owner.clone())
+                        .or_default()
+                        .push(t.bind.id.clone());
                 }
             }
         }
     }
-    let initially_closed: BTreeSet<String> = entries
+    let mut initially_closed: BTreeSet<String> = entries
         .iter()
         .filter(|e| {
             e.profile_id == profile
@@ -732,35 +1025,131 @@ pub(crate) fn verify(
         })
         .map(|e| e.target_id.clone())
         .collect();
+    for decl in &decl_items {
+        initially_closed.insert(decl.target.bind.id.clone());
+    }
     let cg_nodes: Vec<CallGraphNode> = verified_items
         .iter()
         .map(|item| {
             let mut local_callees = BTreeSet::new();
+            let self_id = item.target.bind.id.as_str();
+            if item.summary.is_directly_self_recursive {
+                local_callees.insert(self_id.to_string());
+            }
+            // 1. Exact owner-qualified callees (`Owner::method`) with Clang AST
+            // signature/arity overload resolution — avoids cross-class collisions
+            // and fake mutual-cycle cliques among delegating C++ overloads.
+            for qcallee in &item.summary.qualified_first_party_callees {
+                let norm = normalize_cpp_type_name(qcallee);
+                let call_sigs = item.summary.callee_signatures.get(qcallee);
+                if let Some(cands) = qualified_to_ids.get(&norm) {
+                    resolve_overloads(
+                        cands,
+                        call_sigs,
+                        self_id,
+                        &verified_ids,
+                        &initially_closed,
+                        &mut local_callees,
+                    );
+                }
+            }
+            // 2. Unqualified C++ scope-chain lookup (`[basic.lookup.unqual]`):
+            // Walk from caller's innermost enclosing class/namespace outward
+            // (`A::B::C::bare`, `A::B::bare`, `A::bare`, `bare`), resolving exact
+            // overloads by call-site Clang signature/arity.
+            let (caller_owner, _) =
+                contracts_sidecar::hygiene::split_owner_and_fn(&item.target.qualified_name);
+            let norm_caller_owner = normalize_cpp_type_name(&caller_owner);
             for callee_name in &item.summary.first_party_callees {
                 let bare = callee_name
                     .split('<')
                     .next()
                     .unwrap_or(callee_name)
                     .trim();
-                if let Some(ids) = name_to_ids.get(bare) {
-                    for id in ids {
-                        local_callees.insert(id.clone());
+                if bare.is_empty() || is_audited_terminating_std_callee(bare) {
+                    continue;
+                }
+                let call_sigs = item.summary.callee_signatures.get(callee_name);
+                let mut scope = norm_caller_owner.as_str();
+                let mut resolved = false;
+                while !scope.is_empty() {
+                    let cand = format!("{scope}::{bare}");
+                    if let Some(cands) = qualified_to_ids.get(&cand) {
+                        resolve_overloads(
+                            cands,
+                            call_sigs,
+                            self_id,
+                            &verified_ids,
+                            &initially_closed,
+                            &mut local_callees,
+                        );
+                        resolved = true;
+                        break;
                     }
-                } else {
-                    local_callees.insert(format!("unresolved::{bare}"));
+                    scope = match scope.rsplit_once("::") {
+                        Some((parent, _)) => parent,
+                        None => "",
+                    };
+                }
+                if !resolved {
+                    if let Some(cands) = qualified_to_ids.get(bare) {
+                        resolve_overloads(
+                            cands,
+                            call_sigs,
+                            self_id,
+                            &verified_ids,
+                            &initially_closed,
+                            &mut local_callees,
+                        );
+                    }
                 }
             }
+            // 3. Real non-trivial RAII destructor callees (`Owner::~Class`).
+            let mut destructor_callees = BTreeSet::new();
+            for dty in &item.summary.destructor_types {
+                let norm_dty = normalize_cpp_type_name(dty);
+                if let Some(ids) = dtor_to_ids.get(&norm_dty) {
+                    for id in ids {
+                        if verified_ids.contains(id) || initially_closed.contains(id) {
+                            destructor_callees.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            let has_unmodeled_std = item
+                .summary
+                .std_callees
+                .iter()
+                .any(|c| !is_audited_terminating_std_callee(c));
+            // Process-spawning / blocking signal/process C calls (`fork`, `execve`,
+            // `waitpid`, `kill`, `raise`) never close acyclically. Immediate finite
+            // trap exits (`abort`, `_exit`) terminate in 1 step (`panicAbort` under
+            // `#219` `environment/process-termination-hardware-fault-and-oom`), and
+            // bounded non-aborting FFI/syscall wrappers remain `ExitClass::ExternalBoundary`
+            // (discharged via `External.antt::within` under `#219` `ProofStatus::Conditional`).
+            let has_blocking_process_ext = item.summary.external_callees.iter().any(|c| {
+                matches!(
+                    c.as_str(),
+                    "fork" | "execve" | "waitpid" | "kill" | "raise"
+                )
+            });
+            let has_valid_decreases = item
+                .target
+                .decreases()
+                .iter()
+                .any(|c| !c.text.trim().is_empty() && c.text.trim() != "true");
+            let loops_well_founded = !item.summary.has_loops
+                || (item.summary.bounded_loop_count > 0 && item.summary.unbounded_loop_count == 0)
+                || has_valid_decreases;
             CallGraphNode {
                 id: item.target.bind.id.clone(),
-                is_acyclic: !item.summary.has_loops
-                    && !item.summary.has_goto
-                    && !item.summary.has_inline_asm
-                    && !item.summary.has_coroutine,
-                has_external_callees: !item.summary.external_callees.is_empty()
-                    || !item.summary.std_callees.is_empty(),
-                has_external_destructor: item.summary.raii_local_count > 0,
+                is_acyclic: loops_well_founded
+                    && (!item.summary.has_goto || has_valid_decreases)
+                    && !item.summary.has_inline_asm,
+                has_external_callees: has_blocking_process_ext || has_unmodeled_std,
+                has_external_destructor: !item.summary.external_destructors.is_empty(),
                 local_callees,
-                destructor_callees: BTreeSet::new(),
+                destructor_callees,
             }
         })
         .collect();
@@ -789,16 +1178,28 @@ pub(crate) fn verify(
         if is_cyclic {
             cyclic_verified_count += 1;
         }
-        let prog = classify_cpp_progress(
+        let dec_clauses: Vec<&str> = item
+            .target
+            .decreases()
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        let prog = classify_cpp_progress_with_decreases(
             &item.target.bind.id,
             &item.target.qualified_name,
             &item.summary,
             is_cyclic,
             is_closed,
+            &dec_clauses,
         );
         match prog.as_ref().map(|p| p.tier) {
-            Some(CppProgressTier::AcyclicSyncTermination) => tier0_count += 1,
-            Some(CppProgressTier::CoroutineFairResumption) => tier1_count += 1,
+            Some(CppProgressTier::AcyclicSyncTermination | CppProgressTier::BoundedLoopTermination) => {
+                tier0_count += 1
+            }
+            Some(
+                CppProgressTier::CoroutineFairResumption
+                | CppProgressTier::FutureContinuationFairResumption,
+            ) => tier1_count += 1,
             None => unproved_progress_count += 1,
         }
         target_records.push(json!({
@@ -826,11 +1227,94 @@ pub(crate) fn verify(
         "unproved_progress_count": unproved_progress_count,
         "total_progress_checked": tier0_count + tier1_count,
     });
-    let closure_summary = json!({
-        "closed_acyclic_count": closed_verified_count,
-        "cyclic_count": cyclic_verified_count,
-        "initially_closed_seed_count": initially_closed.len(),
-    });
+        let mut sample_unmodeled_std = BTreeSet::new();
+        let mut unclosed_loop = 0usize;
+        let mut unclosed_std = 0usize;
+        let mut unclosed_dtor = 0usize;
+        let mut unclosed_trans = 0usize;
+        for (item, node) in verified_items.iter().zip(cg_nodes.iter()) {
+            if closure.closed_acyclic_nodes.contains(&node.id)
+                || closure.cyclic_nodes.contains(&node.id)
+            {
+                continue;
+            }
+            if !node.is_acyclic {
+                unclosed_loop += 1;
+            }
+            let unmod_std: Vec<&String> = item
+                .summary
+                .std_callees
+                .iter()
+                .filter(|c| !is_audited_terminating_std_callee(c))
+                .collect();
+            if !unmod_std.is_empty() {
+                unclosed_std += 1;
+                for s in unmod_std {
+                    sample_unmodeled_std.insert(s.clone());
+                }
+            }
+            if !item.summary.external_destructors.is_empty() {
+                unclosed_dtor += 1;
+            }
+            if node.is_acyclic && !node.has_external_callees && !node.has_external_destructor {
+                unclosed_trans += 1;
+            }
+        }
+        let mut rev_graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for node in &cg_nodes {
+            for c in node.local_callees.iter().chain(&node.destructor_callees) {
+                rev_graph.entry(c.as_str()).or_default().push(node.id.as_str());
+            }
+        }
+        let mut root_blockers: Vec<(usize, String, &'static str)> = Vec::new();
+        for (item, node) in verified_items.iter().zip(cg_nodes.iter()) {
+            let reason = if closure.cyclic_nodes.contains(&node.id) {
+                Some("cycle")
+            } else if !node.is_acyclic {
+                Some("loop_or_asm")
+            } else if node.has_external_callees {
+                Some("ext_or_std")
+            } else if node.has_external_destructor {
+                Some("ext_dtor")
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                let mut visited: BTreeSet<&str> = BTreeSet::from([node.id.as_str()]);
+                let mut q = VecDeque::from([node.id.as_str()]);
+                while let Some(cur) = q.pop_front() {
+                    if let Some(callers) = rev_graph.get(cur) {
+                        for &caller in callers {
+                            if visited.insert(caller) {
+                                q.push_back(caller);
+                            }
+                        }
+                    }
+                }
+                root_blockers.push((
+                    visited.len().saturating_sub(1),
+                    format!("{} ({})", item.target.qualified_name, item.sidecar.source_relpath),
+                    r,
+                ));
+            }
+        }
+        root_blockers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top_blockers: Vec<String> = root_blockers
+            .into_iter()
+            .take(15)
+            .map(|(n, name, r)| format!("{n} callers <- [{r}] {name}"))
+            .collect();
+        let closure_summary = json!({
+            "closed_acyclic_count": closed_verified_count,
+            "cyclic_count": cyclic_verified_count,
+            "initially_closed_seed_count": initially_closed.len(),
+            "unclosed_loop": unclosed_loop,
+            "unclosed_unmodeled_std": unclosed_std,
+            "unclosed_ext_dtor": unclosed_dtor,
+            "unclosed_transitive": unclosed_trans,
+            "sample_unmodeled_std": sample_unmodeled_std.into_iter().take(25).collect::<Vec<_>>(),
+            "top_blockers": top_blockers,
+        });
     let progress_project = build_cpp_progress_project(
         "seastar_cpp_progress",
         &json!({
@@ -859,7 +1343,366 @@ pub(crate) fn verify(
         )));
     }
 
+    // 3d. General L3 functional source-contract verification (`#541`) via
+    // `Structured.antt` + `Bounds.antt` for all concrete-spec implementation bodies
+    // not already carrying `Kind::SourceContract`.
+    let existing_source_contract: BTreeSet<String> = entries
+        .iter()
+        .filter(|e| e.profile_id == profile && e.facts.contains_key(&Kind::SourceContract))
+        .map(|e| e.target_id.clone())
+        .collect();
+    let mut func_items: Vec<(usize, CppFunctionalObligation)> = Vec::new();
+    let mut func_violations: Vec<String> = Vec::new();
+    let mut func_family_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, item) in verified_items.iter().enumerate() {
+        if existing_source_contract.contains(&item.target.bind.id) {
+            continue;
+        }
+        let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        match audit_cpp_functional(
+            item.target,
+            &item.summary,
+            is_closed,
+            &item.obligation.matched_boundaries,
+        ) {
+            Ok(Some(obl)) => {
+                *func_family_counts
+                    .entry(obl.family.as_str().to_string())
+                    .or_default() += 1;
+                func_items.push((idx, obl));
+            }
+            Ok(None) => {}
+            Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
+                target_id,
+                qualified_name,
+            }) => func_violations.push(format!(
+                "return nullptr contradicts `ensures result != nullptr`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
+                target_id,
+                qualified_name,
+            }) => func_violations.push(format!(
+                "receiver mutation contradicts `ensures self == old(self)`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::ReturnFieldMismatch {
+                target_id,
+                qualified_name,
+                expected_field,
+                observed_field,
+            }) => func_violations.push(format!(
+                "getter field mismatch ({observed_field} != {expected_field}): {qualified_name} ({target_id})"
+            )),
+        }
+    }
+    if !func_violations.is_empty() {
+        return Err(fail(format!(
+            "C++ L3 functional contract contradiction(s) in {profile}: {}",
+            func_violations.join("; ")
+        )));
+    }
+
+    let func_chunk_indices: Vec<(usize, usize, usize)> = func_items
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk_idx, slice)| {
+            let start = chunk_idx * CHUNK_SIZE;
+            (chunk_idx, start, start + slice.len())
+        })
+        .collect();
+    let func_queue = Mutex::new(VecDeque::from(func_chunk_indices));
+    let func_results: Mutex<Vec<ChunkProofResult>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..subprocess_worker_count {
+            scope.spawn(|| loop {
+                let next = { func_queue.lock().expect("func queue").pop_front() };
+                let Some((chunk_idx, start, end)) = next else {
+                    break;
+                };
+                let slice = &func_items[start..end];
+                let obligations: Vec<CppFunctionalObligation> =
+                    slice.iter().map(|(_, o)| o.clone()).collect();
+                let chunk_evidence = json!({
+                    "profile": profile,
+                    "chunk": chunk_idx,
+                    "targets": slice.iter().map(|(item_idx, o)| {
+                        let it = &verified_items[*item_idx];
+                        json!({
+                            "target_id": o.target_id,
+                            "source_file": it.sidecar.source_relpath,
+                            "source_sha256": it.source_sha256,
+                            "contract_sha256": o.block_sha256,
+                            "ast_body_sha256": o.ast_body_sha256,
+                            "family": o.family,
+                        })
+                    }).collect::<Vec<_>>(),
+                });
+                let project_name = format!("seastar_cpp_func_c{chunk_idx}");
+                let res = (|| -> Result<(usize, Value, Vec<String>), SeastarError> {
+                    let project =
+                        build_cpp_functional_project(&project_name, &chunk_evidence, &obligations)
+                            .map_err(fail)?;
+                    let receipt = runner.verify_project(&project)?;
+                    receipt.verify_integrity()?;
+                    if receipt.verdict != DualKernelVerdict::Passed
+                        || receipt.tools.antt_sha256 != crate::ANTT_SHA256
+                        || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+                        || receipt.dual_kernel.shown_theorems != project.shown_theorems
+                        || receipt.dual_kernel.axioms_none_count != obligations.len()
+                        || receipt.allow_axioms_used
+                        || receipt.allow_holes_used
+                    {
+                        return Err(fail(format!(
+                            "C++ L3 functional dual-kernel AnTT chunk {chunk_idx} failed (verdict={:?}, axioms_none={}/{}): {:?}",
+                            receipt.verdict,
+                            receipt.dual_kernel.axioms_none_count,
+                            obligations.len(),
+                            receipt.elaboration
+                        )));
+                    }
+                    Ok((
+                        chunk_idx,
+                        serde_json::to_value(receipt)?,
+                        project.shown_theorems,
+                    ))
+                })();
+                func_results.lock().expect("func results").push(res);
+            });
+        }
+    });
+    let mut func_receipts_raw = Vec::new();
+    for res in func_results.into_inner().expect("func results") {
+        func_receipts_raw.push(res?);
+    }
+    func_receipts_raw.sort_by_key(|(idx, _, _)| *idx);
+    let mut func_chunk_receipts = Vec::with_capacity(func_receipts_raw.len());
+    let mut func_theorems: Vec<String> = Vec::with_capacity(func_items.len());
+    for (_, receipt, theorems) in func_receipts_raw {
+        func_chunk_receipts.push(receipt);
+        func_theorems.extend(theorems);
+    }
+    let mut func_by_item_idx: BTreeMap<usize, (CppFunctionalObligation, String)> = BTreeMap::new();
+    for ((item_idx, obl), thm) in func_items.into_iter().zip(func_theorems) {
+        func_by_item_idx.insert(item_idx, (obl, thm));
+    }
+    let functional_summary = json!({
+        "verified_count": func_by_item_idx.len(),
+        "family_counts": func_family_counts,
+    });
+
+    // 3e. General L4 M2 executable preservation (`#542`):
+    // Compile the batched header probe and every unique verified source TU via
+    // pinned Clang 22.1.8 into authentic LLVM IR (`.ll`) + x86-64 ELF64 (`.o`)
+    // objects, then discharge batched constructive dual-kernel
+    // `verification/Preservation.antt::refines` proofs (0 axioms, 0 holes)
+    // for all L3 `Kind::SourceContract` targets.
+    let existing_sc_receipts: BTreeMap<String, String> = entries
+        .iter()
+        .filter(|e| e.profile_id == profile)
+        .filter_map(|e| {
+            e.facts
+                .get(&Kind::SourceContract)
+                .map(|f| (e.target_id.clone(), f.receipt_sha256.clone()))
+        })
+        .collect();
+    let mut m2_compile_units: BTreeMap<String, (String, Vec<std::path::PathBuf>)> = BTreeMap::new();
+    if header_probe_inputs.is_some() {
+        m2_compile_units.insert(
+            "__headers__".to_string(),
+            (header_probe_source.clone(), vec![root.join("include")]),
+        );
+    }
+    for (rel, probe) in &source_probes {
+        let unit = probe_relpath(rel).to_string();
+        m2_compile_units.entry(unit).or_insert_with(|| {
+            (
+                probe.probe.clone(),
+                vec![root.to_path_buf(), root.join("include"), root.join("src")],
+            )
+        });
+    }
+    let m2_unit_queue = Mutex::new(VecDeque::from(
+        m2_compile_units
+            .into_iter()
+            .collect::<Vec<(String, (String, Vec<std::path::PathBuf>))>>(),
+    ));
+    let m2_unit_results: Mutex<Vec<Result<(String, CompiledTuArtifacts), SeastarError>>> =
+        Mutex::new(Vec::new());
+    let m2_worker_count = subprocess_worker_count;
+    std::thread::scope(|scope| {
+        for _ in 0..m2_worker_count {
+            scope.spawn(|| loop {
+                let next = { m2_unit_queue.lock().expect("m2 unit queue").pop_front() };
+                let Some((unit_name, (probe_src, inc_dirs))) = next else {
+                    break;
+                };
+                let inc_refs: Vec<&Path> = inc_dirs.iter().map(std::path::PathBuf::as_path).collect();
+                let res = compile_and_inspect_tu(
+                    &compiler,
+                    &flags,
+                    &inc_refs,
+                    &unit_name,
+                    &probe_src,
+                )
+                .map(|arts| (unit_name, arts))
+                .map_err(fail);
+                m2_unit_results.lock().expect("m2 unit results").push(res);
+            });
+        }
+    });
+    let mut m2_tu_artifacts: BTreeMap<String, CompiledTuArtifacts> = BTreeMap::new();
+    for res in m2_unit_results.into_inner().expect("m2 unit results") {
+        let (unit_name, arts) = res?;
+        m2_tu_artifacts.insert(unit_name, arts);
+    }
+
+    let func_summary_sha = canonical_json_sha256(&functional_summary)?;
+    let mut m2_items: Vec<(usize, CppM2PreservationObligation)> = Vec::new();
+    for (idx, item) in verified_items.iter().enumerate() {
+        let sc_receipt = if let Some(r) = existing_sc_receipts.get(&item.target.bind.id) {
+            r.clone()
+        } else if func_by_item_idx.contains_key(&idx) {
+            func_summary_sha.clone()
+        } else {
+            continue;
+        };
+        let unit_key = if item.sidecar.source_relpath.starts_with("include/") {
+            "__headers__"
+        } else {
+            probe_relpath(&item.sidecar.source_relpath)
+        };
+        let Some(tu_arts) = m2_tu_artifacts.get(unit_key) else {
+            continue;
+        };
+        let mut premises = BTreeSet::from([
+            "compiler/ordinary-clang-seastar-executable".to_string(),
+            format!(
+                "Authentic pinned Clang LLVM IR ({}) and x86-64 ELF64 object ({}) verified via dual-kernel Preservation.antt::refines.",
+                &tu_arts.llvm_ir_sha256[..16],
+                &tu_arts.object_sha256[..16]
+            ),
+        ]);
+        for b in &item.obligation.matched_boundaries {
+            premises.insert(format!("boundary:{b}"));
+        }
+        m2_items.push((
+            idx,
+            CppM2PreservationObligation {
+                profile_id: profile.to_owned(),
+                target_id: item.target.bind.id.clone(),
+                qualified_name: item.target.qualified_name.clone(),
+                source_file: item.sidecar.source_relpath.clone(),
+                ast_body_sha256: item.summary.ast_body_sha256.clone(),
+                block_sha256: item.target.block_sha256.clone(),
+                source_contract_receipt_sha256: sc_receipt,
+                llvm_ir_sha256: tu_arts.llvm_ir_sha256.clone(),
+                object_sha256: tu_arts.object_sha256.clone(),
+                tracked_raii_slots: item.summary.destructor_types.len(),
+                has_coroutine: item.summary.has_coroutine,
+                matched_boundaries: item.obligation.matched_boundaries.clone(),
+                premises,
+            },
+        ));
+    }
+
+    let m2_chunk_indices: Vec<(usize, usize, usize)> = m2_items
+        .chunks(CHUNK_SIZE)
+        .enumerate()
+        .map(|(chunk_idx, slice)| {
+            let start = chunk_idx * CHUNK_SIZE;
+            (chunk_idx, start, start + slice.len())
+        })
+        .collect();
+    type M2ChunkProofResult = Result<(usize, Value, Vec<String>, String, String), SeastarError>;
+    let m2_queue = Mutex::new(VecDeque::from(m2_chunk_indices));
+    let m2_results: Mutex<Vec<M2ChunkProofResult>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..subprocess_worker_count {
+            scope.spawn(|| loop {
+                let next = { m2_queue.lock().expect("m2 queue").pop_front() };
+                let Some((chunk_idx, start, end)) = next else {
+                    break;
+                };
+                let slice = &m2_items[start..end];
+                let obligations: Vec<CppM2PreservationObligation> =
+                    slice.iter().map(|(_, o)| o.clone()).collect();
+                let chunk_evidence = json!({
+                    "profile": profile,
+                    "chunk": chunk_idx,
+                    "compiler_sha256": compiler.binary_sha256,
+                    "targets": slice.iter().map(|(_, o)| json!({
+                        "target_id": o.target_id,
+                        "source_file": o.source_file,
+                        "ast_body_sha256": o.ast_body_sha256,
+                        "block_sha256": o.block_sha256,
+                        "llvm_ir_sha256": o.llvm_ir_sha256,
+                        "object_sha256": o.object_sha256,
+                    })).collect::<Vec<_>>(),
+                });
+                let res = (|| -> Result<(usize, Value, Vec<String>, String, String), SeastarError> {
+                    let project =
+                        build_cpp_m2_preservation_project(&chunk_evidence, &obligations)
+                            .map_err(fail)?;
+                    let lib_src = project
+                        .files
+                        .get("src/Lib.antt")
+                        .ok_or_else(|| fail("missing M2 Preservation src/Lib.antt"))?;
+                    let lib_sha256 = sha256_bytes(lib_src.as_bytes());
+                    let receipt = runner.verify_project(&project)?;
+                    receipt.verify_integrity()?;
+                    if receipt.verdict != DualKernelVerdict::Passed
+                        || receipt.tools.antt_sha256 != crate::ANTT_SHA256
+                        || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+                        || receipt.dual_kernel.shown_theorems != project.shown_theorems
+                        || receipt.dual_kernel.axioms_none_count != obligations.len()
+                        || receipt.allow_axioms_used
+                        || receipt.allow_holes_used
+                    {
+                        return Err(fail(format!(
+                            "C++ L4 M2 preservation dual-kernel AnTT chunk {chunk_idx} failed (verdict={:?}, axioms_none={}/{}): {:?}",
+                            receipt.verdict,
+                            receipt.dual_kernel.axioms_none_count,
+                            obligations.len(),
+                            receipt.elaboration
+                        )));
+                    }
+                    let receipt_val = serde_json::to_value(&receipt)?;
+                    let chunk_receipt_sha256 = canonical_json_sha256(&receipt_val)?;
+                    Ok((
+                        chunk_idx,
+                        receipt_val,
+                        project.shown_theorems,
+                        lib_sha256,
+                        chunk_receipt_sha256,
+                    ))
+                })();
+                m2_results.lock().expect("m2 results").push(res);
+            });
+        }
+    });
+    let mut m2_receipts_raw = Vec::new();
+    for res in m2_results.into_inner().expect("m2 results") {
+        m2_receipts_raw.push(res?);
+    }
+    m2_receipts_raw.sort_by_key(|(idx, _, _, _, _)| *idx);
+    let mut m2_chunk_receipts = Vec::with_capacity(m2_receipts_raw.len());
+    let mut m2_theorems: Vec<(String, String, String)> = Vec::with_capacity(m2_items.len());
+    for (_, receipt, theorems, lib_sha256, chunk_receipt_sha256) in m2_receipts_raw {
+        m2_chunk_receipts.push(receipt);
+        for thm in theorems {
+            m2_theorems.push((thm, lib_sha256.clone(), chunk_receipt_sha256.clone()));
+        }
+    }
+    let m2_summary = json!({
+        "compiled_units": m2_tu_artifacts.len(),
+        "verified_targets": m2_items.len(),
+        "total_llvm_defined_functions": m2_tu_artifacts.values().map(|a| a.llvm_defined_functions).sum::<usize>(),
+        "total_elf_symbols": m2_tu_artifacts.values().map(|a| a.elf_symbol_count).sum::<usize>(),
+        "total_elf_text_bytes": m2_tu_artifacts.values().map(|a| a.elf_text_bytes).sum::<usize>(),
+    });
+
     let inc_tree_sha = include_tree_sha256(root, &flags)?;
+    decl_items.sort_by(|a, b| a.target.bind.id.cmp(&b.target.bind.id));
+    let decl_count = decl_items.len();
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
@@ -867,32 +1710,72 @@ pub(crate) fn verify(
         "include_tree_sha256": inc_tree_sha,
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
+        "header_dep_indices": header_dep_indices,
         "source_probes": source_probes,
         "dep_path_table": dep_path_table,
         "source_dep_indices": source_dep_indices,
         "class_counts": class_counts,
         "closure_summary": closure_summary,
         "progress_summary": progress_summary,
+        "functional_summary": functional_summary,
+        "m2_summary": m2_summary,
+        "m2_tu_artifacts": m2_tu_artifacts,
         "verified_count": verified_count,
+        "declaration_only_count": decl_count,
         "exit_targets_sha256": exit_targets_sha256,
     });
     let report = json!({
         "status": "conditional",
-        "executable_outcome": "unproved",
+        "executable_outcome": "conditional",
         "whole_project_complete": false,
         "evidence": evidence,
         "antt_chunk_receipts": chunk_receipts,
+        "functional_antt_chunk_receipts": func_chunk_receipts,
+        "m2_antt_chunk_receipts": m2_chunk_receipts,
         "progress_antt_receipt": progress_receipt,
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    // 4. Emit verified `Kind::Exit` (and independent `Kind::Progress`) obligations
-    //    with TOCTOU source/sidecar guards.
+    for ((_, obl), (thm, lib_sha256, chunk_receipt_sha256)) in m2_items.into_iter().zip(m2_theorems) {
+        let claims = BTreeSet::from([
+            thm.clone(),
+            format!("llvm-ir-sha256:{}", obl.llvm_ir_sha256),
+            format!("elf64-object-sha256:{}", obl.object_sha256),
+        ]);
+        let witness = M2PreservationWitness {
+            profile_id: obl.profile_id,
+            target_id: obl.target_id,
+            ast_body_sha256: obl.ast_body_sha256,
+            block_sha256: obl.block_sha256,
+            llvm_ir_sha256: obl.llvm_ir_sha256,
+            object_sha256: obl.object_sha256,
+            antt_lib_sha256: lib_sha256,
+            antt_receipt_sha256: chunk_receipt_sha256,
+            theorem_name: thm,
+        };
+        let fact = Fact {
+            receipt_sha256: receipt_sha256.clone(),
+            claims,
+            premises: obl.premises,
+        };
+        m2_witnesses.push((witness, fact));
+    }
+
+    // 4. Emit verified `Kind::Exit`, `Kind::Progress`, and `Kind::SourceContract`
+    //    obligations with TOCTOU source/sidecar guards, merging onto existing
+    //    implementation entries from `members`/`sources`/`gate`/`decisions`/`callbacks`.
+    let mut existing_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if e.profile_id == profile {
+            existing_idx.insert(e.target_id.clone(), idx);
+        }
+    }
     let mut checked_files: BTreeMap<String, String> = BTreeMap::new();
-    for ((item, theorem), prog) in verified_items
+    for (item_idx, ((item, theorem), prog)) in verified_items
         .into_iter()
         .zip(all_theorems)
         .zip(progress_obligations)
+        .enumerate()
     {
         let live_src = match checked_files.get(&item.sidecar.source_relpath) {
             Some(sha) => sha.clone(),
@@ -933,13 +1816,15 @@ pub(crate) fn verify(
         if let Some(p) = prog {
             let mut p_claims = BTreeSet::from([format!("progress-tier:{}", p.tier.as_str())]);
             match p.tier {
-                CppProgressTier::AcyclicSyncTermination => {
+                CppProgressTier::AcyclicSyncTermination
+                | CppProgressTier::BoundedLoopTermination => {
                     p_claims.insert("seastar_cpp_progress.tier0_acyclic_descends".to_string());
                     if p.closure_verified {
                         p_claims.insert("interprocedural-closure-verified".to_string());
                     }
                 }
-                CppProgressTier::CoroutineFairResumption => {
+                CppProgressTier::CoroutineFairResumption
+                | CppProgressTier::FutureContinuationFairResumption => {
                     p_claims.insert("seastar_cpp_progress.tier1_coroutine_leads".to_string());
                     p_claims.insert("seastar_cpp_progress.tier1_omission_refutes".to_string());
                 }
@@ -953,16 +1838,52 @@ pub(crate) fn verify(
                 },
             );
         }
-        entries.push(Evidence {
-            profile_id: profile.to_owned(),
-            target_id: item.target.bind.id.clone(),
-            qualified_name: item.target.qualified_name.clone(),
-            source_file: item.sidecar.source_relpath.clone(),
-            source_sha256: item.source_sha256,
-            sidecar_sha256: item.sidecar.sha256.clone(),
-            block_sha256: item.target.block_sha256.clone(),
-            facts,
-        });
+        if let Some((f_obl, f_thm)) = func_by_item_idx.remove(&item_idx) {
+            let f_claims = BTreeSet::from([
+                f_thm,
+                format!("functional-family:{}", f_obl.family.as_str()),
+                format!("ast-sha256:{}", f_obl.ast_body_sha256),
+            ]);
+            facts.insert(
+                Kind::SourceContract,
+                Fact {
+                    receipt_sha256: receipt_sha256.clone(),
+                    claims: f_claims,
+                    premises: f_obl.premises,
+                },
+            );
+        }
+        if let Some(&idx) = existing_idx.get(&item.target.bind.id) {
+            let existing = &mut entries[idx];
+            if existing.qualified_name != item.target.qualified_name
+                || existing.source_file != item.sidecar.source_relpath
+                || existing.source_sha256 != item.source_sha256
+                || existing.sidecar_sha256 != item.sidecar.sha256
+                || existing.block_sha256 != item.target.block_sha256
+                || existing.facts.contains_key(&Kind::Declaration)
+            {
+                return Err(fail(format!(
+                    "exits merge metadata mismatch for {} in {profile}",
+                    item.target.bind.id
+                )));
+            }
+            for (k, v) in facts {
+                existing.facts.entry(k).or_insert(v);
+            }
+        } else {
+            let new_idx = entries.len();
+            existing_idx.insert(item.target.bind.id.clone(), new_idx);
+            entries.push(Evidence {
+                profile_id: profile.to_owned(),
+                target_id: item.target.bind.id.clone(),
+                qualified_name: item.target.qualified_name.clone(),
+                source_file: item.sidecar.source_relpath.clone(),
+                source_sha256: item.source_sha256,
+                sidecar_sha256: item.sidecar.sha256.clone(),
+                block_sha256: item.target.block_sha256.clone(),
+                facts,
+            });
+        }
     }
 
     // 4b. Emit honest `Kind::Declaration` entries for remaining bodyless,
@@ -972,13 +1893,8 @@ pub(crate) fn verify(
         "The Clang AST confirms this target is a bodyless, deleted, or pure-virtual declaration in this profile."
             .to_string(),
     ]);
-    let mut existing_ids: BTreeSet<String> = entries
-        .iter()
-        .filter(|e| e.profile_id == profile)
-        .map(|e| e.target_id.clone())
-        .collect();
     for item in decl_items {
-        if !existing_ids.insert(item.target.bind.id.clone()) {
+        if existing_idx.contains_key(&item.target.bind.id) {
             continue;
         }
         let live_src = match checked_files.get(&item.sidecar.source_relpath) {
@@ -1015,6 +1931,7 @@ pub(crate) fn verify(
             decl_kind_tag.to_string(),
             format!("ast-sha256:{}", item.summary.ast_body_sha256),
         ]);
+        existing_idx.insert(item.target.bind.id.clone(), entries.len());
         entries.push(Evidence {
             profile_id: profile.to_owned(),
             target_id: item.target.bind.id.clone(),
@@ -1102,7 +2019,7 @@ pub(crate) fn verify(
         let decl_queue = Mutex::new(VecDeque::from(decl_chunk_indices));
         let decl_results: Mutex<Vec<DeclChunkResult>> = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
-            for _ in 0..worker_count {
+            for _ in 0..subprocess_worker_count {
                 scope.spawn(|| loop {
                     let next = { decl_queue.lock().expect("decl antt queue").pop_front() };
                     let Some((chunk_idx, start, end)) = next else {
@@ -1168,6 +2085,16 @@ pub(crate) fn verify(
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+
     Ok(report)
 }
 
@@ -1195,27 +2122,53 @@ pub(crate) fn replay(
         )));
     }
 
-    if !ev["header_probe_inputs"].is_null() {
-        let header_src = ev["header_probe"]
-            .as_str()
-            .ok_or_else(|| fail("missing exits header_probe"))?;
-        let fresh = crate::probes::inputs(root, &compiler, flags, header_src)?;
-        if serde_json::to_value(fresh)? != ev["header_probe_inputs"] {
-            return Err(fail(format!(
-                "exits header probe inputs changed in {profile}, repeat extraction"
-            )));
-        }
-    }
-
-    let probes = ev["source_probes"]
-        .as_object()
-        .ok_or_else(|| fail("missing exits source_probes"))?;
     let dep_table: Vec<&str> = ev["dep_path_table"]
         .as_array()
         .ok_or_else(|| fail("missing exits dep_path_table"))?
         .iter()
         .map(|v| v.as_str().ok_or_else(|| fail("invalid exits dep_path_table entry")))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut sha_cache: BTreeMap<String, String> = BTreeMap::new();
+
+    if !ev["header_probe_inputs"].is_null() {
+        let header_src = ev["header_probe"]
+            .as_str()
+            .ok_or_else(|| fail("missing exits header_probe"))?;
+        if ev["header_probe_inputs"]["probe_sha256"].as_str()
+            != Some(sha256_bytes(header_src.as_bytes()).as_str())
+        {
+            return Err(fail(format!(
+                "exits header probe digest mismatch in {profile}, repeat extraction"
+            )));
+        }
+        let header_indices = ev["header_dep_indices"]
+            .as_array()
+            .ok_or_else(|| fail("missing exits header_dep_indices"))?;
+        let mut hpaths = Vec::with_capacity(header_indices.len());
+        for idx_val in header_indices {
+            let idx = idx_val
+                .as_u64()
+                .ok_or_else(|| fail("invalid exits header dep index"))? as usize;
+            let key = *dep_table
+                .get(idx)
+                .ok_or_else(|| fail("out-of-bounds exits header dep index"))?;
+            hpaths.push(key);
+        }
+        let expected_deps_sha = ev["header_probe_inputs"]["dependencies_sha256"]
+            .as_str()
+            .ok_or_else(|| fail("missing exits header dependencies_sha256"))?;
+        verify_dep_paths_replay(
+            root,
+            &hpaths,
+            expected_deps_sha,
+            &mut sha_cache,
+            &format!("exits header probe in {profile}"),
+        )?;
+    }
+
+    let probes = ev["source_probes"]
+        .as_object()
+        .ok_or_else(|| fail("missing exits source_probes"))?;
     let dep_indices = ev["source_dep_indices"]
         .as_object()
         .ok_or_else(|| fail("missing exits source_dep_indices"))?;
@@ -1228,7 +2181,6 @@ pub(crate) fn replay(
     // Verify every probed source TU's live source SHA-256, probe text SHA-256,
     // and full transitive dependency closure SHA-256 (caching each unique file
     // hash once per profile replay).
-    let mut sha_cache: BTreeMap<String, String> = BTreeMap::new();
     for (rel, entry) in probes {
         let expected_probe = format!("#include \"{}\"\n", probe_relpath(rel));
         if entry["probe"].as_str() != Some(expected_probe.as_str())
@@ -1256,7 +2208,7 @@ pub(crate) fn replay(
             .get(rel)
             .and_then(Value::as_array)
             .ok_or_else(|| fail(format!("missing exits dep indices for {rel} in {profile}")))?;
-        let mut live_deps = BTreeMap::new();
+        let mut paths = Vec::with_capacity(indices.len());
         for idx_val in indices {
             let idx = idx_val
                 .as_u64()
@@ -1264,31 +2216,18 @@ pub(crate) fn replay(
             let key = *dep_table
                 .get(idx)
                 .ok_or_else(|| fail("out-of-bounds exits dep index"))?;
-            let dep_sha = match sha_cache.get(key) {
-                Some(sha) => sha.clone(),
-                None => {
-                    let path = if Path::new(key).is_absolute() {
-                        Path::new(key).canonicalize().map_err(fail)?
-                    } else {
-                        let canon = root.join(key).canonicalize().map_err(fail)?;
-                        if !canon.starts_with(root) {
-                            return Err(fail(format!("exits dep path escapes root: {key}")));
-                        }
-                        canon
-                    };
-                    let sha = sha256_file(&path)?;
-                    sha_cache.insert(key.to_string(), sha.clone());
-                    sha
-                }
-            };
-            live_deps.insert(key.to_string(), dep_sha);
+            paths.push(key);
         }
-        let live_deps_sha = canonical_json_sha256(&live_deps)?;
-        if entry["probe_inputs"]["dependencies_sha256"].as_str() != Some(live_deps_sha.as_str()) {
-            return Err(fail(format!(
-                "exits source TU dependencies changed for {rel} in {profile}, repeat extraction"
-            )));
-        }
+        let expected_deps_sha = entry["probe_inputs"]["dependencies_sha256"]
+            .as_str()
+            .ok_or_else(|| fail(format!("missing exits dependencies_sha256 for {rel}")))?;
+        verify_dep_paths_replay(
+            root,
+            &paths,
+            expected_deps_sha,
+            &mut sha_cache,
+            &format!("exits source TU {rel} in {profile}"),
+        )?;
     }
     Ok(())
 }
@@ -1350,12 +2289,17 @@ mod tests {
             "src/json/formatter.cc",
             "src/util/log.cc",
         ]);
-        let sidecars: Vec<_> = all_sidecars
-            .into_iter()
-            .filter(|sc| sample_sources.contains(sc.source_relpath.as_str()))
-            .collect();
+        let sidecars: Vec<_> = if std::env::var_os("SEASTAR_EXITS_ALL").is_some() {
+            all_sidecars
+        } else {
+            all_sidecars
+                .into_iter()
+                .filter(|sc| sample_sources.contains(sc.source_relpath.as_str()))
+                .collect()
+        };
         let mut entries = Vec::new();
         let mut declaration_witnesses = Vec::new();
+        let mut m2_witnesses = Vec::new();
         let builds = std::env::var_os("CONTRACTS_TEST_CMAKE_DIR").map(std::path::PathBuf::from);
         let runner = AnTTRunner::discover().unwrap();
         let report = verify(
@@ -1366,24 +2310,35 @@ mod tests {
             "c++23-dev",
             &mut entries,
             &mut declaration_witnesses,
+            &mut m2_witnesses,
             builds.as_deref(),
         )
         .unwrap();
         let count = report["evidence"]["verified_count"].as_u64().unwrap();
-        let decl_count = entries
-            .iter()
-            .filter(|e| e.facts.contains_key(&Kind::Declaration))
-            .count() as u64;
+        let decl_count = report["evidence"]["declaration_only_count"].as_u64().unwrap();
         let classes = report["evidence"]["class_counts"].as_object().unwrap();
         eprintln!(
-            "exits sample c++23-dev: {count} verified targets + {decl_count} decl ({} decl witnesses), classes={}",
+            "exits sample c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses), classes={}, closure={}, progress={}, functional={}, m2={}",
             declaration_witnesses.len(),
-            report["evidence"]["class_counts"]
+            report["evidence"]["class_counts"],
+            report["evidence"]["closure_summary"],
+            report["evidence"]["progress_summary"],
+            report["evidence"]["functional_summary"],
+            report["evidence"]["m2_summary"]
         );
         assert_eq!(declaration_witnesses.len() as u64, decl_count);
+        assert!(
+            m2_witnesses.len() as u64 * 100 >= count * 98,
+            "expected >=98% M2 witnesses, got {}/{}",
+            m2_witnesses.len(),
+            count
+        );
         let mut catalog = contracts_incremental::obligations::Catalog::new(entries.clone()).unwrap();
         for w in declaration_witnesses {
             catalog.add_declaration_witness(w).unwrap();
+        }
+        for (w, f) in m2_witnesses {
+            catalog.add_m2_preservation(w, f).unwrap();
         }
         assert!(count >= 150, "expected >=150 verified exit targets in sample slice, got {count}");
         assert!(classes.contains_key("noexcept-acyclic"));
@@ -1395,10 +2350,16 @@ mod tests {
         assert_eq!(prog_summary["discharged_by_safety"], json!(false));
         assert!(prog_summary["tier0_count"].as_u64().unwrap() > 0);
         assert!(prog_summary["tier1_count"].as_u64().unwrap() > 0);
-        assert!(report["evidence"]["closure_summary"]["closed_acyclic_count"]
+        let closed = report["evidence"]["closure_summary"]["closed_acyclic_count"]
             .as_u64()
-            .unwrap()
-            > 0);
+            .unwrap();
+        assert!(closed > 0);
+        if std::env::var_os("SEASTAR_EXITS_ALL").is_some() {
+            assert!(
+                closed * 100 >= count * 95,
+                "expected >=95% closure on full profile, got {closed}/{count}"
+            );
+        }
         let progress_facts: Vec<_> = entries
             .iter()
             .filter_map(|e| e.facts.get(&Kind::Progress))
@@ -1422,10 +2383,10 @@ mod tests {
         }));
         let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
-        // Negative controls: tampering with header probe digest, include tree digest,
+        // Negative controls: tampering with header probe dependency digest, include tree digest,
         // or source TU dependency closure digest must all fail replay.
         let mut tampered = report.clone();
-        tampered["evidence"]["header_probe_inputs"]["preprocessed_sha256"] = json!("0".repeat(64));
+        tampered["evidence"]["header_probe_inputs"]["dependencies_sha256"] = json!("0".repeat(64));
         assert!(replay(&root, &batch, &tampered).is_err());
         let mut tampered_tree = report.clone();
         tampered_tree["evidence"]["include_tree_sha256"] = json!("0".repeat(64));

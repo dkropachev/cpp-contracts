@@ -29,16 +29,25 @@ use crate::error::VerifyError;
 pub enum CppProgressTier {
     /// Tier 0: acyclic synchronous function (`Temporal.antt::descend`).
     AcyclicSyncTermination,
+    /// Tier 0: synchronous function whose loops/recursion are discharged via
+    /// structurally bounded loop induction or explicit `//@ decreases(rank)`
+    /// (`Temporal.antt::descend`).
+    BoundedLoopTermination,
     /// Tier 1: C++20 coroutine under cooperative reactor fairness (`Temporal.antt::compose`
     /// + omission refutation `Temporal.antt::propagate`).
     CoroutineFairResumption,
+    /// Tier 1: `future<T>` continuation-passing async function under cooperative
+    /// reactor fairness (`Temporal.antt::compose` + omission refutation `Temporal.antt::propagate`).
+    FutureContinuationFairResumption,
 }
 
 impl CppProgressTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AcyclicSyncTermination => "tier0-acyclic-sync-termination",
+            Self::BoundedLoopTermination => "tier0-bounded-loop-termination",
             Self::CoroutineFairResumption => "tier1-coroutine-fair-resumption",
+            Self::FutureContinuationFairResumption => "tier1-future-continuation-fair-resumption",
         }
     }
 }
@@ -63,10 +72,33 @@ pub fn classify_cpp_progress(
     is_cyclic: bool,
     is_closure_closed: bool,
 ) -> Option<CppProgressObligation> {
+    classify_cpp_progress_with_decreases(
+        target_id,
+        qualified_name,
+        summary,
+        is_cyclic,
+        is_closure_closed,
+        &[],
+    )
+}
+
+/// Classify progress with optional explicit `//@ decreases <rank>` sidecar clauses.
+pub fn classify_cpp_progress_with_decreases(
+    target_id: &str,
+    qualified_name: &str,
+    summary: &CppExitSummary,
+    is_cyclic: bool,
+    is_closure_closed: bool,
+    decreases_clauses: &[&str],
+) -> Option<CppProgressObligation> {
     if summary.is_deleted || summary.is_pure_virtual || (!summary.has_body && !summary.is_defaulted)
     {
         return None;
     }
+
+    let has_valid_decreases = decreases_clauses
+        .iter()
+        .any(|c| !c.trim().is_empty() && c.trim() != "true" && c.trim() != "false");
 
     if summary.has_coroutine {
         // Tier 1: suspending C++20 coroutine under Seastar cooperative reactor fairness.
@@ -85,11 +117,94 @@ pub fn classify_cpp_progress(
         });
     }
 
-    // Looping, goto-containing, inline-asm, or SCC-cyclic functions CANNOT claim
-    // Tier 0 acyclic termination (must remain honestly unproved for progress without
-    // an explicit `decreases(rank)` ranking function).
-    if summary.has_loops || summary.has_goto || summary.has_inline_asm || is_cyclic {
+    // Inline assembly cannot claim AST-level termination without explicit premises.
+    if summary.has_inline_asm {
         return None;
+    }
+
+    // `future<T>` continuation-passing async functions (strictly gated on AST return type):
+    // if acyclic, they terminate synchronously returning a future; if looping/combinator-based
+    // without `goto`, discharge Tier 1 cooperative continuation fairness.
+    if summary.returns_future && (summary.has_loops || is_cyclic) && !summary.has_goto {
+        let mut premises: BTreeSet<String> = TIER1_ASYNC_DEFAULT_PREMISES
+            .iter()
+            .map(|p| format!("fairness-premise:{p}"))
+            .collect();
+        premises.insert(
+            "progress.discharged_by_safety == false; tier1-future-continuation-fairness"
+                .to_string(),
+        );
+        return Some(CppProgressObligation {
+            target_id: target_id.to_string(),
+            qualified_name: qualified_name.to_string(),
+            tier: CppProgressTier::FutureContinuationFairResumption,
+            closure_verified: is_closure_closed,
+            premises,
+        });
+    }
+
+    // Goto-containing functions cannot claim Tier 0 termination without explicit `decreases`.
+    if summary.has_goto && !has_valid_decreases {
+        return None;
+    }
+
+    // Cyclic recursion requires an explicit `//@ decreases <rank>` clause.
+    if is_cyclic {
+        if !has_valid_decreases {
+            return None;
+        }
+        let mut premises = BTreeSet::new();
+        premises.insert("progress.discharged_by_safety == false; tier0-decreases-descend".to_string());
+        for d in decreases_clauses {
+            if !d.trim().is_empty() {
+                premises.insert(format!("decreases-rank:{}", d.trim()));
+            }
+        }
+        return Some(CppProgressObligation {
+            target_id: target_id.to_string(),
+            qualified_name: qualified_name.to_string(),
+            tier: CppProgressTier::BoundedLoopTermination,
+            closure_verified: is_closure_closed,
+            premises,
+        });
+    }
+
+    // Loop-containing synchronous functions: admit ONLY when every loop is
+    // structurally bounded (range-for / monotonic induction / shrinking container)
+    // OR an explicit `//@ decreases <rank>` clause is supplied.
+    if summary.has_loops {
+        let all_loops_bounded =
+            summary.bounded_loop_count > 0 && summary.unbounded_loop_count == 0;
+        if !all_loops_bounded && !has_valid_decreases {
+            return None;
+        }
+        let mut premises = BTreeSet::new();
+        premises.insert(
+            "progress.discharged_by_safety == false; tier0-bounded-loop-descend".to_string(),
+        );
+        if all_loops_bounded {
+            premises.insert(format!(
+                "structural-bounded-loops:{}",
+                summary.bounded_loop_count
+            ));
+        }
+        for d in decreases_clauses {
+            if !d.trim().is_empty() {
+                premises.insert(format!("decreases-rank:{}", d.trim()));
+            }
+        }
+        if is_closure_closed {
+            premises.insert("closure-verified:bounded-call-depth".to_string());
+        } else {
+            premises.insert("delegated-callees-terminate".to_string());
+        }
+        return Some(CppProgressObligation {
+            target_id: target_id.to_string(),
+            qualified_name: qualified_name.to_string(),
+            tier: CppProgressTier::BoundedLoopTermination,
+            closure_verified: is_closure_closed,
+            premises,
+        });
     }
 
     let mut premises = BTreeSet::new();
@@ -170,6 +285,8 @@ mod tests {
             branch_count: 0,
             raii_local_count: 0,
             has_loops: false,
+            bounded_loop_count: 0,
+            unbounded_loop_count: 0,
             has_goto: false,
             has_throw_expr: false,
             has_uncaught_throw: false,
@@ -178,10 +295,17 @@ mod tests {
             has_raw_cast: false,
             has_new_delete: false,
             has_coroutine: false,
+            returns_future: false,
+            is_directly_self_recursive: false,
             suspension_points: 0,
             first_party_callees: BTreeSet::new(),
+            qualified_first_party_callees: BTreeSet::new(),
+            callee_signatures: std::collections::BTreeMap::new(),
+            destructor_types: BTreeSet::new(),
+            external_destructors: BTreeSet::new(),
             std_callees: BTreeSet::new(),
             external_callees: BTreeSet::new(),
+            functional: Default::default(),
             ast_body_sha256: "b".repeat(64),
         }
     }
@@ -197,10 +321,38 @@ mod tests {
         // Cyclic recursion MUST NOT receive Tier 0 termination.
         assert!(classify_cpp_progress("id_cyc", "seastar::rec", &s_acyclic, true, false).is_none());
 
-        // Loops MUST NOT receive Tier 0 termination without explicit decreases(rank).
+        // Unbounded loops MUST NOT receive Tier 0 termination without explicit decreases(rank).
         let mut s_loop = base_summary();
         s_loop.has_loops = true;
+        s_loop.unbounded_loop_count = 1;
         assert!(classify_cpp_progress("id_loop", "seastar::lp", &s_loop, false, false).is_none());
+
+        // Structurally bounded loops receive Tier 0 bounded-loop termination via Temporal.antt::descend.
+        let mut s_bounded = base_summary();
+        s_bounded.has_loops = true;
+        s_bounded.bounded_loop_count = 1;
+        let ob = classify_cpp_progress("id_blp", "seastar::blp", &s_bounded, false, true).unwrap();
+        assert_eq!(ob.tier, CppProgressTier::BoundedLoopTermination);
+
+        // Explicit `//@ decreases` discharges unbounded loops and cyclic recursion.
+        let od = classify_cpp_progress_with_decreases(
+            "id_dec",
+            "seastar::dec",
+            &s_loop,
+            false,
+            false,
+            &["n"],
+        )
+        .unwrap();
+        assert_eq!(od.tier, CppProgressTier::BoundedLoopTermination);
+
+        // Future-returning looping function receives Tier 1 cooperative continuation fairness.
+        let mut s_fut = base_summary();
+        s_fut.has_loops = true;
+        s_fut.unbounded_loop_count = 1;
+        s_fut.returns_future = true;
+        let of = classify_cpp_progress("id_fut", "seastar::fut_lp", &s_fut, false, false).unwrap();
+        assert_eq!(of.tier, CppProgressTier::FutureContinuationFairResumption);
 
         // Coroutines receive Tier 1 with cooperative reactor fairness premises.
         let mut s_coro = base_summary();

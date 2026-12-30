@@ -114,6 +114,7 @@ struct TuTask<'a> {
 struct TuOutput {
     relpath: String,
     include: IncludeProbe,
+    deps: BTreeMap<String, String>,
     deleted: BTreeMap<String, DeletedDeclaration>,
     members: BTreeMap<String, Member>,
     constructors: BTreeMap<String, contracts_frontend_cpp::members::CompleteConstructor>,
@@ -188,12 +189,14 @@ fn run_tu(
 
     let mut deleted = BTreeMap::new();
     let mut batch = contracts_frontend_cpp::members::MemberBatch::default();
+    let mut tu_deps = BTreeMap::new();
 
     if !task.del_targets.is_empty() {
-        run_ast("src_del", &mut |stdout| {
+        let (_, deps) = run_ast("src_del", &mut |stdout| {
             deleted = extract_deleted(root, BufReader::new(stdout), &task.del_targets)?;
             Ok(())
         })?;
+        tu_deps = deps;
     }
     if !task.mem_targets.is_empty() {
         let (probe, deps) = run_ast("src_mem", &mut |stdout| {
@@ -202,11 +205,13 @@ fn run_tu(
             Ok(())
         })?;
         crate::dispatch::resolve(&mut batch, root, &probe, profile, flags, &["", "include", "src"], &deps)?;
+        tu_deps = deps;
     }
 
     Ok(TuOutput {
         relpath: rel.clone(),
         include,
+        deps: tu_deps,
         deleted,
         members: batch.members,
         constructors: batch.constructors,
@@ -309,6 +314,9 @@ pub(crate) fn verify(
     outputs.sort_by(|a, b| a.relpath.cmp(&b.relpath));
 
     let mut probes_map = BTreeMap::new();
+    let mut dep_path_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dep_path_table: Vec<String> = Vec::new();
+    let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut del_verified = Vec::new();
     let mut del_rows = Vec::new();
     let mut mem_proofs = Vec::new();
@@ -384,6 +392,21 @@ pub(crate) fn verify(
             });
         }
         if del_verified.len() > before_del || mem_proofs.len() > before_mem || !out.dispatch.is_empty() {
+            let indices = out
+                .deps
+                .keys()
+                .map(|key| {
+                    if let Some(&idx) = dep_path_to_idx.get(key) {
+                        idx
+                    } else {
+                        let idx = dep_path_table.len();
+                        dep_path_table.push(key.clone());
+                        dep_path_to_idx.insert(key.clone(), idx);
+                        idx
+                    }
+                })
+                .collect();
+            source_dep_indices.insert(out.relpath.clone(), indices);
             probes_map.insert(out.relpath.clone(), &out.include);
         }
     }
@@ -414,11 +437,15 @@ pub(crate) fn verify(
             .to_string(),
     ]);
 
+    let inc_tree_sha = crate::exits::include_tree_sha256(root, &flags)?;
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
         "flags": flags,
+        "include_tree_sha256": inc_tree_sha,
         "probes": probes_map,
+        "dep_path_table": dep_path_table,
+        "source_dep_indices": source_dep_indices,
         "deleted_targets": del_verified,
         "pure_virtual_declarations": declarations.iter().map(|d| d.record()).collect::<Vec<_>>(),
         "member_targets": mem_proofs,
@@ -570,14 +597,86 @@ pub(crate) fn replay(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("source TU replay requires pinned Clang"));
     }
-    if report["evidence"]["flags"] != json!(batch.flags) {
+    let ev = &report["evidence"];
+    if ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "source TU flags changed in {profile}, repeat extraction"
         )));
     }
     let flags = &batch.flags;
-    crate::dispatch::replay(&report["evidence"])?;
-    let probes = checked_probes(&report["evidence"])?;
+    crate::dispatch::replay(ev)?;
+    let probes = checked_probes(ev)?;
+    if let (Some(saved_tree), Some(dep_table_v), Some(dep_indices_v)) = (
+        ev.get("include_tree_sha256").and_then(Value::as_str),
+        ev.get("dep_path_table").and_then(Value::as_array),
+        ev.get("source_dep_indices").and_then(Value::as_object),
+    ) {
+        let live_tree = crate::exits::include_tree_sha256(root, flags)?;
+        if saved_tree != live_tree {
+            return Err(fail(format!(
+                "source TU include tree changed in {profile}, repeat extraction"
+            )));
+        }
+        let dep_table: Vec<&str> = dep_table_v
+            .iter()
+            .map(|v| v.as_str().ok_or_else(|| fail("invalid source TU dep_path_table entry")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if probes.len() != dep_indices_v.len() {
+            return Err(fail(format!(
+                "source TU probes/dep_indices mismatch in {profile}"
+            )));
+        }
+        let mut sha_cache: BTreeMap<String, String> = BTreeMap::new();
+        for (rel, entry) in probes {
+            let expected_probe = format!("#include \"{}\"\n", probe_relpath(rel));
+            if entry["probe"].as_str() != Some(expected_probe.as_str())
+                || entry["probe_inputs"]["probe_sha256"].as_str()
+                    != Some(contracts_schema::sha256_bytes(expected_probe.as_bytes()).as_str())
+            {
+                return Err(fail(format!(
+                    "source TU probe mismatch for {rel} in {profile}"
+                )));
+            }
+            let live_src = match sha_cache.get(rel) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let sha = sha256_file(&strict_contained_path(root, rel)?)?;
+                    sha_cache.insert(rel.clone(), sha.clone());
+                    sha
+                }
+            };
+            if entry["source_sha256"].as_str() != Some(live_src.as_str()) {
+                return Err(fail(format!(
+                    "source TU file changed for {rel} in {profile}, repeat extraction"
+                )));
+            }
+            let indices = dep_indices_v
+                .get(rel)
+                .and_then(Value::as_array)
+                .ok_or_else(|| fail(format!("missing source TU dep indices for {rel}")))?;
+            let mut paths = Vec::with_capacity(indices.len());
+            for idx_val in indices {
+                let idx = idx_val
+                    .as_u64()
+                    .ok_or_else(|| fail("invalid source TU dep index"))? as usize;
+                let key = *dep_table
+                    .get(idx)
+                    .ok_or_else(|| fail("out-of-bounds source TU dep index"))?;
+                paths.push(key);
+            }
+            let expected_deps_sha = entry["probe_inputs"]["dependencies_sha256"]
+                .as_str()
+                .ok_or_else(|| fail(format!("missing source TU dependencies_sha256 for {rel}")))?;
+            crate::exits::verify_dep_paths_replay(
+                root,
+                &paths,
+                expected_deps_sha,
+                &mut sha_cache,
+                &format!("source TU {rel} in {profile}"),
+            )?;
+        }
+        return Ok(());
+    }
     let work: Vec<(&str, &Value)> = probes.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let queue = Mutex::new(VecDeque::from(work));
     let err: Mutex<Option<SeastarError>> = Mutex::new(None);
@@ -750,7 +849,7 @@ mod tests {
             .next()
             .unwrap()
             .clone();
-        tampered["evidence"]["probes"][&first_key]["probe_inputs"]["preprocessed_sha256"] =
+        tampered["evidence"]["probes"][&first_key]["probe_inputs"]["dependencies_sha256"] =
             json!("0".repeat(64));
         assert!(replay(&root, &batch, &tampered).is_err());
     }

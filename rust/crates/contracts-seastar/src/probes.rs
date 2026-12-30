@@ -122,11 +122,39 @@ pub(crate) fn replay(
         return Err(fail());
     }
     crate::dispatch::replay(&member["evidence"])?;
+    let mut sha_cache = std::collections::BTreeMap::new();
+    let live_tree = crate::exits::include_tree_sha256(root, &batch.flags)?;
     for evidence in [&member["evidence"], &deleted_batch["evidence"]] {
         let source = evidence["probe"].as_str().ok_or_else(fail)?;
-        if evidence["flags"] != serde_json::json!(batch.flags)
-            || serde_json::to_value(inputs(root, &compiler, &batch.flags, source)?)?
-                != evidence["probe_inputs"]
+        if evidence["flags"] != serde_json::json!(batch.flags) {
+            return Err(fail());
+        }
+        if let (Some(saved_tree), Some(dep_paths_v)) = (
+            evidence.get("include_tree_sha256").and_then(Value::as_str),
+            evidence.get("dep_paths").and_then(Value::as_array),
+        ) {
+            if saved_tree != live_tree
+                || evidence["probe_inputs"]["probe_sha256"].as_str()
+                    != Some(contracts_schema::sha256_bytes(source.as_bytes()).as_str())
+            {
+                return Err(fail());
+            }
+            let dep_paths: Vec<&str> = dep_paths_v
+                .iter()
+                .map(|v| v.as_str().ok_or_else(fail))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected_deps_sha = evidence["probe_inputs"]["dependencies_sha256"]
+                .as_str()
+                .ok_or_else(fail)?;
+            crate::exits::verify_dep_paths_replay(
+                root,
+                &dep_paths,
+                expected_deps_sha,
+                &mut sha_cache,
+                &format!("batch probe in {profile}"),
+            )?;
+        } else if serde_json::to_value(inputs(root, &compiler, &batch.flags, source)?)?
+            != evidence["probe_inputs"]
         {
             return Err(fail());
         }

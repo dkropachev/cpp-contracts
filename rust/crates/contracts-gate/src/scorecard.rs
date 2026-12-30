@@ -22,9 +22,11 @@ pub const SCORECARD_KIND: &str = "verification-coverage-scorecard";
 #[serde(deny_unknown_fields)]
 pub struct BreadthMetrics {
     pub total_targets: usize,
+    pub implemented_definitions: usize,
     pub checked_targets: usize,
     pub missing_targets: usize,
     pub inventory_coverage_pct: f64,
+    pub definition_coverage_pct: f64,
     pub declared_profiles: usize,
     pub examined_profiles: usize,
     pub unexamined_profiles: usize,
@@ -528,6 +530,9 @@ pub fn build_scorecard_from_reports(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
+    let implemented_definitions = total_targets.saturating_sub(l0_declaration_only);
+    let checked_definitions = checked_targets.saturating_sub(l0_declaration_only);
+
     let mut card = VerificationScorecard {
         schema_version: SCORECARD_SCHEMA_VERSION,
         kind: SCORECARD_KIND.to_string(),
@@ -536,9 +541,11 @@ pub fn build_scorecard_from_reports(
         source_revision,
         breadth: BreadthMetrics {
             total_targets,
+            implemented_definitions,
             checked_targets,
             missing_targets,
             inventory_coverage_pct: pct(checked_targets, total_targets),
+            definition_coverage_pct: pct(checked_definitions, implemented_definitions),
             declared_profiles,
             examined_profiles,
             unexamined_profiles,
@@ -759,6 +766,7 @@ pub fn render_scorecard_markdown(
     ));
 
     let total = card.breadth.total_targets;
+    let defs = card.breadth.implemented_definitions;
     let l2_val = match &card.depth.l2_spec_richness {
         Some(sr) => format!(
             "**{:.1}%** (`{} / {}` concrete; `{}` opaque, `{}` throws/decl, `{}` pending)",
@@ -772,9 +780,10 @@ pub fn render_scorecard_markdown(
         None => "not scanned (pass `--root` with sidecars)".to_string(),
     };
     let l4_val = format!(
-        "`{} / {}` (`{:.1}%`) source+preservation | `{}` projections | `{}` M2 pilots (`{}` replayed)",
+        "`{} / {}` (`{:.1}%` defs, `{:.1}%` total) source+preservation | `{}` projections | `{}` M2 pilots (`{}` replayed)",
         card.depth.l4_source_and_preservation,
-        total,
+        defs,
+        pct(card.depth.l4_source_and_preservation, defs),
         pct(card.depth.l4_source_and_preservation, total),
         card.depth.l4_production_projections,
         card.depth.l4_matrix_pilots,
@@ -833,10 +842,11 @@ pub fn render_scorecard_markdown(
             pct(card.depth.l0_declaration_only, total),
         ));
         out.push_str(&format!(
-            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** (`{} / {}`) | `{}` |\n",
-            pct(card.depth.l1_exits, total),
+            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total) | `{}` |\n",
+            pct(card.depth.l1_exits, defs),
             card.depth.l1_exits,
-            total,
+            defs,
+            pct(card.depth.l1_exits, total),
             fmt_delta(cmp.l1_exits_delta),
         ));
         out.push_str(&format!(
@@ -846,10 +856,11 @@ pub fn render_scorecard_markdown(
                 .unwrap_or_else(|| "n/a".into()),
         ));
         out.push_str(&format!(
-            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** (`{} / {}`, `{}` member-eq, `{}` decisions) | `{}` |\n",
-            pct(card.depth.l3_source_contracts, total),
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions) | `{}` |\n",
+            pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
-            total,
+            defs,
+            pct(card.depth.l3_source_contracts, total),
             card.depth.l3_member_equations,
             card.depth.l3_finite_decisions,
             fmt_delta(cmp.l3_source_contracts_delta),
@@ -860,10 +871,11 @@ pub fn render_scorecard_markdown(
             fmt_delta(cmp.l4_production_projections_delta),
         ));
         out.push_str(&format!(
-            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** (`{} / {}`, `discharged_by_safety=false`) | `{}` |\n",
-            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `discharged_by_safety=false`) | `{}` |\n",
+            pct(card.progress.tier0_and_tier1_progress_facts, defs),
             card.progress.tier0_and_tier1_progress_facts,
-            total,
+            defs,
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
             fmt_delta(cmp.progress_facts_delta),
         ));
         out.push_str(&format!(
@@ -910,19 +922,21 @@ pub fn render_scorecard_markdown(
             pct(card.depth.l0_declaration_only, total),
         ));
         out.push_str(&format!(
-            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** (`{} / {}`) |\n",
-            pct(card.depth.l1_exits, total),
+            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total) |\n",
+            pct(card.depth.l1_exits, defs),
             card.depth.l1_exits,
-            total,
+            defs,
+            pct(card.depth.l1_exits, total),
         ));
         out.push_str(&format!(
             "| **2. Depth (L2)** | Concrete Spec Ratio *(anti-vanity)* | {l2_val} |\n",
         ));
         out.push_str(&format!(
-            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** (`{} / {}`, `{}` member-eq, `{}` decisions) |\n",
-            pct(card.depth.l3_source_contracts, total),
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions) |\n",
+            pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
-            total,
+            defs,
+            pct(card.depth.l3_source_contracts, total),
             card.depth.l3_member_equations,
             card.depth.l3_finite_decisions,
         ));
@@ -930,10 +944,11 @@ pub fn render_scorecard_markdown(
             "| **2. Depth (L4)** | Executable Preservation (M2) | {l4_val} |\n",
         ));
         out.push_str(&format!(
-            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** (`{} / {}`, `discharged_by_safety=false`) |\n",
-            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `discharged_by_safety=false`) |\n",
+            pct(card.progress.tier0_and_tier1_progress_facts, defs),
             card.progress.tier0_and_tier1_progress_facts,
-            total,
+            defs,
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
         ));
         out.push_str(&format!(
             "| **3. Progress** | Tier 2 Protocols & Omission Refutation | `{}` protocols (`{}` lassos, `{}` AnTT theorems) |\n",
@@ -962,6 +977,7 @@ pub fn render_scorecard_table(
     comparison: Option<&ScorecardComparison>,
 ) -> String {
     let total = card.breadth.total_targets;
+    let defs = card.breadth.implemented_definitions;
     let mut lines = vec![
         format!(
             "Verification Scorecard: {} ({}) rev={} verdict={} complete={}",
@@ -972,10 +988,12 @@ pub fn render_scorecard_table(
             card.trust.whole_project_complete
         ),
         format!(
-            "  1. Breadth     : {:5.1}% ({}/{}) profiles={}/{}",
+            "  1. Breadth     : {:5.1}% ({}/{}) defs={:.1}% ({} impl) profiles={}/{}",
             card.breadth.inventory_coverage_pct,
             card.breadth.checked_targets,
             total,
+            card.breadth.definition_coverage_pct,
+            defs,
             card.breadth.examined_profiles,
             card.breadth.declared_profiles,
         ),
@@ -986,10 +1004,11 @@ pub fn render_scorecard_table(
             total,
         ),
         format!(
-            "  2. Depth L1    : {:5.1}% ({}/{}) exits/cleanup/boundaries",
-            pct(card.depth.l1_exits, total),
+            "  2. Depth L1    : {:5.1}% defs ({}/{}, {:.1}% total) exits/cleanup/boundaries",
+            pct(card.depth.l1_exits, defs),
             card.depth.l1_exits,
-            total,
+            defs,
+            pct(card.depth.l1_exits, total),
         ),
         match &card.depth.l2_spec_richness {
             Some(sr) => format!(
@@ -1004,26 +1023,29 @@ pub fn render_scorecard_table(
             None => "  2. Depth L2    : n/a (pass --root to scan sidecar spec richness)".into(),
         },
         format!(
-            "  2. Depth L3    : {:5.1}% ({}/{}) source-contracts ({} member-eq, {} decisions)",
-            pct(card.depth.l3_source_contracts, total),
+            "  2. Depth L3    : {:5.1}% defs ({}/{}, {:.1}% total) source-contracts ({} member-eq, {} decisions)",
+            pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
-            total,
+            defs,
+            pct(card.depth.l3_source_contracts, total),
             card.depth.l3_member_equations,
             card.depth.l3_finite_decisions,
         ),
         format!(
-            "  2. Depth L4    : {:5.1}% ({}/{}) source+preservation ({} projections, {} M2 pilots)",
-            pct(card.depth.l4_source_and_preservation, total),
+            "  2. Depth L4    : {:5.1}% defs ({}/{}, {:.1}% total) source+preservation ({} projections, {} M2 pilots)",
+            pct(card.depth.l4_source_and_preservation, defs),
             card.depth.l4_source_and_preservation,
-            total,
+            defs,
+            pct(card.depth.l4_source_and_preservation, total),
             card.depth.l4_production_projections,
             card.depth.l4_matrix_pilots,
         ),
         format!(
-            "  3. Progress    : {:5.1}% ({}/{}) Tier 0+1 | {} Tier 2 protocols ({} lassos) | discharged_by_safety=false",
-            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            "  3. Progress    : {:5.1}% defs ({}/{}, {:.1}% total) Tier 0+1 | {} Tier 2 protocols ({} lassos) | discharged_by_safety=false",
+            pct(card.progress.tier0_and_tier1_progress_facts, defs),
             card.progress.tier0_and_tier1_progress_facts,
-            total,
+            defs,
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
             card.progress.tier2_protocols,
             card.progress.tier2_omission_lassos,
         ),
@@ -1188,6 +1210,8 @@ mod tests {
             .unwrap();
         assert_eq!(card.breadth.checked_targets, 50206);
         assert_eq!(card.breadth.total_targets, 53736);
+        assert_eq!(card.breadth.implemented_definitions, 51168);
+        assert_eq!(card.breadth.definition_coverage_pct, 93.1);
         assert_eq!(card.depth.l1_exits, 42666);
         assert_eq!(card.depth.l3_source_contracts, 1644);
         assert_eq!(card.depth.l4_matrix_pilots, 2);

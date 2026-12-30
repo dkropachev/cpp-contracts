@@ -32,6 +32,7 @@ pub enum ClauseKind {
     Invariant,
     Model,
     LoopInvariant,
+    Decreases,
     Proof,
 }
 
@@ -46,6 +47,7 @@ impl ClauseKind {
             Self::Invariant => "invariant",
             Self::Model => "model",
             Self::LoopInvariant => "loop-invariant",
+            Self::Decreases => "decreases",
             Self::Proof => "proof",
         }
     }
@@ -234,12 +236,18 @@ impl TargetBlock {
         self.clauses_of(ClauseKind::Model).collect()
     }
 
+    pub fn decreases(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::Decreases).collect()
+    }
+
     /// Classify the L2 specification richness of this target block (anti-vanity metric).
     pub fn spec_richness(&self) -> TargetSpecRichness {
         if self.status != AnnotationStatus::Ready {
             return TargetSpecRichness::Pending;
         }
-        if !self.models().is_empty() {
+        if !self.models().is_empty()
+            && self.models().iter().any(|m| model_is_non_trivial(&m.text))
+        {
             return TargetSpecRichness::ConcreteFunctional;
         }
         let antt_names: std::collections::BTreeSet<&str> =
@@ -359,16 +367,37 @@ fn is_opaque_antt_call(expr: &str, antt_names: &std::collections::BTreeSet<&str>
     false
 }
 
+fn is_trivial_tautology(expr: &str) -> bool {
+    let e = expr.trim();
+    if e.is_empty() || e == "true" || e == "false" {
+        return true;
+    }
+    if let Some((lhs, rhs)) = e.split_once("==") {
+        if !lhs.contains('=') && !rhs.contains('=') && lhs.trim() == rhs.trim() {
+            return true;
+        }
+    }
+    false
+}
+
+fn model_is_non_trivial(text: &str) -> bool {
+    let Some((_, rhs)) = text.split_once('=') else {
+        return false;
+    };
+    let parts = split_top_level_conjuncts(rhs.trim());
+    parts.iter().any(|p| !is_trivial_tautology(p))
+}
+
 fn clause_is_concrete_functional(text: &str, antt_names: &std::collections::BTreeSet<&str>) -> bool {
     let t = text.trim();
-    if t.is_empty() || t == "true" || t == "false" {
+    if is_trivial_tautology(t) {
         return false;
     }
     // Split top-level conjunctions (`&&`) and accept if any conjunct is a non-trivial
     // non-opaque functional relation.
     for part in split_top_level_conjuncts(t) {
         let p = part.trim();
-        if p.is_empty() || p == "true" || p == "false" || is_opaque_antt_call(p, antt_names) {
+        if is_trivial_tautology(p) || is_opaque_antt_call(p, antt_names) {
             continue;
         }
         if p.contains("==")
@@ -1365,7 +1394,7 @@ pub fn parse_sidecar_str(
             match key {
                 "type" | "target" | "profiles" | "bind" | "status" | "pure" | "modifies"
                 | "throws" | "requires" | "ensures" | "ghost" | "antt" | "invariant"
-                | "model" | "loop-invariant" | "proof" => {
+                | "model" | "loop-invariant" | "decreases" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1400,6 +1429,7 @@ pub fn parse_sidecar_str(
                 "modifies",
                 "pure",
                 "loop-invariant",
+                "decreases",
             ] {
                 if let Some(entries) = grouped.get(forbidden) {
                     return Err(parse_err(
@@ -1938,6 +1968,11 @@ pub fn parse_sidecar_str(
                 }),
                 "loop-invariant" => clauses.push(ContractClause {
                     kind: ClauseKind::LoopInvariant,
+                    text: val.to_string(),
+                    line: ann.line,
+                }),
+                "decreases" => clauses.push(ContractClause {
+                    kind: ClauseKind::Decreases,
                     text: val.to_string(),
                     line: ann.line,
                 }),
