@@ -280,7 +280,7 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
     let mut features = Vec::new();
     let mut isa_needed = Vec::new();
     let mut pos = 0usize;
-    while pos.checked_add(12).is_some_and(|e| e <= data.len()) {
+    while pos < data.len() {
         let namesz = read_u32(data, pos)? as usize;
         let descsz = read_u32(data, pos + 4)? as usize;
         let ntype = read_u32(data, pos + 8)?;
@@ -299,10 +299,9 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
         }
         let name = &data[pos..name_end];
         // ELF64 aligns the descriptor offset, including the 12-byte header.
-        pos = name_end
-            .checked_add(7)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property name alignment overflow".to_string()))?
-            & !7;
+        pos = name_end.checked_add(7).ok_or_else(|| {
+            ExecError::Elf(".note.gnu.property name alignment overflow".to_string())
+        })? & !7;
         let desc_end = pos
             .checked_add(descsz)
             .ok_or_else(|| ExecError::Elf(".note.gnu.property desc offset overflow".to_string()))?;
@@ -312,15 +311,20 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             ));
         }
         let desc = &data[pos..desc_end];
-        pos = pos
-            .checked_add(desc_aligned)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property desc_aligned overflow".to_string()))?;
-        let name_trimmed = name.strip_suffix(b"\x00").unwrap_or(name);
-        if name_trimmed != b"GNU" || ntype != NT_GNU_PROPERTY_TYPE_0 {
+        pos = pos.checked_add(desc_aligned).ok_or_else(|| {
+            ExecError::Elf(".note.gnu.property desc_aligned overflow".to_string())
+        })?;
+        if pos > data.len() {
+            return Err(ExecError::Elf("truncated GNU note padding".to_string()));
+        }
+        if ntype != NT_GNU_PROPERTY_TYPE_0 {
             continue;
         }
+        if name != b"GNU\0" {
+            return Err(ExecError::Elf("invalid GNU property owner".to_string()));
+        }
         let mut dpos = 0usize;
-        while dpos.checked_add(8).is_some_and(|e| e <= desc.len()) {
+        while dpos < desc.len() {
             let pr_type = read_u32(desc, dpos)?;
             let pr_datasz = read_u32(desc, dpos + 4)? as usize;
             dpos += 8;
@@ -338,7 +342,17 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             dpos = dpos
                 .checked_add(pdata_aligned)
                 .ok_or_else(|| ExecError::Elf("GNU property cursor overflow".to_string()))?;
-            if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND && pr_datasz == 4 {
+            if dpos > desc.len() {
+                return Err(ExecError::Elf("truncated GNU property padding".to_string()));
+            }
+            if matches!(
+                pr_type,
+                GNU_PROPERTY_X86_FEATURE_1_AND | GNU_PROPERTY_X86_ISA_1_NEEDED
+            ) && pr_datasz != 4
+            {
+                return Err(ExecError::Elf("invalid x86 property size".to_string()));
+            }
+            if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND {
                 let bits = read_u32(pdata, 0)?;
                 if (bits & GNU_PROPERTY_X86_FEATURE_1_IBT) != 0 {
                     features.push("ibt".to_string());
@@ -346,7 +360,7 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
                 if (bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0 {
                     features.push("shstk".to_string());
                 }
-            } else if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED && pr_datasz == 4 {
+            } else if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED {
                 let bits = read_u32(pdata, 0)?;
                 if (bits & 0x1) != 0 {
                     isa_needed.push("x86-64-baseline".to_string());
@@ -992,6 +1006,20 @@ fn gnu_property_descriptor_alignment_includes_note_header() {
     let (features, _) = parse_gnu_property_note(&note).unwrap();
     assert_eq!(features, ["ibt"]);
     assert!(parse_gnu_property_note(&note[..note.len() - 1]).is_err());
+
+    let mut malformed = note.clone();
+    malformed[4] = 12;
+    assert!(parse_gnu_property_note(&malformed[..28]).is_err());
+    assert!(parse_gnu_property_note(&malformed).is_err());
+    malformed = note.clone();
+    malformed[0] = 3;
+    assert!(parse_gnu_property_note(&malformed).is_err());
+    malformed = note.clone();
+    malformed[20] = 3;
+    assert!(parse_gnu_property_note(&malformed).is_err());
+    malformed = note;
+    malformed.push(0);
+    assert!(parse_gnu_property_note(&malformed).is_err());
 }
 
 #[cfg(test)]
