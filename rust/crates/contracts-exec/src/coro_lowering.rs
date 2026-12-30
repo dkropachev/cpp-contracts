@@ -1228,15 +1228,14 @@ fn analyze_pre_split_coroutine(
         .map(|p| p.name.as_str())
         .collect();
     let mut param_loaded_ssa: BTreeSet<String> = BTreeSet::new();
-    let mut outer_param_allocas: BTreeSet<String> = BTreeSet::new();
+    let mut param_source_allocas: BTreeSet<String> = BTreeSet::new();
     let mut inner_param_allocas: BTreeSet<String> = BTreeSet::new();
 
     for inst in func.all_instructions() {
         if let InstOperands::Store { value, ptr, .. } = &inst.operands {
-            if param_names.contains(value.as_str()) {
-                if outside_frame_allocas.contains(ptr) {
-                    outer_param_allocas.insert(ptr.clone());
-                } else if alloca_set.contains(ptr) {
+            if param_names.contains(value.as_str()) && alloca_set.contains(ptr) {
+                param_source_allocas.insert(ptr.clone());
+                if !outside_frame_allocas.contains(ptr) {
                     inner_param_allocas.insert(ptr.clone());
                 }
             }
@@ -1244,7 +1243,7 @@ fn analyze_pre_split_coroutine(
     }
     for inst in func.all_instructions() {
         if let InstOperands::Load { ptr, .. } = &inst.operands {
-            if outer_param_allocas.contains(ptr) {
+            if param_source_allocas.contains(ptr) {
                 if let Some(ref d) = inst.dest {
                     param_loaded_ssa.insert(d.clone());
                 }
