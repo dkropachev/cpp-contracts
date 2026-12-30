@@ -6,27 +6,27 @@
 //! interrupted, tool-error, symlinked, schema-invalid, or tampered inputs;
 //! exiting `1` when `--require-completed` or `--require-success` is violated).
 
-use contracts_schema::reports::{
-    combine_reports, validate_report_value, CombinedReport, ReportKind,
-};
+use contracts_schema::canonical::into_pretty_canonical_json_string;
+use contracts_schema::reports::{validate_report_value, CombinedReport, ReportBatch, ReportKind};
 use contracts_schema::{
     read_regular_to_string, to_pretty_canonical_json_string, validate_run_seal, ExitCode,
     RunState, ValidatedRun,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::Write;
 
 use crate::cli::{Cli, OutputFormat, ReportArgs};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ReportFinding {
-    artifact: String,
-    rule_id: String,
-    level: String,
-    target: String,
-    verdict: String,
-    message: String,
+#[derive(Serialize)]
+struct ReportFinding<'a> {
+    artifact: &'a str,
+    rule_id: Cow<'a, str>,
+    level: &'a str,
+    target: &'a str,
+    verdict: &'a str,
+    message: Cow<'a, str>,
 }
 
 fn is_envelope_candidate(val: &Value) -> bool {
@@ -42,7 +42,7 @@ fn is_envelope_candidate(val: &Value) -> bool {
         && obj.contains_key("progress")
 }
 
-fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding> {
+fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding<'_>> {
     let mut findings = Vec::new();
     for (artifact_name, val) in &run.artifacts {
         if let Some(violations) = val.get("violations").and_then(Value::as_array) {
@@ -50,26 +50,23 @@ fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding> {
                 let code = v
                     .get("code")
                     .and_then(Value::as_str)
-                    .unwrap_or("policy-violation")
-                    .to_string();
+                    .unwrap_or("policy-violation");
                 let message = v
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("policy violation")
-                    .to_string();
+                    .unwrap_or("policy violation");
                 let target = v
                     .get("target")
                     .or_else(|| v.get("boundary_id"))
                     .and_then(Value::as_str)
-                    .unwrap_or("-")
-                    .to_string();
+                    .unwrap_or("-");
                 findings.push(ReportFinding {
-                    artifact: artifact_name.clone(),
-                    rule_id: code,
-                    level: "error".to_string(),
+                    artifact: artifact_name,
+                    rule_id: Cow::Borrowed(code),
+                    level: "error",
                     target,
-                    verdict: "violated".to_string(),
-                    message,
+                    verdict: "violated",
+                    message: Cow::Borrowed(message),
                 });
             }
         }
@@ -79,25 +76,23 @@ fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding> {
                     .get("target")
                     .or_else(|| t.get("name"))
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
+                    .unwrap_or("unknown");
                 let verdict = t
                     .get("verdict")
                     .and_then(Value::as_str)
-                    .unwrap_or("unproved")
-                    .to_string();
-                let level = match verdict.as_str() {
+                    .unwrap_or("unproved");
+                let level = match verdict {
                     "violated" | "tool-error" => "error",
                     "unsupported" | "unproved" | "unexamined" => "warning",
                     _ => "note",
                 };
                 findings.push(ReportFinding {
-                    artifact: artifact_name.clone(),
-                    rule_id: format!("target-verdict/{verdict}"),
-                    level: level.to_string(),
-                    target: name.clone(),
-                    verdict: verdict.clone(),
-                    message: format!("Target `{name}` recorded verdict `{verdict}`"),
+                    artifact: artifact_name,
+                    rule_id: Cow::Owned(format!("target-verdict/{verdict}")),
+                    level,
+                    target: name,
+                    verdict,
+                    message: Cow::Owned(format!("Target `{name}` recorded verdict `{verdict}`")),
                 });
             }
         }
@@ -122,9 +117,12 @@ pub fn run<W1: Write, W2: Write>(
 
     let require_completed = args.require_completed || args.require_success;
 
+    let mut batch =
+        (!args.combine.is_empty()).then(|| ReportBatch::with_capacity(args.combine.len()));
+
     // Validate optional sealed run directory first.
     let validated_run = if let Some(ref run_dir) = args.run {
-        let validated = match validate_run_seal(run_dir) {
+        let mut validated = match validate_run_seal(run_dir) {
             Ok(v) => v,
             Err(e) => {
                 let _ = writeln!(
@@ -136,9 +134,15 @@ pub fn run<W1: Write, W2: Write>(
             }
         };
         // Validate any embedded native ReportEnvelope artifacts fail-closed.
-        for (name, val) in &validated.artifacts {
+        for (name, val) in &mut validated.artifacts {
             if is_envelope_candidate(val) {
-                if let Err(e) = validate_report_value(val) {
+                let result = match &mut batch {
+                    // Combined output only needs the checked envelopes. Run-only
+                    // output still renders the original sealed artifacts.
+                    Some(batch) => batch.push(Cow::Owned(val.take())),
+                    None => validate_report_value(val).map(drop),
+                };
+                if let Err(e) = result {
                     let _ = writeln!(
                         err,
                         "contracts report: invalid native report envelope in `{name}`: {e}"
@@ -170,16 +174,9 @@ pub fn run<W1: Write, W2: Write>(
         None
     };
 
-    // Handle `--combine <paths...>` using strict `validate_report_value` + `combine_reports`.
-    if !args.combine.is_empty() {
-        let mut raw_values = Vec::with_capacity(args.combine.len());
-        if let Some(ref run) = validated_run {
-            for val in run.artifacts.values() {
-                if is_envelope_candidate(val) {
-                    raw_values.push(val.clone());
-                }
-            }
-        }
+    if let Some(mut batch) = batch {
+        // The batch owns the checked envelopes. Release the original artifacts.
+        drop(validated_run);
         for path in &args.combine {
             let text = match read_regular_to_string(path) {
                 Ok(t) => t,
@@ -203,7 +200,7 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            if let Err(e) = validate_report_value(&val) {
+            if let Err(e) = batch.push(Cow::Owned(val)) {
                 let _ = writeln!(
                     err,
                     "contracts report: fail-closed report validation failed for `{}`: {e}",
@@ -211,10 +208,9 @@ pub fn run<W1: Write, W2: Write>(
                 );
                 return ExitCode::ToolOrIntegrityError;
             }
-            raw_values.push(val);
         }
 
-        let combined = match combine_reports(&raw_values) {
+        let combined = match batch.finish() {
             Ok(c) => c,
             Err(e) => {
                 let _ = writeln!(err, "contracts report: combine_reports failed: {e}");
@@ -348,7 +344,7 @@ fn render_combined_json<W: Write>(combined: &CombinedReport, out: &mut W) {
 }
 
 fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(combined.reports.len());
     for env in &combined.reports {
         let level = match env.outcome.as_str() {
             "violated" | "tool-error" => "error",
@@ -372,7 +368,7 @@ fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
             }
         }));
     }
-    let sarif = json!({
+    let mut sarif = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -388,15 +384,14 @@ fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
                 "succeeded": combined.succeeded,
                 "report_sha256": combined.report_sha256,
             },
-            "results": results,
+            "results": [],
         }]
     });
-    if let Ok(s) = to_pretty_canonical_json_string(&sarif) {
-        let _ = write!(out, "{s}");
-    }
+    sarif["runs"][0]["results"] = Value::Array(results);
+    write_json_value(sarif, out);
 }
 
-fn render_table<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &mut W) {
+fn render_table<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
     let seal = run.manifest.terminal_seal.as_deref().unwrap_or("<missing>");
     let _ = writeln!(out, "+------------------+------------------------------------------------------------------+");
     let _ = writeln!(out, "| Field            | Value                                                            |");
@@ -439,7 +434,7 @@ fn render_table<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &
     }
 }
 
-fn render_markdown<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &mut W) {
+fn render_markdown<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
     let seal = run.manifest.terminal_seal.as_deref().unwrap_or("<missing>");
     let _ = writeln!(out, "# Contracts Verification Run Report\n");
     let _ = writeln!(out, "| Field | Value |");
@@ -483,7 +478,7 @@ fn render_markdown<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out
     }
 }
 
-fn render_json<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &mut W) {
+fn render_json<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
     let payload = json!({
         "schema_version": 1,
         "kind": "contracts-run-report",
@@ -494,18 +489,22 @@ fn render_json<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &m
         "artifacts": run.artifacts,
         "findings": findings,
     });
-    if let Ok(s) = to_pretty_canonical_json_string(&payload) {
+    write_json_value(payload, out);
+}
+
+fn write_json_value<W: Write>(value: Value, out: &mut W) {
+    if let Ok(s) = into_pretty_canonical_json_string(value) {
         let _ = write!(out, "{s}");
     }
 }
 
-fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &mut W) {
+fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
     let mut rules = Vec::new();
     let mut seen_rules = std::collections::BTreeSet::new();
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(findings.len());
 
     for f in findings {
-        if seen_rules.insert(f.rule_id.clone()) {
+        if seen_rules.insert(f.rule_id.as_ref()) {
             rules.push(json!({
                 "id": f.rule_id,
                 "shortDescription": { "text": format!("Contract verification rule `{}`", f.rule_id) },
@@ -527,7 +526,7 @@ fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &
         }));
     }
 
-    let sarif = json!({
+    let mut sarif = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -536,7 +535,7 @@ fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &
                     "name": "contracts",
                     "version": env!("CARGO_PKG_VERSION"),
                     "informationUri": "https://github.com/dkropachev/cpp-contracts",
-                    "rules": rules,
+                    "rules": [],
                 }
             },
             "properties": {
@@ -544,11 +543,11 @@ fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &
                 "terminal_seal": run.manifest.terminal_seal,
                 "exit_code": run.manifest.exit_code,
             },
-            "results": results,
+            "results": [],
         }]
     });
 
-    if let Ok(s) = to_pretty_canonical_json_string(&sarif) {
-        let _ = write!(out, "{s}");
-    }
+    sarif["runs"][0]["tool"]["driver"]["rules"] = Value::Array(rules);
+    sarif["runs"][0]["results"] = Value::Array(results);
+    write_json_value(sarif, out);
 }

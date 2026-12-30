@@ -33,8 +33,13 @@ pub fn to_canonical_json_string<T: Serialize + ?Sized>(value: &T) -> Result<Stri
 pub fn to_pretty_canonical_json_string<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<String, SchemaError> {
-    let canonical = canonical_value(value)?;
-    let mut s = serde_json::to_string_pretty(&canonical)?;
+    into_pretty_canonical_json_string(serde_json::to_value(value)?)
+}
+
+/// Format an owned JSON tree in place, preserving the canonical trailing newline.
+pub fn into_pretty_canonical_json_string(mut value: Value) -> Result<String, SchemaError> {
+    value.sort_all_objects();
+    let mut s = serde_json::to_string_pretty(&value)?;
     s.push('\n');
     Ok(s)
 }

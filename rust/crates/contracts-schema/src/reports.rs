@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -698,6 +699,10 @@ fn reject_pending_promoted_in_payload(value: &Value) -> Result<(), SchemaError> 
 
 /// Validate a raw JSON value as a strict native Rust `schema_version = 1` `ReportEnvelope`.
 pub fn validate_report_value(value: &Value) -> Result<ReportEnvelope, SchemaError> {
+    validate_report(Cow::Borrowed(value))
+}
+
+fn validate_report(value: Cow<'_, Value>) -> Result<ReportEnvelope, SchemaError> {
     let obj = value
         .as_object()
         .ok_or_else(|| SchemaError::Validation("report must be a JSON object".to_string()))?;
@@ -718,7 +723,7 @@ pub fn validate_report_value(value: &Value) -> Result<ReportEnvelope, SchemaErro
         }
     }
 
-    let envelope: ReportEnvelope = serde_json::from_value(value.clone()).map_err(|e| {
+    let envelope: ReportEnvelope = serde_json::from_value(value.into_owned()).map_err(|e| {
         SchemaError::Validation(format!("invalid native report envelope schema: {e}"))
     })?;
     envelope.validate()?;
@@ -785,6 +790,30 @@ struct CombinedReportHashBody<'a> {
     succeeded: bool,
 }
 
+/// Accumulate reports in input order without exposing mutable validated envelopes.
+pub struct ReportBatch {
+    envelopes: Vec<ReportEnvelope>,
+}
+
+impl ReportBatch {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            envelopes: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Validate immediately so callers can attach the failing input's path.
+    pub fn push(&mut self, raw: Cow<'_, Value>) -> Result<(), SchemaError> {
+        self.envelopes.push(validate_report(raw)?);
+        Ok(())
+    }
+
+    /// Apply cross-stage checks and aggregate all successfully added reports.
+    pub fn finish(self) -> Result<CombinedReport, SchemaError> {
+        combine_validated(self.envelopes)
+    }
+}
+
 /// Validate and combine multiple native `schema_version = 1` reports fail-closed.
 ///
 /// Guarantees:
@@ -796,15 +825,18 @@ struct CombinedReportHashBody<'a> {
 ///    safety proofs, and differential/runtime traces can NEVER promote
 ///    `overall_outcome` to `Proved` or discharge progress!
 pub fn combine_reports(reports: &[Value]) -> Result<CombinedReport, SchemaError> {
-    if reports.is_empty() {
+    let mut batch = ReportBatch::with_capacity(reports.len());
+    for raw in reports {
+        batch.push(Cow::Borrowed(raw))?;
+    }
+    batch.finish()
+}
+
+fn combine_validated(envelopes: Vec<ReportEnvelope>) -> Result<CombinedReport, SchemaError> {
+    if envelopes.is_empty() {
         return Err(SchemaError::Validation(
             "combine_reports requires at least one report".to_string(),
         ));
-    }
-
-    let mut envelopes = Vec::with_capacity(reports.len());
-    for raw in reports {
-        envelopes.push(validate_report_value(raw)?);
     }
 
     // 1. Cross-stage `source_revision` consistency check (ignore None; reject >1 distinct values).

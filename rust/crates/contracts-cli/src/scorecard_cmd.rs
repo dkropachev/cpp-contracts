@@ -9,7 +9,9 @@ use contracts_schema::{
     atomic_write_text, discover_config, load_config, read_regular_to_string, ContractsConfig,
     ExitCode, SchemaError,
 };
-use contracts_sidecar::{scan_and_parse, summarize_spec_richness, ScanOptions, SpecRichnessSummary};
+use contracts_sidecar::{
+    scanner::scan_files, summarize_spec_richness, ScanOptions, SpecRichnessSummary,
+};
 use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
@@ -41,7 +43,7 @@ fn scan_repo_spec_richness(
     let Some(c) = cfg else {
         return Ok(None);
     };
-    let (sidecars, _) = scan_and_parse(
+    let sidecars = scan_files(
         root,
         &ScanOptions {
             source_roots: c.project.source_roots.clone(),
@@ -164,8 +166,8 @@ pub fn run<W1: Write, W2: Write>(
                 }
             };
             let base: VerificationScorecard = match serde_json::from_str::<Value>(&raw) {
-                Ok(val) => {
-                    let inner = val.get("scorecard").cloned().unwrap_or(val);
+                Ok(mut val) => {
+                    let inner = val.get_mut("scorecard").map(Value::take).unwrap_or(val);
                     match serde_json::from_value(inner) {
                         Ok(b) => b,
                         Err(e) => {

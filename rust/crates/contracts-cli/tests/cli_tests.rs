@@ -336,6 +336,10 @@ fn report_renders_all_formats_and_fails_closed_on_tampered_or_unsealed_runs() {
         "audit.json",
         &json!({
             "status": "passed",
+            "violations": [
+                {"code": "target-verdict/conditional", "boundary_id": "demo", "message": "π"},
+                {"target": null, "boundary_id": "ignored"}
+            ],
             "targets": [
                 {"target": "demo::add", "verdict": "proved"},
                 {"target": "demo::tls::handshake", "verdict": "conditional"}
@@ -372,6 +376,17 @@ fn report_renders_all_formats_and_fails_closed_on_tampered_or_unsealed_runs() {
     let report_json: Value = serde_json::from_str(&out_json).unwrap();
     assert_eq!(report_json["seal_verified"], true);
     assert_eq!(report_json["artifact_count"], 1);
+    assert_eq!(report_json["findings"][0]["target"], "demo");
+    assert_eq!(report_json["findings"][0]["message"], "π");
+    assert_eq!(report_json["findings"][1]["target"], "-");
+    assert_eq!(
+        report_json["artifacts"]["audit.json"]["violations"][1]["boundary_id"],
+        "ignored"
+    );
+    assert_eq!(
+        out_json,
+        contracts_schema::to_pretty_canonical_json_string(&report_json).unwrap()
+    );
 
     // SARIF v2.1.0 format
     let (c_sarif, out_sarif, err_sarif) =
@@ -380,7 +395,20 @@ fn report_renders_all_formats_and_fails_closed_on_tampered_or_unsealed_runs() {
     let sarif: Value = serde_json::from_str(&out_sarif).unwrap();
     assert_eq!(sarif["version"], "2.1.0");
     assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contracts");
-    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 2);
+    let rules = &sarif["runs"][0]["tool"]["driver"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 3);
+    assert_eq!(rules[0]["id"], "target-verdict/conditional");
+    assert_eq!(rules[1]["id"], "policy-violation");
+    assert_eq!(rules[2]["id"], "target-verdict/proved");
+    let results = &sarif["runs"][0]["results"];
+    assert_eq!(results.as_array().unwrap().len(), 4);
+    assert_eq!(results[0]["ruleId"], results[3]["ruleId"]);
+    assert_eq!(results[0]["level"], "error");
+    assert_eq!(results[3]["level"], "note");
+    assert_eq!(
+        out_sarif,
+        contracts_schema::to_pretty_canonical_json_string(&sarif).unwrap()
+    );
 
     // Tamper artifact -> exits 2 (ToolOrIntegrityError)
     atomic_write_json(&run_dir.join("audit.json"), &json!({"tampered": true})).unwrap();
