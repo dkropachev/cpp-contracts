@@ -21,6 +21,7 @@ use contracts_schema::{
     canonical_json_sha256, is_normalized_relpath, read_regular_bytes, read_regular_to_string,
     reject_symlink_ancestors, sha256_bytes, strict_contained_path,
 };
+use contracts_sidecar::includes::any_transitive_include_matches;
 use contracts_sidecar::{
     parse_sidecar_str, trace_transitive_includes, PinnedHeader, SidecarFile, TargetBlock,
 };
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::IncrementalError;
 
@@ -59,8 +60,8 @@ pub struct TargetDependencyClosure {
     pub block_sha256: String,
     pub transitive_headers_sha256: String,
     pub dependency_fingerprint: String,
-    pub transitive_selected_includes: Vec<String>,
-    pub transitive_all_headers: Vec<PinnedHeader>,
+    pub transitive_selected_includes: Arc<[String]>,
+    pub transitive_all_headers: Arc<[PinnedHeader]>,
     pub dependencies: Vec<DependencyEdge>,
     pub closure_complete: bool,
 }
@@ -655,6 +656,10 @@ impl<'a> ProfileDependencyBuilder<'a> {
                 continue;
             }
 
+            // All active targets in this source share the same validated header lists.
+            let selected = Arc::from(unit.transitive_selected_includes.as_slice());
+            let headers = Arc::from(unit.transitive_all_headers.as_slice());
+
             // Build intra-header indices over THIS profile's active targets ONLY.
             let mut by_class_method: BTreeMap<(String, String), Vec<&TargetBlock>> =
                 BTreeMap::new();
@@ -897,8 +902,8 @@ impl<'a> ProfileDependencyBuilder<'a> {
                         block_sha256: t.block_sha256.clone(),
                         transitive_headers_sha256: unit.transitive_headers_sha256.clone(),
                         dependency_fingerprint,
-                        transitive_selected_includes: unit.transitive_selected_includes.clone(),
-                        transitive_all_headers: unit.transitive_all_headers.clone(),
+                        transitive_selected_includes: Arc::clone(&selected),
+                        transitive_all_headers: Arc::clone(&headers),
                         dependencies: deps_list,
                         closure_complete,
                     },
@@ -1047,18 +1052,11 @@ pub fn select_affected_by_changed_files(
         return Ok(affected_sources);
     }
 
+    let changed = |path: &str| {
+        changed_set.contains(path) || changed_set.contains(&format!("{path}.contracts.hpp"))
+    };
     for src in all_sources {
-        let sidecar = format!("{src}.contracts.hpp");
-        if changed_set.contains(src) || changed_set.contains(&sidecar) {
-            affected_sources.insert(src.clone());
-            continue;
-        }
-        let inc = trace_transitive_includes(repo_root, src, include_dirs)?;
-        if inc
-            .headers
-            .iter()
-            .any(|h| changed_set.contains(&h.relpath) || changed_set.contains(&format!("{}.contracts.hpp", h.relpath)))
-        {
+        if changed(src) || any_transitive_include_matches(repo_root, src, include_dirs, changed)? {
             affected_sources.insert(src.clone());
         }
     }
@@ -1070,6 +1068,40 @@ pub fn select_affected_by_changed_files(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn changed_file_selection_matches_tracing_and_fails_on_later_errors() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("a.hh"), "#include \"a.hh\"\n#include \"b.hh\"\n").unwrap();
+        fs::write(root.join("b.hh"), "#include \"c.hh\"\n").unwrap();
+        fs::write(root.join("c.hh"), "#include \"b.hh\"\n").unwrap();
+        let sources = ["a.hh".to_owned()];
+        let select =
+            |path: &str| select_affected_by_changed_files(root, &sources, &[path.to_owned()], &[]);
+
+        let trace = trace_transitive_includes(root, "a.hh", &[]).unwrap();
+        assert_eq!(trace.headers.len(), 2);
+        for name in ["a.hh", "b.hh", "c.hh", "absent.hh"] {
+            let found = any_transitive_include_matches(root, "a.hh", &[], |h| h == name).unwrap();
+            assert_eq!(found, trace.headers.iter().any(|h| h.relpath == name));
+        }
+        for changed in [
+            "b.hh",
+            "c.hh.contracts.hpp",
+            "c.hh.contracts.hpp.contracts.hpp",
+        ] {
+            assert!(select(changed).unwrap().contains("a.hh"));
+        }
+        assert!(select("absent.hh").unwrap().is_empty());
+
+        // The b.hh match must not mask a traversal error in another file.
+        fs::write(root.join("c.hh"), "#include \"../outside.hh\"\n").unwrap();
+        let error = trace_transitive_includes(root, "a.hh", &[]).unwrap_err();
+        assert_eq!(select("b.hh").unwrap_err().to_string(), error.to_string());
+        assert!(select("a.hh").unwrap().contains("a.hh"));
+        assert!(select("").unwrap().is_empty());
+    }
 
     fn make_test_target(
         tid: &str,
@@ -1118,7 +1150,7 @@ mod tests {
 
         // File 0 (alphabetical): a_derived.hh — active in all 4 profiles (p0..p3),
         // has derived class Derived : public Base.
-        let derived_src = "#pragma once\nnamespace demo {\nclass Base { public: void base_m() {} };\nclass Derived : public Base { public: void derived_m() {} };\n}\n";
+        let derived_src = "#include \"d_plain.hh\"\nnamespace demo {\nclass Base { public: void base_m() {} };\nclass Derived : public Base { public: void derived_m() {} };\n}\n";
         fs::write(repo.join("include/demo/a_derived.hh"), derived_src).unwrap();
         let base_tid = "clang:b000000000000000000000000000000000000000000000000000000000000001";
         let derived_tid = "clang:b000000000000000000000000000000000000000000000000000000000000002";
@@ -1262,6 +1294,24 @@ mod tests {
 
         // Profile p0: a_derived & d_plain populate; b_free_only, c_gated & e_exception_only stay None.
         let g0 = builder.build_profile("p0", &empty).unwrap();
+        let base = &g0.targets[base_tid];
+        let derived = &g0.targets[derived_tid];
+        assert_eq!(base.transitive_all_headers.len(), 1);
+        assert_eq!(base.transitive_selected_includes.len(), 1);
+        assert!(Arc::ptr_eq(
+            &base.transitive_all_headers,
+            &derived.transitive_all_headers
+        ));
+        assert!(Arc::ptr_eq(
+            &base.transitive_selected_includes,
+            &derived.transitive_selected_includes
+        ));
+        let json = serde_json::to_value(&g0).unwrap();
+        assert!(json["targets"][base_tid]["transitive_all_headers"].is_array());
+        assert_eq!(
+            serde_json::from_value::<ProfileDependencyGraph>(json).unwrap(),
+            g0
+        );
         assert!(g0.forward[derived_tid].contains(&base_tid.to_string()));
         assert!(!g0.forward[base_tid].contains(&derived_tid.to_string()));
         assert!(builder.inheritance_cache[0].is_some());

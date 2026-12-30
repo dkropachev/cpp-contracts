@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::budgets::{peak_rss_kib, PhaseTelemetry};
@@ -28,7 +29,8 @@ use crate::bundle::{
     ToolchainIdentity, REPLAY_BUNDLE_KIND, REPLAY_BUNDLE_SCHEMA_VERSION,
 };
 use crate::cache::{
-    validate_strategy, CacheEntry, CacheKeyInputs, CacheStore, CheckReceipt, ProofScope,
+    validate_strategy, CacheEntry, CacheKeyInputs, CacheStore, CheckReceipt, PreparedCacheKey,
+    ProofScope,
 };
 use crate::error::IncrementalError;
 use crate::widening::{
@@ -51,6 +53,37 @@ pub struct TargetCheckOutput {
     pub checks: BTreeMap<String, CheckReceipt>,
     pub obligations: BTreeMap<String, String>,
     pub generated_inputs: BTreeMap<String, Value>,
+}
+
+// Return the bundle key now, keeping the independent prepared key for the
+// cache write after freshness checks. Non-storable results need no copy.
+fn stage_cache_entry(
+    prepared: PreparedCacheKey,
+    out: &TargetCheckOutput,
+    progress: &ProgressRecord,
+    pending: &mut Vec<(PreparedCacheKey, CacheEntry)>,
+) -> Result<String, IncrementalError> {
+    let storable = match prepared.inputs().proof_scope {
+        ProofScope::Full | ProofScope::SourceProofs => {
+            matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+        }
+        ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
+    };
+    if !storable {
+        return Ok(prepared.into_key());
+    }
+    let entry = CacheEntry::build(
+        &prepared,
+        AnnotationStatus::Ready,
+        out.outcome,
+        progress.clone(),
+        out.checks.clone(),
+        out.obligations.clone(),
+        out.generated_inputs.clone(),
+    )?;
+    let key = prepared.key().to_owned();
+    pending.push((prepared, entry));
+    Ok(key)
 }
 
 /// Configuration for `run_incremental_pass`.
@@ -463,7 +496,7 @@ where
 
     let mut cache_hits = 0u64;
     let mut cache_misses = 0u64;
-    let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
+    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
 
@@ -521,7 +554,7 @@ where
                 "progress_premises": premises,
             }))?;
 
-            let key_inputs = CacheKeyInputs {
+            let prepared = CacheKeyInputs {
                 profile_id: pid.clone(),
                 profile_configuration_fingerprint: pcfg_fp.clone(),
                 target_id: tid.clone(),
@@ -537,8 +570,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
-            };
-            let pik = key_inputs.compute_key()?;
+            }
+            .prepare()?;
 
             // Pending targets or incomplete closures are NEVER cached or proved!
             if tgt_block.status != AnnotationStatus::Ready {
@@ -550,7 +583,7 @@ where
                     sidecar_file: closure.sidecar_relpath.clone(),
                     annotation_status: AnnotationStatus::Pending,
                     outcome: ProofStatus::Unproved,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256.clone(),
                     sidecar_sha256: closure.sidecar_sha256.clone(),
@@ -579,7 +612,7 @@ where
                     sidecar_file: closure.sidecar_relpath.clone(),
                     annotation_status: AnnotationStatus::Ready,
                     outcome: ProofStatus::Unsupported,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256.clone(),
                     sidecar_sha256: closure.sidecar_sha256.clone(),
@@ -601,7 +634,7 @@ where
             }
 
             // Look up in CacheStore (tampered/swapped entries fail closed immediately!).
-            if let Some(hit) = store.lookup(&key_inputs)? {
+            if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
                 if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                     profile_checked_count += 1;
@@ -614,7 +647,7 @@ where
                     sidecar_file: closure.sidecar_relpath.clone(),
                     annotation_status: AnnotationStatus::Ready,
                     outcome: hit.outcome,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256.clone(),
                     sidecar_sha256: closure.sidecar_sha256.clone(),
@@ -633,7 +666,7 @@ where
 
             // Cache miss -> invoke target checker.
             cache_misses += 1;
-            let mut out = checker(closure, &key_inputs)?;
+            let mut out = checker(closure, prepared.inputs())?;
             // Enforce #219 boundary non-promotion automatically if checker returned Proved with assumptions/boundaries.
             if out.outcome == ProofStatus::Proved
                 && (!assumptions.is_empty() || !matched_boundaries.is_empty())
@@ -655,25 +688,8 @@ where
                 premises: premises.clone(),
             };
 
-            let storable = match cfg.proof_scope {
-                ProofScope::Full | ProofScope::SourceProofs => {
-                    matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-                }
-                ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
-            };
-
-            if storable {
-                let entry = CacheEntry::build(
-                    &key_inputs,
-                    AnnotationStatus::Ready,
-                    out.outcome,
-                    progress.clone(),
-                    out.checks.clone(),
-                    out.obligations.clone(),
-                    out.generated_inputs.clone(),
-                )?;
-                pending_stores.push((key_inputs, entry));
-            }
+            let proof_input_key =
+                stage_cache_entry(prepared, &out, &progress, &mut pending_stores)?;
 
             if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                 profile_checked_count += 1;
@@ -687,7 +703,7 @@ where
                 sidecar_file: closure.sidecar_relpath.clone(),
                 annotation_status: AnnotationStatus::Ready,
                 outcome: out.outcome,
-                proof_input_key: pik,
+                proof_input_key,
                 theorem_digest,
                 source_sha256: closure.source_sha256.clone(),
                 sidecar_sha256: closure.sidecar_sha256.clone(),
@@ -764,7 +780,7 @@ where
             relpath: cfg.boundary_registry_relpath.clone(),
             bundle_relpath: format!("files/{}", cfg.boundary_registry_relpath),
             role: BundledFileRole::BoundaryRegistry,
-            sha256: sha256_bytes(&reg_bytes),
+            sha256: String::new(), // Filled from the exported bytes.
             size_bytes: reg_bytes.len() as u64,
         },
     );
@@ -1087,8 +1103,7 @@ where
         profile_id: String,
         target_id: String,
         closure: TargetDependencyClosure,
-        key_inputs: CacheKeyInputs,
-        pik: String,
+        prepared: PreparedCacheKey,
         theorem_digest: String,
         assumptions: Vec<String>,
         matched_boundaries: Vec<String>,
@@ -1098,7 +1113,7 @@ where
     let mut cache_misses = 0u64;
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
-    let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
+    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(max_workers)
@@ -1162,7 +1177,7 @@ where
                 "progress_premises": premises,
             }))?;
 
-            let key_inputs = CacheKeyInputs {
+            let prepared = CacheKeyInputs {
                 profile_id: pid.clone(),
                 profile_configuration_fingerprint: pcfg_fp.clone(),
                 target_id: tid.clone(),
@@ -1178,8 +1193,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
-            };
-            let pik = key_inputs.compute_key()?;
+            }
+            .prepare()?;
 
             if tgt_block.status != AnnotationStatus::Ready {
                 bundled_targets.push(BundledTargetVerdict {
@@ -1190,7 +1205,7 @@ where
                     sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Pending,
                     outcome: ProofStatus::Unproved,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256,
                     sidecar_sha256: closure.sidecar_sha256,
@@ -1219,7 +1234,7 @@ where
                     sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Ready,
                     outcome: ProofStatus::Unsupported,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256,
                     sidecar_sha256: closure.sidecar_sha256,
@@ -1240,7 +1255,7 @@ where
                 continue;
             }
 
-            if let Some(hit) = store.lookup(&key_inputs)? {
+            if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
                 if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                     *checked_by_profile.entry(pid.clone()).or_insert(0) += 1;
@@ -1253,7 +1268,7 @@ where
                     sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Ready,
                     outcome: hit.outcome,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: closure.source_sha256,
                     sidecar_sha256: closure.sidecar_sha256,
@@ -1274,8 +1289,7 @@ where
                 profile_id: pid.clone(),
                 target_id: tid,
                 closure,
-                key_inputs,
-                pik,
+                prepared,
                 theorem_digest,
                 assumptions,
                 matched_boundaries,
@@ -1292,7 +1306,7 @@ where
                 pool.install(|| {
                     miss_items
                         .par_iter()
-                        .map(|item| checker(&item.closure, &item.key_inputs))
+                        .map(|item| checker(&item.closure, item.prepared.inputs()))
                         .collect()
                 })
             };
@@ -1319,24 +1333,8 @@ where
                 premises: premises.clone(),
             };
 
-            let storable = match cfg.proof_scope {
-                ProofScope::Full | ProofScope::SourceProofs => {
-                    matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-                }
-                ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
-            };
-            if storable {
-                let entry = CacheEntry::build(
-                    &item.key_inputs,
-                    AnnotationStatus::Ready,
-                    out.outcome,
-                    progress.clone(),
-                    out.checks.clone(),
-                    out.obligations.clone(),
-                    out.generated_inputs.clone(),
-                )?;
-                pending_stores.push((item.key_inputs, entry));
-            }
+            let proof_input_key =
+                stage_cache_entry(item.prepared, &out, &progress, &mut pending_stores)?;
 
             if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                 *checked_by_profile
@@ -1352,7 +1350,7 @@ where
                 sidecar_file: item.closure.sidecar_relpath,
                 annotation_status: AnnotationStatus::Ready,
                 outcome: out.outcome,
-                proof_input_key: item.pik,
+                proof_input_key,
                 theorem_digest: item.theorem_digest,
                 source_sha256: item.closure.source_sha256,
                 sidecar_sha256: item.closure.sidecar_sha256,
@@ -1436,7 +1434,7 @@ where
             relpath: cfg.boundary_registry_relpath.clone(),
             bundle_relpath: format!("files/{}", cfg.boundary_registry_relpath),
             role: BundledFileRole::BoundaryRegistry,
-            sha256: sha256_bytes(&reg_bytes),
+            sha256: String::new(), // Filled from the exported bytes.
             size_bytes: reg_bytes.len() as u64,
         },
     );
@@ -1706,9 +1704,14 @@ where
     let mut seen_tids = BTreeSet::new();
     let mut source_bytes_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut source_sha_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut spec_bytes_map: BTreeMap<String, (BundledFileRole, Vec<u8>)> = BTreeMap::new();
-    let mut spec_rel_by_tid: BTreeMap<String, String> = BTreeMap::new();
-    let mut spec_sha_by_tid: BTreeMap<String, String> = BTreeMap::new();
+    struct PinnedSpec {
+        role: BundledFileRole,
+        bytes: Vec<u8>,
+        sha256: String,
+        shared: bool,
+    }
+    let mut specs: BTreeMap<String, PinnedSpec> = BTreeMap::new();
+    let mut spec_rel_by_tid = BTreeMap::new();
 
     for t in targets {
         if !seen_tids.insert(t.id.clone()) {
@@ -1732,6 +1735,13 @@ where
         // Pin either an adjacent `.contracts.hpp` sidecar if present on disk, or a deterministic
         // canonical JSON contract specification artifact for Rust / inline-contract targets.
         let sidecar_cand_rel = format!("{}.contracts.hpp", t.source_file);
+        // Only successful adjacent sidecar pins are reusable. Inline
+        // specifications use a distinct .json path for each target.
+        if let Some(pin) = specs.get_mut(&sidecar_cand_rel) {
+            pin.shared = true;
+            spec_rel_by_tid.insert(t.id.as_str(), sidecar_cand_rel);
+            continue;
+        }
         let sidecar_cand_path = cfg.repo_root.join(&sidecar_cand_rel);
         let (spec_rel, spec_role, spec_bytes) = if fs::symlink_metadata(&sidecar_cand_path).is_ok()
         {
@@ -1747,12 +1757,18 @@ where
             let spec_json = contracts_schema::to_canonical_json_string(t)?;
             (rel, BundledFileRole::InlineSpec, spec_json.into_bytes())
         };
-        let spec_sha = sha256_bytes(&spec_bytes);
-        spec_sha_by_tid.insert(t.id.clone(), spec_sha);
-        spec_rel_by_tid.insert(t.id.clone(), spec_rel.clone());
-        spec_bytes_map
-            .entry(spec_rel)
-            .or_insert((spec_role, spec_bytes));
+        let pin = PinnedSpec {
+            role: spec_role,
+            sha256: sha256_bytes(&spec_bytes),
+            bytes: spec_bytes,
+            shared: false,
+        };
+        if specs.insert(spec_rel.clone(), pin).is_some() {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate inline specification path `{spec_rel}`"
+            )));
+        }
+        spec_rel_by_tid.insert(t.id.as_str(), spec_rel);
     }
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
@@ -1787,14 +1803,15 @@ where
     struct DirectMissItem<'a> {
         target: &'a VerificationTarget,
         closure: TargetDependencyClosure,
-        key_inputs: CacheKeyInputs,
-        pik: String,
+        prepared: PreparedCacheKey,
         theorem_digest: String,
         assumptions: Vec<String>,
         matched_boundaries: Vec<String>,
     }
 
     let mut cache_hits = 0u64;
+    let empty_selected = Arc::default();
+    let empty_headers = Arc::default();
     let mut miss_items: Vec<DirectMissItem<'_>> = Vec::new();
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
@@ -1805,8 +1822,8 @@ where
 
         for target in &sorted_targets {
             let src_sha = source_sha_map[&target.source_file].clone();
-            let spec_rel = spec_rel_by_tid[&target.id].clone();
-            let spec_sha = spec_sha_by_tid[&target.id].clone();
+            let spec_rel = spec_rel_by_tid[target.id.as_str()].clone();
+            let spec_sha = specs[&spec_rel].sha256.clone();
 
             let matched = matcher.match_target(
                 &[target.qualified_name.clone(), target.id.clone()],
@@ -1864,13 +1881,13 @@ where
                 block_sha256: spec_sha.clone(),
                 transitive_headers_sha256: transitive_headers_sha256.clone(),
                 dependency_fingerprint: dep_fp.clone(),
-                transitive_selected_includes: Vec::new(),
-                transitive_all_headers: Vec::new(),
+                transitive_selected_includes: Arc::clone(&empty_selected),
+                transitive_all_headers: Arc::clone(&empty_headers),
                 dependencies: Vec::new(),
                 closure_complete: true,
             };
 
-            let key_inputs = CacheKeyInputs {
+            let prepared = CacheKeyInputs {
                 profile_id: pid.clone(),
                 profile_configuration_fingerprint: pcfg_fp.clone(),
                 target_id: target.id.clone(),
@@ -1886,8 +1903,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
-            };
-            let pik = key_inputs.compute_key()?;
+            }
+            .prepare()?;
 
             if target.annotation_status != AnnotationStatus::Ready {
                 bundled_targets.push(BundledTargetVerdict {
@@ -1898,7 +1915,7 @@ where
                     sidecar_file: spec_rel,
                     annotation_status: AnnotationStatus::Pending,
                     outcome: ProofStatus::Unproved,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: src_sha,
                     sidecar_sha256: spec_sha,
@@ -1919,7 +1936,7 @@ where
                 continue;
             }
 
-            if let Some(hit) = store.lookup(&key_inputs)? {
+            if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
                 if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                     *checked_by_profile.entry(pid.clone()).or_insert(0) += 1;
@@ -1932,7 +1949,7 @@ where
                     sidecar_file: spec_rel,
                     annotation_status: AnnotationStatus::Ready,
                     outcome: hit.outcome,
-                    proof_input_key: pik,
+                    proof_input_key: prepared.into_key(),
                     theorem_digest,
                     source_sha256: src_sha,
                     sidecar_sha256: spec_sha,
@@ -1952,8 +1969,7 @@ where
             miss_items.push(DirectMissItem {
                 target,
                 closure,
-                key_inputs,
-                pik,
+                prepared,
                 theorem_digest,
                 assumptions,
                 matched_boundaries,
@@ -1976,12 +1992,12 @@ where
         pool.install(|| {
             miss_items
                 .par_iter()
-                .map(|item| checker(item.target, &item.closure, &item.key_inputs))
+                .map(|item| checker(item.target, &item.closure, item.prepared.inputs()))
                 .collect()
         })
     };
 
-    let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
+    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
     for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
         let mut out = out_res?;
         if out.outcome == ProofStatus::Proved
@@ -2002,24 +2018,8 @@ where
             discharged_by_safety: false,
             premises: premises.clone(),
         };
-        let storable = match cfg.proof_scope {
-            ProofScope::Full | ProofScope::SourceProofs => {
-                matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-            }
-            ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
-        };
-        if storable {
-            let entry = CacheEntry::build(
-                &item.key_inputs,
-                AnnotationStatus::Ready,
-                out.outcome,
-                progress.clone(),
-                out.checks.clone(),
-                out.obligations.clone(),
-                out.generated_inputs.clone(),
-            )?;
-            pending_stores.push((item.key_inputs, entry));
-        }
+        let proof_input_key =
+            stage_cache_entry(item.prepared, &out, &progress, &mut pending_stores)?;
         if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
             *checked_by_profile
                 .entry(item.closure.profile_id.clone())
@@ -2033,7 +2033,7 @@ where
             sidecar_file: item.closure.sidecar_relpath,
             annotation_status: AnnotationStatus::Ready,
             outcome: out.outcome,
-            proof_input_key: item.pik,
+            proof_input_key,
             theorem_digest: item.theorem_digest,
             source_sha256: item.closure.source_sha256,
             sidecar_sha256: item.closure.sidecar_sha256,
@@ -2063,6 +2063,18 @@ where
             return Err(IncrementalError::Integrity(format!(
                 "source file `{src_rel}` mutated during direct target verification"
             )));
+        }
+    }
+
+    // Revalidate shared sidecars even on all-hit passes, before any writes.
+    for (rel, pin) in &specs {
+        if pin.shared {
+            let full = strict_contained_path(&cfg.repo_root, rel)?;
+            if read_regular_bytes(&full)? != pin.bytes {
+                return Err(IncrementalError::Integrity(format!(
+                    "sidecar `{rel}` mutated during direct target verification"
+                )));
+            }
         }
     }
 
@@ -2103,7 +2115,7 @@ where
             relpath: cfg.boundary_registry_relpath.clone(),
             bundle_relpath: format!("files/{}", cfg.boundary_registry_relpath),
             role: BundledFileRole::BoundaryRegistry,
-            sha256: sha256_bytes(&reg_bytes),
+            sha256: String::new(), // Filled from the exported bytes.
             size_bytes: reg_bytes.len() as u64,
         },
     );
@@ -2116,20 +2128,20 @@ where
                 relpath: rel.clone(),
                 bundle_relpath: format!("files/{rel}"),
                 role: BundledFileRole::Source,
-                sha256: sha256_bytes(&bytes),
+                sha256: String::new(),
                 size_bytes: bytes.len() as u64,
             },
         );
         file_contents.insert(rel, bytes);
     }
-    for (rel, (role, bytes)) in spec_bytes_map {
+    for (rel, PinnedSpec { role, bytes, .. }) in specs {
         files.insert(
             rel.clone(),
             BundledFileRecord {
                 relpath: rel.clone(),
                 bundle_relpath: format!("files/{rel}"),
                 role,
-                sha256: sha256_bytes(&bytes),
+                sha256: String::new(),
                 size_bytes: bytes.len() as u64,
             },
         );

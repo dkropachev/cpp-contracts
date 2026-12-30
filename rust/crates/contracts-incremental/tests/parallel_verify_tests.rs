@@ -369,6 +369,40 @@ fn direct_cpp_and_rust_targets_parallel_caching_and_equivalence() {
     let eq = verify_incremental_equivalence(&clean.manifest, &warm.manifest).unwrap();
     assert!(eq.equivalent, "discrepancies: {:?}", eq.discrepancies);
     assert_eq!(eq.compared_targets, 4);
+    for record in clean.manifest.files.values() {
+        let bytes = fs::read(cfg.bundle_out_dir.join(&record.bundle_relpath)).unwrap();
+        assert_eq!(record.sha256, sha256_bytes(&bytes));
+    }
+
+    // Multiple IDs sharing the same sidecar must use one pin. Changing it
+    // during checking must prevent both cache and bundle publication.
+    let mut shared = vec![targets[1].clone(), targets[1].clone()];
+    shared[1].id.push_str("_other");
+    let sidecar = repo.join("include/demo/ops.hh.contracts.hpp");
+    fs::write(&sidecar, "#pragma once\n").unwrap();
+    let cfg = DirectTargetPassConfig {
+        cache_dir: tmp.path().join("shared-cache"),
+        bundle_out_dir: tmp.path().join("shared-bundle"),
+        proof_scope: ProofScope::SourceContracts,
+        ..cfg
+    };
+    let calls = AtomicUsize::new(0);
+    let result = run_targets_incremental_parallel(&cfg, &shared, 1, |_, closure, inputs| {
+        assert_eq!(inputs.sidecar_sha256, sha256_bytes(b"#pragma once\n"));
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            fs::write(&sidecar, "// changed\n").unwrap();
+        }
+        contracts_verify_source_check(closure, inputs)
+    });
+    assert!(matches!(
+        result,
+        Err(IncrementalError::Integrity(msg)) if msg.contains("sidecar") && msg.contains("mutated")
+    ));
+    assert!(!cfg.bundle_out_dir.exists());
+    let cache = cfg
+        .cache_dir
+        .join(format!("v{}", contracts_incremental::CACHE_SCHEMA_VERSION));
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
 }
 
 #[test]

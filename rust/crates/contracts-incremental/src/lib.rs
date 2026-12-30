@@ -28,7 +28,7 @@ pub use bundle::{
 };
 pub use cache::{
     parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CacheEntry,
-    CacheKeyInputs, CacheStore, CheckReceipt, ProofScope, CACHE_SCHEMA_VERSION,
+    CacheKeyInputs, CacheStore, CheckReceipt, PreparedCacheKey, ProofScope, CACHE_SCHEMA_VERSION,
     PROOF_INPUT_KEY_PREFIX, VALID_STRATEGIES,
 };
 pub use error::IncrementalError;

@@ -442,76 +442,27 @@ pub fn trace_transitive_includes_many(
     source_relpaths: &[String],
     include_dirs: &[String],
 ) -> Result<TransitiveIncludesResult, SidecarError> {
-    reject_symlink_ancestors(repo_root, None)?;
-    let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
-        path: repo_root.display().to_string(),
-        message: format!("failed to stat repository root: {e}"),
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err(SidecarError::Integrity {
-            path: repo_root.display().to_string(),
-            message: "repository root must be a regular non-symlink directory".to_string(),
-        });
-    }
-
-    let effective_inc_dirs: Vec<String> = if include_dirs.is_empty() {
-        DEFAULT_INCLUDE_DIRS.iter().map(|s| (*s).to_string()).collect()
-    } else {
-        include_dirs.to_vec()
-    };
-
-    let mut roots_set = BTreeSet::new();
-    let mut visited = BTreeSet::new();
-    let mut stack = Vec::new();
-    let mut pinned: BTreeMap<String, PinnedHeader> = BTreeMap::new();
-    let mut included_by_any: BTreeSet<String> = BTreeSet::new();
-
-    for src in source_relpaths {
-        if !is_normalized_relpath(src) {
-            return Err(SidecarError::Integrity {
-                path: src.clone(),
-                message: "root source path must be a normalized repository-relative path"
-                    .to_string(),
-            });
-        }
-        // Fail closed if root is missing, symlinked, or escapes repo_root.
-        let full = strict_contained_path(repo_root, src)?;
-        let _ = read_regular_bytes(&full)?;
-        roots_set.insert(src.clone());
-        if visited.insert(src.clone()) {
-            stack.push(src.clone());
-        }
-    }
-
-    while let Some(current) = stack.pop() {
-        let full = strict_contained_path(repo_root, &current)?;
-        let bytes = read_regular_bytes(&full)?;
-        let text = String::from_utf8_lossy(&bytes);
-
-        for dir in parse_include_directives(&text) {
-            if let Some(cand_rel) =
-                resolve_include_target(repo_root, &current, &dir, &effective_inc_dirs)?
-            {
-                // Always enforce strict containment & no-symlink regular file on every resolved header!
-                let cand_full = strict_contained_path(repo_root, &cand_rel)?;
-                let cand_bytes = read_regular_bytes(&cand_full)?;
-
-                if cand_rel != current {
-                    included_by_any.insert(cand_rel.clone());
-                }
-                pinned.entry(cand_rel.clone()).or_insert_with(|| PinnedHeader {
-                    relpath: cand_rel.clone(),
-                    sha256: sha256_bytes(&cand_bytes),
-                    size_bytes: cand_bytes.len() as u64,
-                });
-
-                if visited.insert(cand_rel.clone()) {
-                    stack.push(cand_rel);
-                }
+    let mut pinned = BTreeMap::new();
+    let mut included_by_any = BTreeSet::new();
+    walk_include_edges(
+        repo_root,
+        source_relpaths.iter().map(String::as_str),
+        include_dirs,
+        |current, candidate, bytes| {
+            if candidate != current {
+                included_by_any.insert(candidate.to_owned());
             }
-        }
-    }
+            pinned
+                .entry(candidate.to_owned())
+                .or_insert_with(|| PinnedHeader {
+                    relpath: candidate.to_owned(),
+                    sha256: sha256_bytes(bytes),
+                    size_bytes: bytes.len() as u64,
+                });
+        },
+    )?;
 
+    let roots_set: BTreeSet<_> = source_relpaths.iter().cloned().collect();
     let headers: Vec<PinnedHeader> = included_by_any
         .iter()
         .filter_map(|rel| pinned.get(rel).cloned())
@@ -534,4 +485,96 @@ pub fn trace_transitive_includes_many(
         external_headers,
         transitive_headers_sha256,
     })
+}
+
+/// Test membership without producing a digest or materializing the header list.
+/// A match stops predicate calls, but every remaining edge must still be checked.
+pub fn any_transitive_include_matches(
+    repo_root: &Path,
+    source_relpath: &str,
+    include_dirs: &[String],
+    mut matches: impl FnMut(&str) -> bool,
+) -> Result<bool, SidecarError> {
+    let mut found = false;
+    walk_include_edges(
+        repo_root,
+        [source_relpath],
+        include_dirs,
+        |current, candidate, _| {
+            if !found && candidate != current {
+                found = matches(candidate);
+            }
+        },
+    )?;
+    Ok(found)
+}
+
+fn walk_include_edges<'a>(
+    repo_root: &Path,
+    source_relpaths: impl IntoIterator<Item = &'a str>,
+    include_dirs: &[String],
+    mut visit: impl FnMut(&str, &str, &[u8]),
+) -> Result<(), SidecarError> {
+    reject_symlink_ancestors(repo_root, None)?;
+    let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
+        path: repo_root.display().to_string(),
+        message: format!("failed to stat repository root: {e}"),
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SidecarError::Integrity {
+            path: repo_root.display().to_string(),
+            message: "repository root must be a regular non-symlink directory".to_string(),
+        });
+    }
+
+    let effective_inc_dirs: Vec<String> = if include_dirs.is_empty() {
+        DEFAULT_INCLUDE_DIRS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        include_dirs.to_vec()
+    };
+
+    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
+
+    for src in source_relpaths {
+        if !is_normalized_relpath(src) {
+            return Err(SidecarError::Integrity {
+                path: src.to_owned(),
+                message: "root source path must be a normalized repository-relative path"
+                    .to_string(),
+            });
+        }
+        // Fail closed if root is missing, symlinked, or escapes repo_root.
+        let full = strict_contained_path(repo_root, src)?;
+        let _ = read_regular_bytes(&full)?;
+        if visited.insert(src.to_owned()) {
+            stack.push(src.to_owned());
+        }
+    }
+
+    while let Some(current) = stack.pop() {
+        let full = strict_contained_path(repo_root, &current)?;
+        let bytes = read_regular_bytes(&full)?;
+        let text = String::from_utf8_lossy(&bytes);
+
+        for dir in parse_include_directives(&text) {
+            if let Some(cand_rel) =
+                resolve_include_target(repo_root, &current, &dir, &effective_inc_dirs)?
+            {
+                // Always enforce strict containment & no-symlink regular file on every resolved header!
+                let cand_full = strict_contained_path(repo_root, &cand_rel)?;
+                let cand_bytes = read_regular_bytes(&cand_full)?;
+
+                visit(&current, &cand_rel, &cand_bytes);
+                if visited.insert(cand_rel.clone()) {
+                    stack.push(cand_rel);
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
