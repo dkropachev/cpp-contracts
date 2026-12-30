@@ -323,9 +323,18 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
         if name != b"GNU\0" {
             return Err(ExecError::Elf("invalid GNU property owner".to_string()));
         }
+        if desc.len() < 8 {
+            return Err(ExecError::Elf("missing GNU property entry".to_string()));
+        }
+        // Relocatable objects from GNU as can contain non-monotonic ISA and
+        // feature usage notes. Reject duplicates without assuming link order.
+        let mut seen = std::collections::BTreeSet::new();
         let mut dpos = 0usize;
         while dpos < desc.len() {
             let pr_type = read_u32(desc, dpos)?;
+            if !seen.insert(pr_type) {
+                return Err(ExecError::Elf("duplicate GNU property type".to_string()));
+            }
             let pr_datasz = read_u32(desc, dpos + 4)? as usize;
             dpos += 8;
             let pdata_end = dpos
@@ -1017,6 +1026,24 @@ fn gnu_property_descriptor_alignment_includes_note_header() {
     malformed = note.clone();
     malformed[20] = 3;
     assert!(parse_gnu_property_note(&malformed).is_err());
+    malformed = note[..16].to_vec();
+    malformed[4] = 0;
+    assert!(parse_gnu_property_note(&malformed).is_err());
+
+    malformed = note.clone();
+    malformed[4] = 32;
+    malformed.extend_from_slice(&note[16..]);
+    malformed[40] = 2;
+    assert!(parse_gnu_property_note(&malformed).is_err());
+
+    // GNU as 2.46.1 with -mx86-used-note=yes emits these in descending order.
+    let mut usage = malformed;
+    usage[16..20].copy_from_slice(&0xc001_0002u32.to_le_bytes());
+    usage[32..36].copy_from_slice(&0xc001_0001u32.to_le_bytes());
+    usage[40] = 1;
+    let (features, needed) = parse_gnu_property_note(&usage).unwrap();
+    assert!(features.is_empty() && needed.is_empty());
+
     malformed = note;
     malformed.push(0);
     assert!(parse_gnu_property_note(&malformed).is_err());
