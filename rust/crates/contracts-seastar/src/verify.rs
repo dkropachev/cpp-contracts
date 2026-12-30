@@ -500,6 +500,7 @@ pub fn run_seastar_full_verification(
     };
     let scoped_entries = std::mem::take(&mut scoped.entries);
     let scoped_declaration_witnesses = std::mem::take(&mut scoped.declaration_witnesses);
+    let scoped_m2_witnesses = std::mem::take(&mut scoped.m2_witnesses);
     let mut scoped_only = scoped_entries.len();
     let mut catalog = contracts_incremental::obligations::Catalog::new(scoped_entries)?;
     for proof in projections {
@@ -507,6 +508,9 @@ pub fn run_seastar_full_verification(
     }
     for witness in scoped_declaration_witnesses {
         catalog.add_declaration_witness(witness)?;
+    }
+    for (witness, fact) in scoped_m2_witnesses {
+        catalog.add_m2_preservation(witness, fact)?;
     }
     catalog.recheck_projections(opts.max_workers)?;
     let check_target =
@@ -516,10 +520,25 @@ pub fn run_seastar_full_verification(
     // Cold / Clean pass across all 6 profiles × 310 sidecar-backed sources (53,736 entries).
     // Drop each large 53k-target BundleManifest immediately after recording its scalar telemetry
     // so peak RSS stays well below the 4 GiB Seastar budget!
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn trim_heap() {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc `malloc_trim(0)` takes no pointers and only returns unused pages.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    fn trim_heap() {}
+
     let (clean_cache_misses, clean_elapsed_ms) = {
+        trim_heap();
         let clean_res = run_incremental_pass_parallel(&clean_cfg, opts.max_workers, check_target)?;
         (clean_res.cache_misses, clean_res.telemetry.elapsed_ms)
     };
+    trim_heap();
 
     // Warm / Incremental pass reusing the verified CacheStore.
     let (warm_cache_hits, warm_cache_misses, warm_elapsed_ms) = {

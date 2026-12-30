@@ -218,7 +218,239 @@ fn build_seastar_protocol_bindings() -> Vec<SeastarProtocolBinding> {
         }
     };
 
-    vec![gate, semaphore, cv, rpc, http]
+    // 6. seastar::abort_source::request_abort
+    let abort_source = {
+        let mut m = FiniteModel::new("seastar_abort_source_dispatch", StateId(0));
+        m.add_state(StateId(0), "armed");
+        m.add_state(StateId(1), "aborted_pending");
+        m.add_state(StateId(2), "notified");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "request_abort", StateId(1));
+        m.add_transition(StateId(1), "dispatch_blocked", StateId(1));
+        m.add_transition(StateId(1), "invoke_subscribers", StateId(2));
+        m.mark_terminal(StateId(2));
+        m.add_fairness(FairnessPremise::new(
+            "subscribers_eventually_dispatched",
+            "Abort subscribers run to completion without reentrant deadlock.",
+            ["invoke_subscribers"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/core/abort_source.hh",
+            sidecar_relpath: "include/seastar/core/abort_source.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::abort_source::request_abort".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(2)]),
+                required_fairness_premises: vec!["subscribers_eventually_dispatched".into()],
+            },
+        }
+    };
+
+    // 7. seastar::sharded::stop
+    let sharded = {
+        let mut m = FiniteModel::new("seastar_sharded_stop", StateId(0));
+        m.add_state(StateId(0), "running");
+        m.add_state(StateId(1), "stopping_shards");
+        m.add_state(StateId(2), "joining_remote");
+        m.add_state(StateId(3), "stopped");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "begin_stop", StateId(1));
+        m.add_transition(StateId(1), "shard_stopping", StateId(1));
+        m.add_transition(StateId(1), "all_shards_stopped", StateId(2));
+        m.add_transition(StateId(2), "await_smp_reply", StateId(2));
+        m.add_transition(StateId(2), "smp_replies_delivered", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "shard_stop_eventually_resolves",
+            "Each shard service's stop() future eventually resolves.",
+            ["all_shards_stopped"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "smp_replies_eventually_delivered",
+            "Cross-shard SMP reply queues are eventually drained by the owner shard.",
+            ["smp_replies_delivered"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/core/sharded.hh",
+            sidecar_relpath: "include/seastar/core/sharded.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::sharded::stop".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "shard_stop_eventually_resolves".into(),
+                    "smp_replies_eventually_delivered".into(),
+                ],
+            },
+        }
+    };
+
+    // 8. seastar::smp::submit_to
+    let smp = {
+        let mut m = FiniteModel::new("seastar_smp_submit_to", StateId(0));
+        m.add_state(StateId(0), "idle");
+        m.add_state(StateId(1), "enqueued_tx");
+        m.add_state(StateId(2), "executed_rx");
+        m.add_state(StateId(3), "completed");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "enqueue_work_item", StateId(1));
+        m.add_transition(StateId(1), "rx_queue_busy", StateId(1));
+        m.add_transition(StateId(1), "remote_shard_polls", StateId(2));
+        m.add_transition(StateId(2), "tx_reply_busy", StateId(2));
+        m.add_transition(StateId(2), "caller_shard_polls_reply", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "remote_shard_eventually_polls",
+            "Target shard reactor eventually polls incoming SMP work items.",
+            ["remote_shard_polls"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "caller_shard_eventually_polls_reply",
+            "Originating shard reactor eventually polls SMP completion replies.",
+            ["caller_shard_polls_reply"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/core/smp.hh",
+            sidecar_relpath: "include/seastar/core/smp.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::smp::submit_to".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "remote_shard_eventually_polls".into(),
+                    "caller_shard_eventually_polls_reply".into(),
+                ],
+            },
+        }
+    };
+
+    // 9. seastar::io_queue::queue_request
+    let io_queue = {
+        let mut m = FiniteModel::new("seastar_io_queue_request", StateId(0));
+        m.add_state(StateId(0), "idle");
+        m.add_state(StateId(1), "queued");
+        m.add_state(StateId(2), "dispatched");
+        m.add_state(StateId(3), "completed");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "submit_io", StateId(1));
+        m.add_transition(StateId(1), "fair_queue_waiting", StateId(1));
+        m.add_transition(StateId(1), "dispatch_to_kernel", StateId(2));
+        m.add_transition(StateId(2), "kernel_inflight", StateId(2));
+        m.add_transition(StateId(2), "kernel_cqe_completes", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "fair_queue_eventually_dispatches",
+            "IO fair queue eventually grants capacity to queued requests.",
+            ["dispatch_to_kernel"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "kernel_io_eventually_completes",
+            "Kernel AIO / io_uring eventually posts a completion event or error.",
+            ["kernel_cqe_completes"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/core/io_queue.hh",
+            sidecar_relpath: "include/seastar/core/io_queue.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::io_queue::queue_request".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "fair_queue_eventually_dispatches".into(),
+                    "kernel_io_eventually_completes".into(),
+                ],
+            },
+        }
+    };
+
+    // 10. seastar::tls::session_handshake
+    let tls = {
+        let mut m = FiniteModel::new("seastar_tls_session_handshake", StateId(0));
+        m.add_state(StateId(0), "init");
+        m.add_state(StateId(1), "handshaking");
+        m.add_state(StateId(2), "established_or_closed");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "start_handshake", StateId(1));
+        m.add_transition(StateId(1), "awaiting_peer_record", StateId(1));
+        m.add_transition(StateId(1), "peer_completes_or_closes", StateId(2));
+        m.mark_terminal(StateId(2));
+        m.add_fairness(FairnessPremise::new(
+            "tls_peer_eventually_progresses_or_closes",
+            "Remote TLS peer eventually completes handshake records or closes/times out.",
+            ["peer_completes_or_closes"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/net/tls.hh",
+            sidecar_relpath: "include/seastar/net/tls.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::tls::session_handshake".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(2)]),
+                required_fairness_premises: vec![
+                    "tls_peer_eventually_progresses_or_closes".into(),
+                ],
+            },
+        }
+    };
+
+    // 11. seastar::websocket::connection_frame
+    let ws = {
+        let mut m = FiniteModel::new("seastar_websocket_connection_frame", StateId(0));
+        m.add_state(StateId(0), "open");
+        m.add_state(StateId(1), "reading_frame");
+        m.add_state(StateId(2), "handling_frame");
+        m.add_state(StateId(3), "frame_done");
+        m.add_transition(StateId(0), "idle", StateId(0));
+        m.add_transition(StateId(0), "begin_read", StateId(1));
+        m.add_transition(StateId(1), "socket_waiting", StateId(1));
+        m.add_transition(StateId(1), "frame_or_eof_arrives", StateId(2));
+        m.add_transition(StateId(2), "handler_busy", StateId(2));
+        m.add_transition(StateId(2), "handler_completes", StateId(3));
+        m.mark_terminal(StateId(3));
+        m.add_fairness(FairnessPremise::new(
+            "ws_peer_sends_or_closes",
+            "WebSocket peer eventually delivers a frame or closes the stream.",
+            ["frame_or_eof_arrives"],
+        ));
+        m.add_fairness(FairnessPremise::new(
+            "ws_handler_eventually_completes",
+            "Registered WebSocket frame handler eventually completes or fails.",
+            ["handler_completes"],
+        ));
+        SeastarProtocolBinding {
+            header_relpath: "include/seastar/websocket/server.hh",
+            sidecar_relpath: "include/seastar/websocket/server.hh.contracts.hpp",
+            spec: ProtocolProgressSpec {
+                protocol_id: "seastar::websocket::connection_frame".into(),
+                model: m,
+                trigger_states: BTreeSet::from([StateId(1)]),
+                target_states: BTreeSet::from([StateId(3)]),
+                required_fairness_premises: vec![
+                    "ws_peer_sends_or_closes".into(),
+                    "ws_handler_eventually_completes".into(),
+                ],
+            },
+        }
+    };
+
+    vec![
+        gate,
+        semaphore,
+        cv,
+        rpc,
+        http,
+        abort_source,
+        sharded,
+        smp,
+        io_queue,
+        tls,
+        ws,
+    ]
 }
 
 /// Verify all 5 source-linked Seastar Tier 2 async/concurrency protocols with
@@ -314,9 +546,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_five_seastar_protocols_pass_fair_progress_and_omission_checks() {
+    fn all_eleven_seastar_protocols_pass_fair_progress_and_omission_checks() {
         let bindings = build_seastar_protocol_bindings();
-        assert_eq!(bindings.len(), 5);
+        assert_eq!(bindings.len(), 11);
         let mut total_omissions = 0usize;
         for b in &bindings {
             let v = verify_protocol_fair_progress(&b.spec).unwrap();
@@ -328,7 +560,7 @@ mod tests {
             );
             total_omissions += v.omission_counterexamples.len();
         }
-        assert_eq!(total_omissions, 9);
+        assert_eq!(total_omissions, 19);
     }
 
     #[test]
@@ -344,11 +576,11 @@ mod tests {
         assert_eq!(report["status"], json!("conditional"));
         assert_eq!(report["unconditional_proved"], json!(false));
         assert_eq!(report["progress_discharged_by_safety"], json!(false));
-        assert_eq!(report["protocol_count"], json!(5));
-        assert_eq!(report["omission_counterexample_total"], json!(9));
+        assert_eq!(report["protocol_count"], json!(11));
+        assert_eq!(report["omission_counterexample_total"], json!(19));
         assert_eq!(
             report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
-            json!(10)
+            json!(22)
         );
     }
 }

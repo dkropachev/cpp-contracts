@@ -246,10 +246,14 @@ pub(crate) fn verify_batch(
         rows.push((t, sc, header_sha.clone(), excludes_call, decl_sha));
     }
 
+    let inc_tree_sha = crate::exits::include_tree_sha256(root, &flags)?;
+    let dep_paths: Vec<String> = deps.keys().cloned().collect();
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
         "flags": flags,
+        "include_tree_sha256": inc_tree_sha,
+        "dep_paths": dep_paths,
         "probe": source,
         "probe_inputs": probe_inputs,
         "candidates": targets.len(),

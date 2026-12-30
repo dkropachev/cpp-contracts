@@ -227,7 +227,10 @@ pub fn verify(
         });
     }
     let dispatch_rows: Vec<_> = declarations.iter().map(|d| d.record()).collect();
-    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"probe":source,"probe_inputs":probe_inputs,
+    let inc_tree_sha = crate::exits::include_tree_sha256(root, &flags)?;
+    let dep_paths: Vec<String> = deps.keys().cloned().collect();
+    let evidence = json!({"profile":profile,"compiler":compiler,"flags":flags,"include_tree_sha256":inc_tree_sha,
+        "dep_paths":dep_paths,"probe":source,"probe_inputs":probe_inputs,
         "candidates":targets.len(),"targets":proofs,"pure_virtual_declarations":dispatch_rows,"premises":premises});
     project.add_file(
         "src/Lib.antt",

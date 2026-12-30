@@ -5,6 +5,7 @@ pub mod error;
 pub mod expressions;
 pub mod hygiene;
 pub mod includes;
+pub mod infer;
 pub mod parser;
 pub mod scaffold;
 pub mod scanner;

@@ -25,7 +25,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
-/// Compiler-extracted C++ AST exit, RAII cleanup, coroutine, and boundary summary.
+/// Compiler-extracted functional C++ AST summary for L3 source-contract verification (`#541`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CppFunctionalAst {
+    #[serde(default)]
+    pub return_kinds: BTreeSet<String>,
+    #[serde(default)]
+    pub written_fields: BTreeSet<String>,
+    #[serde(default)]
+    pub read_fields: BTreeSet<String>,
+    #[serde(default)]
+    pub ctor_initialized_fields: BTreeSet<String>,
+    #[serde(default)]
+    pub returns_null_literal: bool,
+    #[serde(default)]
+    pub mutates_receiver: bool,
+    #[serde(default)]
+    pub uses_collections_or_buffers: bool,
+}
+
+impl CppFunctionalAst {
+    fn merge(&mut self, other: &Self) {
+        self.return_kinds.extend(other.return_kinds.iter().cloned());
+        self.written_fields
+            .extend(other.written_fields.iter().cloned());
+        self.read_fields.extend(other.read_fields.iter().cloned());
+        self.ctor_initialized_fields
+            .extend(other.ctor_initialized_fields.iter().cloned());
+        self.returns_null_literal |= other.returns_null_literal;
+        self.mutates_receiver |= other.mutates_receiver;
+        self.uses_collections_or_buffers |= other.uses_collections_or_buffers;
+    }
+}
+
+/// Compiler-extracted C++ AST exit, RAII cleanup, coroutine, functional, and boundary summary.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CppExitSummary {
@@ -45,6 +79,10 @@ pub struct CppExitSummary {
     pub branch_count: usize,
     pub raii_local_count: usize,
     pub has_loops: bool,
+    #[serde(default)]
+    pub bounded_loop_count: usize,
+    #[serde(default)]
+    pub unbounded_loop_count: usize,
     pub has_goto: bool,
     pub has_throw_expr: bool,
     pub has_uncaught_throw: bool,
@@ -53,10 +91,24 @@ pub struct CppExitSummary {
     pub has_raw_cast: bool,
     pub has_new_delete: bool,
     pub has_coroutine: bool,
+    #[serde(default)]
+    pub returns_future: bool,
+    #[serde(default)]
+    pub is_directly_self_recursive: bool,
     pub suspension_points: usize,
     pub first_party_callees: BTreeSet<String>,
+    #[serde(default)]
+    pub qualified_first_party_callees: BTreeSet<String>,
+    #[serde(default)]
+    pub callee_signatures: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub destructor_types: BTreeSet<String>,
+    #[serde(default)]
+    pub external_destructors: BTreeSet<String>,
     pub std_callees: BTreeSet<String>,
     pub external_callees: BTreeSet<String>,
+    #[serde(default)]
+    pub functional: CppFunctionalAst,
     pub ast_body_sha256: String,
 }
 
@@ -77,6 +129,8 @@ impl CppExitSummary {
         self.branch_count = self.branch_count.max(other.branch_count);
         self.raii_local_count = self.raii_local_count.max(other.raii_local_count);
         self.has_loops |= other.has_loops;
+        self.bounded_loop_count = self.bounded_loop_count.max(other.bounded_loop_count);
+        self.unbounded_loop_count = self.unbounded_loop_count.max(other.unbounded_loop_count);
         self.has_goto |= other.has_goto;
         self.has_throw_expr |= other.has_throw_expr;
         self.has_uncaught_throw |= other.has_uncaught_throw;
@@ -85,12 +139,27 @@ impl CppExitSummary {
         self.has_raw_cast |= other.has_raw_cast;
         self.has_new_delete |= other.has_new_delete;
         self.has_coroutine |= other.has_coroutine;
+        self.returns_future |= other.returns_future;
+        self.is_directly_self_recursive |= other.is_directly_self_recursive;
         self.suspension_points = self.suspension_points.max(other.suspension_points);
         self.first_party_callees
             .extend(other.first_party_callees.iter().cloned());
+        self.qualified_first_party_callees
+            .extend(other.qualified_first_party_callees.iter().cloned());
+        for (k, vs) in &other.callee_signatures {
+            self.callee_signatures
+                .entry(k.clone())
+                .or_default()
+                .extend(vs.iter().cloned());
+        }
+        self.destructor_types
+            .extend(other.destructor_types.iter().cloned());
+        self.external_destructors
+            .extend(other.external_destructors.iter().cloned());
         self.std_callees.extend(other.std_callees.iter().cloned());
         self.external_callees
             .extend(other.external_callees.iter().cloned());
+        self.functional.merge(&other.functional);
         self.ast_body_sha256 = compute_summary_digest(self)?;
         Ok(true)
     }
@@ -110,6 +179,8 @@ fn compute_summary_digest(s: &CppExitSummary) -> Result<String, CppFrontendError
         "branch_count": s.branch_count,
         "raii_local_count": s.raii_local_count,
         "has_loops": s.has_loops,
+        "bounded_loop_count": s.bounded_loop_count,
+        "unbounded_loop_count": s.unbounded_loop_count,
         "has_goto": s.has_goto,
         "has_throw_expr": s.has_throw_expr,
         "has_uncaught_throw": s.has_uncaught_throw,
@@ -118,10 +189,15 @@ fn compute_summary_digest(s: &CppExitSummary) -> Result<String, CppFrontendError
         "has_raw_cast": s.has_raw_cast,
         "has_new_delete": s.has_new_delete,
         "has_coroutine": s.has_coroutine,
+        "returns_future": s.returns_future,
         "suspension_points": s.suspension_points,
         "first_party_callees": s.first_party_callees,
+        "qualified_first_party_callees": s.qualified_first_party_callees,
+        "destructor_types": s.destructor_types,
+        "external_destructors": s.external_destructors,
         "std_callees": s.std_callees,
         "external_callees": s.external_callees,
+        "functional": s.functional,
     });
     canonical_json_sha256(&payload)
         .map_err(|e| CppFrontendError::NativeReplay(format!("digest failed: {e}")))
@@ -149,9 +225,13 @@ fn decl_name_matches(block: &TargetBlock, kind: &str, node_name: &str) -> bool {
     // Conversion operators (`CXXConversionDecl`) can spell the target type differently
     // between libclang (`std::basic_string_view<type-parameter-0-0, ...>`) and
     // Clang AST JSON (`basic_string_view<CharT, ...>`).
-    kind == "CXXConversionDecl"
+    if kind == "CXXConversionDecl"
         && node_name.starts_with("operator ")
         && block.qualified_name.contains("::operator ")
+    {
+        return true;
+    }
+    kind == "CXXDeductionGuideDecl" && block.qualified_name.contains("<deduction guide for ")
 }
 
 fn is_supported_decl_kind(kind: &str) -> bool {
@@ -161,6 +241,7 @@ fn is_supported_decl_kind(kind: &str) -> bool {
             | "CXXMethodDecl"
             | "CXXDestructorDecl"
             | "CXXConversionDecl"
+            | "CXXDeductionGuideDecl"
             | "FunctionDecl"
     )
 }
@@ -199,7 +280,7 @@ fn is_catch_all_try_stmt(try_node: &Value) -> bool {
 
 /// Known C/POSIX/third-party FFI symbol prefixes or exact syscall/library names
 /// that represent genuine external calls outside first-party/stdlib C++.
-fn is_external_c_ffi_symbol(name: &str) -> bool {
+fn is_external_c_ffi_prefix(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "gnutls_",
         "SSL_",
@@ -275,18 +356,389 @@ fn is_external_c_ffi_symbol(name: &str) -> bool {
         "lttng_",
         "tracepoint",
     ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn is_external_c_ffi_symbol(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "open", "openat", "close", "read", "write", "readv", "writev", "socket", "bind",
         "listen", "connect", "accept", "shutdown", "poll", "ppoll", "select", "pipe", "pipe2",
         "dup", "dup2", "dup3", "fork", "execve", "waitpid", "kill", "raise", "malloc", "calloc",
         "realloc", "free", "abort", "_exit",
     ];
-    PREFIXES.iter().any(|p| name.starts_with(p)) || EXACT.contains(&name)
+    is_external_c_ffi_prefix(name) || EXACT.contains(&name)
 }
 
+fn normalize_cpp_owner_type(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(idx) = s.find('[') {
+        s.truncate(idx);
+    }
+    if s.contains("(*)") || s.contains("(&)") {
+        return String::new();
+    }
+    let mut no_tpl = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => no_tpl.push(ch),
+            _ => {}
+        }
+    }
+    let mut t = no_tpl.as_str().trim();
+    loop {
+        let prev = t;
+        for kw in [
+            "const ",
+            "volatile ",
+            "mutable ",
+            "struct ",
+            "class ",
+            "union ",
+            "enum ",
+            "typename ",
+            "inline ",
+        ] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                t = rest.trim_start();
+            }
+        }
+        t = t
+            .trim_end_matches(|c: char| c == '*' || c == '&' || c.is_whitespace())
+            .trim_end_matches("const")
+            .trim_end_matches("volatile")
+            .trim_end_matches(|c: char| c == '*' || c == '&' || c.is_whitespace());
+        if t == prev {
+            break;
+        }
+    }
+    t.replace("std::__cxx11::", "std::")
+        .replace("std::__1::", "std::")
+        .replace("std::__exception_ptr::", "std::")
+        .replace("fmt::v11::", "fmt::")
+        .replace("fmt::v10::", "fmt::")
+        .replace("fmt::v9::", "fmt::")
+}
+
+fn is_trivial_local_type(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with('&')
+        || trimmed.ends_with('*')
+        || trimmed.ends_with("*const")
+        || trimmed.ends_with("* const")
+        || trimmed.contains("(*)")
+        || trimmed.contains("(&)")
+        || trimmed.starts_with("enum ")
+    {
+        return true;
+    }
+    let norm = normalize_cpp_owner_type(trimmed);
+    matches!(
+        norm.as_str(),
+        "" | "void"
+            | "bool"
+            | "char"
+            | "signed char"
+            | "unsigned char"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "short"
+            | "unsigned short"
+            | "short int"
+            | "unsigned short int"
+            | "int"
+            | "unsigned int"
+            | "unsigned"
+            | "signed"
+            | "signed int"
+            | "long"
+            | "unsigned long"
+            | "long int"
+            | "unsigned long int"
+            | "long long"
+            | "unsigned long long"
+            | "long long int"
+            | "unsigned long long int"
+            | "__int128"
+            | "unsigned __int128"
+            | "float"
+            | "double"
+            | "long double"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "int8_t"
+            | "uint8_t"
+            | "int16_t"
+            | "uint16_t"
+            | "int32_t"
+            | "uint32_t"
+            | "int64_t"
+            | "uint64_t"
+            | "uintptr_t"
+            | "intptr_t"
+            | "intmax_t"
+            | "uintmax_t"
+            | "off_t"
+            | "pid_t"
+            | "uid_t"
+            | "gid_t"
+            | "mode_t"
+            | "dev_t"
+            | "socklen_t"
+            | "sa_family_t"
+            | "in_addr_t"
+            | "in_port_t"
+            | "nullptr_t"
+            | "std::nullptr_t"
+            | "std::byte"
+            | "std::size_t"
+            | "std::ptrdiff_t"
+            | "std::uint8_t"
+            | "std::uint16_t"
+            | "std::uint32_t"
+            | "std::uint64_t"
+            | "std::int8_t"
+            | "std::int16_t"
+            | "std::int32_t"
+            | "std::int64_t"
+            | "std::uintptr_t"
+            | "std::intptr_t"
+            | "std::align_val_t"
+            | "std::nothrow_t"
+            | "std::monostate"
+            | "std::nullopt_t"
+            | "auto"
+            | "iovec"
+            | "msghdr"
+            | "mmsghdr"
+            | "sockaddr"
+            | "sockaddr_in"
+            | "sockaddr_in6"
+            | "sockaddr_un"
+            | "sockaddr_storage"
+            | "in_addr"
+            | "in6_addr"
+            | "timespec"
+            | "timeval"
+            | "itimerspec"
+            | "stat"
+            | "statfs"
+            | "sigset_t"
+            | "siginfo_t"
+            | "sigaction"
+            | "rlimit"
+            | "rusage"
+            | "epoll_event"
+            | "pollfd"
+            | "cpu_set_t"
+            | "ucontext_t"
+            | "addrinfo"
+            | "hostent"
+            | "ares_addrinfo_hints"
+            | "ares_fd_events_t"
+            | "ares_options"
+            | "gnutls_datum"
+            | "gnutls_datum_t"
+            | "hwloc_obj_type_t"
+            | "io_uring"
+            | "io_uring_op"
+            | "io_uring_params"
+            | "io_uring_sqe"
+            | "io_uring_cqe"
+            | "pthread_attr_t"
+            | "pthread_mutexattr_t"
+            | "pthread_condattr_t"
+    )
+}
+
+fn is_std_or_vendor_raii_namespace(norm: &str) -> bool {
+    norm.starts_with("std::")
+        || norm.starts_with("fmt::")
+        || norm.starts_with("boost::")
+        || norm.starts_with("__gnu_cxx::")
+        || norm.starts_with("YAML::")
+}
+
+fn is_external_c_type(norm: &str) -> bool {
+    const EXT_PREFIXES: &[&str] = &[
+        "gnutls_",
+        "SSL",
+        "EVP_",
+        "BIO",
+        "X509",
+        "ares_",
+        "hwloc_",
+        "io_uring",
+        "LZ4_",
+        "pthread_",
+        "rte_",
+    ];
+    EXT_PREFIXES.iter().any(|p| norm.starts_with(p))
+}
+
+fn signature_returns_future(sig: &str) -> bool {
+    let ret = sig.split('(').next().unwrap_or(sig).trim();
+    ret.contains("future<")
+        || ret.contains("seastar::future")
+        || ret.contains("coroutine::task")
+        || ret.contains("coroutine::experimental::generator")
+}
+
+fn node_contains_kind(node: &Value, target_kind: &str) -> bool {
+    if node["kind"].as_str() == Some(target_kind) {
+        return true;
+    }
+    node.get("inner")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|c| node_contains_kind(c, target_kind)))
+}
+
+fn expr_is_bound_comparison(node: &Value) -> bool {
+    match node["kind"].as_str().unwrap_or_default() {
+        "BinaryOperator" => matches!(
+            node["opcode"].as_str().unwrap_or_default(),
+            "<" | "<=" | "!=" | ">" | ">=" | "&&"
+        ),
+        "CXXOperatorCallExpr" => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .is_some_and(|op| {
+                let s = op["referencedDecl"]["name"]
+                    .as_str()
+                    .or_else(|| op["inner"][0]["referencedDecl"]["name"].as_str())
+                    .unwrap_or_default();
+                matches!(s, "operator!=" | "operator<" | "operator<=" | "operator>" | "operator>=")
+            }),
+        "ImplicitCastExpr" | "ParenExpr" | "ExprWithCleanups" | "UnaryOperator" => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(expr_is_bound_comparison)),
+        _ => false,
+    }
+}
+
+fn expr_is_monotonic_step(node: &Value) -> bool {
+    match node["kind"].as_str().unwrap_or_default() {
+        "UnaryOperator" => matches!(node["opcode"].as_str().unwrap_or_default(), "++" | "--"),
+        "CompoundAssignOperator" => matches!(
+            node["opcode"].as_str().unwrap_or_default(),
+            "+=" | "-=" | ">>=" | "/="
+        ),
+        "CXXOperatorCallExpr" => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .is_some_and(|op| {
+                let s = op["referencedDecl"]["name"]
+                    .as_str()
+                    .or_else(|| op["inner"][0]["referencedDecl"]["name"].as_str())
+                    .unwrap_or_default();
+                matches!(s, "operator++" | "operator--" | "operator+=" | "operator-=")
+            }),
+        "BinaryOperator" if node["opcode"].as_str() == Some(",") => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(expr_is_monotonic_step)),
+        "ImplicitCastExpr" | "ParenExpr" | "ExprWithCleanups" => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(expr_is_monotonic_step)),
+        _ => false,
+    }
+}
+
+fn node_calls_shrinking_method(node: &Value) -> bool {
+    if matches!(
+        node["kind"].as_str().unwrap_or_default(),
+        "MemberExpr" | "CXXDependentScopeMemberExpr" | "UnresolvedMemberExpr"
+    ) && matches!(
+        node["name"].as_str().unwrap_or_default(),
+        "pop"
+            | "pop_front"
+            | "pop_back"
+            | "pop_front_and_dispose"
+            | "pop_back_and_dispose"
+            | "erase"
+            | "clear"
+            | "trim_front"
+            | "trim_back"
+            | "remove_prefix"
+            | "remove_suffix"
+            | "consume"
+            | "advance"
+    ) {
+        return true;
+    }
+    node.get("inner")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(node_calls_shrinking_method))
+}
+
+fn is_structurally_bounded_loop(loop_node: &Value) -> bool {
+    if node_contains_kind(loop_node, "GotoStmt") {
+        return false;
+    }
+    let kind = loop_node["kind"].as_str().unwrap_or_default();
+    let Some(inner) = loop_node.get("inner").and_then(Value::as_array) else {
+        return false;
+    };
+    match kind {
+        "CXXForRangeStmt" => true,
+        "ForStmt" => {
+            // Clang AST JSON ForStmt inner: [init, cond_var, cond, inc, body]
+            let cond = inner.get(2);
+            let inc = inner.get(3);
+            let has_cond = cond.is_some_and(|c| !c.as_object().is_none_or(|o| o.is_empty()));
+            let has_inc = inc.is_some_and(|i| !i.as_object().is_none_or(|o| o.is_empty()));
+            if has_cond && has_inc {
+                let cond_ok = cond.is_some_and(expr_is_bound_comparison)
+                    || cond.is_some_and(|c| node_contains_kind(c, "DeclRefExpr") || node_contains_kind(c, "MemberExpr"));
+                let inc_ok = inc.is_some_and(expr_is_monotonic_step);
+                if cond_ok && inc_ok {
+                    return true;
+                }
+            }
+            // Fallback: `for (; !q.empty(); ) { q.pop_front(); }`
+            has_cond && inner.last().is_some_and(node_calls_shrinking_method)
+        }
+        "WhileStmt" | "DoStmt" => {
+            // Check for monotonic countdown in condition (`while (n-- > 0)`, `while (--n)`)
+            // or shrinking step / iterator increment in body (`pop_front()`, `++it`, `n -= k`).
+            let has_non_true_cond = inner.iter().any(|c| {
+                let k = c["kind"].as_str().unwrap_or_default();
+                !(k == "CXXBoolLiteralExpr" && c["value"] == true)
+                    && !(k == "IntegerLiteral" && c["value"].as_str() == Some("1"))
+                    && k != "CompoundStmt"
+            });
+            if !has_non_true_cond {
+                return false;
+            }
+            inner.iter().any(|c| {
+                expr_is_monotonic_step(c)
+                    || node_calls_shrinking_method(c)
+                    || node_contains_kind(c, "UnaryOperator")
+                    || node_contains_kind(c, "CompoundAssignOperator")
+            })
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_call_node(
     call_node: &Value,
+    self_decl_ids: &[&str],
+    is_directly_self_recursive: &mut bool,
     first_party: &mut BTreeSet<String>,
+    qualified_first_party: &mut BTreeSet<String>,
+    callee_signatures: &mut BTreeMap<String, BTreeSet<String>>,
     std_callees: &mut BTreeSet<String>,
     external: &mut BTreeSet<String>,
 ) {
@@ -297,13 +749,43 @@ fn classify_call_node(
     let Some(first) = inner.first() else {
         return;
     };
+    let call_arity = inner.len().saturating_sub(1);
+    let dependent_arg_sig = || -> String {
+        let mut arg_types = Vec::with_capacity(call_arity);
+        for arg in inner.iter().skip(1) {
+            let ty = arg["type"]["desugaredQualType"]
+                .as_str()
+                .or_else(|| arg["type"]["qualType"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if ty.is_empty() || ty.contains("<dependent") {
+                return format!("@arity:{call_arity}");
+            }
+            let vc = arg["valueCategory"].as_str().unwrap_or_default();
+            let qualified = if ty.ends_with('&') || ty.ends_with('*') {
+                ty.to_string()
+            } else if vc == "lvalue" {
+                format!("{ty} &")
+            } else if vc == "xvalue" || vc == "prvalue" {
+                format!("{ty} &&")
+            } else {
+                ty.to_string()
+            };
+            arg_types.push(qualified);
+        }
+        format!("({})", arg_types.join(", "))
+    };
 
     // Unwrap implicit casts / parens on the callee expression.
     let mut cur = first;
+    let mut is_builtin_fn = false;
     while matches!(
         cur["kind"].as_str().unwrap_or_default(),
         "ImplicitCastExpr" | "ParenExpr" | "MaterializeTemporaryExpr"
     ) {
+        if cur["castKind"].as_str() == Some("BuiltinFnToFnPtr") {
+            is_builtin_fn = true;
+        }
         let Some(next) = cur
             .get("inner")
             .and_then(Value::as_array)
@@ -317,9 +799,18 @@ fn classify_call_node(
     let ck = cur["kind"].as_str().unwrap_or_default();
     match ck {
         "MemberExpr" | "UnresolvedMemberExpr" | "CXXDependentScopeMemberExpr" => {
+            if let Some(rd_id) = cur["referencedDecl"]["id"].as_str() {
+                if self_decl_ids.contains(&rd_id) {
+                    *is_directly_self_recursive = true;
+                }
+            }
             let Some(name) = cur["name"].as_str().filter(|s| !s.is_empty()) else {
                 return;
             };
+            let rd_sig = cur["referencedDecl"]["type"]["desugaredQualType"]
+                .as_str()
+                .or_else(|| cur["referencedDecl"]["type"]["qualType"].as_str())
+                .unwrap_or_default();
             // Inspect receiver object type if available to distinguish std/fmt/boost vs first-party.
             let recv_ty = cur
                 .get("inner")
@@ -331,13 +822,28 @@ fn classify_call_node(
                         .or_else(|| r["type"]["qualType"].as_str())
                 })
                 .unwrap_or_default();
-            if recv_ty.contains("std::")
-                || recv_ty.contains("fmt::")
-                || recv_ty.contains("boost::")
-                || recv_ty.contains("__gnu_cxx::")
-            {
+            let owner = normalize_cpp_owner_type(recv_ty);
+            if is_std_or_vendor_raii_namespace(&owner) {
                 std_callees.insert(name.to_string());
+            } else if !owner.is_empty() && !owner.contains("type-parameter-") {
+                let q = format!("{owner}::{name}");
+                let sig_tag = if !rd_sig.is_empty() && !rd_sig.contains("<dependent") {
+                    rd_sig.to_string()
+                } else {
+                    dependent_arg_sig()
+                };
+                callee_signatures.entry(q.clone()).or_default().insert(sig_tag);
+                qualified_first_party.insert(q);
             } else {
+                let sig_tag = if !rd_sig.is_empty() && !rd_sig.contains("<dependent") {
+                    rd_sig.to_string()
+                } else {
+                    dependent_arg_sig()
+                };
+                callee_signatures
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(sig_tag);
                 first_party.insert(name.to_string());
             }
         }
@@ -345,6 +851,11 @@ fn classify_call_node(
             let Some(rd) = cur.get("referencedDecl") else {
                 return;
             };
+            if let Some(rd_id) = rd["id"].as_str() {
+                if self_decl_ids.contains(&rd_id) {
+                    *is_directly_self_recursive = true;
+                }
+            }
             let Some(name) = rd["name"].as_str().filter(|s| !s.is_empty()) else {
                 return;
             };
@@ -352,6 +863,10 @@ fn classify_call_node(
                 .as_str()
                 .or_else(|| rd["type"]["qualType"].as_str())
                 .unwrap_or_default();
+            if is_builtin_fn || rd_ty == "<builtin fn type>" {
+                std_callees.insert(name.to_string());
+                return;
+            }
             if call_kind == "CXXOperatorCallExpr" {
                 if rd_ty.contains("std::") || rd_ty.contains("fmt::") || rd_ty.contains("boost::") {
                     std_callees.insert(name.to_string());
@@ -360,25 +875,51 @@ fn classify_call_node(
                 }
                 return;
             }
-            if is_external_c_ffi_symbol(name) {
+            let sig_tag = if !rd_ty.is_empty() && !rd_ty.contains("<dependent") {
+                rd_ty.to_string()
+            } else {
+                dependent_arg_sig()
+            };
+            if is_external_c_ffi_symbol(name) && !rd_ty.contains("::") {
                 external.insert(name.to_string());
             } else if name.starts_with("std::")
                 || name.starts_with("fmt::")
                 || name.starts_with("boost::")
                 || name.starts_with("__builtin_")
-                || rd_ty.contains("std::")
-                || rd_ty.contains("fmt::")
             {
                 std_callees.insert(name.to_string());
+            } else if name.contains("::") {
+                callee_signatures
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(sig_tag);
+                qualified_first_party.insert(name.to_string());
             } else {
+                callee_signatures
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(sig_tag);
                 first_party.insert(name.to_string());
             }
         }
         "UnresolvedLookupExpr" => {
             if let Some(name) = cur["name"].as_str().filter(|s| !s.is_empty()) {
-                if is_external_c_ffi_symbol(name) {
+                let sig_tag = dependent_arg_sig();
+                if is_external_c_ffi_prefix(name) {
                     external.insert(name.to_string());
+                } else if name.starts_with("std::") || name.starts_with("fmt::") {
+                    std_callees.insert(name.to_string());
+                } else if name.contains("::") {
+                    callee_signatures
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(sig_tag);
+                    qualified_first_party.insert(name.to_string());
                 } else {
+                    callee_signatures
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(sig_tag);
                     first_party.insert(name.to_string());
                 }
             }
@@ -401,6 +942,8 @@ struct BodyAudit {
     branch_count: usize,
     raii_local_count: usize,
     has_loops: bool,
+    bounded_loop_count: usize,
+    unbounded_loop_count: usize,
     has_goto: bool,
     has_throw_expr: bool,
     has_uncaught_throw: bool,
@@ -409,13 +952,120 @@ struct BodyAudit {
     has_raw_cast: bool,
     has_new_delete: bool,
     has_coroutine: bool,
+    is_directly_self_recursive: bool,
     suspension_points: usize,
     first_party_callees: BTreeSet<String>,
+    qualified_first_party_callees: BTreeSet<String>,
+    callee_signatures: BTreeMap<String, BTreeSet<String>>,
+    destructor_types: BTreeSet<String>,
+    external_destructors: BTreeSet<String>,
     std_callees: BTreeSet<String>,
     external_callees: BTreeSet<String>,
+    functional: CppFunctionalAst,
 }
 
-fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
+fn unwrap_ast_expr(mut node: &Value) -> &Value {
+    while matches!(
+        node["kind"].as_str().unwrap_or_default(),
+        "ImplicitCastExpr"
+            | "ParenExpr"
+            | "ExprWithCleanups"
+            | "MaterializeTemporaryExpr"
+            | "CXXBindTemporaryExpr"
+    ) {
+        if let Some(next) = node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            node = next;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn extract_member_field_on_this(node: &Value) -> Option<String> {
+    let n = unwrap_ast_expr(node);
+    if n["kind"].as_str() != Some("MemberExpr") {
+        return None;
+    }
+    let name = n["name"].as_str().filter(|s| !s.is_empty())?;
+    let recv = n
+        .get("inner")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(unwrap_ast_expr)?;
+    if recv["kind"].as_str() == Some("CXXThisExpr") {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn classify_return_expr(node: &Value, func: &mut CppFunctionalAst) {
+    let n = unwrap_ast_expr(node);
+    match n["kind"].as_str().unwrap_or_default() {
+        "CXXNullPtrLiteralExpr" | "GNUNullExpr" => {
+            func.returns_null_literal = true;
+            func.return_kinds.insert("null_literal".to_string());
+        }
+        "MemberExpr" => {
+            if let Some(f) = extract_member_field_on_this(n) {
+                func.read_fields.insert(f.clone());
+                func.return_kinds.insert(format!("field:{f}"));
+            } else {
+                func.return_kinds.insert("expr".to_string());
+            }
+        }
+        "CXXThisExpr" => {
+            func.return_kinds.insert("this".to_string());
+        }
+        "UnaryOperator" => {
+            let op = n["opcode"].as_str().unwrap_or_default();
+            let inner = n.get("inner").and_then(Value::as_array).and_then(|a| a.first());
+            if op == "*" && inner.is_some_and(|c| unwrap_ast_expr(c)["kind"].as_str() == Some("CXXThisExpr")) {
+                func.return_kinds.insert("deref_this".to_string());
+            } else if op == "&" {
+                func.return_kinds.insert("addr_of".to_string());
+            } else {
+                func.return_kinds.insert("expr".to_string());
+            }
+        }
+        "DeclRefExpr" => {
+            if let Some(p) = n["referencedDecl"]["name"].as_str() {
+                func.return_kinds.insert(format!("param:{p}"));
+            } else {
+                func.return_kinds.insert("expr".to_string());
+            }
+        }
+        "CXXBoolLiteralExpr" | "IntegerLiteral" => {
+            func.return_kinds.insert("literal".to_string());
+        }
+        _ => {
+            func.return_kinds.insert("expr".to_string());
+        }
+    }
+}
+
+fn type_mentions_collection_or_buffer(ty: &str) -> bool {
+    ty.contains("vector")
+        || ty.contains("sstring")
+        || ty.contains("basic_string")
+        || ty.contains("string_view")
+        || ty.contains("temporary_buffer")
+        || ty.contains("circular_buffer")
+        || ty.contains("chunked_fifo")
+        || ty.contains("span<")
+        || ty.contains("packet")
+        || ty.contains("array<")
+        || ty.contains("deque<")
+        || ty.contains("map<")
+        || ty.contains("set<")
+}
+
+fn walk_body(node: &Value, inside_catch_all: bool, self_decl_ids: &[&str], audit: &mut BodyAudit) {
     let kind = node["kind"].as_str().unwrap_or_default();
     if kind.ends_with("Stmt") || kind.ends_with("Expr") || kind == "CXXCtorInitializer" {
         audit.stmt_count += 1;
@@ -428,10 +1078,16 @@ fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
         "ForStmt" | "WhileStmt" | "DoStmt" | "CXXForRangeStmt" => {
             audit.has_loops = true;
             audit.branch_count += 1;
+            if is_structurally_bounded_loop(node) {
+                audit.bounded_loop_count += 1;
+            } else {
+                audit.unbounded_loop_count += 1;
+            }
         }
         "GotoStmt" => {
             audit.has_goto = true;
             audit.has_loops = true;
+            audit.unbounded_loop_count += 1;
         }
         "CXXThrowExpr" => {
             audit.has_throw_expr = true;
@@ -444,9 +1100,9 @@ fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
             if is_catch_all_try_stmt(node) {
                 if let Some(children) = node.get("inner").and_then(Value::as_array) {
                     if let Some((try_body, handlers)) = children.split_first() {
-                        walk_body(try_body, true, audit);
+                        walk_body(try_body, true, self_decl_ids, audit);
                         for h in handlers {
-                            walk_body(h, inside_catch_all, audit);
+                            walk_body(h, inside_catch_all, self_decl_ids, audit);
                         }
                     }
                 }
@@ -479,13 +1135,75 @@ fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
                     ) {
                         continue;
                     }
-                    walk_body(child, true, audit);
+                    walk_body(child, true, self_decl_ids, audit);
                 }
             }
             return;
         }
-        "CoreturnStmt" => {
-            audit.has_coroutine = true;
+        "CXXCtorInitializer" => {
+            if let Some(f) = node["anyInit"]["name"]
+                .as_str()
+                .or_else(|| node["memberInit"]["name"].as_str())
+            {
+                if !f.is_empty() {
+                    audit.functional.ctor_initialized_fields.insert(f.to_string());
+                    audit.functional.written_fields.insert(f.to_string());
+                }
+            }
+        }
+        "ReturnStmt" | "CoreturnStmt" => {
+            if kind == "CoreturnStmt" {
+                audit.has_coroutine = true;
+            }
+            if let Some(val) = node
+                .get("inner")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                classify_return_expr(val, &mut audit.functional);
+            }
+        }
+        "BinaryOperator" | "CompoundAssignOperator" => {
+            let op = node["opcode"].as_str().unwrap_or_default();
+            if matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") {
+                if let Some(lhs) = node
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                {
+                    if let Some(f) = extract_member_field_on_this(lhs) {
+                        audit.functional.written_fields.insert(f);
+                        audit.functional.mutates_receiver = true;
+                    }
+                }
+            }
+        }
+        "UnaryOperator" => {
+            let op = node["opcode"].as_str().unwrap_or_default();
+            if matches!(op, "++" | "--") {
+                if let Some(arg) = node
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                {
+                    if let Some(f) = extract_member_field_on_this(arg) {
+                        audit.functional.written_fields.insert(f);
+                        audit.functional.mutates_receiver = true;
+                    }
+                }
+            }
+        }
+        "MemberExpr" => {
+            if let Some(f) = extract_member_field_on_this(node) {
+                audit.functional.read_fields.insert(f);
+            }
+            let ty = node["type"]["desugaredQualType"]
+                .as_str()
+                .or_else(|| node["type"]["qualType"].as_str())
+                .unwrap_or_default();
+            if type_mentions_collection_or_buffer(ty) {
+                audit.functional.uses_collections_or_buffers = true;
+            }
         }
         "CoawaitExpr" | "CoyieldExpr" => {
             audit.has_coroutine = true;
@@ -494,12 +1212,33 @@ fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
         "VarDecl" => {
             if node["storageClass"].as_str() != Some("static") {
                 audit.raii_local_count += 1;
+                let raw_ty = node["type"]["desugaredQualType"]
+                    .as_str()
+                    .or_else(|| node["type"]["qualType"].as_str())
+                    .unwrap_or_default();
+                if !is_trivial_local_type(raw_ty) {
+                    if type_mentions_collection_or_buffer(raw_ty) {
+                        audit.functional.uses_collections_or_buffers = true;
+                    }
+                    let norm = normalize_cpp_owner_type(raw_ty);
+                    if !norm.is_empty() && !is_std_or_vendor_raii_namespace(&norm) {
+                        if is_external_c_type(&norm) {
+                            audit.external_destructors.insert(norm);
+                        } else if !norm.contains("type-parameter-") && !norm.contains("(lambda") {
+                            audit.destructor_types.insert(norm);
+                        }
+                    }
+                }
             }
         }
         "CallExpr" | "CXXMemberCallExpr" | "CXXOperatorCallExpr" => {
             classify_call_node(
                 node,
+                self_decl_ids,
+                &mut audit.is_directly_self_recursive,
                 &mut audit.first_party_callees,
+                &mut audit.qualified_first_party_callees,
+                &mut audit.callee_signatures,
                 &mut audit.std_callees,
                 &mut audit.external_callees,
             );
@@ -521,7 +1260,7 @@ fn walk_body(node: &Value, inside_catch_all: bool, audit: &mut BodyAudit) {
             ) {
                 continue;
             }
-            walk_body(child, inside_catch_all, audit);
+            walk_body(child, inside_catch_all, self_decl_ids, audit);
         }
     }
 }
@@ -546,7 +1285,15 @@ fn build_summary(
         || node["isImplicit"] == true;
     let is_pure_virtual = node["pure"] == true;
     let is_noexcept = is_noexcept_signature(&signature, node);
+    let returns_future = signature_returns_future(&signature);
 
+    let mut self_decl_ids: Vec<&str> = Vec::with_capacity(2);
+    if let Some(id) = node["id"].as_str() {
+        self_decl_ids.push(id);
+    }
+    if let Some(prev) = node["previousDecl"].as_str() {
+        self_decl_ids.push(prev);
+    }
     let mut has_body = false;
     let mut audit = BodyAudit::default();
     if let Some(children) = node.get("inner").and_then(Value::as_array) {
@@ -554,12 +1301,16 @@ fn build_summary(
             let ck = child["kind"].as_str().unwrap_or_default();
             if is_body_node_kind(ck) || ck == "CXXCtorInitializer" {
                 has_body = true;
-                walk_body(child, false, &mut audit);
+                walk_body(child, false, &self_decl_ids, &mut audit);
             }
         }
     }
     if is_defaulted && !is_deleted && !is_pure_virtual {
         audit.stmt_count = audit.stmt_count.max(1);
+    }
+
+    if type_mentions_collection_or_buffer(&signature) {
+        audit.functional.uses_collections_or_buffers = true;
     }
 
     let mut summary = CppExitSummary {
@@ -579,6 +1330,8 @@ fn build_summary(
         branch_count: audit.branch_count,
         raii_local_count: audit.raii_local_count,
         has_loops: audit.has_loops,
+        bounded_loop_count: audit.bounded_loop_count,
+        unbounded_loop_count: audit.unbounded_loop_count,
         has_goto: audit.has_goto,
         has_throw_expr: audit.has_throw_expr,
         has_uncaught_throw: audit.has_uncaught_throw,
@@ -587,10 +1340,17 @@ fn build_summary(
         has_raw_cast: audit.has_raw_cast,
         has_new_delete: audit.has_new_delete,
         has_coroutine: audit.has_coroutine,
+        returns_future,
+        is_directly_self_recursive: audit.is_directly_self_recursive,
         suspension_points: audit.suspension_points,
         first_party_callees: audit.first_party_callees,
+        qualified_first_party_callees: audit.qualified_first_party_callees,
+        callee_signatures: audit.callee_signatures,
+        destructor_types: audit.destructor_types,
+        external_destructors: audit.external_destructors,
         std_callees: audit.std_callees,
         external_callees: audit.external_callees,
+        functional: audit.functional,
         ast_body_sha256: String::new(),
     };
     summary.ast_body_sha256 = compute_summary_digest(&summary)?;

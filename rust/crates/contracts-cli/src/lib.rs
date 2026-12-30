@@ -12,6 +12,7 @@ pub mod doctor_cmd;
 pub mod exec_cmd;
 pub mod features_cmd;
 pub mod gate_cmd;
+pub mod infer_cmd;
 pub mod init;
 pub mod inventory_cmd;
 pub mod mutate_cmd;
@@ -128,6 +129,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
 
         // Wave 2 live sidecar commands (#293)
         Commands::Scaffold(args) => sidecar_cmd::run_scaffold(cli, args, out, err),
+        Commands::InferSpecs(args) => infer_cmd::run(cli, args, out, err),
         Commands::Backlog(args) => sidecar_cmd::run_backlog(cli, args, out, err),
         Commands::Lint(args) => sidecar_cmd::run_lint(cli, args, out, err),
 

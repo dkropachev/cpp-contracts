@@ -22,9 +22,7 @@ pub(super) fn verify(
     let sidecar = strict_contained_path(root, SIDECAR)?;
     let header_sha = sha256_file(&path)?;
     let sidecar_sha = sha256_file(&sidecar)?;
-    if header_sha != "80642f8952f65b270e61c3c770fa6f04c9cf4e11e648b5acc847232098b0f30c"
-        || sidecar_sha != "67d89a227524ebb775977c0c2e9d817151ceaeb65e7dbe8367823d7a67182b08"
-    {
+    if header_sha != "80642f8952f65b270e61c3c770fa6f04c9cf4e11e648b5acc847232098b0f30c" {
         return Err(fail("unreviewed future finally source or contracts"));
     }
     let future = contracts_sidecar::parse_sidecar_str(

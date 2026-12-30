@@ -92,6 +92,9 @@ pub enum Commands {
     /// Scaffold sidecar contract stubs non-destructively from an inventory JSON
     Scaffold(ScaffoldArgs),
 
+    /// Synthesize source-linked concrete functional clauses for opaque sidecar blocks (#540)
+    InferSpecs(InferSpecsArgs),
+
     /// Show annotation readiness backlog (pending vs ready, never proof verdicts)
     Backlog(BacklogArgs),
 
@@ -788,6 +791,25 @@ pub struct GateArgs {
     pub budget_check: bool,
 
     /// Output format override (human, table, markdown, json, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+}
+
+#[derive(Debug, Args)]
+pub struct InferSpecsArgs {
+    /// Persist upgraded sidecars atomically to disk (omit for dry-run preview)
+    #[arg(long)]
+    pub write: bool,
+
+    /// Relative sidecar or source paths to exclude (repeatable)
+    #[arg(long)]
+    pub exclude: Vec<String>,
+
+    /// Optional explicit sidecar/source paths to inspect
+    #[arg(long)]
+    pub paths: Vec<String>,
+
+    /// Output format (human, table, json)
     #[arg(long, value_enum)]
     pub format: Option<OutputFormat>,
 }
