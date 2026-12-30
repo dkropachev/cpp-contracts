@@ -1732,3 +1732,214 @@ pub(crate) fn collect_drop_glue_info<'tcx>(
 // B-3 (#501): Uninhabited-Err unwrap detection + precondition & struct-invariant
 // bound extraction for panic-freedom discharge
 // ---------------------------------------------------------------------------
+
+pub(crate) fn is_uninhabited_err_unwrap<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee_id: DefId,
+    callee_args: ty::GenericArgsRef<'tcx>,
+) -> bool {
+    let path = tcx.def_path_str(callee_id);
+    let is_result_unwrap = (path.ends_with("::Result::unwrap")
+        || path.ends_with("::Result::expect")
+        || (path.contains("::result::Result::") && (path.ends_with("::unwrap") || path.ends_with("::expect"))))
+        && !path.ends_with("::unwrap_err")
+        && !path.ends_with("::expect_err");
+    if !is_result_unwrap {
+        return false;
+    }
+    let Some(err_ty) = callee_args.types().nth(1) else {
+        return false;
+    };
+    crate::ty_is_trivially_uninhabited(tcx, err_ty)
+}
+
+/// Simple parsed scalar/relational assumption from `requires(...)` or `#[contract_invariant(...)]`.
+#[derive(Debug, Clone)]
+pub(crate) enum ParsedBoundHint {
+    /// `ident op const_val` (e.g. `n > 0`, `x <= 100`, `x != 0`)
+    ConstCmp {
+        name: String,
+        op: BinOp,
+        val: i128,
+    },
+    /// `lhs op rhs` (e.g. `a < b`, `idx < slice.len`, `self.len <= self.cap`)
+    PlaceCmp {
+        lhs: String,
+        op: BinOp,
+        rhs: String,
+    },
+}
+
+fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
+    let trimmed = expr.trim();
+    // Strip matching outer parentheses
+    let inner = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < trimmed.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    // Split top-level `&&`
+    let mut depth = 0i32;
+    let bytes = inner.as_bytes();
+    let mut start = 0;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
+                parts.push(&inner[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !parts.is_empty() {
+        parts.push(&inner[start..]);
+        for p in parts {
+            parse_bound_conjuncts(p, out);
+        }
+        return;
+    }
+
+    // Parse a single atomic comparison: `<lhs> <op> <rhs>`
+    for (op_str, op) in [
+        ("<=", BinOp::Le),
+        (">=", BinOp::Ge),
+        ("==", BinOp::Eq),
+        ("!=", BinOp::Ne),
+        ("<", BinOp::Lt),
+        (">", BinOp::Gt),
+    ] {
+        if let Some((lhs_raw, rhs_raw)) = inner.split_once(op_str) {
+            let lhs = lhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            let rhs = rhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            if lhs.is_empty() || rhs.is_empty() {
+                return;
+            }
+            if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
+                out.push(ParsedBoundHint::ConstCmp {
+                    name: lhs.to_string(),
+                    op,
+                    val: v,
+                });
+                return;
+            }
+            if let Ok(v) = lhs.replace('_', "").parse::<i128>() {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    BinOp::Eq => BinOp::Eq,
+                    BinOp::Ne => BinOp::Ne,
+                    _ => return,
+                };
+                out.push(ParsedBoundHint::ConstCmp {
+                    name: rhs.to_string(),
+                    op: flipped,
+                    val: v,
+                });
+                return;
+            }
+            out.push(ParsedBoundHint::PlaceCmp {
+                lhs: lhs.to_string(),
+                op,
+                rhs: rhs.to_string(),
+            });
+            return;
+        }
+    }
+}
+
+/// Extract scalar/relational bound hints from `requires(...)` clauses in `contract_docs`
+/// and from `#[contract_invariant(...)]` on the receiver ADT (if this is a method).
+#[allow(deprecated)]
+pub(crate) fn extract_entry_bound_hints(
+    tcx: TyCtxt<'_>,
+    local_def_id: LocalDefId,
+    contract_docs: &[String],
+) -> Vec<ParsedBoundHint> {
+    let mut hints = Vec::new();
+    // 1. From function's own `requires(...)`
+    for doc in contract_docs {
+        let Some(encoded) = doc.strip_prefix("cpp-contracts:v1:") else {
+            continue;
+        };
+        let Some(bytes) = decode_base64(encoded) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Some(val) = parse_mini_json(&text) else {
+            continue;
+        };
+        if let Some(reqs) = val.as_obj().and_then(|o| o.get("requires")).and_then(MiniJson::as_arr) {
+            for r in reqs {
+                if let Some(expr) = r.as_str() {
+                    parse_bound_conjuncts(expr, &mut hints);
+                }
+            }
+        }
+    }
+    // 2. From `#[contract_invariant(...)]` on receiver ADT (`Self`)
+    let def_id = local_def_id.to_def_id();
+    if let Some(parent) = tcx.opt_parent(def_id) {
+        if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
+            let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
+            while let TyKind::Ref(_, inner, _) = self_ty.kind() {
+                self_ty = *inner;
+            }
+            if let TyKind::Adt(adt_def, _) = self_ty.kind() {
+                if let Some(adt_local) = adt_def.did().as_local() {
+                    for attr in tcx.get_all_attrs(adt_local) {
+                        let Some(doc_sym) = attr.doc_str() else {
+                            continue;
+                        };
+                        let Some(encoded) = doc_sym.as_str().strip_prefix("cpp-contracts-invariant:v1:") else {
+                            continue;
+                        };
+                        let Some(bytes) = decode_base64(encoded) else {
+                            continue;
+                        };
+                        let Ok(text) = String::from_utf8(bytes) else {
+                            continue;
+                        };
+                        let Some(val) = parse_mini_json(&text) else {
+                            continue;
+                        };
+                        if let Some(expr) = val.as_obj().and_then(|o| o.get("invariant")).and_then(MiniJson::as_str) {
+                            parse_bound_conjuncts(expr, &mut hints);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hints
+}

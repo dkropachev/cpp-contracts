@@ -1658,6 +1658,45 @@ pub fn trait_contract(input: TokenStream) -> TokenStream {
     out
 }
 
+/// Attach a versioned, inert representation invariant to a `struct` or `enum`.
+///
+/// The invariant expression is assumed upon entry to methods taking `self` /
+/// `&self` / `&mut self`, and checked upon exit of constructors and `&mut self`
+/// methods (#501).
+///
+/// Example:
+/// ```ignore
+/// #[contract_invariant(self.shard_count > 0 && self.len <= self.cap)]
+/// pub struct Ring { shard_count: u16, len: usize, cap: usize }
+/// ```
+#[proc_macro_attribute]
+pub fn contract_invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let toks = match tokenize(attr) {
+        Ok(t) => t,
+        Err(err) => return err.into_compile_error(),
+    };
+    let mut parser = ExprParser::new(&toks, "requires", Span::call_site());
+    let expr = match parser.parse_full() {
+        Ok(e) => e,
+        Err(err) => return err.into_compile_error(),
+    };
+    if let Err(err) = validate_derive_target_item(&item) {
+        return err.into_compile_error();
+    }
+    let payload = format!(
+        r#"{{"invariant":{},"macro_version":{},"schema_version":1}}"#,
+        json_escape(&expr),
+        json_escape(MACRO_VERSION)
+    );
+    let doc_value = format!(
+        "cpp-contracts-invariant:v1:{}",
+        encode_base64(payload.as_bytes())
+    );
+    let mut output = build_doc_attr(&doc_value);
+    output.extend(item);
+    output
+}
+
 /// Attach a versioned, inert `cpp-contracts` specification to a Rust function.
 ///
 /// Example:

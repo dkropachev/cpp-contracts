@@ -3530,7 +3530,6 @@ fn propagate_equal_interval(state: &mut IntervalState<'_>, key: IntervalPlace, i
     }
 }
 
-#[allow(dead_code)]
 fn resolve_hint_place<'tcx>(
     _tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -3599,7 +3598,31 @@ fn analyze_mir_intervals<'tcx>(
             init.bounds.insert(IntervalPlace::Local(local), tb);
         }
     }
-    let _ = (local_def_id, contract_docs);
+    // B-3 (#501): Seed entry intervals & relational bounds from `requires(...)` and
+    // `#[contract_invariant(...)]` so precondition-guarded assertions & struct invariants
+    // discharge panic checks soundly.
+    for hint in safety_analysis::extract_entry_bound_hints(tcx, local_def_id, contract_docs) {
+        match hint {
+            safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
+                if let Some(pk) = resolve_hint_place(tcx, body, &name) {
+                    if !init.bounds.contains_key(&pk) {
+                        if let Some(tb) = int_type_bounds(tcx, tcx.types.usize) {
+                            init.bounds.insert(pk, tb);
+                        }
+                    }
+                    refine_place_with_cmp(&mut init, pk, op, val);
+                }
+            }
+            safety_analysis::ParsedBoundHint::PlaceCmp { lhs, op, rhs } => {
+                if let (Some(lk), Some(rk)) = (
+                    resolve_hint_place(tcx, body, &lhs),
+                    resolve_hint_place(tcx, body, &rhs),
+                ) {
+                    apply_rel_cmp(&mut init, lk, op, rk);
+                }
+            }
+        }
+    }
     entry_states.insert(mir::START_BLOCK, init);
     worklist.push_back(mir::START_BLOCK);
 
@@ -4120,6 +4143,7 @@ fn extract_mir_safety<'tcx>(
     let mut callees: BTreeSet<String> = BTreeSet::new();
     let mut callee_qualified_names: BTreeSet<String> = BTreeSet::new();
     let mut verified_sysroot_callees: BTreeSet<String> = BTreeSet::new();
+    let mut verified_uninhabited_unwraps: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
     let mut local_drop_callees: Vec<String> = Vec::new();
     let mut has_external_drop = false;
@@ -4226,26 +4250,57 @@ fn extract_mir_safety<'tcx>(
                     non_exhaustive_unreachables.push(Json::Uint(bb.index() as u128));
                 }
             }
-            TerminatorKind::Call { func, .. } => {
+            TerminatorKind::Call { func, args, .. } => {
                 if let TyKind::FnDef(callee_id, callee_args) = func.ty(body, tcx).kind() {
                     let callee_args_ref = callee_args.skip_binder();
                     let display_path = tcx.def_path_str(*callee_id);
-                    let qname = safety_analysis::resolve_callee_qualified_name(
-                        tcx,
-                        typing_env,
-                        *callee_id,
-                        callee_args_ref,
-                    );
-                    callees.insert(display_path.clone());
-                    callee_qualified_names.insert(qname.clone());
-                    if safety_analysis::verify_sysroot_callee_mir(
-                        tcx,
-                        *callee_id,
-                        sysroot_cache,
-                        0,
-                    ) {
-                        verified_sysroot_callees.insert(display_path);
-                        verified_sysroot_callees.insert(qname);
+                    if safety_analysis::is_uninhabited_err_unwrap(tcx, *callee_id, callee_args_ref) {
+                        verified_uninhabited_unwraps.insert(display_path);
+                    } else {
+                        let qname = safety_analysis::resolve_callee_qualified_name(
+                            tcx,
+                            typing_env,
+                            *callee_id,
+                            callee_args_ref,
+                        );
+                        // B-3 (#501): Relational bounds discharge for `split_at` / `split_at_mut`
+                        let rel_discharged_slice_op = exit_states.get(&bb).is_some_and(|st| {
+                            if (display_path.ends_with("::split_at")
+                                || display_path.ends_with("::split_at_mut"))
+                                && args.len() == 2
+                            {
+                                if let (
+                                    Operand::Copy(sp) | Operand::Move(sp),
+                                    Operand::Copy(mp) | Operand::Move(mp),
+                                ) = (&args[0].node, &args[1].node)
+                                {
+                                    let root = st
+                                        .ref_origins
+                                        .get(&IntervalPlace::Local(sp.local))
+                                        .copied()
+                                        .unwrap_or(sp.local);
+                                    if let Some(mk) = place_key(*mp) {
+                                        return rel_proves_le(st, mk, IntervalPlace::Len(root), 0);
+                                    }
+                                }
+                            }
+                            false
+                        });
+                        if rel_discharged_slice_op {
+                            verified_sysroot_callees.insert(display_path.clone());
+                        } else {
+                            callees.insert(display_path.clone());
+                            callee_qualified_names.insert(qname.clone());
+                            if safety_analysis::verify_sysroot_callee_mir(
+                                tcx,
+                                *callee_id,
+                                sysroot_cache,
+                                0,
+                            ) {
+                                verified_sysroot_callees.insert(display_path);
+                                verified_sysroot_callees.insert(qname);
+                            }
+                        }
                     }
                 } else {
                     callees.insert("<indirect-call>".into());
@@ -4351,6 +4406,10 @@ fn extract_mir_safety<'tcx>(
         (
             "verified_sysroot_callees",
             Json::Arr(verified_sysroot_callees.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "verified_uninhabited_unwraps",
+            Json::Arr(verified_uninhabited_unwraps.into_iter().map(Json::Str).collect()),
         ),
         (
             "normal_drops",
