@@ -168,10 +168,13 @@ pub fn verify(
             .ok_or_else(|| fail("member dependency missing"))?;
         let pure = matches!(&member, Member::Getter(Read::Field(field))
             if contracts_verify::members::pure_projection(t, field));
+        let model = contracts_verify::members::field_model(t, &member, &eq, found.primary.get(&id));
         let primary = found
             .primary
             .get(&id)
-            .filter(|read| contracts_verify::members::primary_read_contract(t, &member, &eq, read));
+            .filter(|read| {
+                model.is_some() || contracts_verify::members::primary_read_contract(t, &member, &eq, read)
+            });
         let empty = found
             .empty
             .get(&id)
@@ -183,9 +186,13 @@ pub fn verify(
         let constructor = found.constructors.get(&id).filter(|c| {
             contracts_verify::members::constructor_contract(t, &member, &eq, c)
         });
-        let full_source = pure || pure_source_contract(t, &member, &eq) || template || constructor.is_some();
+        let full_source = pure || pure_source_contract(t, &member, &eq)
+            || template || constructor.is_some() || model.is_some();
         proofs.push(json!({"target_id":id,"name":t.qualified_name,"owner":t.bind.owner,"contract_sha256":t.block_sha256,
             "sidecar_sha256":sc.sha256,"header_sha256":sha,"member":member,"pure_projection":pure,"pure_source_contract":full_source,"caller_precondition":caller_precondition(t, full_source),"equation":eq,"theorem":theorem}));
+        if let Some(expansion) = model {
+            proofs[index]["field_model"] = json!(expansion);
+        }
         if let Some(c) = constructor {
             proofs[index]["complete_constructor"] = json!(c);
         }

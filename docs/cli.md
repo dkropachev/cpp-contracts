@@ -545,6 +545,28 @@ state. Only control, return and exception metadata may change. The
 selected definition under the recorded assumptions. Other translation
 units and production executable preservation remain separate obligations.
 
+The verifier can also expand a function-local model that names the
+direct field equation. A getter can state both of these postconditions.
+
+```cpp
+//@ model returns_limit(self, result) -> bool = result == self.limit
+//@ requires true
+//@ ensures returns_limit(self, result)
+//@ ensures result == self.limit
+//@ throws false
+//@ modifies nothing
+```
+
+For a Boolean result the model may instead read
+`//@ model active(self) -> bool = self.enabled`, with
+`ensures result == active(self)` and `ensures result == self.enabled`.
+The verifier requires the exact same receiver, field and result. It
+checks the pure getter and its caller requirements after expansion.
+A template also needs the matching primary definition. The
+`field_model` record binds the definition and its use to the postcondition
+proved by the existing field theorem. A declaration without a body,
+an extra condition or a call on other arguments needs separate evidence.
+
 For a pure const getter that subtracts two unsigned fields, the verifier
 can also check `requires self.used <= self.total` with
 `ensures result == self.total - self.used`. The result and subtraction

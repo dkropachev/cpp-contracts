@@ -348,7 +348,9 @@ pub(crate) fn verify(
             let constructor = out.constructors.get(id).filter(|c| {
                 contracts_verify::members::constructor_contract(t, member, &eq, c)
             });
-            let full_source = pure_proj || pure_source_contract(t, member, &eq) || constructor.is_some();
+            let model = contracts_verify::members::field_model(t, member, &eq, None);
+            let full_source = pure_proj || pure_source_contract(t, member, &eq)
+                || constructor.is_some() || model.is_some();
             mem_proofs.push(json!({
                 "target_id": id,
                 "name": t.qualified_name,
@@ -363,6 +365,9 @@ pub(crate) fn verify(
                 "equation": eq,
                 "theorem": theorem,
             }));
+            if let Some(expansion) = model {
+                mem_proofs[index]["field_model"] = json!(expansion);
+            }
             if let Some(c) = constructor {
                 mem_proofs[index]["complete_constructor"] = json!(c);
             }
