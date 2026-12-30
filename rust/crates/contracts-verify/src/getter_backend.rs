@@ -677,7 +677,11 @@ pub(super) fn replay_tools(
     let mut graph = Vec::new();
     contracts_schema::open_regular_no_symlink(&query)?
         .take(size.saturating_add(1))
-        .read_to_end(&mut graph)?;
+        .read_to_end(&mut graph)
+        .map_err(|source| contracts_schema::SchemaError::Io {
+            path: query.clone(),
+            source,
+        })?;
     if graph.len() as u64 != size {
         return Err(fail("changed verdict action graph size"));
     }
