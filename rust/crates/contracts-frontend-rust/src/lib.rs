@@ -36,13 +36,13 @@ pub use coverage::{
     WorkspaceCoverageReport, COVERAGE_KIND, COVERAGE_SCHEMA_VERSION,
 };
 pub use driver::{
-    build_driver_plan, ensure_driver_built, execute_coverage_plan, execute_driver_plan,
-    generate_random_nonce, native_frontend_identity, parse_driver_output, read_coverage_directory,
-    verify_driver_toolchain_match, verify_toolchain, ContractMetadata, CoveragePlanExecution,
-    CoverageReceiptFile, Dependency, DriverConfig, DriverInvocationPlan, ExcludedDeriveSpec,
-    FrontendIdentity, Parameter, PinnedDriver, ProgressClauseSpec, RawDriverExtraction,
-    RawRustFunction, RustDefinition, RustExtractionReport, ToolchainInfo, Translation,
-    UnsafeBoundarySpec, PINNED_NIGHTLY, RUST_FRONTEND_VERSION,
+    build_driver_plan, encode_cargo_rustflags, ensure_driver_built, execute_coverage_plan,
+    execute_driver_plan, generate_random_nonce, native_frontend_identity, parse_driver_output,
+    read_coverage_directory, verify_driver_toolchain_match, verify_toolchain, ContractMetadata,
+    CoveragePlanExecution, CoverageReceiptFile, Dependency, DriverConfig, DriverInvocationPlan,
+    ExcludedDeriveSpec, FrontendIdentity, Parameter, PinnedDriver, ProgressClauseSpec,
+    RawDriverExtraction, RawRustFunction, RustDefinition, RustExtractionReport, RustTargetKind,
+    ToolchainInfo, Translation, UnsafeBoundarySpec, PINNED_NIGHTLY, RUST_FRONTEND_VERSION,
 };
 pub use error::RustFrontendError;
 pub use features::{

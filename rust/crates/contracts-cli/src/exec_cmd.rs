@@ -1489,6 +1489,9 @@ fn run_rust_m2_pipeline(
             toolchain: Some(PINNED_NIGHTLY.to_string()),
             target_dir: target_dir.clone(),
             coverage_mode: false,
+            target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+            extra_cfgs: Vec::new(),
+            rustflags: Vec::new(),
         };
         let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
             .map_err(|e| format!("M2 driver plan error ({prof_label}): {e}"))?;

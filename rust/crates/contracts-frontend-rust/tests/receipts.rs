@@ -218,6 +218,9 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         toolchain: None,
         target_dir: temp.path().join("target"),
         coverage_mode: false,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
     };
     let output = temp.path().join("out.json");
     let build =
@@ -316,6 +319,9 @@ fn real_cargo_wrapper() {
         toolchain: Some("nightly-2026-08-20".into()),
         target_dir: root.join("target"),
         coverage_mode: false,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
     };
     let plan = build_driver_plan(&cfg, pinned, root.join("result.json"), NONCE).unwrap();
     let report = execute_driver_plan(&plan, "dev").unwrap();

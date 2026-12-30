@@ -1024,6 +1024,12 @@ pub fn analyze_crate_cfg_support(
     let src_dir = package_dir.join("src");
     let mut rs_files = Vec::new();
     collect_rs_files(&src_dir, &mut rs_files)?;
+    for extra_dir in ["examples", "benches"] {
+        let d = package_dir.join(extra_dir);
+        if d.is_dir() {
+            collect_rs_files(&d, &mut rs_files)?;
+        }
+    }
     rs_files.sort();
 
     // First pass: load sources and resolve out-of-line `#[cfg(test)] mod foo;` files
@@ -2826,6 +2832,7 @@ pub fn record() {}
             max_component_size: 6,
             max_builds_per_profile: 32,
             equivalence_mode: FeatureEquivalenceMode::MirAndNormalizedElf,
+            target_kinds: vec![],
         };
         let plan = plan_feature_builds(&fim, &cfg, None).unwrap();
         assert!(plan.mathematically_complete_for_strategy);

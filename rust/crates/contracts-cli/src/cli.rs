@@ -555,6 +555,26 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub include_proc_macros: bool,
 
+    /// Include `[[bin]]` targets when verifying Rust packages (#530 G-4)
+    #[arg(long)]
+    pub bins: bool,
+
+    /// Include `[[example]]` targets when verifying Rust packages (#530 G-4)
+    #[arg(long)]
+    pub examples: bool,
+
+    /// Include `[[bench]]` targets when verifying Rust packages (#530 G-4)
+    #[arg(long)]
+    pub benches: bool,
+
+    /// Include all Cargo target kinds (`lib`, `proc-macro`, `bin`, `example`, `bench`) (#530 G-4)
+    #[arg(long)]
+    pub all_targets: bool,
+
+    /// Comma-separated custom `--cfg` flags forwarded to `rustc` during extraction (#530 G-4)
+    #[arg(long, value_delimiter = ',')]
+    pub cfg: Vec<String>,
+
     /// Comma-separated Cargo features to enable during Rust verification (#502 C-1)
     #[arg(long, value_delimiter = ',')]
     pub features: Vec<String>,

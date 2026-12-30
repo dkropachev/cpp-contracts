@@ -196,6 +196,10 @@ pub struct FeaturesConfig {
     /// Equivalence criterion across orthogonal and dead-cfg builds.
     #[serde(default = "default_equivalence_mode")]
     pub equivalence_mode: FeatureEquivalenceMode,
+    /// Cargo target kinds included in workspace verification (`lib`, `proc-macro`, `bin`, `example`, `bench`).
+    /// Empty defaults to `["lib"]` (plus `proc-macro` when `--include-proc-macros` is passed).
+    #[serde(default)]
+    pub target_kinds: Vec<String>,
 }
 
 /// `[usage]` section in `contracts.toml` for consumer/user-specific verification shrinking.
@@ -290,6 +294,12 @@ pub struct ProfileConfig {
     pub features: Vec<String>,
     #[serde(default)]
     pub cargo_profile: Option<String>,
+    /// Optional custom `--cfg` flags forwarded to `rustc` during extraction and feature planning (#530 G-4).
+    #[serde(default)]
+    pub cfgs: Vec<String>,
+    /// Optional raw `rustc` flags forwarded via `CARGO_ENCODED_RUSTFLAGS` (#530 G-4).
+    #[serde(default)]
+    pub rustflags: Vec<String>,
 }
 
 /// `[budgets]` section.
@@ -433,6 +443,22 @@ impl ContractsConfig {
                     "profiles.{id}.features must not contain empty feature names"
                 )));
             }
+            for c in &profile.cfgs {
+                if c.trim().is_empty()
+                    || c.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+                {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "profiles.{id}.cfgs entry `{c}` must be non-empty without whitespace or control characters"
+                    )));
+                }
+            }
+            for rf in &profile.rustflags {
+                if rf.trim().is_empty() || rf.chars().any(|ch| ch.is_control() || ch == '\0') {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "profiles.{id}.rustflags entry `{rf}` must be non-empty without control characters"
+                    )));
+                }
+            }
         }
 
         // [features]
@@ -487,6 +513,15 @@ impl ContractsConfig {
                         "each features.mutually_exclusive group must contain at least 2 non-empty feature names"
                             .to_string(),
                     ));
+                }
+            }
+            const VALID_TARGET_KINDS: &[&str] = &["lib", "proc-macro", "bin", "example", "bench"];
+            for tk in &f.target_kinds {
+                if !VALID_TARGET_KINDS.contains(&tk.as_str()) {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "features.target_kinds entry `{tk}` is invalid (allowed: {})",
+                        VALID_TARGET_KINDS.join(", ")
+                    )));
                 }
             }
         }

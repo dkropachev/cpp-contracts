@@ -117,6 +117,8 @@ fn rust_declared_profiles() -> BTreeMap<String, ProfileConfig> {
                 target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
                 features: Vec::new(),
                 cargo_profile: Some(mode.to_string()),
+                cfgs: Vec::new(),
+                rustflags: Vec::new(),
             },
         );
     }

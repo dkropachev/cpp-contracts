@@ -220,6 +220,9 @@ fn pinned_driver_sha256_symlink_and_plan() {
         toolchain: Some("nightly-2026-08-20".to_string()),
         target_dir: tmp.path().join("target"),
         coverage_mode: false,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
     };
     let plan = build_driver_plan(&cfg, pinned, tmp.path().join("out.json"), "nonce-42").unwrap();
     assert_eq!(plan.program, "cargo");
@@ -521,6 +524,9 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
         toolchain: None,
         target_dir: tmp.path().join("target"),
         coverage_mode: false,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
     };
     assert!(build_driver_plan(
         &bad_pkg_cfg,
@@ -546,6 +552,9 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
             toolchain: None,
             target_dir: sym_target,
             coverage_mode: false,
+            target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+            extra_cfgs: Vec::new(),
+            rustflags: Vec::new(),
         };
         assert!(
             build_driver_plan(&sym_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err()
@@ -562,6 +571,9 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
             toolchain: None,
             target_dir: tmp.path().join("target_ok"),
             coverage_mode: false,
+            target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+            extra_cfgs: Vec::new(),
+            rustflags: Vec::new(),
         };
         assert!(build_driver_plan(&ok_cfg, pinned, sym_out, "n").is_err());
     }

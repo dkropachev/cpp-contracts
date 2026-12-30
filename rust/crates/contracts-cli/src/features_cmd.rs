@@ -80,6 +80,7 @@ fn default_features_config() -> FeaturesConfig {
         max_component_size: 6,
         max_builds_per_profile: 64,
         equivalence_mode: FeatureEquivalenceMode::MirAndNormalizedElf,
+        target_kinds: Vec::new(),
     }
 }
 
