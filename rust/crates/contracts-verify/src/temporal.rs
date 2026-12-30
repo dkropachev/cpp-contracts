@@ -881,3 +881,200 @@ impl MultiProfileOrchestrator {
         Ok(report)
     }
 }
+
+/// Language-neutral Tier 2 protocol fair-progress obligation specification.
+///
+/// Reusable across C++ (Seastar `gate`, `semaphore`, `condition_variable`, `rpc`, `http`)
+/// and Rust (`scylla-rust-driver` retry/reconnection/pool protocols).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolProgressSpec {
+    pub protocol_id: String,
+    pub model: FiniteModel,
+    pub trigger_states: BTreeSet<StateId>,
+    pub target_states: BTreeSet<StateId>,
+    pub required_fairness_premises: Vec<String>,
+}
+
+/// Sealed result of verifying a Tier 2 protocol fair-progress obligation together
+/// with mandatory per-premise omission counterexamples (fair Büchi lassos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolProgressVerification {
+    pub protocol_id: String,
+    pub status: ProofStatus,
+    pub progress: ProgressRecord,
+    pub positive_report: FairLeadsToReport,
+    pub omission_counterexamples: BTreeMap<String, LassoWitness>,
+    pub verification_sha256: String,
+}
+
+/// Verify a Tier 2 protocol fair-progress obligation fail-closed:
+/// 1. All `required_fairness_premises` active -> `ProofStatus::Conditional`
+///    (never unconditional `Proved`), `progress.discharged_by_safety == false`.
+/// 2. Omitting ANY required fairness premise -> `ProofStatus::Violated` with a
+///    concrete fair Büchi `LassoWitness` (proving non-vacuity and necessity of
+///    every fairness premise).
+pub fn verify_protocol_fair_progress(
+    spec: &ProtocolProgressSpec,
+) -> Result<ProtocolProgressVerification, VerifyError> {
+    if spec.protocol_id.trim().is_empty() {
+        return Err(VerifyError::Temporal(
+            "protocol_id must be non-empty".to_string(),
+        ));
+    }
+    if spec.required_fairness_premises.is_empty() {
+        return Err(VerifyError::Temporal(format!(
+            "protocol `{}` requires at least one explicit fairness premise",
+            spec.protocol_id
+        )));
+    }
+    let positive = check_fair_leads_to(
+        &spec.model,
+        |s| spec.trigger_states.contains(&s),
+        |s| spec.target_states.contains(&s),
+        &[],
+    )?;
+    if positive.status != ProofStatus::Conditional
+        || positive.progress.discharged_by_safety
+        || positive.active_premises.is_empty()
+    {
+        return Err(VerifyError::Temporal(format!(
+            "protocol `{}` failed positive fair leads-to check (status={}, diag={:?})",
+            spec.protocol_id, positive.status, positive.diagnostic
+        )));
+    }
+
+    let mut omission_counterexamples = BTreeMap::new();
+    for premise in &spec.required_fairness_premises {
+        let omitted = check_fair_leads_to(
+            &spec.model,
+            |s| spec.trigger_states.contains(&s),
+            |s| spec.target_states.contains(&s),
+            &[premise.as_str()],
+        )?;
+        if omitted.status != ProofStatus::Violated {
+            return Err(VerifyError::Temporal(format!(
+                "protocol `{}` fairness premise `{premise}` is vacuous: omitting it produced status={} instead of violated",
+                spec.protocol_id, omitted.status
+            )));
+        }
+        let lasso = omitted.lasso.ok_or_else(|| {
+            VerifyError::Temporal(format!(
+                "protocol `{}` omission of `{premise}` violated without a concrete lasso witness",
+                spec.protocol_id
+            ))
+        })?;
+        omission_counterexamples.insert(premise.clone(), lasso);
+    }
+
+    let progress = positive.progress.clone();
+    let mut verification = ProtocolProgressVerification {
+        protocol_id: spec.protocol_id.clone(),
+        status: ProofStatus::Conditional,
+        progress,
+        positive_report: positive,
+        omission_counterexamples,
+        verification_sha256: String::new(),
+    };
+    verification.verification_sha256 = canonical_json_sha256(&verification)?;
+    Ok(verification)
+}
+
+/// Build a dual-kernel `AnTTProjectInput` using `asynchronous/Temporal.antt`
+/// cryptographically bound to `verifications`, emitting one positive leads-to
+/// theorem (`compose`) and one omission-refutation theorem (`propagate`) per protocol.
+pub fn build_protocol_progress_antt_project(
+    project_name: &str,
+    verifications: &[ProtocolProgressVerification],
+) -> Result<AnTTProjectInput, VerifyError> {
+    if verifications.is_empty() {
+        return Err(VerifyError::Temporal(
+            "cannot build protocol progress AnTT project with zero verifications".to_string(),
+        ));
+    }
+    let digest = canonical_json_sha256(verifications)?;
+    let mut lib = format!(
+        "-- Bound Tier 2 protocol fair-progress verifications digest: {digest}\n\
+         pub mod Temporal\n\
+         from Prim.Native.Nat use ℕ\n\
+         from std.Bool use true, false\n\
+         from std.Path use ◌≡◌\n\
+         from {project_name}.Temporal use Leads, compose, propagate\n\n"
+    );
+    let mut project = AnTTProjectInput::new(project_name);
+    project.add_packaged_library_as("asynchronous/Temporal", "src/Temporal.antt")?;
+
+    for (idx, v) in verifications.iter().enumerate() {
+        let leads_name = format!("protocol_{idx}_fair_leads_to");
+        let omit_name = format!("protocol_{idx}_omission_refutes");
+        lib.push_str(&format!(
+            "-- Protocol: {} (sha256={})\n\
+             pub {leads_name} : {{Start Mid Done : ℕ → Type 0}} → Leads Start Mid → Leads Mid Done → Leads Start Done\n\
+             {leads_name} s1 s2 = compose s1 s2\n\n\
+             pub {omit_name} : {{Start Done : ℕ → Type 0}} → Leads Start Done → ((t : ℕ) → Done t → false ≡ true) → (t : ℕ) → Start t → false ≡ true\n\
+             {omit_name} step blocked = propagate step blocked\n\n",
+            v.protocol_id, v.verification_sha256
+        ));
+        project.show_theorem(format!("{project_name}.{leads_name}"));
+        project.show_theorem(format!("{project_name}.{omit_name}"));
+    }
+
+    project.add_file("src/Lib.antt", lib);
+    Ok(project)
+}
+
+#[cfg(test)]
+mod protocol_progress_tests {
+    use super::*;
+
+    fn sample_gate_spec() -> ProtocolProgressSpec {
+        let mut model = FiniteModel::new("sample_gate", StateId(0));
+        model.add_state(StateId(0), "open");
+        model.add_state(StateId(1), "closing");
+        model.add_state(StateId(2), "closed");
+        model.add_transition(StateId(0), "enter_or_idle", StateId(0));
+        model.add_transition(StateId(0), "begin_close", StateId(1));
+        model.add_transition(StateId(1), "holder_busy", StateId(1));
+        model.add_transition(StateId(1), "last_holder_leaves", StateId(2));
+        model.mark_terminal(StateId(2));
+        model.add_fairness(FairnessPremise::new(
+            "gate_holders_eventually_leave",
+            "Every admitted gate holder eventually leaves so closing drains to closed.",
+            ["last_holder_leaves"],
+        ));
+        ProtocolProgressSpec {
+            protocol_id: "sample::gate::close".into(),
+            model,
+            trigger_states: BTreeSet::from([StateId(1)]),
+            target_states: BTreeSet::from([StateId(2)]),
+            required_fairness_premises: vec!["gate_holders_eventually_leave".into()],
+        }
+    }
+
+    #[test]
+    fn verifies_fair_leads_to_with_omission_lasso_and_rejects_vacuous_premises() {
+        let spec = sample_gate_spec();
+        let verified = verify_protocol_fair_progress(&spec).unwrap();
+        assert_eq!(verified.status, ProofStatus::Conditional);
+        assert!(!verified.progress.discharged_by_safety);
+        assert!(verified
+            .omission_counterexamples
+            .contains_key("gate_holders_eventually_leave"));
+        assert!(!verified.omission_counterexamples["gate_holders_eventually_leave"]
+            .cycle
+            .is_empty());
+
+        // Negative control: vacuous premise (no busy loop so closing finishes unconditionally)
+        // must fail closed!
+        let mut vacuous = sample_gate_spec();
+        vacuous
+            .model
+            .transitions
+            .retain(|t| t.event != "holder_busy");
+        assert!(verify_protocol_fair_progress(&vacuous).is_err());
+
+        // Negative control: an unguarded livelock even under fairness must fail closed!
+        let mut livelock = sample_gate_spec();
+        livelock.model.add_transition(StateId(1), "last_holder_leaves", StateId(1));
+        assert!(verify_protocol_fair_progress(&livelock).is_err());
+    }
+}

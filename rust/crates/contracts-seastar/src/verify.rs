@@ -88,6 +88,7 @@ pub struct SeastarFullVerificationReport {
     pub member_reports: BTreeMap<String, Value>,
     pub source_tu_reports: BTreeMap<String, Value>,
     pub exit_reports: BTreeMap<String, Value>,
+    pub protocol_progress: Value,
     pub decision_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
@@ -416,8 +417,10 @@ pub fn run_seastar_full_verification(
     )?;
     let projection_preparation_ms = preparing.elapsed().as_millis() as u64;
     let production_projections: Vec<_> = projections.iter().map(|p|p.report().clone()).collect();
+    let protocol_progress = crate::protocol_progress::verify(&root, runner)?;
     let toolkit_digest = canonical_json_sha256(&(
         &production_projections,
+        &protocol_progress["fingerprint"],
         embedded_seastar_manifest_sha256(),
         &verified_domains,
         &core_suite_report.report_sha256,
@@ -601,7 +604,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 9,
+        schema_version: 10,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -628,6 +631,7 @@ pub fn run_seastar_full_verification(
         member_reports: scoped.member_reports,
         source_tu_reports: scoped.source_tu_reports,
         exit_reports: scoped.exit_reports,
+        protocol_progress,
         decision_reports: scoped.decision_reports,
         deleted_overload_checks: scoped.deleted_overload_checks,
         deleted_declaration_reports: scoped.deleted_declaration_reports,
