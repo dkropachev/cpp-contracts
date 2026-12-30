@@ -29,10 +29,21 @@ fn compose_service_dependencies_and_reject_starvation() {
             .collect::<Vec<_>>(),
         ["executor"]
     );
+    // Both needs contribute the same environment premise.
+    spec["claims"][0]["services"] = json!(["executor", "owner"]);
+    assert_eq!(
+        check(spec.clone()).claims["drain"].assumptions,
+        report.claims["drain"].assumptions
+    );
+    spec["claims"][0]["services"] = json!(["owner"]);
     spec["services"][1]["provider"]["requires"] = json!([]);
     let report = check(spec.clone());
     assert!(!report.passed);
     assert_eq!(report.services["owner"].outcome, ProofStatus::Violated);
+    assert_eq!(
+        report.services["owner"].diagnostic.as_deref(),
+        Some("service can starve on cycle through one owner")
+    );
     assert_eq!(report.claims["drain"].outcome, ProofStatus::Unsupported);
     spec["transitions"]
         .as_array_mut()
@@ -164,6 +175,67 @@ fn forbidden_during_recovery_and_global_invariants() {
     let report = check(spec);
     assert_eq!(report.claims["reconcile"].outcome, ProofStatus::Violated);
     assert_eq!(report.claims["no crash"].traces[0].len(), 3);
+}
+
+#[test]
+fn invariant_failures_share_fifo_order_and_keep_one_trace_each() {
+    let report = check(json!({
+        "name":"ties", "initial":0, "states":["start","left","right","done","unused"],
+        "terminal":[3,4],
+        "transitions":[
+            {"from":0,"event":"right","to":2},
+            {"from":0,"event":"parallel","to":2},
+            {"from":0,"event":"left","to":1},
+            {"from":1,"event":"other","to":3},
+            {"from":2,"event":"finish","to":3}
+        ],
+        "claims":[
+            {"kind":"invariant","name":"siblings","forbidden":[1,2,4]},
+            {"kind":"invariant","name":"root","forbidden":[0,2]},
+            {"kind":"invariant","name":"diamond","forbidden":[3,4]}
+        ]
+    }));
+    let siblings = &report.claims["siblings"];
+    assert_eq!(
+        siblings.diagnostic.as_deref(),
+        Some("forbidden state right")
+    );
+    assert_eq!(siblings.traces[0][0].event, "right");
+    assert_eq!(report.claims["root"].traces, [vec![]]);
+    let diamond = &report.claims["diamond"];
+    assert_eq!(diamond.traces[0][0].event, "right");
+    assert_eq!(diamond.traces[0][1].event, "finish");
+}
+
+#[test]
+fn fairness_preserves_first_disabled_source_before_later_service_edges() {
+    let mut spec = json!({
+        "name":"ordered witnesses", "initial":0, "states":["start","next","done"],
+        "terminal":[2],
+        "transitions":[
+            {"from":0,"event":"move","to":1},
+            {"from":1,"event":"back","to":0},
+            {"from":1,"event":"serve","to":1},
+            {"from":1,"event":"exit","to":2}
+        ],
+        "services":[{"name":"worker","events":["serve"],
+            "provider":{"kind":"environment","assumption":"Ready work runs."}}],
+        "claims":[{"kind":"response","name":"finish","trigger":[0],"target":[2],
+            "services":["worker"],"deadline":0}]
+    });
+    let trace = |spec| {
+        check(spec).claims["finish"].traces[0]
+            .iter()
+            .map(|e| e.event.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(trace(spec.clone()), ["move", "back"]);
+    // An exit enables the service in the full graph but cannot be a pending witness.
+    spec["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":0,"event":"serve","to":2}));
+    assert_eq!(trace(spec), ["move", "serve", "back"]);
 }
 
 #[test]

@@ -11,6 +11,7 @@
 use contracts_antt::AnTTProjectInput;
 use contracts_schema::{canonical_json_sha256, ProgressRecord, ProofStatus};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::classify::build_progress_record;
@@ -230,26 +231,48 @@ where
     })
 }
 
-pub(crate) fn bfs_reachable(
+pub(crate) type Graph<E = Transition> = BTreeMap<StateId, Vec<E>>;
+
+pub(crate) struct Visit<'a> {
+    // FIFO discovery order also gives dequeue order, including ties in depth.
+    pub(crate) order: usize,
+    parent: Option<&'a Transition>,
+}
+
+pub(crate) fn bfs<'a, E: Borrow<Transition>>(
     starts: &[StateId],
-    edges: &BTreeMap<StateId, Vec<Transition>>,
-) -> BTreeMap<StateId, Option<Transition>> {
+    edges: &'a Graph<E>,
+    destination: Option<StateId>,
+) -> BTreeMap<StateId, Visit<'a>> {
     use std::collections::btree_map::Entry;
     let mut parents = BTreeMap::new();
     let mut todo = VecDeque::new();
     for &s in starts {
+        let order = parents.len();
         if let Entry::Vacant(e) = parents.entry(s) {
-            e.insert(None);
+            e.insert(Visit {
+                order,
+                parent: None,
+            });
+            if destination == Some(s) {
+                return parents;
+            }
             todo.push_back(s);
         }
     }
     while let Some(src) = todo.pop_front() {
-        if let Some(out) = edges.get(&src) {
-            for edge in out {
-                if let Entry::Vacant(e) = parents.entry(edge.to) {
-                    e.insert(Some(edge.clone()));
-                    todo.push_back(edge.to);
+        for edge in edges.get(&src).into_iter().flatten() {
+            let edge = edge.borrow();
+            let order = parents.len();
+            if let Entry::Vacant(e) = parents.entry(edge.to) {
+                e.insert(Visit {
+                    order,
+                    parent: Some(edge),
+                });
+                if destination == Some(edge.to) {
+                    return parents;
                 }
+                todo.push_back(edge.to);
             }
         }
     }
@@ -257,12 +280,12 @@ pub(crate) fn bfs_reachable(
 }
 
 pub(crate) fn reconstruct_path(
-    parents: &BTreeMap<StateId, Option<Transition>>,
+    parents: &BTreeMap<StateId, Visit<'_>>,
     end: StateId,
 ) -> Vec<Transition> {
     let mut path = Vec::new();
     let mut cur = end;
-    while let Some(Some(edge)) = parents.get(&cur) {
+    while let Some(edge) = parents.get(&cur).and_then(|visit| visit.parent) {
         path.push(edge.clone());
         cur = edge.from;
     }
@@ -270,15 +293,24 @@ pub(crate) fn reconstruct_path(
     path
 }
 
-pub(crate) type Graph = BTreeMap<StateId, Vec<Transition>>;
+pub(crate) fn shortest_path<E: Borrow<Transition>>(
+    starts: &[StateId],
+    edges: &Graph<E>,
+    end: StateId,
+) -> Vec<Transition> {
+    reconstruct_path(&bfs(starts, edges, Some(end)), end)
+}
 
 // Iterative Kosaraju. Both passes stay inside the selected subgraph, including
 // when unreachable states have edges into it. Components are in topological order.
-pub(crate) fn components(states: &[StateId], edges: &Graph) -> Vec<Vec<StateId>> {
+pub(crate) fn components<E: Borrow<Transition>>(
+    states: &[StateId],
+    edges: &Graph<E>,
+) -> Vec<Vec<StateId>> {
     let mut reverse: BTreeMap<_, Vec<_>> = states.iter().map(|&s| (s, vec![])).collect();
     for s in states {
         for edge in &edges[s] {
-            if let Some(pred) = reverse.get_mut(&edge.to) {
+            if let Some(pred) = reverse.get_mut(&edge.borrow().to) {
                 pred.push(*s);
             }
         }
@@ -292,6 +324,7 @@ pub(crate) fn components(states: &[StateId], edges: &Graph) -> Vec<Vec<StateId>>
         let mut stack = vec![(start, edges[&start].iter())];
         while let Some((s, remaining)) = stack.last_mut() {
             if let Some(edge) = remaining.next() {
+                let edge = edge.borrow();
                 if reverse.contains_key(&edge.to) && seen.insert(edge.to) {
                     stack.push((edge.to, edges[&edge.to].iter()));
                 }
@@ -321,72 +354,66 @@ pub(crate) fn components(states: &[StateId], edges: &Graph) -> Vec<Vec<StateId>>
     result
 }
 
-pub(crate) fn fair_cyclic_components(
-    starts: &[StateId],
-    edges: &Graph,
-    full_edges: &Graph,
-    premises: &[&FairnessPremise],
-    terminal_states: &BTreeSet<StateId>,
-) -> Vec<(StateId, Vec<Transition>)> {
-    let mut result = Vec::new();
-    for component in components(starts, edges) {
+pub(crate) fn fair_cyclic_components<'a, E: Borrow<Transition>>(
+    order: &'a [Vec<StateId>],
+    edges: &'a Graph<E>,
+    full_edges: &'a Graph,
+    premises: &'a [&FairnessPremise],
+    terminal_states: &'a BTreeSet<StateId>,
+) -> impl Iterator<Item = (StateId, Vec<&'a Transition>)> + 'a {
+    order.iter().filter_map(move |component| {
         let start = component[0];
-        if component.len() == 1 && !edges[&start].iter().any(|e| e.to == start) {
-            continue;
+        if component.len() == 1 && !edges[&start].iter().any(|e| e.borrow().to == start) {
+            return None;
         }
-        let members: BTreeSet<_> = component.into_iter().collect();
-        let internal = || {
-            members
+        let members: BTreeSet<_> = component.iter().copied().collect();
+        let internal = |s: &StateId| {
+            edges[s]
                 .iter()
-                .flat_map(|s| &edges[s])
+                .map(Borrow::borrow)
                 .filter(|e| members.contains(&e.to))
         };
         let mut witnesses = Vec::new();
         for premise in premises {
-            // A weakly fair cycle either takes a service edge, or visits
-            // a state where this service isn't enabled in the full graph.
-            let disabled = members.iter().find(|s| {
-                !full_edges[s]
-                    .iter()
-                    .any(|e| premise.fair_events.contains(&e.event))
-            });
-            let witness = internal().find(|e| {
-                disabled == Some(&e.from)
-                    || premise.fair_events.contains(&e.event)
-                    || (e.from == e.to && terminal_states.contains(&e.from))
-            });
-            let Some(edge) = witness else {
-                break;
-            };
-            witnesses.push(edge.clone());
+            let witness = members.iter().find_map(|s| {
+                let mut outgoing = internal(s);
+                let first = outgoing.next()?;
+                // The first internal edge wins if the service is disabled here.
+                // Otherwise the remaining edges need no further enablement scans.
+                if premise.matches_edge(first, full_edges, terminal_states) {
+                    return Some(first);
+                }
+                outgoing.find(|e| {
+                    premise.fair_events.contains(&e.event)
+                        || (e.from == e.to && terminal_states.contains(&e.from))
+                })
+            })?;
+            witnesses.push(witness);
         }
-        if witnesses.len() == premises.len() {
-            if witnesses.is_empty() {
-                witnesses.push(internal().next().unwrap().clone());
-            }
-            result.push((start, witnesses));
+        if witnesses.is_empty() {
+            witnesses.push(members.iter().flat_map(internal).next().unwrap());
         }
-    }
-    result
+        Some((start, witnesses))
+    })
 }
 
 /// Connect service witnesses within their strongly connected component.
-pub(crate) fn fair_cycle(
-    graph: &Graph,
+pub(crate) fn fair_cycle<E: Borrow<Transition>>(
+    graph: &Graph<E>,
     start: StateId,
-    witnesses: &[Transition],
+    witnesses: &[&Transition],
 ) -> Vec<Transition> {
     let mut cycle = Vec::new();
     let mut current = start;
-    for w in witnesses {
+    for &w in witnesses {
         if current != w.from {
-            cycle.extend(reconstruct_path(&bfs_reachable(&[current], graph), w.from));
+            cycle.extend(shortest_path(&[current], graph, w.from));
         }
         cycle.push(w.clone());
         current = w.to;
     }
     if current != start {
-        cycle.extend(reconstruct_path(&bfs_reachable(&[current], graph), start));
+        cycle.extend(shortest_path(&[current], graph, start));
     }
     cycle
 }
@@ -469,7 +496,7 @@ where
         edges.entry(e.from).or_default().push(e);
     }
 
-    let reachable = bfs_reachable(&[initial], &edges);
+    let reachable = bfs(&[initial], &edges, None);
     if reachable.len() != edges.len() || edges.values().any(|out| out.is_empty()) {
         let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
         return Ok(FairLeadsToReport {
@@ -507,7 +534,7 @@ where
     let mut viable = BTreeSet::new();
     let mut todo = Vec::new();
     for (start, _) in fair_cyclic_components(
-        &all_states,
+        &components(&all_states, &edges),
         &edges,
         &edges,
         &active_premises,
@@ -553,10 +580,10 @@ where
     }
 
     // Build subgraph of states outside target.
-    let mut outside: BTreeMap<StateId, Vec<Transition>> = BTreeMap::new();
+    let mut outside: Graph<&Transition> = Graph::new();
     for (&s, out) in &edges {
         if !target(s) {
-            outside.insert(s, out.iter().filter(|e| !target(e.to)).cloned().collect());
+            outside.insert(s, out.iter().filter(|e| !target(e.to)).collect());
         }
     }
     let pending_starts: Vec<StateId> = triggers
@@ -564,17 +591,16 @@ where
         .copied()
         .filter(|s| outside.contains_key(s))
         .collect();
-    let pending = bfs_reachable(&pending_starts, &outside);
+    let pending = bfs(&pending_starts, &outside, None);
     let pending_states: Vec<StateId> = pending.keys().copied().collect();
 
     if let Some((start, witnesses)) = fair_cyclic_components(
-        &pending_states,
+        &components(&pending_states, &outside),
         &outside,
         &edges,
         &active_premises,
         &model.terminal_states,
     )
-    .into_iter()
     .next()
     {
         let cycle = fair_cycle(&outside, start, &witnesses);
@@ -1025,6 +1051,45 @@ pub fn build_protocol_progress_antt_project(
 #[cfg(test)]
 mod protocol_progress_tests {
     use super::*;
+
+    #[test]
+    fn targeted_bfs_stops_at_first_discovery_and_preserves_parallel_edges() {
+        let mut model = FiniteModel::new("paths", StateId(0));
+        for (from, event, to) in [
+            (0, "first", 2),
+            (0, "parallel", 2),
+            (0, "other", 1),
+            (2, "finish", 3),
+            (2, "later", 4),
+            (1, "tie", 3),
+        ] {
+            model.add_transition(StateId(from), event, StateId(to));
+        }
+        let mut graph: Graph<&Transition> = Graph::new();
+        for edge in &model.transitions {
+            graph.entry(edge.from).or_default().push(edge);
+        }
+        let paths = bfs(&[model.initial], &graph, Some(StateId(3)));
+        assert!(!paths.contains_key(&StateId(4)));
+        assert_eq!(
+            reconstruct_path(&paths, StateId(3)),
+            [model.transitions[0].clone(), model.transitions[3].clone()]
+        );
+        assert!(shortest_path(&[StateId(3)], &graph, StateId(0)).is_empty());
+    }
+
+    #[test]
+    fn viability_visits_both_sinks_and_lasso_uses_first_fair_component() {
+        let mut model = FiniteModel::new("sinks", StateId(0));
+        model.add_transition(StateId(0), "left", StateId(1));
+        model.add_transition(StateId(0), "right", StateId(2));
+        model.mark_terminal(StateId(1));
+        model.mark_terminal(StateId(2));
+        let report = check_fair_leads_to(&model, |s| s == model.initial, |_| false, &[]).unwrap();
+        let lasso = report.lasso.unwrap();
+        assert_eq!(lasso.suffix, [model.transitions[1].clone()]);
+        assert_eq!(lasso.cycle, [model.transitions[3].clone()]);
+    }
 
     fn sample_gate_spec() -> ProtocolProgressSpec {
         let mut model = FiniteModel::new("sample_gate", StateId(0));

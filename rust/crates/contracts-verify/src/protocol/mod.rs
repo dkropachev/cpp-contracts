@@ -10,7 +10,7 @@ mod response;
 mod transitions;
 pub use transitions::TransitionDomain;
 
-use crate::temporal::{fair_cyclic_components, Graph};
+use crate::temporal::{bfs, components, fair_cyclic_components, reconstruct_path, Graph};
 use crate::{
     check_invariant, FairnessPremise, FiniteModel, InvariantOutcome, StateId, Transition,
     VerifyError,
@@ -195,6 +195,11 @@ impl System {
             "unknown initial or terminal state",
         )?;
         let mut events = BTreeMap::<_, Vec<_>>::new();
+        let needs_costs = spec.claims.iter().any(|claim| match claim {
+            Claim::Response { deadline, .. } => deadline.is_some(),
+            Claim::Dispatch(site) => site.deadline.is_some(),
+            _ => false,
+        });
         let mut costs = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for step in &spec.transitions {
@@ -210,7 +215,7 @@ impl System {
                 seen.insert((step.from, &step.event, step.to)),
                 "duplicate transition",
             )?;
-            if let Some(cost) = step.cost {
+            if let (true, Some(cost)) = (needs_costs, step.cost) {
                 costs.insert((step.from, step.event.clone(), step.to), cost);
             }
             model.add_transition(step.from, &step.event, step.to);
@@ -311,7 +316,7 @@ impl System {
             .iter()
             .flat_map(|event| self.events[event].iter().map(|&(from, _)| from))
             .collect();
-        let missed: Graph = enabled
+        let missed: Graph<&Transition> = enabled
             .iter()
             .map(|&s| {
                 (
@@ -319,25 +324,25 @@ impl System {
                     self.graph[&s]
                         .iter()
                         .filter(|e| enabled.contains(&e.to) && !service.events.contains(&e.event))
-                        .cloned()
                         .collect(),
                 )
             })
             .collect();
         let premises: Vec<_> = requires.iter().map(|name| &self.fairness[name]).collect();
         let starts = enabled.into_iter().collect::<Vec<_>>();
-        if let Some((s, _)) = fair_cyclic_components(
-            &starts,
+        let starving = fair_cyclic_components(
+            &components(&starts, &missed),
             &missed,
             &self.graph,
             &premises,
             &self.model.terminal_states,
         )
-        .first()
-        {
+        .next()
+        .map(|(s, _)| s);
+        if let Some(s) = starving {
             Finding::violation(format!(
                 "service can starve on cycle through {}",
-                self.model.state_names[s]
+                self.model.state_names[&s]
             ))
         } else {
             Finding::checked()
@@ -405,7 +410,11 @@ fn compose(
         if !f.passed() {
             return Ok(Finding::unsupported(format!("unverified provider {name}")));
         }
-        assumptions.extend(f.assumptions.iter().cloned());
+        for assumption in &f.assumptions {
+            if !assumptions.contains(assumption) {
+                assumptions.insert(assumption.clone());
+            }
+        }
     }
     let mut f = check()?;
     f.assumptions = assumptions;
@@ -418,6 +427,7 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
     let mut claims = BTreeMap::new();
     let mut responses = BTreeMap::new();
     let mut bindings = BTreeMap::new();
+    let mut invariant_paths = None;
     for claim in &spec.claims {
         let (name, finding) = match claim {
             Claim::Drain { .. } | Claim::Fault { .. } | Claim::Dispatch(_) => continue,
@@ -485,24 +495,32 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
             Claim::Invariant { name, forbidden } => {
                 sys.check_forbidden(forbidden)?;
                 require(!forbidden.is_empty(), "empty invariant")?;
-                // The graph already contains exactly the reachable states.
-                // Only search for a shortest path on an actual failure.
                 let mut finding = Finding::checked();
                 if forbidden.iter().any(|s| sys.graph.contains_key(s)) {
-                    if let InvariantOutcome::Violated { trace, reason, .. } = check_invariant(
-                        &sys.model,
-                        |s| {
-                            forbidden
-                                .contains(&s)
-                                .then(|| format!("forbidden state {}", sys.model.state_names[&s]))
-                        },
-                        sys.graph.len(),
-                    )? {
-                        finding = Finding::violation(reason);
-                        finding.traces.push(trace);
+                    // Reuse one FIFO search across failures. The first forbidden
+                    // state in discovery order gives the original shortest trace.
+                    let initial = sys.model.initial;
+                    let (state, trace) = if forbidden.contains(&initial) {
+                        (initial, Vec::new())
                     } else {
-                        return Err(VerifyError::Temporal("inconsistent reachability".into()));
-                    }
+                        let paths = invariant_paths
+                            .get_or_insert_with(|| bfs(&[initial], &sys.graph, None));
+                        require(paths.len() == sys.graph.len(), "inconsistent reachability")?;
+                        let state = forbidden
+                            .iter()
+                            .filter_map(|s| paths.get(s).map(|visit| (visit.order, *s)))
+                            .min()
+                            .ok_or_else(|| {
+                                VerifyError::Temporal("inconsistent reachability".into())
+                            })?
+                            .1;
+                        (state, reconstruct_path(paths, state))
+                    };
+                    finding = Finding::violation(format!(
+                        "forbidden state {}",
+                        sys.model.state_names[&state]
+                    ));
+                    finding.traces.push(trace);
                 }
                 (name, finding)
             }
@@ -585,4 +603,30 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
         services,
         claims,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_response_and_dispatch_deadlines_need_the_cost_index() {
+        let mut spec: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../examples/protocol/callback.json"
+        ))
+        .unwrap();
+        for claim in spec["claims"].as_array_mut().unwrap() {
+            claim["deadline"] = serde_json::Value::Null;
+        }
+        let system = |input| System::new(&serde_json::from_value(input).unwrap()).unwrap();
+        assert!(system(spec.clone()).costs.is_empty());
+        for i in [0, 2] {
+            let mut bounded = spec.clone();
+            bounded["claims"][i]["deadline"] = 0.into();
+            assert_eq!(
+                system(bounded).costs.len(),
+                spec["transitions"].as_array().unwrap().len()
+            );
+        }
+    }
 }

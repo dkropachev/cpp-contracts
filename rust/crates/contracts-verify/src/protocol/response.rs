@@ -1,5 +1,5 @@
 use super::*;
-use crate::temporal::{bfs_reachable, components, fair_cycle, reconstruct_path};
+use crate::temporal::{fair_cycle, shortest_path};
 
 impl System {
     pub(super) fn response(
@@ -48,7 +48,7 @@ impl System {
                     }
                 }
                 if !done {
-                    edges.push(edge.clone());
+                    edges.push(edge);
                     todo.push(edge.to);
                 }
             }
@@ -63,14 +63,14 @@ impl System {
             .map(|name| &self.fairness[name])
             .collect::<Vec<_>>();
         let states = pending.keys().copied().collect::<Vec<_>>();
+        let order = components(&states, &pending);
         if let Some((start, witnesses)) = fair_cyclic_components(
-            &states,
+            &order,
             &pending,
             &self.graph,
             &premises,
             &self.model.terminal_states,
         )
-        .into_iter()
         .next()
         {
             let mut finding = Finding::violation(format!(
@@ -83,7 +83,7 @@ impl System {
             return Ok(finding);
         }
         Ok(match deadline {
-            Some(limit) => self.deadline(&pending, trigger, limit),
+            Some(limit) => self.deadline(&pending, &order, trigger, limit),
             None => Finding::checked(),
         })
     }
@@ -93,23 +93,29 @@ impl System {
     fn pending_trace(
         &self,
         trigger: &States,
-        pending: &Graph,
+        pending: &Graph<&Transition>,
         start: StateId,
-        witnesses: &[Transition],
+        witnesses: &[&Transition],
     ) -> Vec<Transition> {
         let roots = trigger.iter().copied().collect::<Vec<_>>();
-        let suffix = reconstruct_path(&bfs_reachable(&roots, pending), start);
+        let suffix = shortest_path(&roots, pending, start);
         let origin = suffix.first().map_or(start, |edge| edge.from);
-        let prefix = reconstruct_path(&bfs_reachable(&[self.model.initial], &self.graph), origin);
-        let cycle = fair_cycle(pending, start, witnesses);
-        [prefix, suffix, cycle].concat()
+        let mut trace = shortest_path(&[self.model.initial], &self.graph, origin);
+        trace.extend(suffix);
+        trace.extend(fair_cycle(pending, start, witnesses));
+        trace
     }
 
     // Weak fairness cannot bound the finite number of times around a
     // positive-cost cycle. Collapse zero-cost SCCs, then solve longest paths
     // in reverse topological order, including the edge into the first target.
-    fn deadline(&self, pending: &Graph, trigger: &States, limit: u64) -> Finding {
-        let order = components(&pending.keys().copied().collect::<Vec<_>>(), pending);
+    fn deadline(
+        &self,
+        pending: &Graph<&Transition>,
+        order: &[Vec<StateId>],
+        trigger: &States,
+        limit: u64,
+    ) -> Finding {
         let mut component = BTreeMap::new();
         for (i, states) in order.iter().enumerate() {
             for &s in states {
@@ -132,12 +138,9 @@ impl System {
                                     "unbounded cost on cycle through {}",
                                     e.event
                                 ));
-                                finding.traces.push(self.pending_trace(
-                                    trigger,
-                                    pending,
-                                    *s,
-                                    std::slice::from_ref(e),
-                                ));
+                                finding
+                                    .traces
+                                    .push(self.pending_trace(trigger, pending, *s, &[e]));
                                 return finding;
                             }
                             continue;
