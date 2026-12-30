@@ -181,13 +181,37 @@ impl RustMirProofCache {
             ))
         })?;
         // Normalize out crate-level rustc SVH (`StableCrateId`) hashes carried in
-        // `def_hash` / `unit.id` so toggling an unrelated Cargo feature in another
-        // module does not invalidate cached proofs for functions with identical MIR.
+        // `def_hash` / `coroutine` / `unit.id` so toggling an unrelated Cargo feature
+        // in another module does not invalidate cached proofs for functions with identical MIR.
+        fn strip_svh_hashes(val: &mut serde_json::Value) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map.iter_mut() {
+                        if (k == "def_hash" || k == "coroutine") && v.is_string() {
+                            *v = serde_json::Value::String(String::new());
+                        } else {
+                            strip_svh_hashes(v);
+                        }
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr.iter_mut() {
+                        strip_svh_hashes(item);
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut norm_raw = raw.clone();
         norm_raw.def_hash.clear();
         for dep in &mut norm_raw.dependencies {
             dep.def_hash.clear();
         }
+        for coro in &mut norm_raw.coroutines {
+            strip_svh_hashes(coro);
+        }
+        strip_svh_hashes(&mut norm_raw.effects);
+        strip_svh_hashes(&mut norm_raw.mir_safety);
         if let Some(sub_id) = norm_raw
             .mir_safety
             .pointer_mut("/functional_facts/generic_specialization/substitution_id")

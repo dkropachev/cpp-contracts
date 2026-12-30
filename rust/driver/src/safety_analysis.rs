@@ -94,6 +94,49 @@ pub(crate) fn sha256_hex(input: &[u8]) -> String {
     out
 }
 
+/// Strip crate-SVH (`[abcd]`) and volatile `DefId(krate:idx ~ ...)` numeric indices
+/// from rustc's `Debug` MIR dump while preserving full canonical paths, types,
+/// locals, basic blocks, statements, and terminators.
+fn normalize_mir_debug_svh(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Rewrite `DefId(<digits>:<digits> ~ <path>)` -> `DefId(<path>)`
+        if input[i..].starts_with("DefId(") {
+            out.push_str("DefId(");
+            i += 6;
+            let num_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > num_start && i < bytes.len() && bytes[i] == b':' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && input[j..].starts_with(" ~ ") {
+                    i = j + 3;
+                    continue;
+                }
+            }
+            i = num_start;
+            continue;
+        }
+        // Strip `[4-hex-digits]` crate disambiguator before `::`
+        if bytes[i] == b'[' && i + 7 < bytes.len() && bytes[i + 5] == b']' && &bytes[i + 6..i + 8] == b"::" {
+            if bytes[i + 1..i + 5].iter().all(|b| b.is_ascii_hexdigit()) {
+                i += 6;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub(crate) fn compute_mir_sha256<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> String {
     let mut buf = String::new();
     use std::fmt::Write;
@@ -108,7 +151,8 @@ pub(crate) fn compute_mir_sha256<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> 
         }
         let _ = writeln!(&mut buf, "  term: {:?}", data.terminator().kind);
     }
-    sha256_hex(buf.as_bytes())
+    let normalized = normalize_mir_debug_svh(&buf);
+    sha256_hex(normalized.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
