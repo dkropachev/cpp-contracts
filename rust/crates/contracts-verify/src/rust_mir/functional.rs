@@ -16,12 +16,19 @@
 //! `progress.discharged_by_safety == false` enforced across every family.
 
 use contracts_antt::{AnTTError, AnTTProjectInput, AnTTReceipt, DualKernelVerdict};
-use contracts_schema::{ProgressRecord, ProofStatus};
+use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
+use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
+use serde_json::Value;
 
-use crate::classify::{build_progress_record, classify_with_boundaries};
+use crate::classify::{
+    attach_registry_boundaries, build_progress_record, classify_with_boundaries,
+};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
-use crate::model::ActiveBoundary;
+use crate::model::{
+    ActiveBoundary, ObligationSpec, ScalarExpr, TargetVerdict, VerificationDomain,
+    VerificationTarget,
+};
 use crate::stateful::{verify_opaque_sibling_field_frame, OpaqueSiblingFieldSpec};
 
 /// Canonical identifier for each of the 7 `#499` functional specification families.
@@ -1043,6 +1050,570 @@ pub fn verify_async_protocol_refinement<E: AnTTExecutor>(
     )
 }
 
+// ============================================================================
+// End-to-end MIR dispatch (#528 G-2)
+// ============================================================================
+
+fn parse_u64_list_inside(expr: &str, prefix: &str) -> Option<Vec<u64>> {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let rest = compact.strip_prefix(prefix)?.strip_suffix(')')?;
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in rest.split(',') {
+        out.push(part.parse::<u64>().ok()?);
+    }
+    Some(out)
+}
+
+fn parse_precondition_upper_bound(requires: &[String]) -> Option<u64> {
+    for req in requires {
+        let compact: String = req.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some((_, rhs)) = compact.split_once("<=") {
+            if let Ok(v) = rhs.parse::<u64>() {
+                return Some(v.saturating_add(1));
+            }
+        } else if let Some((_, rhs)) = compact.split_once('<') {
+            if let Ok(v) = rhs.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_ensures_add_delta(ensures: &[String]) -> Option<u64> {
+    for ens in ensures {
+        let compact: String = ens.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(rhs) = compact.strip_prefix("result==") {
+            if let Some((_, delta_str)) = rhs.split_once('+') {
+                if let Ok(d) = delta_str.parse::<u64>() {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn functional_verdict_to_target<E: AnTTExecutor>(
+    fv: FunctionalVerdict,
+    raw: &RawRustFunction,
+    domain: VerificationDomain,
+    engine: &VerificationEngine<E>,
+) -> TargetVerdict {
+    let mut active_boundaries = fv.active_boundaries;
+    if let Some((reg, repo_root)) = engine.boundaries() {
+        let probe = VerificationTarget {
+            id: fv.target_id.clone(),
+            qualified_name: raw.qualified_name.clone(),
+            source_file: raw.source.begin.file.clone(),
+            domain,
+            annotation_status: AnnotationStatus::Ready,
+            obligation: ObligationSpec::ScalarEval {
+                expr: ScalarExpr::Literal { value: 0 },
+                env_default: 0,
+                expected: 0,
+                guard_expr: None,
+            },
+            active_boundaries: Vec::new(),
+            internal_dependencies: Vec::new(),
+            async_progress: None,
+        };
+        for b in attach_registry_boundaries(&probe, reg, repo_root) {
+            if !active_boundaries.iter().any(|ab| ab.boundary_id == b.boundary_id) {
+                active_boundaries.push(b);
+            }
+        }
+    }
+    let proof_status = classify_with_boundaries(fv.proof_status, &active_boundaries);
+    TargetVerdict {
+        target_id: fv.target_id,
+        qualified_name: raw.qualified_name.clone(),
+        source_file: raw.source.begin.file.clone(),
+        domain,
+        family: domain.family(),
+        annotation_status: AnnotationStatus::Ready,
+        proof_status,
+        theorem_names: fv.theorem_name.into_iter().collect(),
+        active_boundaries,
+        progress: fv.progress,
+        async_progress: None,
+        antt_receipt: fv.antt_receipt,
+        diagnostic: Some(fv.diagnostic),
+    }
+}
+
+/// Dispatch compiler-extracted `mir_safety.functional_facts` (#528 G-2) directly
+/// to the 7 constructive `rust_mir::functional` dual-kernel provers.
+///
+/// Returns `Ok(None)` for plain structural `ensures(true)` / `exits(unwind)` contracts
+/// (leaving them for `structural.rs`) or when no functional family matches.
+pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    meta: &ContractMetadata,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    if meta.exits.is_some() {
+        return Ok(None);
+    }
+    let Some(facts) = raw
+        .mir_safety
+        .get("functional_facts")
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+
+    let compact_ensures: Vec<String> = meta
+        .ensures
+        .iter()
+        .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect())
+        .collect();
+
+    // 1. Family 7: Async protocol state-machine refinement when explicit `progress(...)` + extracted coroutine graph exist.
+    if let Some(ref prog) = meta.progress {
+        if let Some(ap) = facts.get("async_protocol").and_then(Value::as_object) {
+            let active_region_states: Vec<u32> = ap
+                .get("active_region_states")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
+            let goal_states: Vec<u32> = ap
+                .get("goal_states")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
+            let edges: Vec<AsyncTransitionEdge> = ap
+                .get("edges")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| {
+                            Some(AsyncTransitionEdge {
+                                name: e.get("name")?.as_str()?.to_string(),
+                                from_state: e.get("from_state")?.as_u64()? as u32,
+                                to_state: e.get("to_state")?.as_u64()? as u32,
+                                is_goal: e.get("is_goal")?.as_bool()?,
+                                is_justice: e.get("is_justice")?.as_bool()?,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let spec = AsyncProtocolSpec {
+                target_id: target_id.to_string(),
+                active_region_states,
+                goal_states,
+                edges,
+                liveness_premises: prog.assumes.clone(),
+            };
+            let fv = verify_async_protocol_refinement(&spec, engine)?;
+            return Ok(Some(functional_verdict_to_target(
+                fv,
+                raw,
+                VerificationDomain::AsyncConditionalProgress,
+                engine,
+            )));
+        }
+    }
+
+    // Never intercept plain `ensures(true)` structural safety contracts.
+    if compact_ensures.is_empty()
+        || (compact_ensures.len() == 1 && compact_ensures[0] == "true")
+    {
+        return Ok(None);
+    }
+
+    // 2. Family 2: Tagged Option/Result constructor postconditions (`result.is_some()`, etc.).
+    for ens in &compact_ensures {
+        let expected_ctor = match ens.as_str() {
+            "result.is_some()" => Some(TaggedCtorKind::OptionSome),
+            "result.is_none()" => Some(TaggedCtorKind::OptionNone),
+            "result.is_ok()" => Some(TaggedCtorKind::ResultOk),
+            "result.is_err()" => Some(TaggedCtorKind::ResultErr),
+            _ => None,
+        };
+        if let Some(expected) = expected_ctor {
+            let actual = facts
+                .get("tagged_ctor")
+                .and_then(Value::as_str)
+                .and_then(|s| match s {
+                    "OptionSome" => Some(TaggedCtorKind::OptionSome),
+                    "OptionNone" => Some(TaggedCtorKind::OptionNone),
+                    "ResultOk" => Some(TaggedCtorKind::ResultOk),
+                    "ResultErr" => Some(TaggedCtorKind::ResultErr),
+                    _ => None,
+                });
+            let fv = match actual {
+                Some(act) => verify_struct_opaque_fields_spec(
+                    &StructOpaqueFieldSpec {
+                        target_id: target_id.to_string(),
+                        qualified_name: raw.qualified_name.clone(),
+                        expected_equalities: Vec::new(),
+                        extracted_equalities: Vec::new(),
+                        opaque_sibling_fields: Vec::new(),
+                        tagged_ctor: Some((expected, act)),
+                    },
+                    engine,
+                )?,
+                None => violated_functional(
+                    FunctionalFamily::StructsAndOpaqueBuilders,
+                    target_id,
+                    format!(
+                        "contract requires `{ens}`, but MIR does not unconditionally construct {:?}",
+                        expected
+                    ),
+                )?,
+            };
+            return Ok(Some(functional_verdict_to_target(
+                fv,
+                raw,
+                VerificationDomain::Structured,
+                engine,
+            )));
+        }
+    }
+
+    // 3. Family 3: Precondition-guarded arithmetic/bounds specs (`requires(x < K)` + `ensures(result == x + D)`).
+    if let Some(pg) = facts.get("precondition_guarded").and_then(Value::as_object) {
+        if let (Some(pre_ub), Some(exp_delta)) = (
+            parse_precondition_upper_bound(&meta.requires),
+            parse_ensures_add_delta(&meta.ensures),
+        ) {
+            if let (Some(guard_ub), Some(delta), Some(modulus)) = (
+                pg.get("guard_upper_bound").and_then(Value::as_u64),
+                pg.get("delta").and_then(Value::as_u64),
+                pg.get("modulus").and_then(Value::as_u64),
+            ) {
+                let fv = verify_precondition_guarded_spec(
+                    &PreconditionGuardedSpec {
+                        target_id: target_id.to_string(),
+                        precondition_upper_bound: pre_ub,
+                        guard_upper_bound: guard_ub,
+                        delta,
+                        expected_delta: exp_delta,
+                        modulus,
+                    },
+                    engine,
+                )?;
+                return Ok(Some(functional_verdict_to_target(
+                    fv,
+                    raw,
+                    VerificationDomain::Scalar,
+                    engine,
+                )));
+            }
+        }
+    }
+
+    // 4. Family 1: Collections & byte buffers (`buffer_window(pos, len, init, cap)` or `result == self.len()` / `is_empty()`).
+    if let Some(cb) = facts.get("collection_buffer").and_then(Value::as_object) {
+        let kind = cb
+            .get("collection_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("slice");
+        let has_len = cb.get("has_len_op").and_then(Value::as_bool).unwrap_or(false);
+        let has_empty = cb
+            .get("has_is_empty_op")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for ens in &compact_ensures {
+            if let Some(nums) = parse_u64_list_inside(ens, "buffer_window(") {
+                if nums.len() == 4 {
+                    let fv = verify_collection_buffer_spec(
+                        &CollectionBufferSpec {
+                            target_id: target_id.to_string(),
+                            collection_kind: kind.to_string(),
+                            window_pos: nums[0],
+                            window_len: nums[1],
+                            initialized: nums[2],
+                            capacity: nums[3],
+                            queried_index: None,
+                            expect_empty: None,
+                        },
+                        engine,
+                    )?;
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Collections,
+                        engine,
+                    )));
+                }
+            }
+            if ens == "result==self.len()" || ens == "result==self.is_empty()" {
+                let mir_matches = if ens.ends_with(".len()") {
+                    has_len
+                } else {
+                    has_empty || has_len
+                };
+                let fv = if mir_matches {
+                    verify_collection_buffer_spec(
+                        &CollectionBufferSpec {
+                            target_id: target_id.to_string(),
+                            collection_kind: kind.to_string(),
+                            window_pos: 0,
+                            window_len: 1,
+                            initialized: 1,
+                            capacity: 1,
+                            queried_index: None,
+                            expect_empty: None,
+                        },
+                        engine,
+                    )?
+                } else {
+                    violated_functional(
+                        FunctionalFamily::CollectionsAndBuffers,
+                        target_id,
+                        format!(
+                            "contract `{ens}` has no matching MIR length/emptiness operation on `{kind}`"
+                        ),
+                    )?
+                };
+                return Ok(Some(functional_verdict_to_target(
+                    fv,
+                    raw,
+                    VerificationDomain::Collections,
+                    engine,
+                )));
+            }
+        }
+    }
+
+    // 5. Family 4: Generic specialization (`ensures(specialized(...))`).
+    if let Some(gs) = facts
+        .get("generic_specialization")
+        .and_then(Value::as_object)
+    {
+        for ens in &compact_ensures {
+            if let Some(expected_args) = parse_u64_list_inside(ens, "specialized(") {
+                let def_id = gs.get("definition_id").and_then(Value::as_u64).unwrap_or(0);
+                let sub_id = gs.get("substitution_id").and_then(Value::as_u64).unwrap_or(0);
+                let emitted_args: Vec<u64> = gs
+                    .get("emitted_type_args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                let fv = verify_generic_specialization_spec(
+                    &GenericSpecializationSpec {
+                        target_id: target_id.to_string(),
+                        definition_id: def_id,
+                        substitution_id: sub_id,
+                        signature_type_args: expected_args,
+                        emitted_type_args: emitted_args,
+                    },
+                    engine,
+                )?;
+                return Ok(Some(functional_verdict_to_target(
+                    fv,
+                    raw,
+                    VerificationDomain::Specialization,
+                    engine,
+                )));
+            }
+        }
+    }
+
+    // 6. Family 5: Wire-codec round-trip (`codec_roundtrip_u8()` or `codec_roundtrip_tagged(enc, dec)`).
+    if let Some(cr) = facts.get("codec_roundtrip").and_then(Value::as_object) {
+        let bound = cr
+            .get("payload_domain_bound")
+            .and_then(Value::as_u64)
+            .unwrap_or(256);
+        let preserves = cr
+            .get("preserves_trailing_bytes")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for ens in &compact_ensures {
+            if ens == "codec_roundtrip_u8()" {
+                let fv = verify_codec_roundtrip_spec(
+                    &CodecRoundTripSpec {
+                        target_id: target_id.to_string(),
+                        kind: CodecRoundTripKind::SingleByteU8,
+                        payload_domain_bound: bound,
+                        preserves_trailing_bytes: preserves,
+                    },
+                    engine,
+                )?;
+                return Ok(Some(functional_verdict_to_target(
+                    fv,
+                    raw,
+                    VerificationDomain::Scalar,
+                    engine,
+                )));
+            }
+            if let Some(nums) = parse_u64_list_inside(ens, "codec_roundtrip_tagged(") {
+                if nums.len() == 2 && nums[0] <= u8::MAX as u64 && nums[1] <= u8::MAX as u64 {
+                    let fv = verify_codec_roundtrip_spec(
+                        &CodecRoundTripSpec {
+                            target_id: target_id.to_string(),
+                            kind: CodecRoundTripKind::TaggedFrame {
+                                encode_tag: nums[0] as u8,
+                                decode_tag: nums[1] as u8,
+                            },
+                            payload_domain_bound: bound,
+                            preserves_trailing_bytes: preserves,
+                        },
+                        engine,
+                    )?;
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Scalar,
+                        engine,
+                    )));
+                }
+            }
+        }
+    }
+
+    // 7. Family 6: Mathematical Map / Set semantics (`map_put_frame`, `map_merge`, `set_insert_frame`, `set_union`).
+    if let Some(mo) = facts.get("map_ops").and_then(Value::as_object) {
+        let callees: Vec<&str> = mo
+            .get("callees")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for ens in &compact_ensures {
+            if let Some(nums) = parse_u64_list_inside(ens, "map_put_frame(") {
+                if nums.len() == 4 {
+                    let fv = if callees.iter().any(|c| c.ends_with("::insert")) {
+                        verify_map_semantics_spec(
+                            &MapOperationSpec {
+                                target_id: target_id.to_string(),
+                                inserted_key: nums[0],
+                                distinct_frame_key: nums[1],
+                                inserted_value: nums[2],
+                                expected_value: nums[3],
+                                is_left_biased_merge: false,
+                            },
+                            engine,
+                        )?
+                    } else {
+                        violated_functional(
+                            FunctionalFamily::MapAndSetSemantics,
+                            target_id,
+                            "contract `map_put_frame` has no extracted Map::insert call in MIR",
+                        )?
+                    };
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Collections,
+                        engine,
+                    )));
+                }
+            }
+            if let Some(nums) = parse_u64_list_inside(ens, "map_merge(") {
+                if nums.len() == 4 {
+                    let fv = if callees
+                        .iter()
+                        .any(|c| c.ends_with("::extend") || c.ends_with("::insert"))
+                    {
+                        verify_map_semantics_spec(
+                            &MapOperationSpec {
+                                target_id: target_id.to_string(),
+                                inserted_key: nums[0],
+                                distinct_frame_key: nums[1],
+                                inserted_value: nums[2],
+                                expected_value: nums[3],
+                                is_left_biased_merge: true,
+                            },
+                            engine,
+                        )?
+                    } else {
+                        violated_functional(
+                            FunctionalFamily::MapAndSetSemantics,
+                            target_id,
+                            "contract `map_merge` has no extracted Map::extend/insert call in MIR",
+                        )?
+                    };
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Collections,
+                        engine,
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(so) = facts.get("set_ops").and_then(Value::as_object) {
+        let callees: Vec<&str> = so
+            .get("callees")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for ens in &compact_ensures {
+            if let Some(nums) = parse_u64_list_inside(ens, "set_insert_frame(") {
+                if nums.len() == 3 {
+                    let fv = if callees.iter().any(|c| c.ends_with("::insert")) {
+                        verify_set_semantics_spec(
+                            &SetOperationSpec {
+                                target_id: target_id.to_string(),
+                                inserted_elem: nums[0],
+                                distinct_frame_elem: nums[1],
+                                expect_member_after_insert: nums[2] != 0,
+                                is_union: false,
+                            },
+                            engine,
+                        )?
+                    } else {
+                        violated_functional(
+                            FunctionalFamily::MapAndSetSemantics,
+                            target_id,
+                            "contract `set_insert_frame` has no extracted Set::insert call in MIR",
+                        )?
+                    };
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Collections,
+                        engine,
+                    )));
+                }
+            }
+            if let Some(nums) = parse_u64_list_inside(ens, "set_union(") {
+                if nums.len() == 3 {
+                    let fv = if callees
+                        .iter()
+                        .any(|c| c.ends_with("::union") || c.ends_with("::insert") || c.ends_with("::extend"))
+                    {
+                        verify_set_semantics_spec(
+                            &SetOperationSpec {
+                                target_id: target_id.to_string(),
+                                inserted_elem: nums[0],
+                                distinct_frame_elem: nums[1],
+                                expect_member_after_insert: nums[2] != 0,
+                                is_union: true,
+                            },
+                            engine,
+                        )?
+                    } else {
+                        violated_functional(
+                            FunctionalFamily::MapAndSetSemantics,
+                            target_id,
+                            "contract `set_union` has no extracted Set::union/insert call in MIR",
+                        )?
+                    };
+                    return Ok(Some(functional_verdict_to_target(
+                        fv,
+                        raw,
+                        VerificationDomain::Collections,
+                        engine,
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1474,6 +2045,218 @@ mod tests {
             verify_async_protocol_refinement(&no_premises, &engine)
                 .unwrap()
                 .proof_status,
+            ProofStatus::Violated
+        );
+    }
+
+    #[test]
+    fn mir_dispatch_covers_all_7_functional_families_positive_and_negative() {
+        use contracts_frontend_rust::{ProgressClauseSpec, SourceLocation, SourceSpan};
+        use serde_json::json;
+
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mk_raw = |mir_safety: Value| RawRustFunction {
+            crate_name: "demo".into(),
+            def_path: "f".into(),
+            qualified_name: "demo::f".into(),
+            def_hash: "1111-2222".into(),
+            source: SourceSpan {
+                begin: SourceLocation {
+                    file: "src/lib.rs".into(),
+                    line: 1,
+                    column: 1,
+                    offset: 0,
+                },
+                end: SourceLocation {
+                    file: "src/lib.rs".into(),
+                    line: 2,
+                    column: 1,
+                    offset: 20,
+                },
+            },
+            source_text: None,
+            contract_docs: Vec::new(),
+            parameters: Vec::new(),
+            projections: Vec::new(),
+            mutable_parameters: Vec::new(),
+            atomic_event: Value::Null,
+            cursor_split: Value::Null,
+            cleanups: Vec::new(),
+            induction: Value::Null,
+            unrolled_backedges: 0,
+            result_type: Value::Null,
+            result_variants: Value::Null,
+            synchronization: Value::Null,
+            constructor: Value::Null,
+            guarded_take: Value::Null,
+            reader_paths: Value::Null,
+            effects: Value::Null,
+            preservation: Value::Null,
+            exits: Value::Null,
+            coroutines: Vec::new(),
+            extraction_status: "unsupported".into(),
+            unsupported_reason: Some("non-scalar".into()),
+            body: Value::Null,
+            dependencies: Vec::new(),
+            is_unsafe: false,
+            mir_safety,
+            is_async: false,
+            is_generic: false,
+        };
+        let mk_meta = |requires: &[&str], ensures: &[&str], progress: Option<ProgressClauseSpec>| {
+            ContractMetadata {
+                schema_version: 1,
+                macro_version: "0.1.0".into(),
+                requires: requires.iter().map(|s| (*s).into()).collect(),
+                ensures: ensures.iter().map(|s| (*s).into()).collect(),
+                modifies: Vec::new(),
+                ordering: None,
+                exits: None,
+                excluded_derives: Vec::new(),
+                unsafe_boundary: None,
+                progress,
+                decreases: None,
+            }
+        };
+
+        // Family 1: Collection buffer (valid vs missing len op)
+        let raw_f1 = mk_raw(json!({
+            "functional_facts": {
+                "collection_buffer": { "collection_kind": "slice", "has_len_op": true, "has_is_empty_op": false, "has_index_op": false }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f1, "f1_ok", &mk_meta(&[], &["result == self.len()"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        let raw_f1_bad = mk_raw(json!({
+            "functional_facts": {
+                "collection_buffer": { "collection_kind": "slice", "has_len_op": false, "has_is_empty_op": false, "has_index_op": false }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f1_bad, "f1_bad", &mk_meta(&[], &["result == self.len()"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 2: Tagged constructor (Ok vs Err mismatch)
+        let raw_f2 = mk_raw(json!({ "functional_facts": { "tagged_ctor": "ResultOk" } }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f2, "f2_ok", &mk_meta(&[], &["result.is_ok()"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f2, "f2_bad", &mk_meta(&[], &["result.is_err()"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 3: Precondition-guarded arithmetic (sufficient vs weak requires)
+        let raw_f3 = mk_raw(json!({
+            "functional_facts": {
+                "precondition_guarded": { "guard_upper_bound": 128, "delta": 4, "modulus": 256 }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f3, "f3_ok", &mk_meta(&["x < 100"], &["result == x + 4"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f3, "f3_bad", &mk_meta(&["x < 200"], &["result == x + 4"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 4: Generic specialization (matching vs mismatched args)
+        let raw_f4 = mk_raw(json!({
+            "functional_facts": {
+                "generic_specialization": { "definition_id": 7, "substitution_id": 9, "signature_type_args": [1, 2], "emitted_type_args": [1, 2] }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f4, "f4_ok", &mk_meta(&[], &["specialized(1, 2)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f4, "f4_bad", &mk_meta(&[], &["specialized(1, 99)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 5: Codec round-trip (valid u8 vs mismatched tags)
+        let raw_f5 = mk_raw(json!({
+            "functional_facts": {
+                "codec_roundtrip": { "byte_op_count": 2, "payload_domain_bound": 256, "preserves_trailing_bytes": true }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f5, "f5_ok", &mk_meta(&[], &["codec_roundtrip_u8()"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f5, "f5_bad", &mk_meta(&[], &["codec_roundtrip_tagged(1, 2)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 6: Map & Set semantics (valid vs wrong expected value)
+        let raw_f6 = mk_raw(json!({
+            "functional_facts": {
+                "map_ops": { "callees": ["std::collections::BTreeMap::insert"] },
+                "set_ops": { "callees": ["std::collections::BTreeSet::insert"] }
+            }
+        }));
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f6, "f6m_ok", &mk_meta(&[], &["map_put_frame(1, 2, 42, 42)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f6, "f6m_bad", &mk_meta(&[], &["map_put_frame(1, 2, 42, 99)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f6, "f6s_ok", &mk_meta(&[], &["set_insert_frame(1, 2, 1)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f6, "f6s_bad", &mk_meta(&[], &["set_insert_frame(1, 2, 0)"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 7: Async protocol refinement (valid Conditional vs deadlock Violated)
+        let raw_f7 = mk_raw(json!({
+            "functional_facts": {
+                "async_protocol": {
+                    "active_region_states": [0],
+                    "goal_states": [1],
+                    "edges": [
+                        { "name": "yield_bb0_to_bb1", "from_state": 0, "to_state": 1, "is_goal": true, "is_justice": true }
+                    ]
+                }
+            }
+        }));
+        let prog_ok = ProgressClauseSpec {
+            assumes: vec!["runnable_eventually_polled".into(), "wake_eventually_delivered".into()],
+            eventually: "Done".into(),
+        };
+        let v7 = try_verify_functional_mir_rust_function(&raw_f7, "f7_ok", &mk_meta(&[], &["true"], Some(prog_ok)), &engine)
+            .unwrap().unwrap();
+        assert_eq!(v7.proof_status, ProofStatus::Conditional);
+        assert!(!v7.progress.discharged_by_safety);
+        let prog_empty = ProgressClauseSpec { assumes: Vec::new(), eventually: "Done".into() };
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f7, "f7_bad", &mk_meta(&[], &["true"], Some(prog_empty)), &engine)
+                .unwrap().unwrap().proof_status,
             ProofStatus::Violated
         );
     }

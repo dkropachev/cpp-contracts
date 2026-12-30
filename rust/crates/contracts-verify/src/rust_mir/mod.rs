@@ -48,11 +48,11 @@ pub use scalar::{
 };
 pub use source::{verify_rust_extraction_report, verify_rust_extraction_report_with_cache};
 pub use functional::{
-    verify_async_protocol_refinement, verify_codec_roundtrip_spec, verify_collection_buffer_spec,
-    verify_generic_specialization_spec, verify_map_semantics_spec,
-    verify_precondition_guarded_spec, verify_set_semantics_spec, verify_struct_opaque_fields_spec,
-    AsyncProtocolSpec, AsyncTransitionEdge, CodecRoundTripKind, CodecRoundTripSpec,
-    CollectionBufferSpec, FunctionalFamily, FunctionalVerdict, GenericSpecializationSpec,
-    MapOperationSpec, PreconditionGuardedSpec, SetOperationSpec, StructOpaqueFieldSpec,
-    TaggedCtorKind,
+    try_verify_functional_mir_rust_function, verify_async_protocol_refinement,
+    verify_codec_roundtrip_spec, verify_collection_buffer_spec, verify_generic_specialization_spec,
+    verify_map_semantics_spec, verify_precondition_guarded_spec, verify_set_semantics_spec,
+    verify_struct_opaque_fields_spec, AsyncProtocolSpec, AsyncTransitionEdge, CodecRoundTripKind,
+    CodecRoundTripSpec, CollectionBufferSpec, FunctionalFamily, FunctionalVerdict,
+    GenericSpecializationSpec, MapOperationSpec, PreconditionGuardedSpec, SetOperationSpec,
+    StructOpaqueFieldSpec, TaggedCtorKind,
 };

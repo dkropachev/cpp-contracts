@@ -4475,6 +4475,10 @@ fn extract_mir_safety<'tcx>(
             "builder_field_equalities",
             safety_analysis::extract_builder_field_equalities(tcx, body),
         ),
+        (
+            "functional_facts",
+            safety_analysis::extract_functional_mir_facts(tcx, local_def_id, body),
+        ),
         ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),
