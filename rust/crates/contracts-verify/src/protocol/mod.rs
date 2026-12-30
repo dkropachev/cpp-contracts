@@ -10,7 +10,7 @@ mod response;
 mod transitions;
 pub use transitions::TransitionDomain;
 
-use crate::temporal::{fair_cyclic_components, Graph};
+use crate::temporal::{bfs, components, fair_cyclic_components, reconstruct_path, Graph};
 use crate::{
     check_invariant, FairnessPremise, FiniteModel, InvariantOutcome, StateId, Transition,
     VerifyError,
@@ -166,16 +166,19 @@ fn require(ok: bool, why: impl Into<String>) -> Result<()> {
     }
 }
 
-struct System {
+type CostIndex<'a> = BTreeMap<(StateId, &'a str, StateId), u64>;
+
+struct System<'a> {
     model: FiniteModel,
     graph: Graph,
     events: BTreeMap<String, Vec<(StateId, StateId)>>,
-    costs: BTreeMap<(StateId, String, StateId), u64>,
+    steps: &'a [Step],
+    costs: std::cell::OnceCell<CostIndex<'a>>,
     fairness: BTreeMap<String, FairnessPremise>,
 }
 
-impl System {
-    fn new(spec: &Protocol) -> Result<Self> {
+impl<'a> System<'a> {
+    fn new(spec: &'a Protocol) -> Result<Self> {
         require(
             !spec.name.trim().is_empty() && !spec.claims.is_empty(),
             "model requires a name and claims",
@@ -195,7 +198,6 @@ impl System {
             "unknown initial or terminal state",
         )?;
         let mut events = BTreeMap::<_, Vec<_>>::new();
-        let mut costs = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for step in &spec.transitions {
             require(
@@ -210,9 +212,6 @@ impl System {
                 seen.insert((step.from, &step.event, step.to)),
                 "duplicate transition",
             )?;
-            if let Some(cost) = step.cost {
-                costs.insert((step.from, step.event.clone(), step.to), cost);
-            }
             model.add_transition(step.from, &step.event, step.to);
         }
         for &s in &spec.terminal {
@@ -282,9 +281,27 @@ impl System {
             model,
             graph,
             events,
-            costs,
+            steps: &spec.transitions,
+            costs: std::cell::OnceCell::new(),
             fairness,
         })
+    }
+
+    // Build one index on the first deadline lookup, after validation. Both
+    // the keys and the lookup borrow event names from immutable transitions.
+    fn cost(&self, edge: &Transition) -> Option<u64> {
+        self.costs
+            .get_or_init(|| {
+                let mut costs = CostIndex::new();
+                for step in self.steps {
+                    if let Some(cost) = step.cost {
+                        costs.insert((step.from, step.event.as_str(), step.to), cost);
+                    }
+                }
+                costs
+            })
+            .get(&(edge.from, edge.event.as_str(), edge.to))
+            .copied()
     }
 
     fn check_forbidden(&self, states: &States) -> Result<()> {
@@ -311,7 +328,7 @@ impl System {
             .iter()
             .flat_map(|event| self.events[event].iter().map(|&(from, _)| from))
             .collect();
-        let missed: Graph = enabled
+        let missed: Graph<&Transition> = enabled
             .iter()
             .map(|&s| {
                 (
@@ -319,25 +336,25 @@ impl System {
                     self.graph[&s]
                         .iter()
                         .filter(|e| enabled.contains(&e.to) && !service.events.contains(&e.event))
-                        .cloned()
                         .collect(),
                 )
             })
             .collect();
         let premises: Vec<_> = requires.iter().map(|name| &self.fairness[name]).collect();
         let starts = enabled.into_iter().collect::<Vec<_>>();
-        if let Some((s, _)) = fair_cyclic_components(
-            &starts,
+        let starving = fair_cyclic_components(
+            &components(&starts, &missed),
             &missed,
             &self.graph,
             &premises,
             &self.model.terminal_states,
         )
-        .first()
-        {
+        .next()
+        .map(|(s, _)| s);
+        if let Some(s) = starving {
             Finding::violation(format!(
                 "service can starve on cycle through {}",
-                self.model.state_names[s]
+                self.model.state_names[&s]
             ))
         } else {
             Finding::checked()
@@ -405,7 +422,18 @@ fn compose(
         if !f.passed() {
             return Ok(Finding::unsupported(format!("unverified provider {name}")));
         }
-        assumptions.extend(f.assumptions.iter().cloned());
+        // Merge distinct providers directly. For shared premises, clone
+        // only names that have not already been contributed.
+        if assumptions.is_empty() {
+            assumptions.clone_from(&f.assumptions);
+        } else if assumptions.is_disjoint(&f.assumptions) {
+            assumptions.extend(f.assumptions.iter().cloned());
+        } else {
+            // A provider may share only a few names with a much smaller set.
+            // Compute the sorted difference before mutating the destination.
+            let additions: Vec<_> = f.assumptions.difference(&assumptions).cloned().collect();
+            assumptions.extend(additions);
+        }
     }
     let mut f = check()?;
     f.assumptions = assumptions;
@@ -418,6 +446,7 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
     let mut claims = BTreeMap::new();
     let mut responses = BTreeMap::new();
     let mut bindings = BTreeMap::new();
+    let mut invariant_paths = None;
     for claim in &spec.claims {
         let (name, finding) = match claim {
             Claim::Drain { .. } | Claim::Fault { .. } | Claim::Dispatch(_) => continue,
@@ -485,24 +514,32 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
             Claim::Invariant { name, forbidden } => {
                 sys.check_forbidden(forbidden)?;
                 require(!forbidden.is_empty(), "empty invariant")?;
-                // The graph already contains exactly the reachable states.
-                // Only search for a shortest path on an actual failure.
                 let mut finding = Finding::checked();
                 if forbidden.iter().any(|s| sys.graph.contains_key(s)) {
-                    if let InvariantOutcome::Violated { trace, reason, .. } = check_invariant(
-                        &sys.model,
-                        |s| {
-                            forbidden
-                                .contains(&s)
-                                .then(|| format!("forbidden state {}", sys.model.state_names[&s]))
-                        },
-                        sys.graph.len(),
-                    )? {
-                        finding = Finding::violation(reason);
-                        finding.traces.push(trace);
+                    // Reuse one FIFO search across failures. The first forbidden
+                    // state in discovery order gives the original shortest trace.
+                    let initial = sys.model.initial;
+                    let (state, trace) = if forbidden.contains(&initial) {
+                        (initial, Vec::new())
                     } else {
-                        return Err(VerifyError::Temporal("inconsistent reachability".into()));
-                    }
+                        let paths = invariant_paths
+                            .get_or_insert_with(|| bfs(&[initial], &sys.graph, None));
+                        require(paths.len() == sys.graph.len(), "inconsistent reachability")?;
+                        let state = forbidden
+                            .iter()
+                            .filter_map(|s| paths.get(s).map(|visit| (visit.order, *s)))
+                            .min()
+                            .ok_or_else(|| {
+                                VerifyError::Temporal("inconsistent reachability".into())
+                            })?
+                            .1;
+                        (state, reconstruct_path(paths, state))
+                    };
+                    finding = Finding::violation(format!(
+                        "forbidden state {}",
+                        sys.model.state_names[&state]
+                    ));
+                    finding.traces.push(trace);
                 }
                 (name, finding)
             }
@@ -585,4 +622,105 @@ pub fn check_protocol(spec: &Protocol) -> Result<Report> {
         services,
         claims,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_merges_reverse_and_interleaved_assumptions() {
+        let provider = |names: &[&str]| {
+            let mut finding = Finding::checked();
+            finding.assumptions = names.iter().map(|name| name.to_string()).collect();
+            finding
+        };
+        let checked = BTreeMap::from([
+            ("first".to_owned(), provider(&["z"])),
+            ("second".to_owned(), provider(&["a", "b", "y"])),
+            ("third".to_owned(), provider(&["c", "x"])),
+        ]);
+        let requires = checked.keys().cloned().collect();
+        let result = compose(&checked, &requires, || Ok(Finding::checked())).unwrap();
+        assert_eq!(
+            result.assumptions,
+            provider(&["a", "b", "c", "x", "y", "z"]).assumptions
+        );
+    }
+
+    #[test]
+    fn compose_handles_partial_overlap_with_a_larger_provider() {
+        let mut first = Finding::checked();
+        first.assumptions.insert("shared".into());
+        let mut second = Finding::checked();
+        second.assumptions.insert("shared".into());
+        second
+            .assumptions
+            .extend((0..100).map(|i| format!("worker-{i}")));
+        let checked = BTreeMap::from([("first".to_owned(), first), ("second".to_owned(), second)]);
+        let requires = checked.keys().cloned().collect();
+        let result = compose(&checked, &requires, || Ok(Finding::checked())).unwrap();
+        assert_eq!(result.assumptions, checked["second"].assumptions);
+    }
+
+    #[test]
+    fn unbounded_callback_does_not_request_dispatch_costs() {
+        let mut spec: Protocol = serde_json::from_str(include_str!(
+            "../../../../../examples/protocol/callback.json"
+        ))
+        .unwrap();
+        for claim in &mut spec.claims {
+            if let Claim::Response { deadline, .. } = claim {
+                *deadline = None;
+            }
+        }
+        let report = check_protocol(&spec).unwrap();
+        let sys = System::new(&spec).unwrap();
+        let Claim::Dispatch(site) = &spec.claims[0] else {
+            unreachable!()
+        };
+        let bindings = spec
+            .claims
+            .iter()
+            .filter_map(|claim| {
+                let Claim::Response {
+                    name,
+                    trigger,
+                    target,
+                    forbidden,
+                    ..
+                } = claim
+                else {
+                    return None;
+                };
+                Some((
+                    name.as_str(),
+                    dispatch::Response {
+                        trigger,
+                        target,
+                        forbidden,
+                    },
+                ))
+            })
+            .collect();
+        let finding = sys.dispatch(site, &bindings, &report.claims).unwrap();
+        assert_eq!(
+            finding.diagnostic.as_deref(),
+            Some("callback first callback lacks dispatch or execution bound")
+        );
+        assert!(sys.costs.get().is_none());
+    }
+
+    #[test]
+    fn costs_are_indexed_only_on_demand() {
+        let spec: Protocol = serde_json::from_str(include_str!(
+            "../../../../../examples/protocol/callback.json"
+        ))
+        .unwrap();
+        let sys = System::new(&spec).unwrap();
+        assert!(sys.costs.get().is_none());
+        assert_eq!(sys.cost(&sys.graph[&spec.initial][0]), Some(1));
+        assert_eq!(sys.costs.get().unwrap().len(), spec.transitions.len());
+        assert_eq!(sys.cost(&sys.graph[&spec.initial][1]), Some(2));
+    }
 }

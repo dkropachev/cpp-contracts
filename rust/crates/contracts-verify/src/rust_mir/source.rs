@@ -135,6 +135,13 @@ fn verify_one_with_cache<E: AnTTExecutor>(
     cache: Option<&RustMirProofCache>,
 ) -> Result<TargetVerdict, VerifyError> {
     if let Some(store) = cache {
+        // Pending definitions always produce a fresh Unproved verdict. Invalid
+        // indices still go through compute_key's checked error path.
+        if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
+            let verdict = verify_one_definition(def, report, engine)?;
+            store.record_miss();
+            return Ok(verdict);
+        }
         let key = store.compute_key(def, report)?;
         if let Some(cached) = store.lookup(&key)? {
             store.record_hit();
@@ -178,6 +185,36 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<VerificationReceipt, VerifyError> {
+    let verdicts = verify_definitions(report, engine, target_filter, cache)?;
+    VerificationReceipt::build(
+        format!("rust-source:{}", report.extraction.crate_name),
+        profile_label,
+        verdicts,
+    )
+}
+
+/// Verify a fresh report for aggregation into a workspace receipt. The returned
+/// verdicts are validated after local closure but unsealed. Callers must build
+/// the final `VerificationReceipt` after any workspace closure before publication.
+pub fn verify_rust_extraction_verdicts<E: AnTTExecutor + Sync>(
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    target_filter: Option<&str>,
+    cache: Option<&RustMirProofCache>,
+) -> Result<Vec<TargetVerdict>, VerifyError> {
+    let verdicts = verify_definitions(report, engine, target_filter, cache)?;
+    for verdict in &verdicts {
+        validate_target_verdict(verdict)?;
+    }
+    Ok(verdicts)
+}
+
+fn verify_definitions<E: AnTTExecutor + Sync>(
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    target_filter: Option<&str>,
+    cache: Option<&RustMirProofCache>,
+) -> Result<Vec<TargetVerdict>, VerifyError> {
     if report.units.len() != report.extraction.functions.len() {
         return Err(VerifyError::RustMir(format!(
             "extraction report unit count ({}) disagrees with compiler function count ({})",
@@ -247,15 +284,16 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
                 });
             }
         });
-        let mut out = Vec::with_capacity(selected.len());
-        for slot in slots {
-            let res = slot
-                .into_inner()
-                .unwrap()
-                .expect("every selected definition is processed exactly once")?;
-            out.push(res);
-        }
-        out
+        // Consuming the slots through map/collect lets Vec reuse their allocation.
+        // The ordered iterator still returns the first error after all workers join.
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap()
+                    .expect("every selected definition is processed exactly once")
+            })
+            .collect::<Result<Vec<_>, _>>()?
     };
 
     // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
@@ -264,11 +302,7 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
         crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);
     }
 
-    VerificationReceipt::build(
-        format!("rust-source:{}", report.extraction.crate_name),
-        profile_label,
-        verdicts,
-    )
+    Ok(verdicts)
 }
 
 #[cfg(test)]
@@ -520,9 +554,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verifies_valid_refutes_broken_and_leaves_unannotated_unproved() {
-        let nonce = "a1b2c3d4e5f60708";
+    fn mixed_report(nonce: &str) -> RustExtractionReport {
         let raw = RawDriverExtraction {
             schema_version: 1,
             kind: "rust-mir-extraction".to_string(),
@@ -591,7 +623,12 @@ mod tests {
         };
 
         let raw_json = serde_json::to_string(&raw).unwrap();
-        let report = parse_driver_output(&raw_json, nonce, "dev").unwrap();
+        parse_driver_output(&raw_json, nonce, "dev").unwrap()
+    }
+
+    #[test]
+    fn verifies_valid_refutes_broken_and_leaves_unannotated_unproved() {
+        let report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
 
         // Single valid target passes with real non-fixture AnTT receipt.
@@ -630,6 +667,75 @@ mod tests {
             ProofStatus::Unproved
         );
         assert_eq!(all.overall_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn collection_returns_the_first_selected_error() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+        report.units[0].function_index = 11;
+        report.units[1].function_index = 22;
+        let err =
+            verify_rust_extraction_verdicts(&report, &engine, None, Some(&cache)).unwrap_err();
+        assert!(matches!(err, VerifyError::RustMir(msg) if msg.contains("function index 11")));
+    }
+
+    #[test]
+    fn aggregate_verdicts_match_sealed_reports_and_only_cache_annotated_targets() {
+        let report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+
+        let pending = Some("unannotated_fn");
+        let verdicts =
+            verify_rust_extraction_verdicts(&report, &engine, pending, Some(&cache)).unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].annotation_status, AnnotationStatus::Pending);
+        assert_eq!(verdicts[0].proof_status, ProofStatus::Unproved);
+        assert!(verdicts[0].antt_receipt.is_none());
+        assert_eq!(cache.stats(0).cache_misses, 1);
+        assert_eq!(std::fs::read_dir(cache.store_dir()).unwrap().count(), 0);
+
+        // Only the unsupported annotated definition can hit across nonces.
+        // Shared units include the fresh driver receipt in their translation.
+        let fresh = mixed_report("1234567890abcdef");
+        assert_ne!(report.receipt_sha256, fresh.receipt_sha256);
+        for (extraction, expected_hits) in [(&report, 0), (&report, 3), (&fresh, 1)] {
+            let sealed = verify_rust_extraction_report(extraction, &engine, "dev", None).unwrap();
+            cache.reset_stats();
+            let verdicts =
+                verify_rust_extraction_verdicts(extraction, &engine, None, Some(&cache)).unwrap();
+            assert_eq!(verdicts, sealed.verdicts);
+            let stats = cache.stats(0);
+            assert_eq!(stats.total_targets, 4);
+            assert_eq!(stats.cache_hits, expected_hits);
+            assert_eq!(stats.cache_misses, 4 - expected_hits);
+        }
+
+        cache.reset_stats();
+        let mut def = report
+            .units
+            .iter()
+            .find(|d| d.annotation.is_none())
+            .unwrap()
+            .clone();
+        def.function_index = report.extraction.functions.len();
+        let err = verify_one_with_cache(&def, &report, &engine, Some(&cache)).unwrap_err();
+        assert!(matches!(err, VerifyError::RustMir(msg) if msg.contains("out-of-bounds")));
+        assert_eq!(cache.stats(0).total_targets, 0);
     }
 
     #[test]

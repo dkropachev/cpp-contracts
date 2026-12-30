@@ -19,7 +19,7 @@ use contracts_frontend_cpp::{probe::dependencies, split_shell_command, RawCompil
 use contracts_schema::{
     canonical_json_sha256, read_regular_bytes, sha256_bytes, sha256_file, strict_contained_path,
 };
-use contracts_sidecar::{scan_and_parse, ScanOptions};
+use contracts_sidecar::{scan_and_parse, ScanOptions, SidecarFile, TargetBlock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -835,6 +835,62 @@ pub fn verify(
     verify_in_plan(root, config, profile, spec_file, database, image, &codegen::Cache::default())
 }
 
+fn active_targets<'a>(
+    sidecars: &'a [SidecarFile],
+    profile: &str,
+    ids: &[&str],
+) -> Result<Vec<(&'a SidecarFile, &'a TargetBlock)>> {
+    let blocks = sidecars
+        .iter()
+        .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)));
+    let active = |t: &TargetBlock| t.effective_profiles.iter().any(|v| v == profile);
+    if let &[id] = ids {
+        let mut matches = blocks.filter(|(_, t)| t.bind.id == id && active(t));
+        let (sc, t) = matches.next().ok_or("missing active target")?;
+        if matches.next().is_some() || sc.source_relpath != t.bind.owner.file {
+            return Err("expected one active definition".into());
+        }
+        return Ok(vec![(sc, t)]);
+    }
+
+    const INVALID: &str = "expected one to 128 distinct projection targets";
+    if !(1..=128).contains(&ids.len()) {
+        return Err(INVALID.into());
+    }
+    let mut requested = std::collections::BTreeMap::new();
+    for &id in ids {
+        if requested.insert(id, (None, false)).is_some() {
+            return Err(INVALID.into());
+        }
+    }
+    for (sc, t) in blocks {
+        if let Some((found, duplicate)) = requested.get_mut(t.bind.id.as_str()) {
+            if active(t) {
+                *duplicate = found.replace((sc, t)).is_some();
+            }
+        }
+    }
+
+    // Report errors and pair methods with their evidence in specification order.
+    let mut targets = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let (found, duplicate) = requested[id];
+        let (sc, t) = found.ok_or("missing active target")?;
+        if duplicate || sc.source_relpath != t.bind.owner.file {
+            return Err("expected one active definition".into());
+        }
+        targets.push((sc, t));
+    }
+    Ok(targets)
+}
+
+fn write_typed_input(path: &Path, expanded: &[u8], checks: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(expanded)?;
+    file.write_all(checks.as_bytes())
+}
+
 fn verify_in_plan(
     root: &Path,
     config: &Path,
@@ -872,24 +928,7 @@ fn verify_in_plan(
         Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
-    if ids.is_empty()
-        || ids.len() > 128
-        || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
-    {
-        return Err("expected one to 128 distinct projection targets".into());
-    }
-    let mut targets = vec![];
-    for id in ids {
-        let mut matches = sidecars
-            .iter()
-            .flat_map(|sc| sc.target_blocks.iter().map(move |t| (sc, t)))
-            .filter(|(_, t)| t.bind.id == id && t.effective_profiles.iter().any(|v| v == profile));
-        let (sc, t) = matches.next().ok_or("missing active target")?;
-        if matches.next().is_some() || sc.source_relpath != t.bind.owner.file {
-            return Err("expected one active definition".into());
-        }
-        targets.push((sc, t));
-    }
+    let targets = active_targets(&sidecars, profile, &ids)?;
     let (sc, first) = targets[0];
     let receiver = first
         .qualified_name
@@ -1298,9 +1337,7 @@ fn verify_in_plan(
                 // Reuse the exact expansion. Re-including the source would change
                 // __INCLUDE_LEVEL__ and could select a different definition.
                 let typed = work.path().join("types.ii");
-                let mut input = expanded.clone();
-                input.extend_from_slice(checks.as_bytes());
-                std::fs::write(&typed, input)?;
+                write_typed_input(&typed, &expanded, &checks)?;
                 let checked = compiler_command(&compiler)
                     .current_dir(build)
                     .args(options)
@@ -1726,7 +1763,7 @@ impl Checked {
         recheck_all([self], 1)
     }
 
-    fn recheck_inputs(&self, pass: &mut live::Pass) -> Result<()> {
+    fn recheck_inputs(&self, pass: &mut live::Pass, replay: &mut Replay) -> Result<()> {
         check_record(&self.report)?;
         let b = &self.report["source"]["binding"];
         let r = &self.request;
@@ -1734,8 +1771,8 @@ impl Checked {
         let src = strict_contained_path(&self.root, get("source")?)?;
         let side = strict_contained_path(&self.root, get("sidecar")?)?;
         let rule = strict_contained_path(&self.root, &r.spec)?;
-        let raw = read_regular_bytes(&rule)?;
-        let selection = serde_json::from_slice::<Selection>(&raw)?;
+        let live_rule = replay.read_rule(&rule)?;
+        let selection = &live_rule.selection;
         if selection.unit(get("source")?) != get("translation_unit")? {
             return Err("changed projection translation unit".into());
         }
@@ -1761,7 +1798,7 @@ impl Checked {
             }
         };
         if expected != b["specification"]
-            || sha256_bytes(&raw) != b["spec_sha256"]
+            || live_rule.digest != b["spec_sha256"]
             || pass.digest(&rule)? != b["spec_sha256"]
         {
             return Err("changed projection rule".into());
@@ -1799,11 +1836,44 @@ impl Checked {
                 }
             }
         }
-        crate::getter_backend::replay_tools(&self.project, data, &pass.tools.backend)?;
+        crate::getter_backend::replay_tools(
+            &self.project,
+            data,
+            &pass.tools.backend,
+            &mut replay.action,
+        )?;
         if pass.digest(&self.project.join("build.log"))? != data["build_log_sha256"] {
             return Err("changed build evidence".into());
         }
         Ok(())
+    }
+}
+
+struct Rule {
+    raw: Vec<u8>,
+    selection: Selection,
+    digest: String,
+}
+
+// Scalar proofs are adjacent. Keep one entry per input and re-read the
+// current file for every proof, even within a group.
+#[derive(Default)]
+struct Replay {
+    rule: Option<Rule>,
+    action: Option<crate::getter_backend::ValidatedAction>,
+}
+
+impl Replay {
+    fn read_rule(&mut self, path: &Path) -> Result<&Rule> {
+        let raw = read_regular_bytes(path)?;
+        if self.rule.as_ref().is_none_or(|rule| rule.raw != raw) {
+            self.rule = Some(Rule {
+                selection: serde_json::from_slice(&raw)?,
+                digest: sha256_bytes(&raw),
+                raw,
+            });
+        }
+        Ok(self.rule.as_ref().expect("just populated the rule"))
     }
 }
 
@@ -1816,8 +1886,11 @@ pub fn recheck_all<'a>(
         return Ok(());
     }
     let mut pass = live::Pass::start()?;
-    for proof in &proofs {
-        proof.recheck_inputs(&mut pass)?;
+    {
+        let mut replay = Replay::default();
+        for proof in &proofs {
+            proof.recheck_inputs(&mut pass, &mut replay)?;
+        }
     }
     // Re-pin shared inputs before releasing the measurements. No state
     // survives this call, including on snapshot restore or a warm hit.
@@ -1998,6 +2071,7 @@ pub fn check_record(report: &Value) -> Result<()> {
     if source["symbol_outcome"] != "conditional"
         || backend["scope"] != scope
         || data["projection_binding"] != binding
+        || data["actions_bytes"].as_u64().is_none()
         || backend["evidence_sha256"] != canonical_json_sha256(data)?
         || artifacts["checked"] != artifacts["checked.verdict"]
         || ["checked", "checked.theorem"].iter().any(|k| {
@@ -2017,6 +2091,78 @@ pub fn check_record(report: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_targets_preserve_selection_and_error_order() {
+        let parse = |file: &str, id: &str, profile: &str| {
+            let bind = json!({"id":id, "owner":{"file":file, "line":1}, "profiles":{profile:{}}});
+            let text = format!("//@ target demo::view::{id}()\n//@ bind {bind}\n//@ status ready\nvoid c_{id}();\n");
+            contracts_sidecar::parse_sidecar_str(
+                &format!("{file}.contracts.hpp"),
+                &text,
+                Some(file),
+            )
+            .unwrap()
+        };
+        let mut files = vec![
+            parse("a.cc", "a", "dev"),
+            parse("b.cc", "b", "dev"),
+            parse("c.cc", "a", "other"),
+        ];
+        let targets = active_targets(&files, "dev", &["b", "a"]).unwrap();
+        assert_eq!(targets[0].0.source_relpath, "b.cc");
+        assert_eq!(targets[1].0.source_relpath, "a.cc");
+        assert!(active_targets(&files, "dev", &["a", "a"]).is_err());
+        files[1].target_blocks[0].bind.owner.file = "wrong.cc".into();
+        assert!(active_targets(&files, "dev", &["a", "b"]).is_err());
+        files.push(parse("d.cc", "a", "dev"));
+        for (ids, expected) in [
+            (["a", "missing"], "expected one active definition"),
+            (["missing", "a"], "missing active target"),
+        ] {
+            assert_eq!(
+                active_targets(&files, "dev", &ids).unwrap_err().to_string(),
+                expected
+            );
+        }
+        assert!(active_targets(&files, "dev", &["a"]).is_err());
+    }
+
+    #[test]
+    fn replay_reads_the_current_rule_even_for_adjacent_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.json");
+        let mut replay = Replay::default();
+        let first = br#"{"methods":[{"target_id":"a","field":"x"},{"target_id":"b","field":"y"}]}"#;
+        std::fs::write(&path, first).unwrap();
+        let rule = replay.read_rule(&path).unwrap();
+        let saved = rule.raw.as_ptr();
+        assert_eq!(rule.selection.unit("a.cc"), "a.cc");
+        let same = replay.read_rule(&path).unwrap();
+        assert_eq!(same.raw.as_ptr(), saved);
+        assert_eq!(same.selection.unit("b.cc"), "b.cc");
+        let second = br#"{"methods":[],"translation_unit":"other.cc"}"#;
+        std::fs::write(&path, second).unwrap();
+        let changed = replay.read_rule(&path).unwrap();
+        assert_eq!(changed.digest, sha256_bytes(second));
+        assert_eq!(changed.selection.unit("a.cc"), "other.cc");
+        std::fs::write(&path, b"{").unwrap();
+        assert!(replay.read_rule(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(replay.read_rule(&path).is_err());
+    }
+
+    #[test]
+    fn typed_input_appends_checks_without_reencoding_the_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("types.ii");
+        write_typed_input(&path, b"// \xff\r\nint x;", "\nstatic_assert(true);").unwrap();
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"// \xff\r\nint x;\nstatic_assert(true);"
+        );
+    }
+
     #[test]
     fn predicate_bridge_exhausts_the_declared_inputs() {
         let table = json!([true, true, false, true]);

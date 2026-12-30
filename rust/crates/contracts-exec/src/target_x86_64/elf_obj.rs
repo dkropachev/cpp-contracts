@@ -276,19 +276,18 @@ impl ElfObjectArtifact {
     }
 }
 
-fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), ExecError> {
+fn parse_gnu_property_note(
+    data: &[u8],
+    seen: &mut std::collections::BTreeSet<u32>,
+) -> Result<(Vec<String>, Vec<String>), ExecError> {
     let mut features = Vec::new();
     let mut isa_needed = Vec::new();
     let mut pos = 0usize;
-    while pos.checked_add(12).is_some_and(|e| e <= data.len()) {
+    while pos < data.len() {
         let namesz = read_u32(data, pos)? as usize;
         let descsz = read_u32(data, pos + 4)? as usize;
         let ntype = read_u32(data, pos + 8)?;
         pos += 12;
-        let name_aligned = namesz
-            .checked_add(7)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property namesz overflow".to_string()))?
-            & !7;
         let desc_aligned = descsz
             .checked_add(7)
             .ok_or_else(|| ExecError::Elf(".note.gnu.property descsz overflow".to_string()))?
@@ -302,9 +301,10 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             ));
         }
         let name = &data[pos..name_end];
-        pos = pos
-            .checked_add(name_aligned)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property name_aligned overflow".to_string()))?;
+        // ELF64 aligns the descriptor offset, including the 12-byte header.
+        pos = name_end.checked_add(7).ok_or_else(|| {
+            ExecError::Elf(".note.gnu.property name alignment overflow".to_string())
+        })? & !7;
         let desc_end = pos
             .checked_add(descsz)
             .ok_or_else(|| ExecError::Elf(".note.gnu.property desc offset overflow".to_string()))?;
@@ -314,16 +314,29 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             ));
         }
         let desc = &data[pos..desc_end];
-        pos = pos
-            .checked_add(desc_aligned)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property desc_aligned overflow".to_string()))?;
-        let name_trimmed = name.strip_suffix(b"\x00").unwrap_or(name);
-        if name_trimmed != b"GNU" || ntype != NT_GNU_PROPERTY_TYPE_0 {
+        pos = pos.checked_add(desc_aligned).ok_or_else(|| {
+            ExecError::Elf(".note.gnu.property desc_aligned overflow".to_string())
+        })?;
+        if pos > data.len() {
+            return Err(ExecError::Elf("truncated GNU note padding".to_string()));
+        }
+        if ntype != NT_GNU_PROPERTY_TYPE_0 {
             continue;
         }
+        if name != b"GNU\0" {
+            return Err(ExecError::Elf("invalid GNU property owner".to_string()));
+        }
+        if desc.len() < 8 {
+            return Err(ExecError::Elf("missing GNU property entry".to_string()));
+        }
+        // Relocatable objects from GNU as can contain non-monotonic ISA and
+        // feature usage notes. Reject duplicates without assuming link order.
         let mut dpos = 0usize;
-        while dpos.checked_add(8).is_some_and(|e| e <= desc.len()) {
+        while dpos < desc.len() {
             let pr_type = read_u32(desc, dpos)?;
+            if !seen.insert(pr_type) {
+                return Err(ExecError::Elf("duplicate GNU property type".to_string()));
+            }
             let pr_datasz = read_u32(desc, dpos + 4)? as usize;
             dpos += 8;
             let pdata_end = dpos
@@ -340,7 +353,17 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             dpos = dpos
                 .checked_add(pdata_aligned)
                 .ok_or_else(|| ExecError::Elf("GNU property cursor overflow".to_string()))?;
-            if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND && pr_datasz == 4 {
+            if dpos > desc.len() {
+                return Err(ExecError::Elf("truncated GNU property padding".to_string()));
+            }
+            if matches!(
+                pr_type,
+                GNU_PROPERTY_X86_FEATURE_1_AND | GNU_PROPERTY_X86_ISA_1_NEEDED
+            ) && pr_datasz != 4
+            {
+                return Err(ExecError::Elf("invalid x86 property size".to_string()));
+            }
+            if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND {
                 let bits = read_u32(pdata, 0)?;
                 if (bits & GNU_PROPERTY_X86_FEATURE_1_IBT) != 0 {
                     features.push("ibt".to_string());
@@ -348,7 +371,7 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
                 if (bits & GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0 {
                     features.push("shstk".to_string());
                 }
-            } else if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED && pr_datasz == 4 {
+            } else if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED {
                 let bits = read_u32(pdata, 0)?;
                 if (bits & 0x1) != 0 {
                     isa_needed.push("x86-64-baseline".to_string());
@@ -521,6 +544,7 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
     let mut executable_stack = false;
     let mut gnu_features = Vec::new();
     let mut gnu_isa_needed = Vec::new();
+    let mut property_types = std::collections::BTreeSet::new();
 
     for sec in &sections {
         if sec.name == ".note.GNU-stack" {
@@ -529,7 +553,10 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
                 executable_stack = true;
             }
         } else if sec.name == ".note.gnu.property" && sec.sh_type == SHT_NOTE {
-            let (f, isa) = parse_gnu_property_note(&data[sec.sh_offset..sec.sh_offset + sec.sh_size])?;
+            let (f, isa) = parse_gnu_property_note(
+                &data[sec.sh_offset..sec.sh_offset + sec.sh_size],
+                &mut property_types,
+            )?;
             gnu_features.extend(f);
             gnu_isa_needed.extend(isa);
         }
@@ -649,7 +676,13 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
 
     // Parse SHT_RELA sections indexed by target section (sh_info)
     type RawRelaEntry = (usize, usize, u32, i64, usize);
-    let mut relas_by_target: BTreeMap<usize, Vec<RawRelaEntry>> = BTreeMap::new();
+    #[derive(Default)]
+    struct SectionRelocations {
+        entries: Vec<RawRelaEntry>,
+        max_width: usize,
+        sorted: bool,
+    }
+    let mut relas_by_target: BTreeMap<usize, SectionRelocations> = BTreeMap::new();
     for sec in &sections {
         if sec.sh_type != SHT_RELA {
             continue;
@@ -711,9 +744,10 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
                     target_sec.name, extent
                 )));
             }
-            relas_by_target
-                .entry(target_idx)
-                .or_default()
+            let group = relas_by_target.entry(target_idx).or_default();
+            group.max_width = group.max_width.max(patch_w);
+            group
+                .entries
                 .push((r_offset, r_sym, r_type, r_addend, patch_w));
         }
     }
@@ -752,15 +786,26 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
         let fn_bytes = data[file_offset..file_offset + size].to_vec();
 
         let mut fn_relocs = Vec::new();
-        if let Some(entries) = relas_by_target.get(&sec.index) {
-            let mut sorted = entries.clone();
-            sorted.sort_by_key(|e| e.0);
-            for (r_offset, r_sym, r_type, r_addend, patch_w) in sorted {
+        if let Some(group) = relas_by_target.get_mut(&sec.index) {
+            // Sort only on the first validated function. Keep equal offsets in
+            // input order, including records from different RELA sections.
+            if !group.sorted {
+                group.entries.sort_by_key(|entry| entry.0);
+                group.sorted = true;
+            }
+            // Include patches starting before the function that can straddle its
+            // start. Search independently for aliases and overlapping functions.
+            let earliest = start.saturating_sub(group.max_width.saturating_sub(1));
+            let first = group.entries.partition_point(|entry| entry.0 < earliest);
+            for &(r_offset, r_sym, r_type, r_addend, patch_w) in &group.entries[first..] {
+                if r_offset >= fn_end {
+                    break;
+                }
                 let rel_end = r_offset + patch_w;
                 let overlaps = if patch_w > 0 {
-                    r_offset < fn_end && rel_end > start
+                    rel_end > start
                 } else {
-                    r_offset >= start && r_offset < fn_end
+                    r_offset >= start
                 };
                 if !overlaps {
                     continue;
@@ -955,6 +1000,67 @@ pub fn inspect_elf64_executable_bytes(
 pub fn inspect_elf64_executable(path: &Path) -> Result<ElfExecutableInspection, ExecError> {
     let bytes = read_regular_bytes(path)?;
     inspect_elf64_executable_bytes(&bytes, &path.display().to_string())
+}
+
+#[test]
+fn gnu_property_descriptor_alignment_includes_note_header() {
+    // The four-byte GNU name follows the twelve-byte note header.
+    let note = [
+        4,
+        16,
+        NT_GNU_PROPERTY_TYPE_0,
+        u32::from_le_bytes(*b"GNU\0"),
+        GNU_PROPERTY_X86_FEATURE_1_AND,
+        4,
+        GNU_PROPERTY_X86_FEATURE_1_IBT,
+        0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let parse = |data: &[u8]| parse_gnu_property_note(data, &mut Default::default());
+    let (features, _) = parse(&note).unwrap();
+    assert_eq!(features, ["ibt"]);
+    assert!(parse(&note[..note.len() - 1]).is_err());
+
+    let mut malformed = note.clone();
+    malformed[4] = 12;
+    assert!(parse(&malformed[..28]).is_err());
+    assert!(parse(&malformed).is_err());
+    malformed = note.clone();
+    malformed[0] = 3;
+    assert!(parse(&malformed).is_err());
+    malformed = note.clone();
+    malformed[20] = 3;
+    assert!(parse(&malformed).is_err());
+    malformed = note[..16].to_vec();
+    malformed[4] = 0;
+    assert!(parse(&malformed).is_err());
+
+    malformed = note.clone();
+    malformed[4] = 32;
+    malformed.extend_from_slice(&note[16..]);
+    malformed[40] = 2;
+    assert!(parse(&malformed).is_err());
+
+    // GNU as 2.46.1 with -mx86-used-note=yes emits these in descending order.
+    let mut usage = malformed;
+    usage[16..20].copy_from_slice(&0xc001_0002u32.to_le_bytes());
+    usage[32..36].copy_from_slice(&0xc001_0001u32.to_le_bytes());
+    usage[40] = 1;
+    let (features, needed) = parse(&usage).unwrap();
+    assert!(features.is_empty() && needed.is_empty());
+
+    let mut second = note.clone();
+    second[24..28].copy_from_slice(&GNU_PROPERTY_X86_FEATURE_1_SHSTK.to_le_bytes());
+    assert!(parse(&[note.as_slice(), second.as_slice()].concat()).is_err());
+    let mut property_types = Default::default();
+    parse_gnu_property_note(&note, &mut property_types).unwrap();
+    assert!(parse_gnu_property_note(&second, &mut property_types).is_err());
+
+    malformed = note;
+    malformed.push(0);
+    assert!(parse(&malformed).is_err());
 }
 
 #[cfg(test)]

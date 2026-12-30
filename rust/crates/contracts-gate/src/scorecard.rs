@@ -163,55 +163,22 @@ fn usize_at(v: &Value, path: &[&str]) -> Option<usize> {
     cur.as_u64().and_then(|n| usize::try_from(n).ok())
 }
 
-fn scan_axioms_or_holes_used(v: &Value) -> (bool, bool) {
+// A progress violation takes precedence over axioms or holes, even in a
+// later report. Only the former can end the traversal early.
+fn scan_progress_discharged_by_safety(v: &Value, axioms_or_holes: &mut bool) -> bool {
     match v {
         Value::Object(map) => {
-            let mut ax = map
-                .get("allow_axioms_used")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut ho = map
-                .get("allow_holes_used")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            for child in map.values() {
-                let (c_ax, c_ho) = scan_axioms_or_holes_used(child);
-                ax |= c_ax;
-                ho |= c_ho;
-            }
-            (ax, ho)
-        }
-        Value::Array(arr) => {
-            let mut ax = false;
-            let mut ho = false;
-            for child in arr {
-                let (c_ax, c_ho) = scan_axioms_or_holes_used(child);
-                ax |= c_ax;
-                ho |= c_ho;
-            }
-            (ax, ho)
-        }
-        _ => (false, false),
-    }
-}
-
-fn scan_progress_discharged_by_safety(v: &Value) -> bool {
-    match v {
-        Value::Object(map) => {
-            if map
-                .get("discharged_by_safety")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || map
-                    .get("progress_discharged_by_safety")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
+            let enabled = |key: &str| map.get(key).and_then(Value::as_bool) == Some(true);
+            if enabled("discharged_by_safety") || enabled("progress_discharged_by_safety") {
                 return true;
             }
-            map.values().any(scan_progress_discharged_by_safety)
+            *axioms_or_holes |= enabled("allow_axioms_used") || enabled("allow_holes_used");
+            map.values()
+                .any(|child| scan_progress_discharged_by_safety(child, axioms_or_holes))
         }
-        Value::Array(arr) => arr.iter().any(scan_progress_discharged_by_safety),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|child| scan_progress_discharged_by_safety(child, axioms_or_holes)),
         _ => false,
     }
 }
@@ -241,16 +208,15 @@ pub fn build_scorecard_from_reports(
     }
 
     // Fail-closed soundness checks across BOTH verify and matrix reports.
-    if scan_progress_discharged_by_safety(verify)
-        || matrix.is_some_and(scan_progress_discharged_by_safety)
+    let mut axioms_or_holes = false;
+    if scan_progress_discharged_by_safety(verify, &mut axioms_or_holes)
+        || matrix.is_some_and(|m| scan_progress_discharged_by_safety(m, &mut axioms_or_holes))
     {
         return Err(GateError::Integrity(
             "scorecard rejected: report violated progress.discharged_by_safety == false".into(),
         ));
     }
-    let (v_ax, v_ho) = scan_axioms_or_holes_used(verify);
-    let (m_ax, m_ho) = matrix.map(scan_axioms_or_holes_used).unwrap_or((false, false));
-    if v_ax || m_ax || v_ho || m_ho {
+    if axioms_or_holes {
         return Err(GateError::Integrity(
             "scorecard rejected: report used axioms or holes (must be 0/0)".into(),
         ));
@@ -1156,6 +1122,22 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn scorecard_checks_nested_markers_in_both_reports_with_progress_priority() {
+        let verify = json!({"nested": [{"allow_holes_used": true}]});
+        let matrix = json!({"allow_axioms_used": [{"progress_discharged_by_safety": true}]});
+        let err =
+            build_scorecard_from_reports(&verify, Some(&matrix), None, None, None).unwrap_err();
+        assert!(matches!(err, GateError::Integrity(msg) if msg.contains("discharged_by_safety")));
+
+        let clean = json!({"allow_holes_used": "true", "discharged_by_safety": [true]});
+        for (v, m) in [(&verify, &clean), (&clean, &verify)] {
+            let err = build_scorecard_from_reports(v, Some(m), None, None, None).unwrap_err();
+            assert!(matches!(err, GateError::Integrity(msg) if msg.contains("axioms or holes")));
+        }
+        build_scorecard_from_reports(&clean, Some(&clean), None, None, None).unwrap();
     }
 
     #[test]

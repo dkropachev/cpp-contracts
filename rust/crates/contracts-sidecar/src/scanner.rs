@@ -661,14 +661,21 @@ fn aggregate(
     })
 }
 
+/// Parse all discovered files strictly, without building a backlog report.
+pub fn scan_files(repo_root: &Path, opts: &ScanOptions) -> Result<Vec<SidecarFile>, SidecarError> {
+    discover_and_parse_parallel(repo_root, opts)?
+        .into_iter()
+        .map(parsed)
+        .collect()
+}
+
 /// Scan and parse all sidecars in parallel, failing closed on ANY integrity or parse error,
 /// and return `(parsed_sidecars, backlog_report)`.
 pub fn scan_and_parse(
     repo_root: &Path,
     opts: &ScanOptions,
 ) -> Result<(Vec<SidecarFile>, BacklogReport), SidecarError> {
-    let outcomes = discover_and_parse_parallel(repo_root, opts)?;
-    let sidecars = outcomes.into_iter().map(parsed).collect::<Result<Vec<_>, _>>()?;
+    let sidecars = scan_files(repo_root, opts)?;
     let report = aggregate_backlog(repo_root, &sidecars)?;
     Ok((sidecars, report))
 }

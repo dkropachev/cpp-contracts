@@ -29,7 +29,7 @@ use contracts_schema::{
     ProofStatus,
 };
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::cli::{Cli, ExecArgs, ExecCommand, InitLang, OutputFormat};
@@ -1395,18 +1395,94 @@ fn replay_rust_m2_antt_certificate(
     Ok(receipt)
 }
 
-fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+fn collect_rust_artifacts(
+    dir: &Path,
+    crate_ident: &str,
+    rlib_prefix: &str,
+    ll_files: &mut Vec<PathBuf>,
+    rlib_files: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_files_with_ext(&p, ext, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
-            out.push(p);
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_artifacts(&path, crate_ident, rlib_prefix, ll_files, rlib_files);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("ll") if name.contains(crate_ident) => ll_files.push(path),
+            Some("rlib") if name.starts_with(rlib_prefix) => rlib_files.push(path),
+            _ => {}
         }
     }
+}
+
+#[derive(Default)]
+struct RustArchiveInspection {
+    sha256: Option<String>,
+    object_members: usize,
+    elf64_envelopes_verified: usize,
+    elf_sections_inspected: usize,
+    x86_decoded_functions: usize,
+    lsda_tables_observed: usize,
+    checksums: String,
+}
+
+fn inspect_rust_archive(path: &Path) -> RustArchiveInspection {
+    use contracts_exec::rust_m2::events::{extract_event_tables, EventTableIndex};
+    use contracts_exec::rust_m2::linkage::{inspect_elf64_envelope, parse_rlib_members};
+    use contracts_exec::rust_m2::machine::rattle_checksum;
+    use contracts_exec::target_x86_64::{decode_x86_64_function, parse_elf64_object_bytes};
+    use contracts_schema::{read_regular_bytes, sha256_bytes};
+
+    let Ok(bytes) = read_regular_bytes(path) else {
+        return RustArchiveInspection::default();
+    };
+    // Hash the same checked bytes we inspect, even if the archive is malformed.
+    let mut result = RustArchiveInspection {
+        sha256: Some(sha256_bytes(&bytes)),
+        ..Default::default()
+    };
+    let Ok(members) = parse_rlib_members(&bytes) else {
+        return result;
+    };
+    for member in members.values().filter(|m| m.name.ends_with(".rcgu.o")) {
+        result.object_members += 1;
+        let Some(obj_bytes) = bytes.get(member.offset..member.end) else {
+            continue;
+        };
+        if inspect_elf64_envelope(obj_bytes).is_ok() {
+            result.elf64_envelopes_verified += 1;
+        }
+        let Ok(obj) = parse_elf64_object_bytes(obj_bytes, &member.name) else {
+            continue;
+        };
+        result.elf_sections_inspected += obj.sections.len();
+        if obj.functions.is_empty() {
+            continue;
+        }
+        let tables = EventTableIndex::new(&obj, obj_bytes);
+        for sym in obj.functions.values() {
+            if decode_x86_64_function(&sym.raw_bytes, &sym.relocations, &[], true).is_ok() {
+                result.x86_decoded_functions += 1;
+                let csum = rattle_checksum(&sym.raw_bytes);
+                result
+                    .checksums
+                    .push_str(&format!("{}:{csum:02x?};", sym.name));
+            }
+            if let Ok(ev) = extract_event_tables(&tables, sym) {
+                if !ev.unwind_pads.is_empty() {
+                    result.lsda_tables_observed += 1;
+                }
+            }
+        }
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1420,19 +1496,16 @@ fn run_rust_m2_pipeline(
     driver_bin: Option<&Path>,
     antt_toolchain: Option<&contracts_antt::AnTTToolchain>,
 ) -> Result<RustM2ExecutableReceipt, String> {
-    use contracts_exec::rust_m2::events::extract_event_tables;
     use contracts_exec::rust_m2::linkage::{
-        assess_composition_boundaries, default_closed_boundaries, inspect_elf64_envelope,
-        inspect_rlib_archive, AbiProfile, BoundaryCategory,
+        assess_composition_boundaries, default_closed_boundaries, AbiProfile, BoundaryCategory,
     };
-    use contracts_exec::rust_m2::machine::{packaged_codegen_antt_digests, rattle_checksum};
-    use contracts_exec::target_x86_64::{decode_x86_64_function, parse_elf64_object};
+    use contracts_exec::rust_m2::machine::packaged_codegen_antt_digests;
     use contracts_frontend_rust::{
         build_driver_plan, execute_driver_plan, generate_random_nonce,
         verify_driver_toolchain_match, verify_toolchain, DriverConfig, PinnedDriver,
         PINNED_NIGHTLY,
     };
-    use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file};
+    use contracts_schema::{canonical_json_sha256, sha256_bytes};
 
     let manifest_path = if manifest_raw.is_absolute() {
         manifest_raw.to_path_buf()
@@ -1527,12 +1600,14 @@ fn run_rust_m2_pipeline(
 
         // Stage 2: Observe emitted `.ll` LLVM IR partitions
         let mut ll_files = Vec::new();
-        collect_files_with_ext(&target_dir, "ll", &mut ll_files);
-        ll_files.retain(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.contains(&crate_ident))
-        });
+        let mut rlib_files = Vec::new();
+        collect_rust_artifacts(
+            &target_dir,
+            &crate_ident,
+            &format!("lib{crate_ident}"),
+            &mut ll_files,
+            &mut rlib_files,
+        );
         ll_files.sort();
         let mut llvm_defined_functions = 0usize;
         for ll in &ll_files {
@@ -1546,71 +1621,21 @@ fn run_rust_m2_pipeline(
 
         // Stage 3 & 4: Inspect `.rlib` archive, ELF64 envelopes, x86-64 machine code,
         // Rattle checksums, and LSDA unwind event tables
-        let mut rlib_files = Vec::new();
-        collect_files_with_ext(&target_dir, "rlib", &mut rlib_files);
-        rlib_files.retain(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with(&format!("lib{crate_ident}")))
-        });
         rlib_files.sort();
-        let mut rlib_path_str = None;
-        let mut rlib_sha = None;
-        let mut rlib_object_members = 0usize;
-        let mut elf64_envelopes_verified = 0usize;
-        let mut elf_sections_inspected = 0usize;
-        let mut x86_decoded_functions = 0usize;
-        let mut lsda_tables_observed = 0usize;
-        let mut checksum_acc = String::new();
-        if let Some(rlib_path) = rlib_files.first() {
-            rlib_path_str = Some(rlib_path.display().to_string());
-            rlib_sha = sha256_file(rlib_path).ok();
-            if let Ok(bytes) = std::fs::read(rlib_path) {
-                if let Ok(idx) = inspect_rlib_archive(&bytes) {
-                    for m in idx.members.values() {
-                        if m.name.ends_with(".rcgu.o") {
-                            rlib_object_members += 1;
-                            let start = m.offset;
-                            let end = start.saturating_add(m.size);
-                            if end <= bytes.len() {
-                                let obj_bytes = &bytes[start..end];
-                                if inspect_elf64_envelope(obj_bytes).is_ok() {
-                                    elf64_envelopes_verified += 1;
-                                }
-                                let obj_path = work_dir.path().join(format!(
-                                    "m2-{prof_label}-{rlib_object_members}.o"
-                                ));
-                                if std::fs::write(&obj_path, obj_bytes).is_ok() {
-                                    if let Ok(obj) = parse_elf64_object(&obj_path) {
-                                        elf_sections_inspected += obj.sections.len();
-                                        for sym in obj.functions.values() {
-                                            if decode_x86_64_function(
-                                                &sym.raw_bytes,
-                                                &sym.relocations,
-                                                &[],
-                                                true,
-                                            )
-                                            .is_ok()
-                                            {
-                                                x86_decoded_functions += 1;
-                                                let csum = rattle_checksum(&sym.raw_bytes);
-                                                checksum_acc.push_str(&format!("{}:{csum:02x?};", sym.name));
-                                            }
-                                            if let Ok(ev) = extract_event_tables(&obj, sym, obj_bytes) {
-                                                if !ev.unwind_pads.is_empty() {
-                                                    lsda_tables_observed += 1;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let machine_checksum_sha256 = sha256_bytes(checksum_acc.as_bytes());
+        let rlib_path = rlib_files.first();
+        let rlib_path_str = rlib_path.map(|path| path.display().to_string());
+        let RustArchiveInspection {
+            sha256: rlib_sha,
+            object_members: rlib_object_members,
+            elf64_envelopes_verified,
+            elf_sections_inspected,
+            x86_decoded_functions,
+            lsda_tables_observed,
+            checksums,
+        } = rlib_path
+            .map(|path| inspect_rust_archive(path))
+            .unwrap_or_default();
+        let machine_checksum_sha256 = sha256_bytes(checksums.as_bytes());
 
         let executable_conditional = eligible_acyclic_leaves.min(x86_decoded_functions.max(llvm_defined_functions));
         let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
@@ -1678,6 +1703,84 @@ mod rust_m2_cli_tests {
     use super::*;
     use contracts_exec::rust_m2::machine::rattle_checksum;
     use contracts_schema::{canonical_json_sha256, sha256_bytes};
+
+    #[test]
+    fn rust_artifact_walk_keeps_distinct_filters_and_malformed_digest() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("deps");
+        std::fs::create_dir(&dir).unwrap();
+        let archive = dir.join("libdemo_pkg-123.rlib");
+        let llvm = tmp.path().join("other-demo_pkg.ll");
+        std::fs::write(&archive, b"bad").unwrap();
+        std::fs::write(&llvm, b"").unwrap();
+        for file in ["demo_pkg.rlib", "libother.rlib", "other.ll", "demo_pkg.LL"] {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        let (mut ll, mut rlibs) = (Vec::new(), Vec::new());
+        collect_rust_artifacts(tmp.path(), "demo_pkg", "libdemo_pkg", &mut ll, &mut rlibs);
+        assert_eq!(ll, [llvm]);
+        assert_eq!(rlibs, std::slice::from_ref(&archive));
+        let result = inspect_rust_archive(&archive);
+        assert_eq!(result.sha256, Some(sha256_bytes(b"bad")));
+        assert_eq!(result.object_members, 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn rust_archive_inspection_uses_checked_member_bytes_even_when_decode_fails() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("libdemo.rlib");
+        let src = tmp.path().join("demo.s");
+        let obj = tmp.path().join("demo.rcgu.o");
+        std::fs::write(
+            &src,
+            r#"
+.text
+.type good,@function
+good: ret
+.size good, .-good
+.type bad,@function
+bad: .byte 6
+.size bad, .-bad
+.section .gcc_except_table.bad,"a"
+.byte 255,255,1,4,0,1,2,0
+.section .note.GNU-stack,"",@progbits
+"#,
+        )
+        .unwrap();
+        assert!(std::process::Command::new("as")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("ar")
+            .arg("cr")
+            .arg(&path)
+            .arg(&obj)
+            .status()
+            .unwrap()
+            .success());
+        let result = inspect_rust_archive(&path);
+        assert_eq!(
+            result.sha256,
+            Some(contracts_schema::sha256_file(&path).unwrap())
+        );
+        assert_eq!(result.object_members, 1);
+        assert_eq!(result.x86_decoded_functions, 1);
+        assert_eq!(result.lsda_tables_observed, 1);
+        assert_eq!(
+            result.checksums,
+            format!("good:{:02x?};", rattle_checksum(&[0xc3]))
+        );
+
+        let link = tmp.path().join("liblink.rlib");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let rejected = inspect_rust_archive(&link);
+        assert_eq!(rejected.sha256, None);
+        assert_eq!(rejected.object_members, 0);
+    }
 
     fn sample_receipt() -> RustM2ExecutableReceipt {
         let p = RustM2ProfileEvidence {
