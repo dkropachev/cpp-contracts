@@ -733,12 +733,29 @@ pub(crate) fn extract_doc_contracts_with_traits(
     }
 
     // 4. Module/crate-scoped `contract_macros!(...)` for macro-expanded items
-    // (such as benchmark or CLI harness macros) whose generated functions cannot
-    // carry inline `#[contract(...)]` attributes. Handwritten functions never
-    // inherit this fallback.
-    if out.is_empty() && tcx.def_span(def_id).from_expansion() {
-        if let Some(spec) = trait_contracts.lookup_macro_spec(tcx, local_def_id) {
-            out.push(spec.to_string());
+    // (such as benchmark or CLI harness macros) whose generated functions (or
+    // attribute-macro-wrapped functions inside a macro-generated module) cannot
+    // carry inline `#[contract(...)]` attributes. Handwritten functions in
+    // non-expanded modules never inherit this fallback.
+    if out.is_empty() {
+        let mut expanded = tcx.def_span(def_id).from_expansion();
+        if !expanded {
+            let mut cur = Some(tcx.parent_module_from_def_id(local_def_id).to_def_id());
+            while let Some(mod_id) = cur {
+                if mod_id == rustc_hir::def_id::CRATE_DEF_ID.to_def_id() {
+                    break;
+                }
+                if tcx.def_span(mod_id).from_expansion() {
+                    expanded = true;
+                    break;
+                }
+                cur = tcx.opt_parent(mod_id);
+            }
+        }
+        if expanded {
+            if let Some(spec) = trait_contracts.lookup_macro_spec(tcx, local_def_id) {
+                out.push(spec.to_string());
+            }
         }
     }
     out
