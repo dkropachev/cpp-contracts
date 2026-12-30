@@ -602,20 +602,55 @@ pub(crate) fn extract_doc_contracts_with_traits(
     }
 
     // 3. `#[contract_derives(...)]` on the ADT (only for `#[derive(...)]` expansions),
-    // honoring any temporary `exclude(Trait, reason = "...", fix = "...")` entries.
-    let is_derive_expansion = matches!(
-        tcx.def_span(def_id).ctxt().outer_expn_data().kind,
-        rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Derive, _)
-    );
+    // walking enclosing `impl` ancestors so derive-generated nested helper types
+    // (such as `serde::Deserialize` `__Visitor` / `__FieldVisitor` structs) inherit
+    // the enclosing derived ADT's `#[contract_derives(...)]`, while still honoring
+    // any temporary `exclude(Trait, reason = "...", fix = "...")` entries.
+    let is_derive_expansion = {
+        let mut span = tcx.def_span(def_id);
+        let mut found = false;
+        for _ in 0..8 {
+            let expn = span.ctxt().outer_expn_data();
+            if matches!(
+                expn.kind,
+                rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Derive, _)
+            ) {
+                found = true;
+                break;
+            }
+            if expn.call_site == span || expn.call_site.is_dummy() {
+                break;
+            }
+            span = expn.call_site;
+        }
+        found
+    };
     if is_derive_expansion {
-        if let Some(parent) = parent_impl {
+        let mut candidate_impls: Vec<(DefId, Option<DefId>)> = Vec::new();
+        if let Some(p) = parent_impl {
+            candidate_impls.push((p, impl_trait_id));
+        }
+        let mut cur_ancestor = parent_impl.or(Some(def_id));
+        while let Some(cur) = cur_ancestor {
+            let Some(next) = tcx.opt_parent(cur) else {
+                break;
+            };
+            if matches!(tcx.def_kind(next), rustc_hir::def::DefKind::Impl { .. })
+                && !candidate_impls.iter().any(|(id, _)| *id == next)
+            {
+                let tr = tcx.impl_opt_trait_id(next);
+                candidate_impls.push((next, tr));
+            }
+            cur_ancestor = Some(next);
+        }
+        for (parent, cand_trait_id) in candidate_impls {
             let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
             while let TyKind::Ref(_, inner, _) = self_ty.kind() {
                 self_ty = *inner;
             }
             if let TyKind::Adt(adt_def, _) = self_ty.kind() {
                 if let Some(adt_local) = adt_def.did().as_local() {
-                    let impl_trait_path = impl_trait_id.map(|tid| tcx.def_path_str(tid));
+                    let impl_trait_path = cand_trait_id.map(|tid| tcx.def_path_str(tid));
                     for attr in tcx.get_all_attrs(adt_local) {
                         let Some(doc_sym) = attr.doc_str() else {
                             continue;
@@ -662,6 +697,9 @@ pub(crate) fn extract_doc_contracts_with_traits(
                             }
                         }
                         out.push(format!("cpp-contracts:{rest}"));
+                    }
+                    if !out.is_empty() {
+                        break;
                     }
                 }
             }
