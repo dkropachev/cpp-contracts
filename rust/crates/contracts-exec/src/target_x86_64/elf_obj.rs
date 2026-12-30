@@ -649,7 +649,12 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
 
     // Parse SHT_RELA sections indexed by target section (sh_info)
     type RawRelaEntry = (usize, usize, u32, i64, usize);
-    let mut relas_by_target: BTreeMap<usize, Vec<RawRelaEntry>> = BTreeMap::new();
+    #[derive(Default)]
+    struct SectionRelocations {
+        entries: Vec<RawRelaEntry>,
+        max_width: usize,
+    }
+    let mut relas_by_target: BTreeMap<usize, SectionRelocations> = BTreeMap::new();
     for sec in &sections {
         if sec.sh_type != SHT_RELA {
             continue;
@@ -711,10 +716,19 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
                     target_sec.name, extent
                 )));
             }
-            relas_by_target
-                .entry(target_idx)
-                .or_default()
+            let group = relas_by_target.entry(target_idx).or_default();
+            group.max_width = group.max_width.max(patch_w);
+            group
+                .entries
                 .push((r_offset, r_sym, r_type, r_addend, patch_w));
+        }
+    }
+
+    // Combine all RELA sections for a target before sorting. Preserve input order
+    // for equal offsets, including records from different RELA sections.
+    for (&target, group) in &mut relas_by_target {
+        if sections[target].is_executable() && sections[target].sh_type == SHT_PROGBITS {
+            group.entries.sort_by_key(|entry| entry.0);
         }
     }
 
@@ -752,15 +766,20 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
         let fn_bytes = data[file_offset..file_offset + size].to_vec();
 
         let mut fn_relocs = Vec::new();
-        if let Some(entries) = relas_by_target.get(&sec.index) {
-            let mut sorted = entries.clone();
-            sorted.sort_by_key(|e| e.0);
-            for (r_offset, r_sym, r_type, r_addend, patch_w) in sorted {
+        if let Some(group) = relas_by_target.get(&sec.index) {
+            // Include patches starting before the function that can straddle its
+            // start. Search independently for aliases and overlapping functions.
+            let earliest = start.saturating_sub(group.max_width.saturating_sub(1));
+            let first = group.entries.partition_point(|entry| entry.0 < earliest);
+            for &(r_offset, r_sym, r_type, r_addend, patch_w) in &group.entries[first..] {
+                if r_offset >= fn_end {
+                    break;
+                }
                 let rel_end = r_offset + patch_w;
                 let overlaps = if patch_w > 0 {
-                    r_offset < fn_end && rel_end > start
+                    rel_end > start
                 } else {
-                    r_offset >= start && r_offset < fn_end
+                    r_offset >= start
                 };
                 if !overlaps {
                     continue;

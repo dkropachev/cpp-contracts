@@ -7,11 +7,13 @@ use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, ProgressRecord, ProofStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::ExecError;
 use crate::target_x86_64::decoder::{DecodedInstruction, Operand};
-use crate::target_x86_64::elf_obj::{ElfFunctionSymbol, ElfObjectArtifact, ElfRelocation};
+use crate::target_x86_64::elf_obj::{
+    ElfFunctionSymbol, ElfObjectArtifact, ElfRelocation, ElfSection, SHT_RELA,
+};
 use crate::target_x86_64::decode_x86_64_function;
 
 /// Schema version for `RustEventVerificationReceipt`.
@@ -131,42 +133,88 @@ pub fn parse_lsda_landing_pads(data: &[u8]) -> Result<Vec<LsdaCallSite>, ExecErr
     Ok(pads)
 }
 
+const JUMP_PREFIX: &str = ".rodata.";
+const LSDA_PREFIX: &str = ".gcc_except_table.";
+
+// A present key with no section records a duplicate. Reject it only if queried.
+type SectionIndex<'a, K> = HashMap<K, Option<&'a ElfSection>>;
+
+fn record_section<'a, K: Eq + std::hash::Hash>(
+    index: &mut SectionIndex<'a, K>,
+    key: K,
+    section: &'a ElfSection,
+) {
+    index
+        .entry(key)
+        .and_modify(|s| *s = None)
+        .or_insert(Some(section));
+}
+
+/// Borrow the event sections and bytes of a single parsed ELF object.
+pub struct EventTableIndex<'a> {
+    sections: &'a [ElfSection],
+    bytes: &'a [u8],
+    jumps: SectionIndex<'a, &'a str>,
+    lsda: SectionIndex<'a, &'a str>,
+    relocations: SectionIndex<'a, usize>,
+}
+
+impl<'a> EventTableIndex<'a> {
+    pub fn new(obj: &'a ElfObjectArtifact, bytes: &'a [u8]) -> Self {
+        let mut index = Self {
+            sections: &obj.sections,
+            bytes,
+            jumps: HashMap::new(),
+            lsda: HashMap::new(),
+            relocations: HashMap::new(),
+        };
+        for sec in &obj.sections {
+            if let Some(name) = sec.name.strip_prefix(JUMP_PREFIX) {
+                record_section(&mut index.jumps, name, sec);
+            } else if let Some(name) = sec.name.strip_prefix(LSDA_PREFIX) {
+                record_section(&mut index.lsda, name, sec);
+            }
+            // Count headers, including empty RELA sections and named tables
+            // with the wrong type. The parsed relocation entries lose this detail.
+            if sec.sh_type == SHT_RELA {
+                record_section(&mut index.relocations, sec.sh_info as usize, sec);
+            }
+        }
+        index
+    }
+}
+
 /// Extract `.rodata.<fn>` jump targets and `.gcc_except_table.<fn>` LSDA tables from an ELF64 `.o`
 /// (`event_object.py::tables`).
 pub fn extract_event_tables(
-    obj: &ElfObjectArtifact,
+    index: &EventTableIndex<'_>,
     fn_sym: &ElfFunctionSymbol,
-    obj_bytes: &[u8],
 ) -> Result<EventObjectTables, ExecError> {
     let mut tables = EventObjectTables::default();
+    let obj_bytes = index.bytes;
 
-    for prefix in [".rodata.", ".gcc_except_table."] {
-        let sec_name = format!("{prefix}{}", fn_sym.name);
-        let found: Vec<_> = obj.sections.iter().filter(|s| s.name == sec_name).collect();
-        if found.is_empty() {
+    for (prefix, names) in [(JUMP_PREFIX, &index.jumps), (LSDA_PREFIX, &index.lsda)] {
+        let Some(&found) = names.get(fn_sym.name.as_str()) else {
             continue;
-        }
-        if found.len() != 1 {
+        };
+        let Some(sec) = found else {
             return Err(ExecError::Events(format!(
-                "duplicate table section `{sec_name}`"
+                "duplicate table section `{prefix}{}`",
+                fn_sym.name
             )));
-        }
-        let sec = found[0];
+        };
         if sec.sh_type != 1 || sec.sh_flags != 2 {
             return Err(ExecError::Events(format!(
-                "expected read-only PROGBITS section for `{sec_name}`"
+                "expected read-only PROGBITS section for `{}`",
+                sec.name
             )));
         }
         let raw = obj_bytes
             .get(sec.sh_offset..sec.sh_offset + sec.sh_size)
             .ok_or_else(|| ExecError::Events("table section out of bounds".to_string()))?;
-        let rels: Vec<_> = obj
-            .sections
-            .iter()
-            .filter(|s| s.sh_type == 4 && s.sh_info as usize == sec.index)
-            .collect();
-        if prefix == ".gcc_except_table." {
-            if !rels.is_empty() {
+        let rels = index.relocations.get(&sec.index);
+        if prefix == LSDA_PREFIX {
+            if rels.is_some() {
                 return Err(ExecError::Events(
                     "relocated LSDA `.gcc_except_table` is unsupported".to_string(),
                 ));
@@ -174,13 +222,12 @@ pub fn extract_event_tables(
             tables.unwind_pads = parse_lsda_landing_pads(raw)?;
             continue;
         }
-        if rels.len() != 1 {
+        let Some(&Some(rel)) = rels else {
             return Err(ExecError::Events(
                 "expected unique `.rela` section for jump table".to_string(),
             ));
-        }
-        let rel = rels[0];
-        let sym = obj
+        };
+        let sym = index
             .sections
             .get(rel.sh_link as usize)
             .ok_or_else(|| ExecError::Events("invalid jump table sh_link".to_string()))?;

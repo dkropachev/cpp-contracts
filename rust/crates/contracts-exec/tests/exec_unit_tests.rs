@@ -312,6 +312,161 @@ fn x86_decoder_handles_xorb_cmov_and_rejects_avx_and_unknown_opcodes() {
     assert!(decode_x86_64_function(&xorb_bytes, &[stray], &baseline, false).is_err());
 }
 
+#[test]
+fn decoder_preserves_relocation_boundary_and_error_order() {
+    let bytes = [0xe8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0];
+    let patch = |offset, width| ElfRelocation {
+        offset_in_function: offset,
+        section_offset: offset,
+        r_type: if width == 0 { 0 } else { 4 },
+        r_type_name: if width == 0 {
+            "R_X86_64_NONE"
+        } else {
+            "R_X86_64_PLT32"
+        }
+        .into(),
+        patch_width: width,
+        symbol_index: 1,
+        symbol_name: "target".into(),
+        symbol_bind: "GLOBAL".into(),
+        symbol_type: "FUNC".into(),
+        symbol_section: None,
+        is_undefined: true,
+        addend: 0,
+    };
+    let decode = |relocs: &[ElfRelocation]| decode_x86_64_function(&bytes, relocs, &[], false);
+    let decoded = decode(&[patch(6, 4), patch(5, 0)]).unwrap();
+    assert_eq!(decoded.instructions[0].relocation, Some(patch(5, 0)));
+    assert_eq!(decoded.instructions[1].relocation, Some(patch(6, 4)));
+    assert!(matches!(
+        decode(&[patch(4, 4), patch(12, 4)]),
+        Err(ExecError::Decode { offset: 4, message, .. }) if message.contains("stray")
+    ));
+    assert!(matches!(
+        decode(&[patch(4, 4), patch(1, 4), patch(5, 0)]),
+        Err(ExecError::Decode { offset: 0, message, .. }) if message.contains("multiple")
+    ));
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn shared_text_object() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("shared.s");
+    let obj = dir.path().join("shared.o");
+    std::fs::write(
+        &src,
+        r#"
+.text
+.globl early, late, alias
+.type early,@function
+.type late,@function
+.type alias,@function
+early: .quad 0,0
+.size early, .-early
+.quad 0
+late:
+alias:
+    .quad 0,0
+.size late, .-late
+.size alias, .-alias
+.reloc 32, R_X86_64_64, wide
+.reloc 24, R_X86_64_NONE, marker
+.reloc 24, R_X86_64_PC32, first
+.reloc 24, R_X86_64_PC32, second
+.reloc 16, R_X86_64_NONE, outside
+.reloc 0, R_X86_64_PC32, start
+.section .gcc_except_table.late,"a"
+.byte 255,255,1,4,0,1,2,0
+.section .rodata.late,"a"
+.long .text+3-.
+.section .note.GNU-stack,"",@progbits
+"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new("as")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::read(obj).unwrap()
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn shared_text_relocations_preserve_aliases_ties_and_straddles() {
+    let bytes = shared_text_object();
+    let obj = parse_elf64_object_bytes(&bytes, "shared.o").unwrap();
+    assert_eq!(obj.functions["early"].relocations.len(), 1);
+    let late = &obj.functions["late"].relocations;
+    assert_eq!(late, &obj.functions["alias"].relocations);
+    assert_eq!(
+        late.iter()
+            .map(|r| (r.offset_in_function, r.symbol_name.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "marker"), (0, "first"), (0, "second"), (8, "wide")]
+    );
+    let rela = obj
+        .sections
+        .iter()
+        .find(|s| s.name == ".rela.text")
+        .unwrap();
+    // Move the eight-byte patch to straddle either edge by one byte.
+    for offset in [9u64, 17] {
+        let mut changed = bytes.clone();
+        let pos = (rela.sh_offset..rela.sh_offset + rela.sh_size)
+            .step_by(24)
+            .find(|&off| changed[off..off + 8] == 32u64.to_le_bytes())
+            .unwrap();
+        changed[pos..pos + 8].copy_from_slice(&offset.to_le_bytes());
+        let err = parse_elf64_object_bytes(&changed, "shared.o").unwrap_err();
+        assert!(err.to_string().contains("straddles function"), "{err}");
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn event_index_validates_only_matching_tables_and_counts_empty_rela_headers() {
+    use contracts_exec::rust_m2::{extract_event_tables, EventObjectTables, EventTableIndex};
+
+    let bytes = shared_text_object();
+    let mut obj = parse_elf64_object_bytes(&bytes, "shared.o").unwrap();
+    let query = |obj: &ElfObjectArtifact, name: &str| {
+        extract_event_tables(&EventTableIndex::new(obj, &bytes), &obj.functions[name])
+    };
+    let tables = query(&obj, "late").unwrap();
+    assert_eq!(tables.jump_targets, [3]);
+    assert_eq!(tables.unwind_pads[0].landing_pad, 2);
+    let section = |name: &str| {
+        obj.sections
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .clone()
+    };
+    let lsda = section(".gcc_except_table.late");
+    let mut rel = section(".rela.rodata.late");
+    rel.sh_size = 0;
+    obj.sections.push(rel.clone());
+    obj.sections.push(lsda.clone());
+    assert_eq!(query(&obj, "alias").unwrap(), EventObjectTables::default());
+    let error = || query(&obj, "late").unwrap_err().to_string();
+    assert!(error().contains("expected unique `.rela`"));
+    obj.sections.remove(obj.sections.len() - 2);
+    assert!(query(&obj, "late")
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate table"));
+    obj.sections.pop();
+    rel.sh_info = lsda.index as u32;
+    obj.sections.push(rel);
+    assert!(query(&obj, "late")
+        .unwrap_err()
+        .to_string()
+        .contains("relocated LSDA"));
+}
+
 fn synthetic_obj(fn_name: &str, bytes: Vec<u8>) -> ElfObjectArtifact {
     let mut functions = BTreeMap::new();
     let sha = sha256_bytes(&bytes);

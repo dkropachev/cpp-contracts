@@ -1183,37 +1183,38 @@ pub fn decode_x86_64_function(
     }
 
     // Attach relocations to their covering instructions; fail closed on stray/ambiguous relocs.
-    let mut unattached_relocations = Vec::new();
+    let mut first_stray = None;
     for reloc in relocations {
-        let mut attached = false;
-        for inst in &mut instructions {
-            let rel_end = reloc.offset_in_function + reloc.patch_width;
-            if reloc.offset_in_function >= inst.offset && rel_end <= inst.next_offset() {
-                if inst.relocation.is_some() {
-                    return Err(ExecError::Decode {
-                        offset: inst.offset,
-                        message: format!(
-                            "multiple relocations attached to single instruction at 0x{:x}",
-                            inst.offset
-                        ),
-                        required_feature: None,
-                    });
-                }
-                inst.relocation = Some(reloc.clone());
-                attached = true;
-                break;
-            }
+        let rel_end = reloc.offset_in_function + reloc.patch_width;
+        // Instruction ends increase strictly. Equality includes a zero-width patch
+        // at a shared boundary in the earlier instruction.
+        let index = instructions.partition_point(|inst| inst.next_offset() < rel_end);
+        let Some(inst) = instructions
+            .get_mut(index)
+            .filter(|inst| inst.offset <= reloc.offset_in_function)
+        else {
+            // A later duplicate still takes precedence over the first stray.
+            first_stray.get_or_insert(reloc);
+            continue;
+        };
+        if inst.relocation.is_some() {
+            return Err(ExecError::Decode {
+                offset: inst.offset,
+                message: format!(
+                    "multiple relocations attached to single instruction at 0x{:x}",
+                    inst.offset
+                ),
+                required_feature: None,
+            });
         }
-        if !attached {
-            unattached_relocations.push(reloc.clone());
-        }
+        inst.relocation = Some(reloc.clone());
     }
-    if !unattached_relocations.is_empty() {
+    if let Some(reloc) = first_stray {
         return Err(ExecError::Decode {
-            offset: unattached_relocations[0].offset_in_function,
+            offset: reloc.offset_in_function,
             message: format!(
                 "stray/unattached relocation `{}` at +0x{:x}",
-                unattached_relocations[0].r_type_name, unattached_relocations[0].offset_in_function
+                reloc.r_type_name, reloc.offset_in_function
             ),
             required_feature: None,
         });
@@ -1255,7 +1256,7 @@ pub fn decode_x86_64_function(
         instructions,
         required_features: required_features.into_iter().collect(),
         unadvertised_features,
-        unattached_relocations,
+        unattached_relocations: Vec::new(),
         total_bytes: bytes.len(),
     })
 }
