@@ -810,6 +810,28 @@ pub fn is_audited_terminating_std_callee(callee_name: &str) -> bool {
     )
 }
 
+/// Returns `true` if `callee_name` is a blocking concurrent thread-synchronization
+/// standard-library primitive (`std::thread::join`, `std::barrier::arrive_and_wait`)
+/// that NEVER enters single-thread `closed_acyclic_nodes`, and may enter
+/// `closed_concurrent_protocol_nodes` ONLY when paired with a verified Tier 2 C-3
+/// `//@ progress assumes(peer_eventually_signals_or_drops) eventually(...)` clause
+/// AND the `#219` `environment/scheduler-and-resource-starvation` boundary.
+pub fn is_concurrent_sync_std_callee(callee_name: &str) -> bool {
+    let trimmed = callee_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = trimmed
+        .rsplit("::")
+        .next()
+        .unwrap_or(trimmed)
+        .split('<')
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    matches!(bare, "join" | "arrive_and_wait")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,11 +883,29 @@ mod tests {
         assert!(is_audited_terminating_std_callee("push_back"));
         assert!(is_audited_terminating_std_callee("operator=="));
 
-        for blocking in ["join", "wait", "wait_for", "lock", "sleep_for", "system", "abort"] {
+        for blocking in [
+            "join",
+            "std::thread::join",
+            "arrive_and_wait",
+            "std::barrier::arrive_and_wait",
+            "wait",
+            "wait_for",
+            "lock",
+            "sleep_for",
+            "system",
+            "abort",
+        ] {
             assert!(
                 !is_audited_terminating_std_callee(blocking),
                 "blocking op `{blocking}` must NEVER be admitted"
             );
         }
+
+        assert!(is_concurrent_sync_std_callee("join"));
+        assert!(is_concurrent_sync_std_callee("std::thread::join"));
+        assert!(is_concurrent_sync_std_callee("arrive_and_wait"));
+        assert!(is_concurrent_sync_std_callee("std::barrier::arrive_and_wait"));
+        assert!(!is_concurrent_sync_std_callee("move"));
+        assert!(!is_concurrent_sync_std_callee("wait"));
     }
 }

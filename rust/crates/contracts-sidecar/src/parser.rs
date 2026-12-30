@@ -11,7 +11,9 @@
 //! - Duplicate `target_id`s fail closed on overlapping (or unscoped) profile sets,
 //!   while allowing disjoint profile-scoped blocks per `#229`.
 
-use contracts_schema::{is_normalized_relpath, sha256_bytes, AnnotationStatus};
+use contracts_schema::{
+    is_normalized_relpath, sha256_bytes, AnnotationStatus, ALL_PROGRESS_PREMISES,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +35,7 @@ pub enum ClauseKind {
     Model,
     LoopInvariant,
     Decreases,
+    Progress,
     Proof,
 }
 
@@ -48,9 +51,163 @@ impl ClauseKind {
             Self::Model => "model",
             Self::LoopInvariant => "loop-invariant",
             Self::Decreases => "decreases",
+            Self::Progress => "progress",
             Self::Proof => "proof",
         }
     }
+}
+
+/// Parsed `//@ progress assumes(<p1>, <p2>, ...) eventually(<state>)` clause (#504 C-3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressClauseSpec {
+    pub assumes: Vec<String>,
+    pub eventually: String,
+}
+
+fn is_valid_progress_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().enumerate().all(|(i, c)| {
+            if i == 0 {
+                c.is_ascii_alphabetic() || c == '_'
+            } else {
+                c.is_ascii_alphanumeric() || c == '_'
+            }
+        })
+}
+
+/// Parse and strictly validate a `//@ progress` clause body:
+/// `assumes(<p1>, <p2>, ...) eventually(<state>)` (an optional `,` between
+/// `assumes(...)` and `eventually(...)` is accepted).
+///
+/// Fails closed if:
+/// - `assumes(...)` is missing or empty,
+/// - any premise in `assumes(...)` is unknown, duplicated, or tautological
+///   (every premise must be one of the 6 canonical C-3 premises in `ALL_PROGRESS_PREMISES`),
+/// - `eventually(...)` is missing, empty, not a valid state identifier, or a
+///   trivial boolean tautology (`true` / `false`),
+/// - duplicate sub-clauses or unexpected trailing tokens are present.
+pub fn parse_progress_clause_text(raw: &str) -> Result<ProgressClauseSpec, String> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Err(
+            "empty //@ progress clause; expected `assumes(<premise>, ...) eventually(<state>)`"
+                .to_string(),
+        );
+    }
+
+    let mut assumes: Option<Vec<String>> = None;
+    let mut eventually: Option<String> = None;
+
+    while !rest.is_empty() {
+        let key_end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        if !rest.starts_with('(') {
+            return Err(format!(
+                "invalid //@ progress syntax near `{key}`; expected `assumes(...) eventually(...)`"
+            ));
+        }
+        // Match balanced parentheses starting at rest[0] == '('
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close_idx
+            .ok_or_else(|| format!("unclosed `(` in //@ progress sub-clause `{key}`"))?;
+        let inner = rest[1..close].trim();
+        rest = rest[close + 1..].trim_start();
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma.trim_start();
+        }
+
+        match key {
+            "assumes" => {
+                if assumes.is_some() {
+                    return Err("duplicate `assumes(...)` in //@ progress".to_string());
+                }
+                if inner.is_empty() {
+                    return Err(
+                        "`assumes(...)` in //@ progress must list at least one canonical C-3 premise"
+                            .to_string(),
+                    );
+                }
+                let mut list = Vec::new();
+                let mut seen = BTreeSet::new();
+                for part in inner.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        return Err(
+                            "empty premise entry inside `assumes(...)` in //@ progress".to_string(),
+                        );
+                    }
+                    if !ALL_PROGRESS_PREMISES.contains(&p) {
+                        return Err(format!(
+                            "unknown or non-canonical C-3 progress premise `{p}` (expected one of: {})",
+                            ALL_PROGRESS_PREMISES.join(", ")
+                        ));
+                    }
+                    if !seen.insert(p.to_string()) {
+                        return Err(format!(
+                            "duplicate progress premise `{p}` in `assumes(...)`"
+                        ));
+                    }
+                    list.push(p.to_string());
+                }
+                assumes = Some(list);
+            }
+            "eventually" => {
+                if eventually.is_some() {
+                    return Err("duplicate `eventually(...)` in //@ progress".to_string());
+                }
+                if inner.is_empty() {
+                    return Err(
+                        "`eventually(...)` in //@ progress must specify a non-empty target state"
+                            .to_string(),
+                    );
+                }
+                if inner == "true" || inner == "false" {
+                    return Err(format!(
+                        "`eventually({inner})` in //@ progress is a trivial tautology; specify a concrete progress target state"
+                    ));
+                }
+                if !is_valid_progress_ident(inner) {
+                    return Err(format!(
+                        "invalid target state `{inner}` in `eventually(...)`; expected a single state identifier"
+                    ));
+                }
+                eventually = Some(inner.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "unknown sub-clause `{other}` in //@ progress (expected `assumes(...)` and `eventually(...)`)"
+                ));
+            }
+        }
+    }
+
+    let assumes = assumes.ok_or_else(|| {
+        "//@ progress requires non-empty `assumes(<premise>, ...)`".to_string()
+    })?;
+    let eventually = eventually.ok_or_else(|| {
+        "//@ progress requires non-empty `eventually(<state>)`".to_string()
+    })?;
+    Ok(ProgressClauseSpec {
+        assumes,
+        eventually,
+    })
 }
 
 /// Symbolic C++ type alias in the sidecar preamble:
@@ -238,6 +395,17 @@ impl TargetBlock {
 
     pub fn decreases(&self) -> Vec<&ContractClause> {
         self.clauses_of(ClauseKind::Decreases).collect()
+    }
+
+    pub fn progress_clauses(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::Progress).collect()
+    }
+
+    pub fn parsed_progress_clauses(&self) -> Result<Vec<ProgressClauseSpec>, String> {
+        self.progress_clauses()
+            .into_iter()
+            .map(|c| parse_progress_clause_text(&c.text))
+            .collect()
     }
 
     /// Classify the L2 specification richness of this target block (anti-vanity metric).
@@ -1394,7 +1562,7 @@ pub fn parse_sidecar_str(
             match key {
                 "type" | "target" | "profiles" | "bind" | "status" | "pure" | "modifies"
                 | "throws" | "requires" | "ensures" | "ghost" | "antt" | "invariant"
-                | "model" | "loop-invariant" | "decreases" | "proof" => {
+                | "model" | "loop-invariant" | "decreases" | "progress" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1430,6 +1598,7 @@ pub fn parse_sidecar_str(
                 "pure",
                 "loop-invariant",
                 "decreases",
+                "progress",
             ] {
                 if let Some(entries) = grouped.get(forbidden) {
                     return Err(parse_err(
@@ -1976,6 +2145,15 @@ pub fn parse_sidecar_str(
                     text: val.to_string(),
                     line: ann.line,
                 }),
+                "progress" => {
+                    parse_progress_clause_text(val)
+                        .map_err(|msg| parse_err(relpath, ann.line, msg))?;
+                    clauses.push(ContractClause {
+                        kind: ClauseKind::Progress,
+                        text: val.to_string(),
+                        line: ann.line,
+                    });
+                }
                 "proof" => clauses.push(ContractClause {
                     kind: ClauseKind::Proof,
                     text: val.to_string(),

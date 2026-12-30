@@ -28,11 +28,11 @@ pub use includes::{
     DEFAULT_INCLUDE_DIRS,
 };
 pub use parser::{
-    parse_cpp_stub, parse_sidecar_str, qualified_name_from_selector, summarize_spec_richness,
-    verify_monotonic_preservation, verify_structural_preservation, AnTTDecl, BindQualifiers,
-    BindRecord, ClauseKind, ContractClause, CppStub, OwnerLocation, ProfileScope, SidecarFile,
-    SidecarPreamble, SpecRichnessSummary, StubParam, TargetBlock, TargetSpecRichness,
-    TypeAliasDecl, TypeBlock, TypePayload,
+    parse_cpp_stub, parse_progress_clause_text, parse_sidecar_str, qualified_name_from_selector,
+    summarize_spec_richness, verify_monotonic_preservation, verify_structural_preservation,
+    AnTTDecl, BindQualifiers, BindRecord, ClauseKind, ContractClause, CppStub, OwnerLocation,
+    ProfileScope, ProgressClauseSpec, SidecarFile, SidecarPreamble, SpecRichnessSummary, StubParam,
+    TargetBlock, TargetSpecRichness, TypeAliasDecl, TypeBlock, TypePayload,
 };
 pub use scaffold::{
     scaffold_from_inventory_file, scaffold_from_inventory_value, type_alias_name, ScaffoldOptions,
