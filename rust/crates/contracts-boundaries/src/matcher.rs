@@ -2,8 +2,10 @@
 //! and source-path boundary matching.
 
 use regex::Regex;
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::model::{BoundaryEntry, BoundaryRegistry};
@@ -532,34 +534,14 @@ pub fn normalize_target_source_path(
     Ok(rel)
 }
 
-#[derive(Default)]
-struct WholeFileIndex<'a> {
-    by_path: HashMap<&'a str, Vec<usize>>,
-    rule_count: usize,
-}
-
-impl<'a> WholeFileIndex<'a> {
-    fn new(registry: &'a BoundaryRegistry) -> Self {
-        let mut files = Self::default();
-        for (index, entry) in registry.entries.iter().enumerate() {
-            let mut whole_file = false;
-            for source in &entry.sources {
-                if source.scope == "whole-file" {
-                    files.by_path.entry(&source.path).or_default().push(index);
-                    whole_file = true;
-                }
-            }
-            files.rule_count += usize::from(whole_file);
-        }
-        files
-    }
-}
+type WholeFileIndex<'a> = HashMap<&'a str, Vec<usize>>;
 
 /// Prepared once for a validated registry. Do not cache normalized paths
 /// across lookups. The meaning of a path depends on the live filesystem.
 pub struct BoundaryMatcher<'a> {
     registry: &'a BoundaryRegistry,
     rules: Vec<Rule>,
+    saw_single_file: AtomicBool,
     whole_files: OnceLock<WholeFileIndex<'a>>,
     entries_by_id: HashMap<&'a str, &'a BoundaryEntry>,
     generated_paths: HashSet<String>,
@@ -569,6 +551,7 @@ impl<'a> BoundaryMatcher<'a> {
     pub fn new(registry: &'a BoundaryRegistry) -> Self {
         Self {
             registry,
+            saw_single_file: AtomicBool::new(false),
             whole_files: OnceLock::new(),
             rules: registry.entries.iter().map(Rule::new).collect(),
             entries_by_id: registry
@@ -592,42 +575,43 @@ impl<'a> BoundaryMatcher<'a> {
         normalize_target_source_path(source_file, repo_root, &self.generated_paths)
     }
 
-    fn matching_files(&self, source_files: &[String], repo_root: &Path) -> Vec<bool> {
-        let mut matched = Vec::new();
-        if source_files.is_empty() {
-            return matched;
+    // A one-shot caller cannot amortize an index. Use a direct scan until
+    // the second single-file lookup. OnceLock publishes only registry data.
+    fn single_file_index(&self) -> Option<&WholeFileIndex<'a>> {
+        if let Some(files) = self.whole_files.get() {
+            return Some(files);
         }
-        // Only index immutable registry paths. Resolve every supplied path afresh.
-        let files = self
-            .whole_files
-            .get_or_init(|| WholeFileIndex::new(self.registry));
-        let mut remaining = files.rule_count;
-        if remaining == 0 {
-            return matched;
+        if !self.saw_single_file.swap(true, Ordering::Relaxed) {
+            return None;
         }
-        let mut seen_paths = HashSet::new();
-        for raw in source_files {
-            let Ok(path) = self.normalize_source_path(raw, repo_root) else {
-                continue;
-            };
-            if remaining == 0 {
-                continue;
-            }
-            let Some((&key, indices)) = files.by_path.get_key_value(path.as_str()) else {
-                continue;
-            };
-            if source_files.len() > 1 && !seen_paths.insert(key) {
-                continue;
-            }
-            matched.resize(self.rules.len(), false);
-            for &index in indices {
-                if !matched[index] {
-                    matched[index] = true;
-                    remaining -= 1;
+        Some(self.whole_files.get_or_init(|| {
+            let mut files = WholeFileIndex::new();
+            for (index, entry) in self.registry.entries.iter().enumerate() {
+                for source in &entry.sources {
+                    if source.scope == "whole-file" {
+                        files.entry(&source.path).or_default().push(index);
+                    }
                 }
             }
+            files
+        }))
+    }
+
+    // Positions are in registry order. A lookup can consume this slice
+    // alongside the rule loop without allocating a per-target membership set.
+    fn indexed_positions(&self, source_files: &[String], repo_root: &Path) -> Option<&[usize]> {
+        let [raw] = source_files else {
+            return None;
+        };
+        let files = self.single_file_index()?;
+        if files.is_empty() {
+            return Some(&[]);
         }
-        matched
+        let positions = self
+            .normalize_source_path(raw, repo_root)
+            .ok()
+            .and_then(|path| files.get(path.as_str()));
+        Some(positions.map_or(&[], Vec::as_slice))
     }
 
     pub fn match_target(
@@ -637,39 +621,53 @@ impl<'a> BoundaryMatcher<'a> {
         explicit_boundary_id: Option<&str>,
         repo_root: &Path,
     ) -> Vec<&'a BoundaryEntry> {
-        let file_matches = self.matching_files(source_files, repo_root);
-        let explicit = explicit_boundary_id.and_then(|id| self.entries_by_id.get(id).copied());
-        matching_entries(self.registry, target_names, explicit, |index, _, names| {
-            names.iter().any(|c| self.rules[index].matches(c))
-                || file_matches.get(index) == Some(&true)
-        })
-    }
-}
-
-fn matching_entries<'a>(
-    registry: &'a BoundaryRegistry,
-    target_names: &[String],
-    explicit: Option<&'a BoundaryEntry>,
-    mut matches: impl FnMut(usize, &BoundaryEntry, &[Candidate]) -> bool,
-) -> Vec<&'a BoundaryEntry> {
-    let names: Vec<_> = target_names
-        .iter()
-        .flat_map(|name| target_name_candidates(name))
-        .map(Candidate::new)
-        .collect();
-    let mut matched = Vec::new();
-    let mut seen = BTreeSet::new();
-    if let Some(entry) = explicit {
-        matched.push(entry);
-        seen.insert(entry.id.as_str());
-    }
-    for (index, entry) in registry.entries.iter().enumerate() {
-        if !seen.contains(entry.id.as_str()) && matches(index, entry, &names) {
+        let mut matched = Vec::new();
+        let mut seen = BTreeSet::new();
+        let names: Vec<_> = target_names
+            .iter()
+            .flat_map(|name| target_name_candidates(name))
+            .map(Candidate::new)
+            .collect();
+        if let Some(entry) = explicit_boundary_id.and_then(|id| self.entries_by_id.get(id).copied())
+        {
             matched.push(entry);
             seen.insert(entry.id.as_str());
         }
+
+        // With multiple paths, scan each rule until its first hit instead of
+        // walking overlapping lists of positions for every supplied path.
+        let indexed = LazyCell::new(|| self.indexed_positions(source_files, repo_root));
+        let mut cursor = 0;
+        let files = LazyCell::new(|| {
+            source_files
+                .iter()
+                .filter_map(|raw| self.normalize_source_path(raw, repo_root).ok())
+                .collect::<HashSet<_>>()
+        });
+        let mut matches_file = |index: usize, entry: &BoundaryEntry| {
+            if let Some(positions) = *indexed {
+                while positions.get(cursor).is_some_and(|&pos| pos < index) {
+                    cursor += 1;
+                }
+                return positions.get(cursor) == Some(&index);
+            }
+            !source_files.is_empty()
+                && entry
+                    .sources
+                    .iter()
+                    .any(|s| s.scope == "whole-file" && files.contains(&s.path))
+        };
+        for (index, entry) in self.registry.entries.iter().enumerate() {
+            if seen.contains(entry.id.as_str()) {
+                continue;
+            }
+            if names.iter().any(|c| self.rules[index].matches(c)) || matches_file(index, entry) {
+                matched.push(entry);
+                seen.insert(entry.id.as_str());
+            }
+        }
+        matched
     }
-    matched
 }
 
 /// For repeated target lookups, use a single `BoundaryMatcher` per registry.
@@ -680,32 +678,10 @@ pub fn match_target_boundaries<'a>(
     explicit_boundary_id: Option<&str>,
     repo_root: &Path,
 ) -> Vec<&'a BoundaryEntry> {
-    // A single lookup can scan sources directly without building a reverse index.
-    let explicit =
-        explicit_boundary_id.and_then(|id| registry.entries.iter().rev().find(|e| e.id == id));
-    let mut files: Option<HashSet<String>> = None;
-    let mut matches_source = |path: &str| {
-        files
-            .get_or_insert_with(|| {
-                let generated = registry_generated_paths(registry);
-                source_files
-                    .iter()
-                    .filter_map(|raw| normalize_target_source_path(raw, repo_root, &generated).ok())
-                    .collect()
-            })
-            .contains(path)
-    };
-    matching_entries(registry, target_names, explicit, |_, entry, names| {
-        if !names.is_empty() {
-            let rule = Rule::new(entry);
-            if names.iter().any(|c| rule.matches(c)) {
-                return true;
-            }
-        }
-        !source_files.is_empty()
-            && entry
-                .sources
-                .iter()
-                .any(|s| s.scope == "whole-file" && matches_source(&s.path))
-    })
+    BoundaryMatcher::new(registry).match_target(
+        target_names,
+        source_files,
+        explicit_boundary_id,
+        repo_root,
+    )
 }

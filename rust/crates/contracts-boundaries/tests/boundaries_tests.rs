@@ -691,7 +691,7 @@ fn order_checks_skip_invalid_values_and_keep_duplicate_diagnostics() {
 }
 
 #[test]
-fn overlapping_files_mark_each_rule_once_and_keep_late_hits() {
+fn overlapping_files_match_once_and_keep_late_hits() {
     let tmp = TempDir::new().unwrap();
     let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
     let mut shared = reg.entries[0].clone();
@@ -716,6 +716,11 @@ fn overlapping_files_mark_each_rule_once_and_keep_late_hits() {
         .collect();
     reg.entries.push(other);
     let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
+    // Warm the single-file index, then skip early positions by ID and name.
+    let first = matcher.match_target(&[], &files[..1], None, tmp.path());
+    assert_eq!(first.len(), 8);
+    let indexed = matcher.match_target(&["ffi/1".into()], &files[..1], Some("ffi/0"), tmp.path());
+    assert_eq!(indexed, first);
     let hits = matcher.match_target(&[], &files, None, tmp.path());
     assert_eq!(hits, reg.entries.iter().collect::<Vec<_>>());
     assert_eq!(
