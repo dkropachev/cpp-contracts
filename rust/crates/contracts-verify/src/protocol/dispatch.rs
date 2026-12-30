@@ -69,7 +69,10 @@ impl System<'_> {
                 }
                 result.assumptions.extend(check.assumptions.iter().cloned());
                 if let Some(limit) = site.deadline {
-                    let (Some(cost), Some(bound)) = (self.cost(edge), check.maximum_cost) else {
+                    let Some((bound, cost)) = check
+                        .maximum_cost
+                        .and_then(|bound| self.cost(edge).map(|cost| (bound, cost)))
+                    else {
                         return Ok(Finding::unsupported(format!(
                             "callback {name} lacks dispatch or execution bound"
                         )));

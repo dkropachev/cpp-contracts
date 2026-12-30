@@ -429,11 +429,10 @@ fn compose(
         } else if assumptions.is_disjoint(&f.assumptions) {
             assumptions.extend(f.assumptions.iter().cloned());
         } else {
-            for assumption in &f.assumptions {
-                if !assumptions.contains(assumption) {
-                    assumptions.insert(assumption.clone());
-                }
-            }
+            // A provider may share only a few names with a much smaller set.
+            // Compute the sorted difference before mutating the destination.
+            let additions: Vec<_> = f.assumptions.difference(&assumptions).cloned().collect();
+            assumptions.extend(additions);
         }
     }
     let mut f = check()?;
@@ -647,6 +646,69 @@ mod tests {
             result.assumptions,
             provider(&["a", "b", "c", "x", "y", "z"]).assumptions
         );
+    }
+
+    #[test]
+    fn compose_handles_partial_overlap_with_a_larger_provider() {
+        let mut first = Finding::checked();
+        first.assumptions.insert("shared".into());
+        let mut second = Finding::checked();
+        second.assumptions.insert("shared".into());
+        second
+            .assumptions
+            .extend((0..100).map(|i| format!("worker-{i}")));
+        let checked = BTreeMap::from([("first".to_owned(), first), ("second".to_owned(), second)]);
+        let requires = checked.keys().cloned().collect();
+        let result = compose(&checked, &requires, || Ok(Finding::checked())).unwrap();
+        assert_eq!(result.assumptions, checked["second"].assumptions);
+    }
+
+    #[test]
+    fn unbounded_callback_does_not_request_dispatch_costs() {
+        let mut spec: Protocol = serde_json::from_str(include_str!(
+            "../../../../../examples/protocol/callback.json"
+        ))
+        .unwrap();
+        for claim in &mut spec.claims {
+            if let Claim::Response { deadline, .. } = claim {
+                *deadline = None;
+            }
+        }
+        let report = check_protocol(&spec).unwrap();
+        let sys = System::new(&spec).unwrap();
+        let Claim::Dispatch(site) = &spec.claims[0] else {
+            unreachable!()
+        };
+        let bindings = spec
+            .claims
+            .iter()
+            .filter_map(|claim| {
+                let Claim::Response {
+                    name,
+                    trigger,
+                    target,
+                    forbidden,
+                    ..
+                } = claim
+                else {
+                    return None;
+                };
+                Some((
+                    name.as_str(),
+                    dispatch::Response {
+                        trigger,
+                        target,
+                        forbidden,
+                    },
+                ))
+            })
+            .collect();
+        let finding = sys.dispatch(site, &bindings, &report.claims).unwrap();
+        assert_eq!(
+            finding.diagnostic.as_deref(),
+            Some("callback first callback lacks dispatch or execution bound")
+        );
+        assert!(sys.costs.get().is_none());
     }
 
     #[test]
