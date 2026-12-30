@@ -380,11 +380,20 @@ impl<'a> ExprParser<'a> {
                 expr = format!("{expr}.{method_name}()");
                 continue;
             }
-            if !matches!(method_name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
+            if !matches!(
+                method_name.as_str(),
+                "wrapping_add"
+                    | "wrapping_sub"
+                    | "wrapping_mul"
+                    | "contains"
+                    | "contains_key"
+                    | "get"
+                    | "has"
+            ) {
                 return Err(Error::new(
                     method_sp,
                     format!(
-                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, wrapping_add, wrapping_sub, wrapping_mul)"
+                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, contains, contains_key, get, has, wrapping_add, wrapping_sub, wrapping_mul)"
                     ),
                 ));
             }
@@ -409,10 +418,19 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_special_call(&self, name: &str, name_span: Span, args: &[Tok], arg_span: Span) -> Result<String, Error> {
-        if !matches!(name, "old" | "math" | "machine") {
+        if name == "none" {
+            if !args.is_empty() {
+                return Err(Error::new(arg_span, "`none()` takes no arguments"));
+            }
+            return Ok("none()".to_string());
+        }
+        if !matches!(
+            name,
+            "old" | "math" | "machine" | "serialize" | "deserialize" | "ok" | "err" | "some"
+        ) {
             return Err(Error::new(
                 name_span,
-                format!("unsupported call `{name}(...)` in scalar contract expression (supported: old, math, machine)"),
+                format!("unsupported call `{name}(...)` in contract expression (supported: old, math, machine, serialize, deserialize, ok, err, some, none)"),
             ));
         }
         if name == "old" && (self.phase != "ensures" || self.in_old) {

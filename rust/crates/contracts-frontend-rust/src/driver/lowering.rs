@@ -219,6 +219,62 @@ fn substitute_shared_params(
             ty: ty.clone(),
             may_throw: *may_throw,
         },
+        SharedExpr::FieldProject {
+            receiver,
+            field,
+            opaque_siblings,
+            ty,
+        } => SharedExpr::FieldProject {
+            receiver: Box::new(substitute_shared_params(receiver, subs)),
+            field: field.clone(),
+            opaque_siblings: opaque_siblings.clone(),
+            ty: ty.clone(),
+        },
+        SharedExpr::StructUpdate {
+            base,
+            field,
+            value,
+            preserved_opaque_fields,
+            ty,
+        } => SharedExpr::StructUpdate {
+            base: Box::new(substitute_shared_params(base, subs)),
+            field: field.clone(),
+            value: Box::new(substitute_shared_params(value, subs)),
+            preserved_opaque_fields: preserved_opaque_fields.clone(),
+            ty: ty.clone(),
+        },
+        SharedExpr::CursorSplit { buffer, offset, ty } => SharedExpr::CursorSplit {
+            buffer: Box::new(substitute_shared_params(buffer, subs)),
+            offset: Box::new(substitute_shared_params(offset, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::CollectionOp {
+            op_name,
+            receiver,
+            args,
+            ty,
+        } => SharedExpr::CollectionOp {
+            op_name: op_name.clone(),
+            receiver: Box::new(substitute_shared_params(receiver, subs)),
+            args: args
+                .iter()
+                .map(|a| substitute_shared_params(a, subs))
+                .collect(),
+            ty: ty.clone(),
+        },
+        SharedExpr::AsyncTransition {
+            from_state,
+            to_state,
+            guard,
+            ty,
+        } => SharedExpr::AsyncTransition {
+            from_state: from_state.clone(),
+            to_state: to_state.clone(),
+            guard: guard
+                .as_ref()
+                .map(|g| Box::new(substitute_shared_params(g, subs))),
+            ty: ty.clone(),
+        },
     }
 }
 
@@ -240,18 +296,7 @@ fn shared_expr_has_guard(expr: &SharedExpr) -> bool {
 }
 
 fn shared_expr_type(expr: &SharedExpr) -> &SharedType {
-    match expr {
-        SharedExpr::Literal { ty, .. }
-        | SharedExpr::Parameter { ty, .. }
-        | SharedExpr::Unary { ty, .. }
-        | SharedExpr::Binary { ty, .. }
-        | SharedExpr::Convert { ty, .. }
-        | SharedExpr::Conditional { ty, .. }
-        | SharedExpr::Fits { ty, .. }
-        | SharedExpr::BinaryFits { ty, .. }
-        | SharedExpr::Guard { ty, .. }
-        | SharedExpr::Call { ty, .. } => ty,
-    }
+    expr.ty()
 }
 
 struct Body<'a> {

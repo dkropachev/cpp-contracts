@@ -274,18 +274,7 @@ fn boundary_rattle_type(ty: &SharedType) -> Result<String, VerifyError> {
 }
 
 fn expr_type(expr: &SharedExpr) -> &SharedType {
-    match expr {
-        SharedExpr::Literal { ty, .. }
-        | SharedExpr::Parameter { ty, .. }
-        | SharedExpr::Unary { ty, .. }
-        | SharedExpr::Binary { ty, .. }
-        | SharedExpr::Convert { ty, .. }
-        | SharedExpr::Conditional { ty, .. }
-        | SharedExpr::Fits { ty, .. }
-        | SharedExpr::BinaryFits { ty, .. }
-        | SharedExpr::Guard { ty, .. }
-        | SharedExpr::Call { ty, .. } => ty,
-    }
+    expr.ty()
 }
 
 /// Validate that a `SharedVerificationUnit` fits the checked shared scalar subset.
@@ -613,6 +602,14 @@ pub fn serialize_shared_expr_to_antt(
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "unexpanded call `{target_id}` requires checked callee correspondence (no axioms)"
         ))),
+        SharedExpr::FieldProject { .. }
+        | SharedExpr::StructUpdate { .. }
+        | SharedExpr::CursorSplit { .. }
+        | SharedExpr::CollectionOp { .. }
+        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+            "non-scalar functional IR node must be discharged by `stateful` or `functional` verifier"
+                .to_string(),
+        )),
     }
 }
 
@@ -880,6 +877,14 @@ pub fn emit_shared_expr_to_rattle(
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "unexpanded call `{target_id}` cannot be emitted without callee proof"
         ))),
+        SharedExpr::FieldProject { .. }
+        | SharedExpr::StructUpdate { .. }
+        | SharedExpr::CursorSplit { .. }
+        | SharedExpr::CollectionOp { .. }
+        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+            "non-scalar functional IR node cannot be lowered to scalar Rattle expression"
+                .to_string(),
+        )),
     }
 }
 
@@ -937,6 +942,14 @@ fn shared_type_to_cpp_expr_type(ty: &SharedType) -> ExprType {
         SharedType::Record { id, name, .. } => ExprType::Record {
             id: id.clone(),
             cpp: Some(name.clone()),
+        },
+        SharedType::Collection { source_type, .. }
+        | SharedType::Map { source_type, .. }
+        | SharedType::Set { source_type, .. }
+        | SharedType::ByteSeq { source_type, .. }
+        | SharedType::AsyncState { source_type, .. } => ExprType::Symbolic {
+            cpp: source_type.clone().unwrap_or_else(|| "functional".into()),
+            reason: "functional shared type".to_string(),
         },
         SharedType::Opaque { source_type } => ExprType::Symbolic {
             cpp: source_type.clone(),
@@ -2128,6 +2141,14 @@ pub fn evaluate_shared_expr(
         SharedExpr::Call { target_id, .. } => Err(VerifyError::SharedScalar(format!(
             "cannot evaluate unexpanded call `{target_id}`"
         ))),
+        SharedExpr::FieldProject { .. }
+        | SharedExpr::StructUpdate { .. }
+        | SharedExpr::CursorSplit { .. }
+        | SharedExpr::CollectionOp { .. }
+        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+            "cannot concretely evaluate non-scalar functional IR node in scalar evaluator"
+                .to_string(),
+        )),
     }
 }
 

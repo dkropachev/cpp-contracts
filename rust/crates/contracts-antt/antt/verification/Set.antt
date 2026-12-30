@@ -1,0 +1,54 @@
+-- Constructive generic Set theory for membership, insertion, union, and
+-- cardinality invariants (shared across C++ and Rust).
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.Path use ◌≡◌, refl, ap
+
+pub data Set : Type 0 where
+  empty_set : Set
+  insert_elem : ℕ → Set → Set
+
+abbrev pub member : Set → ℕ → Bool
+member empty_set x = false
+member (insert_elem y rest) x = eqb y x || member rest x
+
+abbrev pub delete_elem : Set → ℕ → Set
+delete_elem empty_set x = empty_set
+delete_elem (insert_elem y rest) x =
+  cond (eqb y x) (delete_elem rest x) (insert_elem y (delete_elem rest x))
+
+abbrev pub union_set : Set → Set → Set
+union_set empty_set right = right
+union_set (insert_elem y rest) right = insert_elem y (union_set rest right)
+
+abbrev pub card : Set → ℕ
+card empty_set = zero
+card (insert_elem y rest) = suc (card rest)
+
+pub member_empty : (x : ℕ) → member empty_set x ≡ false
+member_empty x = refl
+
+pub member_insert_same : (s : Set) → (x : ℕ) → member (insert_elem x s) x ≡ true
+member_insert_same s x =
+  let same : eqb x x ≡ true = grind in
+  ap (λ b. b || member s x) same
+
+pub member_insert_other : (s : Set) → (x y : ℕ) → eqb x y ≡ false →
+  member (insert_elem x s) y ≡ member s y
+member_insert_other s x y neq =
+  ap (λ b. b || member s y) neq
+
+-- Frame property for insert_elem: the inserted element is a member while
+-- membership of any distinct element is preserved.
+pub insert_frame : (s : Set) → (x y : ℕ) → eqb x y ≡ false →
+  (member (insert_elem x s) x ≡ true) × (member (insert_elem x s) y ≡ member s y)
+insert_frame s x y neq = (member_insert_same s x, member_insert_other s x y neq)
+
+pub member_union_empty_left : (s2 : Set) → (x : ℕ) →
+  member (union_set empty_set s2) x ≡ member s2 x
+member_union_empty_left s2 x = refl
+
+pub member_union_head : (s1 s2 : Set) → (x : ℕ) →
+  member (union_set (insert_elem x s1) s2) x ≡ true
+member_union_head s1 s2 x = member_insert_same (union_set s1 s2) x

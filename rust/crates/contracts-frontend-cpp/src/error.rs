@@ -1,6 +1,6 @@
 //! Error types for the native Rust C++ frontend (`contracts-frontend-cpp`).
 
-use contracts_frontend_rust::RustFrontendError;
+use contracts_ir::IrError;
 use contracts_schema::SchemaError;
 use contracts_sidecar::SidecarError;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ pub enum CppFrontendError {
     Schema(#[from] SchemaError),
 
     #[error(transparent)]
-    SharedIr(#[from] RustFrontendError),
+    SharedIr(#[from] IrError),
 
     #[error(transparent)]
     Sidecar(#[from] SidecarError),

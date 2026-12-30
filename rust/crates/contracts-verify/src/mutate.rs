@@ -395,7 +395,12 @@ impl Mutator {
                 SharedExpr::Fits { value, .. } => corrupt_expr(value),
                 SharedExpr::BinaryFits { left, .. } => corrupt_expr(left),
                 SharedExpr::Guard { body, .. } => corrupt_expr(body),
-                SharedExpr::Call { .. } => false,
+                SharedExpr::Call { .. }
+                | SharedExpr::FieldProject { .. }
+                | SharedExpr::StructUpdate { .. }
+                | SharedExpr::CursorSplit { .. }
+                | SharedExpr::CollectionOp { .. }
+                | SharedExpr::AsyncTransition { .. } => false,
             }
         }
 

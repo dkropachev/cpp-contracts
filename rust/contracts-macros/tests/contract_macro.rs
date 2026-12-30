@@ -50,6 +50,39 @@ pub fn next_pattern(x: i64) -> u64 {
     (x as u64).wrapping_add(1)
 }
 
+#[contract(
+    requires(!xs.is_empty()),
+    ensures(result == xs.len())
+)]
+pub fn slice_len(xs: &[u8]) -> usize {
+    xs.len()
+}
+
+#[contract(ensures(result.contains_key(k) && result.get(k) == v))]
+pub fn map_insert_spec(k: u64, v: u64) -> (u64, u64) {
+    (k, v)
+}
+
+#[contract(ensures(result.contains(x)))]
+pub fn set_insert_spec(x: u64) -> u64 {
+    x
+}
+
+#[contract(ensures(deserialize(serialize(x)) == ok(x)))]
+pub fn codec_roundtrip_spec(x: u8) -> u8 {
+    x
+}
+
+#[contract(ensures(result.is_some() && result == some(x)))]
+pub fn option_some_spec(x: u32) -> Option<u32> {
+    Some(x)
+}
+
+#[contract(ensures(result.is_none() && result == none()))]
+pub fn option_none_spec() -> Option<u32> {
+    None
+}
+
 #[test]
 fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
     assert_eq!(next_pattern(-1), 0);

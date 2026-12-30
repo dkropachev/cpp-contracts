@@ -7,7 +7,7 @@ description = "Native Rust C++ frontend: dynamic libclang FFI, compile_commands 
 
 [dependencies]
 chrono.workspace = true
-contracts-frontend-rust.workspace = true
+contracts-ir.workspace = true
 contracts-schema.workspace = true
 contracts-sidecar.workspace = true
 flate2.workspace = true

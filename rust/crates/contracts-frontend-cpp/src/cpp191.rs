@@ -13,7 +13,7 @@
 //! 5. `unwinding`: `CXCursor_ExceptionSpecificationKind` (`{1,4,9}` vs `{5,6,7,8}`),
 //!    reverse-order RAII landingpad cleanups, and `noexcept`/double-exception edges.
 
-use contracts_frontend_rust::{
+use contracts_ir::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedContract, SharedExpr,
     SharedLanguage, SharedParameter, SharedType, SharedVerificationUnit, SourceLocation,
     SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
@@ -1726,18 +1726,7 @@ pub fn adapt_ir_body_to_shared(
                 let cond = adapt_ir_expr_to_shared(condition, param_names)?;
                 let then_expr = adapt_stmt(then_branch, param_names)?;
                 let else_expr = adapt_stmt(else_stmt, param_names)?;
-                let ty = match &then_expr {
-                    SharedExpr::Literal { ty, .. }
-                    | SharedExpr::Parameter { ty, .. }
-                    | SharedExpr::Unary { ty, .. }
-                    | SharedExpr::Binary { ty, .. }
-                    | SharedExpr::Convert { ty, .. }
-                    | SharedExpr::Conditional { ty, .. }
-                    | SharedExpr::Fits { ty, .. }
-                    | SharedExpr::BinaryFits { ty, .. }
-                    | SharedExpr::Guard { ty, .. }
-                    | SharedExpr::Call { ty, .. } => ty.clone(),
-                };
+                let ty = then_expr.ty().clone();
                 Ok(SharedExpr::Conditional {
                     condition: Box::new(cond),
                     then_expr: Box::new(then_expr),

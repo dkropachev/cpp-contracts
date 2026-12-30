@@ -7,6 +7,7 @@ description = "Native Rust frontend: rustc_driver orchestrator, #185 feature par
 
 [dependencies]
 base64 = "0.22"
+contracts-ir.workspace = true
 contracts-schema.workspace = true
 hex.workspace = true
 serde.workspace = true

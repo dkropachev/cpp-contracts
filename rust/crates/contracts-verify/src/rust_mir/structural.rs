@@ -1469,6 +1469,23 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
         }
         return Ok(None);
     }
+    // B-1 (#499): Dispatch functional builder/getter field-equality postconditions
+    // (`result.field == x` / `result == self.field`) on structs with opaque sibling fields
+    // through unified `contracts_verify::stateful::try_verify_builder_field_postcondition`
+    // (`Loans.antt::frame`).
+    if meta.exits.is_none()
+        && meta.modifies.is_empty()
+        && meta.ordering.is_none()
+        && meta.ensures.len() == 1
+        && meta.ensures[0].trim() != "true"
+        && raw.mir_safety.is_object()
+    {
+        if let Some(verdict) =
+            crate::stateful::try_verify_builder_field_postcondition(raw, target_id, meta, engine)?
+        {
+            return Ok(Some(verdict));
+        }
+    }
     if !is_structural_safety_contract(meta) {
         return Ok(None);
     }
