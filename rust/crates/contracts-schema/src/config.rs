@@ -52,7 +52,48 @@ pub struct ContractsConfig {
     pub budgets: Option<BudgetsConfig>,
     #[serde(default)]
     pub exec: Option<ExecConfig>,
+    #[serde(default)]
+    pub progress: Option<ProgressConfig>,
 }
+
+/// Three-tier liveness & progress configuration (`#504` C-3).
+///
+/// Project-wide defaults apply **strictly** to suspending `async fn`s and may ONLY
+/// list Tier 1 executor progress premises (`runnable_eventually_polled`,
+/// `wake_eventually_delivered`). Tier 2 timer/peer/external premises must always be
+/// declared explicitly per function or trait. `discharged_by_safety` is forbidden
+/// from being set to `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressConfig {
+    #[serde(default)]
+    pub discharged_by_safety: bool,
+    #[serde(default)]
+    pub defaults: Option<ProgressDefaultsConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressDefaultsConfig {
+    #[serde(default)]
+    pub async_premises: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_id: Option<String>,
+}
+
+pub const TIER1_ASYNC_DEFAULT_PREMISES: &[&str] = &[
+    "runnable_eventually_polled",
+    "wake_eventually_delivered",
+];
+
+pub const ALL_PROGRESS_PREMISES: &[&str] = &[
+    "runnable_eventually_polled",
+    "wake_eventually_delivered",
+    "timer_eventually_fires",
+    "peer_eventually_responds_or_closes",
+    "peer_eventually_signals_or_drops",
+    "external_call_eventually_completes",
+];
 
 /// Strategy for covering the repository's compile-time feature space (`#185`, `#339`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,7 +169,7 @@ pub struct FeaturesConfig {
     /// Workspace packages in scope for feature-space analysis. Empty = infer from `source_roots`.
     #[serde(default)]
     pub packages: Vec<String>,
-    /// Explicitly excluded unstable/experimental feature axes (e.g. `"scylla/unstable-testing"`).
+    /// Explicitly excluded unstable/experimental feature axes (e.g. `"my_crate/unstable-testing"`).
     #[serde(default)]
     pub exclude: Vec<String>,
     /// Coverage strategy over the active feature space.
@@ -480,6 +521,33 @@ impl ContractsConfig {
                 return Err(SchemaError::ConfigValidation(
                     "usage.crates must not contain empty crate names".to_string(),
                 ));
+            }
+        }
+
+        // [progress] (#504 C-3)
+        if let Some(ref prog) = self.progress {
+            if prog.discharged_by_safety {
+                return Err(SchemaError::ConfigValidation(
+                    "progress.discharged_by_safety MUST remain false; safety never discharges progress"
+                        .to_string(),
+                ));
+            }
+            if let Some(ref defs) = prog.defaults {
+                for p in &defs.async_premises {
+                    if !TIER1_ASYNC_DEFAULT_PREMISES.contains(&p.as_str()) {
+                        return Err(SchemaError::ConfigValidation(format!(
+                            "progress.defaults.async_premises entry `{p}` is not a Tier 1 async executor premise (allowed: {}); Tier 2 timer/peer/external premises must be declared explicitly per function or trait",
+                            TIER1_ASYNC_DEFAULT_PREMISES.join(", ")
+                        )));
+                    }
+                }
+                if let Some(ref bid) = defs.boundary_id {
+                    if bid.trim().is_empty() {
+                        return Err(SchemaError::ConfigValidation(
+                            "progress.defaults.boundary_id must be non-empty when set".to_string(),
+                        ));
+                    }
+                }
             }
         }
 

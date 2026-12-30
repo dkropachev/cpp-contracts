@@ -1376,6 +1376,15 @@ fn verify_effects_exits<E: AnTTExecutor>(
         });
         verdict.proof_status = ProofStatus::Conditional;
     }
+    // C-3 (#504): Attach three-tier liveness & progress record (strictly discharged_by_safety == false)
+    let has_unproved_callees = !callees.is_empty() || !normal_drops.is_empty();
+    verdict.progress = crate::rust_mir::progress::evaluate_rust_function_progress(
+        raw,
+        meta,
+        verdict.proof_status,
+        has_unproved_callees,
+        engine,
+    )?;
 
     Ok(Some(verdict))
 }
@@ -1399,19 +1408,32 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     if !is_structural_safety_contract(meta) {
         return Ok(None);
     }
-    if !raw.guarded_take.is_null() {
-        verify_guarded_take(raw, target_id, engine)
+    let verdict_opt = if !raw.guarded_take.is_null() {
+        verify_guarded_take(raw, target_id, engine)?
     } else if !raw.coroutines.is_empty() {
-        verify_coroutines(raw, target_id, engine)
+        verify_coroutines(raw, target_id, engine)?
     } else if !raw.synchronization.is_null() {
-        verify_synchronization(raw, target_id, engine)
+        verify_synchronization(raw, target_id, engine)?
     } else if !raw.reader_paths.is_null() {
-        verify_reader_paths(raw, target_id, engine)
+        verify_reader_paths(raw, target_id, engine)?
     } else if raw.mir_safety.is_object() || raw.effects.is_object() {
-        verify_effects_exits(raw, target_id, meta, false, engine)
+        return verify_effects_exits(raw, target_id, meta, false, engine);
     } else {
-        Ok(None)
+        None
+    };
+    if let Some(mut v) = verdict_opt {
+        if v.progress.outcome == ProofStatus::Unproved {
+            v.progress = crate::rust_mir::progress::evaluate_rust_function_progress(
+                raw,
+                meta,
+                v.proof_status,
+                v.proof_status != ProofStatus::Proved,
+                engine,
+            )?;
+        }
+        return Ok(Some(v));
     }
+    Ok(None)
 }
 
 #[cfg(test)]

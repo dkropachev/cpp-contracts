@@ -479,15 +479,30 @@ fn review1_adversarial_soundness_broken_toolchain_deserialization_and_receipt_co
     let av = rej_engine.verify_target(&async_no_spec).unwrap();
     assert_eq!(av.proof_status, ProofStatus::Violated);
 
-    // 5. `validate_target_verdict` rejects missing `antt_receipt` on `Proved` and rejects `progress.outcome == Proved`.
+    // 5. `validate_target_verdict` rejects missing `antt_receipt` on `Proved`, rejects
+    //    `progress.outcome == Proved` on async targets or with premises, and permits Tier 0
+    //    synchronous `Proved` termination when `discharged_by_safety == false` and `premises` is empty.
     let strict_engine = VerificationEngine::new(StrictMockExecutor);
     let mut valid_v = strict_engine.verify_target(&scalar).unwrap();
     let mut no_receipt = valid_v.clone();
     no_receipt.antt_receipt = None;
     assert!(validate_target_verdict(&no_receipt).is_err());
 
+    let mut async_v = strict_engine
+        .verify_target(&canonical_domain_target(
+            VerificationDomain::AsyncConditionalProgress,
+        ))
+        .unwrap();
+    async_v.progress.outcome = ProofStatus::Proved;
+    assert!(validate_target_verdict(&async_v).is_err());
+
+    let mut with_premise = valid_v.clone();
+    with_premise.progress.outcome = ProofStatus::Proved;
+    with_premise.progress.premises = vec!["runnable_eventually_polled".to_string()];
+    assert!(validate_target_verdict(&with_premise).is_err());
+
     valid_v.progress.outcome = ProofStatus::Proved;
-    assert!(validate_target_verdict(&valid_v).is_err());
+    assert!(validate_target_verdict(&valid_v).is_ok());
 
     // 6. Custom `Deserialize` fails closed on `InternalDependency { used_as_axiom: true }`,
     //    invalid `AsyncProgressReport` (e.g. `status: "proved"` or wrong `covered_categories`),

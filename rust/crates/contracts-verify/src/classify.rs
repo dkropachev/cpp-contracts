@@ -9,8 +9,8 @@ use std::path::Path;
 
 use crate::error::VerifyError;
 use crate::model::{
-    ActiveBoundary, AsyncProgressReport, AsyncProgressSpec, PremiseCategory, TargetVerdict,
-    VerificationTarget,
+    ActiveBoundary, AsyncProgressReport, AsyncProgressSpec, DomainFamily, PremiseCategory,
+    TargetVerdict, VerificationTarget,
 };
 
 /// Classify raw proof outcome under active `#219` external/opaque boundaries.
@@ -247,7 +247,10 @@ pub fn validate_async_progress_report(ap: &AsyncProgressReport) -> Result<(), Ve
 
 /// Fail-closed post-validation of a `TargetVerdict` enforcing EVERY non-negotiable
 /// verification integrity rule:
-/// 1. `progress.discharged_by_safety == false` and `progress.outcome != ProofStatus::Proved`
+/// 1. `progress.discharged_by_safety == false`; async/asynchronous targets NEVER have
+///    unconditional `progress.outcome == ProofStatus::Proved` (max `conditional` with explicit
+///    premises), and Tier 0 synchronous `proved` termination requires zero premises and a
+///    passing dual-kernel receipt
 /// 2. `annotation_status == Pending` NEVER yields `Proved` or `Conditional`
 /// 3. Active `#219` boundaries NEVER yield unconditional `Proved`
 /// 4. If `async_progress` is present: full `validate_async_progress_report`,
@@ -255,15 +258,24 @@ pub fn validate_async_progress_report(ap: &AsyncProgressReport) -> Result<(), Ve
 /// 5. Whenever `proof_status` is `Proved` or `Conditional`, `antt_receipt` MUST be `Some(r)`
 ///    with `r.verdict == DualKernelVerdict::Passed` and valid cryptographic integrity
 pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyError> {
-    // 1. Safety NEVER discharges progress, and progress is NEVER unconditionally `proved`.
+    // 1. Safety NEVER discharges progress; async progress is NEVER unconditionally `proved`,
+    //    and Tier 0 synchronous `proved` termination must carry zero premises.
     if verdict.progress.discharged_by_safety {
         return Err(VerifyError::SafetyCannotDischargeProgress);
     }
     if verdict.progress.outcome == ProofStatus::Proved {
-        return Err(VerifyError::ProgressSeparation(
-            "progress.outcome cannot be unconditionally `proved` (max `conditional` with explicit premises)"
-                .to_string(),
-        ));
+        if verdict.family == DomainFamily::Asynchronous || verdict.async_progress.is_some() {
+            return Err(VerifyError::ProgressSeparation(
+                "async progress.outcome cannot be unconditionally `proved` (max `conditional` with explicit premises)"
+                    .to_string(),
+            ));
+        }
+        if !verdict.progress.premises.is_empty() {
+            return Err(VerifyError::ProgressSeparation(
+                "unconditional `proved` progress cannot carry premises (must be `conditional`)"
+                    .to_string(),
+            ));
+        }
     }
     verdict.progress.validate()?;
 
