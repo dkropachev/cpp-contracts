@@ -608,6 +608,54 @@ fn clang_checks_boolean_return_in_the_primary_definition() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("box.hh");
     for (field, result, post, expected) in [
+        (
+            "mutable int* flag;",
+            "flag",
+            "result == (self.flag != nullptr)",
+            true,
+        ),
+        (
+            "T* flag;",
+            "flag != nullptr",
+            "result == (self.flag != nullptr)",
+            true,
+        ),
+        (
+            "T* flag;",
+            "flag == nullptr",
+            "result == (self.flag == nullptr)",
+            true,
+        ),
+        (
+            "T* flag;",
+            "flag == nullptr",
+            "result == (self.flag != nullptr)",
+            false,
+        ),
+        (
+            "T* volatile flag;",
+            "flag != nullptr",
+            "result == (self.flag != nullptr)",
+            false,
+        ),
+        (
+            "T* flag;",
+            "*flag",
+            "result == (self.flag != nullptr)",
+            false,
+        ),
+        (
+            "T* flag;",
+            "flag + 1",
+            "result == (self.flag != nullptr)",
+            false,
+        ),
+        (
+            "struct custom { bool operator!=(decltype(nullptr)) const; } flag;",
+            "flag != nullptr",
+            "result == (self.flag != nullptr)",
+            false,
+        ),
         ("bool flag;", "false", "!result", true),
         ("bool flag;", "true", "result == true", true),
         ("bool flag;", "true", "!result", false),
@@ -623,7 +671,16 @@ fn clang_checks_boolean_return_in_the_primary_definition() {
         ),
         ("T flag;", "!flag", "result == !self.flag", false),
     ] {
-        let unit = format!("namespace demo {{\ntemplate<class T> struct box {{\n {field}\n bool size() const noexcept {{ return {result}; }}\n}};\ntemplate struct box<int>;\n}}\n");
+        let (prefix, declaration, name) = if result == "flag != nullptr" {
+            (
+                "struct other {}; bool operator!=(other,other);",
+                "explicit operator bool",
+                "operator bool",
+            )
+        } else {
+            ("", "bool size", "size")
+        };
+        let unit = format!("namespace demo {{\n{prefix}\ntemplate<class T> struct box {{\n {field}\n {declaration}() const noexcept {{ return {result}; }}\n}};\ntemplate struct box<int>;\n}}\n");
         std::fs::write(&file, &unit).unwrap();
         let out = std::process::Command::new(&compiler)
             .args([
@@ -645,17 +702,39 @@ fn clang_checks_boolean_return_in_the_primary_definition() {
             String::from_utf8_lossy(&out.stderr)
         );
         let text = target()
+            .replace("box::size", &format!("box::{name}"))
             .replace("unsigned long", "bool")
             .replace("const void* self", "const box& self")
             .replace("result == self.count", post);
         let mut block = parse(&text);
-        let pos = unit.find("size()").unwrap();
+        let pos = unit.find(&format!("{name}()")).unwrap();
         block.bind.owner.offset = Some(pos as u64);
         block.bind.owner.column = Some((pos - unit[..pos].rfind('\n').unwrap()) as u64);
         block.bind.owner.line = unit[..pos].lines().count();
         let check = |ast: &[u8]| {
             let batch = extract_with_primary_methods(tmp.path(), ast, &[&block]).unwrap();
             batch.boolean.get(&block.bind.id).is_some_and(|method| {
+                if expected && field.contains('*') {
+                    let evidence = json!(method);
+                    let test = &evidence["pointer_test"];
+                    assert_eq!(test["mutable"], field.starts_with("mutable"));
+                    assert_eq!(
+                        test["field_type"],
+                        if field.starts_with("mutable") {
+                            "int *"
+                        } else {
+                            "T *"
+                        }
+                    );
+                    assert_eq!(
+                        test["expression_kind"],
+                        match result {
+                            "flag" => "ImplicitCastExpr",
+                            "flag != nullptr" => "CXXOperatorCallExpr",
+                            _ => "BinaryOperator",
+                        }
+                    );
+                }
                 let m = &batch.members[&block.bind.id];
                 equation(m, post).is_some_and(|mut eq| {
                     let valid =
@@ -669,7 +748,7 @@ fn clang_checks_boolean_return_in_the_primary_definition() {
             })
         };
         assert_eq!(check(&out.stdout), expected, "{unit}");
-        if expected && result == "!flag" {
+        if expected && (result == "!flag" || field.contains('*')) {
             let ast = String::from_utf8(out.stdout).unwrap();
             let changed = ast.replace(
                 "\"referencedMemberDecl\": \"0x",

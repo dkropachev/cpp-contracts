@@ -147,6 +147,7 @@ pub fn verify(
         "The include probe, Clang field identities and selected scalar/pointer translations represent the bound definition in this profile.".to_string(),
         "The selected definition applies. The equation covers neither an overriding body nor an unchecked template substitution.".to_string(),
         "Initialized scalar or pointer fields of a live object, or distinct writable fields during construction or setter execution, with no interference.".to_string(),
+        "A pointer tested for null has a stable valid value. Its modeled word is zero exactly for a null pointer. The test makes no claim about dereferenceability.".to_string(),
         "For cleanup only, the observed callee must release the represented resource without throwing, -1 denotes an empty handle and implicit member teardown preserves release.".to_string(),
         "For constructors and setters, written fields are distinct non-bitfields and all stored values fit; pointer values preserve identity without dereference.".to_string(),
         "A reference returned through a pointer requires a live, initialized, nonvolatile referent with stable identity and no interference. The caller keeps it alive throughout use. The modeled nonzero pointer denotes that referent.".to_string(),

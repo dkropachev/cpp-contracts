@@ -422,9 +422,11 @@ impl Operation {
     ) -> Option<Self> {
         match member {
             Member::NoOp => PrimaryEmpty::check(parent, block, method).map(Self::Empty),
-            Member::Getter(read @ (Read::Constant { is_bool: true, .. } | Read::Predicate(_))) => {
-                PrimaryBoolean::check(parent, block, method, read).map(Self::Boolean)
-            }
+            Member::Getter(
+                read @ (Read::Constant { is_bool: true, .. }
+                | Read::Predicate(_)
+                | Read::CompareNullPtr { .. }),
+            ) => PrimaryBoolean::check(parent, block, method, read).map(Self::Boolean),
             _ => {
                 let mut read = PrimaryRead::check(parent, block, method, member)?;
                 read.template_constraints = block.bind.template_context[0]["constraints"]
@@ -484,7 +486,10 @@ fn primary_body<'a>(
         || !block.bind.template_parameters.is_empty()
         || block.bind.canonical_signature != signature
         || method["type"]["qualType"] != signature
-        || method["kind"] != "CXXMethodDecl"
+        || !(method["kind"] == "CXXMethodDecl"
+            || (result == "bool"
+                && name == "operator bool"
+                && method["kind"] == "CXXConversionDecl"))
         || method["name"] != name
         || method["mangledName"].is_string()
         || method["storageClass"] == "static"
@@ -515,6 +520,101 @@ pub struct PrimaryBoolean {
     block_sha256: String,
     receiver: String,
     expression: Read,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointer_test: Option<PointerTest>,
+}
+
+#[derive(Debug, Serialize)]
+struct PointerTest {
+    field_type: String,
+    mutable: bool,
+    expression_kind: String,
+}
+
+// A dependent pointer comparison can appear as an unresolved operator
+// call. With a declared raw pointer and a nullptr literal neither operand
+// is a class or enumeration, so substitution cannot select an overload.
+fn pointer_test(
+    record: &Value,
+    receiver: &str,
+    name: &str,
+    nonnull: bool,
+    expr: &Value,
+) -> Option<PointerTest> {
+    let mut fields = children(record)
+        .iter()
+        .filter(|d| d["kind"] == "FieldDecl" && d["name"] == name);
+    let field = fields.next()?;
+    let pointer = ty(field)?;
+    if fields.next().is_some()
+        || !fixed_pointer(pointer)
+        || pointer.contains("volatile")
+        || field["id"].as_str()?.is_empty()
+        || field["isBitfield"] == true
+        || field["isImplicit"] == true
+    {
+        return None;
+    }
+    let access = match expr["kind"].as_str()? {
+        "ImplicitCastExpr"
+            if nonnull && expr["castKind"] == "PointerToBoolean" && ty(expr)? == "bool" =>
+        {
+            let load = one(expr)?;
+            if load["kind"] != "ImplicitCastExpr"
+                || load["castKind"] != "LValueToRValue"
+                || ty(load)? != pointer
+            {
+                return None;
+            }
+            one(load)?
+        }
+        "BinaryOperator" | "CXXOperatorCallExpr" if ty(expr)? == "<dependent type>" => {
+            let op = if nonnull { "!=" } else { "==" };
+            let (access, null) = match children(expr) {
+                [access, null] if expr["kind"] == "BinaryOperator" && expr["opcode"] == op => {
+                    (access, null)
+                }
+                [callee, access, null]
+                    if expr["kind"] == "CXXOperatorCallExpr"
+                        && callee["kind"] == "UnresolvedLookupExpr"
+                        && callee["name"] == format!("operator{op}")
+                        && children(callee).is_empty() =>
+                {
+                    (access, null)
+                }
+                _ => return None,
+            };
+            if null["kind"] != "CXXNullPtrLiteralExpr"
+                || ty(null)? != "std::nullptr_t"
+                || !children(null).is_empty()
+            {
+                return None;
+            }
+            access
+        }
+        "MemberExpr" if nonnull => expr,
+        _ => return None,
+    };
+    let this = one(access)?;
+    let cv = if field["mutable"] == true {
+        ""
+    } else {
+        "const"
+    };
+    (access["kind"] == "MemberExpr"
+        && access["name"] == name
+        && access["isArrow"] == true
+        && access["valueCategory"] == "lvalue"
+        && access["referencedMemberDecl"] == field["id"]
+        && ty(access)? == format!("{pointer}{cv}")
+        && this["kind"] == "CXXThisExpr"
+        && children(this).is_empty()
+        && strip_template_args(ty(this)?.strip_prefix("const ")?.strip_suffix(" *")?)? == receiver)
+        .then_some(PointerTest {
+            field_type: pointer.into(),
+            mutable: field["mutable"] == true,
+            expression_kind: expr["kind"].as_str()?.into(),
+        })
 }
 
 impl PrimaryBoolean {
@@ -524,10 +624,16 @@ impl PrimaryBoolean {
         let receiver = block.qualified_name.rsplit_once("::")?.0;
         let ret = one(body)?;
         let expr = one(ret)?;
-        if ret["kind"] != "ReturnStmt" || ty(expr)? != "bool" {
+        if ret["kind"] != "ReturnStmt"
+            || (!matches!(read, Read::CompareNullPtr { .. }) && ty(expr)? != "bool")
+        {
             return None;
         }
+        let mut test = None;
         match read {
+            Read::CompareNullPtr { field, is_not_null } if block.bind.qualifiers.is_const => {
+                test = Some(pointer_test(record, receiver, field, *is_not_null, expr)?);
+            }
             Read::Constant {
                 value,
                 is_bool: true,
@@ -582,6 +688,7 @@ impl PrimaryBoolean {
             block_sha256: block.block_sha256.clone(),
             receiver: receiver.into(),
             expression: read.clone(),
+            pointer_test: test,
         })
     }
 
