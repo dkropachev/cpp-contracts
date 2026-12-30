@@ -154,13 +154,51 @@ fn effective_source_span(span: Span) -> Span {
     }
 }
 
+/// Normalize a rustc source filename into a clean repository-relative POSIX path
+/// acceptable by `contracts-schema` (e.g. rewriting external Cargo registry/git
+/// dependency paths under `--verify-dep` into `deps/<crate-ver>/<rel>`).
+fn normalize_source_file_path(raw: &str) -> String {
+    let posix = raw.replace('\\', "/");
+    let stripped = if let Some(idx) = posix.find("/registry/src/") {
+        // `/.../registry/src/<index-hash>/<crate-ver>/<rel...>` -> `deps/<crate-ver>/<rel...>`
+        let after = &posix[idx + "/registry/src/".len()..];
+        let rel = after
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or(after);
+        format!("deps/{rel}")
+    } else if let Some(idx) = posix.find("/git/checkouts/") {
+        let after = &posix[idx + "/git/checkouts/".len()..];
+        format!("deps/git/{after}")
+    } else if let Some(rest) = posix.strip_prefix('/') {
+        format!("external/{rest}")
+    } else {
+        posix
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        "unknown.rs".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
     let sm = tcx.sess.source_map();
     let effective = effective_source_span(span);
     let lo = sm.lookup_char_pos(effective.lo());
     let hi = sm.lookup_char_pos(effective.hi());
-    let file_lo = lo.file.name.prefer_remapped_unconditionally().to_string();
-    let file_hi = hi.file.name.prefer_remapped_unconditionally().to_string();
+    let file_lo = normalize_source_file_path(&lo.file.name.prefer_remapped_unconditionally().to_string());
+    let file_hi = normalize_source_file_path(&hi.file.name.prefer_remapped_unconditionally().to_string());
     let base = lo.file.start_pos.0;
     let off_lo = effective.lo().0.saturating_sub(base) as i128;
     let off_hi = effective.hi().0.saturating_sub(base) as i128;
@@ -5302,7 +5340,7 @@ impl Callbacks for ExtractCallbacks {
         for sf in tcx.sess.source_map().files().iter() {
             if let rustc_span::FileName::Real(real) = &sf.name {
                 if let Some(local_path) = real.local_path() {
-                    source_files.push(local_path.to_string_lossy().into_owned());
+                    source_files.push(normalize_source_file_path(&local_path.to_string_lossy()));
                 }
             }
         }
