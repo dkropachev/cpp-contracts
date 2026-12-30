@@ -5340,7 +5340,12 @@ impl Callbacks for ExtractCallbacks {
         for sf in tcx.sess.source_map().files().iter() {
             if let rustc_span::FileName::Real(real) = &sf.name {
                 if let Some(local_path) = real.local_path() {
-                    source_files.push(normalize_source_file_path(&local_path.to_string_lossy()));
+                    let raw_path = local_path.to_string_lossy();
+                    if self.coverage {
+                        source_files.push(raw_path.into_owned());
+                    } else {
+                        source_files.push(normalize_source_file_path(&raw_path));
+                    }
                 }
             }
         }

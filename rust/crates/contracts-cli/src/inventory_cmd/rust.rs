@@ -8,7 +8,7 @@ use contracts_schema::RunManager;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -95,6 +95,85 @@ pub(super) fn select(root: &Path, roots: &[String]) -> Result<Selection, String>
         libraries,
         unobserved,
     })
+}
+
+/// Select workspace packages that provide a library or proc-macro target for
+/// `--workspace-coverage`. When `configured_packages` is non-empty (for
+/// example `[features].packages` in a multi-target workspace that also lists
+/// binary-only or example-only packages), validate every configured package
+/// name against workspace metadata and retain only packages with a `lib`,
+/// `rlib`, or `proc-macro` target.
+pub(super) fn select_coverage_packages(
+    root: &Path,
+    configured_packages: Option<&[String]>,
+    roots: &[String],
+) -> Result<Vec<String>, String> {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let metadata: Metadata = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+
+    let mut all_names = BTreeSet::new();
+    let mut coverage_eligible = BTreeSet::new();
+    let mut root_selected = BTreeSet::new();
+
+    for package in &metadata.packages {
+        all_names.insert(package.name.clone());
+        let has_cov_target = package.targets.iter().any(|t| {
+            t.kind
+                .iter()
+                .any(|k| matches!(k.as_str(), "lib" | "rlib" | "proc-macro"))
+        });
+        if has_cov_target {
+            coverage_eligible.insert(package.name.clone());
+        }
+        let in_roots = package.targets.iter().any(|t| {
+            let Ok(file) = t.src_path.strip_prefix(&root) else {
+                return false;
+            };
+            roots.is_empty()
+                || roots
+                    .iter()
+                    .any(|prefix| prefix == "." || file.starts_with(prefix))
+        });
+        if has_cov_target && in_roots {
+            root_selected.insert(package.name.clone());
+        }
+    }
+
+    let selected: Vec<String> = match configured_packages {
+        Some(configured) if !configured.is_empty() => {
+            let mut unknown = Vec::new();
+            let mut out = BTreeSet::new();
+            for name in configured {
+                if !all_names.contains(name) {
+                    unknown.push(name.clone());
+                } else if coverage_eligible.contains(name) {
+                    out.insert(name.clone());
+                }
+            }
+            if !unknown.is_empty() {
+                unknown.sort();
+                return Err(format!(
+                    "unknown workspace package(s) configured for coverage: {}",
+                    unknown.join(", ")
+                ));
+            }
+            out.into_iter().collect()
+        }
+        _ => root_selected.into_iter().collect(),
+    };
+
+    if selected.is_empty() {
+        return Err("no workspace library or proc-macro package under the selected scope".into());
+    }
+    Ok(selected)
 }
 
 impl Selection {
@@ -198,5 +277,78 @@ resolver = "2"
         assert!(select(root, &["macros/src".into()]).is_err());
         assert!(select(root, &["missing".into()]).is_err());
         assert_eq!(select(root, &[".".into()]).unwrap().libraries.len(), 3);
+    }
+
+    #[test]
+    fn select_coverage_packages_filters_bin_and_example_only_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["core", "macros", "cli-tool", "samples"]
+resolver = "2"
+"#,
+        )
+        .unwrap();
+
+        for (name, manifest, src_rel, src_body) in [
+            (
+                "core",
+                "[package]\nname = \"core\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+                "src/lib.rs",
+                "",
+            ),
+            (
+                "macros",
+                "[package]\nname = \"macros\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+                "src/lib.rs",
+                "",
+            ),
+            (
+                "cli-tool",
+                "[package]\nname = \"cli-tool\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+                "src/main.rs",
+                "fn main() {}\n",
+            ),
+            (
+                "samples",
+                "[package]\nname = \"samples\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[[example]]\nname = \"demo\"\npath = \"examples/demo.rs\"\n",
+                "examples/demo.rs",
+                "fn main() {}\n",
+            ),
+        ] {
+            let pkg = root.join(name);
+            let src = pkg.join(src_rel);
+            fs::create_dir_all(src.parent().unwrap()).unwrap();
+            fs::write(pkg.join("Cargo.toml"), manifest).unwrap();
+            fs::write(src, src_body).unwrap();
+        }
+        assert!(Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        let configured = ["core", "macros", "cli-tool", "samples"].map(String::from);
+        let selected = select_coverage_packages(root, Some(&configured), &[]).unwrap();
+        assert_eq!(selected, ["core", "macros"]);
+
+        let root_filtered = select_coverage_packages(
+            root,
+            None,
+            &["core/src".into(), "macros/src".into(), "cli-tool/src".into()],
+        )
+        .unwrap();
+        assert_eq!(root_filtered, ["core", "macros"]);
+
+        // Non-existent configured package must fail closed.
+        let bad = ["core", "nonexistent"].map(String::from);
+        assert!(select_coverage_packages(root, Some(&bad), &[]).is_err());
+
+        // Bin-only selection with no library or proc-macro must fail closed.
+        let bins_only = ["cli-tool", "samples"].map(String::from);
+        assert!(select_coverage_packages(root, Some(&bins_only), &[]).is_err());
     }
 }

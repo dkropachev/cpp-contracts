@@ -653,37 +653,21 @@ fn run_rust_inventory<W1: Write, W2: Write>(
             let _ = writeln!(err, "contracts inventory: {e}");
             return ExitCode::ToolOrIntegrityError;
         }
-        let packages: Vec<String> = if let Some(c) = cfg {
-            if let Some(ref fcfg) = c.features {
-                if !fcfg.packages.is_empty() {
-                    fcfg.packages.clone()
-                } else {
-                    match rust::select(repo_root, c.project.source_roots.as_slice()) {
-                        Ok(sel) => sel.packages,
-                        Err(e) => {
-                            let _ = writeln!(err, "contracts inventory: {e}");
-                            return ExitCode::ToolOrIntegrityError;
-                        }
-                    }
-                }
-            } else {
-                match rust::select(repo_root, c.project.source_roots.as_slice()) {
-                    Ok(sel) => sel.packages,
-                    Err(e) => {
-                        let _ = writeln!(err, "contracts inventory: {e}");
-                        return ExitCode::ToolOrIntegrityError;
-                    }
-                }
-            }
-        } else {
-            match rust::select(repo_root, &[]) {
-                Ok(sel) => sel.packages,
+        let configured_packages = cfg
+            .and_then(|c| c.features.as_ref())
+            .filter(|f| !f.packages.is_empty())
+            .map(|f| f.packages.as_slice());
+        let roots = cfg
+            .map(|c| c.project.source_roots.as_slice())
+            .unwrap_or_default();
+        let packages =
+            match rust::select_coverage_packages(repo_root, configured_packages, roots) {
+                Ok(pkgs) => pkgs,
                 Err(e) => {
                     let _ = writeln!(err, "contracts inventory: {e}");
                     return ExitCode::ToolOrIntegrityError;
                 }
-            }
-        };
+            };
 
         let verifier_root = std::env::current_exe()
             .ok()
