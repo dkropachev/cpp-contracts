@@ -87,6 +87,7 @@ pub struct SeastarFullVerificationReport {
     pub gate_method_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
     pub source_tu_reports: BTreeMap<String, Value>,
+    pub exit_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
@@ -473,7 +474,7 @@ pub fn run_seastar_full_verification(
             &snapshot_path, pin, &before, |saved: &crate::scoped::Scoped| saved.replay(&root, builds),
         )?
     } else {
-        crate::scoped::Scoped::extract(&root, &sidecars, builds)?
+        crate::scoped::Scoped::extract(&root, &sidecars, &registry, runner, builds)?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
     let mut catalog = contracts_incremental::obligations::Catalog::new(scoped.entries.iter().cloned())?;
@@ -600,7 +601,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 8,
+        schema_version: 9,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -626,6 +627,7 @@ pub fn run_seastar_full_verification(
         gate_method_reports: scoped.gate_method_reports,
         member_reports: scoped.member_reports,
         source_tu_reports: scoped.source_tu_reports,
+        exit_reports: scoped.exit_reports,
         decision_reports: scoped.decision_reports,
         deleted_overload_checks: scoped.deleted_overload_checks,
         deleted_declaration_reports: scoped.deleted_declaration_reports,

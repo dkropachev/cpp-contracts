@@ -7,6 +7,7 @@
 
 pub mod classify;
 pub mod cpp_engines;
+pub mod cpp_exits;
 pub mod callback;
 pub mod decision;
 pub mod emitter;

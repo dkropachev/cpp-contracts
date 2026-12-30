@@ -18,6 +18,7 @@ mod callbacks;
 mod decisions;
 mod dispatch;
 pub mod error;
+mod exits;
 pub mod gate;
 pub mod harnesses;
 pub mod library;

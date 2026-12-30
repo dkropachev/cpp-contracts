@@ -19,6 +19,7 @@ pub(crate) struct Scoped {
     pub deleted_declaration_reports: BTreeMap<String, Value>,
     pub member_reports: BTreeMap<String, Value>,
     pub source_tu_reports: BTreeMap<String, Value>,
+    pub exit_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
 }
 
@@ -82,12 +83,20 @@ impl Scoped {
                 self.source_tu_reports.get(profile).ok_or_else(missing)?,
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
+            crate::exits::replay(
+                root,
+                &batch,
+                self.exit_reports.get(profile).ok_or_else(missing)?,
+            )
+            .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
         }
         Ok(())
     }
     pub fn extract(
         root: &Path,
         sidecars: &[SidecarFile],
+        registry: &contracts_boundaries::BoundaryRegistry,
+        runner: &AnTTRunner,
         builds: Option<&Path>,
     ) -> Result<Self, SeastarError> {
         let mut deleted_overload_checks = BTreeMap::new();
@@ -151,6 +160,13 @@ impl Scoped {
                 crate::sources::verify(root, sidecars, profile, &mut entries, builds)?,
             );
         }
+        let mut exit_reports = BTreeMap::new();
+        for &profile in SEASTAR_DECLARED_PROFILES {
+            exit_reports.insert(
+                profile.to_owned(),
+                crate::exits::verify(root, sidecars, registry, runner, profile, &mut entries, builds)?,
+            );
+        }
         Ok(Self {
             callback_reports,
             entries,
@@ -159,6 +175,7 @@ impl Scoped {
             deleted_declaration_reports,
             member_reports,
             source_tu_reports,
+            exit_reports,
             decision_reports,
         })
     }

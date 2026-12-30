@@ -16,6 +16,7 @@ pub use ast_json::declarations as parse_ast_roots;
 pub mod deleted;
 pub mod durable;
 pub mod error;
+pub mod exits;
 pub mod ir;
 pub mod libclang;
 pub mod members;
