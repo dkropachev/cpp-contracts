@@ -32,6 +32,7 @@ use contracts_sidecar::{
     ExprContext, ExprDomainMode, ExprType, TypedExpr, TypedExprKind, UnaryOp as CppUnaryOp,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
 use crate::classify::{build_progress_record, classify_with_boundaries};
@@ -2623,7 +2624,7 @@ pub fn target_from_shared_unit(
 /// Calls `extract_fn` BEFORE and AFTER proof execution to fail closed on any
 /// source, contract, or fingerprint drift during verification!
 pub fn verify_shared_unit_fresh<F, E>(
-    mut extract_fn: F,
+    extract_fn: F,
     executor: &E,
     active_boundaries: Vec<ActiveBoundary>,
     ir_functions: Option<&[IrFunction]>,
@@ -2632,7 +2633,19 @@ where
     F: FnMut() -> Result<SharedVerificationUnit, VerifyError>,
     E: AnTTExecutor,
 {
-    let unit_before = extract_fn()?;
+    verify_shared_snapshots(extract_fn, executor, active_boundaries, ir_functions)
+}
+
+/// Live extractors return independent owned snapshots. For an already extracted
+/// immutable unit, borrow the same unit at both validation points.
+pub(crate) fn verify_shared_snapshots<U: Borrow<SharedVerificationUnit>, E: AnTTExecutor>(
+    mut extract_fn: impl FnMut() -> Result<U, VerifyError>,
+    executor: &E,
+    active_boundaries: Vec<ActiveBoundary>,
+    ir_functions: Option<&[IrFunction]>,
+) -> Result<SharedVerificationVerdict, VerifyError> {
+    let before = extract_fn()?;
+    let unit_before = before.borrow();
     unit_before.validate()?;
     let fp_before = unit_before.fingerprint.clone();
 
@@ -2667,7 +2680,7 @@ where
         return Ok(verdict);
     }
 
-    let artifacts = match generate_shared_scalar_artifacts(&unit_before) {
+    let artifacts = match generate_shared_scalar_artifacts(unit_before) {
         Ok(a) => a,
         Err(VerifyError::Unsupported { reason, .. }) | Err(VerifyError::SharedScalar(reason)) => {
             let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
@@ -2711,7 +2724,7 @@ where
 
     // Run concrete counterexample pre-check alongside dual-kernel AnTT so broken contracts
     // always produce concrete counterexample evidence (even under mock executors).
-    let concrete_ce = find_scalar_counterexample(&unit_before, ir_functions)?;
+    let concrete_ce = find_scalar_counterexample(unit_before, ir_functions)?;
 
     let (raw_status, receipt_opt, mut diagnostic) = if let Some(ref ce) = concrete_ce {
         (
@@ -2779,7 +2792,8 @@ where
     };
 
     // Fresh post-verification re-extraction integrity check!
-    let unit_after = extract_fn()?;
+    let after = extract_fn()?;
+    let unit_after = after.borrow();
     unit_after.validate()?;
     if unit_after.fingerprint != fp_before
         || unit_after.source_sha256 != unit_before.source_sha256

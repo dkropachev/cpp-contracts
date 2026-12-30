@@ -382,6 +382,22 @@ fn real_cpp_fixture_shared_scalar_bridge_counterexamples_and_freshness() {
         None,
     );
     assert!(matches!(stale_err, Err(VerifyError::IntegrityViolation(_))));
+
+    // The engine also takes a boundary preview before the two independent snapshots.
+    let mut calls = 0;
+    let changed = engine.verify_shared_unit_fresh(
+        || {
+            calls += 1;
+            if calls == 3 {
+                Mutator::mutate_shared_unit_body(inc_unit.clone())
+            } else {
+                Ok(inc_unit.clone())
+            }
+        },
+        Some(ir_fns),
+    );
+    assert_eq!(calls, 3);
+    assert!(matches!(changed, Err(VerifyError::IntegrityViolation(_))));
 }
 
 // ============================================================================

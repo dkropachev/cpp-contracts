@@ -525,6 +525,11 @@ fn terminate_process_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+fn decode_output(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 /// Execute an external command without a shell inside its own Unix session /
 /// process group (`setsid`), enforcing a strict timeout and killing the entire
 /// process group (`SIGKILL`) on timeout, error, or post-exit orphan cleanup.
@@ -639,8 +644,8 @@ pub fn run_command_isolated(
 
     Ok(IsolatedProcessOutput {
         exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: decode_output(stdout_bytes),
+        stderr: decode_output(stderr_bytes),
         timed_out,
     })
 }
@@ -979,4 +984,25 @@ fn validate_project_name(name: &str) -> Result<(), AnTTError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_output;
+
+    #[test]
+    fn output_reuses_valid_bytes_and_decodes_the_entire_invalid_stream() {
+        let bytes = "α theorem\n".as_bytes().to_vec();
+        let ptr = bytes.as_ptr();
+        let output = decode_output(bytes);
+        assert_eq!(output, "α theorem\n");
+        assert_eq!(output.as_ptr(), ptr);
+
+        let invalid = b"prefix\xffmiddle\xc2\xa2suffix\xe2\x82";
+        assert_eq!(
+            decode_output(invalid.to_vec()),
+            String::from_utf8_lossy(invalid)
+        );
+        assert_eq!(decode_output(Vec::new()), "");
+    }
 }

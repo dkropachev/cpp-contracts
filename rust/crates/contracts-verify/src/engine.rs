@@ -3,15 +3,16 @@
 //! `preservation`).
 
 use contracts_antt::{AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
-use contracts_boundaries::BoundaryRegistry;
+use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
 use contracts_frontend_cpp::ir::IrFunction;
 use contracts_frontend_rust::SharedVerificationUnit;
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::path::PathBuf;
 
 use crate::classify::{
-    attach_registry_boundaries, build_async_progress_report, build_progress_record,
-    classify_with_boundaries, validate_target_preflight, validate_target_verdict,
+    attach_target_boundaries, build_async_progress_report, build_progress_record,
+    classify_with_boundaries, match_active_boundaries, validate_target_preflight,
+    validate_target_verdict, validate_verdict_structure,
 };
 use crate::emitter::emit_antt_project;
 use crate::error::VerifyError;
@@ -72,12 +73,23 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
 
     /// Verify a single `VerificationTarget` fail-closed.
     pub fn verify_target(&self, target: &VerificationTarget) -> Result<TargetVerdict, VerifyError> {
+        self.verify_target_with_matcher(target, &mut None)
+    }
+
+    fn verify_target_with_matcher<'a>(
+        &'a self,
+        target: &VerificationTarget,
+        matcher: &mut Option<BoundaryMatcher<'a>>,
+    ) -> Result<TargetVerdict, VerifyError> {
         // 1. Pre-flight integrity check (rejects internal axioms immediately).
         validate_target_preflight(target)?;
 
         // 2. Merge matching `#219` boundary registry entries.
         let active_boundaries = match &self.boundaries {
-            Some((reg, repo_root)) => attach_registry_boundaries(target, reg, repo_root),
+            Some((reg, repo_root)) => {
+                let matcher = matcher.get_or_insert_with(|| BoundaryMatcher::new(reg));
+                attach_target_boundaries(target, matcher, repo_root)
+            }
             None => target.active_boundaries.clone(),
         };
 
@@ -296,7 +308,8 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
             diagnostic,
         };
 
-        validate_target_verdict(&verdict)?;
+        // Every executor receipt was checked above and moved unchanged into the verdict.
+        validate_verdict_structure(&verdict)?;
         Ok(verdict)
     }
 
@@ -308,8 +321,9 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         targets: &[VerificationTarget],
     ) -> Result<VerificationReceipt, VerifyError> {
         let mut verdicts = Vec::with_capacity(targets.len());
+        let mut matcher = None;
         for target in targets {
-            verdicts.push(self.verify_target(target)?);
+            verdicts.push(self.verify_target_with_matcher(target, &mut matcher)?);
         }
         VerificationReceipt::build(suite_name, profile, verdicts)
     }
@@ -349,13 +363,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
     where
         F: FnMut() -> Result<SharedVerificationUnit, VerifyError>,
     {
-        let preview = extract_fn()?;
-        let synthetic_target =
-            crate::shared_scalar::target_from_shared_unit(preview, Vec::new());
-        let boundaries = match &self.boundaries {
-            Some((reg, repo_root)) => attach_registry_boundaries(&synthetic_target, reg, repo_root),
-            None => Vec::new(),
-        };
+        let boundaries = self.shared_unit_boundaries(&extract_fn()?);
         crate::shared_scalar::verify_shared_unit_fresh(
             extract_fn,
             &self.executor,
@@ -370,7 +378,25 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         unit: &SharedVerificationUnit,
         ir_functions: Option<&[IrFunction]>,
     ) -> Result<crate::shared_scalar::SharedVerificationVerdict, VerifyError> {
-        self.verify_shared_unit_fresh(|| Ok(unit.clone()), ir_functions)
+        crate::shared_scalar::verify_shared_snapshots(
+            || Ok(unit),
+            &self.executor,
+            self.shared_unit_boundaries(unit),
+            ir_functions,
+        )
+    }
+
+    fn shared_unit_boundaries(&self, unit: &SharedVerificationUnit) -> Vec<ActiveBoundary> {
+        match &self.boundaries {
+            Some((reg, repo_root)) => match_active_boundaries(
+                &BoundaryMatcher::new(reg),
+                repo_root,
+                &[unit.qualified_name.clone(), unit.id.clone()],
+                std::slice::from_ref(&unit.source.begin.file),
+                &[],
+            ),
+            None => Vec::new(),
+        }
     }
 }
 

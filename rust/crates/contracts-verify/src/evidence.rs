@@ -111,7 +111,8 @@ impl VerificationReceipt {
             receipt_sha256: String::new(),
         };
         receipt.receipt_sha256 = receipt.compute_sha256()?;
-        receipt.verify_integrity()?;
+        // The owned verdicts were validated above. Only the seal has changed.
+        receipt.validate_header()?;
         Ok(receipt)
     }
 
@@ -136,8 +137,7 @@ impl VerificationReceipt {
         Ok(canonical_json_sha256(&payload)?)
     }
 
-    /// Re-validate every verdict invariant and the canonical `receipt_sha256` seal.
-    pub fn verify_integrity(&self) -> Result<(), VerifyError> {
+    fn validate_header(&self) -> Result<(), VerifyError> {
         if self.schema_version != VERIFICATION_RECEIPT_SCHEMA_VERSION
             || self.kind != VERIFICATION_RECEIPT_KIND
         {
@@ -155,6 +155,12 @@ impl VerificationReceipt {
                 "receipt_sha256 is not a valid lowercase 64-hex SHA-256".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    /// Re-validate every verdict invariant and the canonical `receipt_sha256` seal.
+    pub fn verify_integrity(&self) -> Result<(), VerifyError> {
+        self.validate_header()?;
         for v in &self.verdicts {
             validate_target_verdict(v)?;
         }

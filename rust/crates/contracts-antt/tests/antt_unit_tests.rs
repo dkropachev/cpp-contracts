@@ -1334,4 +1334,18 @@ mod _ {ℓ} {S : Type ℓ}
 
     // Clean state verifies again!
     verify_constructive_isolation(&record, &verify_opts).unwrap();
+
+    // A clean artifact with the right header under a different name is insufficient.
+    fs::rename(
+        fixtures_dir.join("seplogic.Ra.IProd.oantt"),
+        fixtures_dir.join("alias.oantt"),
+    )
+    .unwrap();
+    let missing = tmp.path().join("missing-module");
+    assert!(matches!(
+        build_constructive_seplogic_overlay(&toolchain, &missing),
+        Err(AnTTError::Schema(contracts_schema::SchemaError::Io { path, source }))
+            if path.ends_with("overlay-cache/seplogic.Ra.IProd.oantt")
+                && source.kind() == std::io::ErrorKind::NotFound
+    ));
 }

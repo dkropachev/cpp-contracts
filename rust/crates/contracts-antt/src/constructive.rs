@@ -688,11 +688,21 @@ pub fn build_constructive_seplogic_overlay(
     };
 
     // Inspect EVERY `.oantt` in `overlay_cache` and verify the 3 derived modules.
-    let _cache_inspection = inspect_oantt_cache_dir(&overlay_cache)?;
+    let mut inspected = inspect_oantt_cache_dir(&overlay_cache)?.modules;
     let mut modules = BTreeMap::new();
     for module_name in UPSTREAM_AXIOM_MODULES {
-        let oantt_path = overlay_cache.join(format!("{module_name}.oantt"));
-        let info = inspect_clean_oantt_file(&oantt_path)?;
+        let filename = format!("{module_name}.oantt");
+        let oantt_path = overlay_cache.join(&filename);
+        // Only the exact root-level artifact can supply this module's metadata.
+        let Some(info) = inspected.remove(&filename) else {
+            // Preserve filesystem errors for missing and non-regular files. Even
+            // if the path is readable now, it was absent from the inspection.
+            contracts_schema::open_regular_no_symlink(&oantt_path)?;
+            return Err(AnTTError::InvalidOantt {
+                path: oantt_path,
+                reason: "required constructive artifact absent from cache inspection".into(),
+            });
+        };
         if info.module != module_name || info.is_part {
             return Err(AnTTError::ConstructiveIsolation(format!(
                 "compiled constructive artifact header mismatch for `{module_name}`"
