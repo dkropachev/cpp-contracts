@@ -1,7 +1,7 @@
 # Suite API and report contract
 
 The native Rust suite schema and Seastar 7-area suite inspector live in
-`contracts-verify` and `contracts-seastar` (`contracts seastar suite` and
+`contracts-verify` and `contracts-cpp` (`contracts cpp suite` and
 `contracts verify --suite`):
 
 ```text

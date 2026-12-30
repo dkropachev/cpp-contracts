@@ -404,7 +404,7 @@ pub fn build_measurement_commands(
 
         if proof_scope == ProofScope::Full {
             let repo_kind = match lang {
-                ProjectLanguage::Cpp => "seastar",
+                ProjectLanguage::Cpp => "cpp",
                 ProjectLanguage::Rust => "rust",
             };
             push_contracts(

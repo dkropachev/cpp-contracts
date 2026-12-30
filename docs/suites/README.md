@@ -6,7 +6,7 @@ deferred-action caller components with AnTT and both kernels. Their MIR
 correspondence and source-linked outcomes remain unproved. A scalar probe does not demonstrate gate
 state, ownership, cleanup, cancellation, futures, coroutines or shard transfer.
 
-`contracts-verify` / `contracts-seastar` (`contracts verify --suite` and `contracts seastar suite`) invokes the shared verification engine on
+`contracts-verify` / `contracts-cpp` (`contracts verify --suite` and `contracts cpp suite`) invokes the shared verification engine on
 fresh actual C++ inputs. It has no historical-report or handwritten-program
 input and does not implement another extractor, model, parser or checker. A
 concrete installed strategy uses the shared strategy protocol. Full verification

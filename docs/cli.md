@@ -365,7 +365,7 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 
 | Subcommand | Purpose |
 | --- | --- |
-| `seastar pilot` | Inspects Seastar header/sidecar anchors, runs the 4-stage axiom-clean `align`/`gate` executable pilots using models and harnesses embedded in `contracts-seastar`, and re-verifies sealed receipts across all 10 invalidation axes. |
+| `cpp pilot` | Inspects header/sidecar anchors, runs 4-stage axiom-clean C++ executable pilots using models and harnesses declared in `<repo>/contracts/cpp-project.toml`, and re-verifies sealed receipts across all 10 invalidation axes. |
 | `seastar align-values` | Checks the return bits of two unsigned alignment specializations in six pilot builds. |
 | `seastar gate-methods` | Checks 31 accounting, ownership, finalization and finite drain theorems in both AnTT kernels. |
 | `seastar suite` | Validates Seastar's 7-area core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
@@ -1565,7 +1565,7 @@ from `seastar verify --output /out/verify` on the same checkout.
 target=$(jq -er '[.member_reports["c++23-dev"].evidence.targets[]
   | select(.name == "seastar::experimental::websocket::frame_header::get_fin")
   | .target_id] | if length == 1 then .[0] else error("expected one getter") end' \
-  /out/verify/seastar-full-verification-report.json)
+  /out/verify/cpp-full-verification-report.json)
 contracts --root /source --container never seastar getter-backend \
   --profile c++23-dev \
   --target "$target" \
@@ -1626,7 +1626,7 @@ qualified name and readiness. The verifier rejects extra, repeated or
 missing rows even if both bundles have the same omission.
 
 ```bash
-jq '.subsystem_coverage["c++23-dev"].core' seastar-full-verification-report.json
+jq '.subsystem_coverage["c++23-dev"].core' cpp-full-verification-report.json
 ```
 
 Each target appears once in `verdict_counts` and once in `evidence_coverage`.
@@ -1827,7 +1827,7 @@ Use `contracts decisions --profile NAME` in a C++ project with headers
 under `include/`. The probe takes the dialect from `contracts.toml` and
 accepts repeated `--define NAME=VALUE` arguments. Run it in the proof image
 with Clang and both AnTT kernels available. For Seastar, use
-`contracts seastar decisions --profile c++23-dev` for the pinned compiler,
+`contracts cpp decisions --profile c++23-dev` for the pinned compiler,
 kernel identities and build flags.
 
 A two-part field name such as `read.op` selects the common first field

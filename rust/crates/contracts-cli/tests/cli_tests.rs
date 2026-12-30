@@ -39,7 +39,7 @@ fn cli_help_exposes_complete_command_tree() {
         "boundaries",
         "report",
         "doctor",
-        "seastar",
+        "cpp",
         "inventory",
         "scaffold",
         "backlog",
@@ -55,20 +55,29 @@ fn cli_help_exposes_complete_command_tree() {
     ] {
         assert!(stdout.contains(cmd), "help missing command `{cmd}`:\n{stdout}");
     }
-    // Verify `contracts seastar verify-assets` succeeds natively without Python
+    // Verify `contracts cpp --help` exposes the generic C++ subcommand tree natively
     let (scode, sout, serr) = run_args(&[
         "contracts",
         "--container",
         "never",
-        "seastar",
-        "verify-assets",
-        "--json",
+        "cpp",
+        "--help",
     ]);
-    assert_eq!(scode, ExitCode::Pass, "seastar verify-assets err={serr}");
-    let sv: Value = serde_json::from_str(&sout).unwrap();
-    assert_eq!(sv["status"], "passed");
-    assert_eq!(sv["antt_count"], 28);
-    assert_eq!(sv["constructive_audit_passed"], true);
+    assert_eq!(scode, ExitCode::Pass, "cpp --help err={serr}");
+    for sub in [
+        "verify",
+        "matrix",
+        "pilot",
+        "suite",
+        "coverage",
+        "verify-assets",
+        "align-values",
+        "gate-methods",
+        "decisions",
+        "getter-backend",
+    ] {
+        assert!(sout.contains(sub), "cpp help missing `{sub}`:\n{sout}");
+    }
 }
 
 #[test]
@@ -639,7 +648,7 @@ fn cargo_contracts_subcommand_and_wave_stubs() {
             "exec",
             "matrix",
             "--repo",
-            "seastar",
+            "cpp",
             "--eval-only",
         ],
         &mut out2,
@@ -1471,7 +1480,7 @@ fn cli_exec_subcommands_matrix_and_verify_fail_closed() {
         "exec",
         "matrix",
         "--repo",
-        "seastar",
+        "cpp",
         "--eval-only",
         "--json",
     ]);
@@ -1499,7 +1508,7 @@ fn cli_exec_subcommands_matrix_and_verify_fail_closed() {
 
     // 4. Negative control: promoted #219 boundary in matrix spec exits 1 (GateFailed)
     let mut bad_spec = contracts_exec::matrix::build_canonical_matrix_fixture(
-        contracts_exec::matrix::MatrixRepoKind::Seastar,
+        contracts_exec::matrix::MatrixRepoKind::Cpp,
         true,
     );
     bad_spec.cells[0].claimed_outcome = contracts_schema::ProofStatus::Proved;

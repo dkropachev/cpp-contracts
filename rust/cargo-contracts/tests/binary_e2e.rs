@@ -103,7 +103,7 @@ fn cargo_contracts_binary_runs_without_python_on_path() {
             "exec",
             "matrix",
             "--repo",
-            "seastar",
+            "cpp",
             "--eval-only",
         ])
         .output()

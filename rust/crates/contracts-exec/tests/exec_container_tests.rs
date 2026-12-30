@@ -534,7 +534,7 @@ fn container_real_five_stage_matrix_dual_kernel_seastar_and_rust() {
 
     for repo_kind in [
         MatrixRepoKind::Generic,
-        MatrixRepoKind::Seastar,
+        MatrixRepoKind::Cpp,
         MatrixRepoKind::Rust,
     ] {
         let spec = build_canonical_matrix_fixture(repo_kind, true);

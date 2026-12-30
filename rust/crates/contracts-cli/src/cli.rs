@@ -83,8 +83,8 @@ pub enum Commands {
     /// Diagnose contracts.toml, host toolchain versions, and container delegation
     Doctor(DoctorArgs),
 
-    /// Run Seastar C++ pilot, core-suite, coverage, and embedded asset checks.
-    Seastar(contracts_seastar::cli::Args),
+    /// Run generic C++ verification, executable matrix, pilots, core-suite, coverage, and project asset checks.
+    Cpp(contracts_cpp::cli::Args),
 
     /// Extract durable multi-profile C++/Rust function inventory
     Inventory(InventoryArgs),
@@ -816,7 +816,7 @@ pub struct InferSpecsArgs {
 
 #[derive(Debug, Args)]
 pub struct ScorecardArgs {
-    /// Path to verification JSON report (`verify-summary.json`, `seastar-full-verification-report.json`, or `gate.json`)
+    /// Path to verification JSON report (`verify-summary.json`, `cpp-full-verification-report.json`, or `gate.json`)
     #[arg(long)]
     pub verify: PathBuf,
 
@@ -1001,7 +1001,7 @@ pub enum ExecCommand {
         /// Optional path to incremental `ExecutableMatrixSpec` JSON for clean-vs-incremental equivalence
         #[arg(long)]
         incremental_spec: Option<PathBuf>,
-        /// Repository kind (`generic`, `seastar`, or `rust`) when using built-in fixture
+        /// Repository kind (`generic`, `cpp`, or `rust`) when using built-in fixture
         #[arg(long, default_value = "generic")]
         repo: String,
         /// Optional profile filter
