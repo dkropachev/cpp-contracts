@@ -881,8 +881,8 @@ pub enum ExecCommand {
         /// Optional path to incremental `ExecutableMatrixSpec` JSON for clean-vs-incremental equivalence
         #[arg(long)]
         incremental_spec: Option<PathBuf>,
-        /// Repository kind (`generic`, `seastar` or `rust-driver`) when using built-in fixture
-        #[arg(long, default_value = "seastar")]
+        /// Repository kind (`generic`, `seastar`, or `rust`) when using built-in fixture
+        #[arg(long, default_value = "generic")]
         repo: String,
         /// Optional profile filter
         #[arg(long)]
@@ -902,5 +902,41 @@ pub enum ExecCommand {
         /// Explicit path to AnTT standard library root
         #[arg(long)]
         antt_root: Option<PathBuf>,
+    },
+    /// Run generic Rust M2 executable assurance across dev and release (#505 C-4)
+    Rust {
+        /// Cargo manifest path (`Cargo.toml`)
+        #[arg(long)]
+        manifest_path: PathBuf,
+        /// Cargo package name to inspect
+        #[arg(long)]
+        package: String,
+        /// Comma-separated profiles to run (default: `rust-dev,rust-release`)
+        #[arg(long, value_delimiter = ',', default_values_t = vec!["rust-dev".to_string(), "rust-release".to_string()])]
+        profiles: Vec<String>,
+        /// Optional comma-separated Cargo features
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// Disable default Cargo features
+        #[arg(long)]
+        no_default_features: bool,
+        /// Explicit path to pinned `cpp-contracts-rustc-driver` binary
+        #[arg(long)]
+        driver_bin: Option<PathBuf>,
+        /// Skip dual-kernel AnTT certificate replay (inspect LLVM IR, ELF64, x86-64, and `#341` accounting only)
+        #[arg(long)]
+        eval_only: bool,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
     },
 }

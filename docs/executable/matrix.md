@@ -5,7 +5,7 @@ with `schema_version` set to `2`, `scope` set to `preservation` and
 `repo_kind` set to `generic` for any project supplying the five x86-64
 stages. Declare the exact roots and profiles. Give each cell a distinct
 identity and supply a separate incremental run. The CLI's built-in
-`--repo generic`, `seastar` and `rust-driver` examples are synthetic controls.
+`--repo generic`, `seastar` and `rust` examples are synthetic controls.
 
 The evaluator checks the supplied evidence records. It cannot establish
 the truth of a producer's receipt flags on its own. Replay the underlying
@@ -73,7 +73,7 @@ symbol and relocation counts, boundary assumptions and exclusions.
   Linux kernel `io_uring`/syscall boundaries remain explicitly cataloged per cell
   and at the matrix level.
 
-### Rust Driver (`repo_kind="rust-driver"`)
+### Rust (`repo_kind="rust"`)
 
 - **Build profiles:** `dev` and `release` (reusing `contracts-frontend-rust` profile definitions).
 - **TLS providers:** `openssl-010` (`openssl-sys-0.9`) and `rustls-023` (`rustls-0.23`).
@@ -167,6 +167,6 @@ container image `7702c5d1fda9` (`--network none --userns=keep-id`) through:
 
 ```bash
 contracts exec matrix --repo seastar --json
-contracts exec matrix --repo rust-driver --json
+contracts exec matrix --repo rust --json
 cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```

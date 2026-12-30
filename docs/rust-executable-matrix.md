@@ -1,7 +1,7 @@
 # Checking a public Rust entry in a loaded program
 
 The executable matrix (`contracts-exec`, invoked via
-`contracts exec matrix --repo rust-driver`)
+`contracts exec matrix --repo rust`)
 uses the same raw stable requests as [the coverage build](rust-coverage.md).
 Keep the default switch, requested flags, Cargo unit graph and actual compiler
 configuration for every dev and release build. Only a fresh linked capture
