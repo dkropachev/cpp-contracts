@@ -18,7 +18,7 @@ use contracts_schema::{
     strict_contained_path, validate_run_seal_with_bytes, AnnotationStatus, ProgressRecord,
     ProofStatus,
 };
-use contracts_sidecar::trace_transitive_includes_many;
+use contracts_sidecar::trace_transitive_includes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1358,11 +1358,7 @@ pub fn replay_bundle_with_manifest(
             )));
         }
 
-        let mut bundled_sources = Vec::new();
         for (relpath, rec) in &manifest.files {
-            if rec.role == BundledFileRole::Source {
-                bundled_sources.push(relpath.clone());
-            }
             if matches!(
                 rec.role,
                 BundledFileRole::RunArtifact | BundledFileRole::InlineSpec
@@ -1404,10 +1400,13 @@ pub fn replay_bundle_with_manifest(
             verified_files_set.insert(relpath.clone());
         }
 
-        // Every source uses the same search path and pin set. Check the union,
-        // including source files reached as headers from other roots.
-        let verify_headers = |roots: &[String]| -> Result<(), IncrementalError> {
-            let live = trace_transitive_includes_many(source_root, roots, &opts.include_dirs)?;
+        // Check each source independently. A shared header can change between
+        // traversals, and every newly observed digest must match its pin.
+        for (src_rel, source) in &manifest.files {
+            if source.role != BundledFileRole::Source {
+                continue;
+            }
+            let live = trace_transitive_includes(source_root, src_rel, &opts.include_dirs)?;
             for hdr in live.headers {
                 let pin = manifest.files.get(&hdr.relpath).filter(|rec| {
                     matches!(
@@ -1416,12 +1415,8 @@ pub fn replay_bundle_with_manifest(
                     )
                 });
                 let Some(pin) = pin else {
-                    let context = match roots {
-                        [src] => format!("live source `{src}`"),
-                        _ => format!("live bundle `{}`", manifest_path.display()),
-                    };
                     return Err(IncrementalError::Integrity(format!(
-                        "unpinned transitive header `{}` discovered in {context}",
+                        "unpinned transitive header `{}` discovered in live source `{src_rel}`",
                         hdr.relpath
                     )));
                 };
@@ -1431,19 +1426,6 @@ pub fn replay_bundle_with_manifest(
                         hdr.relpath, pin.sha256, hdr.sha256
                     )));
                 }
-            }
-            Ok(())
-        };
-        if !bundled_sources.is_empty() {
-            if let Err(error) = verify_headers(&bundled_sources) {
-                // On failure recover the original first per-source diagnostic.
-                // Never let a change between traces convert failure to success.
-                if bundled_sources.len() > 1 {
-                    for src in &bundled_sources {
-                        verify_headers(std::slice::from_ref(src))?;
-                    }
-                }
-                return Err(error);
             }
         }
         verified_against_source = true;
