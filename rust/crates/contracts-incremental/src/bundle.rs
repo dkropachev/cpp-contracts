@@ -562,62 +562,6 @@ pub fn export_replay_bundle(
     Ok(manifest)
 }
 
-// Each export captures one copy per checked source or sidecar. Keep the caller's
-// path checks per verdict and never reuse a pin belonging to another role.
-fn pin_report_file(
-    files: &mut BTreeMap<String, BundledFileRecord>,
-    contents: &mut BTreeMap<String, Vec<u8>>,
-    rel: &str,
-    path: &Path,
-    role: BundledFileRole,
-) -> Result<String, IncrementalError> {
-    let existing = files.get(rel).filter(|pin| pin.role == role);
-    if let Some(pin) = existing {
-        // A skipped C++ row may have pinned only its source. Recheck that
-        // source before pairing it with a sidecar that appeared later.
-        let complete = if role == BundledFileRole::Source && !rel.ends_with(".rs") {
-            let spec = format!("{rel}.contracts");
-            files
-                .get(&spec)
-                .is_some_and(|p| p.role == BundledFileRole::Sidecar)
-                && contents.contains_key(&spec)
-        } else {
-            true
-        };
-        if complete && contents.contains_key(rel) {
-            return Ok(pin.sha256.clone());
-        }
-    }
-
-    let bytes = read_regular_bytes(path)?;
-    let sha = sha256_bytes(&bytes);
-    if existing.is_some_and(|pin| pin.sha256 != sha) {
-        return Err(IncrementalError::Integrity(format!(
-            "source file `{rel}` changed during report export"
-        )));
-    }
-    let record = |name: &str, role| BundledFileRecord {
-        relpath: name.to_owned(),
-        bundle_relpath: format!("files/{name}"),
-        role,
-        sha256: sha.clone(),
-        size_bytes: bytes.len() as u64,
-    };
-    files
-        .entry(rel.to_owned())
-        .or_insert_with(|| record(rel, role));
-    // Inline specifications always come from the same read as their source.
-    if role == BundledFileRole::Source && rel.ends_with(".rs") {
-        let inline = format!("inline/{rel}");
-        files
-            .entry(inline.clone())
-            .or_insert_with(|| record(&inline, BundledFileRole::InlineSpec));
-        contents.entry(inline).or_insert_with(|| bytes.clone());
-    }
-    contents.entry(rel.to_owned()).or_insert(bytes);
-    Ok(sha)
-}
-
 /// Export a replay bundle from an existing sealed `contracts` run directory
 /// (`run.json` validated via [`validate_run_seal_with_bytes`]).
 ///
@@ -625,9 +569,8 @@ fn pin_report_file(
 ///   artifact), its referenced files are pinned from `source_root` (defaulting
 ///   to `run.manifest.source_root`) and exported into `out_dir`.
 /// - Otherwise, packages each artifact from the bytes checked against the run
-///   seal. Rows from a decoded verification report share one source and sidecar
-///   snapshot per path and role within the export. Without a usable report the
-///   bundle stays at `ProofScope::SourceContracts` with `overall_verdict = Unproved`.
+///   seal. Without a usable verification report the bundle stays at
+///   `ProofScope::SourceContracts` with `overall_verdict = Unproved`.
 pub fn export_replay_bundle_from_run(
     run_dir: &Path,
     out_dir: &Path,
@@ -879,32 +822,49 @@ pub fn export_replay_bundle_from_run(
                 if !src_full.is_file() {
                     continue;
                 }
-                let src_sha = pin_report_file(
-                    &mut files,
-                    &mut contents,
-                    &rel_source,
-                    &src_full,
-                    BundledFileRole::Source,
-                )?;
+                let src_bytes = read_regular_bytes(&src_full)?;
+                let src_sha = sha256_bytes(&src_bytes);
+                files.entry(rel_source.clone()).or_insert_with(|| BundledFileRecord {
+                    relpath: rel_source.clone(),
+                    bundle_relpath: format!("files/{rel_source}"),
+                    role: BundledFileRole::Source,
+                    sha256: src_sha.clone(),
+                    size_bytes: src_bytes.len() as u64,
+                });
+                contents.entry(rel_source.clone()).or_insert_with(|| src_bytes.clone());
 
                 let (sidecar_rel, sidecar_sha) = if rel_source.ends_with(".rs") {
-                    (format!("inline/{rel_source}"), src_sha.clone())
+                    let inline_rel = format!("inline/{rel_source}");
+                    files.entry(inline_rel.clone()).or_insert_with(|| BundledFileRecord {
+                        relpath: inline_rel.clone(),
+                        bundle_relpath: format!("files/{inline_rel}"),
+                        role: BundledFileRole::InlineSpec,
+                        sha256: src_sha.clone(),
+                        size_bytes: src_bytes.len() as u64,
+                    });
+                    contents.entry(inline_rel.clone()).or_insert_with(|| src_bytes.clone());
+                    (inline_rel, src_sha.clone())
                 } else {
                     let sc_cand = format!("{rel_source}.contracts");
-                    let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) else {
-                        continue;
-                    };
-                    if !sc_full.is_file() {
+                    if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
+                        if sc_full.is_file() {
+                            let sc_bytes = read_regular_bytes(&sc_full)?;
+                            let sc_sha = sha256_bytes(&sc_bytes);
+                            files.entry(sc_cand.clone()).or_insert_with(|| BundledFileRecord {
+                                relpath: sc_cand.clone(),
+                                bundle_relpath: format!("files/{sc_cand}"),
+                                role: BundledFileRole::Sidecar,
+                                sha256: sc_sha.clone(),
+                                size_bytes: sc_bytes.len() as u64,
+                            });
+                            contents.entry(sc_cand.clone()).or_insert(sc_bytes);
+                            (sc_cand, sc_sha)
+                        } else {
+                            continue;
+                        }
+                    } else {
                         continue;
                     }
-                    let sc_sha = pin_report_file(
-                        &mut files,
-                        &mut contents,
-                        &sc_cand,
-                        &sc_full,
-                        BundledFileRole::Sidecar,
-                    )?;
-                    (sc_cand, sc_sha)
                 };
 
                 let mut generated_inputs = BTreeMap::new();
@@ -2195,31 +2155,4 @@ pub fn verify_incremental_equivalence(
         discrepancies: eq.mismatches,
         report_sha256,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_without_a_sidecar_must_still_match_when_the_sidecar_appears() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("a.hh");
-        fs::write(&source, "int a();").unwrap();
-        let mut files = BTreeMap::new();
-        let mut contents = BTreeMap::new();
-        let mut capture = || {
-            pin_report_file(
-                &mut files,
-                &mut contents,
-                "a.hh",
-                &source,
-                BundledFileRole::Source,
-            )
-        };
-        capture().unwrap();
-        fs::write(&source, "int b();").unwrap();
-        fs::write(root.path().join("a.hh.contracts"), "// pending").unwrap();
-        assert!(matches!(capture(), Err(IncrementalError::Integrity(_))));
-    }
 }

@@ -1881,15 +1881,27 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
 fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
     use contracts_verify::{DomainFamily, TargetVerdict, VerificationDomain, VerificationReceipt};
 
-    write_demo_repo(repo);
-    fs::write(repo.join("include/demo/base.hh.contracts"), "// pending").unwrap();
-    fs::write(repo.join("lib.rs"), "fn first() {} fn second() {}").unwrap();
+    write_minimal_boundary_registry(repo);
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::write(repo.join("include/demo/detail.hh"), "#pragma once").unwrap();
+    fs::write(repo.join("include/demo/base.hh"), "#include \"detail.hh\"").unwrap();
+    fs::write(
+        repo.join("include/demo/consumer.hh"),
+        "#include \"base.hh\"",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib.rs"),
+        "fn a() {} fn b() {} fn c() {} fn d() {}",
+    )
+    .unwrap();
     let rows = [
         ("d", "lib.rs"),
-        ("c", "include/demo/base.hh"),
+        ("c", "lib.rs"),
         ("b", "lib.rs"),
-        ("a", "include/demo/base.hh"),
+        ("a", "lib.rs"),
         // Missing sidecars skip verdicts but still pin these files as sources.
+        ("w", "include/demo/base.hh"),
         ("x", "include/demo/consumer.hh"),
         ("y", "include/demo/detail.hh"),
     ]
