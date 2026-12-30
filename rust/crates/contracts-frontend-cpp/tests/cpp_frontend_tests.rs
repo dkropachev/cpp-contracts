@@ -421,10 +421,48 @@ fn durable_multiprofile_disjoint_229_and_sealed_annotation_session_tamper_reject
     fs::write(&backlog_path, "{}\n").unwrap();
     assert!(validate_session_receipt(&session_dir, Some(root)).is_err());
 
-    // Negative B: tampering with a durable chunk causes verify_integrity to fail closed!
-    let chunk_rel = &reopened.manifest().profiles[0].tu_chunks[0].rel_path;
-    fs::write(durable_dir.join(chunk_rel), b"corrupted-gzip-bytes").unwrap();
-    assert!(reopened.verify_integrity().is_err());
+    // Bootstrap must reject a corrupt archive or chunk before writing an active receipt.
+    let rejected = root.join("build/rejected");
+    let manifest = reopened.manifest();
+    let second = &manifest.profiles[1];
+    for rel in [
+        &manifest.merged_variants_rel_path,
+        &second.functions_rel_path,
+        &second.records_rel_path,
+        &second.tu_chunks[0].rel_path,
+    ] {
+        let path = durable_dir.join(rel);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, b"corrupted-gzip-bytes").unwrap();
+        assert!(reopened.verify_integrity().is_err());
+        assert!(AnnotationSession::bootstrap(&durable_dir, &rejected, root, &[]).is_err());
+        assert!(!rejected.join(SESSION_RECEIPT_FILENAME).exists());
+        fs::write(path, original).unwrap();
+    }
+
+    let assert_rejected = |mut payload: serde_json::Value| {
+        // The seal payload includes null toolchain metadata even when omitted on disk.
+        payload.as_object_mut().unwrap().remove("manifest_sha256");
+        payload["toolchain"] = json!(manifest.toolchain);
+        payload["manifest_sha256"] = json!(canonical_json_sha256(&payload).unwrap());
+        fs::write(
+            durable_dir.join(contracts_frontend_cpp::DURABLE_MANIFEST_FILENAME),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        CombinedDurableInventory::open(&durable_dir).unwrap();
+        assert!(AnnotationSession::bootstrap(&durable_dir, &rejected, root, &[]).is_err());
+        assert!(!rejected.join(SESSION_RECEIPT_FILENAME).exists());
+    };
+
+    let mut wrong_digest = json!(manifest);
+    wrong_digest["profiles"][1]["tu_chunks"][0]["uncompressed_sha256"] = json!(sha256_bytes(b""));
+    assert_rejected(wrong_digest);
+
+    // A valid seal alone cannot guarantee that a profile lookup visits each chunk.
+    let mut duplicate = json!(manifest);
+    duplicate["profiles"][1]["id"] = json!(manifest.profiles[0].id);
+    assert_rejected(duplicate);
 
     // Negative C: bootstrap rejects inventory with unobserved_source_files > 0 or unexamined profiles!
     let mut p_unobs = p_debug.clone();
