@@ -1,10 +1,11 @@
-//! Clean `clap::Args` subcommand tree (`contracts cpp {verify, matrix, pilot, suite, coverage, verify-assets, align-values, gate-methods, decisions, getter-backend}`)
+//! Clean `clap::Args` subcommand tree (`contracts cpp {verify, verify-binary, matrix, pilot, suite, coverage, verify-assets, align-values, gate-methods, decisions, getter-backend}`)
 //! mounted in `contracts-cli`.
 
 use clap::Subcommand;
 use contracts_antt::{AnTTRunner, AnTTToolchain};
+use contracts_exec::linked::{verify_linked_binary_deployment, BinaryDeploymentVerifyOptions};
 use contracts_exec::pilot::PilotEvidenceReceipt;
-use contracts_schema::{read_regular_to_string, to_pretty_canonical_json_string};
+use contracts_schema::{atomic_write_json, read_regular_to_string, to_pretty_canonical_json_string};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -86,6 +87,9 @@ pub enum Command {
 
     /// Run complete multi-profile C++ source verification, incremental replay equivalence (#186), and coverage gate (#189).
     Verify(VerifyArgs),
+
+    /// Verify a linked ELF64 executable against a deployment manifest, pinned `.so` digests, WS-2 kernel receipt, and `uninstantiated-template-unit == 0` (#599).
+    VerifyBinary(VerifyBinaryArgs),
 
     /// Run configured C++ pilot matrix builds and report missing preservation proofs (#210).
     Matrix(MatrixArgs),
@@ -206,6 +210,28 @@ pub struct VerifyArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct VerifyBinaryArgs {
+    /// Path to the linked ELF64 executable (`ET_EXEC` or `ET_DYN` PIE).
+    #[arg(long)]
+    pub binary: PathBuf,
+    /// Path to the strict `deployment-manifest.toml` pinning target arch, compiler, flags, platform/AMI, and `.so`/`.a` digests.
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// Optional path to `scoped-evidence.json` or M2 target-binding JSON to enforce `uninstantiated-template-unit == 0`.
+    #[arg(long)]
+    pub scoped_evidence: Option<PathBuf>,
+    /// Optional path to a WS-2 `KernelConformanceReceipt` JSON file.
+    #[arg(long)]
+    pub kernel_receipt: Option<PathBuf>,
+    /// Optional destination path to write the sealed `BinaryDeploymentCertificate` JSON.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    /// Emit canonical JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct MatrixArgs {
     /// Output directory for all pilot workspaces/receipts and the sealed matrix report.
     #[arg(long)]
@@ -316,8 +342,89 @@ pub fn execute(repo_root: &Path, args: &Args, out: &mut impl Write) -> Result<bo
         Command::Coverage(cargs) => run_coverage(repo_root, cargs, out),
         Command::Pilot(pargs) => run_pilot(repo_root, pargs, out),
         Command::Verify(vargs) => run_full_verify(repo_root, vargs, out),
+        Command::VerifyBinary(bargs) => run_verify_binary(repo_root, bargs, out),
         Command::Matrix(margs) => run_matrix(repo_root, margs, out),
     }
+}
+
+fn resolve_input_path(repo_root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        path.to_path_buf()
+    } else {
+        let joined = repo_root.join(path);
+        if joined.exists() {
+            joined
+        } else {
+            path.to_path_buf()
+        }
+    }
+}
+
+fn run_verify_binary(
+    repo_root: &Path,
+    args: &VerifyBinaryArgs,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let opts = BinaryDeploymentVerifyOptions {
+        binary_path: resolve_input_path(repo_root, &args.binary),
+        manifest_path: resolve_input_path(repo_root, &args.manifest),
+        scoped_evidence_path: args
+            .scoped_evidence
+            .as_deref()
+            .map(|p| resolve_input_path(repo_root, p)),
+        kernel_receipt_path: args
+            .kernel_receipt
+            .as_deref()
+            .map(|p| resolve_input_path(repo_root, p)),
+    };
+
+    let cert = verify_linked_binary_deployment(&opts).map_err(|e| e.to_string())?;
+    if let Some(ref dest) = args.output {
+        atomic_write_json(dest, &cert).map_err(|e| {
+            format!(
+                "failed to write BinaryDeploymentCertificate to `{}`: {e}",
+                dest.display()
+            )
+        })?;
+    }
+
+    if args.json {
+        let rendered = to_pretty_canonical_json_string(&cert).map_err(|e| e.to_string())?;
+        writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            out,
+            "contracts cpp verify-binary: {} (arch={}, profile={}, can_link={}, dt_needed={}, linked_targets={}, direct_elf={}, inlined_dwarf={}, uninstantiated_template_unit={}, unconditional_proved={}, violations={}, fingerprint={})",
+            if cert.passed { "PASSED" } else { "FAILED" },
+            cert.target_arch,
+            cert.build_profile,
+            cert.can_link_passed,
+            cert.binary.dt_needed.len(),
+            cert.linked_target_count,
+            cert.direct_elf_symbol_count,
+            cert.inlined_dwarf_subprogram_count,
+            cert.uninstantiated_template_unit_count,
+            cert.unconditional_proved,
+            cert.violations.len(),
+            &cert.certificate_fingerprint[..16]
+        )
+        .map_err(|e| e.to_string())?;
+        for v in &cert.violations {
+            writeln!(
+                out,
+                "  - [{}] {}{}",
+                v.code,
+                v.target
+                    .as_deref()
+                    .map(|t| format!("target={t}: "))
+                    .unwrap_or_default(),
+                v.message
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(cert.passed)
 }
 
 fn run_full_verify(

@@ -5,6 +5,7 @@
 //! registries to reject weakening/hollowing regressions.
 
 pub mod audit;
+pub mod deployment;
 pub mod diff;
 pub mod error;
 pub mod kernel_abi;
