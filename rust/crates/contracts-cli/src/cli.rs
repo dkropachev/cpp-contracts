@@ -1051,7 +1051,7 @@ pub enum ExecCommand {
         #[arg(long)]
         antt_root: Option<PathBuf>,
     },
-    /// Concurrency TSO memory-ordering, coroutine/RAII drop, HALO escape, and ConcurrencyLowering.antt replay (#205)
+    /// Concurrency TSO memory-ordering, coroutine/RAII drop, HALO escape, and ConcurrencyLowering.antt replay (#205, #598)
     Conc {
         /// Optional named pilot from contracts.toml
         #[arg(long)]
@@ -1059,9 +1059,21 @@ pub enum ExecCommand {
         /// Target language (`cpp` or `rust`)
         #[arg(long, value_enum, default_value_t = InitLang::Cpp)]
         lang: InitLang,
-        /// Build profile (`dev`, `release`)
+        /// Build profile (`dev`, `release`, `o3`)
         #[arg(long, default_value = "release")]
         profile: String,
+        /// Optional C++20/23 source file for real Clang pre-split vs. post-split `-O2/-O3` coroutine lowering + HALO + ELF64 validation (#598)
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Optional coroutine function name filter when using `--source` (defaults to all coroutines in the source file)
+        #[arg(long)]
+        function: Option<String>,
+        /// Additional `-I` include directories for `--source` compilation (repeatable)
+        #[arg(long = "include-dir")]
+        include_dirs: Vec<PathBuf>,
+        /// Additional compiler flags for `--source` compilation (repeatable, e.g. `--flag=-fno-exceptions`)
+        #[arg(long = "flag")]
+        extra_flags: Vec<String>,
         /// Emit canonical JSON output
         #[arg(long)]
         json: bool,

@@ -24,6 +24,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 
+use crate::coro_lowering::{
+    audit_optimized_x86_64_function, has_lowered_coroutine_symbols,
+    validate_coroutine_lowering_from_ir_and_elf, CoroLoweringPreservationWitness,
+    OptimizedElfAbiAudit,
+};
 use crate::error::ExecError;
 use crate::llvm_ir::extract::{compiler_command, CompilerIdentity};
 use crate::target_x86_64::asm_abi::{detect_verified_asm_witness, AsmPreservationWitness};
@@ -109,6 +114,10 @@ pub struct SymbolM2Evidence {
     pub dwarf_line: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asm_witness: Option<AsmPreservationWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimized_abi_audit: Option<OptimizedElfAbiAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coro_witness: Option<CoroLoweringPreservationWitness>,
 }
 
 /// Resolved per-target binding against a `CompiledTuArtifacts`.
@@ -122,6 +131,8 @@ pub struct ResolvedSymbolBinding {
     pub elf_symbol_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asm_witness: Option<AsmPreservationWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coro_witness: Option<CoroLoweringPreservationWitness>,
 }
 
 /// Parsed structural + DWARF metadata directly from Clang-emitted LLVM IR `.ll` text.
@@ -161,6 +172,9 @@ pub struct CompiledTuArtifacts {
     /// Per-symbol ELF64 `.text` byte-slice hashes and x86-64 decode / relocation audits.
     #[serde(default)]
     pub symbol_evidence: BTreeMap<String, SymbolM2Evidence>,
+    /// Verified coroutine lowering (`coro-split` / HALO) witnesses keyed by coroutine ramp symbol.
+    #[serde(default)]
+    pub coro_witnesses: BTreeMap<String, CoroLoweringPreservationWitness>,
 }
 
 /// Compact digest-backed summary of `CompiledTuArtifacts` suitable for sealing
@@ -182,6 +196,10 @@ pub struct CompiledTuSummary {
     pub dwarf_subprograms_count: usize,
     pub dwarf_location_symbols_sha256: String,
     pub symbol_evidence_sha256: String,
+    #[serde(default)]
+    pub coro_witness_count: usize,
+    #[serde(default)]
+    pub coro_witnesses_sha256: String,
 }
 
 impl CompiledTuArtifacts {
@@ -193,6 +211,8 @@ impl CompiledTuArtifacts {
             canonical_json_sha256(&self.dwarf_location_symbols)
                 .map_err(|e| ExecError::Extraction(e.to_string()))?;
         let symbol_evidence_sha256 = canonical_json_sha256(&self.symbol_evidence)
+            .map_err(|e| ExecError::Extraction(e.to_string()))?;
+        let coro_witnesses_sha256 = canonical_json_sha256(&self.coro_witnesses)
             .map_err(|e| ExecError::Extraction(e.to_string()))?;
         Ok(CompiledTuSummary {
             unit_name: self.unit_name.clone(),
@@ -208,6 +228,8 @@ impl CompiledTuArtifacts {
             dwarf_subprograms_count: self.dwarf_subprograms.len(),
             dwarf_location_symbols_sha256,
             symbol_evidence_sha256,
+            coro_witness_count: self.coro_witnesses.len(),
+            coro_witnesses_sha256,
         })
     }
 }
@@ -573,19 +595,30 @@ pub fn inspect_elf_object_symbols(
             }
         }
 
-        let (x86_64_decode_ok, instruction_count, required_features, decode_note) =
+        let (x86_64_decode_ok, instruction_count, required_features, decode_note, optimized_abi_audit) =
             match decode_x86_64_function(
                 &fn_sym.raw_bytes,
                 &fn_sym.relocations,
                 &declared_features,
                 true,
             ) {
-                Ok(decoded) => (
-                    true,
-                    Some(decoded.instructions.len()),
-                    decoded.required_features,
-                    None,
-                ),
+                Ok(decoded) => {
+                    let same_section_funcs: BTreeMap<usize, String> = elf
+                        .functions
+                        .values()
+                        .filter(|f| f.section_index == fn_sym.section_index)
+                        .map(|f| (f.offset_in_section, f.name.clone()))
+                        .collect();
+                    let abi_audit =
+                        audit_optimized_x86_64_function(&decoded, fn_sym, &same_section_funcs);
+                    (
+                        true,
+                        Some(decoded.instructions.len()),
+                        decoded.required_features,
+                        None,
+                        Some(abi_audit),
+                    )
+                }
                 Err(ExecError::Decode {
                     offset,
                     message,
@@ -609,6 +642,7 @@ pub fn inspect_elf_object_symbols(
                         None,
                         feats,
                         Some(format!("offset 0x{offset:x}: {message}")),
+                        None,
                     )
                 }
                 Err(other) => return Err(other),
@@ -647,6 +681,8 @@ pub fn inspect_elf_object_symbols(
                 dwarf_source_file,
                 dwarf_line,
                 asm_witness,
+                optimized_abi_audit,
+                coro_witness: None,
             },
         );
     }
@@ -722,6 +758,7 @@ impl CompiledTuArtifacts {
                 elf_symbol_name: None,
                 elf_symbol_sha256: None,
                 asm_witness: None,
+                coro_witness: None,
             };
         }
 
@@ -757,14 +794,31 @@ impl CompiledTuArtifacts {
                 elf_symbol_name: Some(ev.elf_symbol_name.clone()),
                 elf_symbol_sha256: Some(ev.symbol_text_sha256.clone()),
                 asm_witness: ev.asm_witness.clone(),
+                coro_witness: ev
+                    .coro_witness
+                    .clone()
+                    .or_else(|| self.coro_witnesses.get(&ev.elf_symbol_name).cloned()),
             };
         }
+
+        // Check if an inlined/HALO-elided coroutine subprogram still carries a verified witness
+        let inlined_coro_witness = matched_subprograms.iter().find_map(|sp| {
+            [
+                sp.defined_ir_symbol.as_deref(),
+                sp.linkage_name.as_deref(),
+                (!sp.name.is_empty()).then_some(sp.name.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|sym| self.coro_witnesses.get(sym).cloned())
+        });
 
         ResolvedSymbolBinding {
             kind: SymbolBindingKind::InlinedDwarfSubprogram,
             elf_symbol_name: None,
             elf_symbol_sha256: None,
             asm_witness: None,
+            coro_witness: inlined_coro_witness,
         }
     }
 }
@@ -864,8 +918,65 @@ pub fn compile_and_inspect_tu_with_bytes(
         }
     }
 
-    let (elf_symbol_count, elf_text_bytes, symbol_evidence) =
+    let (elf_symbol_count, elf_text_bytes, mut symbol_evidence) =
         inspect_elf_object_symbols(&obj_bytes, unit_name, &dwarf_by_symbol)?;
+
+    // Stage 3 (#598): When lowered coroutine `.resume`/`.destroy`/`.cleanup` symbols are present
+    // in this compiled TU, emit pre-`coro-split` IR (`-O0 -Xclang -disable-llvm-passes`) and
+    // run full coroutine lowering + HALO + ELF64 validation to attach `CoroLoweringPreservationWitness`.
+    let mut coro_witnesses: BTreeMap<String, CoroLoweringPreservationWitness> = BTreeMap::new();
+    if has_lowered_coroutine_symbols(symbol_evidence.keys().map(String::as_str)) {
+        let pre_ll_path = tmp.path().join("m2_unit_pre_coro.ll");
+        let pre_flags: Vec<&str> = filtered_flags
+            .iter()
+            .copied()
+            .filter(|f| !matches!(*f, "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz"))
+            .collect();
+        let opt_label = filtered_flags
+            .iter()
+            .copied()
+            .find(|f| matches!(*f, "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz"))
+            .unwrap_or("-O2");
+        let mut pre_cmd = compiler_command(compiler);
+        pre_cmd.args(&pre_flags);
+        for inc in include_dirs {
+            pre_cmd.arg("-I").arg(inc);
+        }
+        pre_cmd
+            .args(["-O0", "-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", "-o"])
+            .arg(&pre_ll_path)
+            .arg(&src_path);
+        if let Ok(pre_out) = pre_cmd.output() {
+            if pre_out.status.success() {
+                if let (Ok(pre_ir_text), Ok(post_ir_text)) = (
+                    std::fs::read_to_string(&pre_ll_path),
+                    std::fs::read_to_string(&ll_path),
+                ) {
+                    if let Ok(witnesses) = validate_coroutine_lowering_from_ir_and_elf(
+                        &pre_ir_text,
+                        &post_ir_text,
+                        &obj_bytes,
+                        None,
+                        opt_label,
+                    ) {
+                        for w in witnesses {
+                            if let Some(ev) = symbol_evidence.get_mut(&w.coro_name) {
+                                ev.coro_witness = Some(w.clone());
+                            }
+                            for bound_sym in w.elf_bindings.keys() {
+                                if let Some(ev) = symbol_evidence.get_mut(bound_sym) {
+                                    if ev.coro_witness.is_none() {
+                                        ev.coro_witness = Some(w.clone());
+                                    }
+                                }
+                            }
+                            coro_witnesses.insert(w.coro_name.clone(), w);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let dwarf_location_symbols: BTreeMap<String, Vec<String>> = parsed_ir
         .location_symbols
@@ -887,6 +998,7 @@ pub fn compile_and_inspect_tu_with_bytes(
         dwarf_location_symbols,
         dwarf_subprograms: parsed_ir.subprograms,
         symbol_evidence,
+        coro_witnesses,
     };
 
     Ok((artifacts, obj_bytes))
@@ -928,6 +1040,8 @@ pub struct CppM2PreservationObligation {
     pub elf_symbol_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asm_witness: Option<AsmPreservationWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coro_witness: Option<CoroLoweringPreservationWitness>,
     pub tracked_raii_slots: usize,
     pub has_coroutine: bool,
     pub matched_boundaries: BTreeSet<String>,
@@ -948,6 +1062,18 @@ pub fn asm_discharged_by_witness(
             && w.red_zone_preserved
             && w.no_unintended_control_flow_escape
     })
+}
+
+/// Determines whether a coroutine lowering obligation (`has_coroutine`) is discharged by
+/// an ELF-verified `CoroLoweringPreservationWitness` (#598).
+pub fn coro_discharged_by_witness(
+    has_coroutine: bool,
+    witness: Option<&CoroLoweringPreservationWitness>,
+) -> bool {
+    if !has_coroutine {
+        return true;
+    }
+    witness.is_some_and(CoroLoweringPreservationWitness::is_fully_verified)
 }
 
 /// Emit one constructive `Preservation.antt::refines` theorem for `obligation`
@@ -1144,6 +1270,7 @@ extern \"C\" int add_one(int x) noexcept { return x + 1; }\n";
             elf_symbol_name: add_bind.elf_symbol_name,
             elf_symbol_sha256: add_bind.elf_symbol_sha256,
             asm_witness: add_bind.asm_witness,
+            coro_witness: add_bind.coro_witness,
             tracked_raii_slots: 2,
             has_coroutine: false,
             matched_boundaries: BTreeSet::new(),
