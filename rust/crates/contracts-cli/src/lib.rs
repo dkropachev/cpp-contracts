@@ -17,6 +17,7 @@ pub mod inventory_cmd;
 pub mod mutate_cmd;
 mod protocol_cmd;
 pub mod report_cmd;
+pub mod scorecard_cmd;
 pub mod sidecar_cmd;
 pub mod verify_cmd;
 
@@ -177,6 +178,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
         Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
+        Commands::Scorecard(args) => scorecard_cmd::run(cli, args, out, err),
 
         // Wave 6 live native Rust M2 executable assurance engine (#297)
         Commands::Exec(args) => exec_cmd::run(cli, args, out, err),

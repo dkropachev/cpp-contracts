@@ -233,6 +233,182 @@ impl TargetBlock {
     pub fn models(&self) -> Vec<&ContractClause> {
         self.clauses_of(ClauseKind::Model).collect()
     }
+
+    /// Classify the L2 specification richness of this target block (anti-vanity metric).
+    pub fn spec_richness(&self) -> TargetSpecRichness {
+        if self.status != AnnotationStatus::Ready {
+            return TargetSpecRichness::Pending;
+        }
+        if !self.models().is_empty() {
+            return TargetSpecRichness::ConcreteFunctional;
+        }
+        let antt_names: std::collections::BTreeSet<&str> =
+            self.antt_decls.iter().map(|d| d.name.as_str()).collect();
+        let functional: Vec<&ContractClause> = self
+            .clauses
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    ClauseKind::Requires
+                        | ClauseKind::Ensures
+                        | ClauseKind::Invariant
+                        | ClauseKind::LoopInvariant
+                )
+            })
+            .collect();
+        if functional.is_empty() {
+            return if antt_names.is_empty() {
+                TargetSpecRichness::ThrowsOrDeclOnly
+            } else {
+                TargetSpecRichness::OpaquePlaceholder
+            };
+        }
+        let has_concrete = functional
+            .iter()
+            .any(|c| clause_is_concrete_functional(&c.text, &antt_names));
+        if has_concrete {
+            TargetSpecRichness::ConcreteFunctional
+        } else if !antt_names.is_empty() {
+            TargetSpecRichness::OpaquePlaceholder
+        } else {
+            TargetSpecRichness::ThrowsOrDeclOnly
+        }
+    }
+}
+
+/// L2 specification richness classification for a sidecar target block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetSpecRichness {
+    /// Has at least one concrete functional clause (`model`, or `requires`/`ensures`/`invariant`
+    /// expressing a real equation/inequality/state relation beyond opaque `@antt` calls).
+    ConcreteFunctional,
+    /// Relies solely on opaque `//@ antt` predicate placeholders without concrete functional equations.
+    OpaquePlaceholder,
+    /// Carries only exception/modifies/declaration metadata (or trivial `true`/`false` clauses).
+    ThrowsOrDeclOnly,
+    /// Target is still `pending` annotation.
+    Pending,
+}
+
+/// Aggregated L2 specification richness counts across parsed sidecar files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecRichnessSummary {
+    pub total_targets: usize,
+    pub concrete_functional: usize,
+    pub opaque_placeholder: usize,
+    pub throws_or_decl_only: usize,
+    pub pending: usize,
+}
+
+impl SpecRichnessSummary {
+    pub fn concrete_ratio(&self) -> f64 {
+        if self.total_targets == 0 {
+            0.0
+        } else {
+            self.concrete_functional as f64 / self.total_targets as f64
+        }
+    }
+}
+
+/// Aggregate L2 specification richness across all parsed sidecar files.
+pub fn summarize_spec_richness(sidecars: &[SidecarFile]) -> SpecRichnessSummary {
+    let mut out = SpecRichnessSummary::default();
+    for sc in sidecars {
+        for target in &sc.target_blocks {
+            out.total_targets += 1;
+            match target.spec_richness() {
+                TargetSpecRichness::ConcreteFunctional => out.concrete_functional += 1,
+                TargetSpecRichness::OpaquePlaceholder => out.opaque_placeholder += 1,
+                TargetSpecRichness::ThrowsOrDeclOnly => out.throws_or_decl_only += 1,
+                TargetSpecRichness::Pending => out.pending += 1,
+            }
+        }
+    }
+    out
+}
+
+fn is_opaque_antt_call(expr: &str, antt_names: &std::collections::BTreeSet<&str>) -> bool {
+    let trimmed = expr.trim().trim_start_matches('!').trim();
+    let Some(open) = trimmed.find('(') else {
+        return antt_names.contains(trimmed);
+    };
+    if !trimmed.ends_with(')') {
+        return false;
+    }
+    let callee = trimmed[..open].trim();
+    if !antt_names.contains(callee) {
+        return false;
+    }
+    // Ensure the opening paren matches the final closing paren (not `pred(a) && x == 1`).
+    let mut depth = 0i32;
+    for (idx, ch) in trimmed[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open + idx == trimmed.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn clause_is_concrete_functional(text: &str, antt_names: &std::collections::BTreeSet<&str>) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t == "true" || t == "false" {
+        return false;
+    }
+    // Split top-level conjunctions (`&&`) and accept if any conjunct is a non-trivial
+    // non-opaque functional relation.
+    for part in split_top_level_conjuncts(t) {
+        let p = part.trim();
+        if p.is_empty() || p == "true" || p == "false" || is_opaque_antt_call(p, antt_names) {
+            continue;
+        }
+        if p.contains("==")
+            || p.contains("!=")
+            || p.contains("<=")
+            || p.contains(">=")
+            || p.contains('<')
+            || p.contains('>')
+            || p.contains("result")
+            || p.contains("self.")
+            || p.contains("old(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_top_level_conjuncts(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'&' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                out.push(&s[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
 }
 
 /// Parsed and validated `*.contracts.hpp` sidecar file AST.

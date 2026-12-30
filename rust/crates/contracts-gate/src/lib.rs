@@ -6,6 +6,7 @@ pub mod controls;
 pub mod error;
 pub mod gate;
 pub mod render;
+pub mod scorecard;
 
 pub use ci::{run_pr_ci, CiFinding, PrCiReport, PrCiRequest, CI_REPORT_KIND, CI_SCHEMA_VERSION};
 pub use controls::{
@@ -23,4 +24,10 @@ pub use gate::{
 pub use render::{
     render_ci_human, render_ci_json, render_ci_markdown, render_ci_sarif, render_gate_json,
     render_gate_markdown, render_gate_sarif, render_gate_table,
+};
+pub use scorecard::{
+    build_scorecard_from_reports, compare_scorecards, render_scorecard_json,
+    render_scorecard_markdown, render_scorecard_table, BreadthMetrics, DepthMetrics,
+    IntegrityMetrics, ProgressMetrics, ScorecardComparison, TrustMetrics, VerificationScorecard,
+    SCORECARD_KIND, SCORECARD_SCHEMA_VERSION,
 };

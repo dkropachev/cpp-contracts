@@ -159,6 +159,9 @@ pub enum Commands {
     /// Run whole-library complete-coverage gate and budget checks
     Gate(GateArgs),
 
+    /// Render the 5-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity)
+    Scorecard(ScorecardArgs),
+
     /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
     Exec(ExecArgs),
 
@@ -785,6 +788,45 @@ pub struct GateArgs {
     pub budget_check: bool,
 
     /// Output format override (human, table, markdown, json, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
+}
+
+#[derive(Debug, Args)]
+pub struct ScorecardArgs {
+    /// Path to verification JSON report (`verify-summary.json`, `seastar-full-verification-report.json`, or `gate.json`)
+    #[arg(long)]
+    pub verify: PathBuf,
+
+    /// Optional path to executable matrix JSON report (`matrix-summary.json`)
+    #[arg(long)]
+    pub matrix: Option<PathBuf>,
+
+    /// Optional path to a prior baseline scorecard JSON for delta comparison
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+
+    /// Exit with code 1 if any coverage, progress, closure, replay, or budget regression is detected against --baseline
+    #[arg(long)]
+    pub fail_on_regression: bool,
+
+    /// Skip live sidecar scanning under --root for L2 concrete spec richness
+    #[arg(long)]
+    pub no_sidecar_scan: bool,
+
+    /// Optional explicit project name override
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Optional explicit project language override (`cpp` or `rust`)
+    #[arg(long)]
+    pub lang: Option<String>,
+
+    /// Optional output file path to write the rendered scorecard atomically
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Output format override (markdown, json, table, human)
     #[arg(long, value_enum)]
     pub format: Option<OutputFormat>,
 }

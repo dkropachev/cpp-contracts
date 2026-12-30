@@ -1,0 +1,1220 @@
+//! Five-axis verification coverage scorecard builder, baseline comparator,
+//! and Markdown / table / JSON renderers (`docs/verification-metrics.md`).
+//!
+//! Language-agnostic across C++ (Seastar) and Rust (`scylla-rust-driver`)
+//! verification reports. Strictly fail-closed on:
+//! - `progress.discharged_by_safety == true`,
+//! - `allow_axioms_used == true` or `allow_holes_used == true`,
+//! - `unconditional_proved == true` under active `#219` boundaries.
+
+use crate::GateError;
+use contracts_schema::{canonical_json_sha256, to_pretty_canonical_json_string};
+use contracts_sidecar::SpecRichnessSummary;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub const SCORECARD_SCHEMA_VERSION: u32 = 1;
+pub const SCORECARD_KIND: &str = "verification-coverage-scorecard";
+
+/// Axis 1 — Breadth: target inventory and profile/config matrix coverage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreadthMetrics {
+    pub total_targets: usize,
+    pub checked_targets: usize,
+    pub missing_targets: usize,
+    pub inventory_coverage_pct: f64,
+    pub declared_profiles: usize,
+    pub examined_profiles: usize,
+    pub unexamined_profiles: usize,
+}
+
+/// Axis 2 — Depth (Proof Pyramid L0–L4): never averages weak and strong proofs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthMetrics {
+    pub l0_declaration_only: usize,
+    pub l1_exits: usize,
+    pub l1_ownership: usize,
+    pub l1_source_safety: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_spec_richness: Option<SpecRichnessSummary>,
+    pub l3_source_contracts: usize,
+    pub l3_member_equations: usize,
+    pub l3_finite_decisions: usize,
+    pub l4_source_and_preservation: usize,
+    pub l4_preservation_only: usize,
+    pub l4_production_projections: usize,
+    pub l4_matrix_pilots: usize,
+    pub l4_matrix_replayed_receipts: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub l4_matrix_extra_checks: BTreeMap<String, usize>,
+}
+
+/// Axis 3 — Liveness & Progress (strictly independent of safety).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressMetrics {
+    pub discharged_by_safety: bool,
+    pub tier0_and_tier1_progress_facts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier0_per_profile_min: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1_per_profile_min: Option<usize>,
+    pub tier2_protocols: usize,
+    pub tier2_omission_lassos: usize,
+    pub tier2_antt_theorems: usize,
+}
+
+/// Axis 4 — Trust & Closure Surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustMetrics {
+    pub allow_axioms_used: bool,
+    pub allow_holes_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_closed_acyclic_min: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_ratio_pct: Option<f64>,
+    pub boundary_entry_count: usize,
+    pub boundary_violation_count: usize,
+    pub unconditional_proved: bool,
+    pub overall_verdict: String,
+    pub whole_project_complete: bool,
+}
+
+/// Axis 5 — Integrity & CI Sustainability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrityMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_equivalent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_cache_hit_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_elapsed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_elapsed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_peak_memory_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_peak_memory_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_timing_and_memory_budgets_passed: Option<bool>,
+}
+
+/// Sealed 5-axis verification coverage scorecard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationScorecard {
+    pub schema_version: u32,
+    pub kind: String,
+    pub project_name: String,
+    pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    pub breadth: BreadthMetrics,
+    pub depth: DepthMetrics,
+    pub progress: ProgressMetrics,
+    pub trust: TrustMetrics,
+    pub integrity: IntegrityMetrics,
+    pub fingerprint: String,
+}
+
+/// Signed delta comparison against a baseline scorecard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScorecardComparison {
+    pub baseline_fingerprint: String,
+    pub checked_targets_delta: isize,
+    pub l1_exits_delta: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_concrete_functional_delta: Option<isize>,
+    pub l3_source_contracts_delta: isize,
+    pub l4_source_and_preservation_delta: isize,
+    pub l4_production_projections_delta: isize,
+    pub progress_facts_delta: isize,
+    pub tier2_protocols_delta: isize,
+    pub tier2_omission_lassos_delta: isize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_closed_acyclic_min_delta: Option<isize>,
+    pub regressions: Vec<String>,
+    pub passed: bool,
+}
+
+fn round1(pct: f64) -> f64 {
+    (pct * 10.0).round() / 10.0
+}
+
+fn pct(num: usize, den: usize) -> f64 {
+    if den == 0 {
+        0.0
+    } else {
+        round1((num as f64 / den as f64) * 100.0)
+    }
+}
+
+fn usize_at(v: &Value, path: &[&str]) -> Option<usize> {
+    let mut cur = v;
+    for k in path {
+        cur = cur.get(*k)?;
+    }
+    cur.as_u64().and_then(|n| usize::try_from(n).ok())
+}
+
+fn scan_axioms_or_holes_used(v: &Value) -> (bool, bool) {
+    match v {
+        Value::Object(map) => {
+            let mut ax = map
+                .get("allow_axioms_used")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut ho = map
+                .get("allow_holes_used")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            for child in map.values() {
+                let (c_ax, c_ho) = scan_axioms_or_holes_used(child);
+                ax |= c_ax;
+                ho |= c_ho;
+            }
+            (ax, ho)
+        }
+        Value::Array(arr) => {
+            let mut ax = false;
+            let mut ho = false;
+            for child in arr {
+                let (c_ax, c_ho) = scan_axioms_or_holes_used(child);
+                ax |= c_ax;
+                ho |= c_ho;
+            }
+            (ax, ho)
+        }
+        _ => (false, false),
+    }
+}
+
+fn scan_progress_discharged_by_safety(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if map
+                .get("discharged_by_safety")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || map
+                    .get("progress_discharged_by_safety")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+            map.values().any(scan_progress_discharged_by_safety)
+        }
+        Value::Array(arr) => arr.iter().any(scan_progress_discharged_by_safety),
+        _ => false,
+    }
+}
+
+/// Build a canonical 5-axis `VerificationScorecard` from a verification JSON
+/// report (Seastar `seastar-full-verification-report`, `coverage-gate-report`,
+/// or generic/Rust verification report), optional M2 matrix JSON report, and
+/// optional live L2 `SpecRichnessSummary`.
+pub fn build_scorecard_from_reports(
+    verify: &Value,
+    matrix: Option<&Value>,
+    spec_richness: Option<SpecRichnessSummary>,
+    project_name: Option<String>,
+    language: Option<String>,
+) -> Result<VerificationScorecard, GateError> {
+    if !verify.is_object() {
+        return Err(GateError::InvalidInput(
+            "verify report must be a JSON object".into(),
+        ));
+    }
+    if let Some(m) = matrix {
+        if !m.is_object() {
+            return Err(GateError::InvalidInput(
+                "matrix report must be a JSON object".into(),
+            ));
+        }
+    }
+
+    // Fail-closed soundness checks across BOTH verify and matrix reports.
+    if scan_progress_discharged_by_safety(verify)
+        || matrix.is_some_and(scan_progress_discharged_by_safety)
+    {
+        return Err(GateError::Integrity(
+            "scorecard rejected: report violated progress.discharged_by_safety == false".into(),
+        ));
+    }
+    let (v_ax, v_ho) = scan_axioms_or_holes_used(verify);
+    let (m_ax, m_ho) = matrix.map(scan_axioms_or_holes_used).unwrap_or((false, false));
+    if v_ax || m_ax || v_ho || m_ho {
+        return Err(GateError::Integrity(
+            "scorecard rejected: report used axioms or holes (must be 0/0)".into(),
+        ));
+    }
+
+    let gate = verify.get("gate_report").unwrap_or(verify);
+    let scoped = verify.get("scoped_obligations");
+    let ev_cov = scoped.and_then(|s| s.get("evidence_coverage"));
+    let by_kind = scoped.and_then(|s| s.get("by_kind"));
+
+    let checked_targets = scoped
+        .and_then(|s| usize_at(s, &["checked_targets"]))
+        .or_else(|| {
+            verify.get("targets").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter(|t| {
+                        matches!(
+                            t.get("outcome").and_then(Value::as_str),
+                            Some("proved" | "conditional")
+                        )
+                    })
+                    .count()
+            })
+        })
+        .unwrap_or(0);
+    let missing_targets = scoped
+        .and_then(|s| usize_at(s, &["missing_targets"]))
+        .or_else(|| {
+            verify.get("targets").and_then(Value::as_array).map(|arr| {
+                arr.len().saturating_sub(checked_targets)
+            })
+        })
+        .unwrap_or(0);
+    let total_targets = if checked_targets + missing_targets > 0 {
+        checked_targets + missing_targets
+    } else {
+        usize_at(gate, &["annotation_readiness", "expanded_profile_target_entries"]).unwrap_or(0)
+    };
+
+    let declared_profiles = gate
+        .get("declared_profiles")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .or_else(|| gate.get("profiles").and_then(Value::as_array).map(Vec::len))
+        .or_else(|| {
+            verify
+                .get("profiles")
+                .and_then(Value::as_object)
+                .map(|m| m.len())
+        })
+        .unwrap_or(0);
+    let unexamined_profiles = gate
+        .get("unexamined_profiles")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let examined_profiles = declared_profiles.saturating_sub(unexamined_profiles);
+
+    // Axis 2: Depth L0–L4
+    let l0_declaration_only = ev_cov
+        .and_then(|c| usize_at(c, &["declaration_only"]))
+        .or_else(|| by_kind.and_then(|k| usize_at(k, &["declaration"])))
+        .unwrap_or(0);
+    let l1_exits = by_kind
+        .and_then(|k| usize_at(k, &["exit"]))
+        .unwrap_or(0);
+    let l1_ownership = by_kind
+        .and_then(|k| usize_at(k, &["ownership"]))
+        .unwrap_or(0);
+    let l1_source_safety = by_kind
+        .and_then(|k| usize_at(k, &["source-safety"]))
+        .unwrap_or(0);
+    let l3_source_contracts = by_kind
+        .and_then(|k| usize_at(k, &["source-contract"]))
+        .or_else(|| {
+            let so = ev_cov.and_then(|c| usize_at(c, &["source_only"])).unwrap_or(0);
+            let sp = ev_cov
+                .and_then(|c| usize_at(c, &["source_and_preservation"]))
+                .unwrap_or(0);
+            (so + sp > 0).then_some(so + sp)
+        })
+        .unwrap_or(0);
+    let l3_member_equations = by_kind
+        .and_then(|k| usize_at(k, &["member-equation"]))
+        .unwrap_or(0);
+    let l3_finite_decisions = by_kind
+        .and_then(|k| usize_at(k, &["finite-decision"]))
+        .unwrap_or(0);
+    let l4_source_and_preservation = ev_cov
+        .and_then(|c| usize_at(c, &["source_and_preservation"]))
+        .unwrap_or(0);
+    let l4_preservation_only = ev_cov
+        .and_then(|c| usize_at(c, &["preservation_only"]))
+        .unwrap_or(0);
+    let l4_production_projections = verify
+        .get("production_projections")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    let (l4_matrix_pilots, l4_matrix_replayed_receipts, l4_matrix_extra_checks) =
+        if let Some(m) = matrix {
+            let pilots = m
+                .get("pilot_runs")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let replayed = m
+                .get("replayed_receipts")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let mut extra = BTreeMap::new();
+            for (field, label) in [
+                ("bitfield_getter_checks", "bitfield_getter_profiles"),
+                ("frame_header_method_checks", "frame_header_method_profiles"),
+                ("bitops_and_byteorder_checks", "bitops_and_byteorder_profiles"),
+            ] {
+                if let Some(obj) = m.get(field).and_then(Value::as_object) {
+                    if !obj.is_empty() {
+                        extra.insert(label.to_string(), obj.len());
+                    }
+                }
+            }
+            (pilots, replayed, extra)
+        } else {
+            (0, 0, BTreeMap::new())
+        };
+
+    // Axis 3: Progress (Tier 0, Tier 1, Tier 2)
+    let tier0_and_tier1_progress_facts = by_kind
+        .and_then(|k| usize_at(k, &["progress"]))
+        .unwrap_or(0);
+    let mut tier0_per_profile_min: Option<usize> = None;
+    let mut tier1_per_profile_min: Option<usize> = None;
+    let mut closure_closed_acyclic_min: Option<usize> = None;
+    let mut closure_ratio_min: Option<f64> = None;
+    if let Some(exit_reports) = verify.get("exit_reports").and_then(Value::as_object) {
+        for report in exit_reports.values() {
+            if let Some(t0) = usize_at(report, &["evidence", "progress_summary", "tier0_count"]) {
+                tier0_per_profile_min = Some(tier0_per_profile_min.map_or(t0, |m| m.min(t0)));
+            }
+            if let Some(t1) = usize_at(report, &["evidence", "progress_summary", "tier1_count"]) {
+                tier1_per_profile_min = Some(tier1_per_profile_min.map_or(t1, |m| m.min(t1)));
+            }
+            if let Some(closed) =
+                usize_at(report, &["evidence", "closure_summary", "closed_acyclic_count"])
+            {
+                closure_closed_acyclic_min =
+                    Some(closure_closed_acyclic_min.map_or(closed, |m| m.min(closed)));
+                if let Some(vc) = usize_at(report, &["evidence", "verified_count"]) {
+                    let r = pct(closed, vc);
+                    closure_ratio_min = Some(closure_ratio_min.map_or(r, |m| m.min(r)));
+                }
+            }
+        }
+    }
+
+    let tier2_protocols = usize_at(verify, &["protocol_progress", "protocol_count"]).unwrap_or(0);
+    let tier2_omission_lassos =
+        usize_at(verify, &["protocol_progress", "omission_counterexample_total"]).unwrap_or(0);
+    let tier2_antt_theorems = usize_at(
+        verify,
+        &[
+            "protocol_progress",
+            "antt_receipt",
+            "dual_kernel",
+            "axioms_none_count",
+        ],
+    )
+    .unwrap_or(0);
+
+    // Axis 4: Trust & Boundaries
+    let boundary_entry_count = usize_at(gate, &["boundary_audit", "entry_count"])
+        .or_else(|| usize_at(verify, &["boundary_entry_count"]))
+        .unwrap_or(0);
+    let boundary_violation_count = usize_at(gate, &["boundary_audit", "violation_count"]).unwrap_or(0);
+    let unconditional_proved = verify
+        .get("unconditional_proved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if unconditional_proved && boundary_entry_count > 0 {
+        return Err(GateError::Integrity(
+            "scorecard rejected: unconditional_proved == true under active #219 boundaries".into(),
+        ));
+    }
+    let overall_verdict = verify
+        .get("overall_verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("unproved")
+        .to_string();
+    let whole_project_complete = verify
+        .get("whole_project_complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Axis 5: Integrity & Budgets
+    let replay_equivalent = verify
+        .get("equivalence")
+        .and_then(|e| e.get("equivalent"))
+        .and_then(Value::as_bool);
+    let budget = gate.get("budget");
+    let warm_cache_hit_rate = budget
+        .and_then(|b| b.get("summary"))
+        .and_then(|s| s.get("warm_cache_hit_rate"))
+        .and_then(Value::as_f64);
+    let cold_elapsed_ms = verify
+        .get("clean_elapsed_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            budget
+                .and_then(|b| b.get("summary"))
+                .and_then(|s| s.get("cold_elapsed_ms"))
+                .and_then(Value::as_f64)
+        });
+    let warm_elapsed_ms = verify
+        .get("warm_elapsed_ms")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            budget
+                .and_then(|b| b.get("summary"))
+                .and_then(|s| s.get("warm_elapsed_ms"))
+                .and_then(Value::as_f64)
+        });
+
+    let mut cold_peak_memory_kib = None;
+    let mut warm_peak_memory_kib = None;
+    let mut all_tm_ok: Option<bool> = None;
+    if let Some(checks) = budget.and_then(|b| b.get("checks")).and_then(Value::as_array) {
+        let mut ok = true;
+        let mut saw_tm = false;
+        for c in checks {
+            let phase = c.get("phase").and_then(Value::as_str).unwrap_or_default();
+            let metric = c.get("metric").and_then(Value::as_str).unwrap_or_default();
+            let passed = c.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            if matches!(metric, "elapsed_ms" | "peak_memory_kib") {
+                saw_tm = true;
+                ok &= passed;
+            }
+            if metric == "peak_memory_kib" {
+                let obs = c
+                    .get("observed")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok());
+                if phase == "cold" {
+                    cold_peak_memory_kib = obs;
+                } else if phase == "warm" {
+                    warm_peak_memory_kib = obs;
+                }
+            }
+        }
+        if saw_tm {
+            all_tm_ok = Some(ok);
+        }
+    }
+
+    let inferred_name = project_name.unwrap_or_else(|| {
+        if verify
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.starts_with("seastar-"))
+        {
+            "seastar".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
+    let inferred_lang = language.unwrap_or_else(|| {
+        if verify
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.starts_with("seastar-"))
+        {
+            "cpp".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
+    let source_revision = verify
+        .get("source_revision")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let mut card = VerificationScorecard {
+        schema_version: SCORECARD_SCHEMA_VERSION,
+        kind: SCORECARD_KIND.to_string(),
+        project_name: inferred_name,
+        language: inferred_lang,
+        source_revision,
+        breadth: BreadthMetrics {
+            total_targets,
+            checked_targets,
+            missing_targets,
+            inventory_coverage_pct: pct(checked_targets, total_targets),
+            declared_profiles,
+            examined_profiles,
+            unexamined_profiles,
+        },
+        depth: DepthMetrics {
+            l0_declaration_only,
+            l1_exits,
+            l1_ownership,
+            l1_source_safety,
+            l2_spec_richness: spec_richness,
+            l3_source_contracts,
+            l3_member_equations,
+            l3_finite_decisions,
+            l4_source_and_preservation,
+            l4_preservation_only,
+            l4_production_projections,
+            l4_matrix_pilots,
+            l4_matrix_replayed_receipts,
+            l4_matrix_extra_checks,
+        },
+        progress: ProgressMetrics {
+            discharged_by_safety: false,
+            tier0_and_tier1_progress_facts,
+            tier0_per_profile_min,
+            tier1_per_profile_min,
+            tier2_protocols,
+            tier2_omission_lassos,
+            tier2_antt_theorems,
+        },
+        trust: TrustMetrics {
+            allow_axioms_used: false,
+            allow_holes_used: false,
+            closure_closed_acyclic_min,
+            closure_ratio_pct: closure_ratio_min,
+            boundary_entry_count,
+            boundary_violation_count,
+            unconditional_proved,
+            overall_verdict,
+            whole_project_complete,
+        },
+        integrity: IntegrityMetrics {
+            replay_equivalent,
+            warm_cache_hit_rate,
+            cold_elapsed_ms,
+            warm_elapsed_ms,
+            cold_peak_memory_kib,
+            warm_peak_memory_kib,
+            all_timing_and_memory_budgets_passed: all_tm_ok,
+        },
+        fingerprint: String::new(),
+    };
+    card.fingerprint = canonical_json_sha256(&card)?;
+    Ok(card)
+}
+
+/// Compare `current` against a saved `baseline` scorecard and flag any regressions.
+pub fn compare_scorecards(
+    current: &VerificationScorecard,
+    baseline: &VerificationScorecard,
+) -> ScorecardComparison {
+    let diff = |a: usize, b: usize| a as isize - b as isize;
+    let checked_targets_delta = diff(current.breadth.checked_targets, baseline.breadth.checked_targets);
+    let l1_exits_delta = diff(current.depth.l1_exits, baseline.depth.l1_exits);
+    let l2_concrete_functional_delta = match (
+        &current.depth.l2_spec_richness,
+        &baseline.depth.l2_spec_richness,
+    ) {
+        (Some(c), Some(b)) => Some(diff(c.concrete_functional, b.concrete_functional)),
+        _ => None,
+    };
+    let l3_source_contracts_delta = diff(
+        current.depth.l3_source_contracts,
+        baseline.depth.l3_source_contracts,
+    );
+    let l4_source_and_preservation_delta = diff(
+        current.depth.l4_source_and_preservation,
+        baseline.depth.l4_source_and_preservation,
+    );
+    let l4_production_projections_delta = diff(
+        current.depth.l4_production_projections,
+        baseline.depth.l4_production_projections,
+    );
+    let progress_facts_delta = diff(
+        current.progress.tier0_and_tier1_progress_facts,
+        baseline.progress.tier0_and_tier1_progress_facts,
+    );
+    let tier2_protocols_delta = diff(
+        current.progress.tier2_protocols,
+        baseline.progress.tier2_protocols,
+    );
+    let tier2_omission_lassos_delta = diff(
+        current.progress.tier2_omission_lassos,
+        baseline.progress.tier2_omission_lassos,
+    );
+    let closure_closed_acyclic_min_delta = match (
+        current.trust.closure_closed_acyclic_min,
+        baseline.trust.closure_closed_acyclic_min,
+    ) {
+        (Some(c), Some(b)) => Some(diff(c, b)),
+        _ => None,
+    };
+
+    let mut regressions = Vec::new();
+    if checked_targets_delta < 0 {
+        regressions.push(format!(
+            "breadth.checked_targets regressed by {checked_targets_delta}"
+        ));
+    }
+    if l1_exits_delta < 0 {
+        regressions.push(format!("depth.l1_exits regressed by {l1_exits_delta}"));
+    }
+    if let Some(d) = l2_concrete_functional_delta {
+        if d < 0 {
+            regressions.push(format!("depth.l2_concrete_functional regressed by {d}"));
+        }
+    }
+    if l3_source_contracts_delta < 0 {
+        regressions.push(format!(
+            "depth.l3_source_contracts regressed by {l3_source_contracts_delta}"
+        ));
+    }
+    if l4_source_and_preservation_delta < 0 {
+        regressions.push(format!(
+            "depth.l4_source_and_preservation regressed by {l4_source_and_preservation_delta}"
+        ));
+    }
+    if l4_production_projections_delta < 0 {
+        regressions.push(format!(
+            "depth.l4_production_projections regressed by {l4_production_projections_delta}"
+        ));
+    }
+    if progress_facts_delta < 0 {
+        regressions.push(format!(
+            "progress.tier0_and_tier1_progress_facts regressed by {progress_facts_delta}"
+        ));
+    }
+    if tier2_protocols_delta < 0 {
+        regressions.push(format!(
+            "progress.tier2_protocols regressed by {tier2_protocols_delta}"
+        ));
+    }
+    if tier2_omission_lassos_delta < 0 {
+        regressions.push(format!(
+            "progress.tier2_omission_lassos regressed by {tier2_omission_lassos_delta}"
+        ));
+    }
+    if let Some(d) = closure_closed_acyclic_min_delta {
+        if d < 0 {
+            regressions.push(format!("trust.closure_closed_acyclic_min regressed by {d}"));
+        }
+    }
+    if baseline.integrity.replay_equivalent == Some(true)
+        && current.integrity.replay_equivalent != Some(true)
+    {
+        regressions.push("integrity.replay_equivalent regressed from true".into());
+    }
+    if baseline.integrity.all_timing_and_memory_budgets_passed == Some(true)
+        && current.integrity.all_timing_and_memory_budgets_passed != Some(true)
+    {
+        regressions.push("integrity.all_timing_and_memory_budgets_passed regressed from true".into());
+    }
+
+    let passed = regressions.is_empty();
+    ScorecardComparison {
+        baseline_fingerprint: baseline.fingerprint.clone(),
+        checked_targets_delta,
+        l1_exits_delta,
+        l2_concrete_functional_delta,
+        l3_source_contracts_delta,
+        l4_source_and_preservation_delta,
+        l4_production_projections_delta,
+        progress_facts_delta,
+        tier2_protocols_delta,
+        tier2_omission_lassos_delta,
+        closure_closed_acyclic_min_delta,
+        regressions,
+        passed,
+    }
+}
+
+fn fmt_delta(d: isize) -> String {
+    if d > 0 {
+        format!("+{d}")
+    } else {
+        format!("{d}")
+    }
+}
+
+/// Render the 5-axis scorecard as canonical JSON (including optional baseline diff).
+pub fn render_scorecard_json(
+    card: &VerificationScorecard,
+    comparison: Option<&ScorecardComparison>,
+) -> Result<String, GateError> {
+    match comparison {
+        Some(cmp) => Ok(to_pretty_canonical_json_string(&json!({
+            "scorecard": card,
+            "comparison": cmp,
+        }))?),
+        None => Ok(to_pretty_canonical_json_string(card)?),
+    }
+}
+
+/// Render the 5-axis scorecard as a GitHub-flavored Markdown summary table
+/// matching `docs/verification-metrics.md`.
+pub fn render_scorecard_markdown(
+    card: &VerificationScorecard,
+    comparison: Option<&ScorecardComparison>,
+) -> String {
+    let mut out = String::new();
+    let rev = card.source_revision.as_deref().unwrap_or("unpinned");
+    out.push_str(&format!(
+        "## Five-Axis Verification Coverage Scorecard (`{}`, `{}`)\n\n",
+        card.project_name, card.language
+    ));
+    out.push_str(&format!(
+        "- **Revision**: `{rev}` | **Overall Verdict**: `{}` | **Whole-Project Complete**: `{}` | **Unconditional Proved**: `{}`\n\n",
+        card.trust.overall_verdict, card.trust.whole_project_complete, card.trust.unconditional_proved
+    ));
+
+    let total = card.breadth.total_targets;
+    let l2_val = match &card.depth.l2_spec_richness {
+        Some(sr) => format!(
+            "**{:.1}%** (`{} / {}` concrete; `{}` opaque, `{}` throws/decl, `{}` pending)",
+            round1(sr.concrete_ratio() * 100.0),
+            sr.concrete_functional,
+            sr.total_targets,
+            sr.opaque_placeholder,
+            sr.throws_or_decl_only,
+            sr.pending
+        ),
+        None => "not scanned (pass `--root` with sidecars)".to_string(),
+    };
+    let l4_val = format!(
+        "`{} / {}` (`{:.1}%`) source+preservation | `{}` projections | `{}` M2 pilots (`{}` replayed)",
+        card.depth.l4_source_and_preservation,
+        total,
+        pct(card.depth.l4_source_and_preservation, total),
+        card.depth.l4_production_projections,
+        card.depth.l4_matrix_pilots,
+        card.depth.l4_matrix_replayed_receipts
+    );
+    let closure_val = match (
+        card.trust.closure_closed_acyclic_min,
+        card.trust.closure_ratio_pct,
+    ) {
+        (Some(c), Some(r)) => format!("**{r:.1}%** (`>={c}` closed acyclic/profile)"),
+        (Some(c), None) => format!("`>={c}` closed acyclic/profile"),
+        _ => "n/a".to_string(),
+    };
+    let budgets_val = format!(
+        "equivalent=`{}` | cold=`{}` / `{}` | warm=`{}` / `{}` | cache_hit=`{}`",
+        card.integrity
+            .replay_equivalent
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "n/a".into()),
+        card.integrity
+            .cold_elapsed_ms
+            .map(|ms| format!("{:.1}s", ms / 1000.0))
+            .unwrap_or_else(|| "n/a".into()),
+        card.integrity
+            .cold_peak_memory_kib
+            .map(|k| format!("{:.2} GiB", k as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".into()),
+        card.integrity
+            .warm_elapsed_ms
+            .map(|ms| format!("{:.1}s", ms / 1000.0))
+            .unwrap_or_else(|| "n/a".into()),
+        card.integrity
+            .warm_peak_memory_kib
+            .map(|k| format!("{:.2} GiB", k as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "n/a".into()),
+        card.integrity
+            .warm_cache_hit_rate
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".into()),
+    );
+
+    if let Some(cmp) = comparison {
+        out.push_str("| Axis | Metric | Value | Delta |\n| --- | --- | --- | --- |\n");
+        out.push_str(&format!(
+            "| **1. Breadth** | Inventory / Definition Coverage | **{:.1}%** (`{} / {}`, `{}/{}` profiles) | `{}` |\n",
+            card.breadth.inventory_coverage_pct,
+            card.breadth.checked_targets,
+            total,
+            card.breadth.examined_profiles,
+            card.breadth.declared_profiles,
+            fmt_delta(cmp.checked_targets_delta),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L0)** | Declaration & Hygiene | `{}` (`{:.1}%`) | — |\n",
+            card.depth.l0_declaration_only,
+            pct(card.depth.l0_declaration_only, total),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** (`{} / {}`) | `{}` |\n",
+            pct(card.depth.l1_exits, total),
+            card.depth.l1_exits,
+            total,
+            fmt_delta(cmp.l1_exits_delta),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L2)** | Concrete Spec Ratio *(anti-vanity)* | {l2_val} | `{}` |\n",
+            cmp.l2_concrete_functional_delta
+                .map(fmt_delta)
+                .unwrap_or_else(|| "n/a".into()),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** (`{} / {}`, `{}` member-eq, `{}` decisions) | `{}` |\n",
+            pct(card.depth.l3_source_contracts, total),
+            card.depth.l3_source_contracts,
+            total,
+            card.depth.l3_member_equations,
+            card.depth.l3_finite_decisions,
+            fmt_delta(cmp.l3_source_contracts_delta),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L4)** | Executable Preservation (M2) | {l4_val} | `{}` (`{}` proj) |\n",
+            fmt_delta(cmp.l4_source_and_preservation_delta),
+            fmt_delta(cmp.l4_production_projections_delta),
+        ));
+        out.push_str(&format!(
+            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** (`{} / {}`, `discharged_by_safety=false`) | `{}` |\n",
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            card.progress.tier0_and_tier1_progress_facts,
+            total,
+            fmt_delta(cmp.progress_facts_delta),
+        ));
+        out.push_str(&format!(
+            "| **3. Progress** | Tier 2 Protocols & Omission Refutation | `{}` protocols (`{}` lassos, `{}` AnTT theorems) | `{}` / `{}` |\n",
+            card.progress.tier2_protocols,
+            card.progress.tier2_omission_lassos,
+            card.progress.tier2_antt_theorems,
+            fmt_delta(cmp.tier2_protocols_delta),
+            fmt_delta(cmp.tier2_omission_lassos_delta),
+        ));
+        out.push_str("| **4. Trust** | Dual-Kernel Axioms / Holes | **`0 / 0`** | `0` |\n");
+        out.push_str(&format!(
+            "| **4. Trust** | Interprocedural Closure Ratio | {closure_val} | `{}` |\n",
+            cmp.closure_closed_acyclic_min_delta
+                .map(fmt_delta)
+                .unwrap_or_else(|| "n/a".into()),
+        ));
+        out.push_str(&format!(
+            "| **4. Trust** | `#219` Boundaries | `{}` entries (`{}` violations) | — |\n",
+            card.trust.boundary_entry_count, card.trust.boundary_violation_count,
+        ));
+        out.push_str(&format!(
+            "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} | — |\n",
+        ));
+        if !cmp.regressions.is_empty() {
+            out.push_str("\n### Regressions Detected\n");
+            for r in &cmp.regressions {
+                out.push_str(&format!("- {r}\n"));
+            }
+        }
+    } else {
+        out.push_str("| Axis | Metric | Value |\n| --- | --- | --- |\n");
+        out.push_str(&format!(
+            "| **1. Breadth** | Inventory / Definition Coverage | **{:.1}%** (`{} / {}`, `{}/{}` profiles) |\n",
+            card.breadth.inventory_coverage_pct,
+            card.breadth.checked_targets,
+            total,
+            card.breadth.examined_profiles,
+            card.breadth.declared_profiles,
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L0)** | Declaration & Hygiene | `{}` (`{:.1}%`) |\n",
+            card.depth.l0_declaration_only,
+            pct(card.depth.l0_declaration_only, total),
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L1)** | Exit / Cleanup / Boundary (`Kind::Exit`) | **{:.1}%** (`{} / {}`) |\n",
+            pct(card.depth.l1_exits, total),
+            card.depth.l1_exits,
+            total,
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L2)** | Concrete Spec Ratio *(anti-vanity)* | {l2_val} |\n",
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** (`{} / {}`, `{}` member-eq, `{}` decisions) |\n",
+            pct(card.depth.l3_source_contracts, total),
+            card.depth.l3_source_contracts,
+            total,
+            card.depth.l3_member_equations,
+            card.depth.l3_finite_decisions,
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L4)** | Executable Preservation (M2) | {l4_val} |\n",
+        ));
+        out.push_str(&format!(
+            "| **3. Progress** | Tier 0 + Tier 1 (`Kind::Progress`) | **{:.1}%** (`{} / {}`, `discharged_by_safety=false`) |\n",
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            card.progress.tier0_and_tier1_progress_facts,
+            total,
+        ));
+        out.push_str(&format!(
+            "| **3. Progress** | Tier 2 Protocols & Omission Refutation | `{}` protocols (`{}` lassos, `{}` AnTT theorems) |\n",
+            card.progress.tier2_protocols,
+            card.progress.tier2_omission_lassos,
+            card.progress.tier2_antt_theorems,
+        ));
+        out.push_str("| **4. Trust** | Dual-Kernel Axioms / Holes | **`0 / 0`** |\n");
+        out.push_str(&format!(
+            "| **4. Trust** | Interprocedural Closure Ratio | {closure_val} |\n",
+        ));
+        out.push_str(&format!(
+            "| **4. Trust** | `#219` Boundaries | `{}` entries (`{}` violations) |\n",
+            card.trust.boundary_entry_count, card.trust.boundary_violation_count,
+        ));
+        out.push_str(&format!(
+            "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} |\n",
+        ));
+    }
+    out
+}
+
+/// Render the 5-axis scorecard as a concise terminal table.
+pub fn render_scorecard_table(
+    card: &VerificationScorecard,
+    comparison: Option<&ScorecardComparison>,
+) -> String {
+    let total = card.breadth.total_targets;
+    let mut lines = vec![
+        format!(
+            "Verification Scorecard: {} ({}) rev={} verdict={} complete={}",
+            card.project_name,
+            card.language,
+            card.source_revision.as_deref().unwrap_or("unpinned"),
+            card.trust.overall_verdict,
+            card.trust.whole_project_complete
+        ),
+        format!(
+            "  1. Breadth     : {:5.1}% ({}/{}) profiles={}/{}",
+            card.breadth.inventory_coverage_pct,
+            card.breadth.checked_targets,
+            total,
+            card.breadth.examined_profiles,
+            card.breadth.declared_profiles,
+        ),
+        format!(
+            "  2. Depth L0    : {:5.1}% ({}/{}) declarations",
+            pct(card.depth.l0_declaration_only, total),
+            card.depth.l0_declaration_only,
+            total,
+        ),
+        format!(
+            "  2. Depth L1    : {:5.1}% ({}/{}) exits/cleanup/boundaries",
+            pct(card.depth.l1_exits, total),
+            card.depth.l1_exits,
+            total,
+        ),
+        match &card.depth.l2_spec_richness {
+            Some(sr) => format!(
+                "  2. Depth L2    : {:5.1}% ({}/{}) concrete specs ({} opaque, {} throws/decl, {} pending)",
+                round1(sr.concrete_ratio() * 100.0),
+                sr.concrete_functional,
+                sr.total_targets,
+                sr.opaque_placeholder,
+                sr.throws_or_decl_only,
+                sr.pending,
+            ),
+            None => "  2. Depth L2    : n/a (pass --root to scan sidecar spec richness)".into(),
+        },
+        format!(
+            "  2. Depth L3    : {:5.1}% ({}/{}) source-contracts ({} member-eq, {} decisions)",
+            pct(card.depth.l3_source_contracts, total),
+            card.depth.l3_source_contracts,
+            total,
+            card.depth.l3_member_equations,
+            card.depth.l3_finite_decisions,
+        ),
+        format!(
+            "  2. Depth L4    : {:5.1}% ({}/{}) source+preservation ({} projections, {} M2 pilots)",
+            pct(card.depth.l4_source_and_preservation, total),
+            card.depth.l4_source_and_preservation,
+            total,
+            card.depth.l4_production_projections,
+            card.depth.l4_matrix_pilots,
+        ),
+        format!(
+            "  3. Progress    : {:5.1}% ({}/{}) Tier 0+1 | {} Tier 2 protocols ({} lassos) | discharged_by_safety=false",
+            pct(card.progress.tier0_and_tier1_progress_facts, total),
+            card.progress.tier0_and_tier1_progress_facts,
+            total,
+            card.progress.tier2_protocols,
+            card.progress.tier2_omission_lassos,
+        ),
+        format!(
+            "  4. Trust       : axioms/holes=0/0 | closure={}% | boundaries={} (violations={})",
+            card.trust
+                .closure_ratio_pct
+                .map(|r| format!("{r:.1}"))
+                .unwrap_or_else(|| "n/a".into()),
+            card.trust.boundary_entry_count,
+            card.trust.boundary_violation_count,
+        ),
+        format!(
+            "  5. Integrity   : replay_eq={} | cold_ms={} | warm_ms={} | warm_rss_kib={}",
+            card.integrity
+                .replay_equivalent
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            card.integrity
+                .cold_elapsed_ms
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "n/a".into()),
+            card.integrity
+                .warm_elapsed_ms
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "n/a".into()),
+            card.integrity
+                .warm_peak_memory_kib
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+        ),
+    ];
+    if let Some(cmp) = comparison {
+        lines.push(format!(
+            "  Baseline Delta : checked={} L1={} L3={} L4={} progress={} regressions={}",
+            fmt_delta(cmp.checked_targets_delta),
+            fmt_delta(cmp.l1_exits_delta),
+            fmt_delta(cmp.l3_source_contracts_delta),
+            fmt_delta(cmp.l4_source_and_preservation_delta),
+            fmt_delta(cmp.progress_facts_delta),
+            cmp.regressions.len(),
+        ));
+        for r in &cmp.regressions {
+            lines.push(format!("    REGRESSION: {r}"));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_verify_json() -> Value {
+        json!({
+            "schema_version": 10,
+            "kind": "seastar-full-verification-report",
+            "source_revision": "6419a882f00ef9fb5d15ddeca3bde2bbcd3ff1c5",
+            "overall_verdict": "unproved",
+            "unconditional_proved": false,
+            "whole_project_complete": false,
+            "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": ["p"] },
+            "clean_elapsed_ms": 9586.4,
+            "warm_elapsed_ms": 25344.0,
+            "equivalence": { "equivalent": true, "mismatches": [] },
+            "production_projections": [{}],
+            "scoped_obligations": {
+                "checked_targets": 50206,
+                "missing_targets": 3530,
+                "evidence_coverage": {
+                    "declaration_only": 2568,
+                    "no_scoped_evidence": 3530,
+                    "partial": 45994,
+                    "preservation_only": 0,
+                    "source_and_preservation": 0,
+                    "source_only": 1644
+                },
+                "by_kind": {
+                    "declaration": 2568,
+                    "exit": 42666,
+                    "finite-decision": 42,
+                    "member-equation": 4804,
+                    "ownership": 84,
+                    "progress": 21906,
+                    "source-contract": 1644,
+                    "source-safety": 42
+                }
+            },
+            "exit_reports": {
+                "c++23-dev": {
+                    "evidence": {
+                        "verified_count": 7155,
+                        "closure_summary": { "closed_acyclic_count": 1327 },
+                        "progress_summary": {
+                            "discharged_by_safety": false,
+                            "tier0_count": 3592,
+                            "tier1_count": 76
+                        }
+                    }
+                }
+            },
+            "protocol_progress": {
+                "progress_discharged_by_safety": false,
+                "protocol_count": 5,
+                "omission_counterexample_total": 9,
+                "antt_receipt": {
+                    "allow_axioms_used": false,
+                    "allow_holes_used": false,
+                    "dual_kernel": { "axioms_none_count": 10 }
+                }
+            },
+            "gate_report": {
+                "declared_profiles": ["c++23-debug","c++23-dev","c++23-release","c++26-debug","c++26-dev","c++26-release"],
+                "unexamined_profiles": [],
+                "boundary_audit": { "entry_count": 27, "violation_count": 0 },
+                "budget": {
+                    "summary": { "warm_cache_hit_rate": 0.0 },
+                    "checks": [
+                        { "phase": "cold", "metric": "elapsed_ms", "observed": "9586.4", "passed": true },
+                        { "phase": "cold", "metric": "peak_memory_kib", "observed": "3874068", "passed": true },
+                        { "phase": "warm", "metric": "elapsed_ms", "observed": "25344.0", "passed": true },
+                        { "phase": "warm", "metric": "peak_memory_kib", "observed": "3903892", "passed": true }
+                    ]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn builds_renders_diffs_and_enforces_soundness_fail_closed() {
+        let verify = sample_verify_json();
+        let matrix = json!({
+            "schema_version": 6,
+            "pilot_runs": [{}, {}],
+            "replayed_receipts": ["a", "b"],
+            "bitops_and_byteorder_checks": { "c++23-dev": {} }
+        });
+        let richness = SpecRichnessSummary {
+            total_targets: 9069,
+            concrete_functional: 737,
+            opaque_placeholder: 8200,
+            throws_or_decl_only: 132,
+            pending: 0,
+        };
+        let card = build_scorecard_from_reports(&verify, Some(&matrix), Some(richness), None, None)
+            .unwrap();
+        assert_eq!(card.breadth.checked_targets, 50206);
+        assert_eq!(card.breadth.total_targets, 53736);
+        assert_eq!(card.depth.l1_exits, 42666);
+        assert_eq!(card.depth.l3_source_contracts, 1644);
+        assert_eq!(card.depth.l4_matrix_pilots, 2);
+        assert_eq!(card.progress.tier2_protocols, 5);
+        assert_eq!(card.progress.tier2_omission_lassos, 9);
+        assert_eq!(card.integrity.all_timing_and_memory_budgets_passed, Some(true));
+        assert!(!card.fingerprint.is_empty());
+
+        let md = render_scorecard_markdown(&card, None);
+        assert!(md.contains("1. Breadth"));
+        assert!(md.contains("2. Depth (L2)"));
+        assert!(md.contains("0 / 0"));
+
+        // Baseline regression detection
+        let mut worse = card.clone();
+        worse.depth.l3_source_contracts -= 10;
+        let cmp = compare_scorecards(&worse, &card);
+        assert!(!cmp.passed);
+        assert_eq!(cmp.l3_source_contracts_delta, -10);
+        assert!(cmp
+            .regressions
+            .iter()
+            .any(|r| r.contains("l3_source_contracts")));
+
+        // Negative control 1: discharged_by_safety == true MUST fail closed
+        let mut bad_safety = verify.clone();
+        bad_safety["progress"]["discharged_by_safety"] = json!(true);
+        assert!(build_scorecard_from_reports(&bad_safety, None, None, None, None).is_err());
+
+        // Negative control 2: allow_axioms_used == true MUST fail closed
+        let mut bad_axiom = verify.clone();
+        bad_axiom["protocol_progress"]["antt_receipt"]["allow_axioms_used"] = json!(true);
+        assert!(build_scorecard_from_reports(&bad_axiom, None, None, None, None).is_err());
+
+        // Negative control 3: unconditional_proved == true under boundaries MUST fail closed
+        let mut bad_promo = verify.clone();
+        bad_promo["unconditional_proved"] = json!(true);
+        assert!(build_scorecard_from_reports(&bad_promo, None, None, None, None).is_err());
+    }
+}
