@@ -632,13 +632,20 @@ pub fn scan_rust_file_cfgs(
     rel_file: &str,
     source: &str,
 ) -> (Vec<CfgGuardSite>, Vec<String>) {
-    let tokens = lex_rust(source);
+    scan_cfg_tokens(package_name, rel_file, &lex_rust(source))
+}
+
+fn scan_cfg_tokens(
+    package_name: &str,
+    rel_file: &str,
+    tokens: &[Token],
+) -> (Vec<CfgGuardSite>, Vec<String>) {
     let n = tokens.len();
     let mut guards = Vec::new();
     let mut opaque_env = Vec::new();
 
     // Detect `CARGO_FEATURE_` or `CARGO_CFG_` string literals (used in `env!` / `option_env!` / `std::env::var`).
-    for tok in &tokens {
+    for tok in tokens {
         if let TokKind::Str(ref s) = tok.kind {
             if s.starts_with("CARGO_FEATURE_") || s.starts_with("CARGO_CFG_") {
                 opaque_env.push(format!("{rel_file}:{}:{s}", tok.line));
@@ -667,7 +674,7 @@ pub fn scan_rust_file_cfgs(
             let is_inner = i + 1 < n && tokens[i + 1].kind == TokKind::Punct('!');
             let bracket_idx = if is_inner { i + 2 } else { i + 1 };
             if bracket_idx < n && tokens[bracket_idx].kind == TokKind::Punct('[') {
-                if let Some(close_idx) = find_matching(&tokens, bracket_idx, '[', ']') {
+                if let Some(close_idx) = find_matching(tokens, bracket_idx, '[', ']') {
                     let attr_tokens = &tokens[bracket_idx + 1..close_idx];
                     if let Some(Token {
                         kind: TokKind::Ident(attr_name),
@@ -732,7 +739,7 @@ pub fn scan_rust_file_cfgs(
                                     let (item_desc, trait_head) = if is_inner {
                                         (None, None)
                                     } else {
-                                        match describe_next_item(&tokens, close_idx + 1) {
+                                        match describe_next_item(tokens, close_idx + 1) {
                                             Some((lbl, th)) => (Some(lbl), th),
                                             None => (None, None),
                                         }
@@ -788,7 +795,7 @@ pub fn scan_rust_file_cfgs(
             && tokens[i + 1].kind == TokKind::Punct('!')
             && tokens[i + 2].kind == TokKind::Punct('(')
         {
-            if let Some(p_close) = find_matching(&tokens, i + 2, '(', ')') {
+            if let Some(p_close) = find_matching(tokens, i + 2, '(', ')') {
                 let pred = parse_cfg_predicate(&tokens[i + 3..p_close]);
                 let mut referenced = BTreeSet::new();
                 let mut negated = BTreeSet::new();
@@ -827,7 +834,7 @@ pub fn scan_rust_file_cfgs(
                 kw.as_str(),
                 "struct" | "enum" | "union" | "trait" | "impl" | "fn" | "mod"
             ) {
-                if let Some((lbl, _)) = describe_next_item(&tokens, i) {
+                if let Some((lbl, _)) = describe_next_item(tokens, i) {
                     pending_item_label = Some(lbl);
                 }
             }
@@ -907,8 +914,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RustFronte
 /// Extract out-of-line `mod <name>;` declarations that are gated by a test-only
 /// `#[cfg(...)]` attribute (e.g. `#[cfg(test)] mod value_tests;`), resolving the
 /// candidate child file paths according to Rust's module resolution rules.
-fn find_test_only_child_modules(file_path: &Path, source: &str) -> Vec<PathBuf> {
-    let tokens = lex_rust(source);
+fn find_test_only_child_modules(file_path: &Path, tokens: &[Token]) -> Vec<PathBuf> {
     let n = tokens.len();
     let mut out = Vec::new();
     let mut pending_test = false;
@@ -929,7 +935,7 @@ fn find_test_only_child_modules(file_path: &Path, source: &str) -> Vec<PathBuf> 
             && i + 1 < n
             && tokens[i + 1].kind == TokKind::Punct('[')
         {
-            if let Some(close_idx) = find_matching(&tokens, i + 1, '[', ']') {
+            if let Some(close_idx) = find_matching(tokens, i + 1, '[', ']') {
                 let attr = &tokens[i + 2..close_idx];
                 if let Some(Token {
                     kind: TokKind::Ident(name),
@@ -1032,22 +1038,28 @@ pub fn analyze_crate_cfg_support(
     }
     rs_files.sort();
 
-    // First pass: load sources and resolve out-of-line `#[cfg(test)] mod foo;` files
-    // transitively so test-only module files do not pollute `--lib` feature graphs.
-    let mut sources: Vec<(PathBuf, String)> = Vec::with_capacity(rs_files.len());
+    // Share each file's tokens between both scans. A later file may declare
+    // an earlier one as test-only, so defer classification until all are read.
+    let mut scans = Vec::with_capacity(rs_files.len());
     let mut test_only_files: BTreeSet<PathBuf> = BTreeSet::new();
     for file in &rs_files {
         let text = fs::read_to_string(file).map_err(|source| RustFrontendError::Io {
             path: file.clone(),
             source,
         })?;
-        for child in find_test_only_child_modules(file, &text) {
+        let tokens = lex_rust(&text);
+        for child in find_test_only_child_modules(file, &tokens) {
             if let Ok(canon) = child.canonicalize() {
                 test_only_files.insert(canon);
             }
             test_only_files.insert(child);
         }
-        sources.push((file.clone(), text));
+        let rel = file
+            .strip_prefix(workspace_root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        scans.push(scan_cfg_tokens(package_name, &rel, &tokens));
     }
     // Also mark any files inside a directory whose `mod.rs` is test-only (e.g. `.../tests/mod.rs`)
     let test_dirs: Vec<PathBuf> = test_only_files
@@ -1062,12 +1074,7 @@ pub fn analyze_crate_cfg_support(
     let mut negated_lib = BTreeSet::new();
     let mut test_only = BTreeSet::new();
 
-    for (file, text) in &sources {
-        let rel = file
-            .strip_prefix(workspace_root)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (file, (sites, envs)) in rs_files.iter().zip(scans) {
         let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
         let file_is_test_only = test_only_files.contains(file)
             || test_only_files.contains(&canon)
@@ -1075,7 +1082,6 @@ pub fn analyze_crate_cfg_support(
                 .iter()
                 .any(|d| file.starts_with(d) || canon.starts_with(d));
 
-        let (sites, envs) = scan_rust_file_cfgs(package_name, &rel, text);
         if !file_is_test_only {
             opaque_env.extend(envs);
         }
@@ -2757,6 +2763,45 @@ mod tests {}
             .unwrap()
             .scope_id;
         assert_ne!(gamma_scope, delta_scope);
+    }
+
+    #[test]
+    fn crate_scan_classifies_guards_after_discovering_later_test_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(
+            src.join("cases.rs"),
+            r#"#[cfg(feature = "test_flag")]
+fn example() { let _ = option_env!("CARGO_FEATURE_TEST_FLAG"); }"#,
+        )
+        .unwrap();
+        fs::write(src.join("empty.rs"), "").unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            r#"#[cfg(test)]
+#[path = "cases.rs"]
+mod tests;
+#[cfg(not(feature = "live"))]
+fn fallback() { let _ = option_env!("CARGO_FEATURE_LIVE"); }"#,
+        )
+        .unwrap();
+
+        let support = analyze_crate_cfg_support(tmp.path(), "demo", tmp.path()).unwrap();
+        assert_eq!(support.source_files_scanned, 3);
+        assert_eq!(support.active_lib_features, ["live"]);
+        assert_eq!(support.negated_lib_features, ["live"]);
+        assert_eq!(support.test_only_features, ["test_flag"]);
+        assert_eq!(
+            support.opaque_env_feature_reads,
+            ["src/lib.rs:5:CARGO_FEATURE_LIVE"]
+        );
+        let sites: Vec<_> = support
+            .guard_sites
+            .iter()
+            .map(|site| (site.file.as_str(), site.line, site.is_test_only))
+            .collect();
+        assert_eq!(sites, [("src/cases.rs", 1, true), ("src/lib.rs", 4, false)]);
     }
 
     #[test]
