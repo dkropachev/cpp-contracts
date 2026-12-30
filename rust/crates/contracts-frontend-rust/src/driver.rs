@@ -104,6 +104,80 @@ impl PinnedDriver {
     }
 }
 
+/// Specific Cargo target kind to extract with `cpp-contracts-rustc-driver` (#530 G-4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RustTargetKind {
+    #[default]
+    Lib,
+    Bin(String),
+    Example(String),
+    Bench(String),
+}
+
+impl RustTargetKind {
+    /// Cargo CLI target selection arguments for this target kind.
+    pub fn cargo_args(&self) -> Vec<String> {
+        match self {
+            Self::Lib => vec!["--lib".to_string()],
+            Self::Bin(name) => vec!["--bin".to_string(), name.clone()],
+            Self::Example(name) => vec!["--example".to_string(), name.clone()],
+            Self::Bench(name) => vec!["--bench".to_string(), name.clone()],
+        }
+    }
+
+    /// Expected `rustc --crate-name` for this target.
+    pub fn target_crate_name(&self, default_pkg: &str) -> String {
+        match self {
+            Self::Lib => default_pkg.replace('-', "_"),
+            Self::Bin(name) | Self::Example(name) | Self::Bench(name) => name.replace('-', "_"),
+        }
+    }
+
+    /// Human-readable label for diagnostics and temp filenames.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Lib => "lib".to_string(),
+            Self::Bin(name) => format!("bin-{name}"),
+            Self::Example(name) => format!("example-{name}"),
+            Self::Bench(name) => format!("bench-{name}"),
+        }
+    }
+}
+
+/// Encode custom `--cfg` flags and raw `rustc` flags into `CARGO_ENCODED_RUSTFLAGS`
+/// (ASCII unit separator `\x1f`), validating against control/NUL injection (#530 G-4).
+pub fn encode_cargo_rustflags(
+    extra_cfgs: &[String],
+    rustflags: &[String],
+) -> Result<Option<String>, RustFrontendError> {
+    let mut parts = Vec::new();
+    for c in extra_cfgs {
+        if c.trim().is_empty()
+            || c.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+        {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid custom --cfg flag `{c}`"
+            )));
+        }
+        parts.push("--cfg".to_string());
+        parts.push(c.clone());
+    }
+    for rf in rustflags {
+        if rf.trim().is_empty() || rf.chars().any(|ch| ch.is_control() || ch == '\0') {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid custom rustflag `{rf}`"
+            )));
+        }
+        parts.push(rf.clone());
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("\x1f")))
+    }
+}
+
 /// Configuration for invoking `cargo` with `RUSTC_WRAPPER=cpp-contracts-rustc-driver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverConfig {
@@ -115,6 +189,9 @@ pub struct DriverConfig {
     pub toolchain: Option<String>,
     pub target_dir: PathBuf,
     pub coverage_mode: bool,
+    pub target_kind: RustTargetKind,
+    pub extra_cfgs: Vec<String>,
+    pub rustflags: Vec<String>,
 }
 
 /// Deterministic Cargo command + environment plan for invoking the pinned driver.
@@ -631,10 +708,22 @@ pub fn build_driver_plan(
         }
         args.push(format!("+{tc}"));
     }
+    match &config.target_kind {
+        RustTargetKind::Lib => {}
+        RustTargetKind::Bin(name) | RustTargetKind::Example(name) | RustTargetKind::Bench(name) => {
+            if !is_safe_cargo_identifier(name) {
+                return Err(RustFrontendError::Driver(format!(
+                    "invalid Cargo target name `{name}`"
+                )));
+            }
+        }
+    }
     args.extend([
         "build".to_string(),
         "--locked".to_string(),
-        "--lib".to_string(),
+    ]);
+    args.extend(config.target_kind.cargo_args());
+    args.extend([
         "--manifest-path".to_string(),
         config.manifest_path.to_string_lossy().to_string(),
         "--target-dir".to_string(),
@@ -667,15 +756,23 @@ pub fn build_driver_plan(
         "CPP_CONTRACTS_RUST_EXTRACT_NONCE".to_string(),
         nonce.clone(),
     );
-    let target_crates: Vec<String> = config
-        .packages
-        .iter()
-        .map(|p| p.replace('-', "_"))
-        .collect();
+    let target_crates: Vec<String> = match &config.target_kind {
+        RustTargetKind::Lib => config
+            .packages
+            .iter()
+            .map(|p| p.replace('-', "_"))
+            .collect(),
+        other => vec![other.target_crate_name(
+            config.packages.first().map(String::as_str).unwrap_or(""),
+        )],
+    };
     env.insert(
         "CPP_CONTRACTS_RUST_TARGET_CRATE".to_string(),
         target_crates.join(","),
     );
+    if let Some(encoded) = encode_cargo_rustflags(&config.extra_cfgs, &config.rustflags)? {
+        env.insert("CARGO_ENCODED_RUSTFLAGS".to_string(), encoded);
+    }
     if config.coverage_mode {
         env.insert("CPP_CONTRACTS_RUST_COVERAGE".to_string(), "1".to_string());
     }
@@ -1082,4 +1179,46 @@ pub fn execute_coverage_plan(
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         receipts,
     })
+}
+
+#[cfg(test)]
+mod target_and_cfg_tests {
+    use super::*;
+
+    #[test]
+    fn target_kind_and_custom_cfgs_encode_into_driver_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("Cargo.toml");
+        fs::write(&manifest, "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        let fake_driver = tmp.path().join("driver");
+        fs::write(&fake_driver, b"#!/bin/sh\n").unwrap();
+        let pinned = PinnedDriver::locate_and_pin(&fake_driver, None).unwrap();
+
+        let cfg = DriverConfig {
+            manifest_path: manifest,
+            packages: vec!["examples".into()],
+            profile: "dev".into(),
+            features: vec![],
+            no_default_features: false,
+            toolchain: None,
+            target_dir: tmp.path().join("target"),
+            coverage_mode: false,
+            target_kind: RustTargetKind::Example("hello-world".into()),
+            extra_cfgs: vec!["custom_unstable".into()],
+            rustflags: vec!["-Cdebuginfo=0".into()],
+        };
+        let plan = build_driver_plan(&cfg, pinned, tmp.path().join("out.json"), "abcd").unwrap();
+        assert!(plan.args.windows(2).any(|w| w == ["--example", "hello-world"]));
+        assert_eq!(
+            plan.env.get("CPP_CONTRACTS_RUST_TARGET_CRATE").map(String::as_str),
+            Some("hello_world")
+        );
+        assert_eq!(
+            plan.env.get("CARGO_ENCODED_RUSTFLAGS").map(String::as_str),
+            Some("--cfg\x1fcustom_unstable\x1f-Cdebuginfo=0")
+        );
+
+        assert!(encode_cargo_rustflags(&["bad flag".into()], &[]).is_err());
+        assert!(encode_cargo_rustflags(&[], &["\0".into()]).is_err());
+    }
 }

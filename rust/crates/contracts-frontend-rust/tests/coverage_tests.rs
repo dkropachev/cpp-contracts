@@ -517,6 +517,9 @@ fn coverage_directory_receipt_reader_and_native_identity_positive_and_negative()
         toolchain: None,
         target_dir: tmp.path().join("target"),
         coverage_mode: true,
+        target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+        extra_cfgs: Vec::new(),
+        rustflags: Vec::new(),
     };
     assert!(build_driver_plan(&cfg_file_out, pinned.clone(), existing_file, "n").is_err());
     let cfg_ambiguous = DriverConfig {

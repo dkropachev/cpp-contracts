@@ -126,6 +126,9 @@ impl Selection {
                 toolchain: Some(channel.into()),
                 target_dir: manager.directory().join(format!("driver-target-{tag}")),
                 coverage_mode: false,
+                target_kind: contracts_frontend_rust::RustTargetKind::Lib,
+                extra_cfgs: Vec::new(),
+                rustflags: Vec::new(),
             };
             let output = manager.directory().join(format!("driver-raw-{tag}.json"));
             let nonce = generate_random_nonce().map_err(|e| e.to_string())?;

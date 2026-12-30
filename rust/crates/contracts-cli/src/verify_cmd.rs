@@ -5,7 +5,7 @@ use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
 use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, verify_driver_toolchain_match,
-    verify_toolchain, DriverConfig, PinnedDriver, PINNED_NIGHTLY,
+    verify_toolchain, DriverConfig, PinnedDriver, RustTargetKind, PINNED_NIGHTLY,
 };
 use contracts_incremental::{
     evaluate_incremental_only_budget, peak_rss_kib, BudgetThresholds, PhaseTelemetry,
@@ -288,6 +288,22 @@ pub fn build_delegated_verify_args(
     if args.include_proc_macros {
         sub.push("--include-proc-macros".to_string());
     }
+    if args.bins {
+        sub.push("--bins".to_string());
+    }
+    if args.examples {
+        sub.push("--examples".to_string());
+    }
+    if args.benches {
+        sub.push("--benches".to_string());
+    }
+    if args.all_targets {
+        sub.push("--all-targets".to_string());
+    }
+    if !args.cfg.is_empty() {
+        sub.push("--cfg".to_string());
+        sub.push(args.cfg.join(","));
+    }
     if !args.features.is_empty() {
         sub.push("--features".to_string());
         sub.push(args.features.join(","));
@@ -359,10 +375,14 @@ pub(crate) fn resolve_rust_driver_binary(
     )
 }
 
-fn resolve_manifest_lib_packages(
+fn resolve_manifest_targets(
     manifest_path: &Path,
+    explicit_package: Option<&str>,
     include_proc_macros: bool,
-) -> Result<Vec<String>, String> {
+    include_bins: bool,
+    include_examples: bool,
+    include_benches: bool,
+) -> Result<Vec<(String, RustTargetKind)>, String> {
     let out = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
         .arg(manifest_path)
@@ -376,39 +396,90 @@ fn resolve_manifest_lib_packages(
     }
     let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))?;
-    let mut pkgs = Vec::new();
+    let mut selected = Vec::new();
     if let Some(arr) = meta.get("packages").and_then(|v| v.as_array()) {
         for pkg in arr {
-            let has_lib = pkg
-                .get("targets")
-                .and_then(|t| t.as_array())
-                .is_some_and(|targets| {
-                    targets.iter().any(|t| {
-                        t.get("kind")
-                            .and_then(|k| k.as_array())
-                            .is_some_and(|kinds| {
-                                kinds.iter().any(|k| match k.as_str() {
-                                    Some("lib" | "rlib" | "cdylib" | "dylib" | "staticlib") => true,
-                                    Some("proc-macro") => include_proc_macros,
-                                    _ => false,
-                                })
-                            })
-                    })
-                });
-            if has_lib {
-                if let Some(name) = pkg.get("name").and_then(|n| n.as_str()) {
-                    pkgs.push(name.to_string());
+            let Some(pkg_name) = pkg.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if let Some(wanted) = explicit_package {
+                if pkg_name != wanted {
+                    continue;
                 }
             }
+            let Some(targets) = pkg.get("targets").and_then(|t| t.as_array()) else {
+                continue;
+            };
+            let mut pkg_targets = Vec::new();
+            for t in targets {
+                let Some(tname) = t.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                let kinds: Vec<&str> = t
+                    .get("kind")
+                    .and_then(|k| k.as_array())
+                    .map(|ks| ks.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let is_lib = kinds
+                    .iter()
+                    .any(|k| matches!(*k, "lib" | "rlib" | "cdylib" | "dylib" | "staticlib"));
+                let is_pm = kinds.contains(&"proc-macro");
+                let is_bin = kinds.contains(&"bin");
+                let is_example = kinds.contains(&"example");
+                let is_bench = kinds.contains(&"bench");
+                if is_lib || (is_pm && (include_proc_macros || explicit_package.is_some())) {
+                    pkg_targets.push((pkg_name.to_string(), RustTargetKind::Lib));
+                } else if is_bin && include_bins {
+                    pkg_targets.push((pkg_name.to_string(), RustTargetKind::Bin(tname.to_string())));
+                } else if is_example && include_examples {
+                    pkg_targets.push((
+                        pkg_name.to_string(),
+                        RustTargetKind::Example(tname.to_string()),
+                    ));
+                } else if is_bench && include_benches {
+                    pkg_targets.push((
+                        pkg_name.to_string(),
+                        RustTargetKind::Bench(tname.to_string()),
+                    ));
+                }
+            }
+            // If an explicit package defines only bin/example/bench targets (no lib) and no
+            // non-lib flag was explicitly passed, fall back to its declared bin/example targets.
+            if pkg_targets.is_empty() && explicit_package.is_some() {
+                for t in targets {
+                    let Some(tname) = t.get("name").and_then(|n| n.as_str()) else {
+                        continue;
+                    };
+                    let kinds: Vec<&str> = t
+                        .get("kind")
+                        .and_then(|k| k.as_array())
+                        .map(|ks| ks.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    if kinds.contains(&"bin") {
+                        pkg_targets.push((pkg_name.to_string(), RustTargetKind::Bin(tname.to_string())));
+                    } else if kinds.contains(&"example") {
+                        pkg_targets.push((
+                            pkg_name.to_string(),
+                            RustTargetKind::Example(tname.to_string()),
+                        ));
+                    } else if kinds.contains(&"bench") {
+                        pkg_targets.push((
+                            pkg_name.to_string(),
+                            RustTargetKind::Bench(tname.to_string()),
+                        ));
+                    }
+                }
+            }
+            selected.extend(pkg_targets);
         }
     }
-    if pkgs.is_empty() {
+    if selected.is_empty() {
         return Err(format!(
-            "manifest `{}` defines no library packages to verify",
+            "manifest `{}` defines no matching Cargo targets to verify",
             manifest_path.display()
         ));
     }
-    Ok(pkgs)
+    Ok(selected)
 }
 
 fn compute_toolchain_digest(pinned: &PinnedDriver, toolchain: &AnTTToolchain) -> String {
@@ -539,10 +610,31 @@ fn verify_rust_manifest(
     reject_symlink_ancestors(&manifest_path, None)
         .map_err(|e| format!("manifest path `{}` failed symlink check: {e}", manifest_path.display()))?;
 
-    let packages = match &args.package {
-        Some(pkg) => vec![pkg.clone()],
-        None => resolve_manifest_lib_packages(&manifest_path, args.include_proc_macros)?,
-    };
+    let cfg_kinds: &[String] = loaded_cfg
+        .and_then(|c| c.features.as_ref())
+        .map(|f| f.target_kinds.as_slice())
+        .unwrap_or(&[]);
+    let want_pm = args.include_proc_macros
+        || args.all_targets
+        || cfg_kinds.iter().any(|k| k == "proc-macro");
+    let want_bins = args.bins || args.all_targets || cfg_kinds.iter().any(|k| k == "bin");
+    let want_examples =
+        args.examples || args.all_targets || cfg_kinds.iter().any(|k| k == "example");
+    let want_benches = args.benches || args.all_targets || cfg_kinds.iter().any(|k| k == "bench");
+    let targets = resolve_manifest_targets(
+        &manifest_path,
+        args.package.as_deref(),
+        want_pm,
+        want_bins,
+        want_examples,
+        want_benches,
+    )?;
+    let packages: Vec<String> = targets
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     let driver_path = resolve_rust_driver_binary(args.driver_bin.as_deref(), root)?;
     let pinned = PinnedDriver::locate_and_pin(&driver_path, None)
@@ -639,7 +731,22 @@ fn verify_rust_manifest(
         })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
-        for pkg in &packages {
+        // Merge profile-configured `cfgs`/`rustflags` from `contracts.toml` with CLI `--cfg` (#530 G-4).
+        let mut cell_cfgs: Vec<String> = loaded_cfg
+            .and_then(|c| c.profiles.get(prof_label))
+            .map(|p| p.cfgs.clone())
+            .unwrap_or_default();
+        for c in &args.cfg {
+            if !cell_cfgs.contains(c) {
+                cell_cfgs.push(c.clone());
+            }
+        }
+        let cell_rustflags: Vec<String> = loaded_cfg
+            .and_then(|c| c.profiles.get(prof_label))
+            .map(|p| p.rustflags.clone())
+            .unwrap_or_default();
+
+        for (target_idx, (pkg, target_kind)) in targets.iter().enumerate() {
             let pkg_features: Vec<String> = cell_features
                 .iter()
                 .filter_map(|f| match f.split_once('/') {
@@ -673,7 +780,10 @@ fn verify_rust_manifest(
                     );
                 }
             }
-            let out_file = work_dir.path().join(format!("extract-{cell_idx}-{pkg}.json"));
+            let out_file = work_dir.path().join(format!(
+                "extract-{cell_idx}-{target_idx}-{pkg}-{}.json",
+                target_kind.label()
+            ));
             let nonce = generate_random_nonce()
                 .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
             let dcfg = DriverConfig {
@@ -685,6 +795,9 @@ fn verify_rust_manifest(
                 toolchain: Some(PINNED_NIGHTLY.to_string()),
                 target_dir: profile_target_dir.clone(),
                 coverage_mode: false,
+                target_kind: target_kind.clone(),
+                extra_cfgs: cell_cfgs.clone(),
+                rustflags: cell_rustflags.clone(),
             };
             let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce.clone())
                 .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
@@ -1174,6 +1287,37 @@ mod tests {
         assert!(mapped.contains(&"--no-cache".to_string()));
         assert!(mapped.contains(&"--budget-report".to_string()));
         assert!(mapped.contains(&"/workspace/build/budget.json".to_string()));
+    }
+
+    #[test]
+    fn delegated_verify_args_forward_non_lib_targets_and_custom_cfgs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cli = Cli::try_parse_from([
+            "contracts",
+            "--root",
+            root.to_str().unwrap(),
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--bins",
+            "--examples",
+            "--benches",
+            "--all-targets",
+            "--cfg",
+            "custom_unstable,extra_flag",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Verify(ref vargs) = cli.command else {
+            panic!("expected Verify command");
+        };
+        let mapped = build_delegated_verify_args(&cli, vargs, root).unwrap();
+        assert!(mapped.contains(&"--bins".to_string()));
+        assert!(mapped.contains(&"--examples".to_string()));
+        assert!(mapped.contains(&"--benches".to_string()));
+        assert!(mapped.contains(&"--all-targets".to_string()));
+        assert!(mapped.contains(&"--cfg".to_string()));
+        assert!(mapped.contains(&"custom_unstable,extra_flag".to_string()));
     }
 
     #[test]

@@ -101,6 +101,7 @@ struct RustMirCacheKeyPayload<'a> {
     boundary_registry_sha256: &'a str,
     crate_name: &'a str,
     debug_assertions: bool,
+    extra_cfgs: Vec<(&'a str, Option<&'a str>)>,
     library_manifest_sha256: &'a str,
     opt_level: &'a str,
     overflow_checks: bool,
@@ -182,11 +183,19 @@ impl RustMirProofCache {
         let raw_function_sha256 = canonical_json_sha256(raw)?;
         let translation_sha256 = canonical_json_sha256(&def.translation)?;
         let annotation_sha256 = canonical_json_sha256(&def.annotation)?;
+        let extra_cfgs: Vec<(&str, Option<&str>)> = report
+            .extraction
+            .cfg
+            .iter()
+            .filter(|(k, _)| k != "feature")
+            .map(|(k, v)| (k.as_str(), v.as_deref()))
+            .collect();
         let payload = RustMirCacheKeyPayload {
             annotation_sha256: &annotation_sha256,
             boundary_registry_sha256: &self.boundary_registry_sha256,
             crate_name: &report.extraction.crate_name,
             debug_assertions: report.extraction.debug_assertions,
+            extra_cfgs,
             library_manifest_sha256: &self.library_manifest_sha256,
             opt_level: &report.extraction.opt_level,
             overflow_checks: report.extraction.overflow_checks,
