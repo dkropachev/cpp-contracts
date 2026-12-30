@@ -932,6 +932,43 @@ fn transitive_includes_handles_comments_strings_cycles_and_rejects_escapes_and_s
 }
 
 #[test]
+fn repeated_include_checks_the_file_even_after_a_match() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let source = root.join("root.hh");
+    fs::write(&source, "#include \"match.hh\"\n#include \"root.hh\"\n").unwrap();
+    fs::write(root.join("match.hh"), "").unwrap();
+
+    // The root has already been expanded. Its self-edge must still open a regular file.
+    let err = contracts_sidecar::includes::any_transitive_include_matches(root, "root.hh", &[], |h| {
+        assert_eq!(h, "match.hh");
+        fs::remove_file(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        true
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        SidecarError::Schema(contracts_schema::SchemaError::NotRegularFile { path }) if path == source
+    ));
+}
+
+#[test]
+fn already_visited_roots_get_pinned_when_included_by_another_file() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.hh"), "#include \"b.hh\"\n#include \"b.hh\"\n").unwrap();
+    fs::write(root.join("b.hh"), "#include \"b.hh\"\n").unwrap();
+    let roots = ["a.hh".to_owned(), "b.hh".to_owned()];
+    let trace = trace_transitive_includes_many(root, &roots, &[]).unwrap();
+    assert_eq!(trace.headers.len(), 1);
+    let header = &trace.headers[0];
+    assert_eq!(header.relpath, "b.hh");
+    assert_eq!(header.sha256, sha256_file(&root.join("b.hh")).unwrap());
+    assert!(trace.external_headers.is_empty());
+}
+
+#[test]
 fn scaffold_creates_merges_preserves_ready_byte_exact_and_never_touches_upstream_sources() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

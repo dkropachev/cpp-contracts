@@ -12,12 +12,12 @@
 //!   `transitive_headers_sha256` digest.
 
 use contracts_schema::{
-    canonical_json_sha256, is_normalized_relpath, read_regular_bytes, reject_symlink_ancestors,
-    sha256_bytes, strict_contained_path,
+    canonical_json_sha256, is_normalized_relpath, open_regular_no_symlink, read_regular_bytes,
+    reject_symlink_ancestors, sha256_bytes, strict_contained_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -448,17 +448,22 @@ pub fn trace_transitive_includes_many(
         repo_root,
         source_relpaths.iter().map(String::as_str),
         include_dirs,
-        |current, candidate, bytes, _| {
+        |current, candidate, path, _| {
             if candidate != current {
                 included_by_any.insert(candidate.to_owned());
             }
-            pinned
-                .entry(candidate.to_owned())
-                .or_insert_with(|| PinnedHeader {
+            // An input root is already visited but can still need its first pin.
+            if let Entry::Vacant(entry) = pinned.entry(candidate.to_owned()) {
+                let bytes = read_regular_bytes(path)?;
+                entry.insert(PinnedHeader {
                     relpath: candidate.to_owned(),
-                    sha256: sha256_bytes(bytes),
+                    sha256: sha256_bytes(&bytes),
                     size_bytes: bytes.len() as u64,
                 });
+            } else {
+                open_regular_no_symlink(path)?;
+            }
+            Ok(())
         },
     )?;
 
@@ -502,7 +507,8 @@ pub fn any_transitive_include_matches(
         repo_root,
         [source_relpath],
         include_dirs,
-        |current, candidate, _, first_visit| {
+        |current, candidate, path, first_visit| {
+            open_regular_no_symlink(path)?;
             if !found
                 && (first_visit
                     || (!tested_root && candidate == source_relpath && candidate != current))
@@ -510,6 +516,7 @@ pub fn any_transitive_include_matches(
                 tested_root |= candidate == source_relpath;
                 found = matches(candidate);
             }
+            Ok(())
         },
     )?;
     Ok(found)
@@ -519,7 +526,7 @@ fn walk_include_edges<'a>(
     repo_root: &Path,
     source_relpaths: impl IntoIterator<Item = &'a str>,
     include_dirs: &[String],
-    mut visit: impl FnMut(&str, &str, &[u8], bool),
+    mut visit: impl FnMut(&str, &str, &Path, bool) -> Result<(), SidecarError>,
 ) -> Result<(), SidecarError> {
     reject_symlink_ancestors(repo_root, None)?;
     let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
@@ -555,7 +562,7 @@ fn walk_include_edges<'a>(
         }
         // Fail closed if root is missing, symlinked, or escapes repo_root.
         let full = strict_contained_path(repo_root, src)?;
-        let _ = read_regular_bytes(&full)?;
+        open_regular_no_symlink(&full)?;
         if visited.insert(src.to_owned()) {
             stack.push(src.to_owned());
         }
@@ -570,12 +577,11 @@ fn walk_include_edges<'a>(
             if let Some(cand_rel) =
                 resolve_include_target(repo_root, &current, &dir, &effective_inc_dirs)?
             {
-                // Always enforce strict containment & no-symlink regular file on every resolved header!
+                // The visitor must open every edge safely, even after a match or on a
+                // repeat visit. Only a new pin needs the contents before expansion.
                 let cand_full = strict_contained_path(repo_root, &cand_rel)?;
-                let cand_bytes = read_regular_bytes(&cand_full)?;
-
                 let first_visit = visited.insert(cand_rel.clone());
-                visit(&current, &cand_rel, &cand_bytes, first_visit);
+                visit(&current, &cand_rel, &cand_full, first_visit)?;
                 if first_visit {
                     stack.push(cand_rel);
                 }
