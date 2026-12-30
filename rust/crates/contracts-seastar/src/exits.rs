@@ -19,7 +19,7 @@ use contracts_frontend_cpp::{
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
 use contracts_schema::{
-    canonical_json_sha256, sha256_file, strict_contained_path, AnnotationStatus,
+    canonical_json_sha256, sha256_bytes, sha256_file, strict_contained_path, AnnotationStatus,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
@@ -88,7 +88,55 @@ fn source_probe_inputs(
 struct TuExitOutput {
     relpath: String,
     include: IncludeProbe,
+    deps: BTreeMap<String, String>,
     summaries: BTreeMap<String, CppExitSummary>,
+}
+
+/// Hash the sorted directory tree of all project & generated include directories
+/// (`root/include`, `root/src`, and any `-idirafter <dir>` in `flags`) so replay
+/// catches any added, removed, or shadowing header file in O(files) without
+/// re-invoking Clang on 100+ individual translation units.
+fn include_tree_sha256(root: &Path, flags: &[String]) -> Result<String, SeastarError> {
+    let mut roots = vec![root.join("include"), root.join("src")];
+    let mut it = flags.iter();
+    while let Some(arg) = it.next() {
+        if arg == "-idirafter" {
+            if let Some(dir) = it.next() {
+                roots.push(std::path::PathBuf::from(dir));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for base in roots {
+        if !base.exists() {
+            continue;
+        }
+        let mut stack = vec![base.clone()];
+        while let Some(dir) = stack.pop() {
+            let mut children = Vec::new();
+            for entry in std::fs::read_dir(&dir).map_err(fail)? {
+                let entry = entry.map_err(fail)?;
+                children.push(entry.path());
+            }
+            children.sort();
+            for path in children {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                let meta = std::fs::symlink_metadata(&path).map_err(fail)?;
+                if meta.is_dir() {
+                    entries.push(format!("d:{rel}"));
+                    stack.push(path);
+                } else {
+                    entries.push(format!("f:{rel}"));
+                }
+            }
+        }
+    }
+    entries.sort();
+    Ok(canonical_json_sha256(&entries)?)
 }
 
 /// Derive minimal targeted Clang `-ast-dump-filter` substrings covering all
@@ -156,6 +204,7 @@ fn run_source_tu_exits(
 
     let filters = ast_dump_filters_for_targets(targets);
     let mut summaries = BTreeMap::new();
+    let mut tu_deps = BTreeMap::new();
     for (pass_idx, filter) in filters.iter().enumerate() {
         let pass_targets: Vec<&TargetBlock> = targets
             .iter()
@@ -210,6 +259,7 @@ fn run_source_tu_exits(
                     "dependencies changed during exits extraction of {rel} in {profile}"
                 )));
             }
+            tu_deps = deps;
         }
         summaries.extend(pass_found);
     }
@@ -217,6 +267,7 @@ fn run_source_tu_exits(
     Ok(TuExitOutput {
         relpath: rel.to_string(),
         include,
+        deps: tu_deps,
         summaries,
     })
 }
@@ -440,6 +491,7 @@ pub(crate) fn verify(
     tu_outputs.sort_by(|a, b| a.relpath.cmp(&b.relpath));
 
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
+    let mut source_dep_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for out in tu_outputs {
         let before = verified_items.len();
         for (id, summary) in out.summaries {
@@ -472,6 +524,7 @@ pub(crate) fn verify(
             }
         }
         if verified_items.len() > before {
+            source_dep_keys.insert(out.relpath.clone(), out.deps.into_keys().collect());
             source_probes.insert(out.relpath, out.include);
         }
     }
@@ -730,13 +783,16 @@ pub(crate) fn verify(
         )));
     }
 
+    let inc_tree_sha = include_tree_sha256(root, &flags)?;
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
         "flags": flags,
+        "include_tree_sha256": inc_tree_sha,
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
         "source_probes": source_probes,
+        "source_dep_keys": source_dep_keys,
         "class_counts": class_counts,
         "closure_summary": closure_summary,
         "progress_summary": progress_summary,
@@ -852,6 +908,12 @@ pub(crate) fn replay(
         )));
     }
     let flags = &batch.flags;
+    let live_tree_sha = include_tree_sha256(root, flags)?;
+    if ev["include_tree_sha256"].as_str() != Some(live_tree_sha.as_str()) {
+        return Err(fail(format!(
+            "exits include tree changed in {profile}, repeat extraction"
+        )));
+    }
 
     if !ev["header_probe_inputs"].is_null() {
         let header_src = ev["header_probe"]
@@ -868,45 +930,82 @@ pub(crate) fn replay(
     let probes = ev["source_probes"]
         .as_object()
         .ok_or_else(|| fail("missing exits source_probes"))?;
-    let work: Vec<(&str, &Value)> = probes.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let queue = Mutex::new(VecDeque::from(work));
-    let err: Mutex<Option<SeastarError>> = Mutex::new(None);
-    let worker_count = 4usize.min(
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1),
-    );
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                if err.lock().expect("err lock").is_some() {
-                    break;
-                }
-                let next = { queue.lock().expect("exits replay queue").pop_front() };
-                let Some((rel, entry)) = next else {
-                    break;
-                };
-                let check = || -> Result<(), SeastarError> {
-                    let fresh = source_probe_inputs(root, &compiler, flags, rel)?;
-                    if serde_json::to_value(fresh)? != *entry {
-                        return Err(fail(format!(
-                            "exits source TU inputs changed for {rel} in {profile}, repeat extraction"
-                        )));
-                    }
-                    Ok(())
-                };
-                if let Err(e) = check() {
-                    let mut slot = err.lock().expect("err lock");
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                    break;
-                }
-            });
+    let dep_keys = ev["source_dep_keys"]
+        .as_object()
+        .ok_or_else(|| fail("missing exits source_dep_keys"))?;
+    if probes.len() != dep_keys.len() {
+        return Err(fail(format!(
+            "exits source_probes/source_dep_keys mismatch in {profile}"
+        )));
+    }
+
+    // Verify every probed source TU's live source SHA-256, probe text SHA-256,
+    // and full transitive dependency closure SHA-256 (caching each unique file
+    // hash once per profile replay).
+    let mut sha_cache: BTreeMap<String, String> = BTreeMap::new();
+    for (rel, entry) in probes {
+        let expected_probe = format!("#include \"{}\"\n", probe_relpath(rel));
+        if entry["probe"].as_str() != Some(expected_probe.as_str())
+            || entry["probe_inputs"]["probe_sha256"].as_str()
+                != Some(sha256_bytes(expected_probe.as_bytes()).as_str())
+        {
+            return Err(fail(format!(
+                "exits source probe mismatch for {rel} in {profile}"
+            )));
         }
-    });
-    if let Some(e) = err.into_inner().expect("err lock") {
-        return Err(e);
+        let live_src_sha = match sha_cache.get(rel) {
+            Some(sha) => sha.clone(),
+            None => {
+                let sha = sha256_file(&strict_contained_path(root, rel)?)?;
+                sha_cache.insert(rel.clone(), sha.clone());
+                sha
+            }
+        };
+        if entry["source_sha256"].as_str() != Some(live_src_sha.as_str()) {
+            return Err(fail(format!(
+                "exits source file changed for {rel} in {profile}, repeat extraction"
+            )));
+        }
+        let keys = dep_keys
+            .get(rel)
+            .and_then(Value::as_array)
+            .ok_or_else(|| fail(format!("missing exits dep keys for {rel} in {profile}")))?;
+        let mut live_deps = BTreeMap::new();
+        for key_val in keys {
+            let key = key_val
+                .as_str()
+                .ok_or_else(|| fail("invalid exits dep key"))?;
+            let dep_sha = match sha_cache.get(key) {
+                Some(sha) => sha.clone(),
+                None => {
+                    let path = if Path::new(key).is_absolute() {
+                        Path::new(key).canonicalize().map_err(fail)?
+                    } else {
+                        if Path::new(key)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return Err(fail(format!("invalid exits dep path {key}")));
+                        }
+                        let canon = root.join(key).canonicalize().map_err(fail)?;
+                        if !canon.starts_with(root) {
+                            return Err(fail(format!("exits dep path escapes root: {key}")));
+                        }
+                        canon
+                    };
+                    let sha = sha256_file(&path)?;
+                    sha_cache.insert(key.to_string(), sha.clone());
+                    sha
+                }
+            };
+            live_deps.insert(key.to_string(), dep_sha);
+        }
+        let live_deps_sha = canonical_json_sha256(&live_deps)?;
+        if entry["probe_inputs"]["dependencies_sha256"].as_str() != Some(live_deps_sha.as_str()) {
+            return Err(fail(format!(
+                "exits source TU dependencies changed for {rel} in {profile}, repeat extraction"
+            )));
+        }
     }
     Ok(())
 }
@@ -1009,9 +1108,17 @@ mod tests {
         }));
         let batch = crate::probes::Batch::new("c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &batch, &report).unwrap();
-        // Negative control: tampering with header probe digest must fail replay.
+        // Negative controls: tampering with header probe digest, include tree digest,
+        // or source TU dependency closure digest must all fail replay.
         let mut tampered = report.clone();
         tampered["evidence"]["header_probe_inputs"]["preprocessed_sha256"] = json!("0".repeat(64));
         assert!(replay(&root, &batch, &tampered).is_err());
+        let mut tampered_tree = report.clone();
+        tampered_tree["evidence"]["include_tree_sha256"] = json!("0".repeat(64));
+        assert!(replay(&root, &batch, &tampered_tree).is_err());
+        let mut tampered_src = report.clone();
+        tampered_src["evidence"]["source_probes"]["src/core/file.cc"]["probe_inputs"]
+            ["dependencies_sha256"] = json!("0".repeat(64));
+        assert!(replay(&root, &batch, &tampered_src).is_err());
     }
 }
