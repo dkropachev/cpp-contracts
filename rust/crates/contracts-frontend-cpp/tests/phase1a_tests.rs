@@ -554,6 +554,9 @@ fn native_replay_vfs_depfile_embed_fd_pinning_and_clang_query() {
     assert_eq!(benign_cands.len(), 1); // Only the `#embed` inside #define STR(embed)
     let mut benign_bufs = BTreeMap::new();
     benign_bufs.insert(benign_path_str, benign.to_vec());
+    let another = tmp.path().join("another.cc");
+    fs::write(&another, benign).unwrap();
+    benign_bufs.insert(another.to_string_lossy().into_owned(), benign.to_vec());
     let guard_ok = run_embed_raw_token_guard(
         &clang_bin,
         tmp.path(),
@@ -563,7 +566,12 @@ fn native_replay_vfs_depfile_embed_fd_pinning_and_clang_query() {
         Duration::from_secs(30),
     )
     .unwrap();
-    assert_eq!(guard_ok.non_directive_candidates.len(), 1);
+    assert_eq!(guard_ok.checked_files, 2);
+    assert_eq!(guard_ok.non_directive_candidates.len(), 2);
+    assert_eq!(
+        guard_ok.non_directive_candidates[0].source,
+        another.to_string_lossy()
+    );
     assert!(!guard_ok.non_directive_candidates[0].start_of_line);
 
     // Inactive `#embed` inside `#if 0` MUST STILL BE REJECTED!
@@ -604,11 +612,13 @@ fn native_replay_vfs_depfile_embed_fd_pinning_and_clang_query() {
     assert_eq!(plan.transaction_count, 1);
 
     let fake_out = "Match #1:\n\n/repo/a.cc:4:5: note: \"owner-functiondecl\" binds here\n/repo/a.cc:2:1: note: expanded from macro 'M'\n1 match.\n";
-    let secs = parse_clang_query_sections(fake_out, 1).unwrap();
-    let diag = parse_clang_query_diagnostic(&secs[0][0], &["owner-functiondecl"]).unwrap();
+    let secs = parse_clang_query_sections(fake_out.to_owned(), 1).unwrap();
+    let diag =
+        parse_clang_query_diagnostic(secs.match_lines(0, 0).unwrap(), &["owner-functiondecl"])
+            .unwrap();
     assert_eq!(diag["owner-functiondecl"].len(), 2);
     // Nonsequential match rejected
-    assert!(parse_clang_query_sections("Match #2:\n1 match.\n", 1).is_err());
+    assert!(parse_clang_query_sections("Match #2:\n1 match.\n".to_owned(), 1).is_err());
 
     if let Some(cq_bin) = find_clang_query() {
         let cov_dir = repo_root().join("tests/fixtures/coverage");
@@ -626,7 +636,7 @@ fn native_replay_vfs_depfile_embed_fd_pinning_and_clang_query() {
             "set output diag".to_string(),
             r#"match functionDecl(hasName("increment")).bind("owner-functiondecl")"#.to_string(),
         ];
-        let (_raw, parsed_secs, receipt) = invoke_clang_query(
+        let (parsed_secs, receipt) = invoke_clang_query(
             &cq_bin,
             &cov_dir,
             &cc_abs,
@@ -639,7 +649,11 @@ fn native_replay_vfs_depfile_embed_fd_pinning_and_clang_query() {
         )
         .unwrap();
         assert_eq!(receipt.section_count, 1);
-        assert!(!parsed_secs[0].is_empty());
+        assert!(parsed_secs.match_count(0).unwrap() > 0);
+        assert_eq!(
+            receipt.raw_output_sha256,
+            sha256_bytes(parsed_secs.raw_output().as_bytes())
+        );
     }
 }
 
@@ -1401,4 +1415,72 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
     assert_eq!(first["demo::connect"].id, renamed["demo::connect"].id);
     assert_ne!(first["demo::connect"].id, changed["demo::connect"].id);
     assert!(first["demo::plain"].constraints.is_empty());
+}
+
+#[test]
+fn scalar_closures_take_the_nearest_failure_with_unsupported_winning_ties() {
+    use ExtractionStatus::{Extracted, Incomplete, Unsupported};
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("external.hh"), "int external(int);\n").unwrap();
+    fs::write(
+        tmp.path().join("closures.cc"),
+        r#"
+#include "external.hh"
+int missing(int);
+int unsupported(int x) { switch (x) { default: return 0; } }
+int via_missing(int x) { return missing(x); }
+int via_unsupported(int x) { return unsupported(x); }
+int tie(int x) { return x ? via_missing(x) : via_unsupported(x); }
+int nearer(int x) { return x ? missing(x) : via_unsupported(x); }
+int outside(int x) { return external(x); }
+int cycle(int);
+int back(int x) { return cycle(x); }
+int cycle(int x) { return x ? back(x) : outside(x); }
+int recursive(int x) { return x ? recursive(x) : 0; }
+int pure(int x) { return x + x + x + x + x + x; }
+int effect(int x) { return ((x = 1), 3) + x; }
+"#,
+    )
+    .unwrap();
+    let report = extract_scalar_ir_from_file(
+        &find_clang_driver(),
+        tmp.path(),
+        Path::new("closures.cc"),
+        "c++23-dev",
+        &["-std=c++23".to_string()],
+        None,
+    )
+    .unwrap();
+    let functions = &report.profiles[0].functions;
+    assert!(functions.windows(2).all(|pair| pair[0].id < pair[1].id));
+    for function in functions {
+        assert_eq!(
+            function.ir_fingerprint,
+            contracts_frontend_cpp::compute_function_ir_fingerprint(function).unwrap()
+        );
+    }
+    for (name, status) in [
+        ("tie", Unsupported),
+        ("nearer", Incomplete),
+        ("outside", Incomplete),
+        ("cycle", Incomplete),
+        ("back", Incomplete),
+        ("recursive", Extracted),
+        ("pure", Extracted),
+    ] {
+        let function = functions.iter().find(|f| f.qualified_name == name).unwrap();
+        assert_eq!(function.extraction_status, Extracted, "{name}");
+        assert_eq!(function.closure_status, status, "{name}");
+    }
+    let effect = functions
+        .iter()
+        .find(|f| f.qualified_name == "effect")
+        .unwrap();
+    assert_eq!(effect.extraction_status, Unsupported);
+    assert!(effect
+        .unsupported_reason
+        .as_deref()
+        .unwrap()
+        .contains("unsequenced effectful"));
 }
