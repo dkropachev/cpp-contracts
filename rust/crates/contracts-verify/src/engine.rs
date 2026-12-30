@@ -62,6 +62,14 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         self.boundaries.as_ref()
     }
 
+    /// Canonical SHA-256 of the loaded `#219` boundary registry (or deterministic digest of `"none"`).
+    pub fn boundary_registry_sha256(&self) -> Result<String, VerifyError> {
+        match &self.boundaries {
+            Some((reg, _)) => Ok(contracts_schema::canonical_json_sha256(reg)?),
+            None => Ok(contracts_schema::sha256_bytes(b"none")),
+        }
+    }
+
     /// Verify a single `VerificationTarget` fail-closed.
     pub fn verify_target(&self, target: &VerificationTarget) -> Result<TargetVerdict, VerifyError> {
         // 1. Pre-flight integrity check (rejects internal axioms immediately).

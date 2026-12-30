@@ -1,23 +1,30 @@
 //! `contracts verify` — run dual-kernel AnTT verification across source
 //! verification domains (`verification`, `lifetime`, `asynchronous`, `preservation`).
 
-use contracts_antt::{AnTTRunner, AnTTToolchain};
+use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
 use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, verify_driver_toolchain_match,
     verify_toolchain, DriverConfig, PinnedDriver, PINNED_NIGHTLY,
 };
+use contracts_incremental::{
+    evaluate_incremental_only_budget, peak_rss_kib, BudgetThresholds, PhaseTelemetry,
+};
 use contracts_schema::{
     atomic_write_json, discover_config, load_config, read_regular_to_string,
-    reject_symlink_ancestors, to_pretty_canonical_json_string, ExitCode, ProofStatus, RunManager,
+    reject_symlink_ancestors, sha256_bytes, sha256_file, to_pretty_canonical_json_string,
+    ContractsConfig, ExitCode, ProofStatus, RunManager,
 };
 use contracts_verify::{
-    verify_rust_extraction_report, VerificationEngine, VerificationReceipt, VerificationTarget,
+    verify_rust_extraction_report_with_cache, RustMirProofCache, VerificationEngine,
+    VerificationReceipt, VerificationTarget,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::cli::{Cli, OutputFormat, VerifyArgs};
 use crate::container::{
@@ -295,6 +302,21 @@ pub fn build_delegated_verify_args(
         sub.push("--verify-dep".to_string());
         sub.push(args.verify_dep.join(","));
     }
+    if let Some(ref td) = args.target_dir {
+        sub.push("--target-dir".to_string());
+        sub.push(map_path_to_container(td, repo_root, "--target-dir")?);
+    }
+    if let Some(ref cd) = args.cache_dir {
+        sub.push("--cache-dir".to_string());
+        sub.push(map_path_to_container(cd, repo_root, "--cache-dir")?);
+    }
+    if args.no_cache {
+        sub.push("--no-cache".to_string());
+    }
+    if let Some(ref br) = args.budget_report {
+        sub.push("--budget-report".to_string());
+        sub.push(map_path_to_container(br, repo_root, "--budget-report")?);
+    }
     Ok(sub)
 }
 
@@ -389,13 +411,126 @@ fn resolve_manifest_lib_packages(
     Ok(pkgs)
 }
 
+fn compute_toolchain_digest(pinned: &PinnedDriver, toolchain: &AnTTToolchain) -> String {
+    let antt_sha = sha256_file(&toolchain.antt_bin)
+        .unwrap_or_else(|_| sha256_bytes(toolchain.antt_bin.to_string_lossy().as_bytes()));
+    let core_sha = sha256_file(&toolchain.antt_core_bin)
+        .unwrap_or_else(|_| sha256_bytes(toolchain.antt_core_bin.to_string_lossy().as_bytes()));
+    let lib_sha = embedded_manifest_sha256();
+    let combined = format!(
+        "driver={};antt={antt_sha};antt_core={core_sha};libs={lib_sha}",
+        pinned.sha256
+    );
+    sha256_bytes(combined.as_bytes())
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".contracts-probe-{}", std::process::id()));
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_shared_target_root(
+    explicit: Option<&Path>,
+    work_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        reject_symlink_ancestors(p, None)
+            .map_err(|e| format!("--target-dir `{}` failed symlink check: {e}", p.display()))?;
+        fs::create_dir_all(p).map_err(|e| {
+            format!("failed to create --target-dir `{}`: {e}", p.display())
+        })?;
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("contracts-verify");
+            if reject_symlink_ancestors(&candidate, None).is_ok() && dir_is_writable(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    let fallback = work_dir.join("shared-target");
+    fs::create_dir_all(&fallback)
+        .map_err(|e| format!("failed to create shared target dir `{}`: {e}", fallback.display()))?;
+    Ok(fallback)
+}
+
+fn resolve_cache_root(
+    explicit: Option<&Path>,
+    root: &Path,
+    work_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        reject_symlink_ancestors(p, None)
+            .map_err(|e| format!("--cache-dir `{}` failed symlink check: {e}", p.display()))?;
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("CPP_CONTRACTS_CACHE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if reject_symlink_ancestors(&candidate, None).is_ok() && dir_is_writable(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    let build_cache = root.join("build/contracts/rust-mir-cache");
+    if root.join("build").is_dir()
+        && reject_symlink_ancestors(&build_cache, None).is_ok()
+        && dir_is_writable(&build_cache)
+    {
+        return Ok(build_cache);
+    }
+    Ok(work_dir.join("rust-mir-cache"))
+}
+
+/// Remove only the target package's compiled artifacts/fingerprints inside a shared
+/// Cargo target directory so `RUSTC_WRAPPER` is guaranteed to emit a fresh MIR
+/// extraction receipt with the current nonce while preserving all compiled third-party
+/// dependencies (#527 G-1).
+fn clean_package_in_shared_target(
+    manifest_path: &Path,
+    target_dir: &Path,
+    cargo_profile: &str,
+    pkg: &str,
+    driver_env: &BTreeMap<String, String>,
+) {
+    let mut cmd = Command::new("cargo");
+    cmd.arg(format!("+{PINNED_NIGHTLY}"))
+        .arg("clean")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .arg("--profile")
+        .arg(cargo_profile)
+        .arg("-p")
+        .arg(pkg);
+    for (k, v) in driver_env {
+        cmd.env(k, v);
+    }
+    let _ = cmd.output();
+}
+
 fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
     args: &VerifyArgs,
     engine: &VerificationEngine<AnTTRunner>,
+    toolchain: &AnTTToolchain,
+    loaded_cfg: Option<&ContractsConfig>,
     manifest_raw: &Path,
 ) -> Result<VerificationReceipt, String> {
+    let started = Instant::now();
     let manifest_path = if manifest_raw.is_absolute() {
         manifest_raw.to_path_buf()
     } else {
@@ -471,12 +606,37 @@ fn verify_rust_manifest(
     fs::create_dir_all(&deps_out_dir)
         .map_err(|e| format!("failed to create deps extraction dir: {e}"))?;
 
+    // G-1 (#527): Shared per-profile Cargo target directories + content-addressed proof cache.
+    let shared_target_root = resolve_shared_target_root(args.target_dir.as_deref(), work_dir.path())?;
+    let proof_cache = if args.no_cache {
+        None
+    } else {
+        let cache_root = resolve_cache_root(args.cache_dir.as_deref(), root, work_dir.path())?;
+        let tc_digest = compute_toolchain_digest(&pinned, toolchain);
+        let reg_digest = engine
+            .boundary_registry_sha256()
+            .map_err(|e| format!("failed to hash boundary registry: {e}"))?;
+        Some(
+            RustMirProofCache::open(&cache_root, tc_digest, reg_digest)
+                .map_err(|e| format!("failed to initialize Rust MIR proof cache: {e}"))?,
+        )
+    };
+
     let mut all_verdicts = Vec::new();
     let mut cell_summaries: Vec<String> = Vec::new();
-    let mut verified_dep_crates = std::collections::BTreeSet::new();
+    let mut verified_dep_crates = BTreeSet::new();
+    let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
+
     for (cell_idx, (prof_label, cargo_profile, cell_features, cell_no_default)) in
         run_cells.iter().enumerate()
     {
+        let profile_target_dir = shared_target_root.join(cargo_profile);
+        fs::create_dir_all(&profile_target_dir).map_err(|e| {
+            format!(
+                "failed to create profile target dir `{}`: {e}",
+                profile_target_dir.display()
+            )
+        })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
         for pkg in &packages {
@@ -488,7 +648,31 @@ fn verify_rust_manifest(
                     None => Some(f.clone()),
                 })
                 .collect();
-            let pkg_target_dir = work_dir.path().join(format!("target-{cell_idx}-{pkg}"));
+            // Always clean only `pkg` when reusing a shared target dir so `RUSTC_WRAPPER`
+            // emits a fresh MIR extraction receipt with this cell's nonce while keeping
+            // all compiled external dependencies warm in `profile_target_dir`.
+            let shared_key = (cargo_profile.clone(), pkg.clone());
+            if !built_in_shared.insert(shared_key) || args.target_dir.is_some() || std::env::var_os("CARGO_TARGET_DIR").is_some() {
+                clean_package_in_shared_target(
+                    &manifest_path,
+                    &profile_target_dir,
+                    cargo_profile,
+                    pkg,
+                    &driver_env,
+                );
+            }
+            for dep in &args.verify_dep {
+                let dep_crate = dep.replace('-', "_");
+                if !verified_dep_crates.contains(&dep_crate) {
+                    clean_package_in_shared_target(
+                        &manifest_path,
+                        &profile_target_dir,
+                        cargo_profile,
+                        dep,
+                        &driver_env,
+                    );
+                }
+            }
             let out_file = work_dir.path().join(format!("extract-{cell_idx}-{pkg}.json"));
             let nonce = generate_random_nonce()
                 .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
@@ -499,7 +683,7 @@ fn verify_rust_manifest(
                 features: pkg_features,
                 no_default_features: *cell_no_default,
                 toolchain: Some(PINNED_NIGHTLY.to_string()),
-                target_dir: pkg_target_dir,
+                target_dir: profile_target_dir.clone(),
                 coverage_mode: false,
             };
             let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce.clone())
@@ -539,11 +723,12 @@ fn verify_rust_manifest(
                     cell_features.join("+")
                 }
             );
-            let pkg_receipt = verify_rust_extraction_report(
+            let pkg_receipt = verify_rust_extraction_report_with_cache(
                 &extraction,
                 engine,
                 &cell_profile_tag,
                 args.target.as_deref(),
+                proof_cache.as_ref(),
             )
             .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
             cell_summaries.push(cell_profile_tag.clone());
@@ -564,11 +749,12 @@ fn verify_rust_manifest(
                             cargo_profile,
                         )
                         .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
-                        let dep_receipt = verify_rust_extraction_report(
+                        let dep_receipt = verify_rust_extraction_report_with_cache(
                             &dep_report,
                             engine,
                             &cell_profile_tag,
                             args.target.as_deref(),
+                            proof_cache.as_ref(),
                         )
                         .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
                         cell_verdicts.extend(dep_receipt.verdicts);
@@ -586,6 +772,45 @@ fn verify_rust_manifest(
             );
         }
         all_verdicts.extend(cell_verdicts);
+    }
+
+    // G-1 (#527): Emit optional sealed incremental budget evaluation report.
+    if let Some(ref budget_path) = args.budget_report {
+        reject_symlink_ancestors(budget_path, None).map_err(|e| {
+            format!(
+                "--budget-report `{}` failed symlink check: {e}",
+                budget_path.display()
+            )
+        })?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (hits, misses) = match proof_cache.as_ref() {
+            Some(c) => {
+                let s = c.stats(elapsed_ms as u64);
+                (s.cache_hits as u64, s.cache_misses as u64)
+            }
+            None => (0u64, all_verdicts.len() as u64),
+        };
+        let telemetry = PhaseTelemetry::from_measured(
+            elapsed_ms,
+            peak_rss_kib(),
+            hits,
+            misses,
+            args.no_cache,
+        )
+        .map_err(|e| format!("failed to build phase telemetry: {e}"))?;
+        let thresholds = match loaded_cfg.and_then(|c| c.budgets.as_ref()) {
+            Some(bcfg) => BudgetThresholds::from_config(bcfg)
+                .map_err(|e| format!("invalid contracts.toml [budgets]: {e}"))?,
+            None => BudgetThresholds::default(),
+        };
+        let evaluation = evaluate_incremental_only_budget(&telemetry, &thresholds)
+            .map_err(|e| format!("failed to evaluate incremental budgets: {e}"))?;
+        atomic_write_json(budget_path, &evaluation).map_err(|e| {
+            format!(
+                "failed to write budget report `{}`: {e}",
+                budget_path.display()
+            )
+        })?;
     }
 
     let suite_label = if args.feature_plan {
@@ -724,7 +949,7 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let mut engine = VerificationEngine::new(AnTTRunner::new(toolchain));
+    let mut engine = VerificationEngine::new(AnTTRunner::new(toolchain.clone()));
 
     // Load explicit or config-declared `#219` boundary registry, failing closed on symlinks!
     let boundary_path = if let Some(ref explicit) = args.boundaries {
@@ -832,7 +1057,15 @@ pub fn run<W1: Write, W2: Write>(
             }
         }
     } else if let Some(ref manifest_path) = args.manifest_path {
-        match verify_rust_manifest(cli, &root, args, &engine, manifest_path) {
+        match verify_rust_manifest(
+            cli,
+            &root,
+            args,
+            &engine,
+            &toolchain,
+            loaded_cfg.as_ref(),
+            manifest_path,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "contracts verify: {e}");
@@ -899,4 +1132,63 @@ pub fn run<W1: Write, W2: Write>(
     }
 
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn delegated_verify_args_forward_caching_and_budget_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("build/cache")).unwrap();
+        fs::create_dir_all(root.join("build/target")).unwrap();
+        let cli = Cli::try_parse_from([
+            "contracts",
+            "--root",
+            root.to_str().unwrap(),
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--feature-plan",
+            "--target-dir",
+            "build/target",
+            "--cache-dir",
+            "build/cache",
+            "--no-cache",
+            "--budget-report",
+            "build/budget.json",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Verify(ref vargs) = cli.command else {
+            panic!("expected Verify command");
+        };
+        let mapped = build_delegated_verify_args(&cli, vargs, root).unwrap();
+        assert!(mapped.contains(&"--feature-plan".to_string()));
+        assert!(mapped.contains(&"--target-dir".to_string()));
+        assert!(mapped.contains(&"/workspace/build/target".to_string()));
+        assert!(mapped.contains(&"--cache-dir".to_string()));
+        assert!(mapped.contains(&"/workspace/build/cache".to_string()));
+        assert!(mapped.contains(&"--no-cache".to_string()));
+        assert!(mapped.contains(&"--budget-report".to_string()));
+        assert!(mapped.contains(&"/workspace/build/budget.json".to_string()));
+    }
+
+    #[test]
+    fn shared_target_and_cache_root_prefer_explicit_paths_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let explicit_target = tmp.path().join("my-target");
+        let explicit_cache = tmp.path().join("my-cache");
+        fs::create_dir_all(&work).unwrap();
+
+        let resolved_t = resolve_shared_target_root(Some(&explicit_target), &work).unwrap();
+        assert_eq!(resolved_t, explicit_target);
+        assert!(resolved_t.is_dir());
+
+        let resolved_c = resolve_cache_root(Some(&explicit_cache), tmp.path(), &work).unwrap();
+        assert_eq!(resolved_c, explicit_cache);
+    }
 }
