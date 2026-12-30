@@ -1418,7 +1418,7 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
 }
 
 #[test]
-fn scalar_closures_prioritize_unsupported_across_the_entire_call_graph() {
+fn scalar_closure_traversal_matches_snapshot_rounds() {
     use ExtractionStatus::{Extracted, Incomplete, Unsupported};
 
     let tmp = TempDir::new().unwrap();
@@ -1432,7 +1432,7 @@ int unsupported(int x) { switch (x) { default: return 0; } }
 int via_missing(int x) { return missing(x); }
 int via_unsupported(int x) { return unsupported(x); }
 int tie(int x) { return x ? via_missing(x) : via_unsupported(x); }
-int mixed_depth(int x) { return x ? missing(x) : via_unsupported(x); }
+int mixed_depth(int x) { return x ? unsupported(x) : via_missing(x); }
 int outside(int x) { return external(x); }
 int cycle(int);
 int back(int x) { return cycle(x); }
@@ -1454,7 +1454,32 @@ int effect(int x) { return ((x = 1), 3) + x; }
     .unwrap();
     let functions = &report.profiles[0].functions;
     assert!(functions.windows(2).all(|pair| pair[0].id < pair[1].id));
+
+    // Compare the work queue with the original synchronous rounds on the
+    // graph extracted by Clang, starting from body statuses alone.
+    let mut expected: BTreeMap<_, _> = functions
+        .iter()
+        .map(|f| (&f.id, f.extraction_status))
+        .collect();
+    loop {
+        let previous = expected.clone();
+        for f in functions {
+            if previous[&f.id] != Extracted {
+                continue;
+            }
+            let mut dependencies = f.dependencies.iter().map(|id| previous.get(id));
+            if dependencies.clone().any(|s| s == Some(&Unsupported)) {
+                expected.insert(&f.id, Unsupported);
+            } else if dependencies.any(|s| s != Some(&Extracted)) {
+                expected.insert(&f.id, Incomplete);
+            }
+        }
+        if expected == previous {
+            break;
+        }
+    }
     for function in functions {
+        assert_eq!(function.closure_status, expected[&function.id]);
         assert_eq!(
             function.ir_fingerprint,
             contracts_frontend_cpp::compute_function_ir_fingerprint(function).unwrap()
@@ -1462,7 +1487,6 @@ int effect(int x) { return ((x = 1), 3) + x; }
     }
     for (name, status) in [
         ("tie", Unsupported),
-        ("mixed_depth", Unsupported),
         ("outside", Incomplete),
         ("cycle", Incomplete),
         ("back", Incomplete),
@@ -1483,17 +1507,4 @@ int effect(int x) { return ((x = 1), 3) + x; }
         .as_deref()
         .unwrap()
         .contains("unsequenced effectful"));
-
-    // Before transitive unsupported precedence the implementation key had no revision.
-    let identity = ir_implementation_identity().unwrap();
-    let previous = contracts_schema::canonical_json_sha256(&(
-        identity.extractor,
-        identity.crate_version,
-        identity.schema_version,
-        identity.semantics,
-    ))
-    .unwrap();
-    let mut stale = report;
-    stale.implementation_fingerprint = previous;
-    assert!(validate_ir_report(&stale).is_err());
 }

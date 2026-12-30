@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::error::CppFrontendError;
-use crate::ir::identity::{compute_function_ir_fingerprint, current_identity};
+use crate::ir::identity::{compute_function_ir_fingerprint, ir_implementation_identity};
 use crate::ir::schema::{
     validate_ir_function, validate_ir_report, ExtractionStatus, IrCatchHandler, IrCleanupPolicy,
     IrDomain, IrExceptionLifetime, IrExpr, IrFunction, IrPlace, IrProfile, IrReport, IrSourceLoc,
@@ -1417,9 +1417,8 @@ fn lower_functions(ast: &Value, source_file: &str) -> Result<Vec<IrFunction>, Cp
     Ok(functions)
 }
 
-// Functions are sorted by canonical ID. Process every caller reachable from
-// unsupported seeds before any incomplete seed (docs/ir/v1.md). This lets us
-// finalize each caller on its first visit, including in recursive cycles.
+// Functions are sorted by canonical ID. The nearest failing dependency wins.
+// Queue unsupported seeds first so they also win ties at each subsequent depth.
 fn propagate_closure_status(functions: &mut [IrFunction]) {
     use ExtractionStatus::{Extracted, Incomplete, Unsupported};
 
@@ -1447,7 +1446,7 @@ fn propagate_closure_status(functions: &mut [IrFunction]) {
         for &caller in &callers[target] {
             if functions[caller].closure_status == Extracted {
                 functions[caller].closure_status = status;
-                pending.push_front((caller, status));
+                pending.push_back((caller, status));
             }
         }
     }
@@ -1474,11 +1473,12 @@ pub fn extract_scalar_ir_from_file(
     )?;
     let source_key = source_file.to_string_lossy().into_owned();
     let functions = lower_functions(&ast, &source_key)?;
+    let impl_id = ir_implementation_identity()?;
     let report = IrReport {
         schema_version: IR_SCHEMA_VERSION,
         kind: "verification-ir".to_string(),
         semantics: IR_SEMANTICS.to_string(),
-        implementation_fingerprint: current_identity()?.fingerprint.clone(),
+        implementation_fingerprint: impl_id.fingerprint,
         source_revision,
         profiles: vec![IrProfile {
             id: profile_id.to_string(),
