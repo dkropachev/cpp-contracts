@@ -124,6 +124,11 @@ pub enum Read {
         value: u128,
         op: String,
     },
+    IfNonNullDerefMember {
+        ptr: String,
+        member: String,
+        else_val: u128,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -163,6 +168,10 @@ pub enum Member {
         field: String,
         parameters: Vec<String>,
         replacement: Initial,
+    },
+    SwapField {
+        param: String,
+        field: String,
     },
     Setter {
         parameters: Vec<String>,
@@ -3034,6 +3043,145 @@ fn deref_member_compare_const(n: &Value, enums: &BTreeMap<String, u128>) -> Opti
     })
 }
 
+fn ptr_nonnull_cond(cond: &Value) -> Option<(String, bool)> {
+    let cur = strip_noop(cond);
+    if ty(cur) != Some("bool") {
+        return None;
+    }
+    if matches!(
+        cur["kind"].as_str(),
+        Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+    ) && cur["castKind"] == "PointerToBoolean"
+    {
+        return Some((pointer_field(one(cur)?)?, true));
+    }
+    if cur["kind"] == "UnaryOperator" && cur["opcode"] == "!" {
+        let inner = strip_noop(one(cur)?);
+        if matches!(
+            inner["kind"].as_str(),
+            Some("ImplicitCastExpr" | "CXXFunctionalCastExpr" | "CXXStaticCastExpr")
+        ) && inner["castKind"] == "PointerToBoolean"
+        {
+            return Some((pointer_field(one(inner)?)?, false));
+        }
+    }
+    if cur["kind"] == "BinaryOperator" {
+        let op = cur["opcode"].as_str()?;
+        if matches!(op, "==" | "!=") {
+            let [a, b] = children(cur) else {
+                return None;
+            };
+            if let Some(p) = pointer_field(a).filter(|_| is_nullptr_literal(b)) {
+                return Some((p, op == "!="));
+            }
+            if let Some(p) = pointer_field(b).filter(|_| is_nullptr_literal(a)) {
+                return Some((p, op == "!="));
+            }
+        }
+    }
+    None
+}
+
+fn branch_return_expr(stmt: &Value) -> Option<&Value> {
+    if stmt["kind"] == "ReturnStmt" {
+        return one(stmt);
+    }
+    if stmt["kind"] == "CompoundStmt" {
+        return one(single_return_stmt(stmt)?);
+    }
+    None
+}
+
+fn if_nonnull_deref_member(
+    body: &Value,
+    result_ty: &str,
+    record: &str,
+    templated: bool,
+) -> Option<Read> {
+    if body["kind"] != "CompoundStmt" || !value_type(result_ty) {
+        return None;
+    }
+    let stmts: Vec<&Value> = children(body)
+        .iter()
+        .filter(|s| !is_static_assert_stmt(s))
+        .collect();
+    let (cond, then_expr, else_expr) = match stmts.as_slice() {
+        [ret] if ret["kind"] == "ReturnStmt" => {
+            let expr = strip_noop(one(ret)?);
+            if expr["kind"] != "ConditionalOperator" {
+                return None;
+            }
+            let [c, t, e] = children(expr) else {
+                return None;
+            };
+            (c, t, e)
+        }
+        [if_stmt] if if_stmt["kind"] == "IfStmt" && if_stmt["hasElse"] == true => {
+            let [c, t, e] = children(if_stmt) else {
+                return None;
+            };
+            (c, branch_return_expr(t)?, branch_return_expr(e)?)
+        }
+        [if_stmt, fallthrough]
+            if if_stmt["kind"] == "IfStmt"
+                && if_stmt["hasElse"] != true
+                && fallthrough["kind"] == "ReturnStmt" =>
+        {
+            let [c, t] = children(if_stmt) else {
+                return None;
+            };
+            (c, branch_return_expr(t)?, one(fallthrough)?)
+        }
+        _ => return None,
+    };
+    let (ptr, is_nonnull) = ptr_nonnull_cond(cond)?;
+    if !has_this(cond) || !receiver_matches_mode(cond, record, templated) {
+        return None;
+    }
+    let (deref_expr, const_expr) = if is_nonnull {
+        (then_expr, else_expr)
+    } else {
+        (else_expr, then_expr)
+    };
+    if !has_this(deref_expr)
+        || !receiver_matches_mode(deref_expr, record, templated)
+        || has_this(const_expr)
+    {
+        return None;
+    }
+    let d_ty = ty(deref_expr)?;
+    if !(same_value_type(d_ty, result_ty) || same_value_type(result_ty, d_ty)) {
+        return None;
+    }
+    let lval = load_with(deref_expr, value_type)?;
+    let (d_ptr, member, _) = deref_member_lvalue(lval)?;
+    if d_ptr != ptr {
+        return None;
+    }
+    let else_val = if !scalar(result_ty) {
+        is_nullptr_literal(const_expr).then_some(0)?
+    } else if result_ty == "bool" {
+        let c = strip_noop(const_expr);
+        if c["kind"] != "CXXBoolLiteralExpr" {
+            return None;
+        }
+        u128::from(c["value"].as_bool()?)
+    } else {
+        let v = integer_literal(const_expr)?;
+        if let Some(max) = portable_scalar_max(result_ty) {
+            if v > max {
+                return None;
+            }
+        }
+        v
+    };
+    Some(Read::IfNonNullDerefMember {
+        ptr,
+        member,
+        else_val,
+    })
+}
+
 fn deref_raw_ptr_field(
     expression: &Value,
     result_ty: &str,
@@ -3685,10 +3833,29 @@ fn lower_with_assignments(
                     nested_fields,
                 )
                 .or_else(|| update_fields(&executable, record, templated))
-                .map(direct);
+                .map(direct)
+                .or_else(|| {
+                    (!block.bind.qualifiers.is_const)
+                        .then(|| {
+                            move_ctor::extract_swap_field(
+                                &executable,
+                                record,
+                                false,
+                                templated,
+                                owner_file,
+                            )
+                        })
+                        .flatten()
+                });
             }
             if kind == "CXXMethodDecl" && lvalue_ref_type(result_ty) {
                 let record = block.qualified_name.rsplit_once("::")?.0;
+                let self_ret_ok = same_ref_target_type(record, result_ty)
+                    || (templated
+                        && result_ty
+                            .strip_suffix(" &")
+                            .and_then(|r| strip_template_args(r.trim_start_matches("const ")))
+                            .is_some_and(|stripped| stripped == record));
                 if same_ref_target_type(record, result_ty) {
                     if let Some(fluent) = setter_with_enums(
                         &executable,
@@ -3702,14 +3869,19 @@ fn lower_with_assignments(
                         return Some(direct(fluent));
                     }
                 }
+                if self_ret_ok && !block.bind.qualifiers.is_const {
+                    if let Some(cand) = move_ctor::extract_swap_field(
+                        &executable,
+                        record,
+                        true,
+                        templated,
+                        owner_file,
+                    ) {
+                        return Some(cand);
+                    }
+                }
                 if executable.len() >= 2 {
                     if let Some((body, params)) = executable.split_last() {
-                        let self_ret_ok = same_ref_target_type(record, result_ty)
-                            || (templated
-                                && result_ty
-                                    .strip_suffix(" &")
-                                    .and_then(|r| strip_template_args(r.trim_start_matches("const ")))
-                                    .is_some_and(|stripped| stripped == record));
                         if self_ret_ok
                             && all_inert_params(params, &block.bind.canonical_signature, enum_types)
                         {
@@ -3768,6 +3940,13 @@ fn lower_with_assignments(
             {
                 if let Some(cs) = conditional_set(body, record) {
                     return Some(direct(cs));
+                }
+            }
+            if kind == "CXXMethodDecl" && value_type(result_ty) {
+                if let Some(cond_deref) =
+                    if_nonnull_deref_member(body, result_ty, record, templated)
+                {
+                    return Some(direct(Member::Getter(cond_deref)));
                 }
             }
             let ret = single_return_stmt(body)?;
@@ -9467,6 +9646,336 @@ void m14(void* self, void* x) noexcept;
                 assert!(
                     !batch12.members.contains_key(&id_for(l_bsh)),
                     "shadowed pr481::std::exchange must be rejected!"
+                );
+            }
+
+            // Real Clang + libclang E2E test for IfNonNullDerefMember, libclang-verified
+            // std::swap (SwapField), and zero-param empty NoOp.
+            let src13 = inc_dir.join("pr485_e2e.hh");
+            let code13 = r#"#include <utility>
+namespace pr485 {
+namespace evil {
+template <typename T>
+void swap(T& a, T& b) noexcept { T t = a; a = b; b = t; }
+}
+namespace std {
+template <typename T>
+void swap(T& a, T& b) noexcept { T t = a; a = b; b = t; }
+}
+
+struct ctrl { long _count; };
+struct smart_ctrl {
+    ctrl* p;
+    explicit operator bool() const noexcept { return p != nullptr; }
+    ctrl* operator->() const noexcept { return p; }
+};
+template <typename T>
+struct lwp {
+    ctrl* _p;
+    ctrl* _q;
+    long use_count() const noexcept {
+        if (_p) {
+            return _p->_count;
+        } else {
+            return 0;
+        }
+    }
+    long ternary_count() const noexcept {
+        return _p ? _p->_count : 0;
+    }
+    long bad_mismatch() const noexcept {
+        if (_p) {
+            return _q->_count;
+        } else {
+            return 0;
+        }
+    }
+};
+struct bad_smart_uc {
+    smart_ctrl _sp;
+    long use_count() const noexcept {
+        if (_sp) {
+            return _sp->_count;
+        } else {
+            return 0;
+        }
+    }
+};
+
+template <typename T>
+struct pipe_r {
+    T* _bufp;
+    pipe_r& operator=(pipe_r&& other) noexcept {
+        ::std::swap(_bufp, other._bufp);
+        return *this;
+    }
+};
+struct topo {
+    void* _topology;
+    topo& operator=(topo&& o) noexcept {
+        if (this != &o) {
+            ::std::swap(_topology, o._topology);
+        }
+        return *this;
+    }
+};
+struct bad_evil_swap {
+    void* _p;
+    bad_evil_swap& operator=(bad_evil_swap&& o) noexcept {
+        evil::swap(_p, o._p);
+        return *this;
+    }
+};
+struct bad_shadow_swap {
+    void* _p;
+    bad_shadow_swap& operator=(bad_shadow_swap&& o) noexcept {
+        std::swap(_p, o._p);
+        return *this;
+    }
+};
+
+inline void ntoh_empty() {}
+
+inline void inst13(lwp<int>& w, pipe_r<char>& a, pipe_r<char>&& b) {
+    (void)w.use_count();
+    (void)w.ternary_count();
+    a = static_cast<pipe_r<char>&&>(b);
+}
+}
+"#;
+            std::fs::write(&src13, code13).unwrap();
+            let out13 = std::process::Command::new(clang)
+                .args([
+                    "-std=c++23",
+                    "-x",
+                    "c++",
+                    "-fsyntax-only",
+                    "-Xclang",
+                    "-ast-dump=json",
+                    "-Xclang",
+                    "-ast-dump-filter=pr485::",
+                ])
+                .arg(&src13)
+                .output()
+                .unwrap();
+            assert!(
+                out13.status.success(),
+                "clang failed: {}",
+                String::from_utf8_lossy(&out13.stderr)
+            );
+            let json13 = String::from_utf8(out13.stdout).unwrap();
+            let locate13 = |needle: &str| {
+                let off = code13.find(needle).unwrap();
+                let before = &code13[..off];
+                let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = before.rsplit('\n').next().unwrap().len() + 1;
+                (line, col, off)
+            };
+            let (l_uc, c_uc, o_uc) = locate13("use_count() const noexcept {\n        if (_p)");
+            let (l_tc, c_tc, o_tc) = locate13("ternary_count() const");
+            let (l_bm, c_bm, o_bm) = locate13("bad_mismatch() const");
+            let (l_bs, c_bs, o_bs) = locate13("use_count() const noexcept {\n        if (_sp)");
+            let (l_pr, c_pr, o_pr) = locate13("operator=(pipe_r&& other)");
+            let (l_tp, c_tp, o_tp) = locate13("operator=(topo&& o)");
+            let (l_be, c_be, o_be) = locate13("operator=(bad_evil_swap&& o)");
+            let (l_bsh2, c_bsh2, o_bsh2) = locate13("operator=(bad_shadow_swap&& o)");
+            let (l_nt, c_nt, o_nt) = locate13("ntoh_empty()");
+            let tc_lwp2 = r#"[{"constraints":[],"display_name":"lwp<T>","kind":"ClassTemplate","name":"lwp","usr":"c:@N@pr485@ST>1#T@lwp"}]"#;
+            let tc_pr = r#"[{"constraints":[],"display_name":"pipe_r<T>","kind":"ClassTemplate","name":"pipe_r","usr":"c:@N@pr485@ST>1#T@pipe_r"}]"#;
+            let sc13 = format!(
+                r#"// Adjacent source contract declarations.
+#pragma once
+//@ target pr485::lwp::use_count() const noexcept
+//@ bind {{"canonical_signature":"long () const noexcept","id":"clang:p485_uc","owner":{{"column":{c_uc},"file":"include/pr485_e2e.hh","line":{l_uc},"offset":{o_uc}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_lwp2},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._p != nullptr ? self._p->_count : 0)
+//@ throws false
+//@ modifies nothing
+long n1(const void* self) noexcept;
+
+//@ target pr485::lwp::ternary_count() const noexcept
+//@ bind {{"canonical_signature":"long () const noexcept","id":"clang:p485_tc","owner":{{"column":{c_tc},"file":"include/pr485_e2e.hh","line":{l_tc},"offset":{o_tc}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_lwp2},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._p != nullptr ? self._p->_count : 0)
+//@ throws false
+//@ modifies nothing
+long n2(const void* self) noexcept;
+
+//@ target pr485::lwp::bad_mismatch() const noexcept
+//@ bind {{"canonical_signature":"long () const noexcept","id":"clang:p485_bm","owner":{{"column":{c_bm},"file":"include/pr485_e2e.hh","line":{l_bm},"offset":{o_bm}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_lwp2},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._p != nullptr ? self._q->_count : 0)
+//@ throws false
+//@ modifies nothing
+long n3(const void* self) noexcept;
+
+//@ target pr485::bad_smart_uc::use_count() const noexcept
+//@ bind {{"canonical_signature":"long () const noexcept","id":"clang:p485_bs","owner":{{"column":{c_bs},"file":"include/pr485_e2e.hh","line":{l_bs},"offset":{o_bs}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":true,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures result == (self._sp != nullptr ? self._sp->_count : 0)
+//@ throws false
+//@ modifies nothing
+long n4(const void* self) noexcept;
+
+//@ target pr485::pipe_r::operator=(pr485::pipe_r<T> &&) noexcept
+//@ bind {{"canonical_signature":"pr485::pipe_r<T> &(pr485::pipe_r<T> &&) noexcept","id":"clang:p485_pr","owner":{{"column":{c_pr},"file":"include/pr485_e2e.hh","line":{l_pr},"offset":{o_pr}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":{tc_pr},"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._bufp == old(other._bufp) && other._bufp == old(self._bufp)
+//@ throws false
+//@ modifies self
+//@ modifies other
+void* n5(void* self, void* other) noexcept;
+
+//@ target pr485::topo::operator=(pr485::topo &&) noexcept
+//@ bind {{"canonical_signature":"pr485::topo &(pr485::topo &&) noexcept","id":"clang:p485_tp","owner":{{"column":{c_tp},"file":"include/pr485_e2e.hh","line":{l_tp},"offset":{o_tp}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._topology == old(o._topology) && o._topology == old(self._topology)
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* n6(void* self, void* o) noexcept;
+
+//@ target pr485::bad_evil_swap::operator=(pr485::bad_evil_swap &&) noexcept
+//@ bind {{"canonical_signature":"pr485::bad_evil_swap &(pr485::bad_evil_swap &&) noexcept","id":"clang:p485_be","owner":{{"column":{c_be},"file":"include/pr485_e2e.hh","line":{l_be},"offset":{o_be}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._p == old(o._p) && o._p == old(self._p)
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* n7(void* self, void* o) noexcept;
+
+//@ target pr485::bad_shadow_swap::operator=(pr485::bad_shadow_swap &&) noexcept
+//@ bind {{"canonical_signature":"pr485::bad_shadow_swap &(pr485::bad_shadow_swap &&) noexcept","id":"clang:p485_bsh2","owner":{{"column":{c_bsh2},"file":"include/pr485_e2e.hh","line":{l_bsh2},"offset":{o_bsh2}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":4,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures self._p == old(o._p) && o._p == old(self._p)
+//@ throws false
+//@ modifies self
+//@ modifies o
+void* n8(void* self, void* o) noexcept;
+
+//@ target pr485::ntoh_empty()
+//@ bind {{"canonical_signature":"void ()","id":"clang:p485_nt","owner":{{"column":{c_nt},"file":"include/pr485_e2e.hh","line":{l_nt},"offset":{o_nt}}},"ownership":"definition","profiles":{{}},"qualifiers":{{"const":false,"exception_specification":0,"ref":"none","static":false}},"template_context":[],"template_parameters":[],"toolchain":"tc"}}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies nothing
+void n9();
+"#
+            );
+            let parsed13 = contracts_sidecar::parse_sidecar_str(
+                "include/pr485_e2e.hh.contracts.hpp",
+                &sc13,
+                Some("include/pr485_e2e.hh"),
+            )
+            .unwrap();
+            let refs13: Vec<&TargetBlock> = parsed13.target_blocks.iter().collect();
+            let mut batch13 = extract_with_primary_methods(
+                dir.path(),
+                std::io::Cursor::new(json13.as_bytes()),
+                &refs13,
+            )
+            .unwrap();
+            assert_eq!(
+                batch13.members.get("clang:p485_uc"),
+                Some(&Member::Getter(Read::IfNonNullDerefMember {
+                    ptr: "_p".into(),
+                    member: "_count".into(),
+                    else_val: 0,
+                }))
+            );
+            assert_eq!(
+                batch13.members.get("clang:p485_tc"),
+                Some(&Member::Getter(Read::IfNonNullDerefMember {
+                    ptr: "_p".into(),
+                    member: "_count".into(),
+                    else_val: 0,
+                }))
+            );
+            assert!(!batch13.members.contains_key("clang:p485_bm"));
+            assert!(!batch13.members.contains_key("clang:p485_bs"));
+            assert_eq!(batch13.members.get("clang:p485_nt"), Some(&Member::NoOp));
+            // Swap candidates MUST stay pending until libclang verifies ::std::swap!
+            assert!(batch13.needs_canonical_types());
+            for id in ["clang:p485_pr", "clang:p485_tp", "clang:p485_be", "clang:p485_bsh2"] {
+                assert!(!batch13.members.contains_key(id), "{id} leaked before libclang");
+            }
+            if let Ok(lib) = crate::libclang::LibClang::load(None) {
+                let scope = crate::ScopeFilter::new(
+                    dir.path(),
+                    vec!["include".into()],
+                    vec![],
+                )
+                .unwrap();
+                let profile = crate::ProfileSpec::new("c++23-test", "c++23", "", vec![]);
+                let entry = crate::CompileCommandEntry {
+                    directory: dir.path().to_owned(),
+                    file: src13.clone(),
+                    rel_path: Some("include/pr485_e2e.hh".into()),
+                    cleaned_args: vec!["-x".into(), "c++".into()],
+                    is_header_probe: false,
+                    exclusion_reason: None,
+                    context_id: "c++23-test".into(),
+                };
+                let inv = lib.extract_translation_unit(&entry, &profile, &scope).unwrap();
+                assert_eq!(inv.status, "parsed", "{:?}", inv.diagnostics);
+                let id_for = |line: usize| {
+                    inv.functions
+                        .iter()
+                        .find(|f| f.owner.line == line as u32)
+                        .unwrap()
+                        .id
+                        .clone()
+                };
+                let mut remapped = BTreeMap::new();
+                for (fake, line) in [
+                    ("clang:p485_pr", l_pr),
+                    ("clang:p485_tp", l_tp),
+                    ("clang:p485_be", l_be),
+                    ("clang:p485_bsh2", l_bsh2),
+                ] {
+                    if let Some(p) = batch13.pending_exchange.remove(fake) {
+                        remapped.insert(id_for(line), p);
+                    }
+                }
+                batch13.pending_exchange = remapped;
+                let deps: BTreeMap<String, String> = inv
+                    .dependencies
+                    .iter()
+                    .map(|d| (d.path.clone(), d.sha256.clone()))
+                    .collect();
+                batch13
+                    .resolve_canonical_types(&lib, &entry, &profile, &scope, &deps)
+                    .unwrap();
+                assert_eq!(
+                    batch13.members.get(&id_for(l_pr)),
+                    Some(&Member::SwapField {
+                        param: "other".into(),
+                        field: "_bufp".into(),
+                    })
+                );
+                assert_eq!(
+                    batch13.members.get(&id_for(l_tp)),
+                    Some(&Member::SwapField {
+                        param: "o".into(),
+                        field: "_topology".into(),
+                    })
+                );
+                assert!(
+                    !batch13.members.contains_key(&id_for(l_be)),
+                    "evil::swap must be rejected!"
+                );
+                assert!(
+                    !batch13.members.contains_key(&id_for(l_bsh2)),
+                    "shadowed pr485::std::swap must be rejected!"
                 );
             }
         }
