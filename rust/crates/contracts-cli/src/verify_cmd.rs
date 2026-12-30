@@ -278,6 +278,9 @@ pub fn build_delegated_verify_args(
         sub.push("--driver-bin".to_string());
         sub.push(map_path_to_container(driver_bin, repo_root, "--driver-bin")?);
     }
+    if args.include_proc_macros {
+        sub.push("--include-proc-macros".to_string());
+    }
     Ok(sub)
 }
 
@@ -389,7 +392,7 @@ fn verify_rust_manifest(
 
     let packages = match &args.package {
         Some(pkg) => vec![pkg.clone()],
-        None => resolve_manifest_lib_packages(&manifest_path, false)?,
+        None => resolve_manifest_lib_packages(&manifest_path, args.include_proc_macros)?,
     };
 
     let driver_path = resolve_rust_driver_binary(args.driver_bin.as_deref(), root)?;
@@ -428,6 +431,12 @@ fn verify_rust_manifest(
             .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
         for (k, v) in &driver_env {
             plan.env.insert(k.clone(), v.clone());
+        }
+        if args.include_proc_macros || args.package.is_some() {
+            plan.env.insert(
+                "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
+                "1".to_string(),
+            );
         }
         let extraction = execute_driver_plan(&plan, cargo_profile)
             .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;

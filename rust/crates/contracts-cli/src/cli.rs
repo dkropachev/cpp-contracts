@@ -551,6 +551,10 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub driver_bin: Option<PathBuf>,
 
+    /// Include `proc-macro` crates when verifying all library packages in a Cargo workspace (#498 A-3)
+    #[arg(long)]
+    pub include_proc_macros: bool,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,
