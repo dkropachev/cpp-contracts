@@ -10,9 +10,9 @@
 //! offsets of its `exchange` references so `libclang` must verify every call
 //! resolves to system-header `::std::exchange` before promotion.
 use super::{
-    children, has_this, integer_literal, is_nullptr_literal, load_with, member_path, one,
-    receiver_matches_mode, scalar, single_return_stmt, strip_noop, strip_top_const, ty,
-    value_type, Initial, Member,
+    children, has_this, integer_literal, is_nullptr_literal, is_return_deref_this, load_with,
+    member_path, one, receiver_matches_mode, scalar, single_return_stmt, strip_noop,
+    strip_top_const, ty, value_type, Initial, Member,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,10 +115,10 @@ fn parse_reset_literal(rhs: &Value, field_ty: &str) -> Option<Initial> {
     })
 }
 
-/// Extract `(callee_offset, arg0, arg1)` from a `std::exchange(arg0, arg1)` call
-/// candidate. Caller MUST verify via `libclang` that `(owner_file, callee_offset)`
-/// resolves to system-header `::std::exchange`.
-fn parse_exchange_call(expr: &Value) -> Option<(u64, &Value, &Value)> {
+/// Extract `(callee_offset, arg0, arg1)` from a `std::<expected_name>(arg0, arg1)`
+/// call candidate. Caller MUST verify via `libclang` that `(owner_file, callee_offset)`
+/// resolves to system-header `::std::<expected_name>`.
+fn parse_std_util_call<'a>(expr: &'a Value, expected_name: &str) -> Option<(u64, &'a Value, &'a Value)> {
     let call = unwrap_temp_and_noop(expr);
     if call["kind"] != "CallExpr" {
         return None;
@@ -136,10 +136,10 @@ fn parse_exchange_call(expr: &Value) -> Option<(u64, &Value, &Value)> {
     let ok = match callee_inner["kind"].as_str()? {
         "DeclRefExpr" => {
             callee_inner["referencedDecl"]["kind"] == "FunctionDecl"
-                && callee_inner["referencedDecl"]["name"] == "exchange"
+                && callee_inner["referencedDecl"]["name"] == expected_name
         }
         "UnresolvedLookupExpr" => {
-            callee_inner["name"] == "exchange" && callee_inner["usesADL"] == false
+            callee_inner["name"] == expected_name && callee_inner["usesADL"] == false
         }
         _ => false,
     };
@@ -148,6 +148,10 @@ fn parse_exchange_call(expr: &Value) -> Option<(u64, &Value, &Value)> {
     }
     let offset = callee_inner["range"]["end"]["offset"].as_u64()?;
     Some((offset, arg0, arg1))
+}
+
+fn parse_exchange_call(expr: &Value) -> Option<(u64, &Value, &Value)> {
+    parse_std_util_call(expr, "exchange")
 }
 
 fn parse_param_exchange_init(
@@ -346,6 +350,124 @@ pub(super) fn extract_exchange_field(
             field,
             parameters,
             replacement,
+        },
+        sites: vec![(owner_file.to_owned(), offset)],
+    })
+}
+
+fn is_this_ne_addr_of_param(cond: &Value, param_id: &str, record: &str, templated: bool) -> bool {
+    let cond = strip_noop(cond);
+    if cond["kind"] != "BinaryOperator" || cond["opcode"] != "!=" {
+        return false;
+    }
+    let [a, b] = children(cond) else {
+        return false;
+    };
+    let is_this = |n: &Value| {
+        let n = strip_noop(n);
+        n["kind"] == "CXXThisExpr" && receiver_matches_mode(n, record, templated)
+    };
+    let is_addr_param = |n: &Value| {
+        let n = strip_noop(n);
+        n["kind"] == "UnaryOperator"
+            && n["opcode"] == "&"
+            && one(n).map(strip_noop).is_some_and(|inner| {
+                inner["kind"] == "DeclRefExpr"
+                    && inner["referencedDecl"]["id"].as_str() == Some(param_id)
+            })
+    };
+    (is_this(a) && is_addr_param(b)) || (is_addr_param(a) && is_this(b))
+}
+
+/// Lower `T& operator=(T&& o) noexcept { std::swap(self.<f>, o.<f>); return *this; }`
+/// (with optional `if (this != &o)` guard) or `void swap(T&/T&& o) { std::swap(self.<f>, o.<f>); }`
+/// for built-in non-volatile scalar/pointer fields. Always records a `std::swap`
+/// site that must be verified via `libclang` before promotion.
+pub(super) fn extract_swap_field(
+    nodes: &[Value],
+    record: &str,
+    fluent: bool,
+    templated: bool,
+    owner_file: &str,
+) -> Option<ExchangeCandidate> {
+    if owner_file.is_empty() {
+        return None;
+    }
+    let [param, body] = nodes else {
+        return None;
+    };
+    if param["kind"] != "ParmVarDecl" || body["kind"] != "CompoundStmt" {
+        return None;
+    }
+    let param_name = param["name"].as_str().filter(|s| !s.is_empty())?;
+    let param_id = param["id"].as_str().filter(|s| !s.is_empty())?;
+    let param_ty = ty(param)?;
+    if param_ty.contains("volatile")
+        || param_ty.starts_with("const ")
+        || !(param_ty.ends_with(" &&") || param_ty.ends_with(" &"))
+    {
+        return None;
+    }
+    let stmts = children(body);
+    let swap_stmt = if fluent {
+        let [s, ret] = stmts else {
+            return None;
+        };
+        if !is_return_deref_this(ret, record, templated) {
+            return None;
+        }
+        s
+    } else {
+        let [s] = stmts else {
+            return None;
+        };
+        s
+    };
+    let call_stmt = if swap_stmt["kind"] == "IfStmt" {
+        if swap_stmt["hasElse"] == true {
+            return None;
+        }
+        let [cond, then_stmt] = children(swap_stmt) else {
+            return None;
+        };
+        if !is_this_ne_addr_of_param(cond, param_id, record, templated) {
+            return None;
+        }
+        if then_stmt["kind"] == "CompoundStmt" {
+            one(then_stmt)?
+        } else {
+            then_stmt
+        }
+    } else {
+        swap_stmt
+    };
+    let (offset, arg0, arg1) = parse_std_util_call(call_stmt, "swap")?;
+    let try_pair = |self_arg: &Value, other_arg: &Value| -> Option<String> {
+        let s = strip_noop(self_arg);
+        let o = strip_noop(other_arg);
+        if !has_this(s) || !receiver_matches_mode(s, record, templated) {
+            return None;
+        }
+        let s_ty = ty(s)?;
+        if s_ty.contains("volatile") || !value_type(s_ty) {
+            return None;
+        }
+        let fname = member_path(s)?;
+        if fname.contains('.') {
+            return None;
+        }
+        if let Some(o_ty) = ty(o) {
+            if o_ty.contains("volatile") || (o_ty != "<dependent type>" && o_ty != s_ty) {
+                return None;
+            }
+        }
+        (param_member_name(o, param_id) == Some(fname.as_str())).then_some(fname)
+    };
+    let field = try_pair(arg0, arg1).or_else(|| try_pair(arg1, arg0))?;
+    Some(ExchangeCandidate {
+        member: Member::SwapField {
+            param: param_name.to_owned(),
+            field,
         },
         sites: vec![(owner_file.to_owned(), offset)],
     })
