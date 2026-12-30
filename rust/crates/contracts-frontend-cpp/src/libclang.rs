@@ -14,7 +14,7 @@ use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file, strict_
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_longlong, c_uint, c_void};
 use std::path::{Path, PathBuf};
@@ -1094,7 +1094,7 @@ impl LibClang {
                 continue;
             }
             for func in &tu.functions {
-                merge_function(&mut merged_functions, func, ContextMerge::Deferred)?;
+                merge_function(&mut merged_functions, func, ContextMerge::Sorted)?;
             }
             for rec in &tu.records {
                 merged_records
@@ -1103,16 +1103,7 @@ impl LibClang {
             }
         }
 
-        // Each TU contributes a singleton context. No intermediate merge
-        // reads context membership, so normalize just once per function.
-        let functions = merged_functions
-            .into_values()
-            .map(|mut func| {
-                func.translation_units.sort_unstable();
-                func.translation_units.dedup();
-                func
-            })
-            .collect();
+        let functions: Vec<ExtractedFunction> = merged_functions.into_values().collect();
         let records: Vec<ExtractedRecord> = merged_records.into_values().collect();
         let input_fingerprint = canonical_json_sha256(&(
             &profile,
@@ -1360,7 +1351,7 @@ impl LibClang {
         &self,
         cursor: CXCursor,
         scope: &ScopeFilter,
-        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
+        parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
     ) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
@@ -1377,13 +1368,13 @@ impl LibClang {
             let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope);
             let constraints = if is_template_kind(&kind) {
                 let canon_parent = unsafe { (self.vt.clang_getCanonicalCursor)(parent) };
-                match last_template {
-                    Some((previous, constraints)) if *previous == canon_parent => {
-                        constraints.clone()
-                    }
-                    _ => {
+                // Siblings may revisit a whole chain of enclosing templates.
+                // Cache only successes, keyed by full cursor identity in this TU.
+                match parent_constraints.entry(canon_parent) {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => {
                         let constraints = self.extract_constraint_tokens(canon_parent)?;
-                        *last_template = Some((canon_parent, constraints.clone()));
+                        entry.insert(constraints.clone());
                         constraints
                     }
                 }
@@ -1639,7 +1630,7 @@ impl LibClang {
                     kind,
                     is_lambda,
                     scope,
-                    &mut walk.last_template,
+                    &mut walk.parent_constraints,
                     context_id,
                     macros_by_file,
                     dep_hashes,
@@ -1676,7 +1667,7 @@ impl LibClang {
         } else if candidate == Some(InventoryKind::Record) {
             if walk.visited_records.insert(cursor) && in_scope {
                 if let Some(rec) =
-                    self.extract_record(cursor, kind, scope, &mut walk.last_template)?
+                    self.extract_record(cursor, kind, scope, &mut walk.parent_constraints)?
                 {
                     records_map.entry(rec.id.clone()).or_insert(rec);
                 }
@@ -1858,7 +1849,7 @@ impl LibClang {
         raw_kind: &str,
         is_lambda: bool,
         scope: &ScopeFilter,
-        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
+        parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
         context_id: &str,
         macros_by_file: &BTreeMap<String, MacroExpansions>,
         dep_hashes: &BTreeMap<String, String>,
@@ -1878,7 +1869,7 @@ impl LibClang {
             .location_info(loc, true, scope)
             .unwrap_or_else(|| owner.clone());
 
-        let contexts = self.semantic_contexts(canonical, scope, last_template)?;
+        let contexts = self.semantic_contexts(canonical, scope, parent_constraints)?;
         let template_context: Vec<ContextEntry> = contexts
             .iter()
             .filter(|c| is_template_kind(&c.kind))
@@ -2103,7 +2094,7 @@ impl LibClang {
         cursor: CXCursor,
         kind: &str,
         scope: &ScopeFilter,
-        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
+        parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
     ) -> Result<Option<ExtractedRecord>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
         let usr = self.cursor_usr(canonical);
@@ -2115,7 +2106,7 @@ impl LibClang {
             return Ok(None);
         };
 
-        let contexts = self.semantic_contexts(cursor, scope, last_template)?;
+        let contexts = self.semantic_contexts(cursor, scope, parent_constraints)?;
         let name = self.cursor_spelling(cursor);
         let mut qparts: Vec<String> = contexts
             .iter()
@@ -2233,7 +2224,7 @@ struct WalkState {
     visited_functions: HashSet<CXCursor>,
     visited_records: HashSet<CXCursor>,
     visited_lambdas: HashSet<CXCursor>,
-    last_template: Option<(CXCursor, Vec<Constraint>)>,
+    parent_constraints: HashMap<CXCursor, Vec<Constraint>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -2405,7 +2396,7 @@ pub fn merge_extracted_function(
 
 enum ContextMerge {
     Eager,
-    Deferred,
+    Sorted,
 }
 
 fn merge_function(
@@ -2453,9 +2444,15 @@ fn merge_observations(
             }
             existing.translation_units.sort();
         }
-        ContextMerge::Deferred => existing
-            .translation_units
-            .extend_from_slice(&incoming.translation_units),
+        // Fresh TU records start with a singleton. After a promotion the
+        // displaced declaration can instead contribute a sorted union.
+        ContextMerge::Sorted => {
+            for tu in &incoming.translation_units {
+                if let Err(index) = existing.translation_units.binary_search(tu) {
+                    existing.translation_units.insert(index, tu.clone());
+                }
+            }
+        }
     }
     for m in &incoming.macro_owners {
         if !existing.macro_owners.contains(m) {

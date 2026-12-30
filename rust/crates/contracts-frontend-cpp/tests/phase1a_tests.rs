@@ -1366,6 +1366,10 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
                 template<Ready {param} = {default}> struct Box {{
                     int read() {{ return 1; }}
                     int next() {{ return 2; }}
+                    template<Pair<{param}> U> struct Inner {{
+                        int left() {{ return 3; }}
+                        int right() {{ return 4; }}
+                    }};
                 }};
                 template<class T> struct Unconstrained {{
                     int read() {{ return 3; }}
@@ -1396,6 +1400,12 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
         read.template_context,
         first["demo::Box::next"].template_context
     );
+    let nested = &first["demo::Box::Inner::left"].template_context;
+    assert_eq!(*nested, first["demo::Box::Inner::right"].template_context);
+    assert_eq!(nested.len(), 2);
+    assert_eq!(nested[0], read.template_context[0]);
+    assert!(!nested[1].constraints.is_empty());
+    assert_ne!(nested[1].constraints, nested[0].constraints);
     assert!(first["demo::Unconstrained::read"].template_context[0]
         .constraints
         .is_empty());
