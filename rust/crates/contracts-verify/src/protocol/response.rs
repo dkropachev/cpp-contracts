@@ -1,7 +1,7 @@
 use super::*;
 use crate::temporal::{fair_cycle, shortest_path};
 
-impl System {
+impl System<'_> {
     pub(super) fn response(
         &self,
         trigger: &States,
@@ -126,12 +126,12 @@ impl System {
         for (i, states) in order.iter().enumerate().rev() {
             for s in states {
                 for e in &self.graph[s] {
-                    let Some(cost) = self.costs.get(&(e.from, e.event.clone(), e.to)) else {
+                    let Some(cost) = self.cost(e) else {
                         return Finding::unsupported(format!("missing cost for {}", e.event));
                     };
                     let rest = match component.get(&e.to) {
                         Some(&j) if i == j => {
-                            if *cost > 0 {
+                            if cost > 0 {
                                 // The cycle need only repeat finitely many times.
                                 // Infinite repetition could violate weak fairness.
                                 let mut finding = Finding::violation(format!(

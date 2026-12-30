@@ -8,7 +8,7 @@ const MATCHES: usize = 1_000_000;
 type Pair = (StateId, StateId);
 type Parent<'a> = (Pair, Option<&'a Transition>, Option<&'a Transition>);
 
-impl System {
+impl System<'_> {
     pub(super) fn knowledge<'a>(
         &'a self,
         report: &States,

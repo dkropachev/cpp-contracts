@@ -166,16 +166,19 @@ fn require(ok: bool, why: impl Into<String>) -> Result<()> {
     }
 }
 
-struct System {
+type CostIndex<'a> = BTreeMap<(StateId, &'a str, StateId), u64>;
+
+struct System<'a> {
     model: FiniteModel,
     graph: Graph,
     events: BTreeMap<String, Vec<(StateId, StateId)>>,
-    costs: BTreeMap<(StateId, String, StateId), u64>,
+    steps: &'a [Step],
+    costs: std::cell::OnceCell<CostIndex<'a>>,
     fairness: BTreeMap<String, FairnessPremise>,
 }
 
-impl System {
-    fn new(spec: &Protocol) -> Result<Self> {
+impl<'a> System<'a> {
+    fn new(spec: &'a Protocol) -> Result<Self> {
         require(
             !spec.name.trim().is_empty() && !spec.claims.is_empty(),
             "model requires a name and claims",
@@ -195,14 +198,6 @@ impl System {
             "unknown initial or terminal state",
         )?;
         let mut events = BTreeMap::<_, Vec<_>>::new();
-        let needs_costs = std::cell::LazyCell::new(|| {
-            spec.claims.iter().any(|claim| match claim {
-                Claim::Response { deadline, .. } => deadline.is_some(),
-                Claim::Dispatch(site) => site.deadline.is_some(),
-                _ => false,
-            })
-        });
-        let mut costs = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for step in &spec.transitions {
             require(
@@ -217,9 +212,6 @@ impl System {
                 seen.insert((step.from, &step.event, step.to)),
                 "duplicate transition",
             )?;
-            if let Some(cost) = step.cost.filter(|_| *needs_costs) {
-                costs.insert((step.from, step.event.clone(), step.to), cost);
-            }
             model.add_transition(step.from, &step.event, step.to);
         }
         for &s in &spec.terminal {
@@ -289,9 +281,27 @@ impl System {
             model,
             graph,
             events,
-            costs,
+            steps: &spec.transitions,
+            costs: std::cell::OnceCell::new(),
             fairness,
         })
+    }
+
+    // Build one index on the first deadline lookup, after validation. Both
+    // the keys and the lookup borrow event names from immutable transitions.
+    fn cost(&self, edge: &Transition) -> Option<u64> {
+        self.costs
+            .get_or_init(|| {
+                let mut costs = CostIndex::new();
+                for step in self.steps {
+                    if let Some(cost) = step.cost {
+                        costs.insert((step.from, step.event.as_str(), step.to), cost);
+                    }
+                }
+                costs
+            })
+            .get(&(edge.from, edge.event.as_str(), edge.to))
+            .copied()
     }
 
     fn check_forbidden(&self, states: &States) -> Result<()> {
@@ -412,13 +422,11 @@ fn compose(
         if !f.passed() {
             return Ok(Finding::unsupported(format!("unverified provider {name}")));
         }
-        // Direct environment providers arrive in sorted order. Extend disjoint
-        // ranges directly and check for shared names only where they can overlap.
+        // Merge distinct providers directly. For shared premises, clone
+        // only names that have not already been contributed.
         if assumptions.is_empty() {
             assumptions.clone_from(&f.assumptions);
-        } else if assumptions.last() < f.assumptions.first()
-            || f.assumptions.last() < assumptions.first()
-        {
+        } else if assumptions.is_disjoint(&f.assumptions) {
             assumptions.extend(f.assumptions.iter().cloned());
         } else {
             for assumption in &f.assumptions {
@@ -622,7 +630,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compose_merges_provider_assumptions_in_reverse_name_order() {
+    fn compose_merges_reverse_and_interleaved_assumptions() {
         let provider = |names: &[&str]| {
             let mut finding = Finding::checked();
             finding.assumptions = names.iter().map(|name| name.to_string()).collect();
@@ -631,33 +639,26 @@ mod tests {
         let checked = BTreeMap::from([
             ("first".to_owned(), provider(&["z"])),
             ("second".to_owned(), provider(&["a", "b", "y"])),
+            ("third".to_owned(), provider(&["c", "x"])),
         ]);
         let requires = checked.keys().cloned().collect();
         let result = compose(&checked, &requires, || Ok(Finding::checked())).unwrap();
         assert_eq!(
             result.assumptions,
-            provider(&["a", "b", "y", "z"]).assumptions
+            provider(&["a", "b", "c", "x", "y", "z"]).assumptions
         );
     }
 
     #[test]
-    fn only_response_and_dispatch_deadlines_need_the_cost_index() {
-        let mut spec: serde_json::Value = serde_json::from_str(include_str!(
+    fn costs_are_indexed_only_on_demand() {
+        let spec: Protocol = serde_json::from_str(include_str!(
             "../../../../../examples/protocol/callback.json"
         ))
         .unwrap();
-        for claim in spec["claims"].as_array_mut().unwrap() {
-            claim["deadline"] = serde_json::Value::Null;
-        }
-        let system = |input| System::new(&serde_json::from_value(input).unwrap()).unwrap();
-        assert!(system(spec.clone()).costs.is_empty());
-        for i in [0, 2] {
-            let mut bounded = spec.clone();
-            bounded["claims"][i]["deadline"] = 0.into();
-            assert_eq!(
-                system(bounded).costs.len(),
-                spec["transitions"].as_array().unwrap().len()
-            );
-        }
+        let sys = System::new(&spec).unwrap();
+        assert!(sys.costs.get().is_none());
+        assert_eq!(sys.cost(&sys.graph[&spec.initial][0]), Some(1));
+        assert_eq!(sys.costs.get().unwrap().len(), spec.transitions.len());
+        assert_eq!(sys.cost(&sys.graph[&spec.initial][1]), Some(2));
     }
 }

@@ -20,7 +20,7 @@ pub(super) struct Response<'a> {
     pub forbidden: &'a States,
 }
 
-impl System {
+impl System<'_> {
     pub(super) fn dispatch(
         &self,
         site: &Dispatch,
@@ -69,10 +69,7 @@ impl System {
                 }
                 result.assumptions.extend(check.assumptions.iter().cloned());
                 if let Some(limit) = site.deadline {
-                    let (Some(cost), Some(bound)) = (
-                        self.costs.get(&(edge.from, edge.event.clone(), edge.to)),
-                        check.maximum_cost,
-                    ) else {
+                    let (Some(cost), Some(bound)) = (self.cost(edge), check.maximum_cost) else {
                         return Ok(Finding::unsupported(format!(
                             "callback {name} lacks dispatch or execution bound"
                         )));

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{btree_map::Entry, VecDeque};
 
-impl System {
+impl System<'_> {
     // A protocol state can be reached with either balance. Never merge those
     // histories until the ownership bit agrees. Each pair is explored once.
     pub(super) fn resource(
