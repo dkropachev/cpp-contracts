@@ -1,8 +1,8 @@
 //! Target-specific results from trusted adapters. A partial result can be
 //! reused inside a verification run, but never enters the full proof store.
 use crate::{
-    validate_required_check_receipts, BundledTargetVerdict, CacheKeyInputs, CheckReceipt,
-    IncrementalError, ProofScope, TargetCheckOutput, TargetDependencyClosure,
+    validate_required_check_receipts, BundledTargetVerdict, CheckReceipt, IncrementalError,
+    PreparedCacheKey, ProofScope, TargetCheckOutput, TargetDependencyClosure,
 };
 use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex, AnnotationStatus, ProofStatus};
 use serde::{Deserialize, Serialize};
@@ -159,8 +159,8 @@ impl Evidence {
         Ok(())
     }
 
-    pub fn binding_digest(&self, inputs: &CacheKeyInputs) -> Result<String> {
-        Ok(self.receipt(&inputs.compute_key()?)?.log_sha256.unwrap())
+    pub fn binding_digest(&self, prepared: &PreparedCacheKey) -> Result<String> {
+        Ok(self.receipt(prepared.key())?.log_sha256.unwrap())
     }
 
     /// Complete source and preservation facts are additional requirements.
@@ -168,9 +168,10 @@ impl Evidence {
     pub fn compose(
         &self,
         closure: &TargetDependencyClosure,
-        inputs: &CacheKeyInputs,
+        prepared: &PreparedCacheKey,
         mut checks: BTreeMap<String, CheckReceipt>,
     ) -> Result<TargetCheckOutput> {
+        let inputs = prepared.inputs();
         if !self.matches(closure)
             || inputs.dependency_fingerprint != closure.dependency_fingerprint
             || inputs.transitive_headers_sha256 != closure.transitive_headers_sha256
@@ -182,8 +183,10 @@ impl Evidence {
         {
             return Err(invalid("target obligation binding mismatch"));
         }
-        let pik = inputs.compute_key()?;
-        if checks.insert(KEY.into(), self.receipt(&pik)?).is_some() {
+        let pik = prepared.key();
+        let receipt = self.receipt(pik)?;
+        let binding = receipt.log_sha256.clone().unwrap();
+        if checks.insert(KEY.into(), receipt).is_some() {
             return Err(invalid("duplicate obligation receipt"));
         }
         let outcome = if inputs.proof_scope == ProofScope::Full
@@ -198,7 +201,7 @@ impl Evidence {
                 ProofStatus::Proved
             };
             validate_required_check_receipts(&checks, inputs.proof_scope, outcome)?;
-            self.check_handoff(&checks, &pik)?;
+            self.check_handoff(&checks, pik)?;
             outcome
         } else {
             ProofStatus::Unproved
@@ -206,7 +209,7 @@ impl Evidence {
         Ok(TargetCheckOutput {
             outcome,
             checks,
-            obligations: BTreeMap::from([(KEY.into(), self.binding_digest(inputs)?)]),
+            obligations: BTreeMap::from([(KEY.into(), binding)]),
             generated_inputs: BTreeMap::from([(KEY.into(), serde_json::to_value(self)?)]),
         })
     }
@@ -390,7 +393,7 @@ impl Catalog {
     pub fn check(
         &self,
         closure: &TargetDependencyClosure,
-        inputs: &CacheKeyInputs,
+        prepared: &PreparedCacheKey,
     ) -> Result<TargetCheckOutput> {
         let Some(e) = self.get(&closure.profile_id, &closure.target_id) else {
             return Ok(TargetCheckOutput {
@@ -400,6 +403,7 @@ impl Catalog {
                 generated_inputs: BTreeMap::new(),
             });
         };
+        let inputs = prepared.inputs();
         if !e.matches(closure)
             || inputs.target_id != closure.target_id
             || inputs.profile_id != closure.profile_id
@@ -410,7 +414,7 @@ impl Catalog {
                 "source, contract or dependency mismatch for target obligations",
             ));
         }
-        let pik = inputs.compute_key()?;
+        let pik = prepared.key();
         let mut cache = self
             .reuse
             .lock()
@@ -425,14 +429,16 @@ impl Catalog {
         }
         if let Some(proof) = self.projections.get(&target) {
             // Only CacheStore can count full reuse. No in-memory shortcut.
-            let checks = crate::projection::checks(proof.report(), e.binding_digest(inputs)?)?;
-            let mut out = e.compose(closure, inputs, checks)?;
+            let checks = crate::projection::checks(proof.report(), e.binding_digest(prepared)?)?;
+            let mut out = e.compose(closure, prepared, checks)?;
             out.generated_inputs
                 .extend(crate::projection::inputs(proof.report())?);
             return Ok(out);
         }
-        let out = e.compose(closure, inputs, BTreeMap::new())?;
-        cache.by_target.insert(target, (pik, out.clone()));
+        let out = e.compose(closure, prepared, BTreeMap::new())?;
+        cache
+            .by_target
+            .insert(target, (pik.to_owned(), out.clone()));
         Ok(out)
     }
 

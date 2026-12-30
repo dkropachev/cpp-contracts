@@ -113,11 +113,11 @@ fn test_toolchain() -> ToolchainIdentity {
 
 fn full_verify_emitted_checker(
     closure: &contracts_incremental::TargetDependencyClosure,
-    key_inputs: &contracts_incremental::CacheKeyInputs,
+    prepared: &contracts_incremental::PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
-    let mut out = contracts_verify_source_check(closure, key_inputs)?;
+    let mut out = contracts_verify_source_check(closure, prepared)?;
     let verdict_sha = sha256_bytes(format!("verdict:{}", closure.target_id).as_bytes());
-    let thm_sha = sha256_bytes(format!("theorem:{}", key_inputs.theorem_digest).as_bytes());
+    let thm_sha = sha256_bytes(format!("theorem:{}", prepared.inputs().theorem_digest).as_bytes());
     let mut retained = BTreeMap::new();
     retained.insert("checked-artifacts/checked".to_string(), verdict_sha.clone());
     retained.insert("checked-artifacts/checked.verdict".to_string(), verdict_sha);
@@ -333,11 +333,11 @@ fn direct_cpp_and_rust_targets_parallel_caching_and_equivalence() {
     let targets: Vec<VerificationTarget> = vec![rust_target, cpp_target]; // unsorted input!
     let checker = |target: &VerificationTarget,
                    closure: &contracts_incremental::TargetDependencyClosure,
-                   key_inputs: &contracts_incremental::CacheKeyInputs|
+                   prepared: &contracts_incremental::PreparedCacheKey|
      -> Result<TargetCheckOutput, IncrementalError> {
         validate_target_preflight(target)?;
         let emitted = emit_antt_project(target)?;
-        let mut out = full_verify_emitted_checker(closure, key_inputs)?;
+        let mut out = full_verify_emitted_checker(closure, prepared)?;
         out.generated_inputs
             .insert("theorem_names".to_string(), json!(emitted.shown_theorems));
         out.generated_inputs.insert(
@@ -369,6 +369,63 @@ fn direct_cpp_and_rust_targets_parallel_caching_and_equivalence() {
     let eq = verify_incremental_equivalence(&clean.manifest, &warm.manifest).unwrap();
     assert!(eq.equivalent, "discrepancies: {:?}", eq.discrepancies);
     assert_eq!(eq.compared_targets, 4);
+    for record in clean.manifest.files.values() {
+        let bytes = fs::read(cfg.bundle_out_dir.join(&record.bundle_relpath)).unwrap();
+        assert_eq!(record.sha256, sha256_bytes(&bytes));
+    }
+
+    // Hits enter the output before misses. The freshly published key must
+    // follow its target when sorting restores canonical order.
+    let mixed_cfg = DirectTargetPassConfig {
+        bundle_out_dir: tmp.path().join("direct-mixed"),
+        ..cfg.clone()
+    };
+    fs::write(
+        repo.join("include/demo/ops.hh.contracts.hpp"),
+        "#pragma once\n",
+    )
+    .unwrap();
+    let mixed = run_targets_incremental_parallel(&mixed_cfg, &targets, 2, checker).unwrap();
+    assert_eq!((mixed.cache_hits, mixed.stored_entries), (2, 2));
+    for (old, new) in clean.manifest.targets.iter().zip(&mixed.manifest.targets) {
+        assert_eq!(old.target_id, new.target_id);
+        assert_eq!(old.profile_id, new.profile_id);
+        assert_eq!(new.cache_hit, new.target_id.starts_with("rustc:"));
+        assert_eq!(old.proof_input_key == new.proof_input_key, new.cache_hit);
+        assert!(new.proof_input_key.starts_with("pik:v1:"));
+    }
+
+    // Multiple IDs sharing the same sidecar must use one pin. Changing it
+    // during checking must prevent both cache and bundle publication.
+    let mut shared = vec![targets[1].clone(), targets[1].clone()];
+    shared[1].id.push_str("_other");
+    let sidecar = repo.join("include/demo/ops.hh.contracts.hpp");
+    let cfg = DirectTargetPassConfig {
+        cache_dir: tmp.path().join("shared-cache"),
+        bundle_out_dir: tmp.path().join("shared-bundle"),
+        proof_scope: ProofScope::SourceContracts,
+        ..cfg
+    };
+    let calls = AtomicUsize::new(0);
+    let result = run_targets_incremental_parallel(&cfg, &shared, 1, |_, closure, prepared| {
+        assert_eq!(
+            prepared.inputs().sidecar_sha256,
+            sha256_bytes(b"#pragma once\n")
+        );
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            fs::write(&sidecar, "// changed\n").unwrap();
+        }
+        contracts_verify_source_check(closure, prepared)
+    });
+    assert!(matches!(
+        result,
+        Err(IncrementalError::Integrity(msg)) if msg.contains("sidecar") && msg.contains("mutated")
+    ));
+    assert!(!cfg.bundle_out_dir.exists());
+    let cache = cfg
+        .cache_dir
+        .join(format!("v{}", contracts_incremental::CACHE_SCHEMA_VERSION));
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
 }
 
 #[test]

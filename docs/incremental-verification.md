@@ -73,6 +73,26 @@ Cargo `target/`, C++ `build/`, and run output directories):
   tampered, stale, wrong-scope, wrong-theorem, or non-passing entries fail
   closed as a cache miss and cannot produce a successful verdict.
 
+### Rust incremental pass API
+
+Call `CacheKeyInputs::prepare()` once per target and profile. Pass the resulting
+`PreparedCacheKey` to `CacheStore::lookup`, `CacheEntry::build` and
+`CacheStore::store`. The pair owns the original inputs and their canonical
+key. Checkers borrow the prepared pair and can access the original inputs through
+`inputs()`. Each lookup and write independently
+checks the record digest, fields and receipts against that pair.
+
+Within a profile, all active targets in one source share the two header lists
+in `TargetDependencyClosure` as `Arc` slices. Serialized graphs still contain
+arrays. Changed-file selection walks the same include edges as pinning and
+checks every resolved file, including those visited after the first match.
+Only pinning computes header digests.
+
+In direct passes, targets with an adjacent sidecar share a single pin for that
+path. Before publishing cache entries or exporting a bundle, the runner
+rereads every shared sidecar and rejects changed bytes. Inline specifications
+remain per target.
+
 ## CLI Usage (C++ and Rust)
 
 Both `verify` (C++ scalar path) and `verify-rust` (Rust path, also exposed via
