@@ -610,7 +610,9 @@ pub(super) fn empty(
     let preserves = &spec.preserves;
     let clauses = t.ensures();
     let post = match clauses.as_slice() {
-        [post] if spec.entry_conditions.is_empty() && inline => post,
+        posts if spec.entry_conditions.is_empty() && inline && !posts.is_empty() => {
+            posts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" && ")
+        },
         [_, post]
             if !spec.entry_conditions.is_empty()
                 && !t.antt_decls.is_empty()
@@ -619,11 +621,11 @@ pub(super) fn empty(
                     .map(|c| &c.text)
                     .eq(&spec.entry_conditions) =>
         {
-            post
+            post.text.clone()
         }
         _ => return None,
     };
-    let eq = crate::members::equation(&Member::NoOp, &post.text)?;
+    let eq = crate::members::equation(&Member::NoOp, &post)?;
     if !crate::members::pure_source_contract(t, &Member::NoOp, &eq) || &eq.fields != preserves {
         return None;
     }
@@ -719,6 +721,12 @@ pub(super) fn constant(
     } = resolve(t, path, roots)?;
     let (receiver, _) = t.qualified_name.rsplit_once("::")?;
     let signature = &t.bind.canonical_signature;
+    let post = match (expected, t.ensures().as_slice()) {
+        (false, [p]) if p.text == "!result" => "!result",
+        (true, [p]) if p.text == "result" => "result",
+        (false, _) => "result == false",
+        (true, _) => "result == true",
+    };
     if !inline
         || t.status != contracts_schema::AnnotationStatus::Ready
         || !signature.starts_with("bool ()")
@@ -726,7 +734,7 @@ pub(super) fn constant(
         || definition["storageClass"] == "static"
         || definition["isImplicit"] == true
         || !crate::members::bool_constant_contract(
-            t, &format!("result == {expected}"), &guards.iter().map(String::as_str).collect::<Vec<_>>(),
+            t, post, &guards.iter().map(String::as_str).collect::<Vec<_>>(),
         )
     {
         return None;

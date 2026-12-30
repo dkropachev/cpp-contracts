@@ -18,6 +18,8 @@ pub(super) fn guarded(binding: &Value) -> Result<bool> {
     if debug {
         let premise = if binding["specification"]["union_address"] == true {
             receiver::STORAGE_PREMISE
+        } else if b["record"]["record_align"] == 16 {
+            receiver::ALIGNED_EMPTY_PREMISE
         } else {
             receiver::PREMISE
         };

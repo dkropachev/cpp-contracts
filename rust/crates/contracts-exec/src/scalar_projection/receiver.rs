@@ -18,6 +18,8 @@ use std::{collections::BTreeMap, path::Path};
 pub(super) const HANDLER: &str = "__ubsan_handle_type_mismatch_v1";
 pub const PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to eight bytes. The System V return address is valid and the 40 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
 
+pub const ALIGNED_EMPTY_PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to sixteen bytes. The System V return address is valid and the 24 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
+
 pub const STORAGE_PREMISE: &str = "The selected Debug symbol receives a live non-null receiver aligned to four bytes. The System V return address is valid and the 24 bytes below it are private writable stack storage. Invalid receivers and sanitizer runtime behavior are outside the proof.";
 
 #[derive(Serialize, Deserialize)]
@@ -32,11 +34,13 @@ pub enum Method {
 }
 
 impl Method {
-    fn alignment(&self) -> u8 {
-        if matches!(self, Self::Storage(_)) {
-            4
-        } else {
-            8
+    fn alignment(&self, actual: usize) -> Result<u8> {
+        match (self, actual) {
+            (Self::Storage(_), 4) => Ok(4),
+            (Self::Storage(_), _) => Err(bad()),
+            (Self::Empty(f), 16) if f.inline && f.parameter.is_none() => Ok(16),
+            (_, 8) => Ok(8),
+            _ => Err(bad()),
         }
     }
 
@@ -61,7 +65,8 @@ impl Method {
                 Ok((&f.symbol, &f.receiver, f.inline))
             }
             Self::Empty(f)
-                if !(f.entry_conditions.is_empty() || f.inline && f.parameter.is_some()) =>
+                if (f.inline && f.parameter.is_none())
+                    || (!f.inline && !f.entry_conditions.is_empty()) =>
             {
                 Ok((&f.symbol, &f.receiver, f.inline))
             }
@@ -94,7 +99,7 @@ impl Method {
         let (symbol, _, inline) = self.definition()?;
         let integer;
         let mut operation = String::new();
-        let align = self.alignment();
+        let align = self.alignment(record.record_align)?;
         let mask = align - 1;
         let (result, mut ret) = match self {
             Self::Boolean(f) => ("noundef zeroext i1", format!("i1 {}", f.value)),
@@ -149,7 +154,23 @@ impl Method {
         } else {
             " unnamed_addr"
         };
-        let head = format!("define {linkage} {result} @{symbol}({params}){addr} #");
+        // Clang omits unnamed_addr on address-significant inline
+        // methods. Neither operation observes its own function address.
+        let prefix = format!("define {linkage} {result} @{symbol}({params})");
+        let mut headers = ir.lines().filter_map(|line| line.strip_prefix(&prefix));
+        let header = headers.next().ok_or_else(bad)?;
+        if headers.next().is_some() {
+            return Err(bad());
+        }
+        let addr = if inline
+            && matches!(self, Self::Boolean(_) | Self::Empty(_))
+            && header.starts_with(" #")
+        {
+            ""
+        } else {
+            addr
+        };
+        let head = format!("{prefix}{addr} #");
         let mut defs = ir.lines().filter_map(|l| l.strip_prefix(&head));
         let (id, _) = defs
             .next()
@@ -206,10 +227,10 @@ cont:                                             ; preds = %handler.type_mismat
     // The encodings save RBP, allocate the frame, store the receiver
     // and copy it via RCX. SETNE checks for non-null. AND (alignment - 1), SETE, AND,
     // TEST 1 and JNE +19 skip precisely the descriptor load and call.
-    fn encoding(&self) -> Result<(Vec<u8>, usize)> {
+    fn encoding(&self, alignment: u8) -> Result<(Vec<u8>, usize)> {
         let extra = self.parameter().is_some();
         let stack = if extra { 32 } else { 16 };
-        let (mut bytes, data) = receiver_prefix(extra, stack, self.alignment())?;
+        let (mut bytes, data) = receiver_prefix(extra, stack, alignment)?;
         match self {
             Self::Unsigned(f) => bytes.extend(f.return_bytes()?),
             Self::Boolean(c) => {
@@ -232,10 +253,6 @@ cont:                                             ; preds = %handler.type_mismat
     }
 }
 
-// For this typed GEP the first field is an integer of at most four
-// bytes. The next is an unpacked union with four-byte alignment, so
-// System V places it at byte four. Recompute that alignment from LLVM
-// types independently of the two Clang layout lookups.
 pub(super) fn receiver_prefix(extra: bool, stack: u8, alignment: u8) -> Result<(Vec<u8>, usize)> {
     let saved = if extra { 0xe8 } else { 0xf0 };
     let mut bytes = vec![
@@ -256,6 +273,10 @@ pub(super) fn receiver_prefix(extra: bool, stack: u8, alignment: u8) -> Result<(
     Ok((bytes, data))
 }
 
+// For this typed GEP the first field is an integer of at most four
+// bytes. The next is an unpacked union with four-byte alignment, so
+// System V places it at byte four. Recompute that alignment from LLVM
+// types independently of the two Clang layout lookups.
 fn storage_type(f: &reference::Reference, layout: &str, ir: &str) -> Result<String> {
     let union = f.anonymous_union.as_ref().ok_or_else(bad)?;
     let (storage, _) = super::record_layout_for(layout, union, None, true)?;
@@ -359,9 +380,15 @@ struct Guard {
 }
 
 impl Guard {
-    fn bind(&self, method: &Method, address: u64, literal: Option<u32>) -> Result<Body> {
+    fn bind(
+        &self,
+        method: &Method,
+        address: u64,
+        literal: Option<u32>,
+        alignment: u8,
+    ) -> Result<Body> {
         let (symbol, _, _) = method.definition()?;
-        let (mut code, data) = method.encoding()?;
+        let (mut code, data) = method.encoding(alignment)?;
         let call = data + 9;
         if self.descriptor == 0
             || self.handler == 0
@@ -423,12 +450,19 @@ pub fn validate(backend: &Value) -> Result<()> {
             return Err(bad());
         }
     }
-    let body = guard.bind(&method, loc["address"].as_u64().ok_or_else(bad)?, literal)?;
+    let actual: usize =
+        serde_json::from_value(backend["record"]["record_align"].clone()).map_err(|_| bad())?;
+    let alignment = method.alignment(actual)?;
+    let body = guard.bind(
+        &method,
+        loc["address"].as_u64().ok_or_else(bad)?,
+        literal,
+        alignment,
+    )?;
     if backend["body"] != json!(body)
         || loc["symbol"] != body.symbol
         || loc["calls"] != json!(body.calls)
         || loc["size"] != body.code.len() / 2
-        || backend["record"]["record_align"] != method.alignment()
         || (matches!(method, Method::Storage(_)) && backend["address"]["offset"] != 4)
     {
         return Err(bad());
@@ -440,14 +474,12 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     target(ir)?;
     let (symbol, receiver, inline) = method.definition()?;
     let (r, _) = record_layout(layout, receiver, None)?;
-    if r.record_align != usize::from(method.alignment()) {
-        return Err(bad());
-    }
+    let alignment = method.alignment(r.record_align)?;
     let storage = method.llvm(layout, &r, ir)?;
     let raw = read_regular_bytes(object)?;
     let obj = parse_elf64_object_bytes(&raw, "guarded object")?;
     let function = obj.get_function(symbol)?;
-    let (bytes, data) = method.encoding()?;
+    let (bytes, data) = method.encoding(alignment)?;
     let call = data + 9;
     let [location, runtime, more @ ..] = function.relocations.as_slice() else {
         return Err(bad());
@@ -499,7 +531,7 @@ pub fn check(method: Method, layout: &str, ir: &str, object: &Path, image: &Path
     } else {
         (None, Value::Null)
     };
-    let body = guard.bind(&method, address, literal)?;
+    let body = guard.bind(&method, address, literal, alignment)?;
     if body.code != hex::encode(linked) {
         return Err(bad());
     }
@@ -616,7 +648,13 @@ cont:                                             ; preds = %handler.type_mismat
 attributes #0 = { mustprogress noinline nounwind optnone sanitize_address uwtable "frame-pointer"="all" }
 "#;
         method.llvm("", &record, ir).unwrap();
+        let significant = ir.replace(" unnamed_addr", "");
+        method.llvm("", &record, &significant).unwrap();
+        assert!(method
+            .llvm("", &record, &format!("{ir}\n{significant}"))
+            .is_err());
         for (old, new) in [
+            (" unnamed_addr", " unknown_attr"),
             ("icmp ne", "icmp eq"),
             ("and i64 %1, 7", "and i64 %1, 3"),
             ("and i1", "or i1"),
