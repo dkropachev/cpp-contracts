@@ -943,6 +943,8 @@ where
             premises,
         },
         telemetry: Some(telemetry.clone()),
+        abi_exports: Vec::new(),
+        library_artifacts: Vec::new(),
         bundle_sha256: String::new(),
     };
 
@@ -1666,6 +1668,8 @@ where
             premises,
         },
         telemetry: Some(telemetry.clone()),
+        abi_exports: Vec::new(),
+        library_artifacts: Vec::new(),
         bundle_sha256: String::new(),
     };
 
@@ -2304,6 +2308,8 @@ where
             premises,
         },
         telemetry: Some(telemetry.clone()),
+        abi_exports: Vec::new(),
+        library_artifacts: Vec::new(),
         bundle_sha256: String::new(),
     };
 

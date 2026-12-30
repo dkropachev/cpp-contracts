@@ -16,6 +16,7 @@ pub mod cli;
 pub mod coverage;
 mod decisions;
 mod deleted;
+pub mod dependencies;
 mod dispatch;
 pub mod error;
 mod exits;
@@ -41,6 +42,8 @@ pub use coverage::{
     cpp_known_unlisted_header_set, cpp_scope_filter, CppCoveragePolicyReport,
     UnlistedHeaderSidecarStatus,
 };
+pub use dependencies::{ComposedDependencySet, ComposedExternResolution};
+pub use contracts_schema::VerifiedDependencySpec;
 pub use error::CppError;
 pub use harnesses::{
     read_core_fixture, stage_all_harnesses, stage_core_suite_fixtures, stage_harness,

@@ -13,12 +13,15 @@
 use chrono::Utc;
 use contracts_boundaries::{parse_registry_toml, registry_digest, validate_registry};
 use contracts_schema::{
-    atomic_write_bytes, canonical_json_sha256, is_normalized_relpath, is_valid_sha256_hex,
-    read_regular_bytes, read_regular_to_string, reject_symlink_ancestors, sha256_bytes,
-    strict_contained_path, validate_run_seal_with_bytes, AnnotationStatus, ProgressRecord,
-    ProofStatus,
+    abi_signatures_compatible, atomic_write_bytes, canonical_json_sha256,
+    canonicalize_abi_signature, inspect_library_artifact_bytes, is_normalized_relpath,
+    is_valid_sha256_hex, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
+    sha256_bytes, strict_contained_path, validate_run_seal_with_bytes, AnnotationStatus,
+    DependencyImportReceipt, ExportedAbiSymbol, ImportedAbiSymbol, PinnedLibraryArtifact,
+    ProgressRecord, ProofStatus, VerifiedLibraryReceipt, DEPENDENCY_IMPORT_RECEIPT_KIND,
+    DEPENDENCY_IMPORT_RECEIPT_SCHEMA_VERSION,
 };
-use contracts_sidecar::trace_transitive_includes;
+use contracts_sidecar::{parse_sidecar_str, trace_transitive_includes};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -263,6 +266,10 @@ pub struct BundleManifest {
     pub progress: ProgressRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<PhaseTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abi_exports: Vec<ExportedAbiSymbol>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_artifacts: Vec<PinnedLibraryArtifact>,
     pub bundle_sha256: String,
 }
 
@@ -341,7 +348,9 @@ impl BundleManifest {
                 Ok(())
             };
         digest.update(b"{");
-        write_field(&mut digest, false, "boundary_entry_count")?;
+        write_field(&mut digest, false, "abi_exports")?;
+        write_canonical_json(&mut digest, &self.abi_exports)?;
+        write_field(&mut digest, true, "boundary_entry_count")?;
         write_canonical_json(&mut digest, &self.boundary_entry_count)?;
         write_field(&mut digest, true, "boundary_registry_path")?;
         write_canonical_json(&mut digest, &self.boundary_registry_path)?;
@@ -353,6 +362,8 @@ impl BundleManifest {
         write_canonical_json(&mut digest, &self.files)?;
         write_field(&mut digest, true, "kind")?;
         write_canonical_json(&mut digest, &self.kind)?;
+        write_field(&mut digest, true, "library_artifacts")?;
+        write_canonical_json(&mut digest, &self.library_artifacts)?;
         write_field(&mut digest, true, "overall_verdict")?;
         write_canonical_json(&mut digest, &self.overall_verdict)?;
         write_field(&mut digest, true, "profiles")?;
@@ -403,6 +414,14 @@ impl BundleManifest {
             t.progress.premises.dedup();
             t.target_sha256 = t.compute_target_sha256()?;
         }
+        self.abi_exports
+            .sort_by(|a, b| (&a.symbol_name, &a.linkage).cmp(&(&b.symbol_name, &b.linkage)));
+        for sym in &mut self.abi_exports {
+            sym.residual_boundary_ids.sort();
+            sym.residual_boundary_ids.dedup();
+        }
+        self.library_artifacts
+            .sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
         self.bundle_sha256 = self.compute_bundle_sha256()?;
         Ok(())
     }
@@ -430,6 +449,50 @@ pub struct BundleInspection {
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub verdict_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub abi_export_count: usize,
+    #[serde(default)]
+    pub library_artifact_count: usize,
+}
+
+/// Options controlling compositional ABI export during `export_replay_bundle_from_run_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct CompositionalExportOptions {
+    /// Emit `abi_exports` derived from verified targets in the sealed run.
+    pub emit_abi_exports: bool,
+    /// Optional explicit ABI symbol exports (overrides or supplements derived symbols).
+    pub explicit_abi_exports: Vec<ExportedAbiSymbol>,
+    /// Compiled library artifact paths (`.a`, `.so`, `.o`) to pin by ELF SHA-256.
+    pub library_paths: Vec<PathBuf>,
+    /// Default ABI linkage when deriving symbols (`"C"` if empty).
+    pub default_linkage: Option<String>,
+}
+
+/// Options controlling fail-closed compositional bundle import validation.
+#[derive(Debug, Clone)]
+pub struct CompositionalImportOptions {
+    /// Optional expected `bundle_sha256` to enforce against the bundle manifest.
+    pub expected_bundle_sha256: Option<String>,
+    /// Live library files (`.a`/`.so`/`.o`) to check against `library_artifacts`.
+    pub verify_libraries: Vec<PathBuf>,
+    /// Expected `(symbol_name, signature)` pairs to enforce against `abi_exports`.
+    pub expected_symbols: Vec<(String, String)>,
+    /// Optional live dependency source directory for Phase 1 `--verify-against-source`.
+    pub verify_against_source: Option<PathBuf>,
+    /// Enforce strict Phase 1 replay checks (default: `true`).
+    pub strict: bool,
+}
+
+impl Default for CompositionalImportOptions {
+    fn default() -> Self {
+        Self {
+            expected_bundle_sha256: None,
+            verify_libraries: Vec::new(),
+            expected_symbols: Vec::new(),
+            verify_against_source: None,
+            strict: true,
+        }
+    }
 }
 
 /// Options controlling Phase 1 replay bundle verification.
@@ -583,6 +646,22 @@ pub fn export_replay_bundle_from_run(
     out_dir: &Path,
     source_root_override: Option<&Path>,
 ) -> Result<BundleManifest, IncrementalError> {
+    export_replay_bundle_from_run_with_options(
+        run_dir,
+        out_dir,
+        source_root_override,
+        &CompositionalExportOptions::default(),
+    )
+}
+
+/// Export a replay bundle from an existing sealed run directory, optionally
+/// populating compositional `abi_exports` and pinned ELF `library_artifacts`.
+pub fn export_replay_bundle_from_run_with_options(
+    run_dir: &Path,
+    out_dir: &Path,
+    source_root_override: Option<&Path>,
+    export_opts: &CompositionalExportOptions,
+) -> Result<BundleManifest, IncrementalError> {
     const EMBEDDED_BUNDLE: &str = "replay-bundle.json";
     let (mut validated, mut raw) =
         validate_run_seal_with_bytes(run_dir, |run| !run.artifacts.contains_key(EMBEDDED_BUNDLE))?;
@@ -602,7 +681,7 @@ pub fn export_replay_bundle_from_run(
 
     // Case 1: Sealed run carries a complete `replay-bundle.json` manifest artifact.
     if let Some(bundle_val) = validated.artifacts.remove(EMBEDDED_BUNDLE) {
-        let manifest: BundleManifest = serde_json::from_value(bundle_val)?;
+        let mut manifest: BundleManifest = serde_json::from_value(bundle_val)?;
         let mut contents = BTreeMap::new();
         for (rel, rec) in &manifest.files {
             // Strictly validate rec.bundle_relpath against run_dir BEFORE checking existence or reading!
@@ -622,6 +701,7 @@ pub fn export_replay_bundle_from_run(
             }
             contents.insert(rel.clone(), bytes);
         }
+        apply_compositional_export_options(&mut manifest, &contents, &source_root, export_opts)?;
         return export_replay_bundle(manifest, &contents, out_dir);
     }
 
@@ -852,26 +932,33 @@ pub fn export_replay_bundle_from_run(
                     contents.entry(inline_rel.clone()).or_insert_with(|| src_bytes.clone());
                     (inline_rel, src_sha.clone())
                 } else {
-                    let sc_cand = format!("{rel_source}.contracts");
-                    if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
-                        if sc_full.is_file() {
-                            let sc_bytes = read_regular_bytes(&sc_full)?;
-                            let sc_sha = sha256_bytes(&sc_bytes);
-                            files.entry(sc_cand.clone()).or_insert_with(|| BundledFileRecord {
-                                relpath: sc_cand.clone(),
-                                bundle_relpath: format!("files/{sc_cand}"),
-                                role: BundledFileRole::Sidecar,
-                                sha256: sc_sha.clone(),
-                                size_bytes: sc_bytes.len() as u64,
-                            });
-                            contents.entry(sc_cand.clone()).or_insert(sc_bytes);
-                            (sc_cand, sc_sha)
-                        } else {
-                            continue;
+                    let sc_candidates = [
+                        format!("{rel_source}.contracts.hpp"),
+                        format!("{rel_source}.contracts"),
+                    ];
+                    let mut found_sc = None;
+                    for sc_cand in sc_candidates {
+                        if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
+                            if sc_full.is_file() {
+                                let sc_bytes = read_regular_bytes(&sc_full)?;
+                                let sc_sha = sha256_bytes(&sc_bytes);
+                                files.entry(sc_cand.clone()).or_insert_with(|| BundledFileRecord {
+                                    relpath: sc_cand.clone(),
+                                    bundle_relpath: format!("files/{sc_cand}"),
+                                    role: BundledFileRole::Sidecar,
+                                    sha256: sc_sha.clone(),
+                                    size_bytes: sc_bytes.len() as u64,
+                                });
+                                contents.entry(sc_cand.clone()).or_insert(sc_bytes);
+                                found_sc = Some((sc_cand, sc_sha));
+                                break;
+                            }
                         }
-                    } else {
-                        continue;
                     }
+                    let Some(pair) = found_sc else {
+                        continue;
+                    };
+                    pair
                 };
 
                 let mut generated_inputs = BTreeMap::new();
@@ -1025,7 +1112,7 @@ pub fn export_replay_bundle_from_run(
         );
     }
 
-    let manifest = BundleManifest {
+    let mut manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: REPLAY_BUNDLE_KIND.to_string(),
         created_at: Utc::now().to_rfc3339(),
@@ -1049,10 +1136,228 @@ pub fn export_replay_bundle_from_run(
             premises: Vec::new(),
         },
         telemetry: None,
+        abi_exports: Vec::new(),
+        library_artifacts: Vec::new(),
         bundle_sha256: String::new(),
     };
 
+    apply_compositional_export_options(&mut manifest, &contents, &source_root, export_opts)?;
     export_replay_bundle(manifest, &contents, out_dir)
+}
+
+fn pin_library_artifact_from_path(
+    lib_path: &Path,
+    source_root: &Path,
+) -> Result<PinnedLibraryArtifact, IncrementalError> {
+    reject_symlink_ancestors(lib_path, None)?;
+    let bytes = read_regular_bytes(lib_path)?;
+    let arch = inspect_library_artifact_bytes(&bytes)?;
+    let elf_sha256 = sha256_bytes(&bytes);
+    let name = lib_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "library path `{}` has no valid filename",
+                lib_path.display()
+            ))
+        })?
+        .to_string();
+    let canonical_root = fs::canonicalize(source_root).ok();
+    let canonical_lib = fs::canonicalize(lib_path).ok();
+    let rel_or_name = match (canonical_root.as_deref(), canonical_lib.as_deref()) {
+        (Some(root), Some(lib)) => lib
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| name.clone()),
+        _ => name.clone(),
+    };
+    let artifact = PinnedLibraryArtifact {
+        name,
+        path: rel_or_name,
+        elf_sha256,
+        arch: arch.to_string(),
+    };
+    artifact.validate()?;
+    Ok(artifact)
+}
+
+fn extract_target_antt_receipt_sha256(t: &BundledTargetVerdict) -> Option<String> {
+    if let Some(sha) = t
+        .generated_inputs
+        .get("antt_receipt_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_sha256_hex(s))
+    {
+        return Some(sha.to_string());
+    }
+    if let Some(sha) = t
+        .checks
+        .get("source_contract_kernel")
+        .and_then(|c| c.log_sha256.as_deref())
+        .filter(|s| is_valid_sha256_hex(s))
+    {
+        return Some(sha.to_string());
+    }
+    None
+}
+
+fn apply_compositional_export_options(
+    manifest: &mut BundleManifest,
+    file_contents: &BTreeMap<String, Vec<u8>>,
+    source_root: &Path,
+    opts: &CompositionalExportOptions,
+) -> Result<(), IncrementalError> {
+    // 1. Pin any requested library artifacts (`.a`/`.so`/`.o`).
+    for lib_path in &opts.library_paths {
+        let artifact = pin_library_artifact_from_path(lib_path, source_root)?;
+        if let Some(existing) = manifest
+            .library_artifacts
+            .iter_mut()
+            .find(|a| a.name == artifact.name)
+        {
+            *existing = artifact;
+        } else {
+            manifest.library_artifacts.push(artifact);
+        }
+    }
+
+    // 2. Apply explicit ABI exports if supplied.
+    let mut explicit_by_key: BTreeMap<(String, String), ExportedAbiSymbol> = BTreeMap::new();
+    for sym in &opts.explicit_abi_exports {
+        explicit_by_key.insert((sym.symbol_name.clone(), sym.linkage.clone()), sym.clone());
+    }
+
+    // 3. When `--abi-exports` is enabled, derive source-linked `ExportedAbiSymbol`s from
+    //    verified targets and their pinned `*.contracts.hpp` sidecars.
+    if opts.emit_abi_exports {
+        let mut parsed_sidecars = BTreeMap::new();
+        for (rel, bytes) in file_contents {
+            if rel.ends_with(".contracts.hpp") {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if let Ok(sc) = parse_sidecar_str(rel, text, rel.strip_suffix(".contracts.hpp"))
+                    {
+                        parsed_sidecars.insert(rel.clone(), sc);
+                    }
+                }
+            }
+        }
+
+        let default_linkage = opts
+            .default_linkage
+            .as_deref()
+            .filter(|s| matches!(*s, "C" | "C++"))
+            .unwrap_or("C");
+
+        let mut derived: BTreeMap<(String, String), ExportedAbiSymbol> = BTreeMap::new();
+        for t in &manifest.targets {
+            if !matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                continue;
+            }
+            let Some(antt_receipt_sha256) = extract_target_antt_receipt_sha256(t) else {
+                continue;
+            };
+            let sidecar_block = parsed_sidecars.get(&t.sidecar_file).and_then(|sc| {
+                sc.target_blocks
+                    .iter()
+                    .find(|b| b.bind.id == t.target_id || b.qualified_name == t.qualified_name)
+            });
+
+            let signature = t
+                .generated_inputs
+                .get("abi_signature")
+                .or_else(|| t.generated_inputs.get("canonical_signature"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| sidecar_block.map(|b| b.bind.canonical_signature.clone()));
+            let Some(signature) = signature else {
+                return Err(IncrementalError::Integrity(format!(
+                    "cannot emit ABI export for target `{}` (`{}`): missing canonical ABI signature in target metadata or pinned sidecar `{}`",
+                    t.qualified_name, t.target_id, t.sidecar_file
+                )));
+            };
+
+            let linkage = t
+                .generated_inputs
+                .get("abi_linkage")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    if t.source_file.ends_with(".c") || t.source_file.ends_with(".h") {
+                        "C".to_string()
+                    } else {
+                        default_linkage.to_string()
+                    }
+                });
+
+            let requires: Vec<String> = sidecar_block
+                .map(|b| b.requires().into_iter().map(|c| c.text.clone()).collect())
+                .unwrap_or_default();
+            let ensures: Vec<String> = sidecar_block
+                .map(|b| b.ensures().into_iter().map(|c| c.text.clone()).collect())
+                .unwrap_or_default();
+
+            let mut residual_boundary_ids = t.matched_boundaries.clone();
+            residual_boundary_ids.sort();
+            residual_boundary_ids.dedup();
+
+            let symbol = ExportedAbiSymbol {
+                symbol_name: t.qualified_name.clone(),
+                linkage: linkage.clone(),
+                signature,
+                verdict: t.outcome,
+                requires,
+                ensures,
+                source_file: t.source_file.clone(),
+                source_sha256: t.source_sha256.clone(),
+                antt_receipt_sha256,
+                residual_boundary_ids,
+            };
+            symbol.validate()?;
+            let key = (symbol.symbol_name.clone(), symbol.linkage.clone());
+            if let Some(prev) = derived.get(&key) {
+                if prev.canonical_signature()? != symbol.canonical_signature()? {
+                    return Err(IncrementalError::Integrity(format!(
+                        "conflicting ABI signatures across profiles for symbol `{}`: `{}` vs `{}`",
+                        symbol.symbol_name, prev.signature, symbol.signature
+                    )));
+                }
+                // Merge conservatively: Conditional dominates Proved, union residual boundaries.
+                let mut merged = prev.clone();
+                if symbol.verdict == ProofStatus::Conditional {
+                    merged.verdict = ProofStatus::Conditional;
+                }
+                merged
+                    .residual_boundary_ids
+                    .extend(symbol.residual_boundary_ids);
+                merged.residual_boundary_ids.sort();
+                merged.residual_boundary_ids.dedup();
+                derived.insert(key, merged);
+            } else {
+                derived.insert(key, symbol);
+            }
+        }
+
+        for (k, sym) in explicit_by_key {
+            derived.insert(k, sym);
+        }
+        if derived.is_empty() && manifest.abi_exports.is_empty() {
+            return Err(IncrementalError::Integrity(
+                "--abi-exports requested, but the run contains zero verified targets with AnTT receipts"
+                    .to_string(),
+            ));
+        }
+        if !derived.is_empty() {
+            manifest.abi_exports = derived.into_values().collect();
+        }
+    } else if !explicit_by_key.is_empty() {
+        for sym in explicit_by_key.into_values() {
+            manifest.abi_exports.push(sym);
+        }
+    }
+
+    Ok(())
 }
 
 /// Resolve a replay bundle path (directory containing `bundle.json` or direct
@@ -1143,6 +1448,8 @@ pub fn inspect_replay_bundle(bundle_path: &Path) -> Result<BundleInspection, Inc
         cache_hits,
         cache_misses,
         verdict_counts,
+        abi_export_count: manifest.abi_exports.len(),
+        library_artifact_count: manifest.library_artifacts.len(),
     })
 }
 
@@ -1703,6 +2010,11 @@ pub fn replay_bundle_with_manifest(
         ));
     }
 
+    // 9. Validate any embedded compositional ABI exports and pinned library artifacts.
+    if !manifest.abi_exports.is_empty() || !manifest.library_artifacts.is_empty() {
+        validate_embedded_compositional_metadata(&manifest)?;
+    }
+
     let report = ReplayReport {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: "contracts-replay-report".to_string(),
@@ -1845,6 +2157,24 @@ pub fn compare_clean_and_incremental(
             target_id: None,
             clean_value: serde_json::to_string(&clean.progress)?,
             incremental_value: serde_json::to_string(&incremental.progress)?,
+        });
+    }
+    if clean.abi_exports != incremental.abi_exports {
+        mismatches.push(EquivalenceMismatch {
+            field: "abi_exports".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: canonical_json_sha256(&clean.abi_exports)?,
+            incremental_value: canonical_json_sha256(&incremental.abi_exports)?,
+        });
+    }
+    if clean.library_artifacts != incremental.library_artifacts {
+        mismatches.push(EquivalenceMismatch {
+            field: "library_artifacts".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: canonical_json_sha256(&clean.library_artifacts)?,
+            incremental_value: canonical_json_sha256(&incremental.library_artifacts)?,
         });
     }
 
@@ -2178,4 +2508,305 @@ pub fn verify_incremental_equivalence(
         discrepancies: eq.mismatches,
         report_sha256,
     })
+}
+
+fn validate_embedded_compositional_metadata(
+    manifest: &BundleManifest,
+) -> Result<(), IncrementalError> {
+    let mut seen_artifacts: BTreeSet<&str> = BTreeSet::new();
+    for art in &manifest.library_artifacts {
+        art.validate()?;
+        if !seen_artifacts.insert(art.name.as_str()) {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate pinned library artifact `{}` in replay bundle",
+                art.name
+            )));
+        }
+    }
+
+    let mut seen_exports: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for sym in &manifest.abi_exports {
+        sym.validate()?;
+        if !seen_exports.insert((sym.symbol_name.as_str(), sym.linkage.as_str())) {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate exported ABI symbol `{}` ({}) in replay bundle",
+                sym.symbol_name, sym.linkage
+            )));
+        }
+
+        // Source file must be pinned in manifest.files with matching SHA-256.
+        let src_rec = manifest.files.get(&sym.source_file).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "exported ABI symbol `{}` references unpinned source_file `{}`",
+                sym.symbol_name, sym.source_file
+            ))
+        })?;
+        if src_rec.sha256 != sym.source_sha256 {
+            return Err(IncrementalError::Integrity(format!(
+                "exported ABI symbol `{}` source_sha256 `{}` disagrees with pinned file `{}` (`{}`)",
+                sym.symbol_name, sym.source_sha256, sym.source_file, src_rec.sha256
+            )));
+        }
+
+        // Cross-check against backing target verdicts when targets are present.
+        if !manifest.targets.is_empty() {
+            let suffix = format!("::{}", sym.symbol_name);
+            let matching: Vec<&BundledTargetVerdict> = manifest
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.source_file == sym.source_file
+                        && (t.qualified_name == sym.symbol_name
+                            || t.qualified_name.ends_with(&suffix))
+                })
+                .collect();
+            if matching.is_empty() {
+                return Err(IncrementalError::Replay(format!(
+                    "exported ABI symbol `{}` (`{}`) has no backing verified target in bundle",
+                    sym.symbol_name, sym.source_file
+                )));
+            }
+            let mut receipt_matched = false;
+            for t in matching {
+                if !matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                    return Err(IncrementalError::Replay(format!(
+                        "exported ABI symbol `{}` backed by non-verified target `{}` with outcome `{}`",
+                        sym.symbol_name, t.target_id, t.outcome
+                    )));
+                }
+                if t.outcome == ProofStatus::Conditional && sym.verdict == ProofStatus::Proved {
+                    return Err(IncrementalError::Replay(format!(
+                        "boundary non-promotion violated: exported ABI symbol `{}` claims `proved` while backing target `{}` is `conditional`",
+                        sym.symbol_name, t.target_id
+                    )));
+                }
+                if t.source_sha256 != sym.source_sha256 {
+                    return Err(IncrementalError::Integrity(format!(
+                        "exported ABI symbol `{}` source_sha256 disagrees with backing target `{}`",
+                        sym.symbol_name, t.target_id
+                    )));
+                }
+                for bid in &t.matched_boundaries {
+                    if !sym.residual_boundary_ids.contains(bid) {
+                        return Err(IncrementalError::Replay(format!(
+                            "silent residual boundary drop rejected: exported ABI symbol `{}` omitted target boundary `{bid}`",
+                            sym.symbol_name
+                        )));
+                    }
+                }
+                if extract_target_antt_receipt_sha256(t).as_deref()
+                    == Some(sym.antt_receipt_sha256.as_str())
+                {
+                    receipt_matched = true;
+                }
+            }
+            if !receipt_matched {
+                return Err(IncrementalError::Integrity(format!(
+                    "exported ABI symbol `{}` antt_receipt_sha256 `{}` does not match any backing target AnTT receipt in bundle",
+                    sym.symbol_name, sym.antt_receipt_sha256
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate a compositional proof bundle fail-closed for downstream import (`#596`).
+///
+/// Enforces:
+/// 1. Full Phase 1 bundle integrity (`replay_bundle_with_manifest`) and optional
+///    pinned `expected_bundle_sha256`.
+/// 2. Non-empty, verified `abi_exports` with valid AnTT receipts, matching pinned
+///    source digests, and zero silent dropping of `residual_boundary_ids`.
+/// 3. Live ELF/archive SHA-256 verification against `library_artifacts` for every
+///    path in `opts.verify_libraries` (1-byte tamper fails closed).
+/// 4. Exact canonical ABI signature compatibility for every `(symbol, signature)`
+///    in `opts.expected_symbols`.
+/// 5. Mandatory residual boundary propagation: any residual boundary caps
+///    `unconditional_proved = false` and `overall_verdict = Conditional`.
+pub fn validate_compositional_bundle(
+    bundle_path: &Path,
+    opts: &CompositionalImportOptions,
+) -> Result<DependencyImportReceipt, IncrementalError> {
+    let replay_opts = ReplayOptions {
+        verify_against_source: opts.verify_against_source.clone(),
+        strict: opts.strict,
+        expected_toolkit_digest: None,
+        include_dirs: Vec::new(),
+    };
+    let (report, manifest) = replay_bundle_with_manifest(bundle_path, &replay_opts)?;
+
+    if let Some(ref expected_sha) = opts.expected_bundle_sha256 {
+        if !is_valid_sha256_hex(expected_sha) {
+            return Err(IncrementalError::Integrity(format!(
+                "expected_bundle_sha256 `{expected_sha}` is not a valid 64-hex SHA-256"
+            )));
+        }
+        if manifest.bundle_sha256 != *expected_sha {
+            return Err(IncrementalError::Integrity(format!(
+                "compositional bundle digest mismatch: expected `{expected_sha}`, got `{}`",
+                manifest.bundle_sha256
+            )));
+        }
+    }
+
+    if manifest.abi_exports.is_empty() {
+        return Err(IncrementalError::Replay(
+            "compositional bundle contains zero `abi_exports`; cannot import an empty ABI surface"
+                .to_string(),
+        ));
+    }
+
+    // Re-run embedded compositional checks explicitly so empty/malformed metadata is impossible.
+    validate_embedded_compositional_metadata(&manifest)?;
+
+    // Verify any requested live library artifacts (`.a`/`.so`/`.o`) fail-closed!
+    let mut verified_libraries: Vec<VerifiedLibraryReceipt> = manifest
+        .library_artifacts
+        .iter()
+        .map(|a| VerifiedLibraryReceipt {
+            name: a.name.clone(),
+            path: a.path.clone(),
+            elf_sha256: a.elf_sha256.clone(),
+            arch: a.arch.clone(),
+            live_verified: false,
+        })
+        .collect();
+
+    if !opts.verify_libraries.is_empty() {
+        if verified_libraries.is_empty() {
+            return Err(IncrementalError::Integrity(
+                "--verify-library requested, but compositional bundle pins zero `library_artifacts`"
+                    .to_string(),
+            ));
+        }
+        for lib_path in &opts.verify_libraries {
+            reject_symlink_ancestors(lib_path, None)?;
+            let bytes = read_regular_bytes(lib_path)?;
+            let detected_arch = inspect_library_artifact_bytes(&bytes)?;
+            let live_sha = sha256_bytes(&bytes);
+            let lib_name = lib_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let lib_path_norm = lib_path.to_string_lossy().replace('\\', "/");
+
+            let matched_idx = verified_libraries
+                .iter()
+                .position(|a| {
+                    a.path == lib_path_norm
+                        || a.name == lib_name
+                        || lib_path_norm.ends_with(&format!("/{}", a.path))
+                })
+                .or_else(|| (verified_libraries.len() == 1).then_some(0))
+                .ok_or_else(|| {
+                    IncrementalError::Integrity(format!(
+                        "library `{}` does not match any pinned artifact in bundle",
+                        lib_path.display()
+                    ))
+                })?;
+
+            let art = &mut verified_libraries[matched_idx];
+            if live_sha != art.elf_sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "tampered library artifact `{}`: expected ELF SHA-256 `{}`, got `{live_sha}`",
+                    art.name, art.elf_sha256
+                )));
+            }
+            if art.arch != "archive" && detected_arch != "archive" && art.arch != detected_arch {
+                return Err(IncrementalError::Integrity(format!(
+                    "library artifact `{}` arch mismatch: pinned `{}`, live `{detected_arch}`",
+                    art.name, art.arch
+                )));
+            }
+            art.live_verified = true;
+        }
+    }
+
+    // Verify every requested expected symbol + canonical ABI signature fail-closed!
+    for (exp_sym, exp_sig) in &opts.expected_symbols {
+        let matched = manifest
+            .abi_exports
+            .iter()
+            .find(|s| s.symbol_name == *exp_sym)
+            .ok_or_else(|| {
+                IncrementalError::Replay(format!(
+                    "expected ABI symbol `{exp_sym}` is not exported by bundle `{}`",
+                    report.bundle_path
+                ))
+            })?;
+        let compatible = abi_signatures_compatible(exp_sig, &matched.signature)?;
+        if !compatible {
+            let exp_canon = canonicalize_abi_signature(exp_sig)?;
+            let got_canon = canonicalize_abi_signature(&matched.signature)?;
+            return Err(IncrementalError::Replay(format!(
+                "ABI signature mismatch for symbol `{exp_sym}`: caller expects `{exp_canon}`, bundle exports `{got_canon}`"
+            )));
+        }
+    }
+
+    // Build verified imported symbols and propagate ALL residual boundaries fail-closed.
+    let mut verified_symbols = Vec::with_capacity(manifest.abi_exports.len());
+    let mut residual_set: BTreeSet<String> = BTreeSet::new();
+    let mut any_conditional = false;
+
+    for sym in &manifest.abi_exports {
+        let canonical_signature = sym.canonical_signature()?;
+        let composed_verdict = sym.composed_verdict()?;
+        if composed_verdict == ProofStatus::Conditional {
+            any_conditional = true;
+        }
+        for bid in &sym.residual_boundary_ids {
+            residual_set.insert(bid.clone());
+        }
+        verified_symbols.push(ImportedAbiSymbol {
+            symbol_name: sym.symbol_name.clone(),
+            linkage: sym.linkage.clone(),
+            signature: sym.signature.clone(),
+            canonical_signature,
+            exported_verdict: sym.verdict,
+            composed_verdict,
+            requires: sym.requires.clone(),
+            ensures: sym.ensures.clone(),
+            source_file: sym.source_file.clone(),
+            source_sha256: sym.source_sha256.clone(),
+            antt_receipt_sha256: sym.antt_receipt_sha256.clone(),
+            residual_boundary_ids: sym.residual_boundary_ids.clone(),
+        });
+    }
+
+    let residual_boundary_ids: Vec<String> = residual_set.into_iter().collect();
+    let overall_verdict = if !residual_boundary_ids.is_empty() || any_conditional {
+        ProofStatus::Conditional
+    } else {
+        ProofStatus::Proved
+    };
+    let unconditional_proved =
+        overall_verdict == ProofStatus::Proved && residual_boundary_ids.is_empty();
+
+    let mut receipt = DependencyImportReceipt {
+        schema_version: DEPENDENCY_IMPORT_RECEIPT_SCHEMA_VERSION,
+        kind: DEPENDENCY_IMPORT_RECEIPT_KIND.to_string(),
+        bundle_path: report.bundle_path,
+        bundle_sha256: manifest.bundle_sha256,
+        imported_at: Utc::now().to_rfc3339(),
+        overall_verdict,
+        unconditional_proved,
+        progress: ProgressRecord {
+            outcome: ProofStatus::Unproved,
+            discharged_by_safety: false,
+            premises: vec![
+                "imported compositional safety proof bundles never discharge caller liveness/progress"
+                    .to_string(),
+            ],
+        },
+        verified_symbols,
+        verified_libraries,
+        residual_boundary_ids,
+        receipt_sha256: String::new(),
+    };
+    receipt.seal()?;
+    receipt.verify_integrity()?;
+    Ok(receipt)
 }

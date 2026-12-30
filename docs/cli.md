@@ -275,17 +275,20 @@ Injects adversarial contract/specification mutants and requires checked countere
 
 ---
 
-### `bundle` & `replay` — Two-Phase Replay Verification Bundles
+### `bundle` & `replay` — Two-Phase Replay & Compositional FFI Proof Bundles
 
 ```bash
-contracts bundle export  --run <RUN_DIR> --out <OUT_DIR> [--format <human|json>]
+contracts bundle export  --run <RUN_DIR> --out <OUT_DIR> [--abi-exports] [--library <PATH>]... [--abi-spec <PATH>] [--format <human|json>]
+contracts bundle import  --bundle <BUNDLE_PATH> [--verify-library <PATH>]... [--expected-symbol <SYM:SIG>]... [--expected-bundle-sha256 <SHA>] [--out <RECEIPT_JSON>] [--format <human|json>]
 contracts bundle inspect <BUNDLE_PATH> [--format <human|json>]
 contracts replay         <BUNDLE_PATH> [--verify-against-source <DIR>] [--strict] [--format <human|json>]
 ```
 
-- **`bundle export`**: Packages a cryptographically sealed run directory (`run.json` + verified `terminal_seal`) into a self-contained two-phase replay bundle pinning every source file, sidecar, transitive `#include` header, boundary registry, and toolchain digest.
-- **`bundle inspect`**: Verifies and summarizes an exported bundle directory or `bundle.json`.
-- **`replay`**: Performs Phase 1 fail-closed integrity replay (SHA-256 verification of all pinned files, stage separation, `#219` boundary non-promotion, `progress.discharged_by_safety == false`, and optional live source-tree comparison via `--verify-against-source`).
+- **`bundle export`**: Packages a cryptographically sealed run directory (`run.json` + verified `terminal_seal`) into a self-contained two-phase replay bundle pinning every source file, sidecar, transitive `#include` header, boundary registry, and toolchain digest. With `--abi-exports` and optional `--library <PATH>` (`.a`/`.so`/`.o`), exports verified public C/C++ ABI symbols (`abi_exports`) with pre/post contracts, dual-kernel AnTT receipt digests, residual boundary IDs, and pinned ELF/archive SHA-256 digests (`library_artifacts`).
+- **`bundle import`**: Validates a compositional FFI proof bundle fail-closed (`validate_compositional_bundle`), rejecting tampered bundle digests, missing/invalid AnTT receipts, unverified exported verdicts (`unproved`/`unsupported`/`violated`/`tool-error`), 1-byte ELF/archive tampering when `--verify-library` is supplied, C/C++ ABI signature drift against `--expected-symbol <SYM:SIG>`, and silent dropping of `residual_boundary_ids`. Emits a cryptographically sealed `DependencyImportReceipt` JSON (`--out`) where any residual boundary caps `unconditional_proved = false`.
+- **Downstream C++ integration (`contracts/cpp-project.toml`)**: Declare verified external C/C++ dependencies under `[[verified_dependencies]]` (`name`, `bundle_path`, `bundle_sha256`, optional `library_path` + `library_elf_sha256`). Matched `extern` declarations upgrade from `assumed-boundary` to composed-verified (`proved` if zero residual boundaries and pure, `conditional` otherwise) while propagating all residual boundaries into `contracts gate` and `contracts scorecard`.
+- **`bundle inspect`**: Verifies and summarizes an exported bundle directory or `bundle.json` (including ABI export and pinned library counts).
+- **`replay`**: Performs Phase 1 fail-closed integrity replay (SHA-256 verification of all pinned files, stage separation, `#219` boundary non-promotion, `progress.discharged_by_safety == false`, embedded compositional metadata validation, and optional live source-tree comparison via `--verify-against-source`).
 
 ---
 

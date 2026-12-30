@@ -9731,6 +9731,8 @@ void m14(void* self, void* x) noexcept;
                     rel_path: Some("include/pr481_e2e.hh".into()),
                     cleaned_args: vec!["-x".into(), "c++".into()],
                     is_header_probe: false,
+                    is_c_source: false,
+                    source_std: None,
                     exclusion_reason: None,
                     context_id: "c++23-test".into(),
                 };
@@ -10092,6 +10094,8 @@ void n9();
                     rel_path: Some("include/pr485_e2e.hh".into()),
                     cleaned_args: vec!["-x".into(), "c++".into()],
                     is_header_probe: false,
+                    is_c_source: false,
+                    source_std: None,
                     exclusion_reason: None,
                     context_id: "c++23-test".into(),
                 };
@@ -10523,6 +10527,8 @@ void c13(void* self);
                     rel_path: Some("include/pr488_e2e.hh".into()),
                     cleaned_args: vec!["-x".into(), "c++".into()],
                     is_header_probe: false,
+                    is_c_source: false,
+                    source_std: None,
                     exclusion_reason: None,
                     context_id: "c++23-test".into(),
                 };

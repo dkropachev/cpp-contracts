@@ -24,12 +24,14 @@ use contracts_boundaries::{
 use contracts_frontend_rust::{validate_coverage, WorkspaceCoverageReport};
 use contracts_incremental::{
     compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
-    replay_bundle_with_manifest, BudgetEvaluation, BudgetThresholds, BundleManifest,
-    BundledTargetVerdict, EquivalenceReport, ProofScope, ReplayOptions,
+    replay_bundle_with_manifest, validate_compositional_bundle, BudgetEvaluation, BudgetThresholds,
+    BundleManifest, BundledTargetVerdict, CompositionalImportOptions, DependencyImportReceipt,
+    EquivalenceReport, ImportedAbiSymbol, ProofScope, ReplayOptions, VerifiedDependencySpec,
 };
 use contracts_schema::{
-    canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, reject_symlink_ancestors,
-    AnnotationStatus, ExitCode, ProfileConfig, ProgressRecord, ProofStatus, SchemaError,
+    canonical_json_sha256, is_valid_sha256_hex, read_regular_bytes, read_regular_to_string,
+    reject_symlink_ancestors, sha256_bytes, strict_contained_path, AnnotationStatus, ExitCode,
+    ProfileConfig, ProgressRecord, ProofStatus, SchemaError,
 };
 use contracts_sidecar::{
     scan_and_parse, ScanOptions, SidecarFile, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
@@ -275,6 +277,11 @@ pub struct CoverageGateRequest {
     pub rust_coverage_report: Option<WorkspaceCoverageReport>,
     /// Optional path to a JSON `WorkspaceCoverageReport` file (validated symlink-free).
     pub rust_coverage_path: Option<PathBuf>,
+    /// Optional `[[verified_dependencies]]` compositional proof bundles to validate
+    /// and propagate residual boundaries from (`#596`).
+    pub verified_dependencies: Vec<VerifiedDependencySpec>,
+    /// Optional pre-validated `DependencyImportReceipt`s (re-verified fail-closed).
+    pub imported_dependency_receipts: Vec<DependencyImportReceipt>,
 }
 
 impl CoverageGateRequest {
@@ -310,8 +317,25 @@ impl CoverageGateRequest {
             budget_evaluation: None,
             rust_coverage_report: None,
             rust_coverage_path: None,
+            verified_dependencies: Vec::new(),
+            imported_dependency_receipts: Vec::new(),
         }
     }
+}
+
+/// Summary of one validated compositional dependency bundle embedded in `CoverageGateReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateImportedDependency {
+    pub name: String,
+    pub bundle_path: String,
+    pub bundle_sha256: String,
+    pub overall_verdict: ProofStatus,
+    pub unconditional_proved: bool,
+    pub verified_symbol_count: usize,
+    pub verified_library_count: usize,
+    #[serde(default)]
+    pub residual_boundary_ids: Vec<String>,
 }
 
 /// Live sidecar annotation readiness summary (strictly separated from proofs).
@@ -387,6 +411,10 @@ pub struct CoverageGateReport {
     pub progress: ProgressRecord,
     pub annotation_readiness: GateAnnotationReadiness,
     pub boundary_audit: GateBoundaryAudit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_dependencies: Vec<GateImportedDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_dependency_boundaries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equivalence: Option<EquivalenceReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,6 +1095,107 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     let mut boundary_violations: Vec<PolicyViolation> = Vec::new();
     let mut blockers: Vec<GateBlocker> = rust_inventory_blockers;
+
+    // 3b. Validate compositional verified dependencies & receipts fail-closed (#596),
+    //     propagating every residual boundary ID into caller trust accounting.
+    let mut imported_dependencies: Vec<GateImportedDependency> = Vec::new();
+    let mut imported_symbols_by_name: BTreeMap<String, ImportedAbiSymbol> = BTreeMap::new();
+    let mut residual_dep_boundary_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut seen_dep_names: HashSet<String> = HashSet::new();
+
+    for spec in &req.verified_dependencies {
+        spec.validate().map_err(|e| {
+            GateError::Integrity(format!(
+                "invalid verified_dependencies spec `{}`: {e}",
+                spec.name
+            ))
+        })?;
+        if !seen_dep_names.insert(spec.name.clone()) {
+            return Err(GateError::Integrity(format!(
+                "duplicate verified_dependencies entry `{}`",
+                spec.name
+            )));
+        }
+        let bundle_full = strict_contained_path(&req.repo_root, &spec.bundle_path)
+            .map_err(|e| GateError::Integrity(format!("verified dependency `{}` bundle path error: {e}", spec.name)))?;
+        let mut verify_libraries = Vec::new();
+        if let (Some(lp), Some(expected_elf_sha)) = (&spec.library_path, &spec.library_elf_sha256) {
+            let lib_path = if Path::new(lp).is_absolute() {
+                let p = PathBuf::from(lp);
+                reject_symlink_ancestors(&p, None)?;
+                p
+            } else {
+                strict_contained_path(&req.repo_root, lp).map_err(|e| {
+                    GateError::Integrity(format!(
+                        "verified dependency `{}` library_path error: {e}",
+                        spec.name
+                    ))
+                })?
+            };
+            let live_bytes = read_regular_bytes(&lib_path)?;
+            let live_sha = sha256_bytes(&live_bytes);
+            if live_sha != *expected_elf_sha {
+                return Err(GateError::Integrity(format!(
+                    "verified dependency `{}` library `{lp}` ELF SHA-256 mismatch: expected `{expected_elf_sha}`, live `{live_sha}`",
+                    spec.name
+                )));
+            }
+            verify_libraries.push(lib_path);
+        }
+        let import_opts = CompositionalImportOptions {
+            expected_bundle_sha256: Some(spec.bundle_sha256.clone()),
+            verify_libraries,
+            expected_symbols: Vec::new(),
+            verify_against_source: None,
+            strict: true,
+        };
+        let receipt = validate_compositional_bundle(&bundle_full, &import_opts)?;
+        for bid in &receipt.residual_boundary_ids {
+            residual_dep_boundary_set.insert(bid.clone());
+        }
+        for sym in &receipt.verified_symbols {
+            imported_symbols_by_name.insert(sym.symbol_name.clone(), sym.clone());
+        }
+        imported_dependencies.push(GateImportedDependency {
+            name: spec.name.clone(),
+            bundle_path: spec.bundle_path.clone(),
+            bundle_sha256: receipt.bundle_sha256.clone(),
+            overall_verdict: receipt.overall_verdict,
+            unconditional_proved: receipt.unconditional_proved,
+            verified_symbol_count: receipt.verified_symbols.len(),
+            verified_library_count: receipt.verified_libraries.len(),
+            residual_boundary_ids: receipt.residual_boundary_ids.clone(),
+        });
+    }
+
+    for (idx, receipt) in req.imported_dependency_receipts.iter().enumerate() {
+        receipt.verify_integrity().map_err(|e| {
+            GateError::Integrity(format!(
+                "invalid imported_dependency_receipts[{idx}]: {e}"
+            ))
+        })?;
+        for bid in &receipt.residual_boundary_ids {
+            residual_dep_boundary_set.insert(bid.clone());
+        }
+        for sym in &receipt.verified_symbols {
+            imported_symbols_by_name.insert(sym.symbol_name.clone(), sym.clone());
+        }
+        imported_dependencies.push(GateImportedDependency {
+            name: format!("receipt-{idx}"),
+            bundle_path: receipt.bundle_path.clone(),
+            bundle_sha256: receipt.bundle_sha256.clone(),
+            overall_verdict: receipt.overall_verdict,
+            unconditional_proved: receipt.unconditional_proved,
+            verified_symbol_count: receipt.verified_symbols.len(),
+            verified_library_count: receipt.verified_libraries.len(),
+            residual_boundary_ids: receipt.residual_boundary_ids.clone(),
+        });
+    }
+
+    let residual_dependency_boundaries: Vec<String> =
+        residual_dep_boundary_set.into_iter().collect();
+    let has_residual_dependency_boundaries = !residual_dependency_boundaries.is_empty();
 
     // Anti-hollowing diff against optional canonical baseline registry.
     if let Some(ref canon_path) = req.canonical_boundary_registry_path {
@@ -1788,6 +1917,26 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         ProofStatus::Proved => {
                             let matched_unverified_tcb =
                                 matched.iter().find(|e| e.is_unverified_tcb());
+                            let imported_sym =
+                                imported_symbols_by_name.get(&live_t.qualified_name);
+                            if let Some(sym) = imported_sym {
+                                if !sym.residual_boundary_ids.is_empty()
+                                    || sym.composed_verdict == ProofStatus::Conditional
+                                {
+                                    blockers.push(
+                                        GateBlocker::policy(
+                                            "dependency-residual-boundary-promotion",
+                                            format!(
+                                                "target `{}` ({}) in profile `{pid}` imports dependency symbol with residual boundaries {:?} and cannot claim `proved`",
+                                                live_t.qualified_name, tid, sym.residual_boundary_ids
+                                            ),
+                                        )
+                                        .with_profile(pid.clone())
+                                        .with_target(tid.clone()),
+                                    );
+                                    continue;
+                                }
+                            }
                             if let Some(entry) = matched_unverified_tcb {
                                 blockers.push(
                                     GateBlocker::policy(
@@ -2028,16 +2177,18 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let specification_premises = registry.specification_premise_count();
 
     // Reject explicit claimed_verdict == Proved when unverified-tcb boundaries,
-    // external assumptions, conditional targets, or assumed-boundary targets exist.
+    // external assumptions, residual dependency boundaries, conditional targets,
+    // or assumed-boundary targets exist.
     if req.claimed_verdict == Some(ProofStatus::Proved)
         && (unverified_tcb_boundaries > 0
+            || has_residual_dependency_boundaries
             || any_assumptions
             || all_verdicts.contains(&ProofStatus::Conditional)
             || all_verdicts.contains(&ProofStatus::AssumedBoundary))
     {
         blockers.push(GateBlocker::policy(
             "unconditional-proved-forbidden",
-            "claimed_verdict=`proved` is forbidden while active unverified-tcb boundaries, external assumptions, conditional targets, or assumed-boundary targets exist",
+            "claimed_verdict=`proved` is forbidden while active unverified-tcb boundaries, residual dependency boundaries, external assumptions, conditional targets, or assumed-boundary targets exist",
         ));
     }
 
@@ -2086,7 +2237,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     // 11. Compute final verdict, completeness, status, and deterministic exit code.
     let overall_verdict = compute_gate_overall_verdict(
         &all_verdicts,
-        unverified_tcb_boundaries > 0,
+        unverified_tcb_boundaries > 0 || has_residual_dependency_boundaries,
         any_assumptions,
         !unexamined_profiles.is_empty(),
         annotation_readiness.pending > 0,
@@ -2107,6 +2258,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     let unconditional_proved = overall_verdict == ProofStatus::Proved
         && unverified_tcb_boundaries == 0
+        && !has_residual_dependency_boundaries
         && !any_assumptions
         && !all_verdicts.contains(&ProofStatus::Conditional)
         && !all_verdicts.contains(&ProofStatus::AssumedBoundary)
@@ -2159,6 +2311,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         progress,
         annotation_readiness,
         boundary_audit,
+        imported_dependencies,
+        residual_dependency_boundaries,
         equivalence,
         budget: effective_budget,
         declared_profiles,

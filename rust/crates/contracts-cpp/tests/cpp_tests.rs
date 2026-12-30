@@ -172,6 +172,91 @@ sha256 = "{fixture_sha}"
     assert!(contracts_antt::require_constructive_source("Hole.antt", "pub f : Nat\nf = ?hole\n").is_err());
 }
 
+#[test]
+fn cpp_project_toml_parses_optional_verified_dependencies_and_validates_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("dep-manifest-test");
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+
+    // 1. Existing manifests without `[[verified_dependencies]]` parse cleanly with empty vec.
+    fs::write(repo.join("contracts/cpp-project.toml"), "schema_version = 1\n").unwrap();
+    let empty_proj = CppProjectConfig::load(&repo).unwrap();
+    assert!(empty_proj.verified_dependencies.is_empty());
+
+    // 2. Valid `[[verified_dependencies]]` parses cleanly.
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        format!(
+            r#"schema_version = 1
+
+[[verified_dependencies]]
+name = "libcodec"
+bundle_path = "contracts/bundles/libcodec"
+bundle_sha256 = "{sha_a}"
+library_path = "third_party/lib/libcodec.a"
+library_elf_sha256 = "{sha_b}"
+"#
+        ),
+    )
+    .unwrap();
+    let parsed = CppProjectConfig::load(&repo).unwrap();
+    assert_eq!(parsed.verified_dependencies.len(), 1);
+    assert_eq!(parsed.verified_dependencies[0].name, "libcodec");
+    assert_eq!(
+        parsed.verified_dependencies[0].bundle_path,
+        "contracts/bundles/libcodec"
+    );
+    assert_eq!(parsed.verified_dependencies[0].bundle_sha256, sha_a);
+    assert_eq!(
+        parsed.verified_dependencies[0].library_path.as_deref(),
+        Some("third_party/lib/libcodec.a")
+    );
+    assert_eq!(
+        parsed.verified_dependencies[0].library_elf_sha256.as_deref(),
+        Some(sha_b.as_str())
+    );
+
+    // 3. Duplicate dependency names fail closed.
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        format!(
+            r#"schema_version = 1
+
+[[verified_dependencies]]
+name = "libcodec"
+bundle_path = "contracts/bundles/a"
+bundle_sha256 = "{sha_a}"
+
+[[verified_dependencies]]
+name = "libcodec"
+bundle_path = "contracts/bundles/b"
+bundle_sha256 = "{sha_b}"
+"#
+        ),
+    )
+    .unwrap();
+    assert!(CppProjectConfig::load(&repo).is_err());
+
+    // 4. Missing library_elf_sha256 when library_path is set fails closed.
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        format!(
+            r#"schema_version = 1
+
+[[verified_dependencies]]
+name = "libcodec"
+bundle_path = "contracts/bundles/a"
+bundle_sha256 = "{sha_a}"
+library_path = "third_party/lib/libcodec.a"
+"#
+        ),
+    )
+    .unwrap();
+    assert!(CppProjectConfig::load(&repo).is_err());
+}
+
 // ============================================================================
 // 2. Live target-repository asset, pilot, core-suite, & coverage tests
 // ============================================================================

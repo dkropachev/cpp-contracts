@@ -3,6 +3,7 @@
 //! for the native Rust `contracts` CLI.
 
 pub mod canonical;
+pub mod compositional;
 pub mod config;
 pub mod error;
 pub mod exit_code;
@@ -14,6 +15,12 @@ pub mod status;
 pub use canonical::{
     canonical_json_sha256, canonicalize_json_value, is_valid_sha256_hex, to_canonical_json_string,
     to_pretty_canonical_json_string,
+};
+pub use compositional::{
+    abi_signatures_compatible, canonicalize_abi_signature, inspect_library_artifact_bytes,
+    DependencyImportReceipt, ExportedAbiSymbol, ImportedAbiSymbol, PinnedLibraryArtifact,
+    VerifiedDependencySpec, VerifiedLibraryReceipt, DEPENDENCY_IMPORT_RECEIPT_KIND,
+    DEPENDENCY_IMPORT_RECEIPT_SCHEMA_VERSION,
 };
 pub use config::{
     discover_config, is_safe_container_image, load_config, parse_config_str, BoundariesConfig,

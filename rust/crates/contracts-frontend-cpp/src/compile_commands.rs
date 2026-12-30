@@ -32,11 +32,67 @@ pub const DEFAULT_EXCLUDED_COMPONENTS: &[&str] = &[
     ".git",
 ];
 
-/// C++ source and header extensions tracked for `unobserved_source_files`.
-pub const CPP_SOURCE_EXTENSIONS: &[&str] = &["hh", "hpp", "h", "hxx", "cc", "cpp", "cxx", "C"];
+/// C and C++ source and header extensions tracked for `unobserved_source_files`.
+pub const CPP_SOURCE_EXTENSIONS: &[&str] =
+    &["hh", "hpp", "h", "hxx", "cc", "cpp", "cxx", "C", "c"];
+
+/// Pure C source extensions (lowercase `.c` only; uppercase `.C` is C++).
+pub const C_SOURCE_EXTENSIONS: &[&str] = &["c"];
 
 /// Header extensions used to recognize header-check probes.
 pub const CPP_HEADER_EXTENSIONS: &[&str] = &["hh", "hpp", "h", "hxx"];
+
+/// Return `true` when `dialect` names a C standard (e.g. `c89`, `c90`, `c99`,
+/// `c11`, `c17`, `c18`, `c23`, `c2x`, `gnu99`, `gnu11`, `gnu17`, `gnu23`, `iso9899:*`),
+/// and strictly `false` for C++ standards (`c++*`, `gnu++*`).
+pub fn is_c_dialect(dialect: &str) -> bool {
+    let low = dialect.trim().to_ascii_lowercase();
+    if low.starts_with("c++") || low.starts_with("gnu++") {
+        return false;
+    }
+    matches!(
+        low.as_str(),
+        "c89"
+            | "c90"
+            | "c99"
+            | "c11"
+            | "c17"
+            | "c18"
+            | "c23"
+            | "c2x"
+            | "gnu89"
+            | "gnu90"
+            | "gnu99"
+            | "gnu11"
+            | "gnu17"
+            | "gnu18"
+            | "gnu23"
+            | "gnu2x"
+    ) || low.starts_with("iso9899:")
+}
+
+/// Return `true` when a compiler flag is C++-only and must not be injected into
+/// pure C99/C11/C17/C23 libclang invocations.
+pub fn is_cpp_only_flag(flag: &str) -> bool {
+    let trimmed = flag.trim();
+    trimmed.starts_with("-std=c++")
+        || trimmed.starts_with("-std=gnu++")
+        || trimmed.starts_with("--std=c++")
+        || trimmed.starts_with("--std=gnu++")
+        || trimmed.starts_with("-stdlib=")
+        || trimmed.starts_with("-Wc++")
+        || trimmed.starts_with("-Wno-c++")
+        || matches!(
+            trimmed,
+            "-fcoroutines"
+                | "-fcoroutines-ts"
+                | "-fno-rtti"
+                | "-frtti"
+                | "-fno-exceptions"
+                | "-fexceptions"
+                | "-fconcepts"
+        )
+}
 
 /// Compiler wrapper and shell binaries forbidden in an expanded compilation database.
 const FORBIDDEN_WRAPPERS: &[&str] = &[
@@ -276,6 +332,10 @@ pub struct CompileCommandEntry {
     pub rel_path: Option<String>,
     pub cleaned_args: Vec<String>,
     pub is_header_probe: bool,
+    #[serde(default)]
+    pub is_c_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_std: Option<String>,
     pub exclusion_reason: Option<String>,
     pub context_id: String,
 }
@@ -283,27 +343,84 @@ pub struct CompileCommandEntry {
 impl CompileCommandEntry {
     /// Produce the final libclang argument vector for a specific `ProfileSpec`
     /// and optional Clang resource directory.
+    ///
+    /// Pure C translation units (`.c` files, `-x c` / `-x c-header`, C standard
+    /// flags in `compile_commands.json`, or C dialects such as `c99`/`c11`/`gnu11`)
+    /// are parsed strictly in C mode without injecting C++-only flags (`-x c++`,
+    /// `-std=c++23`, `-fno-rtti`, `-stdlib=*`, etc.).
     pub fn arguments_for_profile(
         &self,
         profile: &ProfileSpec,
         resource_dir: Option<&str>,
     ) -> Vec<String> {
-        let mut args = self.cleaned_args.clone();
+        let use_c = self.is_c_source || is_c_dialect(&profile.dialect);
+        let mut args = if use_c {
+            let mut filtered = Vec::with_capacity(self.cleaned_args.len());
+            let mut skip_next_x = false;
+            for arg in &self.cleaned_args {
+                if skip_next_x {
+                    skip_next_x = false;
+                    continue;
+                }
+                if arg == "-x" {
+                    skip_next_x = true;
+                    continue;
+                }
+                if arg.starts_with("-x") || is_cpp_only_flag(arg) {
+                    continue;
+                }
+                filtered.push(arg.clone());
+            }
+            filtered
+        } else {
+            self.cleaned_args.clone()
+        };
+
         if let Some(rd) = resource_dir {
             args.push(format!("-resource-dir={rd}"));
         }
         args.push(format!("-working-directory={}", self.directory.display()));
         args.push("-x".to_string());
-        args.push(if self.is_header_probe {
-            "c++-header".to_string()
+        if use_c {
+            args.push(if self.is_header_probe {
+                "c-header".to_string()
+            } else {
+                "c".to_string()
+            });
+            let c_std = if is_c_dialect(&profile.dialect) {
+                profile.dialect.as_str()
+            } else if let Some(ref src_std) = self.source_std {
+                if is_c_dialect(src_std) {
+                    src_std.as_str()
+                } else {
+                    "c11"
+                }
+            } else {
+                "c11"
+            };
+            args.push(format!("-std={c_std}"));
         } else {
-            "c++".to_string()
-        });
-        args.push(format!("-std={}", profile.dialect));
+            args.push(if self.is_header_probe {
+                "c++-header".to_string()
+            } else {
+                "c++".to_string()
+            });
+            args.push(format!("-std={}", profile.dialect));
+        }
         if !profile.target_triple.is_empty() {
             args.push(format!("--target={}", profile.target_triple));
         }
-        args.extend(profile.mode_flags.iter().cloned());
+        if use_c {
+            args.extend(
+                profile
+                    .mode_flags
+                    .iter()
+                    .filter(|f| !is_cpp_only_flag(f))
+                    .cloned(),
+            );
+        } else {
+            args.extend(profile.mode_flags.iter().cloned());
+        }
         args
     }
 }
@@ -475,18 +592,32 @@ pub fn load_compile_commands(
         let resolved_file =
             resolve_and_reject_symlinks_before_normalization(&resolved_dir, &file_path)?;
 
-        // Detect header-check probes (`-x c++-header`, header extensions, or explicit probe paths).
+        // Detect header-check probes (`-x c++-header`, header extensions, or explicit probe paths)
+        // and pure C translation units (`.c` extension, `-x c`, `-x c-header`, or `-std=c99`/`c11`/etc.).
         let mut is_header_probe = resolved_file
             .extension()
             .and_then(|e| e.to_str())
             .map(|ext| CPP_HEADER_EXTENSIONS.contains(&ext))
             .unwrap_or(false);
+        let has_c_ext = resolved_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| C_SOURCE_EXTENSIONS.contains(&ext))
+            .unwrap_or(false);
+        let mut explicit_lang: Option<String> = None;
+        let mut source_std: Option<String> = None;
 
         let mut cleaned = Vec::new();
         let mut skip_next = false;
+        let mut prev_was_std = false;
         let mut prev_was_x = false;
 
         for arg in &raw_args[1..] {
+            if prev_was_std {
+                prev_was_std = false;
+                source_std = Some(arg.clone());
+                continue;
+            }
             if skip_next {
                 skip_next = false;
                 continue;
@@ -501,6 +632,7 @@ pub fn load_compile_commands(
                 if arg == "c++-header" || arg == "c-header" {
                     is_header_probe = true;
                 }
+                explicit_lang = Some(arg.clone());
                 continue;
             }
             if arg == "-wrapper" {
@@ -521,12 +653,14 @@ pub fn load_compile_commands(
                 if lang == "c++-header" || lang == "c-header" {
                     is_header_probe = true;
                 }
+                explicit_lang = Some(lang.to_string());
                 continue;
             }
-            if matches!(
-                arg.as_str(),
-                "-o" | "-MF" | "-MT" | "-MQ" | "-MJ" | "-std" | "--std"
-            ) {
+            if matches!(arg.as_str(), "-std" | "--std") {
+                prev_was_std = true;
+                continue;
+            }
+            if matches!(arg.as_str(), "-o" | "-MF" | "-MT" | "-MQ" | "-MJ") {
                 skip_next = true;
                 continue;
             }
@@ -536,13 +670,18 @@ pub fn load_compile_commands(
             ) {
                 continue;
             }
+            if let Some(std_val) = arg
+                .strip_prefix("-std=")
+                .or_else(|| arg.strip_prefix("--std="))
+            {
+                source_std = Some(std_val.to_string());
+                continue;
+            }
             if arg.starts_with("-o")
                 || arg.starts_with("-MF")
                 || arg.starts_with("-MT")
                 || arg.starts_with("-MQ")
                 || arg.starts_with("-MJ")
-                || arg.starts_with("-std=")
-                || arg.starts_with("--std=")
             {
                 continue;
             }
@@ -570,6 +709,15 @@ pub fn load_compile_commands(
             cleaned.push(arg.clone());
         }
 
+        let is_c_source = match explicit_lang.as_deref() {
+            Some("c" | "c-header") => true,
+            Some("c++" | "c++-header") => false,
+            _ => has_c_ext || source_std.as_deref().is_some_and(is_c_dialect),
+        };
+        if is_c_source {
+            cleaned.retain(|a| !is_cpp_only_flag(a));
+        }
+
         // Also detect synthetic CMake header-check probe wrappers (e.g., `header_check_*.cc`).
         if let Some(fname) = resolved_file.file_name().and_then(|s| s.to_str()) {
             if fname.starts_with("header_check_") || fname.contains(".header_probe.") {
@@ -591,6 +739,8 @@ pub fn load_compile_commands(
             rel_path,
             cleaned_args: cleaned,
             is_header_probe,
+            is_c_source,
+            source_std,
             exclusion_reason,
             context_id,
         });

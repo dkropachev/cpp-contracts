@@ -1377,7 +1377,16 @@ impl LibClang {
     ) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
+        const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
         while parent.kind != 0 {
+            if parent.kind == CX_CURSOR_LINKAGE_SPEC {
+                let next = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
+                if next == parent {
+                    break;
+                }
+                parent = next;
+                continue;
+            }
             let kind = self.cursor_kind_spelling(parent);
             if matches!(
                 kind.as_str(),

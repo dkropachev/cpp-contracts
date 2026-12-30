@@ -246,6 +246,8 @@ pub(crate) fn resolve(
         rel_path: None,
         cleaned_args: args,
         is_header_probe: false,
+        is_c_source: false,
+        source_std: None,
         exclusion_reason: None,
         context_id: profile.to_owned(),
     };
