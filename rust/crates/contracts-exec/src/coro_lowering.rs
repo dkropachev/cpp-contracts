@@ -3107,7 +3107,7 @@ fn verify_halo_elisions_for_coro(
                 if let Some(sub_fn) = post_module.functions.get(sub_sym) {
                     if let Some(p0) = sub_fn.params.first() {
                         if let Some(escape_reason) =
-                            find_param_escape_in_fn(post_module, sub_fn, &p0.name)
+                            find_param_escape_in_fn(post_module, sub_fn, &p0.name, 4)
                         {
                             escape_findings.push(format!(
                                 "HALO stack frame escapes inside `{sub_sym}`: {escape_reason}"
@@ -3218,13 +3218,14 @@ fn local_helper_param_does_not_escape(
     func: &LlvmFunction,
     param_name: &str,
 ) -> bool {
-    find_param_escape_in_fn(post_module, func, param_name).is_none()
+    find_param_escape_in_fn(post_module, func, param_name, 4).is_none()
 }
 
 fn find_param_escape_in_fn(
     post_module: &LlvmModule,
     func: &LlvmFunction,
     param_name: &str,
+    depth: usize,
 ) -> Option<String> {
     let offs = resolve_frame_ptr_offsets(func, param_name, post_module);
     let tainted: BTreeSet<String> = offs.keys().cloned().collect();
@@ -3257,11 +3258,16 @@ fn find_param_escape_in_fn(
                 args,
                 ..
             } => {
-                let passes = args.iter().any(|a| {
-                    a.split_whitespace()
-                        .any(|tok| tainted.contains(tok.trim_end_matches(',')))
-                });
-                if !passes {
+                let tainted_arg_indices: Vec<usize> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| {
+                        a.split_whitespace()
+                            .any(|tok| tainted.contains(tok.trim_end_matches(',')))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if tainted_arg_indices.is_empty() {
                     continue;
                 }
                 if is_heap_free(callee) {
@@ -3274,6 +3280,34 @@ fn find_param_escape_in_fn(
                 } else if !is_benign_intrinsic(callee)
                     && !callee_sig_param_is_nocapture(post_module, callee, args, &tainted)
                 {
+                    // Sound interprocedural verification for same-module defined helpers
+                    // (e.g. non-inlined `await_suspend` or coroutine driver wrappers):
+                    if depth > 0 {
+                        if let Some(callee_fn) = post_module.functions.get(callee) {
+                            let mut callee_escape = None;
+                            for arg_idx in &tainted_arg_indices {
+                                let Some(callee_param) = callee_fn.params.get(*arg_idx) else {
+                                    callee_escape = Some(format!(
+                                        "frame pointer passed to variadic/mismatched `@{callee}`"
+                                    ));
+                                    break;
+                                };
+                                if let Some(inner) = find_param_escape_in_fn(
+                                    post_module,
+                                    callee_fn,
+                                    &callee_param.name,
+                                    depth - 1,
+                                ) {
+                                    callee_escape = Some(format!("via `@{callee}`: {inner}"));
+                                    break;
+                                }
+                            }
+                            if let Some(reason) = callee_escape {
+                                return Some(reason);
+                            }
+                            continue;
+                        }
+                    }
                     return Some(format!(
                         "frame pointer passed to escaping external call `@{callee}`"
                     ));
