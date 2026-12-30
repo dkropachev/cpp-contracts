@@ -21,7 +21,8 @@ use contracts_exec::pilot::{
     PilotRunOptions,
 };
 use contracts_exec::target_x86_64::{
-    extract_x86_64_validation_fixture, parse_elf64_object, verify_x86_64_dual_kernel,
+    extract_x86_64_validation_fixture, parse_elf64_object, verify_asm_abi,
+    verify_x86_64_dual_kernel, AsmAbiKind,
 };
 use contracts_schema::{
     atomic_write_json, discover_config, load_config, read_regular_to_string,
@@ -32,12 +33,30 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-use crate::cli::{Cli, ExecArgs, ExecCommand, InitLang, OutputFormat};
+use crate::cli::{AsmAbiMode, Cli, ExecArgs, ExecCommand, InitLang, OutputFormat};
 use crate::container::{build_container_argv, plan_container_execution, ContainerPlan};
 use crate::resolve_root;
 use crate::verify_cmd::{
     build_host_probe_env, execute_container_plan, map_path_to_container, resolve_toolchain,
 };
+
+fn to_asm_abi_kind(mode: AsmAbiMode) -> AsmAbiKind {
+    match mode {
+        AsmAbiMode::ContextSwitch => AsmAbiKind::ContextSwitch,
+        AsmAbiMode::Barrier => AsmAbiKind::MemoryBarrier,
+        AsmAbiMode::Atomic => AsmAbiKind::AtomicOp,
+        AsmAbiMode::Bitop => AsmAbiKind::BitOp,
+    }
+}
+
+fn asm_abi_arg_str(mode: AsmAbiMode) -> &'static str {
+    match mode {
+        AsmAbiMode::ContextSwitch => "context-switch",
+        AsmAbiMode::Barrier => "barrier",
+        AsmAbiMode::Atomic => "atomic",
+        AsmAbiMode::Bitop => "bitop",
+    }
+}
 
 fn to_project_lang(l: InitLang) -> ProjectLanguage {
     match l {
@@ -190,6 +209,7 @@ pub fn build_delegated_exec_args(
             profile,
             object,
             function,
+            asm_abi,
             compiler_bin,
             ..
         } => {
@@ -204,6 +224,10 @@ pub fn build_delegated_exec_args(
             sub.push(profile.clone());
             sub.push("--function".to_string());
             sub.push(function.clone());
+            if let Some(mode) = asm_abi {
+                sub.push("--asm-abi".to_string());
+                sub.push(asm_abi_arg_str(*mode).to_string());
+            }
             if let Some(ref o) = object {
                 let mapped = map_path_to_container(o, repo_root, "--object")?;
                 sub.push("--object".to_string());
@@ -540,6 +564,7 @@ pub fn run<W1: Write, W2: Write>(
             profile,
             object,
             function,
+            asm_abi,
             json,
             compiler_bin,
             antt_bin,
@@ -547,6 +572,88 @@ pub fn run<W1: Write, W2: Write>(
             antt_root,
         } => {
             let fmt = if *json { OutputFormat::Json } else { cli.format };
+            if let Some(mode) = asm_abi {
+                match maybe_delegate_container(cli, args, &root, false, false, out, err) {
+                    Ok(Some(code)) => return code,
+                    Ok(None) => {}
+                    Err(msg) => {
+                        let _ = writeln!(err, "contracts exec x86: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                }
+                let Some(obj_path) = object.as_deref() else {
+                    let _ = writeln!(
+                        err,
+                        "contracts exec x86: `--asm-abi {}` requires `--object <path.o>`",
+                        asm_abi_arg_str(*mode)
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                };
+                let elf_obj = match parse_elf64_object(obj_path) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts exec x86: {e}");
+                        return ExitCode::GateFailed;
+                    }
+                };
+                let abi_kind = to_asm_abi_kind(*mode);
+                return match verify_asm_abi(&elf_obj, function, abi_kind) {
+                    Ok(witness) => {
+                        if let Err(msg) = write_output_artifact(
+                            cli.output.as_deref(),
+                            "asm-abi-witness.json",
+                            &witness,
+                        ) {
+                            let _ = writeln!(err, "contracts exec x86: {msg}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                        let human = format!(
+                            "contracts exec x86 --asm-abi {}: {} -> proved (insns={}, gprs={}, aligned={}, red_zone={}, witness_sha256={})\n",
+                            abi_kind.as_str(),
+                            witness.symbol_name,
+                            witness.instruction_count,
+                            witness.preserved_callee_saved_gprs.join(","),
+                            witness.stack_alignment_preserved,
+                            witness.red_zone_preserved,
+                            witness.witness_sha256
+                        );
+                        let md = format!(
+                            "# x86-64 Asm ABI Verification\n\n- **Symbol:** `{}`\n- **Kind:** `{}`\n- **Instructions:** {}\n- **Preserved GPRs:** `{}`\n- **Preserved Control Words:** `{}`\n- **Stack Alignment Preserved:** `{}`\n- **Red-Zone Preserved:** `{}`\n- **Symbol `.text` SHA-256:** `{}`\n- **Witness SHA-256:** `{}`\n",
+                            witness.symbol_name,
+                            abi_kind.as_str(),
+                            witness.instruction_count,
+                            witness.preserved_callee_saved_gprs.join(", "),
+                            witness.preserved_control_words.join(", "),
+                            witness.stack_alignment_preserved,
+                            witness.red_zone_preserved,
+                            witness.symbol_text_sha256,
+                            witness.witness_sha256
+                        );
+                        render_output(fmt, cli.quiet, &witness, &human, &md, out);
+                        ExitCode::Pass
+                    }
+                    Err(
+                        contracts_exec::ExecError::X86Violation(msg)
+                        | contracts_exec::ExecError::X86Unsupported(msg)
+                        | contracts_exec::ExecError::Elf(msg)
+                        | contracts_exec::ExecError::ReceiptIntegrity(msg),
+                    ) => {
+                        let _ = writeln!(err, "contracts exec x86 --asm-abi: failed: {msg}");
+                        ExitCode::GateFailed
+                    }
+                    Err(contracts_exec::ExecError::Decode { offset, message, .. }) => {
+                        let _ = writeln!(
+                            err,
+                            "contracts exec x86 --asm-abi: decode failed at 0x{offset:x}: {message}"
+                        );
+                        ExitCode::GateFailed
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts exec x86 --asm-abi: {e}");
+                        ExitCode::ToolOrIntegrityError
+                    }
+                };
+            }
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
             match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {

@@ -2041,6 +2041,13 @@ pub(crate) fn verify(
                             for b in &item.obligation.matched_boundaries {
                                 premises.insert(format!("boundary:{b}"));
                             }
+                            if let Some(ref w) = binding.asm_witness {
+                                premises.insert(format!(
+                                    "Verified x86-64 ELF64 AsmPreservationWitness (kind={}, sha256={}).",
+                                    w.abi_kind.as_str(),
+                                    &w.witness_sha256[..16],
+                                ));
+                            }
                             unit_obligations.push((
                                 *idx,
                                 CppM2PreservationObligation {
@@ -2056,6 +2063,7 @@ pub(crate) fn verify(
                                     symbol_binding_kind: Some(binding.kind),
                                     elf_symbol_name: binding.elf_symbol_name,
                                     elf_symbol_sha256: binding.elf_symbol_sha256,
+                                    asm_witness: binding.asm_witness,
                                     tracked_raii_slots: item.summary.destructor_types.len(),
                                     has_coroutine: item.summary.has_coroutine,
                                     matched_boundaries: item.obligation.matched_boundaries.clone(),
@@ -2126,6 +2134,7 @@ pub(crate) fn verify(
                         "symbol_binding_kind": o.symbol_binding_kind,
                         "elf_symbol_name": o.elf_symbol_name,
                         "elf_symbol_sha256": o.elf_symbol_sha256,
+                        "asm_witness_sha256": o.asm_witness.as_ref().map(|w| &w.witness_sha256),
                     })).collect::<Vec<_>>(),
                 });
                 let res = (|| -> Result<(usize, Value, Vec<String>, String, String), CppError> {

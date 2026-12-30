@@ -26,12 +26,15 @@ use std::path::Path;
 
 use crate::error::ExecError;
 use crate::llvm_ir::extract::{compiler_command, CompilerIdentity};
+use crate::target_x86_64::asm_abi::{detect_verified_asm_witness, AsmPreservationWitness};
 use crate::target_x86_64::decoder::decode_x86_64_function;
 use crate::target_x86_64::elf_obj::parse_elf64_object_bytes;
 
 const MAX_TRACKED_RAII_ALLOCS: usize = 4;
 
-const BASELINE_DECODE_FEATURES: &[&str] = &["x86-64", "cmov", "ibt", "sse2"];
+const BASELINE_DECODE_FEATURES: &[&str] = &[
+    "x86-64", "cmov", "ibt", "sse2", "bmi1", "bmi2", "lzcnt", "popcnt",
+];
 
 /// Honest per-target classification of how a C++ target binds to compiled ELF64 machine code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -104,6 +107,8 @@ pub struct SymbolM2Evidence {
     pub dwarf_source_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dwarf_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asm_witness: Option<AsmPreservationWitness>,
 }
 
 /// Resolved per-target binding against a `CompiledTuArtifacts`.
@@ -115,6 +120,8 @@ pub struct ResolvedSymbolBinding {
     pub elf_symbol_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elf_symbol_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asm_witness: Option<AsmPreservationWitness>,
 }
 
 /// Parsed structural + DWARF metadata directly from Clang-emitted LLVM IR `.ll` text.
@@ -607,6 +614,18 @@ pub fn inspect_elf_object_symbols(
                 Err(other) => return Err(other),
             };
 
+        let asm_witness = if x86_64_decode_ok {
+            detect_verified_asm_witness(
+                sym_name,
+                &fn_sym.section_name,
+                &fn_sym.raw_bytes,
+                &fn_sym.relocations,
+                Some(elf.object_sha256.clone()),
+            )
+        } else {
+            None
+        };
+
         elf_text_bytes += fn_sym.size;
         let (dwarf_source_file, dwarf_line) = dwarf_by_symbol
             .get(sym_name)
@@ -627,6 +646,7 @@ pub fn inspect_elf_object_symbols(
                 decode_note,
                 dwarf_source_file,
                 dwarf_line,
+                asm_witness,
             },
         );
     }
@@ -701,6 +721,7 @@ impl CompiledTuArtifacts {
                 kind: SymbolBindingKind::UninstantiatedTemplateUnit,
                 elf_symbol_name: None,
                 elf_symbol_sha256: None,
+                asm_witness: None,
             };
         }
 
@@ -735,6 +756,7 @@ impl CompiledTuArtifacts {
                 kind: SymbolBindingKind::DirectElfSymbol,
                 elf_symbol_name: Some(ev.elf_symbol_name.clone()),
                 elf_symbol_sha256: Some(ev.symbol_text_sha256.clone()),
+                asm_witness: ev.asm_witness.clone(),
             };
         }
 
@@ -742,6 +764,7 @@ impl CompiledTuArtifacts {
             kind: SymbolBindingKind::InlinedDwarfSubprogram,
             elf_symbol_name: None,
             elf_symbol_sha256: None,
+            asm_witness: None,
         }
     }
 }
@@ -903,10 +926,28 @@ pub struct CppM2PreservationObligation {
     pub elf_symbol_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elf_symbol_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asm_witness: Option<AsmPreservationWitness>,
     pub tracked_raii_slots: usize,
     pub has_coroutine: bool,
     pub matched_boundaries: BTreeSet<String>,
     pub premises: BTreeSet<String>,
+}
+
+/// Determines whether an inline-assembly target flagged by the source AST
+/// (`has_control_flow_asm`) is discharged by an ELF-verified `AsmPreservationWitness` (#597).
+pub fn asm_discharged_by_witness(
+    has_control_flow_asm: bool,
+    witness: Option<&AsmPreservationWitness>,
+) -> bool {
+    if !has_control_flow_asm {
+        return true;
+    }
+    witness.is_some_and(|w| {
+        w.stack_alignment_preserved
+            && w.red_zone_preserved
+            && w.no_unintended_control_flow_escape
+    })
 }
 
 /// Emit one constructive `Preservation.antt::refines` theorem for `obligation`
@@ -1102,6 +1143,7 @@ extern \"C\" int add_one(int x) noexcept { return x + 1; }\n";
             symbol_binding_kind: Some(add_bind.kind),
             elf_symbol_name: add_bind.elf_symbol_name,
             elf_symbol_sha256: add_bind.elf_symbol_sha256,
+            asm_witness: add_bind.asm_witness,
             tracked_raii_slots: 2,
             has_coroutine: false,
             matched_boundaries: BTreeSet::new(),
