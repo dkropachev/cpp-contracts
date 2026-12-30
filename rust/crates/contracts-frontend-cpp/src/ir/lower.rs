@@ -1417,8 +1417,9 @@ fn lower_functions(ast: &Value, source_file: &str) -> Result<Vec<IrFunction>, Cp
     Ok(functions)
 }
 
-// Functions are sorted by canonical ID. The nearest failing dependency wins.
-// Queue unsupported seeds first so they also win ties at each subsequent depth.
+// Functions are sorted by canonical ID. Process every caller reachable from
+// unsupported seeds before any incomplete seed (docs/ir/v1.md). This lets us
+// finalize each caller on its first visit, including in recursive cycles.
 fn propagate_closure_status(functions: &mut [IrFunction]) {
     use ExtractionStatus::{Extracted, Incomplete, Unsupported};
 
@@ -1446,7 +1447,7 @@ fn propagate_closure_status(functions: &mut [IrFunction]) {
         for &caller in &callers[target] {
             if functions[caller].closure_status == Extracted {
                 functions[caller].closure_status = status;
-                pending.push_back((caller, status));
+                pending.push_front((caller, status));
             }
         }
     }

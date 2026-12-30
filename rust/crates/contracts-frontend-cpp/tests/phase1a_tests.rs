@@ -1418,7 +1418,7 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
 }
 
 #[test]
-fn scalar_closures_take_the_nearest_failure_with_unsupported_winning_ties() {
+fn scalar_closures_prioritize_unsupported_across_the_entire_call_graph() {
     use ExtractionStatus::{Extracted, Incomplete, Unsupported};
 
     let tmp = TempDir::new().unwrap();
@@ -1432,7 +1432,7 @@ int unsupported(int x) { switch (x) { default: return 0; } }
 int via_missing(int x) { return missing(x); }
 int via_unsupported(int x) { return unsupported(x); }
 int tie(int x) { return x ? via_missing(x) : via_unsupported(x); }
-int nearer(int x) { return x ? missing(x) : via_unsupported(x); }
+int mixed_depth(int x) { return x ? missing(x) : via_unsupported(x); }
 int outside(int x) { return external(x); }
 int cycle(int);
 int back(int x) { return cycle(x); }
@@ -1462,7 +1462,7 @@ int effect(int x) { return ((x = 1), 3) + x; }
     }
     for (name, status) in [
         ("tie", Unsupported),
-        ("nearer", Incomplete),
+        ("mixed_depth", Unsupported),
         ("outside", Incomplete),
         ("cycle", Incomplete),
         ("back", Incomplete),
