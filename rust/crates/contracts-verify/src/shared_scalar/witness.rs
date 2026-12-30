@@ -53,7 +53,7 @@ pub(super) fn domains(unit: &SharedVerificationUnit, clauses: &[Predicate]) -> V
     let mut local = vec![Vec::new(); unit.parameters.len()];
     for (i, text) in unit.contract.requires.iter().enumerate() {
         let mut params = text
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '[' | ']'))
             .filter_map(|token| names.get(token));
         if let Some(&first) = params.next() {
             if params.all(|&p| p == first) {

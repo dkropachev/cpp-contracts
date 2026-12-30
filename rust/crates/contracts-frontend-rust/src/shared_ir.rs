@@ -356,6 +356,20 @@ pub enum SharedExpr {
         #[serde(rename = "type")]
         ty: SharedType,
     },
+    BinaryFits {
+        operator: String,
+        left: Box<SharedExpr>,
+        right: Box<SharedExpr>,
+        machine_type: SharedType,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    Guard {
+        condition: Box<SharedExpr>,
+        body: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
     Call {
         target_id: String,
         #[serde(default)]
@@ -501,6 +515,32 @@ impl SharedExpr {
                 ty.validate(false, &format!("{label}.type"))?;
                 target_type.validate(false, &format!("{label}.target_type"))?;
                 value.validate(&format!("{label}.value"))
+            }
+            Self::BinaryFits {
+                operator,
+                left,
+                right,
+                machine_type,
+                ty,
+            } => {
+                if !matches!(operator.as_str(), "+" | "-" | "*") {
+                    return Err(RustFrontendError::SharedIr(format!(
+                        "{label}: unsupported binary-fits operator {operator:?}"
+                    )));
+                }
+                ty.validate(false, &format!("{label}.type"))?;
+                machine_type.validate(false, &format!("{label}.machine_type"))?;
+                left.validate(&format!("{label}.left"))?;
+                right.validate(&format!("{label}.right"))
+            }
+            Self::Guard {
+                condition,
+                body,
+                ty,
+            } => {
+                ty.validate(false, &format!("{label}.type"))?;
+                condition.validate(&format!("{label}.condition"))?;
+                body.validate(&format!("{label}.body"))
             }
             Self::Call {
                 target_id,

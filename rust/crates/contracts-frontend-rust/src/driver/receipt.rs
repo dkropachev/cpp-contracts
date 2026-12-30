@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use contracts_schema::{canonical_json_sha256, sha256_bytes, ProofStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -90,8 +90,33 @@ pub struct RawRustFunction {
     pub body: Value,
     pub dependencies: Vec<Dependency>,
     pub is_unsafe: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub mir_safety: Value,
     pub is_async: bool,
     pub is_generic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsafeBoundarySpec {
+    pub id: String,
+    pub safety: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcludedDeriveSpec {
+    pub trait_name: String,
+    pub reason: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressClauseSpec {
+    #[serde(default)]
+    pub assumes: Vec<String>,
+    pub eventually: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +129,16 @@ pub struct ContractMetadata {
     pub modifies: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ordering: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decreases: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressClauseSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_boundary: Option<UnsafeBoundarySpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_derives: Vec<ExcludedDeriveSpec>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,7 +267,7 @@ pub(super) fn span(span: &SourceSpan) -> Result<()> {
     coordinates(span)
 }
 
-fn coordinates(span: &SourceSpan) -> Result<()> {
+pub(super) fn coordinates(span: &SourceSpan) -> Result<()> {
     let (b, e) = (&span.begin, &span.end);
     if b.file != e.file
         || b.offset > e.offset
@@ -264,7 +299,11 @@ fn metadata(docs: &[String]) -> Result<Option<ContractMetadata>> {
         || !valid_name(&data.macro_version)
         || data.requires.len() > 1
         || data.ensures.len() > 1
-        || (data.requires.is_empty() && data.ensures.is_empty())
+        || (data.requires.is_empty() && data.ensures.is_empty() && data.exits.is_none())
+        || data
+            .exits
+            .as_deref()
+            .is_some_and(|s| s != "unwind")
         || data
             .requires
             .iter()
@@ -276,6 +315,22 @@ fn metadata(docs: &[String]) -> Result<Option<ContractMetadata>> {
             .ordering
             .as_deref()
             .is_some_and(|s| !matches!(s, "Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst"))
+        || data
+            .decreases
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        || data
+            .progress
+            .as_ref()
+            .is_some_and(|p| !valid_name(&p.eventually) || p.assumes.iter().any(|a| !valid_name(a)))
+        || data
+            .unsafe_boundary
+            .as_ref()
+            .is_some_and(|ub| !valid_name(&ub.id) || !valid_name(&ub.safety))
+        || data
+            .excluded_derives
+            .iter()
+            .any(|ex| !valid_name(&ex.trait_name) || !valid_name(&ex.reason) || !valid_name(&ex.fix))
     {
         return Err(Error::Driver("invalid contract metadata".into()));
     }
@@ -450,7 +505,8 @@ pub fn parse_driver_output(
     let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
     let mut seen_paths = BTreeSet::new();
     let mut seen_hashes = BTreeSet::new();
-    let mut units = Vec::with_capacity(extraction.functions.len());
+    let mut staged: Vec<(usize, String, Option<String>, Option<ContractMetadata>)> =
+        Vec::with_capacity(extraction.functions.len());
     for (function_index, f) in extraction.functions.iter().enumerate() {
         check_function(f, &extraction)?;
         if f.def_hash.split('-').next() != extraction.functions[0].def_hash.split('-').next() {
@@ -476,21 +532,56 @@ pub fn parse_driver_output(
             .source_text
             .as_ref()
             .map(|text| sha256_bytes(text.as_bytes()));
-        let translation = lowering::translate(
-            f,
-            &id,
-            source_sha256.as_deref(),
-            annotation.as_ref(),
-            profile,
-            &receipt_sha256,
-            extraction.pointer_width,
-        )?;
+        staged.push((function_index, id, source_sha256, annotation));
+    }
+
+    // Topological fixed-point lowering (bounded to 8 passes): pure leaf functions
+    // lower first, then pure callers with internal-only dependencies inline those
+    // exact compiler-extracted callee bodies (zero axioms, cycle-free by construction).
+    let mut pure_callees: BTreeMap<String, SharedVerificationUnit> = BTreeMap::new();
+    let mut translations: Vec<Option<Translation>> = vec![None; staged.len()];
+    for _pass in 0..8 {
+        let mut newly_lowered = Vec::new();
+        for (idx, (function_index, id, source_sha256, annotation)) in staged.iter().enumerate() {
+            if matches!(translations[idx], Some(Translation::Shared { .. })) {
+                continue;
+            }
+            let f = &extraction.functions[*function_index];
+            let tr = lowering::translate(
+                f,
+                id,
+                source_sha256.as_deref(),
+                annotation.as_ref(),
+                profile,
+                &receipt_sha256,
+                extraction.pointer_width,
+                &pure_callees,
+            )?;
+            if let Translation::Shared { ref unit } = tr {
+                newly_lowered.push((f.def_hash.clone(), (**unit).clone()));
+            }
+            translations[idx] = Some(tr);
+        }
+        if newly_lowered.is_empty() {
+            break;
+        }
+        for (hash, unit) in newly_lowered {
+            pure_callees.insert(hash, unit);
+        }
+    }
+
+    let mut units = Vec::with_capacity(staged.len());
+    for ((function_index, id, source_sha256, annotation), translation) in
+        staged.into_iter().zip(translations)
+    {
         units.push(RustDefinition {
             function_index,
             id,
             source_sha256,
             annotation,
-            translation,
+            translation: translation.unwrap_or_else(|| Translation::Unsupported {
+                reason: "control flow, dependencies or state need separate verification".into(),
+            }),
         });
     }
     let kind = "rust-driver-extraction".to_owned();

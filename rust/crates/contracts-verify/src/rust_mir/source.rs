@@ -1,0 +1,583 @@
+//! Generic source-linked Rust MIR verification over compiler-extracted
+//! `RustExtractionReport`s (zero target-specific models or hardcoded bindings).
+//!
+//! Discharges every compiler-extracted Rust definition honestly:
+//! - Unannotated definitions remain `AnnotationStatus::Pending` and `ProofStatus::Unproved`.
+//! - Annotated definitions with unsupported MIR bodies become `ProofStatus::Unsupported`.
+//! - Annotated scalar definitions lowered to `SharedVerificationUnit` are discharged
+//!   through `VerificationEngine::verify_shared_unit` (concrete counterexample search,
+//!   constructive `Scalar.antt` + Rattle `.rt` dual-traversal, real dual-kernel AnTT,
+//!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
+
+use contracts_frontend_rust::{RustDefinition, RustExtractionReport, Translation};
+use contracts_schema::{AnnotationStatus, ProofStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::classify::{build_progress_record, validate_target_verdict};
+use crate::engine::{AnTTExecutor, VerificationEngine};
+use crate::error::VerifyError;
+use crate::evidence::VerificationReceipt;
+use crate::model::{DomainFamily, TargetVerdict, VerificationDomain};
+
+fn verify_one_definition<E: AnTTExecutor>(
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+) -> Result<TargetVerdict, VerifyError> {
+    let raw = &report.extraction.functions[def.function_index];
+    let source_file = raw.source.begin.file.clone();
+
+    // 1. Unannotated definitions can never be proved or promoted.
+    if def.annotation.is_none() {
+        let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+        let verdict = TargetVerdict {
+            target_id: def.id.clone(),
+            qualified_name: raw.qualified_name.clone(),
+            source_file,
+            domain: VerificationDomain::Scalar,
+            family: DomainFamily::Verification,
+            annotation_status: AnnotationStatus::Pending,
+            proof_status: ProofStatus::Unproved,
+            theorem_names: Vec::new(),
+            active_boundaries: Vec::new(),
+            progress,
+            async_progress: None,
+            antt_receipt: None,
+            diagnostic: Some(
+                "function lacks inline `#[contract(...)]` annotation; readiness is distinct from proof outcomes"
+                    .to_string(),
+            ),
+        };
+        validate_target_verdict(&verdict)?;
+        return Ok(verdict);
+    }
+
+    // 2. Annotated definitions either lower to a pure SharedVerificationUnit,
+    //    discharge via the generic stateful/cursor-split/atomic/tagged verifier,
+    //    discharge via the generic structural MIR verifier, or stay honestly `Unsupported`.
+    match &def.translation {
+        Translation::Unsupported { reason } => {
+            if let Some(meta) = def.annotation.as_ref() {
+                if let Some(verdict) = super::stateful::try_verify_stateful_rust_function(
+                    raw,
+                    &def.id,
+                    meta,
+                    report.extraction.pointer_width,
+                    engine,
+                )? {
+                    validate_target_verdict(&verdict)?;
+                    return Ok(verdict);
+                }
+                if let Some(verdict) =
+                    super::structural::try_verify_structural_rust_function(raw, &def.id, meta, engine)?
+                {
+                    validate_target_verdict(&verdict)?;
+                    return Ok(verdict);
+                }
+            }
+            let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+            let verdict = TargetVerdict {
+                target_id: def.id.clone(),
+                qualified_name: raw.qualified_name.clone(),
+                source_file,
+                domain: VerificationDomain::Scalar,
+                family: DomainFamily::Verification,
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Unsupported,
+                theorem_names: Vec::new(),
+                active_boundaries: Vec::new(),
+                progress,
+                async_progress: None,
+                antt_receipt: None,
+                diagnostic: Some(reason.clone()),
+            };
+            validate_target_verdict(&verdict)?;
+            Ok(verdict)
+        }
+        Translation::Shared { unit } => {
+            let shared = engine.verify_shared_unit(unit, None)?;
+            let theorem_names = shared.theorem_name.into_iter().collect();
+            let verdict = TargetVerdict {
+                target_id: shared.target_id,
+                qualified_name: shared.qualified_name,
+                source_file,
+                domain: VerificationDomain::Scalar,
+                family: DomainFamily::Verification,
+                annotation_status: shared.annotation_status,
+                proof_status: shared.proof_status,
+                theorem_names,
+                active_boundaries: shared.active_boundaries,
+                progress: shared.progress,
+                async_progress: None,
+                antt_receipt: shared.antt_receipt,
+                diagnostic: shared.diagnostic,
+            };
+            validate_target_verdict(&verdict)?;
+            Ok(verdict)
+        }
+    }
+}
+
+/// Verify all compiler-extracted definitions in a `RustExtractionReport` through
+/// `engine`, returning a sealed `VerificationReceipt`.
+///
+/// Every passing (`Proved` or `Conditional`) verdict retains its real dual-kernel
+/// `AnTTReceipt` (carrying non-fixture `input_digests["src/Lib.antt"]` and
+/// `receipt_sha256`). Unannotated definitions remain `Unproved`, unsupported MIR
+/// bodies remain `Unsupported`, and refuted contracts become `Violated` with
+/// concrete counterexample diagnostics.
+pub fn verify_rust_extraction_report<E: AnTTExecutor + Sync>(
+    report: &RustExtractionReport,
+    engine: &VerificationEngine<E>,
+    profile_label: &str,
+    target_filter: Option<&str>,
+) -> Result<VerificationReceipt, VerifyError> {
+    if report.units.len() != report.extraction.functions.len() {
+        return Err(VerifyError::RustMir(format!(
+            "extraction report unit count ({}) disagrees with compiler function count ({})",
+            report.units.len(),
+            report.extraction.functions.len()
+        )));
+    }
+
+    let selected: Vec<&RustDefinition> = report
+        .units
+        .iter()
+        .filter(|def| match target_filter {
+            None => true,
+            Some(filter) => {
+                let raw = &report.extraction.functions[def.function_index];
+                def.id == filter
+                    || raw.qualified_name == filter
+                    || def.id.contains(filter)
+                    || raw.qualified_name.contains(filter)
+            }
+        })
+        .collect();
+
+    if selected.is_empty() {
+        return Err(VerifyError::RustMir(match target_filter {
+            Some(filter) => format!(
+                "no extracted Rust definitions in crate `{}` matched target filter `{filter}`",
+                report.extraction.crate_name
+            ),
+            None => format!(
+                "Rust extraction report for crate `{}` contained zero definitions",
+                report.extraction.crate_name
+            ),
+        }));
+    }
+
+    let annotated_count = selected.iter().filter(|d| d.annotation.is_some()).count();
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(32);
+    let workers = if annotated_count <= 1 {
+        1
+    } else {
+        max_workers.min(selected.len())
+    };
+
+    let verdicts = if workers <= 1 {
+        let mut out = Vec::with_capacity(selected.len());
+        for def in &selected {
+            out.push(verify_one_definition(def, report, engine)?);
+        }
+        out
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<TargetVerdict, VerifyError>>>> =
+            (0..selected.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= selected.len() {
+                        break;
+                    }
+                    let res = verify_one_definition(selected[idx], report, engine);
+                    *slots[idx].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        let mut out = Vec::with_capacity(selected.len());
+        for slot in slots {
+            let res = slot
+                .into_inner()
+                .unwrap()
+                .expect("every selected definition is processed exactly once")?;
+            out.push(res);
+        }
+        out
+    };
+
+    VerificationReceipt::build(
+        format!("rust-source:{}", report.extraction.crate_name),
+        profile_label,
+        verdicts,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts_antt::{
+        audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTError, AnTTProjectInput,
+        AnTTReceipt, AnTTToolIdentity, DualKernelVerdict, ModuleCheckLine, OanttReceiptEntry,
+        ANTT_RECEIPT_KIND, ANTT_RECEIPT_SCHEMA_VERSION,
+    };
+    use contracts_frontend_rust::{
+        parse_driver_output, RawDriverExtraction, RawRustFunction, SourceLocation, SourceSpan,
+    };
+    use contracts_schema::sha256_bytes;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    struct StubPassingExecutor;
+    impl AnTTExecutor for StubPassingExecutor {
+        fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+            let mut input_digests = BTreeMap::new();
+            for (k, v) in &project.files {
+                audit_antt_source(v).map_err(|diagnostics| AnTTError::ConstructiveAuditFailed {
+                    summary: "audit failed".to_string(),
+                    diagnostics,
+                })?;
+                input_digests.insert(k.clone(), sha256_bytes(v.as_bytes()));
+            }
+            let mut oantt_digests = BTreeMap::new();
+            oantt_digests.insert(
+                format!("{}.oantt", project.project_name),
+                OanttReceiptEntry {
+                    module: project.project_name.clone(),
+                    format_version: 98,
+                    sha256: sha256_bytes(b"ATB2MOCK"),
+                    body_len: 8,
+                    axioms_count: 0,
+                    holes_count: 0,
+                    refused_count: 0,
+                },
+            );
+            let mut receipt = AnTTReceipt {
+                schema_version: ANTT_RECEIPT_SCHEMA_VERSION,
+                kind: ANTT_RECEIPT_KIND.to_string(),
+                project_name: project.project_name.clone(),
+                allow_axioms_used: false,
+                allow_holes_used: false,
+                native_extensions: project.native_extensions.clone(),
+                input_digests,
+                library_digests: BTreeMap::new(),
+                oantt_digests,
+                tools: AnTTToolIdentity {
+                    antt_version: "antt 0.0.0 (stub)".to_string(),
+                    antt_sha256: sha256_bytes(b"antt"),
+                    antt_core_sha256: sha256_bytes(b"antt-core"),
+                },
+                elaboration: AnTTCheckSummary {
+                    exit_code: 0,
+                    modules_checked: 1,
+                    declarations_admitted: 1,
+                    declarations_rejected: 0,
+                    declarations_with_holes: 0,
+                    modules: vec![ModuleCheckLine {
+                        path: "src/Lib.antt".to_string(),
+                        admitted: 1,
+                        rejected: 0,
+                        with_holes: 0,
+                    }],
+                },
+                dual_kernel: AnTTCoreSummary {
+                    exit_code: 0,
+                    saw_kernel_new: true,
+                    saw_kernel_proved: true,
+                    items_checked: 10,
+                    shown_theorems: project.shown_theorems.clone(),
+                    axioms_none_count: project.shown_theorems.len().max(1),
+                    terminal_passed: true,
+                },
+                verdict: DualKernelVerdict::Passed,
+                receipt_sha256: String::new(),
+            };
+            receipt.receipt_sha256 = receipt.compute_sha256()?;
+            Ok(receipt)
+        }
+    }
+
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn span_for_text(file: &str, line: u32, text: &str) -> SourceSpan {
+        let len = text.len() as u32;
+        let cols = text.chars().count() as u32;
+        let start = line * 100;
+        SourceSpan {
+            begin: SourceLocation {
+                file: file.to_string(),
+                line,
+                column: 1,
+                offset: start,
+            },
+            end: SourceLocation {
+                file: file.to_string(),
+                line,
+                column: 1 + cols,
+                offset: start + len,
+            },
+        }
+    }
+
+    fn encode_doc(requires: &[&str], ensures: &[&str]) -> String {
+        let payload = json!({
+            "schema_version": 1,
+            "macro_version": "0.1.0",
+            "requires": requires,
+            "ensures": ensures,
+            "modifies": [],
+        });
+        format!(
+            "cpp-contracts:v1:{}",
+            b64_encode(payload.to_string().as_bytes())
+        )
+    }
+
+    fn make_raw_fn(
+        name: &str,
+        def_hash: &str,
+        line: u32,
+        docs: Vec<String>,
+        with_body: bool,
+        status: &str,
+        unsupported_reason: Option<&str>,
+    ) -> RawRustFunction {
+        let u32_ty = json!({"kind": "integer", "bits": 32, "signed": false, "source_type": "u32"});
+        let src_text = format!("pub fn {name}(x: u32) -> u32 {{ x.wrapping_add(1) }}");
+        let sp = span_for_text("src/lib.rs", line, &src_text);
+        let sp_json = serde_json::to_value(&sp).unwrap();
+        let body = if with_body {
+            // Lexicographic field order numbering:
+            // scope(m0) -> statements[0]=return(m1) -> value:binary(m2) -> left(m3) -> right(m4)
+            json!({
+                "op": "scope",
+                "id": "m0",
+                "source": sp_json,
+                "type": u32_ty,
+                "cleanup": {
+                    "order": "reverse-completed-declarations",
+                    "transition": "end-scalar-lifetime",
+                },
+                "statements": [{
+                    "op": "return",
+                    "id": "m1",
+                    "source": sp_json,
+                    "type": u32_ty,
+                    "value": {
+                        "op": "binary",
+                        "id": "m2",
+                        "source": sp_json,
+                        "type": u32_ty,
+                        "operator": "+",
+                        "left": {
+                            "op": "parameter",
+                            "id": "m3",
+                            "source": sp_json,
+                            "type": u32_ty,
+                            "parameter": "p0",
+                            "requires": ["object-alive", "initialized"],
+                        },
+                        "right": {
+                            "op": "literal",
+                            "id": "m4",
+                            "source": sp_json,
+                            "type": u32_ty,
+                            "value": 1,
+                        },
+                        "domain": {
+                            "arithmetic": "machine",
+                            "type": u32_ty,
+                            "overflow": "modulo-2^bits",
+                        },
+                        "outcomes": ["normal"],
+                        "requires": [],
+                    }
+                }]
+            })
+        } else {
+            Value::Null
+        };
+        RawRustFunction {
+            crate_name: "demo".to_string(),
+            def_path: name.to_string(),
+            qualified_name: format!("demo::{name}"),
+            def_hash: def_hash.to_string(),
+            source: sp.clone(),
+            source_text: Some(src_text),
+            contract_docs: docs,
+            parameters: vec![contracts_frontend_rust::Parameter {
+                id: "p0".to_string(),
+                name: "x".to_string(),
+                ty: u32_ty.clone(),
+                source: sp,
+            }],
+            projections: Vec::new(),
+            mutable_parameters: Vec::new(),
+            atomic_event: Value::Null,
+            cursor_split: Value::Null,
+            cleanups: Vec::new(),
+            induction: Value::Null,
+            unrolled_backedges: 0,
+            result_type: u32_ty,
+            result_variants: Value::Null,
+            synchronization: Value::Null,
+            constructor: Value::Null,
+            guarded_take: Value::Null,
+            reader_paths: Value::Null,
+            effects: Value::Null,
+            preservation: Value::Null,
+            exits: Value::Null,
+            coroutines: Vec::new(),
+            extraction_status: status.to_string(),
+            unsupported_reason: unsupported_reason.map(str::to_string),
+            body,
+            dependencies: Vec::new(),
+            is_unsafe: false,
+            mir_safety: Value::Null,
+            is_async: false,
+            is_generic: false,
+        }
+    }
+
+    #[test]
+    fn verifies_valid_refutes_broken_and_leaves_unannotated_unproved() {
+        let nonce = "a1b2c3d4e5f60708";
+        let raw = RawDriverExtraction {
+            schema_version: 1,
+            kind: "rust-mir-extraction".to_string(),
+            driver_version: "0.1.0".to_string(),
+            mir_stage: "mir_drops_elaborated_and_const_checked".to_string(),
+            nonce: nonce.to_string(),
+            crate_name: "demo".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            opt_level: "No".to_string(),
+            panic: "unwind".to_string(),
+            cfg: vec![
+                ("debug_assertions".into(), None),
+                ("overflow_checks".into(), None),
+                ("panic".into(), Some("unwind".into())),
+                ("target_pointer_width".into(), Some("64".into())),
+            ],
+            overflow_checks: true,
+            debug_assertions: true,
+            features: Vec::new(),
+            source_files: vec!["src/lib.rs".to_string()],
+            pointer_width: 64,
+            rustc_args: vec!["--crate-name".into(), "demo".into()],
+            functions: vec![
+                // 1. Valid annotated scalar function
+                make_raw_fn(
+                    "good_inc",
+                    "1111-0001",
+                    1,
+                    vec![encode_doc(&["true"], &["result == x.wrapping_add(1)"])],
+                    true,
+                    "extracted",
+                    None,
+                ),
+                // 2. Broken / mutated scalar contract -> must be refuted as Violated!
+                make_raw_fn(
+                    "bad_inc",
+                    "1111-0002",
+                    2,
+                    vec![encode_doc(&["true"], &["result == x"])],
+                    true,
+                    "extracted",
+                    None,
+                ),
+                // 3. Annotated function with unsupported MIR body -> Unsupported
+                make_raw_fn(
+                    "unsupported_fn",
+                    "1111-0003",
+                    3,
+                    vec![encode_doc(&["true"], &["result == x"])],
+                    false,
+                    "unsupported",
+                    Some("unsupported loop body"),
+                ),
+                // 4. Unannotated function -> Pending + Unproved
+                make_raw_fn(
+                    "unannotated_fn",
+                    "1111-0004",
+                    4,
+                    Vec::new(),
+                    true,
+                    "extracted",
+                    None,
+                ),
+            ],
+            events: Value::Null,
+        };
+
+        let raw_json = serde_json::to_string(&raw).unwrap();
+        let report = parse_driver_output(&raw_json, nonce, "dev").unwrap();
+        let engine = VerificationEngine::new(StubPassingExecutor);
+
+        // Single valid target passes with real non-fixture AnTT receipt.
+        let good = verify_rust_extraction_report(&report, &engine, "rust-dev", Some("good_inc"))
+            .unwrap();
+        assert_eq!(good.overall_status, ProofStatus::Proved);
+        assert_eq!(good.verdicts.len(), 1);
+        assert!(good.verdicts[0].antt_receipt.is_some());
+        assert!(!good.verdicts[0].progress.discharged_by_safety);
+
+        // Full crate run reports every function honestly.
+        let all = verify_rust_extraction_report(&report, &engine, "rust-dev", None).unwrap();
+        assert_eq!(all.verdicts.len(), 4);
+        let by_name: BTreeMap<&str, &TargetVerdict> = all
+            .verdicts
+            .iter()
+            .map(|v| (v.qualified_name.as_str(), v))
+            .collect();
+        assert_eq!(by_name["demo::good_inc"].proof_status, ProofStatus::Proved);
+        assert_eq!(by_name["demo::bad_inc"].proof_status, ProofStatus::Violated);
+        assert!(by_name["demo::bad_inc"]
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("counterexample"));
+        assert_eq!(
+            by_name["demo::unsupported_fn"].proof_status,
+            ProofStatus::Unsupported
+        );
+        assert_eq!(
+            by_name["demo::unannotated_fn"].annotation_status,
+            AnnotationStatus::Pending
+        );
+        assert_eq!(
+            by_name["demo::unannotated_fn"].proof_status,
+            ProofStatus::Unproved
+        );
+        assert_eq!(all.overall_status, ProofStatus::Violated);
+    }
+}

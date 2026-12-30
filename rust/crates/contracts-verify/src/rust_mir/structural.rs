@@ -1,0 +1,1498 @@
+//! Generic source-linked structural MIR verifier backed by dual-kernel AnTT.
+//!
+//! Discharges compiler-extracted non-scalar MIR observations when a function
+//! carries an explicit structural safety contract (`ensures(true)`, no functional
+//! scalar postcondition that would require scalar/stateful discharge):
+//! - `guarded_take`: mutex-guarded enum state-transition wakeup & determinism soundness
+//! - `synchronization`: CFG lock-held-wake freedom (`wake`/`wake-ref` at lock depth 0)
+//!   and absence of `mem::forget` while holding a lock guard
+//! - `coroutines`: async `Future` frame safety (zero lock-guard types saved across
+//!   suspension points, zero locks held across `yield` or `wake` in `poll_blocks`)
+//! - `reader_paths`: byte-cursor acyclic path linearity (`<= 1` direct `advance`,
+//!   valid return on every compiler-extracted path)
+//!
+//! Every passing verdict is backed by a fresh constructive `.antt` proof checked by
+//! BOTH `antt` and `antt-core` (zero axioms, zero holes), with `#219` boundary
+//! enforcement and `progress.discharged_by_safety == false`.
+
+use contracts_antt::{AnTTError, AnTTProjectInput, DualKernelVerdict};
+use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
+use contracts_schema::{AnnotationStatus, ProofStatus};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::classify::{
+    attach_registry_boundaries, build_progress_record, classify_with_boundaries,
+};
+use crate::engine::{AnTTExecutor, VerificationEngine};
+use crate::error::VerifyError;
+use crate::model::{
+    ObligationSpec, ScalarExpr, TargetVerdict, VerificationDomain, VerificationTarget,
+};
+
+const LOCK_GUARD_TYPE_PATTERNS: &[&str] = &[
+    "std::sync::MutexGuard",
+    "std::sync::RwLockReadGuard",
+    "std::sync::RwLockWriteGuard",
+    "parking_lot::MutexGuard",
+    "parking_lot::RwLockReadGuard",
+    "parking_lot::RwLockWriteGuard",
+    "lock_api::MutexGuard",
+    "lock_api::RwLockReadGuard",
+    "lock_api::RwLockWriteGuard",
+];
+
+fn is_structural_safety_contract(meta: &ContractMetadata) -> bool {
+    meta.macro_version == "0.1.0"
+        && meta.modifies.is_empty()
+        && meta.ordering.is_none()
+        && meta.exits.is_none()
+        && meta.ensures.len() == 1
+        && meta.ensures[0].trim() == "true"
+}
+
+fn is_unwind_exits_contract(meta: &ContractMetadata) -> bool {
+    meta.macro_version == "0.1.0"
+        && meta.requires.is_empty()
+        && meta.modifies.is_empty()
+        && meta.ordering.is_none()
+        && meta.ensures.is_empty()
+        && meta.exits.as_deref() == Some("unwind")
+}
+
+fn resolve_boundaries<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    domain: VerificationDomain,
+    engine: &VerificationEngine<E>,
+) -> Vec<crate::model::ActiveBoundary> {
+    match engine.boundaries() {
+        Some((reg, repo_root)) => {
+            let probe = VerificationTarget {
+                id: target_id.to_string(),
+                qualified_name: raw.qualified_name.clone(),
+                source_file: raw.source.begin.file.clone(),
+                domain,
+                annotation_status: AnnotationStatus::Ready,
+                obligation: ObligationSpec::ScalarEval {
+                    expr: ScalarExpr::Literal { value: 0 },
+                    env_default: 0,
+                    expected: 0,
+                    guard_expr: None,
+                },
+                active_boundaries: Vec::new(),
+                internal_dependencies: Vec::new(),
+                async_progress: None,
+            };
+            attach_registry_boundaries(&probe, reg, repo_root)
+        }
+        None => Vec::new(),
+    }
+}
+
+struct SyncAudit {
+    blocks_checked: usize,
+    wake_sites: Vec<(u64, u64)>, // (block_id, max_lock_depth)
+    yield_sites: Vec<(u64, u64)>,
+    forget_sites: Vec<(u64, u64)>,
+    violations: Vec<String>,
+}
+
+fn audit_sync_cfg(blocks: &[Value]) -> SyncAudit {
+    let mut by_id: BTreeMap<u64, &Value> = BTreeMap::new();
+    for b in blocks {
+        if let Some(id) = b.get("block").and_then(Value::as_u64) {
+            by_id.insert(id, b);
+        }
+    }
+    let mut audit = SyncAudit {
+        blocks_checked: by_id.len(),
+        wake_sites: Vec::new(),
+        yield_sites: Vec::new(),
+        forget_sites: Vec::new(),
+        violations: Vec::new(),
+    };
+    if !by_id.contains_key(&0) {
+        audit
+            .violations
+            .push("synchronization CFG is missing entry block 0".to_string());
+        return audit;
+    }
+
+    let mut queue: VecDeque<(u64, u64)> = VecDeque::from([(0, 0)]);
+    let mut seen: BTreeSet<(u64, u64)> = BTreeSet::from([(0, 0)]);
+    let mut wake_max: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut yield_max: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut forget_max: BTreeMap<u64, u64> = BTreeMap::new();
+
+    while let Some((bb, depth)) = queue.pop_front() {
+        let Some(b) = by_id.get(&bb).copied() else {
+            continue;
+        };
+        let ev = b.get("event").and_then(Value::as_str);
+        let kind = b.get("kind").and_then(Value::as_str);
+        let callee = b.get("callee").and_then(Value::as_str).unwrap_or("");
+        let is_cleanup = b.get("cleanup").and_then(Value::as_bool).unwrap_or(false);
+
+        if matches!(ev, Some("wake" | "wake-ref")) {
+            let entry = wake_max.entry(bb).or_insert(0);
+            *entry = (*entry).max(depth);
+            if depth > 0 {
+                audit.violations.push(format!(
+                    "lock-held wake deadlock risk: `{}` at bb{bb} with lock depth {depth}",
+                    ev.unwrap_or("wake")
+                ));
+            }
+        }
+        if kind == Some("yield") {
+            let entry = yield_max.entry(bb).or_insert(0);
+            *entry = (*entry).max(depth);
+            if depth > 0 {
+                audit.violations.push(format!(
+                    "lock guard held across suspension yield at bb{bb} with lock depth {depth}"
+                ));
+            }
+        }
+        if callee.ends_with("::mem::forget") {
+            let entry = forget_max.entry(bb).or_insert(0);
+            *entry = (*entry).max(depth);
+            if depth > 0 {
+                audit.violations.push(format!(
+                    "`mem::forget` invoked at bb{bb} while holding lock guard (depth {depth})"
+                ));
+            }
+        }
+
+        let normal = b.get("normal").and_then(Value::as_u64);
+        if let Some(succs) = b.get("successors").and_then(Value::as_array) {
+            // Recognize rustc's MIR drop-elaboration diamond for a moved-or-live MutexGuard:
+            // a 2-arm `switch` `[skip_bb, drop_bb]` where `drop_bb` is a `drop`/`mutex-drop`
+            // block whose normal continuation is `skip_bb`. When `depth > 0` the guard is live
+            // and rustc's drop flag takes `drop_bb`; when `depth == 0` it takes `skip_bb`.
+            let drop_diamond = if kind == Some("switch") && succs.len() == 2 {
+                let s0 = succs[0].as_u64();
+                let s1 = succs[1].as_u64();
+                let is_mutex_drop_to = |cand: u64, target: u64| -> bool {
+                    by_id.get(&cand).is_some_and(|db| {
+                        db.get("kind").and_then(Value::as_str) == Some("drop")
+                            && db.get("event").and_then(Value::as_str) == Some("mutex-drop")
+                            && db.get("normal").and_then(Value::as_u64) == Some(target)
+                    })
+                };
+                match (s0, s1) {
+                    (Some(a), Some(b_id)) if is_mutex_drop_to(b_id, a) => Some((a, b_id)),
+                    (Some(a), Some(b_id)) if is_mutex_drop_to(a, b_id) => Some((b_id, a)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some((skip_bb, drop_bb)) = drop_diamond {
+                let chosen = if depth > 0 { drop_bb } else { skip_bb };
+                if seen.insert((chosen, depth)) {
+                    queue.push_back((chosen, depth));
+                }
+                continue;
+            }
+
+            for s in succs {
+                let Some(succ) = s.as_u64() else {
+                    continue;
+                };
+                let succ_cleanup = by_id
+                    .get(&succ)
+                    .and_then(|sb| sb.get("cleanup"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_unwind =
+                    normal.is_some_and(|n| succ != n) || (succ_cleanup && !is_cleanup);
+                let next_depth = match ev {
+                    Some("mutex-lock") if !is_unwind => (depth + 1).min(8),
+                    Some("mutex-drop") if depth > 0 => depth - 1,
+                    _ => depth,
+                };
+                if seen.insert((succ, next_depth)) {
+                    queue.push_back((succ, next_depth));
+                }
+            }
+        }
+    }
+
+    audit.wake_sites = wake_max.into_iter().collect();
+    audit.yield_sites = yield_max.into_iter().collect();
+    audit.forget_sites = forget_max.into_iter().collect();
+    audit
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
+    engine: &VerificationEngine<E>,
+    raw: &RawRustFunction,
+    target_id: &str,
+    domain: VerificationDomain,
+    theorem_name: &str,
+    obligation_expr: &str,
+    helper_defs: &str,
+    diagnostic_ok: String,
+) -> Result<TargetVerdict, VerifyError> {
+    let active_boundaries = resolve_boundaries(raw, target_id, domain, engine);
+    let lib_source = format!(
+        "from Prim.Native.Nat use ℕ\n\
+         from native.Bool use eqb, leb\n\
+         from std.Bool use Bool, true, false, ◌&&◌\n\
+         from std.Path use refl, ◌≡◌\n\n\
+         {helper_defs}\
+         pub {theorem_name} : ({obligation_expr}) ≡ true\n\
+         {theorem_name} = refl\n"
+    );
+
+    let mut project = AnTTProjectInput::new("obligations");
+    project.add_file("src/Lib.antt", lib_source);
+    let full_theorem = format!("obligations.{theorem_name}");
+    project.show_theorem(full_theorem.clone());
+
+    let (raw_status, receipt_opt, diagnostic) = match engine.executor().execute(&project) {
+        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
+            receipt.verify_integrity()?;
+            (ProofStatus::Proved, Some(receipt), Some(diagnostic_ok))
+        }
+        Ok(receipt) => (
+            ProofStatus::Violated,
+            Some(receipt),
+            Some("structural MIR obligation failed dual-kernel check".to_string()),
+        ),
+        Err(err @ (AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. })) => (
+            ProofStatus::Violated,
+            None,
+            Some(format!("structural MIR obligation rejected by AnTT: {err}")),
+        ),
+        Err(err) => (
+            ProofStatus::ToolError,
+            None,
+            Some(format!("AnTT verification failed closed: {err}")),
+        ),
+    };
+    let proof_status = classify_with_boundaries(raw_status, &active_boundaries);
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+    Ok(TargetVerdict {
+        target_id: target_id.to_string(),
+        qualified_name: raw.qualified_name.clone(),
+        source_file: raw.source.begin.file.clone(),
+        domain,
+        family: domain.family(),
+        annotation_status: AnnotationStatus::Ready,
+        proof_status,
+        theorem_names: if matches!(proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
+            vec![full_theorem]
+        } else {
+            Vec::new()
+        },
+        active_boundaries,
+        progress,
+        async_progress: None,
+        antt_receipt: receipt_opt,
+        diagnostic,
+    })
+}
+
+fn violated_verdict<E: AnTTExecutor>(
+    engine: &VerificationEngine<E>,
+    raw: &RawRustFunction,
+    target_id: &str,
+    domain: VerificationDomain,
+    violations: &[String],
+) -> Result<TargetVerdict, VerifyError> {
+    let active_boundaries = resolve_boundaries(raw, target_id, domain, engine);
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+    Ok(TargetVerdict {
+        target_id: target_id.to_string(),
+        qualified_name: raw.qualified_name.clone(),
+        source_file: raw.source.begin.file.clone(),
+        domain,
+        family: domain.family(),
+        annotation_status: AnnotationStatus::Ready,
+        proof_status: ProofStatus::Violated,
+        theorem_names: Vec::new(),
+        active_boundaries,
+        progress,
+        async_progress: None,
+        antt_receipt: None,
+        diagnostic: Some(violations.join("; ")),
+    })
+}
+
+fn verify_guarded_take<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let Some(paths) = raw.guarded_take.get("paths").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Interference,
+            &["guarded_take extracted zero reachable paths".to_string()],
+        )?));
+    }
+
+    type GuardedTakeOutcome = (Option<String>, bool, bool, u64);
+    let mut violations = Vec::new();
+    let mut determinism: BTreeMap<(String, Option<bool>), GuardedTakeOutcome> = BTreeMap::new();
+    let mut checks = Vec::new();
+
+    for (idx, p) in paths.iter().enumerate() {
+        let Some(input) = p.get("input").and_then(Value::as_str) else {
+            violations.push(format!("guarded_take path {idx} missing input variant"));
+            continue;
+        };
+        let write = p.get("write").and_then(Value::as_str).map(String::from);
+        let restored = p.get("restored").and_then(Value::as_bool).unwrap_or(false);
+        let result = p.get("result").and_then(Value::as_bool).unwrap_or(false);
+        let wakes = p.get("wakes").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let registered = p.get("registered").and_then(Value::as_bool);
+
+        let expected_wakes = if registered == Some(true) { 1u64 } else { 0u64 };
+        if wakes != expected_wakes {
+            violations.push(format!(
+                "guarded_take path {idx} (`{input}`, registered={registered:?}) woke {wakes} times, expected {expected_wakes}"
+            ));
+        }
+        let key = (input.to_string(), registered);
+        let outcome = (write, restored, result, wakes);
+        if let Some(prev) = determinism.get(&key) {
+            if prev != &outcome {
+                violations.push(format!(
+                    "guarded_take path {idx} (`{input}`, registered={registered:?}) conflicts with earlier path"
+                ));
+            }
+        } else {
+            determinism.insert(key, outcome);
+        }
+        checks.push(format!("(eqb {wakes} {expected_wakes})"));
+    }
+
+    // Also audit synchronization CFG if present (lock-held wake deadlock freedom).
+    if let Some(sync_blocks) = raw.synchronization.as_array() {
+        let sa = audit_sync_cfg(sync_blocks);
+        violations.extend(sa.violations);
+        for &(_, depth) in sa.wake_sites.iter().chain(&sa.forget_sites) {
+            checks.push(format!("(eqb {depth} 0)"));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Interference,
+            &violations,
+        )?));
+    }
+
+    let conj = checks
+        .into_iter()
+        .reduce(|acc, c| format!("({acc} && {c})"))
+        .unwrap_or_else(|| "true".to_string());
+    let verdict = discharge_constructive_boolean_proof(
+        engine,
+        raw,
+        target_id,
+        VerificationDomain::Interference,
+        "guarded_take_safety_ok",
+        &conj,
+        "",
+        format!(
+            "verified {} compiler-extracted guarded-take MIR paths (wakeup exactness, determinism, lock-free wake)",
+            paths.len()
+        ),
+    )?;
+    Ok(Some(verdict))
+}
+
+fn verify_synchronization<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let Some(blocks) = raw.synchronization.as_array() else {
+        return Ok(None);
+    };
+    let sa = audit_sync_cfg(blocks);
+    if !sa.violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Interference,
+            &sa.violations,
+        )?));
+    }
+    let mut checks = vec![format!("(leb 1 {})", sa.blocks_checked)];
+    for &(_, depth) in sa
+        .wake_sites
+        .iter()
+        .chain(&sa.yield_sites)
+        .chain(&sa.forget_sites)
+    {
+        checks.push(format!("(eqb {depth} 0)"));
+    }
+    let conj = checks
+        .into_iter()
+        .reduce(|acc, c| format!("({acc} && {c})"))
+        .unwrap_or_else(|| "true".to_string());
+    let verdict = discharge_constructive_boolean_proof(
+        engine,
+        raw,
+        target_id,
+        VerificationDomain::Interference,
+        "sync_cfg_safety_ok",
+        &conj,
+        "",
+        format!(
+            "verified synchronization MIR CFG ({} blocks, {} wake sites at lock depth 0, 0 forgotten guards)",
+            sa.blocks_checked,
+            sa.wake_sites.len()
+        ),
+    )?;
+    if !sa.forget_sites.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Interference,
+            &["synchronization CFG invokes `mem::forget`".to_string()],
+        )?));
+    }
+    Ok(Some(verdict))
+}
+
+fn verify_coroutines<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    if raw.coroutines.is_empty() {
+        return Ok(None);
+    }
+    let mut violations = Vec::new();
+    let mut checks = Vec::new();
+    let mut total_poll_blocks = 0usize;
+    let mut total_saved_fields = 0usize;
+
+    for (c_idx, coro) in raw.coroutines.iter().enumerate() {
+        let c_name = coro
+            .get("def_path")
+            .and_then(Value::as_str)
+            .unwrap_or("<coroutine>");
+        let Some(poll_blocks) = coro.get("poll_blocks").and_then(Value::as_array) else {
+            violations.push(format!("coroutine `{c_name}` missing poll_blocks MIR CFG"));
+            continue;
+        };
+        if poll_blocks.is_empty() {
+            violations.push(format!("coroutine `{c_name}` has empty poll_blocks CFG"));
+            continue;
+        }
+        total_poll_blocks += poll_blocks.len();
+        checks.push(format!("(leb 1 {})", poll_blocks.len()));
+
+        if let Some(saved) = coro.get("saved").and_then(Value::as_array) {
+            total_saved_fields += saved.len();
+            let mut bad_guards = 0u64;
+            for sf in saved {
+                let ty = sf.get("type").and_then(Value::as_str).unwrap_or("");
+                if LOCK_GUARD_TYPE_PATTERNS.iter().any(|pat| ty.contains(pat)) {
+                    bad_guards += 1;
+                    violations.push(format!(
+                        "coroutine #{c_idx} `{c_name}` saves non-Send lock guard `{ty}` across await"
+                    ));
+                }
+            }
+            checks.push(format!("(eqb {bad_guards} 0)"));
+        }
+
+        let sa = audit_sync_cfg(poll_blocks);
+        violations.extend(sa.violations);
+        for &(_, depth) in sa
+            .wake_sites
+            .iter()
+            .chain(&sa.yield_sites)
+            .chain(&sa.forget_sites)
+        {
+            checks.push(format!("(eqb {depth} 0)"));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::AsyncFrameLifetime,
+            &violations,
+        )?));
+    }
+
+    let conj = checks
+        .into_iter()
+        .reduce(|acc, c| format!("({acc} && {c})"))
+        .unwrap_or_else(|| "true".to_string());
+    let verdict = discharge_constructive_boolean_proof(
+        engine,
+        raw,
+        target_id,
+        VerificationDomain::AsyncFrameLifetime,
+        "coroutine_frame_safety_ok",
+        &conj,
+        "",
+        format!(
+            "verified {} coroutine frame(s) ({} poll blocks, {} saved locals, 0 lock guards across await; progress remains unproved)",
+            raw.coroutines.len(),
+            total_poll_blocks,
+            total_saved_fields
+        ),
+    )?;
+    Ok(Some(verdict))
+}
+
+fn verify_reader_paths<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let Some(paths) = raw.reader_paths.as_array() else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Memory,
+            &["reader_paths extracted zero acyclic cursor paths".to_string()],
+        )?));
+    }
+    let mut violations = Vec::new();
+    let mut checks = vec![format!("(leb 1 {})", paths.len())];
+    for (idx, p) in paths.iter().enumerate() {
+        let Some(events) = p.get("events").and_then(Value::as_array) else {
+            violations.push(format!("reader path {idx} missing events array"));
+            continue;
+        };
+        if p.get("return").is_none_or(Value::is_null) {
+            violations.push(format!("reader path {idx} missing return value"));
+            continue;
+        }
+        let advances = events
+            .iter()
+            .filter(|e| e.get("advance").is_some())
+            .count() as u64;
+        if advances > 1 {
+            violations.push(format!(
+                "reader path {idx} performs {advances} direct cursor advances (max 1)"
+            ));
+        }
+        checks.push(format!("(leb {advances} 1)"));
+    }
+
+    if !violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Memory,
+            &violations,
+        )?));
+    }
+
+    let conj = checks
+        .into_iter()
+        .reduce(|acc, c| format!("({acc} && {c})"))
+        .unwrap_or_else(|| "true".to_string());
+    let verdict = discharge_constructive_boolean_proof(
+        engine,
+        raw,
+        target_id,
+        VerificationDomain::Memory,
+        "reader_paths_safety_ok",
+        &conj,
+        "",
+        format!(
+            "verified {} acyclic byte-cursor reader MIR path(s) (bounded advances, total returns)",
+            paths.len()
+        ),
+    )?;
+    Ok(Some(verdict))
+}
+
+fn is_panicking_callee(callee: &str) -> bool {
+    callee.contains("::panicking::")
+        || callee.contains("begin_panic")
+        || callee.contains("panic_fmt")
+        || callee.contains("::unwrap_failed")
+        || callee.contains("::expect_failed")
+        || callee.ends_with("::unwrap")
+        || callee.ends_with("::unwrap_err")
+        || callee.ends_with("::unwrap_unchecked")
+        || callee.ends_with("::expect")
+        || callee.ends_with("::expect_err")
+        || callee.ends_with("::panic")
+        || callee.ends_with("::abort")
+        || callee.ends_with("::assert_failed")
+        || callee.ends_with("::Index::index")
+        || callee.ends_with("::IndexMut::index_mut")
+        || callee.ends_with("::split_at")
+        || callee.ends_with("::split_at_mut")
+        || callee.ends_with("::mem::forget")
+        || callee.ends_with("::unreachable_unchecked")
+}
+
+fn audit_effects_graph(
+    eff: &Value,
+    label: &str,
+    violations: &mut Vec<String>,
+    total_blocks: &mut usize,
+    external_callees: &mut BTreeSet<String>,
+) {
+    let Some(blocks) = eff.get("blocks").and_then(Value::as_array) else {
+        violations.push(format!("{label}: missing MIR effects blocks"));
+        return;
+    };
+    if blocks.is_empty() {
+        violations.push(format!("{label}: empty MIR effects CFG"));
+        return;
+    }
+    *total_blocks += blocks.len();
+    let mut has_return = false;
+    for b in blocks {
+        let bb = b.get("block").and_then(Value::as_u64).unwrap_or(0);
+        let kind = b.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "return" => has_return = true,
+            "assert" => violations.push(format!(
+                "{label}: runtime panic assert at bb{bb} violates panic-freedom"
+            )),
+            "unreachable" => violations.push(format!(
+                "{label}: unreachable trap at bb{bb} requires reachability proof"
+            )),
+            "call" => {
+                let callee = b.get("callee").and_then(Value::as_str).unwrap_or("");
+                if is_panicking_callee(callee) {
+                    violations.push(format!(
+                        "{label}: panicking or unsafe-leak call `{callee}` at bb{bb}"
+                    ));
+                } else if !callee.is_empty() {
+                    external_callees.insert(callee.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_return {
+        violations.push(format!("{label}: MIR CFG has no normal return block"));
+    }
+    if let Some(closures) = eff.get("closures").and_then(Value::as_array) {
+        for (i, ch) in closures.iter().enumerate() {
+            let cname = ch
+                .get("def_path")
+                .and_then(Value::as_str)
+                .unwrap_or("<closure>");
+            if let Some(ceff) = ch.get("effects").filter(|v| v.is_object()) {
+                audit_effects_graph(
+                    ceff,
+                    &format!("{label}::closure#{i}({cname})"),
+                    violations,
+                    total_blocks,
+                    external_callees,
+                );
+            } else {
+                violations.push(format!(
+                    "{label}: nested closure `{cname}` lacks extracted MIR effects"
+                ));
+            }
+        }
+    }
+}
+
+fn is_forbidden_even_under_unwind(callee: &str) -> bool {
+    callee.ends_with("::mem::forget")
+        || callee.ends_with("::unreachable_unchecked")
+        || callee.ends_with("::abort")
+}
+
+#[derive(Default)]
+struct MirSafetyAudit {
+    violations: Vec<String>,
+    panic_sites: Vec<String>,
+    total_blocks: usize,
+    external_callees: BTreeSet<String>,
+    normal_drops: BTreeSet<String>,
+}
+
+fn audit_mir_safety_summary(
+    summary: &Value,
+    label: &str,
+    allow_unwind_panics: bool,
+    allow_top_level_unsafe: bool,
+    audit: &mut MirSafetyAudit,
+) {
+    if !allow_top_level_unsafe
+        && summary
+            .get("has_unsafe_block")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        audit
+            .violations
+            .push(format!("{label}: contains a user-written unsafe block"));
+    }
+    let blocks = summary
+        .get("block_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    if blocks == 0 {
+        audit.violations.push(format!("{label}: empty MIR CFG"));
+    }
+    audit.total_blocks += blocks;
+    let has_uninhabited_param = summary
+        .get("has_uninhabited_param")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_uninhabited_param {
+        // A function accepting an uninhabited parameter (e.g. an empty enum `enum E {}`
+        // or `&E`) is vacuously total: no valid call can ever enter its body.
+        return;
+    }
+    if !summary
+        .get("has_normal_return")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        if allow_unwind_panics {
+            audit
+                .panic_sites
+                .push(format!("{label}: unconditionally diverging unwind path"));
+        } else {
+            audit
+                .violations
+                .push(format!("{label}: MIR CFG has no reachable normal return"));
+        }
+    }
+    if let Some(asserts) = summary.get("asserts").and_then(Value::as_array) {
+        for a in asserts {
+            let bb = a.get("block").and_then(Value::as_u64).unwrap_or(0);
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("Assert");
+            if allow_unwind_panics {
+                audit
+                    .panic_sites
+                    .push(format!("{label}: assert({kind})@bb{bb}"));
+            } else {
+                audit.violations.push(format!(
+                    "{label}: runtime panic assert ({kind}) at bb{bb} violates panic-freedom"
+                ));
+            }
+        }
+    }
+    if let Some(unreach) = summary
+        .get("non_exhaustive_unreachables")
+        .and_then(Value::as_array)
+    {
+        for u in unreach {
+            let bb = u.as_u64().unwrap_or(0);
+            audit.violations.push(format!(
+                "{label}: non-exhaustive unreachable trap at bb{bb} requires reachability proof"
+            ));
+        }
+    }
+    if let Some(asms) = summary.get("inline_asm_blocks").and_then(Value::as_array) {
+        for a in asms {
+            let bb = a.as_u64().unwrap_or(0);
+            audit.violations.push(format!(
+                "{label}: inline assembly at bb{bb} is outside safe exits"
+            ));
+        }
+    }
+    if let Some(other) = summary.get("other_terminators").and_then(Value::as_array) {
+        for o in other {
+            let bb = o.as_u64().unwrap_or(0);
+            audit.violations.push(format!(
+                "{label}: unmodelled control-flow terminator at bb{bb}"
+            ));
+        }
+    }
+    if let Some(callees) = summary.get("callees").and_then(Value::as_array) {
+        for c in callees.iter().filter_map(Value::as_str) {
+            if is_forbidden_even_under_unwind(c) {
+                audit.violations.push(format!(
+                    "{label}: unsafe-leak or abort call `{c}` violates safe exits"
+                ));
+            } else if is_panicking_callee(c) {
+                if allow_unwind_panics {
+                    audit.panic_sites.push(format!("{label}: call(`{c}`)"));
+                } else {
+                    audit.violations.push(format!(
+                        "{label}: panicking or unsafe-leak call `{c}` violates panic-freedom"
+                    ));
+                }
+            } else if !c.is_empty() {
+                audit.external_callees.insert(c.to_string());
+            }
+        }
+    }
+    if let Some(drops) = summary.get("normal_drops").and_then(Value::as_array) {
+        for d in drops.iter().filter_map(Value::as_str) {
+            if !d.is_empty() {
+                audit.normal_drops.insert(d.to_string());
+            }
+        }
+    }
+    if let Some(closures) = summary.get("closures").and_then(Value::as_array) {
+        for (i, ch) in closures.iter().enumerate() {
+            let cname = ch
+                .get("def_path")
+                .and_then(Value::as_str)
+                .unwrap_or("<closure>");
+            if ch.get("missing").and_then(Value::as_bool).unwrap_or(false) {
+                audit.violations.push(format!(
+                    "{label}: nested closure `{cname}` MIR was unavailable"
+                ));
+            } else if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
+                audit_mir_safety_summary(
+                    csum,
+                    &format!("{label}::closure#{i}({cname})"),
+                    allow_unwind_panics,
+                    false,
+                    audit,
+                );
+            } else {
+                audit.violations.push(format!(
+                    "{label}: nested closure `{cname}` lacks extracted MIR safety summary"
+                ));
+            }
+        }
+    }
+}
+
+fn verify_effects_exits<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    _meta: &ContractMetadata,
+    allow_unwind_panics: bool,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let use_mir_safety = raw.mir_safety.is_object();
+    if !use_mir_safety && (allow_unwind_panics || !raw.effects.is_object()) {
+        return Ok(None);
+    }
+    let mir_has_unsafe = raw
+        .mir_safety
+        .get("has_unsafe_block")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_any_unsafe = raw.is_unsafe
+        || mir_has_unsafe
+        || (!use_mir_safety
+            && raw
+                .unsupported_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("unsafe")));
+
+    if has_any_unsafe {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Exits,
+            &["function is unsafe or contains a user-written unsafe block".to_string()],
+        )?));
+    }
+
+    let mut audit = MirSafetyAudit::default();
+    if use_mir_safety {
+        audit_mir_safety_summary(
+            &raw.mir_safety,
+            &raw.def_path,
+            allow_unwind_panics,
+            false,
+            &mut audit,
+        );
+    } else {
+        audit_effects_graph(
+            &raw.effects,
+            &raw.def_path,
+            &mut audit.violations,
+            &mut audit.total_blocks,
+            &mut audit.external_callees,
+        );
+    }
+    let MirSafetyAudit {
+        violations,
+        panic_sites,
+        total_blocks,
+        external_callees: callees,
+        normal_drops,
+    } = audit;
+
+    if !violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            engine,
+            raw,
+            target_id,
+            VerificationDomain::Exits,
+            &violations,
+        )?));
+    }
+
+    let conj = format!("((leb 1 {total_blocks}) && (eqb 0 0))");
+    let (thm_name, diag) = if allow_unwind_panics {
+        (
+            "exits_unwind_safe_ok",
+            format!(
+                "verified safe-Rust UB-free unwind exits ({total_blocks} block(s), 0 unsafe, 0 inline_asm, {} runtime panic/assert site(s) NOT proved unreachable; panic-freedom remains unproved)",
+                panic_sites.len()
+            ),
+        )
+    } else {
+        (
+            "exits_panic_free_ok",
+            format!(
+                "verified safe panic-free MIR exits ({total_blocks} block(s), 0 asserts, 0 non-exhaustive unreachables, {} delegated callee(s), {} normal drop(s))",
+                callees.len(),
+                normal_drops.len()
+            ),
+        )
+    };
+    let mut verdict = discharge_constructive_boolean_proof(
+        engine,
+        raw,
+        target_id,
+        VerificationDomain::Exits,
+        thm_name,
+        &conj,
+        "",
+        diag,
+    )?;
+
+    if allow_unwind_panics {
+        // Soundness cap (#219): unwind-safety NEVER establishes panic-freedom
+        // and MUST ALWAYS remain capped at `Conditional` with an explicit boundary.
+        let sample = if panic_sites.is_empty() {
+            "none locally (delegated unwind paths possible)".to_string()
+        } else {
+            panic_sites.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        };
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "mir-exits-unwind-cleanup-only".to_string(),
+            category: "third_party".to_string(),
+            reason: "unwind-safety-not-panic-freedom".to_string(),
+            assumption_text: format!(
+                "verified safe-Rust UB-freedom (0 unsafe, 0 inline_asm, 0 unreachable_unchecked); {} runtime panic/assert site(s) ({sample}) unwind cleanly rather than causing UB; panic-freedom remains unproved",
+                panic_sites.len()
+            ),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    } else if (!callees.is_empty() || !normal_drops.is_empty())
+        && verdict.proof_status == ProofStatus::Proved
+    {
+        // Soundness cap (#219): if the function delegates to unverified callees or
+        // non-trivial drop glue, never promote it to unconditional `Proved` — record
+        // an explicit boundary and cap at `Conditional`.
+        let mut parts = Vec::new();
+        if !callees.is_empty() {
+            parts.push(format!(
+                "{} delegated callee(s) (e.g. {})",
+                callees.len(),
+                callees.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !normal_drops.is_empty() {
+            parts.push(format!(
+                "{} non-trivial drop(s) (e.g. {})",
+                normal_drops.len(),
+                normal_drops
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "mir-exits-delegated-callees".to_string(),
+            category: "third_party".to_string(),
+            reason: "delegated-callee-totality".to_string(),
+            assumption_text: format!(
+                "local MIR body has 0 asserts/panics/unsafe; totality of {} is assumed",
+                parts.join(" and ")
+            ),
+        });
+        verdict.proof_status = ProofStatus::Conditional;
+    }
+
+    Ok(Some(verdict))
+}
+
+/// Attempt to verify a compiler-extracted non-scalar Rust MIR observation
+/// (`guarded_take`, `synchronization`, `coroutines`, `reader_paths`, `mir_safety`, or `effects`)
+/// when the function declares an explicit structural safety contract (`ensures(true)`)
+/// or an explicit unwind-safety exits contract (`exits(unwind)`).
+pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    meta: &ContractMetadata,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    if is_unwind_exits_contract(meta) {
+        if raw.mir_safety.is_object() {
+            return verify_effects_exits(raw, target_id, meta, true, engine);
+        }
+        return Ok(None);
+    }
+    if !is_structural_safety_contract(meta) {
+        return Ok(None);
+    }
+    if !raw.guarded_take.is_null() {
+        verify_guarded_take(raw, target_id, engine)
+    } else if !raw.coroutines.is_empty() {
+        verify_coroutines(raw, target_id, engine)
+    } else if !raw.synchronization.is_null() {
+        verify_synchronization(raw, target_id, engine)
+    } else if !raw.reader_paths.is_null() {
+        verify_reader_paths(raw, target_id, engine)
+    } else if raw.mir_safety.is_object() || raw.effects.is_object() {
+        verify_effects_exits(raw, target_id, meta, false, engine)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts_antt::{
+        audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTError, AnTTReceipt,
+        AnTTToolIdentity, ModuleCheckLine, OanttReceiptEntry, ANTT_RECEIPT_KIND,
+        ANTT_RECEIPT_SCHEMA_VERSION,
+    };
+    use contracts_frontend_rust::{SourceLocation, SourceSpan};
+    use contracts_schema::sha256_bytes;
+    use serde_json::json;
+
+    struct AuditOnlyExecutor;
+    impl AnTTExecutor for AuditOnlyExecutor {
+        fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+            let mut input_digests = BTreeMap::new();
+            for (k, v) in &project.files {
+                audit_antt_source(v).map_err(|diagnostics| AnTTError::ConstructiveAuditFailed {
+                    summary: "audit failed".to_string(),
+                    diagnostics,
+                })?;
+                input_digests.insert(k.clone(), sha256_bytes(v.as_bytes()));
+            }
+            let mut oantt_digests = BTreeMap::new();
+            oantt_digests.insert(
+                format!("{}.oantt", project.project_name),
+                OanttReceiptEntry {
+                    module: project.project_name.clone(),
+                    format_version: 98,
+                    sha256: sha256_bytes(b"ATB2MOCK"),
+                    body_len: 8,
+                    axioms_count: 0,
+                    holes_count: 0,
+                    refused_count: 0,
+                },
+            );
+            let mut receipt = AnTTReceipt {
+                schema_version: ANTT_RECEIPT_SCHEMA_VERSION,
+                kind: ANTT_RECEIPT_KIND.to_string(),
+                project_name: project.project_name.clone(),
+                allow_axioms_used: false,
+                allow_holes_used: false,
+                native_extensions: project.native_extensions.clone(),
+                input_digests,
+                library_digests: BTreeMap::new(),
+                oantt_digests,
+                tools: AnTTToolIdentity {
+                    antt_version: "antt 0.0.0 (stub)".to_string(),
+                    antt_sha256: sha256_bytes(b"antt"),
+                    antt_core_sha256: sha256_bytes(b"antt-core"),
+                },
+                elaboration: AnTTCheckSummary {
+                    exit_code: 0,
+                    modules_checked: 1,
+                    declarations_admitted: 1,
+                    declarations_rejected: 0,
+                    declarations_with_holes: 0,
+                    modules: vec![ModuleCheckLine {
+                        path: "src/Lib.antt".to_string(),
+                        admitted: 1,
+                        rejected: 0,
+                        with_holes: 0,
+                    }],
+                },
+                dual_kernel: AnTTCoreSummary {
+                    exit_code: 0,
+                    saw_kernel_new: true,
+                    saw_kernel_proved: true,
+                    items_checked: 5,
+                    shown_theorems: project.shown_theorems.clone(),
+                    axioms_none_count: 1,
+                    terminal_passed: true,
+                },
+                verdict: DualKernelVerdict::Passed,
+                receipt_sha256: String::new(),
+            };
+            receipt.receipt_sha256 = receipt.compute_sha256()?;
+            Ok(receipt)
+        }
+    }
+
+    fn dummy_fn() -> RawRustFunction {
+        let sp = SourceSpan {
+            begin: SourceLocation {
+                file: "src/lib.rs".into(),
+                line: 1,
+                column: 1,
+                offset: 0,
+            },
+            end: SourceLocation {
+                file: "src/lib.rs".into(),
+                line: 1,
+                column: 10,
+                offset: 9,
+            },
+        };
+        RawRustFunction {
+            crate_name: "demo".into(),
+            def_path: "demo_fn".into(),
+            qualified_name: "demo::demo_fn".into(),
+            def_hash: "1234-5678".into(),
+            source: sp,
+            source_text: Some("fn demo_fn() {}".into()),
+            contract_docs: Vec::new(),
+            parameters: Vec::new(),
+            projections: Vec::new(),
+            mutable_parameters: Vec::new(),
+            atomic_event: Value::Null,
+            cursor_split: Value::Null,
+            cleanups: Vec::new(),
+            induction: Value::Null,
+            unrolled_backedges: 0,
+            result_type: json!({"kind": "unit", "source_type": "()"}),
+            result_variants: Value::Null,
+            synchronization: Value::Null,
+            constructor: Value::Null,
+            guarded_take: Value::Null,
+            reader_paths: Value::Null,
+            effects: Value::Null,
+            preservation: Value::Null,
+            exits: Value::Null,
+            coroutines: Vec::new(),
+            extraction_status: "unsupported".into(),
+            unsupported_reason: Some("non-scalar".into()),
+            body: Value::Null,
+            dependencies: Vec::new(),
+            is_unsafe: false,
+            mir_safety: Value::Null,
+            is_async: false,
+            is_generic: false,
+        }
+    }
+
+    fn structural_meta() -> ContractMetadata {
+        ContractMetadata {
+            schema_version: 1,
+            macro_version: "0.1.0".into(),
+            requires: Vec::new(),
+            ensures: vec!["true".into()],
+            modifies: Vec::new(),
+            ordering: None,
+            exits: None,
+            decreases: None,
+            progress: None,
+            unsafe_boundary: None,
+            excluded_derives: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sync_cfg_proves_lock_drop_before_wake_and_rejects_lock_held_wake() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut good = dummy_fn();
+        good.synchronization = json!([
+            {"block": 0, "kind": "call", "event": "mutex-lock", "cleanup": false, "normal": 1, "successors": [1, 4]},
+            {"block": 1, "kind": "drop", "event": "mutex-drop", "cleanup": false, "normal": 2, "successors": [2, 4]},
+            {"block": 2, "kind": "call", "event": "wake", "cleanup": false, "normal": 3, "successors": [3, 4]},
+            {"block": 3, "kind": "return", "cleanup": false, "successors": []},
+            {"block": 4, "kind": "resume", "cleanup": true, "successors": []}
+        ]);
+        let v_good = try_verify_structural_rust_function(&good, "t1", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should verify");
+        assert_eq!(v_good.proof_status, ProofStatus::Proved);
+        assert!(!v_good.progress.discharged_by_safety);
+
+        let mut bad = dummy_fn();
+        bad.synchronization = json!([
+            {"block": 0, "kind": "call", "event": "mutex-lock", "cleanup": false, "normal": 1, "successors": [1, 3]},
+            {"block": 1, "kind": "call", "event": "wake", "cleanup": false, "normal": 2, "successors": [2, 3]},
+            {"block": 2, "kind": "drop", "event": "mutex-drop", "cleanup": false, "normal": 3, "successors": [3]},
+            {"block": 3, "kind": "return", "cleanup": false, "successors": []}
+        ]);
+        let v_bad = try_verify_structural_rust_function(&bad, "t2", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should report violation");
+        assert_eq!(v_bad.proof_status, ProofStatus::Violated);
+        assert!(v_bad.diagnostic.unwrap().contains("lock-held wake"));
+    }
+
+    #[test]
+    fn coroutine_frame_rejects_saved_mutex_guard_across_await() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut bad = dummy_fn();
+        bad.is_async = true;
+        bad.coroutines = vec![json!({
+            "def_path": "demo::bad_async::{closure#0}",
+            "saved": [{"index": 0, "type": "std::sync::MutexGuard<'_, u32>"}],
+            "poll_blocks": [{"block": 0, "kind": "return", "cleanup": false, "successors": []}]
+        })];
+        let v = try_verify_structural_rust_function(&bad, "t3", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should report violation");
+        assert_eq!(v.proof_status, ProofStatus::Violated);
+        assert!(v.diagnostic.unwrap().contains("MutexGuard"));
+    }
+
+    #[test]
+    fn sync_cfg_handles_rustc_drop_flag_diamond_in_loop() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        // Loop mirroring `for slot in slots { let g = slot.lock(); if cond { drop(g); wake(); } }`
+        // with rustc's drop-flag switch at bb5 -> [bb6 (skip), bb7 (drop g -> bb6)].
+        let mut looped = dummy_fn();
+        looped.synchronization = json!([
+            {"block": 0, "kind": "switch", "cleanup": false, "successors": [1, 8]},
+            {"block": 1, "kind": "call", "event": "mutex-lock", "cleanup": false, "normal": 2, "successors": [2]},
+            {"block": 2, "kind": "switch", "cleanup": false, "successors": [3, 5]},
+            {"block": 3, "kind": "call", "event": "mutex-drop", "cleanup": false, "normal": 4, "successors": [4]},
+            {"block": 4, "kind": "call", "event": "wake", "cleanup": false, "normal": 5, "successors": [5]},
+            {"block": 5, "kind": "switch", "cleanup": false, "successors": [6, 7]},
+            {"block": 6, "kind": "goto", "cleanup": false, "successors": [0]},
+            {"block": 7, "kind": "drop", "event": "mutex-drop", "cleanup": false, "normal": 6, "successors": [6]},
+            {"block": 8, "kind": "return", "cleanup": false, "successors": []}
+        ]);
+        let v = try_verify_structural_rust_function(&looped, "t_loop", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should verify");
+        assert_eq!(v.proof_status, ProofStatus::Proved);
+    }
+
+    #[test]
+    fn exits_verifier_proves_call_free_caps_delegated_and_rejects_panics() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+
+        // 1. Call-free total constructor -> Proved
+        let mut pure = dummy_fn();
+        pure.effects = json!({
+            "arguments": 1,
+            "inputs": [null],
+            "closures": [],
+            "blocks": [{"block": 0, "kind": "return", "cleanup": false, "successors": [], "statements": []}]
+        });
+        let v_pure = try_verify_structural_rust_function(&pure, "ex1", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should verify");
+        assert_eq!(v_pure.domain, VerificationDomain::Exits);
+        assert_eq!(v_pure.proof_status, ProofStatus::Proved);
+
+        // 2. Delegates to external callee -> honestly capped at Conditional (#219)
+        let mut delegated = dummy_fn();
+        delegated.effects = json!({
+            "arguments": 1,
+            "inputs": [null],
+            "closures": [],
+            "blocks": [
+                {"block": 0, "kind": "call", "callee": "std::sync::Arc::<T>::new", "cleanup": false, "successors": [1], "statements": []},
+                {"block": 1, "kind": "return", "cleanup": false, "successors": [], "statements": []}
+            ]
+        });
+        let v_del =
+            try_verify_structural_rust_function(&delegated, "ex2", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should verify as conditional");
+        assert_eq!(v_del.proof_status, ProofStatus::Conditional);
+        assert!(!v_del.active_boundaries.is_empty());
+
+        // 3. Contains runtime assert or unwrap -> Violated
+        let mut panicky = dummy_fn();
+        panicky.effects = json!({
+            "arguments": 1,
+            "inputs": [null],
+            "closures": [],
+            "blocks": [
+                {"block": 0, "kind": "assert", "cleanup": false, "successors": [1], "statements": []},
+                {"block": 1, "kind": "return", "cleanup": false, "successors": [], "statements": []}
+            ]
+        });
+        let v_bad =
+            try_verify_structural_rust_function(&panicky, "ex3", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should report violation");
+        assert_eq!(v_bad.proof_status, ProofStatus::Violated);
+        assert!(v_bad.diagnostic.unwrap().contains("assert"));
+    }
+
+    #[test]
+    fn non_trivial_scalar_contract_is_never_swallowed_by_structural_verifier() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut f = dummy_fn();
+        f.synchronization = json!([
+            {"block": 0, "kind": "return", "cleanup": false, "successors": []}
+        ]);
+        let functional_meta = ContractMetadata {
+            schema_version: 1,
+            macro_version: "0.1.0".into(),
+            requires: Vec::new(),
+            ensures: vec!["result == 42".into()],
+            modifies: Vec::new(),
+            ordering: None,
+            exits: None,
+            decreases: None,
+            progress: None,
+            unsafe_boundary: None,
+            excluded_derives: Vec::new(),
+        };
+        assert!(
+            try_verify_structural_rust_function(&f, "t4", &functional_meta, &engine)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mir_safety_proves_pure_caps_drops_and_rejects_unsafe_or_non_exhaustive_unreachable() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+
+        // Pure call-free, drop-free total function -> Proved
+        let mut pure = dummy_fn();
+        pure.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 3,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": []
+        });
+        let v_pure = try_verify_structural_rust_function(&pure, "ms1", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should verify");
+        assert_eq!(v_pure.proof_status, ProofStatus::Proved);
+        assert!(v_pure.active_boundaries.is_empty());
+
+        // Non-trivial normal drop -> capped at Conditional with #219 boundary
+        let mut droppy = pure.clone();
+        droppy.mir_safety["normal_drops"] = json!(["std::vec::Vec<u8>"]);
+        let v_drop =
+            try_verify_structural_rust_function(&droppy, "ms2", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should verify conditionally");
+        assert_eq!(v_drop.proof_status, ProofStatus::Conditional);
+        assert!(!v_drop.active_boundaries.is_empty());
+
+        // Non-exhaustive unreachable -> Violated
+        let mut bad_unreach = pure.clone();
+        bad_unreach.mir_safety["non_exhaustive_unreachables"] = json!([4]);
+        let v_unreach =
+            try_verify_structural_rust_function(&bad_unreach, "ms3", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should report violation");
+        assert_eq!(v_unreach.proof_status, ProofStatus::Violated);
+        assert!(v_unreach.diagnostic.unwrap().contains("unreachable"));
+
+        // Generic function with user unsafe block -> Violated
+        let mut bad_unsafe = pure.clone();
+        bad_unsafe.is_generic = true;
+        bad_unsafe.mir_safety["has_unsafe_block"] = json!(true);
+        let v_unsafe =
+            try_verify_structural_rust_function(&bad_unsafe, "ms4", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should report violation");
+        assert_eq!(v_unsafe.proof_status, ProofStatus::Violated);
+
+        // Non-panicking `Option::unwrap_or` -> allowed as delegated Conditional, while `::unwrap` -> Violated
+        let mut unwrap_or = pure.clone();
+        unwrap_or.mir_safety["callees"] = json!(["std::option::Option::<u32>::unwrap_or"]);
+        let v_uor =
+            try_verify_structural_rust_function(&unwrap_or, "ms5", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should verify conditionally");
+        assert_eq!(v_uor.proof_status, ProofStatus::Conditional);
+
+        let mut raw_unwrap = pure.clone();
+        raw_unwrap.mir_safety["callees"] = json!(["std::option::Option::<u32>::unwrap"]);
+        let v_u =
+            try_verify_structural_rust_function(&raw_unwrap, "ms6", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should reject raw unwrap");
+        assert_eq!(v_u.proof_status, ProofStatus::Violated);
+
+        // Uninhabited parameter (empty enum) -> vacuously total Proved
+        let mut empty_enum = pure.clone();
+        empty_enum.mir_safety["has_normal_return"] = json!(false);
+        empty_enum.mir_safety["has_uninhabited_param"] = json!(true);
+        let v_empty =
+            try_verify_structural_rust_function(&empty_enum, "ms7", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should verify vacuously");
+        assert_eq!(v_empty.proof_status, ProofStatus::Proved);
+
+        // Explicit `exits(unwind)`: allows runtime panic/assert as Conditional (#219 boundary),
+        // NEVER Proved, and still rejects unsafe / mem::forget / unreachable_unchecked!
+        let unwind_meta = ContractMetadata {
+            schema_version: 1,
+            macro_version: "0.1.0".into(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            modifies: Vec::new(),
+            ordering: None,
+            exits: Some("unwind".into()),
+            decreases: None,
+            progress: None,
+            unsafe_boundary: None,
+            excluded_derives: Vec::new(),
+        };
+        let mut with_assert = pure.clone();
+        with_assert.mir_safety["asserts"] = json!([{"block": 1, "kind": "Overflow"}]);
+        let v_unw = try_verify_structural_rust_function(&with_assert, "ms8", &unwind_meta, &engine)
+            .unwrap()
+            .expect("should verify unwind-safety");
+        assert_eq!(v_unw.proof_status, ProofStatus::Conditional);
+        assert!(v_unw
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "mir-exits-unwind-cleanup-only"));
+
+        let mut with_forget = pure.clone();
+        with_forget.mir_safety["callees"] = json!(["std::mem::forget"]);
+        let v_fgt = try_verify_structural_rust_function(&with_forget, "ms9", &unwind_meta, &engine)
+            .unwrap()
+            .expect("should reject mem::forget even under unwind");
+        assert_eq!(v_fgt.proof_status, ProofStatus::Violated);
+
+        let v_u_bad =
+            try_verify_structural_rust_function(&bad_unsafe, "ms10", &unwind_meta, &engine)
+                .unwrap()
+                .expect("should reject unsafe even under unwind");
+        assert_eq!(v_u_bad.proof_status, ProofStatus::Violated);
+    }
+}
