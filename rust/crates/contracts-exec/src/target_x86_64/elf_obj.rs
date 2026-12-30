@@ -285,10 +285,6 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
         let descsz = read_u32(data, pos + 4)? as usize;
         let ntype = read_u32(data, pos + 8)?;
         pos += 12;
-        let name_aligned = namesz
-            .checked_add(7)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property namesz overflow".to_string()))?
-            & !7;
         let desc_aligned = descsz
             .checked_add(7)
             .ok_or_else(|| ExecError::Elf(".note.gnu.property descsz overflow".to_string()))?
@@ -302,9 +298,11 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
             ));
         }
         let name = &data[pos..name_end];
-        pos = pos
-            .checked_add(name_aligned)
-            .ok_or_else(|| ExecError::Elf(".note.gnu.property name_aligned overflow".to_string()))?;
+        // ELF64 aligns the descriptor offset, including the 12-byte header.
+        pos = name_end
+            .checked_add(7)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property name alignment overflow".to_string()))?
+            & !7;
         let desc_end = pos
             .checked_add(descsz)
             .ok_or_else(|| ExecError::Elf(".note.gnu.property desc offset overflow".to_string()))?;
@@ -973,6 +971,27 @@ pub fn inspect_elf64_executable_bytes(
 pub fn inspect_elf64_executable(path: &Path) -> Result<ElfExecutableInspection, ExecError> {
     let bytes = read_regular_bytes(path)?;
     inspect_elf64_executable_bytes(&bytes, &path.display().to_string())
+}
+
+#[test]
+fn gnu_property_descriptor_alignment_includes_note_header() {
+    // The four-byte GNU name follows the twelve-byte note header.
+    let note = [
+        4,
+        16,
+        NT_GNU_PROPERTY_TYPE_0,
+        u32::from_le_bytes(*b"GNU\0"),
+        GNU_PROPERTY_X86_FEATURE_1_AND,
+        4,
+        GNU_PROPERTY_X86_FEATURE_1_IBT,
+        0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect::<Vec<_>>();
+    let (features, _) = parse_gnu_property_note(&note).unwrap();
+    assert_eq!(features, ["ibt"]);
+    assert!(parse_gnu_property_note(&note[..note.len() - 1]).is_err());
 }
 
 #[cfg(test)]
