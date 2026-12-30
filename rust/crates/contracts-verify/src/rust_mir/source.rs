@@ -143,7 +143,8 @@ fn verify_one_with_cache<E: AnTTExecutor>(
             return Ok(verdict);
         }
         let key = store.compute_key(def, report)?;
-        if let Some(cached) = store.lookup(&key)? {
+        if let Some(mut cached) = store.lookup(&key)? {
+            cached.target_id = def.id.clone();
             store.record_hit();
             return Ok(cached);
         }

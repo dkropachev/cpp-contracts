@@ -19,7 +19,7 @@
 //! lookup/verification.
 
 use contracts_antt::embedded_manifest_sha256;
-use contracts_frontend_rust::{RustDefinition, RustExtractionReport};
+use contracts_frontend_rust::{RustDefinition, RustExtractionReport, Translation};
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string,
     reject_symlink_ancestors, ProofStatus,
@@ -107,10 +107,10 @@ struct RustMirCacheKeyPayload<'a> {
     overflow_checks: bool,
     panic: &'a str,
     pointer_width: u16,
+    qualified_name: &'a str,
     raw_function_sha256: &'a str,
     schema_version: u32,
     source_sha256: Option<&'a str>,
-    target_id: &'a str,
     target_triple: &'a str,
     toolchain_digest: &'a str,
     translation_sha256: &'a str,
@@ -180,8 +180,51 @@ impl RustMirProofCache {
                 def.id, def.function_index
             ))
         })?;
-        let raw_function_sha256 = canonical_json_sha256(raw)?;
-        let translation_sha256 = canonical_json_sha256(&def.translation)?;
+        // Normalize out crate-level rustc SVH (`StableCrateId`) hashes carried in
+        // `def_hash` / `coroutine` / `unit.id` so toggling an unrelated Cargo feature
+        // in another module does not invalidate cached proofs for functions with identical MIR.
+        fn strip_svh_hashes(val: &mut serde_json::Value) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map.iter_mut() {
+                        if (k == "def_hash" || k == "coroutine") && v.is_string() {
+                            *v = serde_json::Value::String(String::new());
+                        } else {
+                            strip_svh_hashes(v);
+                        }
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr.iter_mut() {
+                        strip_svh_hashes(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut norm_raw = raw.clone();
+        norm_raw.def_hash.clear();
+        for dep in &mut norm_raw.dependencies {
+            dep.def_hash.clear();
+        }
+        for coro in &mut norm_raw.coroutines {
+            strip_svh_hashes(coro);
+        }
+        strip_svh_hashes(&mut norm_raw.effects);
+        strip_svh_hashes(&mut norm_raw.mir_safety);
+        if let Some(sub_id) = norm_raw
+            .mir_safety
+            .pointer_mut("/functional_facts/generic_specialization/substitution_id")
+        {
+            *sub_id = serde_json::Value::from(0u64);
+        }
+        let mut norm_translation = def.translation.clone();
+        if let Translation::Shared { ref mut unit } = norm_translation {
+            unit.id = raw.qualified_name.clone();
+            unit.fingerprint.clear();
+        }
+        let raw_function_sha256 = canonical_json_sha256(&norm_raw)?;
+        let translation_sha256 = canonical_json_sha256(&norm_translation)?;
         let annotation_sha256 = canonical_json_sha256(&def.annotation)?;
         let extra_cfgs: Vec<(&str, Option<&str>)> = report
             .extraction
@@ -201,10 +244,10 @@ impl RustMirProofCache {
             overflow_checks: report.extraction.overflow_checks,
             panic: &report.extraction.panic,
             pointer_width: report.extraction.pointer_width,
+            qualified_name: &raw.qualified_name,
             raw_function_sha256: &raw_function_sha256,
             schema_version: RUST_MIR_CACHE_SCHEMA_VERSION,
             source_sha256: def.source_sha256.as_deref(),
-            target_id: &def.id,
             target_triple: &report.extraction.target_triple,
             toolchain_digest: &self.toolchain_digest,
             translation_sha256: &translation_sha256,
