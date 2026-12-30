@@ -179,6 +179,23 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.rust_coverage_path = args.rust_coverage.clone();
     req.validate_boundary_paths = !args.no_path_check;
 
+    // Load optional `[[verified_dependencies]]` from `contracts/cpp-project.toml` fail-closed.
+    if root.join(contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH).exists() {
+        match contracts_cpp::CppProjectConfig::load(&root) {
+            Ok(proj) => {
+                req.verified_dependencies = proj.verified_dependencies;
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts gate: failed to load {}: {e}",
+                    contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
+
     let mut budget_thresholds = BudgetThresholds::default();
     if let Some(ref c) = cfg {
         req.require_seastar_registry = c.project.name == "seastar";

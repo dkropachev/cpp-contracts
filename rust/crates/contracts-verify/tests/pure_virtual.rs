@@ -139,6 +139,8 @@ fn alias_requires_live_canonical_type_identity_and_matching_dependencies() {
         rel_path: None,
         cleaned_args: vec![],
         is_header_probe: false,
+        is_c_source: false,
+        source_std: None,
         exclusion_reason: None,
         context_id: "test".into(),
     };
@@ -270,6 +272,8 @@ fn canonical_member_lookup_respects_owner_scope_under_system_includes() {
             system.path().display().to_string(),
         ],
         is_header_probe: false,
+        is_c_source: false,
+        source_std: None,
         exclusion_reason: None,
         context_id: "test".into(),
     };

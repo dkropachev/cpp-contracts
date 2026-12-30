@@ -151,7 +151,7 @@ pub enum Commands {
     /// Run adversarial contract mutation checks (Wave 4, #295)
     Mutate(MutateArgs),
 
-    /// Export or inspect self-contained two-phase replay verification bundles
+    /// Export, import, or inspect self-contained replay & compositional FFI proof bundles
     Bundle(BundleArgs),
 
     /// Replay a sealed verification bundle fail-closed (Phase 1 integrity check)
@@ -778,7 +778,7 @@ pub struct BundleArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BundleCommand {
-    /// Export a sealed two-phase replay bundle from a sealed run directory
+    /// Export a sealed two-phase replay or compositional ABI proof bundle from a sealed run directory
     Export {
         /// Path to a sealed contract run directory containing run.json
         #[arg(long)]
@@ -787,6 +787,45 @@ pub enum BundleCommand {
         /// Output directory for the exported replay bundle
         #[arg(long)]
         out: PathBuf,
+
+        /// Emit compositional ABI symbol exports for verified targets in the bundle
+        #[arg(long)]
+        abi_exports: bool,
+
+        /// Pin compiled static/shared/object library ELF SHA-256 artifact(s) (repeatable)
+        #[arg(long = "library", value_name = "PATH")]
+        libraries: Vec<PathBuf>,
+
+        /// Optional JSON file providing explicit ExportedAbiSymbol records
+        #[arg(long = "abi-spec", value_name = "PATH")]
+        abi_spec: Option<PathBuf>,
+
+        /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Import and validate a compositional FFI proof bundle fail-closed, emitting a sealed DependencyImportReceipt
+    Import {
+        /// Path to exported compositional proof bundle directory or bundle.json
+        #[arg(long)]
+        bundle: PathBuf,
+
+        /// Verify live static/shared/object library ELF SHA-256 against pinned bundle artifact (repeatable)
+        #[arg(long = "verify-library", value_name = "PATH")]
+        verify_libraries: Vec<PathBuf>,
+
+        /// Require exported symbol with exact ABI signature (`<SYM>:<SIG>`, repeatable)
+        #[arg(long = "expected-symbol", value_name = "SYM:SIG")]
+        expected_symbols: Vec<String>,
+
+        /// Optional expected bundle SHA-256 hex digest to pin
+        #[arg(long)]
+        expected_bundle_sha256: Option<String>,
+
+        /// Optional output path to write the sealed DependencyImportReceipt JSON
+        #[arg(long)]
+        out: Option<PathBuf>,
 
         /// Output format override (human, json)
         #[arg(long, value_enum)]

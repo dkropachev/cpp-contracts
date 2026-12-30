@@ -444,6 +444,8 @@ fn pointer_and_reference_reads_require_a_matching_canonical_result_and_primary()
         rel_path: None,
         cleaned_args: vec![],
         is_header_probe: false,
+        is_c_source: false,
+        source_std: None,
         exclusion_reason: None,
         context_id: "test".into(),
     };

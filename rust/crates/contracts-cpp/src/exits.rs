@@ -2506,6 +2506,14 @@ pub(crate) fn verify(
         "The Clang AST confirms this target is a bodyless, deleted, or pure-virtual declaration in this profile."
             .to_string(),
     ]);
+    let composed_deps = if project.verified_dependencies.is_empty() {
+        None
+    } else {
+        Some(crate::dependencies::ComposedDependencySet::load(
+            root,
+            &project.verified_dependencies,
+        )?)
+    };
     let whole_library_scan = compiled_tu_count >= 50 && header_probe_inputs.is_some();
     for item in decl_items {
         if existing_idx.contains_key(&item.target.bind.id) {
@@ -2529,6 +2537,81 @@ pub(crate) fn verify(
         };
         if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
             return Err(fail("source or sidecar changed during declaration verification"));
+        }
+        if item.summary.is_extern_decl {
+            if let Some(ref deps) = composed_deps {
+                let sym_name = item
+                    .target
+                    .qualified_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&item.target.qualified_name);
+                let linkage = if item.target.qualified_name.contains("::") {
+                    "C++"
+                } else {
+                    "C"
+                };
+                if let Some(composed) = deps.resolve_extern_symbol(
+                    sym_name,
+                    linkage,
+                    &item.target.bind.canonical_signature,
+                )? {
+                    let residual_premises: BTreeSet<String> = composed
+                        .residual_boundary_ids
+                        .iter()
+                        .map(|bid| format!("dependency-residual-boundary:{bid}"))
+                        .collect();
+                    let composed_claims = BTreeSet::from([
+                        format!("compositional-dependency:{}", composed.dependency_name),
+                        format!("bundle-sha256:{}", composed.bundle_sha256),
+                        format!("abi-symbol:{}", composed.symbol.symbol_name),
+                        format!("abi-signature:{}", composed.symbol.canonical_signature),
+                    ]);
+                    existing_idx.insert(item.target.bind.id.clone(), entries.len());
+                    entries.push(Evidence {
+                        profile_id: profile.to_owned(),
+                        target_id: item.target.bind.id.clone(),
+                        qualified_name: item.target.qualified_name.clone(),
+                        source_file: item.sidecar.source_relpath.clone(),
+                        source_sha256: item.source_sha256,
+                        sidecar_sha256: item.sidecar.sha256.clone(),
+                        block_sha256: item.target.block_sha256.clone(),
+                        facts: BTreeMap::from([(
+                            Kind::SourceContract,
+                            Fact {
+                                receipt_sha256: composed.symbol.antt_receipt_sha256.clone(),
+                                claims: composed_claims.clone(),
+                                premises: residual_premises.clone(),
+                            },
+                        )]),
+                    });
+                    m2_witnesses.push((
+                        M2PreservationWitness {
+                            profile_id: profile.to_owned(),
+                            target_id: item.target.bind.id.clone(),
+                            ast_body_sha256: item.summary.ast_body_sha256.clone(),
+                            block_sha256: item.target.block_sha256.clone(),
+                            llvm_ir_sha256: composed.bundle_sha256.clone(),
+                            object_sha256: composed.symbol.source_sha256.clone(),
+                            symbol_binding_kind: None,
+                            elf_symbol_name: None,
+                            elf_symbol_sha256: None,
+                            antt_lib_sha256: composed.bundle_sha256.clone(),
+                            antt_receipt_sha256: composed.symbol.antt_receipt_sha256.clone(),
+                            theorem_name: format!(
+                                "compositional_ffi_{}",
+                                composed.symbol.symbol_name
+                            ),
+                        },
+                        Fact {
+                            receipt_sha256: composed.symbol.antt_receipt_sha256.clone(),
+                            claims: composed_claims,
+                            premises: residual_premises,
+                        },
+                    ));
+                    continue;
+                }
+            }
         }
         let (decl_kind_claim, decl_kind_tag) = if item.summary.is_deleted
             || item.summary.kind == "CXXDeductionGuideDecl"

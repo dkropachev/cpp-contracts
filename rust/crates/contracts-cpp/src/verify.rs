@@ -687,6 +687,7 @@ pub fn run_cpp_full_verification(
     gate_req.clean_reference_bundle = Some(clean_bundle_dir.clone());
     gate_req.incremental_bundle = Some(incremental_bundle_dir.clone());
     gate_req.warm_replay = true;
+    gate_req.verified_dependencies = project.verified_dependencies.clone();
     if let Some(ref b) = cfg.budgets {
         gate_req.budget_thresholds = Some(BudgetThresholds::from_config(b)?);
     }

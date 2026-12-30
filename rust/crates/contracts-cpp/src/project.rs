@@ -8,10 +8,11 @@
 
 use contracts_schema::{
     read_regular_to_string, reject_symlink_ancestors, strict_contained_path, ContractsConfig,
+    VerifiedDependencySpec,
 };
 use contracts_sidecar::subsystem_for_relpath;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::error::CppError;
@@ -96,6 +97,8 @@ pub struct CppProjectConfig {
     pub matrix: MatrixConfig,
     #[serde(default)]
     pub reviewed_checks: ReviewedChecksConfig,
+    #[serde(default)]
+    pub verified_dependencies: Vec<VerifiedDependencySpec>,
 }
 
 impl Default for CppProjectConfig {
@@ -113,6 +116,7 @@ impl Default for CppProjectConfig {
             pilots: Vec::new(),
             matrix: MatrixConfig::default(),
             reviewed_checks: ReviewedChecksConfig::default(),
+            verified_dependencies: Vec::new(),
         }
     }
 }
@@ -558,6 +562,16 @@ impl CppProjectConfig {
                 "unsupported cpp-project.toml schema_version={} (expected {CPP_PROJECT_SCHEMA_VERSION})",
                 parsed.schema_version
             )));
+        }
+        let mut seen_deps = BTreeSet::new();
+        for dep in &parsed.verified_dependencies {
+            dep.validate()?;
+            if !seen_deps.insert(dep.name.as_str()) {
+                return Err(CppError::Project(format!(
+                    "duplicate [[verified_dependencies]] entry `{}` in {}",
+                    dep.name, CPP_PROJECT_MANIFEST_RELPATH
+                )));
+            }
         }
         Ok(parsed)
     }

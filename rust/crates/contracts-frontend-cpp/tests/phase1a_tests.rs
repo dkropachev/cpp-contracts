@@ -1366,6 +1366,8 @@ fn libclang_type_constraint_tracks_the_concept_and_bound_arguments() {
         rel_path: Some("check.cc".into()),
         cleaned_args: vec![],
         is_header_probe: false,
+        is_c_source: false,
+        source_std: None,
         exclusion_reason: None,
         context_id: "test".into(),
     };

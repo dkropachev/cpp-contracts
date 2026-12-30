@@ -88,6 +88,17 @@ pub fn render_gate_table(report: &CoverageGateReport) -> String {
             report.boundary_audit.violation_count
         )
     );
+    if !report.imported_dependencies.is_empty() || !report.residual_dependency_boundaries.is_empty() {
+        let _ = writeln!(
+            out,
+            "| Verified Dependencies      | {:<52} |",
+            format!(
+                "{} imported ({} residual boundary IDs)",
+                report.imported_dependencies.len(),
+                report.residual_dependency_boundaries.len()
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "+----------------------------+------------------------------------------------------+"
@@ -290,6 +301,8 @@ pub fn render_gate_sarif(report: &CoverageGateReport) -> Result<String, GateErro
                 "conditional_tcb_targets": report.conditional_tcb_targets,
                 "unverified_tcb_boundaries": report.boundary_audit.unverified_tcb_boundaries,
                 "specification_premises": report.boundary_audit.specification_premises,
+                "imported_dependencies": report.imported_dependencies.len(),
+                "residual_dependency_boundaries": report.residual_dependency_boundaries,
                 "progress_discharged_by_safety": report.progress.discharged_by_safety,
                 "report_sha256": report.report_sha256,
             },

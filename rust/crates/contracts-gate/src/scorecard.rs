@@ -89,6 +89,10 @@ pub struct TrustMetrics {
     pub unverified_tcb_boundaries: usize,
     pub specification_premises: usize,
     pub boundary_violation_count: usize,
+    #[serde(default)]
+    pub imported_verified_dependencies: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_dependency_boundaries: Vec<String>,
     pub proved_pure_targets: usize,
     pub conditional_tcb_targets: usize,
     pub unconditional_proved: bool,
@@ -492,6 +496,25 @@ pub fn build_scorecard_from_reports(
     let specification_premises = explicit_spec_premises
         .unwrap_or_else(|| boundary_entry_count.saturating_sub(unverified_tcb_boundaries));
     let boundary_violation_count = usize_at(gate, &["boundary_audit", "violation_count"]).unwrap_or(0);
+    let imported_verified_dependencies = gate
+        .get("imported_dependencies")
+        .or_else(|| verify.get("imported_dependencies"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut residual_dependency_boundaries: Vec<String> = gate
+        .get("residual_dependency_boundaries")
+        .or_else(|| verify.get("residual_dependency_boundaries"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    residual_dependency_boundaries.sort();
+    residual_dependency_boundaries.dedup();
 
     // Reject forged per-target `proved` verdict carrying assumptions or matched boundaries.
     if let Some(arr) = verify.get("targets").and_then(Value::as_array) {
@@ -605,12 +628,13 @@ pub fn build_scorecard_from_reports(
         });
     if unconditional_proved
         && (unverified_tcb_boundaries > 0
+            || !residual_dependency_boundaries.is_empty()
             || has_assumed_boundary
             || conditional_tcb_targets > 0
             || has_external_assumptions)
     {
         return Err(GateError::Integrity(
-            "scorecard rejected: unconditional_proved == true under active unverified-tcb boundaries, conditional targets, external assumptions, or assumed-boundary targets".into(),
+            "scorecard rejected: unconditional_proved == true under active unverified-tcb boundaries, residual dependency boundaries, conditional targets, external assumptions, or assumed-boundary targets".into(),
         ));
     }
     let overall_verdict = verify
@@ -776,6 +800,8 @@ pub fn build_scorecard_from_reports(
             unverified_tcb_boundaries,
             specification_premises,
             boundary_violation_count,
+            imported_verified_dependencies,
+            residual_dependency_boundaries,
             proved_pure_targets,
             conditional_tcb_targets,
             unconditional_proved,
