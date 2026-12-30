@@ -1463,6 +1463,9 @@ fn inspect_rust_archive(path: &Path) -> RustArchiveInspection {
             continue;
         };
         result.elf_sections_inspected += obj.sections.len();
+        if obj.functions.is_empty() {
+            continue;
+        }
         let tables = EventTableIndex::new(&obj, obj_bytes);
         for sym in obj.functions.values() {
             if decode_x86_64_function(&sym.raw_bytes, &sym.relocations, &[], true).is_ok() {

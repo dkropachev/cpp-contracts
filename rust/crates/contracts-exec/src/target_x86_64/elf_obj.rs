@@ -653,6 +653,7 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
     struct SectionRelocations {
         entries: Vec<RawRelaEntry>,
         max_width: usize,
+        sorted: bool,
     }
     let mut relas_by_target: BTreeMap<usize, SectionRelocations> = BTreeMap::new();
     for sec in &sections {
@@ -724,14 +725,6 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
         }
     }
 
-    // Combine all RELA sections for a target before sorting. Preserve input order
-    // for equal offsets, including records from different RELA sections.
-    for (&target, group) in &mut relas_by_target {
-        if sections[target].is_executable() && sections[target].sh_type == SHT_PROGBITS {
-            group.entries.sort_by_key(|entry| entry.0);
-        }
-    }
-
     let mut functions = BTreeMap::new();
     for sym in &raw_symbols {
         if sym.type_id != STT_FUNC || sym.shndx == SHN_UNDEF || sym.name.is_empty() {
@@ -766,7 +759,13 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
         let fn_bytes = data[file_offset..file_offset + size].to_vec();
 
         let mut fn_relocs = Vec::new();
-        if let Some(group) = relas_by_target.get(&sec.index) {
+        if let Some(group) = relas_by_target.get_mut(&sec.index) {
+            // Sort only on the first validated function. Keep equal offsets in
+            // input order, including records from different RELA sections.
+            if !group.sorted {
+                group.entries.sort_by_key(|entry| entry.0);
+                group.sorted = true;
+            }
             // Include patches starting before the function that can straddle its
             // start. Search independently for aliases and overlapping functions.
             let earliest = start.saturating_sub(group.max_width.saturating_sub(1));
