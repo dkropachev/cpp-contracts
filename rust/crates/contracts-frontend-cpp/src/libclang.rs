@@ -1680,6 +1680,7 @@ impl LibClang {
     }
 
     fn is_system_std_decl(&self, mut decl: CXCursor, expected_name: &str) -> bool {
+        const CX_CURSOR_UNEXPOSED_DECL: c_uint = 1;
         const CX_CURSOR_FUNCTION_DECL: c_uint = 8;
         const CX_CURSOR_NAMESPACE: c_uint = 22;
         const CX_CURSOR_LINKAGE_SPEC: c_uint = 23;
@@ -1690,7 +1691,10 @@ impl LibClang {
         if tpl.kind != 0 && tpl.kind < 70 {
             decl = tpl;
         }
-        if decl.kind != CX_CURSOR_FUNCTION_TEMPLATE && decl.kind != CX_CURSOR_FUNCTION_DECL {
+        if decl.kind != CX_CURSOR_FUNCTION_TEMPLATE
+            && decl.kind != CX_CURSOR_FUNCTION_DECL
+            && decl.kind != CX_CURSOR_UNEXPOSED_DECL
+        {
             return false;
         }
         if self.cursor_spelling(decl) != expected_name {

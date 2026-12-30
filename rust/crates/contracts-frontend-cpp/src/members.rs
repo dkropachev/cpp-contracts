@@ -1015,7 +1015,12 @@ fn parse_initial_with_enums(
     } else {
         value
     };
-    let value = if value["kind"] == "InitListExpr" && ty(value) == Some(expected_ty) {
+    let value = if value["kind"] == "InitListExpr"
+        && (ty(value) == Some(expected_ty)
+            || (expected_ty.ends_with(" *")
+                && value_type(expected_ty)
+                && one(value).is_some_and(is_nullptr_literal)))
+    {
         one(value)?
     } else {
         value
@@ -4323,8 +4328,8 @@ fn lower_with_assignments(
                 .map(|(r, _)| r)
                 .unwrap_or("");
             let templated = !block.bind.template_context.is_empty();
-            if node["explicitlyDefaulted"] == "default" {
-                return (executable.is_empty() && !record_defaults.is_empty()).then(|| {
+            if node["explicitlyDefaulted"] == "default" && executable.is_empty() {
+                return (!record_defaults.is_empty()).then(|| {
                     direct(Member::Constructor {
                         parameters: Vec::new(),
                         fields: record_defaults.clone(),
@@ -10100,7 +10105,9 @@ void n9();
             // and defaulted empty destructors.
             let src14 = inc_dir.join("pr488_e2e.hh");
             let code14 = "\
+#include <memory>
 #include <utility>
+#include <vector>
 namespace pr488 {
 struct helper {
     int h = 0;
@@ -10187,9 +10194,10 @@ struct fmap {
     fmap() noexcept = default;
     fmap(const fmap&) = default;
 };
+inline fmap make_fmap() noexcept { return fmap(); }
 template <typename T>
 struct wptr {
-    T* _ptr = nullptr;
+    T* _ptr{nullptr};
     wptr() noexcept {}
 };
 template <typename F>

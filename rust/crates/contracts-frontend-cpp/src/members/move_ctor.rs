@@ -357,10 +357,25 @@ pub(super) fn extract_exchange_field(
 
 fn is_this_ne_addr_of_param(cond: &Value, param_id: &str, record: &str, templated: bool) -> bool {
     let cond = strip_noop(cond);
-    if cond["kind"] != "BinaryOperator" || cond["opcode"] != "!=" {
-        return false;
-    }
-    let [a, b] = children(cond) else {
+    let (a, b) = if cond["kind"] == "BinaryOperator" && cond["opcode"] == "!=" {
+        let [a, b] = children(cond) else {
+            return false;
+        };
+        (a, b)
+    } else if cond["kind"] == "CXXOperatorCallExpr" {
+        // Inside class templates when `operator!=` templates are visible in scope,
+        // Clang represents `this != &param` as a dependent `CXXOperatorCallExpr`.
+        // Since both operands are built-in pointers (`CXXThisExpr` and built-in
+        // `UnaryOperator("&")`), C++ always resolves this to built-in pointer `!=`.
+        let [callee, a, b] = children(cond) else {
+            return false;
+        };
+        let callee_inner = strip_noop(callee);
+        if callee_inner["kind"] != "UnresolvedLookupExpr" || callee_inner["name"] != "operator!=" {
+            return false;
+        }
+        (a, b)
+    } else {
         return false;
     };
     let is_this = |n: &Value| {
