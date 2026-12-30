@@ -1095,6 +1095,20 @@ mod tests {
         }
         assert!(select("absent.hh").unwrap().is_empty());
 
+        // A diamond with duplicate back-edges tests the shared leaf and root only once.
+        fs::write(root.join("a.hh"), "#include \"b.hh\"\n#include \"d.hh\"\n").unwrap();
+        fs::write(root.join("d.hh"), "#include \"c.hh\"\n").unwrap();
+        fs::write(root.join("c.hh"), "#include \"a.hh\"\n#include \"a.hh\"\n").unwrap();
+        let mut tested = BTreeSet::new();
+        let found = any_transitive_include_matches(root, "a.hh", &[], |path| {
+            assert!(tested.insert(path.to_owned()));
+            false
+        })
+        .unwrap();
+        assert!(!found);
+        assert_eq!(tested.len(), 4);
+        assert!(tested.contains("a.hh"));
+
         // The b.hh match must not mask a traversal error in another file.
         fs::write(root.join("c.hh"), "#include \"../outside.hh\"\n").unwrap();
         let error = trace_transitive_includes(root, "a.hh", &[]).unwrap_err();

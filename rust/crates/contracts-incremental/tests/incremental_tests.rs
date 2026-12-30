@@ -263,7 +263,7 @@ fn demo_toolchain() -> ToolchainIdentity {
 
 fn full_scope_passing_checker(
     closure: &contracts_incremental::TargetDependencyClosure,
-    key_inputs: &CacheKeyInputs,
+    key_inputs: &contracts_incremental::PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
     let mut out = default_source_contract_check(closure, key_inputs)?;
     let verdict_sha = sha256_bytes(format!("verdict:{}", closure.target_id).as_bytes());

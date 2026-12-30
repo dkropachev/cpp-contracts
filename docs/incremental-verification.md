@@ -78,7 +78,8 @@ Cargo `target/`, C++ `build/`, and run output directories):
 Call `CacheKeyInputs::prepare()` once per target and profile. Pass the resulting
 `PreparedCacheKey` to `CacheStore::lookup`, `CacheEntry::build` and
 `CacheStore::store`. The pair owns the original inputs and their canonical
-key. Checkers borrow the original inputs. Each lookup and write independently
+key. Checkers borrow the prepared pair and can access the original inputs through
+`inputs()`. Each lookup and write independently
 checks the record digest, fields and receipts against that pair.
 
 Within a profile, all active targets in one source share the two header lists

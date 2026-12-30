@@ -55,13 +55,20 @@ pub struct TargetCheckOutput {
     pub generated_inputs: BTreeMap<String, Value>,
 }
 
-// Return the bundle key now, keeping the independent prepared key for the
-// cache write after freshness checks. Non-storable results need no copy.
+struct PendingStore {
+    prepared: PreparedCacheKey,
+    entry: CacheEntry,
+    row: usize,
+}
+
+// For deferred writes the bundle gets the prepared key after publication.
+// This keeps just the two independent copies needed for store validation.
 fn stage_cache_entry(
     prepared: PreparedCacheKey,
     out: &TargetCheckOutput,
     progress: &ProgressRecord,
-    pending: &mut Vec<(PreparedCacheKey, CacheEntry)>,
+    pending: &mut Vec<PendingStore>,
+    row: usize,
 ) -> Result<String, IncrementalError> {
     let storable = match prepared.inputs().proof_scope {
         ProofScope::Full | ProofScope::SourceProofs => {
@@ -81,9 +88,37 @@ fn stage_cache_entry(
         out.obligations.clone(),
         out.generated_inputs.clone(),
     )?;
-    let key = prepared.key().to_owned();
-    pending.push((prepared, entry));
-    Ok(key)
+    pending.push(PendingStore {
+        prepared,
+        entry,
+        row,
+    });
+    Ok(String::new())
+}
+
+// Call after freshness checks and before sorting the rows.
+fn publish_cache_entries(
+    store: &CacheStore,
+    pending: Vec<PendingStore>,
+    targets: &mut [BundledTargetVerdict],
+) -> Result<u64, IncrementalError> {
+    let count = pending.len() as u64;
+    for PendingStore {
+        prepared,
+        entry,
+        row,
+    } in pending
+    {
+        let target = &mut targets[row];
+        if target.profile_id != entry.profile_id || target.target_id != entry.target_id {
+            return Err(IncrementalError::Integrity(
+                "cache publication target differs from the pending bundle row".to_string(),
+            ));
+        }
+        store.store(&prepared, &entry)?;
+        target.proof_input_key = prepared.into_key();
+    }
+    Ok(count)
 }
 
 /// Configuration for `run_incremental_pass`.
@@ -357,8 +392,9 @@ pub fn target_check_output_from_verdict(
 /// under `ProofScope::SourceContracts`).
 pub fn contracts_verify_source_check(
     closure: &TargetDependencyClosure,
-    key_inputs: &CacheKeyInputs,
+    prepared: &PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
+    let key_inputs = prepared.inputs();
     let target = build_verification_target_from_closure(closure, key_inputs, &[]);
     validate_target_preflight(&target)?;
     let emitted = emit_antt_project(&target)?;
@@ -400,7 +436,7 @@ pub fn contracts_verify_source_check(
 /// (strictly `ProofStatus::Unproved` under `ProofScope::SourceContracts`).
 pub fn default_source_contract_check(
     closure: &TargetDependencyClosure,
-    key_inputs: &CacheKeyInputs,
+    key_inputs: &PreparedCacheKey,
 ) -> Result<TargetCheckOutput, IncrementalError> {
     contracts_verify_source_check(closure, key_inputs)
 }
@@ -421,7 +457,7 @@ pub fn run_incremental_pass<F>(
 where
     F: FnMut(
         &TargetDependencyClosure,
-        &CacheKeyInputs,
+        &PreparedCacheKey,
     ) -> Result<TargetCheckOutput, IncrementalError>,
 {
     let t0 = Instant::now();
@@ -496,7 +532,7 @@ where
 
     let mut cache_hits = 0u64;
     let mut cache_misses = 0u64;
-    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
+    let mut pending_stores = Vec::new();
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
 
@@ -666,7 +702,7 @@ where
 
             // Cache miss -> invoke target checker.
             cache_misses += 1;
-            let mut out = checker(closure, prepared.inputs())?;
+            let mut out = checker(closure, &prepared)?;
             // Enforce #219 boundary non-promotion automatically if checker returned Proved with assumptions/boundaries.
             if out.outcome == ProofStatus::Proved
                 && (!assumptions.is_empty() || !matched_boundaries.is_empty())
@@ -688,8 +724,13 @@ where
                 premises: premises.clone(),
             };
 
-            let proof_input_key =
-                stage_cache_entry(prepared, &out, &progress, &mut pending_stores)?;
+            let proof_input_key = stage_cache_entry(
+                prepared,
+                &out,
+                &progress,
+                &mut pending_stores,
+                bundled_targets.len(),
+            )?;
 
             if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                 profile_checked_count += 1;
@@ -763,11 +804,7 @@ where
 
     drop(fresh_sources);
 
-    let mut stored_entries = 0u64;
-    for (k_in, entry) in pending_stores {
-        store.store(&k_in, &entry)?;
-        stored_entries += 1;
-    }
+    let stored_entries = publish_cache_entries(&store, pending_stores, &mut bundled_targets)?;
 
     // Collect all pinned files (sources, sidecars, ALL transitive headers, boundary registry, optional contracts.toml).
     let mut files = BTreeMap::new();
@@ -1007,7 +1044,10 @@ pub fn run_incremental_pass_parallel<F>(
     checker: F,
 ) -> Result<IncrementalPassResult, IncrementalError>
 where
-    F: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>
+    F: Fn(
+            &TargetDependencyClosure,
+            &PreparedCacheKey,
+        ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
     run_incremental_pass_parallel_with_preflight(cfg, max_workers, || Ok(()), checker)
@@ -1022,7 +1062,10 @@ pub fn run_incremental_pass_parallel_with_preflight<F>(
     checker: F,
 ) -> Result<IncrementalPassResult, IncrementalError>
 where
-    F: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>
+    F: Fn(
+            &TargetDependencyClosure,
+            &PreparedCacheKey,
+        ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
     if max_workers == 0 {
@@ -1113,7 +1156,7 @@ where
     let mut cache_misses = 0u64;
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
-    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
+    let mut pending_stores = Vec::new();
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(max_workers)
@@ -1306,7 +1349,7 @@ where
                 pool.install(|| {
                     miss_items
                         .par_iter()
-                        .map(|item| checker(&item.closure, item.prepared.inputs()))
+                        .map(|item| checker(&item.closure, &item.prepared))
                         .collect()
                 })
             };
@@ -1333,8 +1376,13 @@ where
                 premises: premises.clone(),
             };
 
-            let proof_input_key =
-                stage_cache_entry(item.prepared, &out, &progress, &mut pending_stores)?;
+            let proof_input_key = stage_cache_entry(
+                item.prepared,
+                &out,
+                &progress,
+                &mut pending_stores,
+                bundled_targets.len(),
+            )?;
 
             if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                 *checked_by_profile
@@ -1368,13 +1416,6 @@ where
     }
 
     drop(dep_builder);
-
-    // Deterministically sort output targets by (profile_id, target_id) independent of worker scheduling.
-    bundled_targets.sort_by(|a, b| {
-        a.profile_id
-            .cmp(&b.profile_id)
-            .then_with(|| a.target_id.cmp(&b.target_id))
-    });
 
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
     for pid in &profile_ids {
@@ -1418,11 +1459,12 @@ where
 
     drop(fresh_sources);
 
-    let mut stored_entries = 0u64;
-    for (k_in, entry) in pending_stores {
-        store.store(&k_in, &entry)?;
-        stored_entries += 1;
-    }
+    let stored_entries = publish_cache_entries(&store, pending_stores, &mut bundled_targets)?;
+    bundled_targets.sort_by(|a, b| {
+        a.profile_id
+            .cmp(&b.profile_id)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
 
     // Collect all pinned files.
     let mut files = BTreeMap::new();
@@ -1601,7 +1643,8 @@ where
         ) -> Result<VerificationTarget, IncrementalError>
         + Sync,
 {
-    run_incremental_pass_parallel(cfg, max_workers, |closure, key_inputs| {
+    run_incremental_pass_parallel(cfg, max_workers, |closure, prepared| {
+        let key_inputs = prepared.inputs();
         let target = build_target(closure, key_inputs)?;
         let verdict = engine.verify_target(&target)?;
         target_check_output_from_verdict(closure, key_inputs, &verdict)
@@ -1639,9 +1682,9 @@ pub fn verify_targets_with_contracts_verify<E>(
 where
     E: AnTTExecutor + Sync,
 {
-    run_targets_incremental_parallel(cfg, targets, max_workers, |target, closure, key_inputs| {
+    run_targets_incremental_parallel(cfg, targets, max_workers, |target, closure, prepared| {
         let verdict = engine.verify_target(target)?;
-        target_check_output_from_verdict(closure, key_inputs, &verdict)
+        target_check_output_from_verdict(closure, prepared.inputs(), &verdict)
     })
 }
 
@@ -1657,7 +1700,7 @@ where
     F: Fn(
             &VerificationTarget,
             &TargetDependencyClosure,
-            &CacheKeyInputs,
+            &PreparedCacheKey,
         ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
@@ -1992,12 +2035,12 @@ where
         pool.install(|| {
             miss_items
                 .par_iter()
-                .map(|item| checker(item.target, &item.closure, item.prepared.inputs()))
+                .map(|item| checker(item.target, &item.closure, &item.prepared))
                 .collect()
         })
     };
 
-    let mut pending_stores: Vec<(PreparedCacheKey, CacheEntry)> = Vec::new();
+    let mut pending_stores = Vec::new();
     for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
         let mut out = out_res?;
         if out.outcome == ProofStatus::Proved
@@ -2018,8 +2061,13 @@ where
             discharged_by_safety: false,
             premises: premises.clone(),
         };
-        let proof_input_key =
-            stage_cache_entry(item.prepared, &out, &progress, &mut pending_stores)?;
+        let proof_input_key = stage_cache_entry(
+            item.prepared,
+            &out,
+            &progress,
+            &mut pending_stores,
+            bundled_targets.len(),
+        )?;
         if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
             *checked_by_profile
                 .entry(item.closure.profile_id.clone())
@@ -2049,12 +2097,6 @@ where
         });
     }
 
-    bundled_targets.sort_by(|a, b| {
-        a.profile_id
-            .cmp(&b.profile_id)
-            .then_with(|| a.target_id.cmp(&b.target_id))
-    });
-
     // TOCTOU freshness re-check on all source files before persisting cache entries.
     for (src_rel, expected_sha) in &source_sha_map {
         let full = strict_contained_path(&cfg.repo_root, src_rel)?;
@@ -2078,11 +2120,12 @@ where
         }
     }
 
-    let mut stored_entries = 0u64;
-    for (k_in, entry) in pending_stores {
-        store.store(&k_in, &entry)?;
-        stored_entries += 1;
-    }
+    let stored_entries = publish_cache_entries(&store, pending_stores, &mut bundled_targets)?;
+    bundled_targets.sort_by(|a, b| {
+        a.profile_id
+            .cmp(&b.profile_id)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
 
     let mut bundled_profiles = BTreeMap::new();
     for pid in &profile_ids {
@@ -2207,7 +2250,10 @@ pub fn run_and_verify_incremental_equivalence<F>(
     IncrementalError,
 >
 where
-    F: Fn(&TargetDependencyClosure, &CacheKeyInputs) -> Result<TargetCheckOutput, IncrementalError>
+    F: Fn(
+            &TargetDependencyClosure,
+            &PreparedCacheKey,
+        ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
     let clean_res = run_incremental_pass_parallel(clean_cfg, max_workers, &checker)?;
@@ -2240,7 +2286,8 @@ where
         clean_cfg,
         incremental_bundle_out_dir,
         max_workers,
-        |closure, key_inputs| {
+        |closure, prepared| {
+            let key_inputs = prepared.inputs();
             let target = build_verification_target_from_closure(closure, key_inputs, &[]);
             let verdict = engine.verify_target(&target)?;
             target_check_output_from_verdict(closure, key_inputs, &verdict)

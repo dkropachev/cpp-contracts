@@ -188,7 +188,7 @@ fn make_full_6_profile_reports(rev: &str) -> Vec<ProfileReportInput> {
 
 fn full_passing_checker(
     closure: &contracts_incremental::TargetDependencyClosure,
-    key_inputs: &contracts_incremental::CacheKeyInputs,
+    key_inputs: &contracts_incremental::PreparedCacheKey,
 ) -> Result<TargetCheckOutput, contracts_incremental::IncrementalError> {
     let mut out = default_source_contract_check(closure, key_inputs)?;
     let vsha = sha256_bytes(format!("v:{}", closure.target_id).as_bytes());
@@ -1162,7 +1162,7 @@ note = "Safety never discharges progress"
             };
             let checker = |t: &contracts_incremental::contracts_verify::VerificationTarget,
                            closure: &contracts_incremental::TargetDependencyClosure,
-                           key: &contracts_incremental::CacheKeyInputs| {
+                           key: &contracts_incremental::PreparedCacheKey| {
                 let mut generated_inputs = BTreeMap::new();
                 let rsha = sha256_bytes(format!("receipt:{}:{}", closure.profile_id, t.id).as_bytes());
                 if include_proof_inputs {
@@ -1205,7 +1205,7 @@ note = "Safety never discharges progress"
                 retained.insert("checked-artifacts/checked.verdict".to_string(), rsha.clone());
                 retained.insert(
                     "checked-artifacts/checked.theorem".to_string(),
-                    key.theorem_digest.clone(),
+                    key.inputs().theorem_digest.clone(),
                 );
                 checks.insert(
                     "ir_to_rattle_mir".to_string(),

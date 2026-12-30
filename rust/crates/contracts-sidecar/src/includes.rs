@@ -448,7 +448,7 @@ pub fn trace_transitive_includes_many(
         repo_root,
         source_relpaths.iter().map(String::as_str),
         include_dirs,
-        |current, candidate, bytes| {
+        |current, candidate, bytes, _| {
             if candidate != current {
                 included_by_any.insert(candidate.to_owned());
             }
@@ -496,12 +496,18 @@ pub fn any_transitive_include_matches(
     mut matches: impl FnMut(&str) -> bool,
 ) -> Result<bool, SidecarError> {
     let mut found = false;
+    // The root starts in visited, but a non-self cycle can include it as a header.
+    let mut tested_root = false;
     walk_include_edges(
         repo_root,
         [source_relpath],
         include_dirs,
-        |current, candidate, _| {
-            if !found && candidate != current {
+        |current, candidate, _, first_visit| {
+            if !found
+                && (first_visit
+                    || (!tested_root && candidate == source_relpath && candidate != current))
+            {
+                tested_root |= candidate == source_relpath;
                 found = matches(candidate);
             }
         },
@@ -513,7 +519,7 @@ fn walk_include_edges<'a>(
     repo_root: &Path,
     source_relpaths: impl IntoIterator<Item = &'a str>,
     include_dirs: &[String],
-    mut visit: impl FnMut(&str, &str, &[u8]),
+    mut visit: impl FnMut(&str, &str, &[u8], bool),
 ) -> Result<(), SidecarError> {
     reject_symlink_ancestors(repo_root, None)?;
     let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
@@ -568,8 +574,9 @@ fn walk_include_edges<'a>(
                 let cand_full = strict_contained_path(repo_root, &cand_rel)?;
                 let cand_bytes = read_regular_bytes(&cand_full)?;
 
-                visit(&current, &cand_rel, &cand_bytes);
-                if visited.insert(cand_rel.clone()) {
+                let first_visit = visited.insert(cand_rel.clone());
+                visit(&current, &cand_rel, &cand_bytes, first_visit);
+                if first_visit {
                     stack.push(cand_rel);
                 }
             }
