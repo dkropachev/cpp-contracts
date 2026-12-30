@@ -15,9 +15,10 @@ use contracts_boundaries::{parse_registry_toml, registry_digest, validate_regist
 use contracts_schema::{
     atomic_write_bytes, canonical_json_sha256, is_normalized_relpath, is_valid_sha256_hex,
     read_regular_bytes, read_regular_to_string, reject_symlink_ancestors, sha256_bytes,
-    strict_contained_path, validate_run_seal, AnnotationStatus, ProgressRecord, ProofStatus,
+    strict_contained_path, validate_run_seal_with_bytes, AnnotationStatus, ProgressRecord,
+    ProofStatus,
 };
-use contracts_sidecar::{trace_transitive_includes, DEFAULT_INCLUDE_DIRS};
+use contracts_sidecar::trace_transitive_includes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -562,20 +563,22 @@ pub fn export_replay_bundle(
 }
 
 /// Export a replay bundle from an existing sealed `contracts` run directory
-/// (`run.json` validated via `validate_run_seal`).
+/// (`run.json` validated via [`validate_run_seal_with_bytes`]).
 ///
 /// - If the sealed run already contains `replay-bundle.json` (a `BundleManifest`
 ///   artifact), its referenced files are pinned from `source_root` (defaulting
 ///   to `run.manifest.source_root`) and exported into `out_dir`.
-/// - Otherwise, packages the sealed run's verified artifacts and manifest metadata
-///   into a schema-1 `BundleManifest` in `out_dir` with `ProofScope::SourceContracts`
-///   and `overall_verdict = Unproved` (never fabricating proofs!).
+/// - Otherwise, packages each artifact from the bytes checked against the run
+///   seal. Without a usable verification report the bundle stays at
+///   `ProofScope::SourceContracts` with `overall_verdict = Unproved`.
 pub fn export_replay_bundle_from_run(
     run_dir: &Path,
     out_dir: &Path,
     source_root_override: Option<&Path>,
 ) -> Result<BundleManifest, IncrementalError> {
-    let validated = validate_run_seal(run_dir)?;
+    const EMBEDDED_BUNDLE: &str = "replay-bundle.json";
+    let (mut validated, mut raw) =
+        validate_run_seal_with_bytes(run_dir, |run| !run.artifacts.contains_key(EMBEDDED_BUNDLE))?;
     let source_root = match source_root_override {
         Some(p) => p.to_path_buf(),
         None => PathBuf::from(&validated.manifest.source_root),
@@ -591,8 +594,8 @@ pub fn export_replay_bundle_from_run(
     }
 
     // Case 1: Sealed run carries a complete `replay-bundle.json` manifest artifact.
-    if let Some(bundle_val) = validated.artifacts.get("replay-bundle.json") {
-        let mut manifest: BundleManifest = serde_json::from_value(bundle_val.clone())?;
+    if let Some(bundle_val) = validated.artifacts.remove(EMBEDDED_BUNDLE) {
+        let manifest: BundleManifest = serde_json::from_value(bundle_val)?;
         let mut contents = BTreeMap::new();
         for (rel, rec) in &manifest.files {
             // Strictly validate rec.bundle_relpath against run_dir BEFORE checking existence or reading!
@@ -612,8 +615,6 @@ pub fn export_replay_bundle_from_run(
             }
             contents.insert(rel.clone(), bytes);
         }
-        // Re-verify manifest integrity before writing
-        manifest.seal()?;
         return export_replay_bundle(manifest, &contents, out_dir);
     }
 
@@ -622,9 +623,10 @@ pub fn export_replay_bundle_from_run(
     let mut contents = BTreeMap::new();
 
     for artifact_name in validated.manifest.artifacts.keys() {
-        let art_path = strict_contained_path(run_dir, artifact_name)?;
-        let bytes = read_regular_bytes(&art_path)?;
-        let sha = sha256_bytes(&bytes);
+        strict_contained_path(run_dir, artifact_name)?;
+        let bytes = raw.remove(artifact_name).ok_or_else(|| {
+            IncrementalError::Integrity(format!("missing validated artifact `{artifact_name}`"))
+        })?;
         let rel = format!("run/{artifact_name}");
         let bundle_rel = format!("files/run/{artifact_name}");
         files.insert(
@@ -633,7 +635,7 @@ pub fn export_replay_bundle_from_run(
                 relpath: rel.clone(),
                 bundle_relpath: bundle_rel,
                 role: BundledFileRole::RunArtifact,
-                sha256: sha,
+                sha256: String::new(),
                 size_bytes: bytes.len() as u64,
             },
         );
@@ -774,9 +776,9 @@ pub fn export_replay_bundle_from_run(
     let mut overall_verdict = ProofStatus::Unproved;
 
     // Populate real source-linked target verdicts when `verification-report.json` is present.
-    if let Some(report_val) = validated.artifacts.get("verification-report.json") {
+    if let Some(report_val) = validated.artifacts.remove("verification-report.json") {
         if let Ok(receipt) =
-            serde_json::from_value::<contracts_verify::VerificationReceipt>(report_val.clone())
+            serde_json::from_value::<contracts_verify::VerificationReceipt>(report_val)
         {
             proof_scope = ProofScope::SourceProofs;
             let report_profile = receipt.profile.clone();
@@ -945,7 +947,7 @@ pub fn export_replay_bundle_from_run(
                 }
                 .compute_key()?;
 
-                let mut row = BundledTargetVerdict {
+                let row = BundledTargetVerdict {
                     profile_id: report_profile.clone(),
                     target_id: v.target_id.clone(),
                     qualified_name: v.qualified_name.clone(),
@@ -967,7 +969,6 @@ pub fn export_replay_bundle_from_run(
                     cache_hit: false,
                     target_sha256: String::new(),
                 };
-                row.target_sha256 = row.compute_target_sha256()?;
                 if matches!(row.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                     if let Some(p) = profiles.get_mut(&report_profile) {
                         p.checked_targets += 1;
@@ -1141,6 +1142,16 @@ pub fn replay_bundle(
     bundle_path: &Path,
     opts: &ReplayOptions,
 ) -> Result<ReplayReport, IncrementalError> {
+    replay_bundle_with_manifest(bundle_path, opts).map(|(report, _)| report)
+}
+
+/// Perform the same fresh verification as [`replay_bundle`] and return the exact
+/// manifest that passed all requested checks. Consumers can compare these
+/// snapshots without reopening a path that may have changed during replay.
+pub fn replay_bundle_with_manifest(
+    bundle_path: &Path,
+    opts: &ReplayOptions,
+) -> Result<(ReplayReport, BundleManifest), IncrementalError> {
     let (manifest_path, bundle_dir, manifest) = load_replay_bundle(bundle_path)?;
 
     // 1. Recompute top-level bundle_sha256 BEFORE trusting any claims.
@@ -1241,8 +1252,6 @@ pub fn replay_bundle(
 
     // 4. Verify every pinned file inside the bundle directory (if directory bundle).
     let mut verified_files_set: BTreeSet<String> = BTreeSet::new();
-    let mut bundled_sources: Vec<String> = Vec::new();
-    let mut bundled_header_digests: BTreeMap<String, String> = BTreeMap::new();
 
     for (relpath, rec) in &manifest.files {
         if relpath != &rec.relpath {
@@ -1308,17 +1317,6 @@ pub fn replay_bundle(
             }
             verified_files_set.insert(relpath.clone());
         }
-
-        match rec.role {
-            BundledFileRole::Source => {
-                bundled_sources.push(relpath.clone());
-                bundled_header_digests.insert(relpath.clone(), rec.sha256.clone());
-            }
-            BundledFileRole::TransitiveHeader => {
-                bundled_header_digests.insert(relpath.clone(), rec.sha256.clone());
-            }
-            _ => {}
-        }
     }
 
     // 5. Optional live `--verify-against-source <dir>` verification.
@@ -1379,33 +1377,31 @@ pub fn replay_bundle(
             verified_files_set.insert(relpath.clone());
         }
 
-        // Re-trace transitive #include closure of every bundled source file against live source_root
-        // so adding or mutating a transitive header fails closed!
-        let inc_dirs: Vec<String> = if opts.include_dirs.is_empty() {
-            DEFAULT_INCLUDE_DIRS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        } else {
-            opts.include_dirs.clone()
-        };
-        for src_rel in &bundled_sources {
-            let live_inc = trace_transitive_includes(source_root, src_rel, &inc_dirs)?;
-            for hdr in &live_inc.headers {
-                match bundled_header_digests.get(&hdr.relpath) {
-                    None => {
-                        return Err(IncrementalError::Integrity(format!(
-                            "unpinned transitive header `{}` discovered in live source `{src_rel}`",
-                            hdr.relpath
-                        )));
-                    }
-                    Some(pinned_sha) if *pinned_sha != hdr.sha256 => {
-                        return Err(IncrementalError::Integrity(format!(
-                            "tampered transitive header `{}`: bundled `{pinned_sha}`, live `{}`",
-                            hdr.relpath, hdr.sha256
-                        )));
-                    }
-                    _ => {}
+        // Check each source independently. A shared header can change between
+        // traversals, and every newly observed digest must match its pin.
+        for (src_rel, source) in &manifest.files {
+            if source.role != BundledFileRole::Source {
+                continue;
+            }
+            let live = trace_transitive_includes(source_root, src_rel, &opts.include_dirs)?;
+            for hdr in live.headers {
+                let pin = manifest.files.get(&hdr.relpath).filter(|rec| {
+                    matches!(
+                        rec.role,
+                        BundledFileRole::Source | BundledFileRole::TransitiveHeader
+                    )
+                });
+                let Some(pin) = pin else {
+                    return Err(IncrementalError::Integrity(format!(
+                        "unpinned transitive header `{}` discovered in live source `{src_rel}`",
+                        hdr.relpath
+                    )));
+                };
+                if pin.sha256 != hdr.sha256 {
+                    return Err(IncrementalError::Integrity(format!(
+                        "tampered transitive header `{}`: bundled `{}`, live `{}`",
+                        hdr.relpath, pin.sha256, hdr.sha256
+                    )));
                 }
             }
         }
@@ -1684,14 +1680,14 @@ pub fn replay_bundle(
         ));
     }
 
-    Ok(ReplayReport {
+    let report = ReplayReport {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: "contracts-replay-report".to_string(),
         passed: true,
         bundle_path: manifest_path.display().to_string(),
-        bundle_sha256: manifest.bundle_sha256,
+        bundle_sha256: manifest.bundle_sha256.clone(),
         proof_scope: manifest.proof_scope,
-        strategy: manifest.strategy,
+        strategy: manifest.strategy.clone(),
         overall_verdict: manifest.overall_verdict,
         verified_files,
         verified_targets: manifest.targets.len(),
@@ -1699,7 +1695,37 @@ pub fn replay_bundle(
         verified_profiles: manifest.profiles.len(),
         verified_against_source,
         progress_discharged_by_safety: manifest.progress.discharged_by_safety,
-    })
+    };
+    Ok((report, manifest))
+}
+
+fn target_key(target: &BundledTargetVerdict) -> (&str, &str) {
+    (&target.profile_id, &target.target_id)
+}
+
+// Sealing sorts targets, so the common path needs no index. For arbitrary
+// manifests, detect the first duplicate in input order before comparing.
+fn ordered_targets<'a>(
+    targets: &'a [BundledTargetVerdict],
+    side: &str,
+) -> Result<impl Iterator<Item = &'a BundledTargetVerdict>, IncrementalError> {
+    let mut index = BTreeMap::new();
+    let mut ordered = targets;
+    if !targets
+        .windows(2)
+        .all(|w| target_key(&w[0]) < target_key(&w[1]))
+    {
+        for target in targets {
+            let (pid, tid) = target_key(target);
+            if index.insert((pid, tid), target).is_some() {
+                return Err(IncrementalError::Integrity(format!(
+                    "duplicate target ({pid}, {tid}) in {side} replay bundle"
+                )));
+            }
+        }
+        ordered = &[];
+    }
+    Ok(ordered.iter().chain(index.into_values()))
 }
 
 /// Phase 2: Compare a clean reference replay bundle against an incremental
@@ -1840,35 +1866,21 @@ pub fn compare_clean_and_incremental(
         }
     }
 
-    // Compare target sets and every per-target verdict field (rejecting duplicates fail-closed!).
-    let mut clean_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = BTreeMap::new();
-    for t in &clean.targets {
-        let key = (t.profile_id.as_str(), t.target_id.as_str());
-        if clean_map.insert(key, t).is_some() {
-            return Err(IncrementalError::Integrity(format!(
-                "duplicate target ({}, {}) in clean replay bundle",
-                t.profile_id, t.target_id
-            )));
-        }
-    }
-    let mut inc_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = BTreeMap::new();
-    for t in &incremental.targets {
-        let key = (t.profile_id.as_str(), t.target_id.as_str());
-        if inc_map.insert(key, t).is_some() {
-            return Err(IncrementalError::Integrity(format!(
-                "duplicate target ({}, {}) in incremental replay bundle",
-                t.profile_id, t.target_id
-            )));
-        }
-    }
-
-    let all_keys: BTreeSet<(&str, &str)> =
-        clean_map.keys().chain(inc_map.keys()).copied().collect();
-
+    let mut clean_targets = ordered_targets(&clean.targets, "clean")?.peekable();
+    let mut inc_targets = ordered_targets(&incremental.targets, "incremental")?.peekable();
     let mut checked_pairs = 0usize;
-    for key in all_keys {
+    loop {
+        let (ct, it) = (clean_targets.peek().copied(), inc_targets.peek().copied());
+        let key = match (ct, it) {
+            (Some(c), Some(i)) => target_key(c).min(target_key(i)),
+            (Some(t), None) | (None, Some(t)) => target_key(t),
+            (None, None) => break,
+        };
         let (pid, tid) = key;
-        match (clean_map.get(&key), inc_map.get(&key)) {
+        match (
+            clean_targets.next_if(|t| target_key(t) == key),
+            inc_targets.next_if(|t| target_key(t) == key),
+        ) {
             (Some(ct), Some(it)) => {
                 checked_pairs += 1;
                 if ct.annotation_status != it.annotation_status {

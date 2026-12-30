@@ -1877,3 +1877,182 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
             .equivalent
     );
 }
+
+fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
+    use contracts_verify::{DomainFamily, TargetVerdict, VerificationDomain, VerificationReceipt};
+
+    write_minimal_boundary_registry(repo);
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::write(repo.join("include/demo/detail.hh"), "#pragma once").unwrap();
+    fs::write(repo.join("include/demo/base.hh"), "#include \"detail.hh\"").unwrap();
+    fs::write(
+        repo.join("include/demo/consumer.hh"),
+        "#include \"base.hh\"",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib.rs"),
+        "fn a() {} fn b() {} fn c() {} fn d() {}",
+    )
+    .unwrap();
+    let rows = [
+        ("d", "lib.rs"),
+        ("c", "lib.rs"),
+        ("b", "lib.rs"),
+        ("a", "lib.rs"),
+        // Missing sidecars skip verdicts but still pin these files as sources.
+        ("w", "include/demo/base.hh"),
+        ("x", "include/demo/consumer.hh"),
+        ("y", "include/demo/detail.hh"),
+    ]
+    .into_iter()
+    .map(|(id, path)| TargetVerdict {
+        target_id: id.into(),
+        qualified_name: id.into(),
+        source_file: path.into(),
+        domain: VerificationDomain::Scalar,
+        family: DomainFamily::Verification,
+        annotation_status: AnnotationStatus::Pending,
+        proof_status: ProofStatus::Unproved,
+        theorem_names: vec![],
+        active_boundaries: vec![],
+        progress: ProgressRecord {
+            outcome: ProofStatus::Unproved,
+            discharged_by_safety: false,
+            premises: vec![],
+        },
+        async_progress: None,
+        antt_receipt: None,
+        diagnostic: None,
+    })
+    .collect();
+    let receipt = VerificationReceipt::build("test", "dev", rows).unwrap();
+    let mut run = RunManager::create_fresh(repo, "verify").unwrap();
+    let artifact = run
+        .add_artifact("verification-report.json", &receipt)
+        .unwrap();
+    run.add_artifact("extra.json", &json!({"note": "included"}))
+        .unwrap();
+    run.finish(ExitCode::GateFailed).unwrap();
+    let bundle = repo.join("export");
+    let manifest = export_replay_bundle_from_run(run.directory(), &bundle, None).unwrap();
+    assert_eq!(
+        fs::read(bundle.join("files/run/verification-report.json")).unwrap(),
+        fs::read(artifact).unwrap()
+    );
+    assert_eq!(
+        manifest.files["run/extra.json"].sha256,
+        run.manifest().artifacts["extra.json"]
+    );
+    manifest
+}
+
+#[test]
+fn replay_returns_the_checked_snapshot_and_rechecks_shared_headers() {
+    use contracts_incremental::{replay_bundle_with_manifest, BundledFileRole};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let mut manifest = export_unproved_rows(repo);
+    let bundle = repo.join("export");
+    let opts = ReplayOptions {
+        verify_against_source: Some(repo.to_owned()),
+        strict: true,
+        ..Default::default()
+    };
+    let (report, snapshot) = replay_bundle_with_manifest(&bundle, &opts).unwrap();
+    assert_eq!(snapshot, manifest);
+    assert_eq!(report, replay_bundle(&bundle, &opts).unwrap());
+    assert_eq!(report.verified_targets, 4);
+    assert_eq!(report.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(
+        snapshot.files["inline/lib.rs"].role,
+        BundledFileRole::InlineSpec
+    );
+    assert_eq!(
+        snapshot.files["inline/lib.rs"].sha256,
+        snapshot.files["lib.rs"].sha256
+    );
+
+    // Both base and consumer reach detail. A pin with another role cannot satisfy the include.
+    manifest
+        .files
+        .get_mut("include/demo/detail.hh")
+        .unwrap()
+        .role = BundledFileRole::Sidecar;
+    manifest.seal().unwrap();
+    atomic_write_json(&bundle.join("bundle.json"), &manifest).unwrap();
+    let err = replay_bundle_with_manifest(&bundle, &opts).unwrap_err();
+    assert!(matches!(err, IncrementalError::Integrity(msg) if msg ==
+        "unpinned transitive header `include/demo/detail.hh` discovered in live source `include/demo/base.hh`"));
+    assert_eq!(snapshot.bundle_sha256, report.bundle_sha256);
+}
+
+#[test]
+fn embedded_export_normalizes_and_seals_once_at_publication() {
+    use contracts_incremental::BundledFileRole;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let mut manifest = export_unproved_rows(repo);
+    manifest
+        .files
+        .retain(|_, rec| rec.role != BundledFileRole::RunArtifact);
+    manifest.targets.reverse();
+    manifest.targets[0].target_sha256.clear();
+    let mut run = RunManager::create_fresh(repo, "verify").unwrap();
+    run.add_artifact("replay-bundle.json", &manifest).unwrap();
+    run.add_artifact("verification-report.json", &json!({}))
+        .unwrap();
+    run.finish(ExitCode::GateFailed).unwrap();
+    let out = repo.join("embedded");
+    let exported =
+        export_replay_bundle_from_run(run.directory(), &out, Some(&repo.join("export/files")))
+            .unwrap();
+    manifest.seal().unwrap();
+    assert_eq!(exported, manifest);
+    replay_bundle(&out, &ReplayOptions::default()).unwrap();
+}
+
+#[test]
+fn target_merge_preserves_order_counts_and_first_duplicate() {
+    let tmp = TempDir::new().unwrap();
+    let mut clean = export_unproved_rows(tmp.path());
+    let mut inc = clean.clone();
+    clean.targets.remove(0); // b, c, d
+    inc.targets.remove(2); // a, b, d
+    inc.targets[1].outcome = ProofStatus::Unsupported;
+    inc.targets[2].profile_id = "other".into();
+    let expected = compare_clean_and_incremental(&clean, &inc).unwrap();
+    assert_eq!(expected.checked_target_pairs, 1);
+    assert_eq!(
+        expected
+            .mismatches
+            .iter()
+            .map(|m| (m.target_id.as_deref().unwrap(), m.clean_value.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("a", "missing"),
+            ("b", "unproved"),
+            ("c", "present"),
+            ("d", "present"),
+            ("d", "missing")
+        ]
+    );
+    clean.targets.reverse();
+    assert_eq!(
+        compare_clean_and_incremental(&clean, &inc).unwrap(),
+        expected
+    );
+    inc.targets.reverse();
+    assert_eq!(
+        compare_clean_and_incremental(&clean, &inc).unwrap(),
+        expected
+    );
+    clean.targets.push(clean.targets[0].clone());
+    clean.targets.push(clean.targets[2].clone());
+    inc.targets.push(inc.targets[1].clone());
+    assert!(
+        matches!(compare_clean_and_incremental(&clean, &inc), Err(IncrementalError::Integrity(msg)) if msg == "duplicate target (dev, d) in clean replay bundle")
+    );
+}

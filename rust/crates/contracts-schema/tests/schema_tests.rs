@@ -351,6 +351,17 @@ fn run_seal_lifecycle_and_tamper_detection() {
     assert_eq!(validated.manifest.exit_code, Some(0));
     assert_eq!(validated.artifacts.len(), 1);
 
+    let (_, raw) = contracts_schema::validate_run_seal_with_bytes(&run_dir, |m| {
+        m.artifacts.contains_key("audit.json")
+    })
+    .unwrap();
+    assert_eq!(
+        raw["audit.json"],
+        fs::read(run_dir.join("audit.json")).unwrap()
+    );
+    let (_, skipped) = contracts_schema::validate_run_seal_with_bytes(&run_dir, |_| false).unwrap();
+    assert!(skipped.is_empty());
+
     // Tampered artifact fails closed
     atomic_write_json(
         &run_dir.join("audit.json"),
@@ -359,6 +370,11 @@ fn run_seal_lifecycle_and_tamper_detection() {
     .unwrap();
     assert!(matches!(
         validate_run_seal(&run_dir),
+        Err(SchemaError::RunSealMismatch(_))
+    ));
+
+    assert!(matches!(
+        contracts_schema::validate_run_seal_with_bytes(&run_dir, |_| true),
         Err(SchemaError::RunSealMismatch(_))
     ));
 
