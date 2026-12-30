@@ -236,6 +236,12 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     let reg_path = dir.path().join("verify-regressed.json");
     fs::write(&reg_path, serde_json::to_string_pretty(&regressed).unwrap()).unwrap();
 
+    // A prior comparison wraps the actual baseline in a scorecard field.
+    fs::write(
+        &baseline_path,
+        json!({"scorecard": card, "comparison": {}}).to_string(),
+    )
+    .unwrap();
     let mut out2 = Vec::new();
     let mut err2 = Vec::new();
     let code2 = run_with_io(
@@ -258,4 +264,41 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     assert_eq!(code2, ExitCode::GateFailed);
     let table = String::from_utf8(out2).unwrap();
     assert!(table.contains("REGRESSION: depth.l3_source_contracts regressed by -10"));
+}
+
+#[test]
+fn scorecard_reports_invalid_wrapped_baselines_and_sidecar_syntax() {
+    let dir = TempDir::new().unwrap();
+    let (verify, _) = write_sample_repo_and_reports(&dir);
+    let baseline = dir.path().join("baseline.json");
+    fs::write(&baseline, r#"{"scorecard": null}"#).unwrap();
+    let check = |expected: &str| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_io(
+            [
+                "contracts",
+                "--root",
+                dir.path().to_str().unwrap(),
+                "scorecard",
+                "--verify",
+                verify.to_str().unwrap(),
+                "--baseline",
+                baseline.to_str().unwrap(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::ToolOrIntegrityError);
+        assert!(out.is_empty());
+        let message = String::from_utf8(err).unwrap();
+        assert!(message.contains(expected), "{message}");
+    };
+    check("invalid baseline scorecard JSON: invalid type: null");
+    fs::write(
+        dir.path().join("include/demo/foo.hh.contracts.hpp"),
+        "//@ target missing()\n",
+    )
+    .unwrap();
+    check("failed to scan sidecars for L2 spec richness");
 }

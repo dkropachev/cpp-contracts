@@ -95,6 +95,81 @@ fn make_envelope(
 }
 
 #[test]
+fn report_combines_embedded_and_external_inputs_in_order_and_stops_on_invalid_input() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let report = |stage| {
+        serde_json::to_value(make_envelope(
+            ReportKind::AnnotationCoverage,
+            &"a".repeat(40),
+            BoundaryVerdict::Unproved,
+            true,
+            true,
+            &[],
+            json!({"stage": stage, "proof_status": "unproved"}),
+        ))
+        .unwrap()
+    };
+    let mut run = RunManager::create_fresh(root, "gate").unwrap();
+    run.add_artifact("z.json", &report(2)).unwrap();
+    run.add_artifact("a.json", &report(1)).unwrap();
+    run.add_artifact("misc.json", &json!({"kind": "other"}))
+        .unwrap();
+    run.finish(ExitCode::Pass).unwrap();
+    let external = root.join("external.json");
+    atomic_write_json(&external, &report(3)).unwrap();
+    let ext = external.to_str().unwrap();
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "report",
+        "--run",
+        run.directory().to_str().unwrap(),
+        "--combine",
+        ext,
+        ext,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    let expected =
+        contracts_schema::combine_reports(&[report(1), report(2), report(3), report(3)]).unwrap();
+    assert_eq!(
+        out,
+        contracts_schema::to_pretty_canonical_json_string(&expected).unwrap()
+    );
+
+    let mut bad = report(4);
+    bad["progress"]["discharged_by_safety"] = json!(true);
+    atomic_write_json(&external, &bad).unwrap();
+    let (code, out, err) = run_args(&["contracts", "report", "--combine", ext, "missing.json"]);
+    assert_eq!(code, ExitCode::ToolOrIntegrityError);
+    assert!(out.is_empty());
+    assert!(
+        err.contains("external.json") && err.contains("discharged_by_safety"),
+        "{err}"
+    );
+
+    let mut failed = RunManager::create_fresh(root, "gate").unwrap();
+    failed.add_artifact("bad.json", &bad).unwrap();
+    failed.finish(ExitCode::GateFailed).unwrap();
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "report",
+        "--run",
+        failed.directory().to_str().unwrap(),
+        "--require-success",
+        "--combine",
+        ext,
+    ]);
+    assert_eq!(code, ExitCode::ToolOrIntegrityError);
+    assert!(out.is_empty());
+    assert!(
+        err.contains("invalid native report envelope in `bad.json`"),
+        "{err}"
+    );
+}
+
+#[test]
 fn cli_report_require_completed_require_success_and_combine() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -258,6 +333,16 @@ fn cli_report_require_completed_require_success_and_combine() {
         ]);
         assert_eq!(cf, ExitCode::Pass, "fmt={fmt} err={ef}");
         assert!(!of.is_empty(), "fmt={fmt} produced empty output");
+        if fmt == "sarif" {
+            let sarif: Value = serde_json::from_str(&of).unwrap();
+            let results = &sarif["runs"][0]["results"];
+            assert_eq!(results[0]["ruleId"], "report/annotation-coverage");
+            assert_eq!(results[1]["ruleId"], "report/checked-verification");
+            assert_eq!(
+                of,
+                contracts_schema::to_pretty_canonical_json_string(&sarif).unwrap()
+            );
+        }
     }
 
     // Negative 1: coverage alone never promotes to proved
