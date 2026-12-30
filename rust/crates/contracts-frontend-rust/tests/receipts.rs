@@ -2,7 +2,7 @@ use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, parse_driver_output, DriverConfig, PinnedDriver,
     RustExtractionReport, SharedExpr, Translation,
 };
-use contracts_schema::{sha256_bytes, AnnotationStatus, ProofStatus};
+use contracts_schema::{canonical_json_sha256, sha256_bytes, AnnotationStatus, ProofStatus};
 use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf, process::Command};
 
@@ -44,6 +44,55 @@ fn real_driver_extracts_evidence_without_proof_credit() {
     };
     assert!(reason.contains("generic"));
     assert!(report.extraction.functions[1].is_generic);
+}
+
+#[test]
+fn deferred_rows_keep_order_and_canonical_ids_and_surface_late_errors() {
+    let mut raw = fixture();
+    let leaf = raw["functions"][0].clone();
+    // A distinct DefPathHash can have the same pretty-printed path.
+    let mut dependent = leaf.clone();
+    dependent["def_hash"] = json!("994b351a5569830-12");
+    dependent["dependencies"] = json!([{
+        "kind": "internal",
+        "crate_name": leaf["crate_name"],
+        "callee_path": leaf["def_path"],
+        "def_hash": leaf["def_hash"],
+    }]);
+    raw["functions"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, dependent);
+    let report = parse(&raw.to_string());
+    for (index, row) in report.units.iter().enumerate() {
+        let function = &report.extraction.functions[index];
+        let digest = canonical_json_sha256(&json!({
+            "crate_name": function.crate_name,
+            "def_path": function.def_path,
+            "def_hash": function.def_hash,
+        }))
+        .unwrap();
+        assert_eq!(row.function_index, index);
+        assert_eq!(row.id, format!("rustc:{digest}"));
+        if index < 2 {
+            let Translation::Shared { unit } = &row.translation else {
+                panic!("both definitions must lower")
+            };
+            assert_eq!(unit.id, row.id);
+            unit.validate().unwrap();
+        }
+    }
+    assert_ne!(report.units[0].id, report.units[1].id);
+
+    raw["functions"][0]["body"]["statements"][0]["value"]["parameter"] = json!("p7");
+    let err = parse_driver_output(&raw.to_string(), NONCE, "dev").unwrap_err();
+    assert!(err.to_string().contains("parameter binding"));
+
+    // Missing compiler source takes priority over waiting for a dependency.
+    raw["functions"][0]["source_text"] = Value::Null;
+    let report = parse(&raw.to_string());
+    assert!(matches!(&report.units[0].translation,
+        Translation::Unsupported { reason } if reason == "missing compiler source text"));
 }
 
 #[test]
@@ -282,6 +331,12 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         .unwrap_err()
         .to_string()
         .contains("driver returned receipt_demo instead of other"));
+
+    plan.args[1] = "echo unused; echo 'build failed' >&2; exit 1".into();
+    let error = execute_driver_plan(&plan, "dev").unwrap_err().to_string();
+    assert!(error.contains("build failed"));
+    assert!(!error.contains("unused"));
+    assert!(!output.exists());
 }
 
 #[test]
@@ -303,7 +358,24 @@ fn real_cargo_wrapper() {
         .as_str()
         .unwrap()
         .to_owned();
-    fs::write(root.join("src/lib.rs"),format!("#[doc = \"{doc}\"]\npub fn identity(x: u32) -> u32 {{ x }}\npub fn generic<T>(x: T) -> T {{ x }}\npub async fn waiter() {{ std::future::pending::<()>().await }}\npub fn wrapping(x:u32) -> u32 {{ x.wrapping_add(1) }}\npub fn checked(x:u32) -> u32 {{ x+1 }}\npub fn largest() -> u128 {{ u128::MAX }}\n")).unwrap();
+    let mut source = format!(
+        "#[doc = \"{doc}\"]\n\
+         pub fn identity(x: u32) -> u32 {{ x }}\n\
+         pub fn generic<T>(x: T) -> T {{ x }}\n\
+         pub async fn waiter() {{ std::future::pending::<()>().await }}\n\
+         pub fn wrapping(x:u32) -> u32 {{ x.wrapping_add(1) }}\n\
+         pub fn checked(x:u32) -> u32 {{ x+1 }}\n\
+         pub fn largest() -> u128 {{ u128::MAX }}\n",
+    );
+    // Each caller can only use units published in the previous pass.
+    let mut callee = "identity".to_string();
+    for n in 1..=8 {
+        source.push_str(&format!(
+            "#[doc = \"{doc}\"]\npub fn caller{n}(x: u32) -> u32 {{ {callee}(x) }}\n"
+        ));
+        callee = format!("caller{n}");
+    }
+    fs::write(root.join("src/lib.rs"), source).unwrap();
     assert!(Command::new("cargo")
         .current_dir(root)
         .args(["generate-lockfile", "--offline"])
@@ -325,7 +397,7 @@ fn real_cargo_wrapper() {
     };
     let plan = build_driver_plan(&cfg, pinned, root.join("result.json"), NONCE).unwrap();
     let report = execute_driver_plan(&plan, "dev").unwrap();
-    assert_eq!(report.units.len(), 6);
+    assert_eq!(report.units.len(), 14);
     for row in &report.units {
         let f = &report.extraction.functions[row.function_index];
         match (f.def_path.as_str(), &row.translation) {
@@ -338,7 +410,25 @@ fn real_cargo_wrapper() {
             ("largest", Translation::Shared { unit }) => assert!(
                 matches!(&unit.body,Some(SharedExpr::Literal{value,..}) if value.as_number().and_then(|n|n.as_u128())==Some(u128::MAX))
             ),
-            ("generic" | "checked", Translation::Unsupported { .. }) => (),
+            ("checked", Translation::Shared { unit }) => {
+                assert!(matches!(&unit.body, Some(SharedExpr::Guard { .. })))
+            }
+            ("generic", Translation::Unsupported { .. }) => (),
+            ("caller8", Translation::Unsupported { reason }) => {
+                assert_eq!(
+                    reason,
+                    "control flow, dependencies or state need separate verification"
+                )
+            }
+            (
+                "caller1" | "caller2" | "caller3" | "caller4" | "caller5" | "caller6" | "caller7",
+                Translation::Shared { unit },
+            ) => {
+                assert!(
+                    matches!(&unit.body, Some(SharedExpr::Parameter { name, .. }) if name == "x")
+                );
+                unit.validate().unwrap();
+            }
             ("waiter", Translation::Unsupported { .. }) => assert!(!f.coroutines.is_empty()),
             (path, other) => panic!("unexpected {path}: {other:?}"),
         }

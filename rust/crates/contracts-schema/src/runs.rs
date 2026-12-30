@@ -13,8 +13,8 @@ use crate::canonical::{canonical_json_sha256, is_valid_sha256_hex};
 use crate::error::SchemaError;
 use crate::exit_code::ExitCode;
 use crate::fs_safe::{
-    atomic_write_json, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
-    sha256_bytes, sha256_file,
+    atomic_write_json, atomic_write_text, read_regular_bytes, read_regular_to_string,
+    reject_symlink_ancestors, sha256_bytes, sha256_file,
 };
 
 /// Schema version for `run.json`.
@@ -53,19 +53,20 @@ impl std::fmt::Display for RunState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunManifest {
-    pub schema_version: u32,
-    pub kind: String,
+    // Keep fields in canonical key order for direct serialization in RunManager::save.
+    pub artifacts: BTreeMap<String, String>,
     pub command: String,
-    pub source_root: String,
-    pub state: RunState,
-    pub started: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished: Option<String>,
+    pub diagnostic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<String>,
-    pub artifacts: BTreeMap<String, String>,
+    pub finished: Option<String>,
+    pub kind: String,
+    pub schema_version: u32,
+    pub source_root: String,
+    pub started: String,
+    pub state: RunState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_seal: Option<String>,
 }
@@ -290,7 +291,11 @@ impl RunManager {
     }
 
     fn save(&self) -> Result<(), SchemaError> {
-        atomic_write_json(&self.directory.join(RUN_MANIFEST_FILENAME), &self.manifest)
+        // RunManifest and its artifacts map already serialize in sorted order.
+        // Avoid copying every prior artifact into a Value on each checkpoint.
+        let mut text = serde_json::to_string_pretty(&self.manifest)?;
+        text.push('\n');
+        atomic_write_text(&self.directory.join(RUN_MANIFEST_FILENAME), &text)
     }
 
     /// Write a JSON artifact into the run directory, record its SHA-256 digest,
@@ -540,4 +545,38 @@ pub fn validate_run_seal_with_bytes(
         artifacts,
     };
     Ok((run, raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::to_pretty_canonical_json_string;
+
+    #[test]
+    fn every_manifest_checkpoint_matches_canonical_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let check = |run: &RunManager| {
+            let expected = to_pretty_canonical_json_string(run.manifest()).unwrap();
+            let actual = fs::read(run.directory().join(RUN_MANIFEST_FILENAME)).unwrap();
+            assert_eq!(actual, expected.as_bytes());
+            assert_eq!(load_run_manifest(run.directory()).unwrap(), *run.manifest());
+        };
+
+        let mut run = RunManager::create_fresh(root.path(), "inventory \"π\"").unwrap();
+        check(&run);
+        for name in ["z.json", "β.json", "a.json"] {
+            run.add_artifact(name, &serde_json::json!({"name":name}))
+                .unwrap();
+            check(&run);
+        }
+        run.finish(ExitCode::Pass).unwrap();
+        check(&run);
+        validate_run_seal(run.directory()).unwrap();
+
+        for interrupted in [false, true] {
+            let mut run = RunManager::create_fresh(root.path(), "inventory").unwrap();
+            run.fail("failed\n\"π\"\\", interrupted).unwrap();
+            check(&run);
+        }
+    }
 }
