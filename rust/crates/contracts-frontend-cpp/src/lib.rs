@@ -17,6 +17,7 @@ pub mod deleted;
 pub mod durable;
 pub mod error;
 pub mod exits;
+pub mod fsm;
 pub mod ir;
 pub mod libclang;
 pub mod members;

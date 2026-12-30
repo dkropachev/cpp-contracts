@@ -120,6 +120,11 @@ pub enum CppFunctionalViolation {
         expected_field: String,
         observed_fields: BTreeSet<String>,
     },
+    FsmSafetyViolation {
+        target_id: String,
+        qualified_name: String,
+        detail: String,
+    },
 }
 
 /// Verified per-target L3 functional obligation ready for batched dual-kernel AnTT discharge.
@@ -562,6 +567,14 @@ pub fn audit_cpp_functional(
         return Ok(None);
     }
 
+    if let Err(fsm_err) = crate::cpp_fsm::audit_cpp_fsm(target, summary) {
+        return Err(CppFunctionalViolation::FsmSafetyViolation {
+            target_id: target.bind.id.clone(),
+            qualified_name: target.qualified_name.clone(),
+            detail: fsm_err.to_string(),
+        });
+    }
+
     // Anti-vanity gate: opaque placeholder or throws-only blocks NEVER earn L3 SourceContract.
     if target.spec_richness() != TargetSpecRichness::ConcreteFunctional {
         return Ok(None);
@@ -680,7 +693,7 @@ pub fn audit_cpp_functional(
         || !summary.functional.ctor_initialized_fields.is_empty()
     {
         CppFunctionalFamily::ConstructorAndStructInit
-    } else if summary.functional.uses_collections_or_buffers {
+    } else if summary.functional.uses_collections_or_buffers || summary.fsm.is_some() {
         CppFunctionalFamily::CollectionAndBufferOp
     } else if summary.functional.mutates_receiver || !summary.functional.written_fields.is_empty() {
         CppFunctionalFamily::StatefulFieldMutation
@@ -711,6 +724,9 @@ pub fn audit_cpp_functional(
     }
     if summary.has_inline_asm {
         premises.insert("inline-asm-boundary:#219".to_string());
+    }
+    if let Some(ref fsm) = summary.fsm {
+        premises.insert(format!("fsm-cfg-sha256:{}", fsm.fsm_cfg_sha256));
     }
     for bid in matched_boundaries {
         premises.insert(format!("boundary:{bid}"));
@@ -899,6 +915,7 @@ mod tests {
             std_callees: BTreeSet::new(),
             external_callees: BTreeSet::new(),
             functional: CppFunctionalAst::default(),
+            fsm: None,
             ast_body_sha256: "f".repeat(64),
         }
     }

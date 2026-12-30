@@ -9,6 +9,7 @@ pub mod classify;
 pub mod closure;
 pub mod cpp_engines;
 pub mod cpp_exits;
+pub mod cpp_fsm;
 pub mod cpp_functional;
 pub mod cpp_progress;
 pub mod cpp_stdlib;

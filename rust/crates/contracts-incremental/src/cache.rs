@@ -114,6 +114,12 @@ pub struct CacheKeyInputs {
     pub assumptions: Vec<String>,
     #[serde(default)]
     pub progress_premises: Vec<String>,
+    /// Optional SHA-256 of the generator input (e.g. `.rl` / `.proto`) for build-generated C++ targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_input_sha256: Option<String>,
+    /// Optional SHA-256 of the resolved build-generated C++ file (e.g. `.hh` / `.cc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_output_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +127,10 @@ struct CanonicalKeyPayload<'a> {
     assumptions: Vec<String>,
     boundary_registry_sha256: &'a str,
     dependency_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generated_output_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generator_input_sha256: Option<&'a str>,
     profile_configuration_fingerprint: &'a str,
     profile_id: &'a str,
     progress_premises: Vec<String>,
@@ -172,6 +182,8 @@ impl CacheKeyInputs {
             assumptions: canonical_sorted_dedup(&self.assumptions),
             boundary_registry_sha256: &self.boundary_registry_sha256,
             dependency_fingerprint: &self.dependency_fingerprint,
+            generated_output_sha256: self.generated_output_sha256.as_deref(),
+            generator_input_sha256: self.generator_input_sha256.as_deref(),
             profile_configuration_fingerprint: &self.profile_configuration_fingerprint,
             profile_id: &self.profile_id,
             progress_premises: canonical_sorted_dedup(&self.progress_premises),
@@ -219,6 +231,18 @@ impl CacheKeyInputs {
         require_hex64("boundary_registry_sha256", &self.boundary_registry_sha256)?;
         require_hex64("toolchain_digest", &self.toolchain_digest)?;
         require_hex64("theorem_digest", &self.theorem_digest)?;
+        if self.generator_input_sha256.is_some() != self.generated_output_sha256.is_some() {
+            return Err(IncrementalError::Validation(
+                "generator_input_sha256 and generated_output_sha256 must either both be set or both be absent"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref s) = self.generator_input_sha256 {
+            require_hex64("generator_input_sha256", s)?;
+        }
+        if let Some(ref s) = self.generated_output_sha256 {
+            require_hex64("generated_output_sha256", s)?;
+        }
         Ok(())
     }
 }

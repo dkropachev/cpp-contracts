@@ -639,6 +639,8 @@ fn cache_store_fails_closed_on_tamper_cross_profile_swap_and_symlinks() {
         theorem_digest: "8".repeat(64),
         assumptions: vec![],
         progress_premises: vec!["scheduler:fair".to_string()],
+        generator_input_sha256: None,
+        generated_output_sha256: None,
     };
 
     let mut checks = BTreeMap::new();
@@ -1092,6 +1094,8 @@ fn review_cycle1_findings_1_2_3_4_9_11_12_regressions() {
         theorem_digest: "8".repeat(64),
         assumptions: vec![],
         progress_premises: vec!["scheduler:fair".to_string()],
+        generator_input_sha256: None,
+        generated_output_sha256: None,
     };
     let key_in = key_in.prepare().unwrap();
     let make_full_checks = |verdict: &str, extra_status: Option<&str>| {
@@ -2357,6 +2361,8 @@ int unreg_extern();\n"
         theorem_digest: del_row.theorem_digest.clone(),
         assumptions: Vec::new(),
         progress_premises: del_row.progress.premises.clone(),
+        generator_input_sha256: None,
+        generated_output_sha256: None,
     };
         let prepared_sample = sample_key_inputs.prepare().unwrap();
         for uncacheable in [

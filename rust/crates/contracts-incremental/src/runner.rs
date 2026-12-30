@@ -604,6 +604,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
+                generator_input_sha256: None,
+                generated_output_sha256: None,
             }
             .prepare()?;
 
@@ -1300,6 +1302,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
+                generator_input_sha256: None,
+                generated_output_sha256: None,
             }
             .prepare()?;
 
@@ -2021,6 +2025,8 @@ where
                 theorem_digest: theorem_digest.clone(),
                 assumptions: assumptions.clone(),
                 progress_premises: premises.clone(),
+                generator_input_sha256: None,
+                generated_output_sha256: None,
             }
             .prepare()?;
 

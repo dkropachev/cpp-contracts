@@ -16,6 +16,7 @@
 //!   merged conservatively (union of effects/callees, `AND` of `is_noexcept`
 //!   and `has_body`), never weakening an observed effect.
 
+use crate::fsm::{analyze_fsm_function, CppFsmSummary};
 use crate::CppFrontendError;
 use contracts_schema::canonical_json_sha256;
 use contracts_sidecar::TargetBlock;
@@ -121,6 +122,8 @@ pub struct CppExitSummary {
     pub external_callees: BTreeSet<String>,
     #[serde(default)]
     pub functional: CppFunctionalAst,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsm: Option<CppFsmSummary>,
     pub ast_body_sha256: String,
 }
 
@@ -183,6 +186,24 @@ impl CppExitSummary {
         self.external_callees
             .extend(other.external_callees.iter().cloned());
         self.functional.merge(&other.functional);
+        match (&mut self.fsm, &other.fsm) {
+            (Some(a), Some(b)) => {
+                if a.fsm_cfg_sha256 != b.fsm_cfg_sha256 {
+                    a.unguarded_deref_count = a.unguarded_deref_count.max(b.unguarded_deref_count);
+                    a.unsafe_stride_count = a.unsafe_stride_count.max(b.unsafe_stride_count);
+                    a.non_advancing_cycle_count =
+                        a.non_advancing_cycle_count.max(b.non_advancing_cycle_count);
+                    a.non_monotonic_cycle_write_count = a
+                        .non_monotonic_cycle_write_count
+                        .max(b.non_monotonic_cycle_write_count);
+                    a.unresolved_goto_count = a.unresolved_goto_count.max(b.unresolved_goto_count);
+                    a.bounds_verified = a.bounds_verified && b.bounds_verified;
+                    a.termination_verified = a.termination_verified && b.termination_verified;
+                }
+            }
+            (None, Some(b)) => self.fsm = Some(b.clone()),
+            _ => {}
+        }
         self.ast_body_sha256 = compute_summary_digest(self)?;
         Ok(true)
     }
@@ -227,6 +248,7 @@ fn compute_summary_digest(s: &CppExitSummary) -> Result<String, CppFrontendError
         "std_callees": s.std_callees,
         "external_callees": s.external_callees,
         "functional": s.functional,
+        "fsm": s.fsm,
     });
     canonical_json_sha256(&payload)
         .map_err(|e| CppFrontendError::NativeReplay(format!("digest failed: {e}")))
@@ -2090,6 +2112,12 @@ fn build_summary(
         audit.functional.uses_collections_or_buffers = true;
     }
 
+    let fsm = if has_body && !is_deleted && !is_pure_virtual && audit.has_goto {
+        analyze_fsm_function(node)?
+    } else {
+        None
+    };
+
     let mut summary = CppExitSummary {
         kind,
         name,
@@ -2134,6 +2162,7 @@ fn build_summary(
         std_callees: audit.std_callees,
         external_callees: audit.external_callees,
         functional: audit.functional,
+        fsm,
         ast_body_sha256: String::new(),
     };
     summary.ast_body_sha256 = compute_summary_digest(&summary)?;
@@ -3061,6 +3090,362 @@ pub fn extract_with_defs(
         Cursor::new(ast_json.as_bytes()),
         targets,
         collect_defs_relpath,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_generated_decl(
+    node: &Value,
+    gen_abs_path: &Path,
+    gen_relpath: &str,
+    skip_decls: bool,
+    in_extern_linkage: bool,
+    cur_file: &mut String,
+    cur_line: &mut Option<u64>,
+    scope_stack: &mut Vec<String>,
+    decl_ctx_names: &mut BTreeMap<String, String>,
+    wanted_line_col: &BTreeMap<(u64, u64), Vec<&TargetBlock>>,
+    wanted_qname_sig: &BTreeMap<(String, String), Vec<&TargetBlock>>,
+    wanted_qname_only: &BTreeMap<String, Vec<&TargetBlock>>,
+    found: &mut BTreeMap<String, CppExitSummary>,
+    target_mangled_names: &mut BTreeMap<String, String>,
+    poisoned: &mut BTreeSet<String>,
+    file_cache: &mut BTreeMap<PathBuf, String>,
+) -> Result<(), CppFrontendError> {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    let child_extern_linkage = in_extern_linkage || kind == "LinkageSpecDecl";
+
+    let mut loc_candidates = Vec::new();
+    if let Some(loc) = node.get("loc") {
+        advance_loc_and_collect_candidates(loc, cur_file, cur_line, false, &mut loc_candidates);
+        if !skip_decls && node["isImplicit"] != true && is_supported_decl_kind(kind) {
+            if let Some((_, line, col, offset, is_macro)) = loc_candidates
+                .iter()
+                .find(|(path, _, _, _, _)| path.as_path() == gen_abs_path)
+            {
+                let mut matched_blocks: Vec<&TargetBlock> = Vec::new();
+                if let Some(blocks) = wanted_line_col.get(&(*line, *col)) {
+                    matched_blocks.extend(blocks.iter().copied());
+                }
+                if matched_blocks.is_empty()
+                    && (!wanted_qname_sig.is_empty() || !wanted_qname_only.is_empty())
+                {
+                    let parent_id = node["parentDeclContextId"].as_str();
+                    let parent_scope = match parent_id {
+                        Some(pid) => decl_ctx_names
+                            .get(pid)
+                            .cloned()
+                            .unwrap_or_else(|| scope_stack.join("::")),
+                        None => scope_stack.join("::"),
+                    };
+                    let node_name = node["name"].as_str().unwrap_or_default();
+                    let raw_qname = if parent_scope.is_empty() {
+                        node_name.to_string()
+                    } else {
+                        format!("{parent_scope}::{node_name}")
+                    };
+                    let norm_q = normalize_qualified_name_for_cross_tu(&raw_qname);
+                    let raw_sig = node["type"]["desugaredQualType"]
+                        .as_str()
+                        .or_else(|| node["type"]["qualType"].as_str())
+                        .unwrap_or_default();
+                    let norm_sig = normalize_signature_for_cross_tu(raw_sig);
+                    if let Some(blocks) = wanted_qname_sig.get(&(norm_q.clone(), norm_sig)) {
+                        matched_blocks.extend(blocks.iter().copied());
+                    } else if let Some(blocks) = wanted_qname_only.get(&norm_q) {
+                        matched_blocks.extend(blocks.iter().copied());
+                    }
+                }
+                for block in matched_blocks {
+                    let id = &block.bind.id;
+                    if poisoned.contains(id) {
+                        continue;
+                    }
+                    let node_name = node["name"].as_str().unwrap_or_default();
+                    if !decl_name_matches(block, kind, node_name) {
+                        if !*is_macro {
+                            found.remove(id);
+                            target_mangled_names.remove(id);
+                            poisoned.insert(id.clone());
+                        }
+                        continue;
+                    }
+                    // Pass parent of `gen_abs_path` as dummy root; override `owner_file` to `gen_relpath`.
+                    let mut summary = build_summary(
+                        gen_abs_path.parent().unwrap_or(gen_abs_path),
+                        gen_relpath,
+                        node,
+                        *line,
+                        *col,
+                        *offset,
+                        child_extern_linkage,
+                        file_cache,
+                    )?;
+                    summary.owner_file = gen_relpath.to_string();
+                    if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
+                        target_mangled_names
+                            .entry(id.clone())
+                            .or_insert_with(|| mangled.to_string());
+                    }
+                    if let Some(existing) = found.get_mut(id) {
+                        if !existing.has_body && summary.has_body {
+                            *existing = summary;
+                        } else if existing.has_body && !summary.has_body {
+                            // Keep definition body.
+                        } else if !existing.merge_instantiation(&summary)? {
+                            found.remove(id);
+                            target_mangled_names.remove(id);
+                            poisoned.insert(id.clone());
+                        }
+                    } else {
+                        found.insert(id.clone(), summary);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(range) = node.get("range") {
+        if let Some(begin) = range.get("begin") {
+            let mut begin_candidates = Vec::new();
+            advance_loc_and_collect_candidates(
+                begin,
+                cur_file,
+                cur_line,
+                false,
+                &mut begin_candidates,
+            );
+        }
+        if let Some(end) = range.get("end") {
+            update_loc_obj(end, cur_file, cur_line);
+        }
+    }
+
+    let mut pushed_scope = false;
+    match kind {
+        "NamespaceDecl" => {
+            let is_inline = node["isInline"] == true;
+            if !is_inline {
+                let ns_name = node["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(anonymous)");
+                scope_stack.push(ns_name.to_string());
+                pushed_scope = true;
+            }
+            if let Some(id) = node["id"].as_str() {
+                decl_ctx_names.insert(id.to_string(), scope_stack.join("::"));
+            }
+        }
+        "CXXRecordDecl" | "ClassTemplateSpecializationDecl" => {
+            if let Some(rec_name) = node["name"].as_str().filter(|s| !s.is_empty()) {
+                scope_stack.push(rec_name.to_string());
+                pushed_scope = true;
+                if let Some(id) = node["id"].as_str() {
+                    decl_ctx_names.insert(id.to_string(), scope_stack.join("::"));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let is_lambda_expr = kind == "LambdaExpr";
+    if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+        for child in inner {
+            let child_skip = skip_decls || (is_lambda_expr && child["kind"] == "CompoundStmt");
+            walk_generated_decl(
+                child,
+                gen_abs_path,
+                gen_relpath,
+                child_skip,
+                child_extern_linkage,
+                cur_file,
+                cur_line,
+                scope_stack,
+                decl_ctx_names,
+                wanted_line_col,
+                wanted_qname_sig,
+                wanted_qname_only,
+                found,
+                target_mangled_names,
+                poisoned,
+                file_cache,
+            )?;
+        }
+    }
+
+    if pushed_scope {
+        scope_stack.pop();
+    }
+    Ok(())
+}
+
+/// Stream Clang `-ast-dump=json` output for a build-generated C++ source/header
+/// located at `gen_abs_path` (logical build-relative path `gen_relpath`).
+///
+/// Matches targets strictly by exact `(gen_abs_path, line, column)` when
+/// `bind.owner.column` is set (independent of `#line`-varying byte offsets across
+/// build directories), or by exact `(gen_abs_path, qualified_name, canonical_signature)`
+/// when column is omitted, failing closed on any name mismatch or ambiguity.
+pub fn extract_generated_from_reader<R: BufRead>(
+    gen_abs_path: &Path,
+    gen_relpath: &str,
+    mut reader: R,
+    targets: &[&TargetBlock],
+) -> Result<ExtractionOutput, CppFrontendError> {
+    let mut wanted_line_col: BTreeMap<(u64, u64), Vec<&TargetBlock>> = BTreeMap::new();
+    let mut wanted_qname_sig: BTreeMap<(String, String), Vec<&TargetBlock>> = BTreeMap::new();
+    let mut wanted_qname_only: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+
+    for &t in targets {
+        if t.bind.owner.file != gen_relpath {
+            continue;
+        }
+        if let Some(col) = t.bind.owner.column {
+            wanted_line_col
+                .entry((t.bind.owner.line as u64, col))
+                .or_default()
+                .push(t);
+        } else {
+            let norm_q = normalize_qualified_name_for_cross_tu(&t.qualified_name);
+            let norm_sig = normalize_signature_for_cross_tu(&t.bind.canonical_signature);
+            if !norm_sig.is_empty() {
+                wanted_qname_sig
+                    .entry((norm_q, norm_sig))
+                    .or_default()
+                    .push(t);
+            } else if !norm_q.is_empty() {
+                wanted_qname_only.entry(norm_q).or_default().push(t);
+            }
+        }
+    }
+
+    let gen_marker = gen_abs_path.to_string_lossy().into_owned();
+    let mut found = BTreeMap::new();
+    let mut target_mangled_names = BTreeMap::new();
+    let mut decl_ctx_names = BTreeMap::new();
+    let mut poisoned = BTreeSet::new();
+    let mut file_cache: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    let mut process_chunk = |part: &str, initial_file: &str, initial_line: Option<u64>| -> Result<(), CppFrontendError> {
+        if initial_file != gen_marker && !part.contains(&gen_marker) {
+            return Ok(());
+        }
+        let trimmed = part.trim().trim_end_matches(',');
+        let decl: Value = crate::ast_json::declaration(trimmed).map_err(|e| {
+            CppFrontendError::NativeReplay(format!("invalid Clang JSON AST chunk: {e}"))
+        })?;
+        let mut cur_file = initial_file.to_string();
+        let mut cur_line = initial_line;
+        let mut scope_stack = Vec::new();
+        walk_generated_decl(
+            &decl,
+            gen_abs_path,
+            gen_relpath,
+            false,
+            false,
+            &mut cur_file,
+            &mut cur_line,
+            &mut scope_stack,
+            &mut decl_ctx_names,
+            &wanted_line_col,
+            &wanted_qname_sig,
+            &wanted_qname_only,
+            &mut found,
+            &mut target_mangled_names,
+            &mut poisoned,
+            &mut file_cache,
+        )
+    };
+
+    let mut chunk = String::new();
+    let mut line = String::new();
+    let mut started = false;
+    let mut tu_mode = false;
+    let mut in_tu_inner = false;
+    let mut tu_cur_file = String::new();
+    let mut tu_cur_line: Option<u64> = None;
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| {
+            CppFrontendError::NativeReplay(format!("failed reading Clang AST stream: {e}"))
+        })?;
+        if n == 0 {
+            if !chunk.trim().is_empty() {
+                process_chunk(
+                    &chunk,
+                    if tu_mode { &tu_cur_file } else { "" },
+                    if tu_mode { tu_cur_line } else { None },
+                )?;
+            }
+            break;
+        }
+        if !tu_mode && started && chunk.len() < 512 && line.contains("\"kind\": \"TranslationUnitDecl\"") {
+            tu_mode = true;
+            chunk.clear();
+            continue;
+        }
+        if tu_mode {
+            if !in_tu_inner {
+                if line.trim_start().starts_with("\"inner\": [") {
+                    in_tu_inner = true;
+                }
+                continue;
+            }
+            if line == "    {\n" || line == "    {\r\n" {
+                if !chunk.trim().is_empty() {
+                    process_chunk(&chunk, &tu_cur_file, tu_cur_line)?;
+                    scan_chunk_last_loc(&chunk, &mut tu_cur_file, &mut tu_cur_line);
+                    chunk.clear();
+                }
+                chunk.push_str(&line);
+                continue;
+            }
+            if line == "  ]\n" || line == "  ]\r\n" || line == "}\n" || line == "}\r\n" {
+                if !chunk.trim().is_empty() {
+                    process_chunk(&chunk, &tu_cur_file, tu_cur_line)?;
+                    scan_chunk_last_loc(&chunk, &mut tu_cur_file, &mut tu_cur_line);
+                    chunk.clear();
+                }
+                continue;
+            }
+            if !chunk.is_empty() {
+                chunk.push_str(&line);
+            }
+            continue;
+        }
+        if line == "{\n" || line == "{\r\n" {
+            if started && !chunk.trim().is_empty() {
+                process_chunk(&chunk, "", None)?;
+                chunk.clear();
+            }
+            started = true;
+        }
+        if started {
+            chunk.push_str(&line);
+        }
+    }
+
+    Ok(ExtractionOutput {
+        summaries: found,
+        target_mangled_names,
+        cross_tu_defs: CrossTuDefIndex::default(),
+    })
+}
+
+/// Extract generated-source exit/FSM summaries from an in-memory Clang `-ast-dump=json` string.
+pub fn extract_generated(
+    gen_abs_path: &Path,
+    gen_relpath: &str,
+    ast_json: &str,
+    targets: &[&TargetBlock],
+) -> Result<ExtractionOutput, CppFrontendError> {
+    extract_generated_from_reader(
+        gen_abs_path,
+        gen_relpath,
+        Cursor::new(ast_json.as_bytes()),
+        targets,
     )
 }
 

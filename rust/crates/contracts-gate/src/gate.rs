@@ -61,7 +61,8 @@ pub const SEASTAR_DECLARED_PROFILES: &[(&str, &str, &str)] = &[
     ("c++26-release", "c++26", "release"),
 ];
 
-/// Required canonical `#219` Seastar boundary IDs (27 entries).
+/// Required canonical `#219` Seastar boundary IDs (25 entries; generated Ragel/protoc
+/// sources are now verified directly via `[[generated_sources]]` rather than assumed).
 pub const REQUIRED_SEASTAR_BOUNDARY_IDS: &[&str] = &[
     "compiler/llvm-coroutine-lowering-and-halo",
     "compiler/ordinary-clang-seastar-executable",
@@ -81,8 +82,6 @@ pub const REQUIRED_SEASTAR_BOUNDARY_IDS: &[&str] = &[
     "ffi/lttng-ust",
     "ffi/openssl",
     "ffi/yaml-cpp",
-    "generated/protoc-metrics2",
-    "generated/ragel-http-parsers",
     "kernel/cpu-memory-ordering-and-asm",
     "kernel/fiber-context-switching",
     "kernel/kernel-bypass-and-hypervisor-dma",

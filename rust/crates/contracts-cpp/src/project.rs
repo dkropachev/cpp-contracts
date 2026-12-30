@@ -99,6 +99,8 @@ pub struct CppProjectConfig {
     pub reviewed_checks: ReviewedChecksConfig,
     #[serde(default)]
     pub verified_dependencies: Vec<VerifiedDependencySpec>,
+    #[serde(default)]
+    pub generated_sources: Vec<GeneratedSourceSpec>,
 }
 
 impl Default for CppProjectConfig {
@@ -117,8 +119,30 @@ impl Default for CppProjectConfig {
             matrix: MatrixConfig::default(),
             reviewed_checks: ReviewedChecksConfig::default(),
             verified_dependencies: Vec::new(),
+            generated_sources: Vec::new(),
         }
     }
+}
+
+/// Build-generated C++ source/header declaration (`[[generated_sources]]`),
+/// resolved against `<cmake-build-dir>/<profile>/<generated_path>` and bound
+/// cryptographically to BOTH `generator_input` and `generated_path` SHA-256 digests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedSourceSpec {
+    /// Code generator identifier (e.g. `"ragel"`, `"protoc"`).
+    pub generator: String,
+    /// Repository-relative path to the generator input (e.g. `"src/parser.rl"`).
+    pub generator_input: String,
+    /// Build-dir-relative path under `<cmake-build-dir>/<profile>/`
+    /// (e.g. `"gen/include/pkg/parser.hh"` or `"gen/src/proto/messages.pb.cc"`).
+    pub generated_path: String,
+    /// Repository-relative sidecar contract path under `contracts/`.
+    pub sidecar_path: String,
+    /// Optional repo-relative `.cc` translation unit that compiles/includes this generated
+    /// header, or `None` if the generated file itself is a `.cc` TU (or compiled standalone).
+    #[serde(default)]
+    pub translation_unit_anchor: Option<String>,
 }
 
 /// Pinned file asset entry under `contracts/harnesses/` or `contracts/fixtures/`.

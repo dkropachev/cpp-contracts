@@ -808,6 +808,7 @@ pub(crate) fn verify(
                 }) => violations.push(format!(
                     "uncaught CXXThrowExpr under `//@ throws false`: {qualified_name} ({target_id})"
                 )),
+                Err(CppExitViolation::FsmViolation { detail, .. }) => violations.push(detail),
             }
         }
         Some(probe_inputs)
@@ -900,6 +901,7 @@ pub(crate) fn verify(
                 }) => violations.push(format!(
                     "uncaught CXXThrowExpr under `//@ throws false`: {qualified_name} ({target_id})"
                 )),
+                Err(CppExitViolation::FsmViolation { detail, .. }) => violations.push(detail),
             }
         }
         if verified_items.len() > before || decl_items.len() > before_decl {
@@ -1015,6 +1017,10 @@ pub(crate) fn verify(
                                 "uncaught CXXThrowExpr under `//@ throws false` (cross-TU {}): {qualified_name} ({target_id})",
                                 def.def_file
                             ));
+                            continue;
+                        }
+                        Err(CppExitViolation::FsmViolation { detail, .. }) => {
+                            violations.push(detail);
                             continue;
                         }
                     }
@@ -1501,10 +1507,16 @@ pub(crate) fn verify(
                 || (item.summary.bounded_loop_count > 0 && item.summary.unbounded_loop_count == 0)
                 || has_valid_loop_decreases
                 || has_protocol_quiescence_loop;
+            let fsm_well_founded = item
+                .summary
+                .fsm
+                .as_ref()
+                .is_some_and(|f| f.bounds_verified && f.termination_verified);
             Ok(CallGraphNode {
                 id: item.target.bind.id.clone(),
                 is_acyclic: loops_well_founded
                     && (!item.summary.has_goto
+                        || fsm_well_founded
                         || has_valid_loop_decreases
                         || has_protocol_quiescence_loop)
                     && (!item.summary.has_control_flow_asm || has_protocol_quiescence_loop),
@@ -1584,7 +1596,8 @@ pub(crate) fn verify(
             Some(
                 CppProgressTier::AcyclicSyncTermination
                 | CppProgressTier::BoundedLoopTermination
-                | CppProgressTier::WellFoundedRecursionTermination,
+                | CppProgressTier::WellFoundedRecursionTermination
+                | CppProgressTier::FsmMonotonicCursorTermination,
             ) => tier0_count += 1,
             Some(
                 CppProgressTier::CoroutineFairResumption
@@ -1821,6 +1834,9 @@ pub(crate) fn verify(
                 "ensures field `{expected_field}` was not written/initialized (observed {:?}): {qualified_name} ({target_id})",
                 observed_fields
             )),
+            Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
+                func_violations.push(detail)
+            }
         }
     }
     if !func_violations.is_empty() {
@@ -2401,6 +2417,12 @@ pub(crate) fn verify(
                         p_claims.insert(
                             "interprocedural-well-founded-recursive-closure-verified".to_string(),
                         );
+                    }
+                }
+                CppProgressTier::FsmMonotonicCursorTermination => {
+                    p_claims.insert("cpp_progress.tier0_fsm_cursor_descends".to_string());
+                    if p.closure_verified {
+                        p_claims.insert("interprocedural-closure-verified".to_string());
                     }
                 }
                 CppProgressTier::CoroutineFairResumption
@@ -3100,6 +3122,7 @@ mod tests {
             std_callees: BTreeSet::from(["join".to_string(), "arrive_and_wait".to_string()]),
             external_callees: BTreeSet::new(),
             functional: Default::default(),
+            fsm: None,
             ast_body_sha256: "a".repeat(64),
         };
 
