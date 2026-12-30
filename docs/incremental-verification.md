@@ -276,6 +276,14 @@ action graph, checked artifact digests, linked symbol and assumptions
 are part of the result. Replay validates these bindings without opening
 paths taken from a bundle.
 
+Backend evidence binds the retained action graph's byte length
+(`actions_bytes`) and digest (`actions_sha256`). For each proof, replay
+reads at most one byte beyond the recorded length and rejects a size or
+digest mismatch. Within a single replay, adjacent methods may reuse the
+last validated action summary for the same live digest and the last
+parsed rule for byte-identical live input. Each method still has to
+match its own report.
+
 Before cache lookup on the warm pass the adapter reprocesses the translation
 unit, checks the dependency set, and hashes the live build inputs, image,
 retained generated project and checked outputs. Reconciliation requires each
