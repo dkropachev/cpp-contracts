@@ -19,6 +19,7 @@ use contracts_antt::{AnTTError, AnTTProjectInput, DualKernelVerdict};
 use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
 use contracts_schema::{ProgressRecord, ProofStatus, TIER1_ASYNC_DEFAULT_PREMISES};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::classify::build_progress_record;
 use crate::engine::{AnTTExecutor, VerificationEngine};
@@ -40,11 +41,49 @@ pub fn premise_temporal_formula(premise: &str) -> Option<&'static str> {
 }
 
 /// Verify a Tier 0 `decreases(rank)` obligation through `asynchronous/Temporal.antt::descend`
-/// under BOTH AnTT kernels (zero axioms, zero holes).
+/// under BOTH AnTT kernels (zero axioms, zero holes), enforcing source-linked MIR
+/// loop-rank decrease (#529 G-3).
+///
+/// - If the extracted MIR CFG is acyclic (`is_acyclic == true`), termination holds at rank 0.
+/// - If the CFG contains loops, `mir_safety.loop_progress.strictly_decreasing_vars` MUST
+///   contain the declared `rank_expr` (and `has_unbounded_backedge == false`); otherwise
+///   this fails closed as `ProofStatus::Violated`.
 pub fn verify_decreases_progress<E: AnTTExecutor>(
+    raw: &RawRustFunction,
     engine: &VerificationEngine<E>,
-    _rank_expr: &str,
+    rank_expr: &str,
 ) -> Result<ProgressRecord, VerifyError> {
+    let normalized_rank = rank_expr.trim();
+    if normalized_rank.is_empty() {
+        return build_progress_record(ProofStatus::Violated, Vec::new());
+    }
+    let is_acyclic = raw
+        .mir_safety
+        .get("is_acyclic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_acyclic {
+        let Some(lp) = raw
+            .mir_safety
+            .get("loop_progress")
+            .and_then(Value::as_object)
+        else {
+            return build_progress_record(ProofStatus::Violated, Vec::new());
+        };
+        let unbounded = lp
+            .get("has_unbounded_backedge")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let decreasing: Vec<&str> = lp
+            .get("strictly_decreasing_vars")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if unbounded || !decreasing.contains(&normalized_rank) {
+            return build_progress_record(ProofStatus::Violated, Vec::new());
+        }
+    }
+
     let lib_source = concat!(
         "pub mod Temporal\n",
         "from Prim.Native.Nat use ℕ, zero, suc\n",
@@ -73,12 +112,63 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
     }
 }
 
+/// Validate that an extracted MIR coroutine transition graph (`mir_safety.functional_facts.async_protocol`)
+/// has at least one reachable goal state and no deadlocked active suspension state (#529 G-3).
+fn coroutine_graph_reaches_goal(raw: &RawRustFunction) -> bool {
+    let Some(ap) = raw
+        .mir_safety
+        .get("functional_facts")
+        .and_then(|ff| ff.get("async_protocol"))
+        .and_then(Value::as_object)
+    else {
+        return true;
+    };
+    let goal_states: BTreeSet<u64> = ap
+        .get("goal_states")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    if goal_states.is_empty() {
+        return false;
+    }
+    let active_states: BTreeSet<u64> = ap
+        .get("active_region_states")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let mut rev_adj: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    if let Some(edges) = ap.get("edges").and_then(Value::as_array) {
+        for e in edges {
+            if let (Some(from), Some(to)) = (
+                e.get("from_state").and_then(Value::as_u64),
+                e.get("to_state").and_then(Value::as_u64),
+            ) {
+                rev_adj.entry(to).or_default().push(from);
+            }
+        }
+    }
+    let mut can_reach: BTreeSet<u64> = goal_states.clone();
+    let mut queue: VecDeque<u64> = goal_states.into_iter().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(ps) = rev_adj.get(&cur) {
+            for &p in ps {
+                if can_reach.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    active_states.iter().all(|s| can_reach.contains(s))
+}
+
 /// Verify Tier 1 (async executor defaults) or Tier 2 (explicit per-function/per-trait)
 /// conditional progress obligation via `asynchronous/Temporal.antt`, including BOTH:
-/// 1. Positive composition (`Temporal.antt::compose` / `cases`) establishing `Eventually Target`,
-/// 2. Negative omission counterexample (`Temporal.antt::absent` / `propagate`) proving that
+/// 1. Source-linked coroutine reachability validation against extracted MIR state transitions (#529 G-3),
+/// 2. Positive composition (`Temporal.antt::compose` / `cases`) establishing `Eventually Target`,
+/// 3. Negative omission counterexample (`Temporal.antt::absent` / `propagate`) proving that
 ///    omitting any assumed premise leaves progress refutable!
 pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
+    raw: &RawRustFunction,
     engine: &VerificationEngine<E>,
     premises: &[String],
     target_state: &str,
@@ -92,6 +182,9 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
                 "unknown C-3 progress premise `{p}`"
             )));
         }
+    }
+    if !coroutine_graph_reaches_goal(raw) {
+        return build_progress_record(ProofStatus::Violated, premises.to_vec());
     }
 
     // Build a constructive Temporal.antt certificate for positive progress + omission counterexample.
@@ -163,12 +256,12 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
             }
             return build_progress_record(ProofStatus::Unproved, Vec::new());
         }
-        return verify_conditional_temporal_progress(engine, &prog.assumes, &prog.eventually);
+        return verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually);
     }
 
     // Tier 0: Explicit `decreases(rank)` termination rank
     if let Some(ref rank) = meta.decreases {
-        return verify_decreases_progress(engine, rank);
+        return verify_decreases_progress(raw, engine, rank);
     }
 
     // Tier 1: Automatic async executor defaults (STRICTLY for suspending async fns only!)
@@ -179,7 +272,7 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        return verify_conditional_temporal_progress(engine, &defaults, "Polled");
+        return verify_conditional_temporal_progress(raw, engine, &defaults, "Polled");
     }
 
     // Tier 0: Automatic termination for acyclic synchronous functions with verified-terminating callees
@@ -378,8 +471,17 @@ mod tests {
         assert!(p0a.premises.is_empty());
         assert!(!p0a.discharged_by_safety);
 
-        // Tier 0b: cyclic sync loop with `decreases(remaining)` -> Proved via Temporal.antt::descend
-        let sync_loop = base_fn(false, false);
+        // Tier 0b: cyclic sync loop with verified MIR decreasing `remaining` -> Proved via Temporal.antt::descend
+        let mut sync_loop = base_fn(false, false);
+        sync_loop.mir_safety = json!({
+            "is_acyclic": false,
+            "loop_progress": {
+                "backedge_count": 1,
+                "loop_headers": [1],
+                "strictly_decreasing_vars": ["remaining"],
+                "has_unbounded_backedge": false
+            }
+        });
         let mut dec_meta = base_meta();
         dec_meta.decreases = Some("remaining".into());
         let p0b = evaluate_rust_function_progress(
@@ -393,6 +495,55 @@ mod tests {
         assert_eq!(p0b.outcome, ProofStatus::Proved);
         assert!(p0b.premises.is_empty());
         assert!(!p0b.discharged_by_safety);
+
+        // Negative control (#529 G-3): cyclic loop claiming `decreases(wrong_var)` or unbounded backedge -> Violated!
+        let mut bad_dec_meta = base_meta();
+        bad_dec_meta.decreases = Some("non_decreasing".into());
+        let p0_bad = evaluate_rust_function_progress(
+            &sync_loop,
+            &bad_dec_meta,
+            ProofStatus::Conditional,
+            false,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(p0_bad.outcome, ProofStatus::Violated);
+
+        let unbounded_loop = base_fn(false, false);
+        let p0_unb = evaluate_rust_function_progress(
+            &unbounded_loop,
+            &dec_meta,
+            ProofStatus::Conditional,
+            false,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(p0_unb.outcome, ProofStatus::Violated);
+
+        // Negative control (#529 G-3): deadlocked async coroutine with no reachable goal state -> Violated!
+        let mut deadlocked_async = base_fn(true, false);
+        deadlocked_async.mir_safety = json!({
+            "is_acyclic": false,
+            "functional_facts": {
+                "async_protocol": {
+                    "active_region_states": [0, 1],
+                    "goal_states": [],
+                    "edges": [
+                        { "name": "loop", "from_state": 0, "to_state": 1, "is_goal": false, "is_justice": true },
+                        { "name": "back", "from_state": 1, "to_state": 0, "is_goal": false, "is_justice": false }
+                    ]
+                }
+            }
+        });
+        let p_deadlock = evaluate_rust_function_progress(
+            &deadlocked_async,
+            &base_meta(),
+            ProofStatus::Conditional,
+            true,
+            &engine,
+        )
+        .unwrap();
+        assert_eq!(p_deadlock.outcome, ProofStatus::Violated);
 
         // Sync loop WITHOUT decreases stays Unproved (Tier 1 defaults NEVER apply to sync fns!)
         let p_sync_unproved = evaluate_rust_function_progress(

@@ -4479,6 +4479,10 @@ fn extract_mir_safety<'tcx>(
             "functional_facts",
             safety_analysis::extract_functional_mir_facts(tcx, local_def_id, body),
         ),
+        (
+            "loop_progress",
+            safety_analysis::extract_loop_progress_facts(tcx, body),
+        ),
         ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),

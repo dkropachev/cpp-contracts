@@ -602,20 +602,55 @@ pub(crate) fn extract_doc_contracts_with_traits(
     }
 
     // 3. `#[contract_derives(...)]` on the ADT (only for `#[derive(...)]` expansions),
-    // honoring any temporary `exclude(Trait, reason = "...", fix = "...")` entries.
-    let is_derive_expansion = matches!(
-        tcx.def_span(def_id).ctxt().outer_expn_data().kind,
-        rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Derive, _)
-    );
+    // walking enclosing `impl` ancestors so derive-generated nested helper types
+    // (such as `serde::Deserialize` `__Visitor` / `__FieldVisitor` structs) inherit
+    // the enclosing derived ADT's `#[contract_derives(...)]`, while still honoring
+    // any temporary `exclude(Trait, reason = "...", fix = "...")` entries.
+    let is_derive_expansion = {
+        let mut span = tcx.def_span(def_id);
+        let mut found = false;
+        for _ in 0..8 {
+            let expn = span.ctxt().outer_expn_data();
+            if matches!(
+                expn.kind,
+                rustc_span::ExpnKind::Macro(rustc_span::MacroKind::Derive, _)
+            ) {
+                found = true;
+                break;
+            }
+            if expn.call_site == span || expn.call_site.is_dummy() {
+                break;
+            }
+            span = expn.call_site;
+        }
+        found
+    };
     if is_derive_expansion {
-        if let Some(parent) = parent_impl {
+        let mut candidate_impls: Vec<(DefId, Option<DefId>)> = Vec::new();
+        if let Some(p) = parent_impl {
+            candidate_impls.push((p, impl_trait_id));
+        }
+        let mut cur_ancestor = parent_impl.or(Some(def_id));
+        while let Some(cur) = cur_ancestor {
+            let Some(next) = tcx.opt_parent(cur) else {
+                break;
+            };
+            if matches!(tcx.def_kind(next), rustc_hir::def::DefKind::Impl { .. })
+                && !candidate_impls.iter().any(|(id, _)| *id == next)
+            {
+                let tr = tcx.impl_opt_trait_id(next);
+                candidate_impls.push((next, tr));
+            }
+            cur_ancestor = Some(next);
+        }
+        for (parent, cand_trait_id) in candidate_impls {
             let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
             while let TyKind::Ref(_, inner, _) = self_ty.kind() {
                 self_ty = *inner;
             }
             if let TyKind::Adt(adt_def, _) = self_ty.kind() {
                 if let Some(adt_local) = adt_def.did().as_local() {
-                    let impl_trait_path = impl_trait_id.map(|tid| tcx.def_path_str(tid));
+                    let impl_trait_path = cand_trait_id.map(|tid| tcx.def_path_str(tid));
                     for attr in tcx.get_all_attrs(adt_local) {
                         let Some(doc_sym) = attr.doc_str() else {
                             continue;
@@ -662,6 +697,9 @@ pub(crate) fn extract_doc_contracts_with_traits(
                             }
                         }
                         out.push(format!("cpp-contracts:{rest}"));
+                    }
+                    if !out.is_empty() {
+                        break;
                     }
                 }
             }
@@ -2610,6 +2648,224 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
         ("map_ops", map_ops),
         ("set_ops", set_ops),
         ("async_protocol", async_protocol),
+    ])
+}
+
+/// Extract generic source-linked MIR loop-rank facts (#529 G-3) directly from
+/// `rustc` MIR natural loops so `decreases(rank)` checks real loop-backedge
+/// decrease rather than emitting an unlinked abstract lemma.
+pub(crate) fn extract_loop_progress_facts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+) -> Json {
+    // 1. Map locals to their source debug names (plus parameter fallback names).
+    let mut local_names: HashMap<mir::Local, String> = HashMap::new();
+    for dbg in &body.var_debug_info {
+        if let mir::VarDebugInfoContents::Place(p) = dbg.value {
+            if p.projection.is_empty() {
+                local_names.entry(p.local).or_insert_with(|| dbg.name.as_str().to_string());
+            }
+        }
+    }
+
+    // 2. DFS over reachable non-cleanup blocks to discover backedges and loop headers.
+    let mut color: HashMap<mir::BasicBlock, u8> = HashMap::new(); // 1=on-stack, 2=done
+    let mut backedges: Vec<(mir::BasicBlock, mir::BasicBlock)> = Vec::new();
+    let mut stack: Vec<(mir::BasicBlock, Vec<mir::BasicBlock>)> = Vec::new();
+
+    let non_cleanup_succs = |bb: mir::BasicBlock| -> Vec<mir::BasicBlock> {
+        body.basic_blocks[bb]
+            .terminator()
+            .successors()
+            .filter(|s| !body.basic_blocks[*s].is_cleanup)
+            .collect()
+    };
+
+    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        color.insert(mir::START_BLOCK, 1);
+        stack.push((mir::START_BLOCK, non_cleanup_succs(mir::START_BLOCK)));
+        while let Some((cur, mut rem)) = stack.pop() {
+            if let Some(next) = rem.pop() {
+                stack.push((cur, rem));
+                match color.get(&next).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(next, 1);
+                        stack.push((next, non_cleanup_succs(next)));
+                    }
+                    1 => {
+                        backedges.push((cur, next));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(cur, 2);
+            }
+        }
+    }
+
+    if backedges.is_empty() {
+        return Json::obj(vec![
+            ("backedge_count", Json::Uint(0)),
+            ("loop_headers", Json::Arr(Vec::new())),
+            ("strictly_decreasing_vars", Json::Arr(Vec::new())),
+            ("has_unbounded_backedge", Json::Bool(false)),
+        ]);
+    }
+
+    // 3. Collect natural-loop blocks for all backedges (reverse reachability from latch to header).
+    let mut preds: HashMap<mir::BasicBlock, Vec<mir::BasicBlock>> = HashMap::new();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        for succ in data.terminator().successors() {
+            if !body.basic_blocks[succ].is_cleanup {
+                preds.entry(succ).or_default().push(bb);
+            }
+        }
+    }
+
+    let mut loop_blocks: HashSet<mir::BasicBlock> = HashSet::new();
+    let mut headers: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for &(latch, header) in &backedges {
+        headers.insert(header.as_u32());
+        loop_blocks.insert(header);
+        if loop_blocks.insert(latch) {
+            let mut work = vec![latch];
+            while let Some(n) = work.pop() {
+                if n == header {
+                    continue;
+                }
+                if let Some(ps) = preds.get(&n) {
+                    for &p in ps {
+                        if loop_blocks.insert(p) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Inspect loop blocks for strictly decreasing rank mutations vs non-decreasing/increasing mutations.
+    let mut decreased: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut increased_or_reset: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut has_iterator_next = false;
+
+    for &bb in &loop_blocks {
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (dest, rval) = assign.as_ref();
+            let dest_name = local_names.get(&dest.local).cloned();
+            match rval {
+                Rvalue::BinaryOp(op, ops) => {
+                    let is_pos_const = |o: &mir::Operand<'tcx>| -> bool {
+                        match o {
+                            mir::Operand::Constant(c) => c
+                                .const_
+                                .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())
+                                .is_some_and(|v| v > 0),
+                            _ => false,
+                        }
+                    };
+                    let lhs_local = match &ops.0 {
+                        mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
+                            Some(p.local)
+                        }
+                        _ => None,
+                    };
+                    let lhs_name = lhs_local.and_then(|l| local_names.get(&l).cloned());
+                    if matches!(
+                        op,
+                        mir::BinOp::Sub | mir::BinOp::SubUnchecked | mir::BinOp::SubWithOverflow
+                    ) && is_pos_const(&ops.1)
+                    {
+                        if let Some(name) = lhs_name.or(dest_name) {
+                            decreased.insert(name);
+                        }
+                    } else if matches!(op, mir::BinOp::Shr | mir::BinOp::ShrUnchecked | mir::BinOp::Div)
+                        && is_pos_const(&ops.1)
+                    {
+                        if let Some(name) = lhs_name.or(dest_name) {
+                            decreased.insert(name);
+                        }
+                    } else if matches!(
+                        op,
+                        mir::BinOp::Add | mir::BinOp::AddUnchecked | mir::BinOp::AddWithOverflow
+                    ) && is_pos_const(&ops.1)
+                    {
+                        if let Some(name) = dest_name {
+                            increased_or_reset.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
+            if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                let path = tcx.def_path_str(*did);
+                if path.ends_with("::saturating_sub") || path.ends_with("::checked_sub") {
+                    if let Some(arg0) = args.first() {
+                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = &arg0.node {
+                            if let Some(name) = local_names.get(&p.local) {
+                                decreased.insert(name.clone());
+                            }
+                        }
+                    }
+                } else if path.ends_with("::advance")
+                    || path.ends_with("::split_at")
+                    || path.ends_with("::split_first")
+                {
+                    if let Some(arg0) = args.first() {
+                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = &arg0.node {
+                            if let Some(name) = local_names.get(&p.local) {
+                                decreased.insert(format!("{name}.len"));
+                                decreased.insert(name.clone());
+                            }
+                        }
+                    }
+                } else if path.contains("Iterator::next")
+                    || path.ends_with("::next")
+                    || path.contains("Range")
+                {
+                    has_iterator_next = true;
+                    if let Some(arg0) = args.first() {
+                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = &arg0.node {
+                            if let Some(name) = local_names.get(&p.local) {
+                                decreased.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_iterator_next {
+        decreased.insert("iter.len".to_string());
+    }
+    let strictly_decreasing: Vec<String> = decreased
+        .into_iter()
+        .filter(|v| !increased_or_reset.contains(v))
+        .collect();
+    let has_unbounded_backedge = strictly_decreasing.is_empty();
+
+    Json::obj(vec![
+        ("backedge_count", Json::Uint(backedges.len() as u128)),
+        (
+            "loop_headers",
+            Json::Arr(headers.into_iter().map(|h| Json::Uint(h as u128)).collect()),
+        ),
+        (
+            "strictly_decreasing_vars",
+            Json::Arr(strictly_decreasing.into_iter().map(Json::Str).collect()),
+        ),
+        ("has_unbounded_backedge", Json::Bool(has_unbounded_backedge)),
     ])
 }
 

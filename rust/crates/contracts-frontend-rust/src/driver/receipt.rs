@@ -503,7 +503,6 @@ pub fn parse_driver_output(
     let extraction: RawDriverExtraction = serde_json::from_str(raw_json)?;
     check_envelope(&extraction, expected_nonce, profile)?;
     let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
-    let mut seen_paths = BTreeSet::new();
     let mut seen_hashes = BTreeSet::new();
     let mut staged: Vec<(usize, String, Option<String>, Option<ContractMetadata>)> =
         Vec::with_capacity(extraction.functions.len());
@@ -515,7 +514,11 @@ pub fn parse_driver_output(
                 f.qualified_name
             )));
         }
-        if !seen_paths.insert(&f.def_path) || !seen_hashes.insert(&f.def_hash) {
+        // Key uniqueness on rustc's canonical `DefPathHash`: two trait impls over
+        // distinct major versions of the same Cargo dependency (e.g. `num-bigint` 0.3
+        // and 0.4) legitimately share a pretty-printed `def_path` while carrying
+        // distinct `def_hash` identities.
+        if !seen_hashes.insert(&f.def_hash) {
             return Err(Error::Driver(format!(
                 "duplicate rustc definition {}",
                 f.qualified_name
