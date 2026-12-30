@@ -245,12 +245,11 @@ jobs:
                 -p contracts-verify \
                 -p contracts-incremental \
                 -p contracts-exec \
-                -p contracts-gate \
-                -p contracts-cli
+                -p contracts-gate
 
               # Match the installed binaries used by downstream C++ repositories.
               ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
-                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp
+                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp -p contracts-cli
 
               cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
               CLI=/workspace/rust/target-container/debug/contracts
