@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::deployment::{
+    inspect_linked_elf64_binary, inspect_shared_library_elf64, parse_scoped_linked_evidence,
+    verify_binary_deployment_certificate, verify_binary_deployment_certificate_fingerprint,
+    verify_linked_binary_deployment, AuditedBinarySummary, AuditedDynamicLibrary,
+    AuditedStaticArchive, BinaryDeploymentCertificate, BinaryDeploymentVerifyOptions,
+    LinkedElf64BinaryInspection, LinkedTargetBinding, SharedLibraryInspection,
+};
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
