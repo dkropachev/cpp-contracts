@@ -1940,3 +1940,133 @@ void bad_barrier() { __asm__ volatile ("nop" ::: "memory"); }
     ]);
     assert_eq!(bad_code, ExitCode::GateFailed, "expected fail-closed: {bad_err}");
 }
+
+#[test]
+fn exec_conc_source_coro_lowering_delegation_and_end_to_end() {
+    use clap::Parser;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Verify `--source`, `--function`, `--include-dir`, and `--flag` are forwarded in delegated container argv.
+    let parsed = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--format",
+        "json",
+        "exec",
+        "conc",
+        "--profile",
+        "o3",
+        "--source",
+        "src/coro.cc",
+        "--function",
+        "my_coro",
+        "--include-dir",
+        "include",
+        "--flag=-fno-exceptions",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed, eargs, root).unwrap();
+        assert!(argv.contains(&"--source".to_string()));
+        assert!(argv.contains(&"/workspace/src/coro.cc".to_string()));
+        assert!(argv.contains(&"--function".to_string()));
+        assert!(argv.contains(&"my_coro".to_string()));
+        assert!(argv.contains(&"--include-dir".to_string()));
+        assert!(argv.contains(&"/workspace/include".to_string()));
+        assert!(argv.contains(&"--flag".to_string()));
+        assert!(argv.contains(&"-fno-exceptions".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 2. If clang++ is present (container CI / dev), run `contracts exec conc --source`
+    //    end-to-end against a real C++20 coroutine with RAII locals + HALO caller.
+    let Ok(_) = contracts_exec::llvm_ir::extract::discover_compiler("clang++") else {
+        return;
+    };
+    let src_path = root.join("cli_coro.cc");
+    fs::write(
+        &src_path,
+        r#"
+#include <coroutine>
+extern "C" void raii_log(int tag) noexcept;
+struct Guard {
+    int id;
+    explicit Guard(int i) noexcept : id(i) { raii_log(id); }
+    ~Guard() noexcept { raii_log(-id); }
+};
+struct SuspendPure {
+    int delta;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    int await_resume() const noexcept { return delta; }
+};
+struct Task {
+    struct promise_type {
+        int result = 0;
+        Task get_return_object() noexcept { return Task{std::coroutine_handle<promise_type>::from_promise(*this)}; }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_value(int v) noexcept { result = v; }
+        void unhandled_exception() noexcept {}
+    };
+    std::coroutine_handle<promise_type> h;
+    ~Task() noexcept { if (h) h.destroy(); }
+};
+Task cli_coro_raii(int x) {
+    Guard g1(1);
+    int r1 = co_await SuspendPure{x + 1};
+    Guard g2(2);
+    int r2 = co_await SuspendPure{r1 + 2};
+    co_return r1 + r2;
+}
+"#,
+    )
+    .unwrap();
+
+    let root_s = root.to_str().unwrap();
+    let src_s = src_path.to_str().unwrap();
+    let (code, out, err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "exec",
+        "conc",
+        "--source",
+        src_s,
+        "--function",
+        "cli_coro_raii",
+        "--profile",
+        "release",
+        "--json",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "stderr={err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["all_passed"], true);
+    assert_eq!(v["opt_profile"], "-O2");
+    assert_eq!(v["witnesses"].as_array().unwrap().len(), 1);
+    assert_eq!(v["witnesses"][0]["spill_reload_preserved"], true);
+    assert_eq!(v["witnesses"][0]["destroy_lifo_order_preserved"], true);
+    assert_eq!(v["witnesses"][0]["halo_domination_preserved"], true);
+    assert_eq!(v["witnesses"][0]["elf_bindings_verified"], true);
+
+    // Negative CLI control: non-existent function filter fails closed (`GateFailed`)
+    let (bad_code, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "exec",
+        "conc",
+        "--source",
+        src_s,
+        "--function",
+        "nonexistent_coro",
+        "--json",
+    ]);
+    assert_eq!(bad_code, ExitCode::GateFailed);
+}

@@ -876,6 +876,79 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             let dst = reg_op(reg, default_bits, has_rex, start)?;
             make("movsxd", vec![dst, rm], default_bits, None, "x86-64", cur.pos)
         }
+        // `push imm32` (68) / `push imm8` (6A)
+        0x68 => {
+            let imm = cur.i32()? as i128;
+            make(
+                "push",
+                vec![Operand::Imm {
+                    value: imm,
+                    bits: 32,
+                    signed: true,
+                }],
+                64,
+                None,
+                "x86-64",
+                cur.pos,
+            )
+        }
+        0x6A => {
+            let imm = cur.i8()? as i128;
+            make(
+                "push",
+                vec![Operand::Imm {
+                    value: imm,
+                    bits: 8,
+                    signed: true,
+                }],
+                64,
+                None,
+                "x86-64",
+                cur.pos,
+            )
+        }
+        // `imul r, r/m, imm32` (69) / `imul r, r/m, imm8` (6B)
+        0x69 => {
+            let (reg, rm) =
+                decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
+            let dst = reg_op(reg, default_bits, has_rex, start)?;
+            let imm = if default_bits == 16 {
+                Operand::Imm {
+                    value: (cur.u16()? as i16) as i128,
+                    bits: 16,
+                    signed: true,
+                }
+            } else {
+                Operand::Imm {
+                    value: cur.i32()? as i128,
+                    bits: 32,
+                    signed: true,
+                }
+            };
+            make("imul", vec![dst, rm, imm], default_bits, None, "x86-64", cur.pos)
+        }
+        0x6B => {
+            let (reg, rm) =
+                decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
+            let dst = reg_op(reg, default_bits, has_rex, start)?;
+            let imm = cur.i8()? as i128;
+            make(
+                "imul",
+                vec![
+                    dst,
+                    rm,
+                    Operand::Imm {
+                        value: imm,
+                        bits: 8,
+                        signed: true,
+                    },
+                ],
+                default_bits,
+                None,
+                "x86-64",
+                cur.pos,
+            )
+        }
         // `jcc rel8`: 70..7F
         0x70..=0x7F => {
             let cc = COND_CODES[(op - 0x70) as usize];

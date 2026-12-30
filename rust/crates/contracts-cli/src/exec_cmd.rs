@@ -8,9 +8,10 @@
 
 use contracts_antt::AnTTRunner;
 use contracts_exec::concurrency_lowering::run_concurrency_lowering_pipeline;
+use contracts_exec::coro_lowering::compile_and_validate_coroutine_source;
 use contracts_exec::llvm_ir::{
-    extract_llvm_ir, extract_validation_fixture, verify_llvm_correspondence_dual_kernel,
-    BuildProfile, SourceFunctionSpec,
+    discover_compiler, extract_llvm_ir, extract_validation_fixture, probe_compiler_identity,
+    verify_llvm_correspondence_dual_kernel, BuildProfile, SourceFunctionSpec,
 };
 use contracts_exec::matrix::{
     build_canonical_matrix_fixture, evaluate_executable_matrix, verify_matrix_dual_kernel,
@@ -243,6 +244,10 @@ pub fn build_delegated_exec_args(
             pilot,
             lang,
             profile,
+            source,
+            function,
+            include_dirs,
+            extra_flags,
             compiler_bin,
             ..
         } => {
@@ -255,6 +260,24 @@ pub fn build_delegated_exec_args(
             sub.push(lang_str(lang).to_string());
             sub.push("--profile".to_string());
             sub.push(profile.clone());
+            if let Some(ref s) = source {
+                let mapped = map_path_to_container(s, repo_root, "--source")?;
+                sub.push("--source".to_string());
+                sub.push(mapped);
+            }
+            if let Some(ref f) = function {
+                sub.push("--function".to_string());
+                sub.push(f.clone());
+            }
+            for inc in include_dirs {
+                let mapped = map_path_to_container(inc, repo_root, "--include-dir")?;
+                sub.push("--include-dir".to_string());
+                sub.push(mapped);
+            }
+            for fl in extra_flags {
+                sub.push("--flag".to_string());
+                sub.push(fl.clone());
+            }
             if let Some(ref cb) = compiler_bin {
                 let mapped = map_path_to_container(cb, repo_root, "--compiler-bin")?;
                 sub.push("--compiler-bin".to_string());
@@ -766,6 +789,10 @@ pub fn run<W1: Write, W2: Write>(
             pilot: _,
             lang,
             profile,
+            source,
+            function,
+            include_dirs,
+            extra_flags,
             json,
             compiler_bin,
             antt_bin,
@@ -773,6 +800,120 @@ pub fn run<W1: Write, W2: Write>(
             antt_root,
         } => {
             let fmt = if *json { OutputFormat::Json } else { cli.format };
+            if let Some(src_path) = source.as_deref() {
+                match maybe_delegate_container(cli, args, &root, false, false, out, err) {
+                    Ok(Some(code)) => return code,
+                    Ok(None) => {}
+                    Err(msg) => {
+                        let _ = writeln!(err, "contracts exec conc: {msg}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                }
+                let compiler_path = match compiler_bin {
+                    Some(p) => p.clone(),
+                    None => match discover_compiler("clang++") {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = writeln!(err, "contracts exec conc: {e}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    },
+                };
+                let compiler = match probe_compiler_identity(&compiler_path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts exec conc: {e}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                };
+                let opt_flag = match profile.as_str() {
+                    "o3" | "O3" | "-O3" => "-O3",
+                    _ => "-O2",
+                };
+                let inc_refs: Vec<&Path> = include_dirs.iter().map(PathBuf::as_path).collect();
+                return match compile_and_validate_coroutine_source(
+                    &compiler,
+                    src_path,
+                    opt_flag,
+                    extra_flags,
+                    &inc_refs,
+                    function.as_deref(),
+                ) {
+                    Ok((report, _, _, _)) => {
+                        if let Err(msg) = write_output_artifact(
+                            cli.output.as_deref(),
+                            "coro-lowering-witness.json",
+                            &report,
+                        ) {
+                            let _ = writeln!(err, "contracts exec conc: {msg}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                        let witness_lines: Vec<String> = report
+                            .witnesses
+                            .iter()
+                            .map(|w| {
+                                format!(
+                                    "  - {} (suspends={}, slots={}, halo={}, elf_syms={}, witness_sha256={})",
+                                    w.coro_name,
+                                    w.non_final_suspension_count,
+                                    w.spilled_slots.len(),
+                                    w.halo_elisions.len(),
+                                    w.elf_bindings.len(),
+                                    &w.witness_sha256[..16],
+                                )
+                            })
+                            .collect();
+                        let human = format!(
+                            "contracts exec conc --source {} ({}): {} coroutine(s) verified (all_passed={}, report_sha256={})\n{}\n",
+                            report.source_path,
+                            report.opt_profile,
+                            report.witnesses.len(),
+                            report.all_passed,
+                            report.report_sha256,
+                            witness_lines.join("\n"),
+                        );
+                        let md = format!(
+                            "# LLVM Coroutine Lowering & HALO Preservation\n\n- **Source:** `{}`\n- **Profile:** `{}`\n- **Coroutines Verified:** {}\n- **All Passed:** `{}`\n- **Pre-Split IR SHA-256:** `{}`\n- **Post-Split IR SHA-256:** `{}`\n- **ELF64 Object SHA-256:** `{}`\n- **Report SHA-256:** `{}`\n\n{}\n",
+                            report.source_path,
+                            report.opt_profile,
+                            report.witnesses.len(),
+                            report.all_passed,
+                            report.pre_split_ir_sha256,
+                            report.post_split_ir_sha256,
+                            report.object_sha256,
+                            report.report_sha256,
+                            witness_lines.join("\n"),
+                        );
+                        render_output(fmt, cli.quiet, &report, &human, &md, out);
+                        if report.all_passed {
+                            ExitCode::Pass
+                        } else {
+                            ExitCode::GateFailed
+                        }
+                    }
+                    Err(
+                        contracts_exec::ExecError::Concurrency(msg)
+                        | contracts_exec::ExecError::X86Violation(msg)
+                        | contracts_exec::ExecError::X86Unsupported(msg)
+                        | contracts_exec::ExecError::Elf(msg)
+                        | contracts_exec::ExecError::ReceiptIntegrity(msg),
+                    ) => {
+                        let _ = writeln!(err, "contracts exec conc: coroutine lowering check failed: {msg}");
+                        ExitCode::GateFailed
+                    }
+                    Err(contracts_exec::ExecError::Decode { offset, message, .. }) => {
+                        let _ = writeln!(
+                            err,
+                            "contracts exec conc: x86-64 decode failed at 0x{offset:x}: {message}"
+                        );
+                        ExitCode::GateFailed
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts exec conc: {e}");
+                        ExitCode::ToolOrIntegrityError
+                    }
+                };
+            }
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
             match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {
