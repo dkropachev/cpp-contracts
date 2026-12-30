@@ -23,7 +23,7 @@ Never average weak and strong proofs together. Report the stacked breakdown acro
 
 | Level | Metric | JSON Source / Kind | What it establishes |
 | --- | --- | --- | --- |
-| **L0** | **Declaration & Hygiene** | `evidence_coverage.declaration_only` (`by_kind.declaration`) | Sidecar/annotation is attached, bound to live source, lint-clean, and deleted/pure-virtual declarations are verified non-callable. |
+| **L0** | **Declaration & Hygiene** | `evidence_coverage.declaration_only` (`by_kind.declaration`), verdicts `non-callable` / `interface-contract` / `assumed-boundary` | Sidecar/annotation is attached, bound to live source, lint-clean, and non-body declarations are classified into single-meaning verdicts (`= delete` -> `non-callable`, `= 0` -> `interface-contract`, `#219`-backed `extern` -> `assumed-boundary`), strictly disjoint from executable L1/L3/L4 counts. |
 | **L1** | **Exit / Cleanup / Boundary Safety** | `by_kind.exit` (plus `ownership`, `source-safety`) | Exception-safety (`throws false` compliance), panic/unwind LIFO RAII / `Drop` cleanup, coroutine/async frame cleanup, and `#219` FFI/external boundary accounting. |
 | **L2** | **Concrete Spec Ratio** *(anti-vanity metric)* | `targets_with_concrete_functional_clauses / total_annotated_targets` | Fraction of targets carrying real `requires`/`ensures`/`model` functional specifications rather than opaque placeholder annotations (`//@ antt`). High proof rates over opaque specs are vanity coverage. |
 | **L3** | **Functional Source Contract** | `evidence_coverage.source_only + evidence_coverage.source_and_preservation` (`by_kind["source-contract"]`, `member-equation`, `finite-decision`) | Actual input-output behavior and state invariants proved directly from the real AST/MIR via constructive AnTT. |
@@ -62,6 +62,28 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 | **Clean-vs-Incremental Replay Equivalence** | `equivalence.equivalent` (`mismatches == []`) and `--verify-against-source --strict` replay pass | Must be **100%** (`true`): warm incremental runs must produce semantically identical verdicts, assumptions, boundaries, and obligations to a clean cold run. |
 | **Warm Cache Hit Rate** | `gate_report.budget.summary.warm_cache_hit_rate` (`warm_cache_hits / total_targets`) | Fraction of full `Conditional`/`Proved` targets reused from the content-addressed proof cache on a warm pass (target threshold `>= 0.85`). Naturally remains low while most targets have only L1/L3 evidence without L4 preservation. |
 | **Cold / Warm Time & Peak RSS Budgets** | `clean_elapsed_ms`, `warm_elapsed_ms`, `gate_report.budget.checks` (`peak_memory_kib`) | Verifies that whole-library verification and replay stay within declared CI wall-clock and memory limits. |
+
+---
+
+## Single-Meaning Verdict Taxonomy
+
+Every target carries a single unambiguous `ProofStatus` (strictly disjoint from `AnnotationStatus` `ready` / `pending`):
+
+| Verdict | Scope | Cached (`Full`)? | Blocks Gate? | Meaning & Required Evidence |
+| --- | --- | --- | --- | --- |
+| `proved` | Executable body | Yes | No | Implemented definition with real body proved at both L3 (`source-contract`) and L4 (`preservation`) with zero external assumptions and zero active `#219` boundaries. |
+| `conditional` | Executable body | Yes | No | Implemented definition with real body proved at L3 + L4 under explicit assumptions or active `#219` boundaries (`unconditional_proved == false`). |
+| `non-callable` | Non-body declaration (`L0`) | Yes | No | Explicitly deleted C++ declaration (`= delete`), verified statically uncallable by Clang AST (`explicitlyDeleted == true`) + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). Zero runtime code; never inflates L1/L3/L4. |
+| `interface-contract` | Non-body declaration (`L0`) | Yes | No | Pure-virtual / abstract interface declaration (`= 0` or bodyless trait method), verified by Clang AST (`pure == true`) + well-formed contract + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). Concrete overrides refine it separately; never inflates L1/L3/L4. |
+| `assumed-boundary` | Non-body declaration (`L0`) | Yes | No *(caps `unconditional_proved = false`)* | Bodyless `extern` / foreign ABI declaration explicitly registered in `#219` `boundaries.toml` with required assumptions + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). An unregistered bodyless `extern` MUST stay `unproved`. |
+| `unproved` | Missing / partial proof | **Never** | **Yes** | Target lacks a complete proof (including unregistered bodyless `extern` declarations or targets with only L1/L3 partial evidence under `ProofScope::Full`). |
+| `unsupported` | Verifier gap | **Never** | **Yes** | Actual verifier gap on code that needs a proof (e.g. unverified compiler/runtime construct or incomplete dependency closure). Always blocks `whole_project_complete`. |
+| `violated` | Refuted contract | **Never** | **Yes** | Concrete counterexample or contract violation detected. |
+| `tool-error` | Infrastructure failure | **Never** | **Yes** | Tooling, toolchain, or integrity error (exit code `2`). |
+
+**Overall Verdict Precedence:**
+`tool-error` > `violated` > `unsupported` > `unproved` > `conditional` *(if any `conditional`, any `assumed-boundary`, or any `#219` boundary entry is present)* > `proved`.
+`non-callable` and `interface-contract` never drag `overall_verdict` to `unsupported` or `unproved`, and `Kind::Declaration` can never be mixed with any executable `Kind` (`exit`, `source-contract`, `preservation`, `progress`).
 
 ---
 

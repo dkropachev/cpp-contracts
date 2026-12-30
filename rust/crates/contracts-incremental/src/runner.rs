@@ -71,9 +71,7 @@ fn stage_cache_entry(
     row: usize,
 ) -> Result<String, IncrementalError> {
     let storable = match prepared.inputs().proof_scope {
-        ProofScope::Full | ProofScope::SourceProofs => {
-            matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-        }
+        ProofScope::Full | ProofScope::SourceProofs => out.outcome.is_discharged(),
         ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
     };
     if !storable {
@@ -672,7 +670,7 @@ where
             // Look up in CacheStore (tampered/swapped entries fail closed immediately!).
             if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
-                if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                if hit.outcome.is_discharged() {
                     profile_checked_count += 1;
                 }
                 bundled_targets.push(BundledTargetVerdict {
@@ -709,9 +707,14 @@ where
             {
                 out.outcome = ProofStatus::Conditional;
             }
-            if cfg.proof_scope == ProofScope::SourceContracts
-                && matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+            if out.outcome == ProofStatus::AssumedBoundary
+                && (assumptions.is_empty() || matched_boundaries.is_empty())
             {
+                return Err(IncrementalError::Validation(format!(
+                    "refusing unregistered `assumed-boundary` without #219 boundary match and assumptions for `{tid}`"
+                )));
+            }
+            if cfg.proof_scope == ProofScope::SourceContracts && out.outcome.is_discharged() {
                 return Err(IncrementalError::Validation(format!(
                     "refusing stage conflation: source-contracts checker returned `{}` for `{tid}`",
                     out.outcome
@@ -732,7 +735,7 @@ where
                 bundled_targets.len(),
             )?;
 
-            if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+            if out.outcome.is_discharged() {
                 profile_checked_count += 1;
             }
 
@@ -968,14 +971,16 @@ fn compute_overall_verdict(
     {
         return ProofStatus::Unsupported;
     }
-    if targets.iter().all(|t| {
-        t.annotation_status == AnnotationStatus::Ready
-            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-    }) {
+    if targets
+        .iter()
+        .all(|t| t.annotation_status == AnnotationStatus::Ready && t.outcome.is_discharged())
+    {
         if boundary_entry_count > 0
             || targets.iter().any(|t| {
-                t.outcome == ProofStatus::Conditional
-                    || !t.assumptions.is_empty()
+                matches!(
+                    t.outcome,
+                    ProofStatus::Conditional | ProofStatus::AssumedBoundary
+                ) || !t.assumptions.is_empty()
                     || !t.matched_boundaries.is_empty()
             })
         {
@@ -1351,7 +1356,7 @@ where
 
             if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
-                if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                if hit.outcome.is_discharged() {
                     *checked_by_profile.entry(pid.clone()).or_insert(0) += 1;
                 }
                 bundled_targets.push(BundledTargetVerdict {
@@ -1412,9 +1417,15 @@ where
             {
                 out.outcome = ProofStatus::Conditional;
             }
-            if cfg.proof_scope == ProofScope::SourceContracts
-                && matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+            if out.outcome == ProofStatus::AssumedBoundary
+                && (item.assumptions.is_empty() || item.matched_boundaries.is_empty())
             {
+                return Err(IncrementalError::Validation(format!(
+                    "refusing unregistered `assumed-boundary` without #219 boundary match and assumptions for `{}`",
+                    item.target_id
+                )));
+            }
+            if cfg.proof_scope == ProofScope::SourceContracts && out.outcome.is_discharged() {
                 return Err(IncrementalError::Validation(format!(
                     "refusing stage conflation: source-contracts checker returned `{}` for `{}`",
                     out.outcome, item.target_id
@@ -1435,7 +1446,7 @@ where
                 bundled_targets.len(),
             )?;
 
-            if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+            if out.outcome.is_discharged() {
                 *checked_by_profile
                     .entry(item.profile_id.clone())
                     .or_insert(0) += 1;
@@ -2029,7 +2040,7 @@ where
 
             if let Some(hit) = store.lookup(&prepared)? {
                 cache_hits += 1;
-                if matches!(hit.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                if hit.outcome.is_discharged() {
                     *checked_by_profile.entry(pid.clone()).or_insert(0) += 1;
                 }
                 bundled_targets.push(BundledTargetVerdict {
@@ -2096,9 +2107,15 @@ where
         {
             out.outcome = ProofStatus::Conditional;
         }
-        if cfg.proof_scope == ProofScope::SourceContracts
-            && matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+        if out.outcome == ProofStatus::AssumedBoundary
+            && (item.assumptions.is_empty() || item.matched_boundaries.is_empty())
         {
+            return Err(IncrementalError::Validation(format!(
+                "refusing unregistered `assumed-boundary` without #219 boundary match and assumptions for `{}`",
+                item.target.id
+            )));
+        }
+        if cfg.proof_scope == ProofScope::SourceContracts && out.outcome.is_discharged() {
             return Err(IncrementalError::Validation(format!(
                 "refusing stage conflation: source-contracts checker returned `{}` for `{}`",
                 out.outcome, item.target.id
@@ -2116,7 +2133,7 @@ where
             &mut pending_stores,
             bundled_targets.len(),
         )?;
-        if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+        if out.outcome.is_discharged() {
             *checked_by_profile
                 .entry(item.closure.profile_id.clone())
                 .or_insert(0) += 1;

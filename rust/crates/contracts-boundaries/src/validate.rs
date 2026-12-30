@@ -13,9 +13,10 @@ use std::sync::OnceLock;
 use crate::error::{BoundaryError, PolicyViolation};
 use crate::model::{
     BoundaryEntry, BoundaryRegistry, ALLOWED_BOUNDARY_VERDICTS, ALL_VERDICTS,
-    ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_KINDS, NATIVE_CATEGORIES,
-    NATIVE_REGISTRY_KIND, REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES,
-    SEASTAR_CANONICAL_CATEGORIES, SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
+    ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_KINDS,
+    CORE_ALLOWED_BOUNDARY_VERDICTS, CORE_VERDICTS, NATIVE_CATEGORIES, NATIVE_REGISTRY_KIND,
+    REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES, SEASTAR_CANONICAL_CATEGORIES,
+    SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
 };
 
 fn entry_id_re() -> &'static Regex {
@@ -184,14 +185,16 @@ pub fn validate_registry(
             ));
         }
         Some(vocab) => {
-            check_exact_set(
+            check_bounded_set(
                 &vocab.all,
+                CORE_VERDICTS,
                 ALL_VERDICTS,
                 "verdict_vocabulary.all",
                 &mut violations,
             );
-            check_exact_set(
+            check_bounded_set(
                 &vocab.allowed_for_boundaries,
+                CORE_ALLOWED_BOUNDARY_VERDICTS,
                 ALLOWED_BOUNDARY_VERDICTS,
                 "verdict_vocabulary.allowed_for_boundaries",
                 &mut violations,
@@ -814,6 +817,29 @@ pub fn validate_registry(
         entry_count: registry.entries.len(),
         covered_issues: covered_issues.into_iter().collect(),
     })
+}
+
+fn check_bounded_set(
+    actual: &[String],
+    required_subset: &[&str],
+    allowed_superset: &[&str],
+    label: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let req_set: BTreeSet<&str> = required_subset.iter().copied().collect();
+    let allow_set: BTreeSet<&str> = allowed_superset.iter().copied().collect();
+    if actual.len() != actual_set.len()
+        || !req_set.is_subset(&actual_set)
+        || !actual_set.is_subset(&allow_set)
+    {
+        violations.push(PolicyViolation::new(
+            "invalid_verdict_vocabulary",
+            format!(
+                "{label} must contain unique entries with required {req_set:?} and subset of {allow_set:?}"
+            ),
+        ));
+    }
 }
 
 fn check_exact_set(

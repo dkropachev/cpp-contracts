@@ -976,7 +976,7 @@ pub fn export_replay_bundle_from_run(
                     cache_hit: false,
                     target_sha256: String::new(),
                 };
-                if matches!(row.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                if row.outcome.is_discharged() {
                     if let Some(p) = profiles.get_mut(&report_profile) {
                         p.checked_targets += 1;
                     }
@@ -993,8 +993,12 @@ pub fn export_replay_bundle_from_run(
                     ProofStatus::Unsupported
                 } else if targets.iter().any(|t| t.outcome == ProofStatus::Unproved) {
                     ProofStatus::Unproved
-                } else if targets.iter().any(|t| t.outcome == ProofStatus::Conditional)
-                    || boundary_entry_count > 0
+                } else if targets.iter().any(|t| {
+                    matches!(
+                        t.outcome,
+                        ProofStatus::Conditional | ProofStatus::AssumedBoundary
+                    )
+                }) || boundary_entry_count > 0
                 {
                     ProofStatus::Conditional
                 } else {
@@ -1562,20 +1566,16 @@ pub fn replay_bundle_with_manifest(
             )));
         }
 
-        // Stage separation: Pending annotations NEVER claim Proved/Conditional.
-        if t.annotation_status == AnnotationStatus::Pending
-            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-        {
+        // Stage separation: Pending annotations NEVER claim discharged verdicts.
+        if t.annotation_status == AnnotationStatus::Pending && t.outcome.is_discharged() {
             return Err(IncrementalError::Replay(format!(
                 "stage conflation rejected: pending target `{}` claims outcome `{}`",
                 t.target_id, t.outcome
             )));
         }
 
-        // Scope separation: source-contracts NEVER claims Proved/Conditional.
-        if manifest.proof_scope == ProofScope::SourceContracts
-            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-        {
+        // Scope separation: source-contracts NEVER claims discharged verdicts.
+        if manifest.proof_scope == ProofScope::SourceContracts && t.outcome.is_discharged() {
             return Err(IncrementalError::Replay(format!(
                 "scope conflation rejected: source-contracts target `{}` claims outcome `{}`",
                 t.target_id, t.outcome
@@ -1592,10 +1592,26 @@ pub fn replay_bundle_with_manifest(
             )));
         }
 
+        // Unregistered assumed-boundary rejected fail-closed.
+        if t.outcome == ProofStatus::AssumedBoundary
+            && (t.assumptions.is_empty() || t.matched_boundaries.is_empty())
+        {
+            return Err(IncrementalError::Replay(format!(
+                "unregistered assumed-boundary rejected: target `{}` requires matched #219 boundary and explicit assumptions",
+                t.target_id
+            )));
+        }
+
         let evidence = crate::obligations::Evidence::from_row(t)?;
+        if t.outcome.is_declaration_discharged() && evidence.is_none() {
+            return Err(IncrementalError::Replay(format!(
+                "forged declaration verdict rejected: target `{}` with outcome `{}` lacks bound DeclarationWitness evidence",
+                t.target_id, t.outcome
+            )));
+        }
         evidence_coverage.record(evidence.as_ref());
-        // Required check receipts for Proved/Conditional outcomes!
-        if matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+        // Required check receipts for all discharged outcomes!
+        if t.outcome.is_discharged() {
             validate_required_check_receipts(&t.checks, manifest.proof_scope, t.outcome)?;
             *checked_by_profile.entry(t.profile_id.clone()).or_insert(0) += 1;
         }
@@ -1614,10 +1630,7 @@ pub fn replay_bundle_with_manifest(
 
     // 8. Top-level overall_verdict soundness invariants.
     if manifest.proof_scope == ProofScope::SourceContracts
-        && matches!(
-            manifest.overall_verdict,
-            ProofStatus::Proved | ProofStatus::Conditional
-        )
+        && manifest.overall_verdict.is_discharged()
     {
         return Err(IncrementalError::Replay(format!(
             "scope conflation rejected: source-contracts bundle cannot claim overall_verdict `{}`",
@@ -1650,11 +1663,10 @@ pub fn replay_bundle_with_manifest(
                 )));
             }
         }
-        // Every target MUST be Ready and passing (`Proved` or `Conditional`) for a passing overall_verdict!
+        // Every target MUST be Ready and discharged (`Proved`, `Conditional`, `NonCallable`,
+        // `InterfaceContract`, or `#219`-backed `AssumedBoundary`) for a passing overall_verdict!
         for t in &manifest.targets {
-            if t.annotation_status != AnnotationStatus::Ready
-                || !matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-            {
+            if t.annotation_status != AnnotationStatus::Ready || !t.outcome.is_discharged() {
                 return Err(IncrementalError::Replay(format!(
                     "overall_verdict `{}` contradicted by target ({}, {}) with annotation_status=`{}` and outcome=`{}`",
                     manifest.overall_verdict,
@@ -1665,8 +1677,12 @@ pub fn replay_bundle_with_manifest(
                 )));
             }
             if manifest.overall_verdict == ProofStatus::Proved
-                && (t.outcome != ProofStatus::Proved
-                    || !t.assumptions.is_empty()
+                && (!matches!(
+                    t.outcome,
+                    ProofStatus::Proved
+                        | ProofStatus::NonCallable
+                        | ProofStatus::InterfaceContract
+                ) || !t.assumptions.is_empty()
                     || !t.matched_boundaries.is_empty())
             {
                 return Err(IncrementalError::Replay(format!(

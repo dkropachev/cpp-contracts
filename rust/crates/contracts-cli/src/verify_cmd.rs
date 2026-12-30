@@ -1255,7 +1255,11 @@ pub fn run<W1: Write, W2: Write>(
     };
 
     let exit_code = match receipt.overall_status {
-        ProofStatus::Proved | ProofStatus::Conditional => ExitCode::Pass,
+        ProofStatus::Proved
+        | ProofStatus::Conditional
+        | ProofStatus::NonCallable
+        | ProofStatus::InterfaceContract
+        | ProofStatus::AssumedBoundary => ExitCode::Pass,
         ProofStatus::Violated | ProofStatus::Unproved | ProofStatus::Unsupported => {
             ExitCode::GateFailed
         }

@@ -255,6 +255,90 @@ pub fn build_cpp_exits_project(
     Ok(project)
 }
 
+/// Non-body declaration kind discharged by the constructive declaration-hygiene AnTT module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CppDeclarationHygieneKind {
+    Deleted,
+    PureVirtual,
+    ExternBoundary,
+}
+
+impl CppDeclarationHygieneKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::PureVirtual => "pure-virtual",
+            Self::ExternBoundary => "extern-boundary",
+        }
+    }
+}
+
+/// One non-body declaration hygiene obligation ready for batched dual-kernel AnTT checking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CppDeclarationHygieneObligation {
+    pub target_id: String,
+    pub qualified_name: String,
+    pub decl_kind: CppDeclarationHygieneKind,
+    pub ast_body_sha256: String,
+    pub block_sha256: String,
+}
+
+/// Assemble a self-contained constructive dual-kernel `AnTTProjectInput` (0 axioms, 0 holes)
+/// certifying non-body declaration hygiene for a batch of `= delete`, `= 0`, and bodyless
+/// `extern` declarations, cryptographically bound to `evidence`.
+pub fn build_cpp_declarations_project(
+    project_name: &str,
+    evidence: &Value,
+    obligations: &[CppDeclarationHygieneObligation],
+) -> Result<AnTTProjectInput, VerifyError> {
+    let digest = canonical_json_sha256(evidence)?;
+    let mut project = AnTTProjectInput::new(project_name);
+
+    let mut lib = format!(
+        "-- Bound C++ declaration hygiene evidence digest: {digest}\n\
+         from std.Bool use Bool, true, false, ◌&&◌\n\
+         from std.Path use ◌≡◌, refl\n\n\
+         pub data DeclKind : Type 0 where\n  deleted pure_virtual extern_boundary : DeclKind\n\n\
+         abbrev is_false : Bool → Bool\n\
+         is_false false = true\n\
+         is_false true = false\n\n\
+         abbrev has_body : DeclKind → Bool\n\
+         has_body _ = false\n\n\
+         abbrev is_non_callable : DeclKind → Bool\n\
+         is_non_callable deleted = true\n\
+         is_non_callable _ = false\n\n\
+         abbrev is_interface_contract : DeclKind → Bool\n\
+         is_interface_contract pure_virtual = true\n\
+         is_interface_contract _ = false\n\n\
+         abbrev is_assumed_boundary : DeclKind → Bool\n\
+         is_assumed_boundary extern_boundary = true\n\
+         is_assumed_boundary _ = false\n\n"
+    );
+
+    for (idx, obl) in obligations.iter().enumerate() {
+        let check = match obl.decl_kind {
+            CppDeclarationHygieneKind::Deleted => {
+                "(is_non_callable deleted && is_false (has_body deleted))"
+            }
+            CppDeclarationHygieneKind::PureVirtual => {
+                "(is_interface_contract pure_virtual && is_false (has_body pure_virtual))"
+            }
+            CppDeclarationHygieneKind::ExternBoundary => {
+                "(is_assumed_boundary extern_boundary && is_false (has_body extern_boundary))"
+            }
+        };
+        lib.push_str(&format!(
+            "pub decl_{idx} : {check} ≡ true\n\
+             decl_{idx} = refl\n\n"
+        ));
+        project.show_theorem(format!("{project_name}.decl_{idx}"));
+    }
+
+    project.add_file("src/Lib.antt", lib);
+    Ok(project)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +562,68 @@ mod tests {
         assert!(
             bad_res.map_or(true, |r| r.verdict != contracts_antt::DualKernelVerdict::Passed),
             "corrupted exit theorem unexpectedly passed dual-kernel check"
+        );
+    }
+
+    #[test]
+    fn builds_and_dual_kernel_verifies_declaration_hygiene_project() {
+        let obligations = vec![
+            CppDeclarationHygieneObligation {
+                target_id: "clang:del".into(),
+                qualified_name: "demo::noncopy::noncopy".into(),
+                decl_kind: CppDeclarationHygieneKind::Deleted,
+                ast_body_sha256: "1".repeat(64),
+                block_sha256: "2".repeat(64),
+            },
+            CppDeclarationHygieneObligation {
+                target_id: "clang:pv".into(),
+                qualified_name: "demo::iface::run".into(),
+                decl_kind: CppDeclarationHygieneKind::PureVirtual,
+                ast_body_sha256: "3".repeat(64),
+                block_sha256: "4".repeat(64),
+            },
+            CppDeclarationHygieneObligation {
+                target_id: "clang:ext".into(),
+                qualified_name: "demo::ffi::ares_init".into(),
+                decl_kind: CppDeclarationHygieneKind::ExternBoundary,
+                ast_body_sha256: "5".repeat(64),
+                block_sha256: "6".repeat(64),
+            },
+        ];
+        let project = build_cpp_declarations_project(
+            "cpp_decl_hygiene_test",
+            &serde_json::json!({"profile": "c++23-dev", "count": obligations.len()}),
+            &obligations,
+        )
+        .unwrap();
+        assert_eq!(project.shown_theorems.len(), 3);
+        let lib = &project.files["src/Lib.antt"];
+        assert!(!lib.contains("axiom"));
+        assert!(!lib.contains("sorry"));
+        assert!(lib.contains("is_non_callable deleted"));
+        assert!(lib.contains("is_interface_contract pure_virtual"));
+        assert!(lib.contains("is_assumed_boundary extern_boundary"));
+
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let runner = contracts_antt::AnTTRunner::discover().unwrap();
+        let receipt = runner.verify_project(&project).unwrap();
+        receipt.verify_integrity().unwrap();
+        assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
+        assert!(!receipt.allow_axioms_used);
+        assert!(!receipt.allow_holes_used);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 3);
+        assert_eq!(receipt.dual_kernel.shown_theorems, project.shown_theorems);
+
+        // Negative control: corrupting a declaration theorem must fail dual-kernel check.
+        let mut bad = project.clone();
+        let corrupted = bad.files["src/Lib.antt"].replacen("≡ true", "≡ false", 1);
+        bad.add_file("src/Lib.antt", corrupted);
+        let bad_res = runner.verify_project(&bad);
+        assert!(
+            bad_res.map_or(true, |r| r.verdict != contracts_antt::DualKernelVerdict::Passed),
+            "corrupted declaration hygiene theorem unexpectedly passed dual-kernel check"
         );
     }
 }

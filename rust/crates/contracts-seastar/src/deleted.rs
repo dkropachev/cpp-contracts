@@ -232,6 +232,7 @@ pub(crate) fn verify_batch(
             .get(&sc.source_relpath)
             .ok_or_else(|| fail("deleted declaration header missing from probe dependencies"))?;
         let excludes_call = contracts_frontend_cpp::deleted::contract_excludes_call(t);
+        let decl_sha = canonical_json_sha256(&decl)?;
         verified_targets.push(json!({
             "target_id": id,
             "name": t.qualified_name,
@@ -242,7 +243,7 @@ pub(crate) fn verify_batch(
             "sidecar_sha256": sc.sha256,
             "header_sha256": header_sha,
         }));
-        rows.push((t, sc, header_sha.clone(), excludes_call));
+        rows.push((t, sc, header_sha.clone(), excludes_call, decl_sha));
     }
 
     let evidence = json!({
@@ -263,13 +264,17 @@ pub(crate) fn verify_batch(
     });
     let receipt_sha256 = canonical_json_sha256(&report)?;
 
-    for (t, sc, header_sha, excludes_call) in rows {
+    for (t, sc, header_sha, excludes_call, decl_sha) in rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != header_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("deleted declaration source or sidecar changed"));
         }
-        let mut claims = BTreeSet::from(["explicitly deleted C++ declaration".to_string()]);
+        let mut claims = BTreeSet::from([
+            "explicitly deleted C++ declaration".to_string(),
+            "decl-kind:deleted".to_string(),
+            format!("ast-sha256:{decl_sha}"),
+        ]);
         if excludes_call {
             claims.insert("contract excludes calls and runtime effects".to_string());
         }

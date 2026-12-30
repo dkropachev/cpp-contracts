@@ -419,8 +419,8 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
 
 fn outcome_rank(o: ProofStatus) -> u8 {
     match o {
-        ProofStatus::Proved => 0,
-        ProofStatus::Conditional => 1,
+        ProofStatus::Proved | ProofStatus::NonCallable | ProofStatus::InterfaceContract => 0,
+        ProofStatus::Conditional | ProofStatus::AssumedBoundary => 1,
         ProofStatus::Unproved => 2,
         ProofStatus::Unsupported => 3,
         ProofStatus::Violated => 4,
@@ -438,8 +438,10 @@ fn combine_outcome(a: ProofStatus, b: ProofStatus) -> ProofStatus {
 
 fn outcome_to_antt(o: ProofStatus) -> &'static str {
     match o {
-        ProofStatus::Proved => "o_proved",
-        ProofStatus::Conditional => "o_conditional",
+        ProofStatus::Proved | ProofStatus::NonCallable | ProofStatus::InterfaceContract => {
+            "o_proved"
+        }
+        ProofStatus::Conditional | ProofStatus::AssumedBoundary => "o_conditional",
         ProofStatus::Violated => "o_violated",
         ProofStatus::Unproved => "o_unproved",
         ProofStatus::Unsupported => "o_unsupported",

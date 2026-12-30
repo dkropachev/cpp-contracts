@@ -17,14 +17,21 @@ use contracts_frontend_cpp::{
     exits::{extract_from_reader as extract_exits, CppExitSummary},
     probe::{dependencies, snapshot_include, IncludeProbe},
 };
-use contracts_incremental::obligations::{Evidence, Fact, Kind};
+use contracts_incremental::obligations::{
+    DeclarationKind, DeclarationWitness, Evidence, Fact, Kind,
+};
 use contracts_schema::{
-    canonical_json_sha256, sha256_bytes, sha256_file, strict_contained_path, AnnotationStatus,
+    canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
+    AnnotationStatus,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
     closure::{compute_acyclic_closure, CallGraphNode},
-    cpp_exits::{audit_cpp_exit, build_cpp_exits_project, CppExitObligation, CppExitViolation},
+    cpp_exits::{
+        audit_cpp_exit, build_cpp_declarations_project, build_cpp_exits_project,
+        CppDeclarationHygieneKind, CppDeclarationHygieneObligation, CppExitObligation,
+        CppExitViolation,
+    },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress, CppProgressObligation, CppProgressTier,
     },
@@ -311,6 +318,14 @@ struct VerifiedExitItem<'a> {
     obligation: CppExitObligation,
 }
 
+struct VerifiedDeclItem<'a> {
+    target: &'a TargetBlock,
+    sidecar: &'a SidecarFile,
+    source_sha256: String,
+    summary: CppExitSummary,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify(
     root: &Path,
     sidecars: &[SidecarFile],
@@ -318,6 +333,7 @@ pub(crate) fn verify(
     runner: &AnTTRunner,
     profile: &str,
     entries: &mut Vec<Evidence>,
+    declaration_witnesses: &mut Vec<DeclarationWitness>,
     builds: Option<&Path>,
 ) -> Result<Value, SeastarError> {
     let batch = crate::probes::Batch::new(profile, builds)?;
@@ -387,6 +403,7 @@ pub(crate) fn verify(
     let matcher = BoundaryMatcher::new(registry);
 
     let mut verified_items: Vec<VerifiedExitItem<'_>> = Vec::new();
+    let mut decl_items: Vec<VerifiedDeclItem<'_>> = Vec::new();
     let mut violations: Vec<String> = Vec::new();
 
     // 1. Batched public header extraction (`include/**/*.hh`).
@@ -480,7 +497,12 @@ pub(crate) fn verify(
                     summary,
                     obligation,
                 }),
-                Ok(None) => {}
+                Ok(None) => decl_items.push(VerifiedDeclItem {
+                    target: t,
+                    sidecar: sc,
+                    source_sha256: sha.clone(),
+                    summary,
+                }),
                 Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
                     target_id,
                     qualified_name,
@@ -527,6 +549,7 @@ pub(crate) fn verify(
     let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for out in tu_outputs {
         let before = verified_items.len();
+        let before_decl = decl_items.len();
         for (id, summary) in out.summaries {
             let (t, sc) = tu_target_index[&id];
             let matched: BTreeSet<String> = matcher
@@ -547,7 +570,12 @@ pub(crate) fn verify(
                     summary,
                     obligation,
                 }),
-                Ok(None) => {}
+                Ok(None) => decl_items.push(VerifiedDeclItem {
+                    target: t,
+                    sidecar: sc,
+                    source_sha256: out.include.source_sha256.clone(),
+                    summary,
+                }),
                 Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
                     target_id,
                     qualified_name,
@@ -556,7 +584,7 @@ pub(crate) fn verify(
                 )),
             }
         }
-        if verified_items.len() > before {
+        if verified_items.len() > before || decl_items.len() > before_decl {
             let indices = out
                 .deps
                 .into_keys()
@@ -937,6 +965,209 @@ pub(crate) fn verify(
         });
     }
 
+    // 4b. Emit honest `Kind::Declaration` entries for remaining bodyless,
+    //     explicitly-deleted, or pure-virtual declarations not already covered
+    //     by `deleted.rs` or `members.rs` (never mixed with `Kind::Exit`).
+    let decl_premises = BTreeSet::from([
+        "The Clang AST confirms this target is a bodyless, deleted, or pure-virtual declaration in this profile."
+            .to_string(),
+    ]);
+    let mut existing_ids: BTreeSet<String> = entries
+        .iter()
+        .filter(|e| e.profile_id == profile)
+        .map(|e| e.target_id.clone())
+        .collect();
+    for item in decl_items {
+        if !existing_ids.insert(item.target.bind.id.clone()) {
+            continue;
+        }
+        let live_src = match checked_files.get(&item.sidecar.source_relpath) {
+            Some(sha) => sha.clone(),
+            None => {
+                let sha = sha256_file(&strict_contained_path(root, &item.sidecar.source_relpath)?)?;
+                checked_files.insert(item.sidecar.source_relpath.clone(), sha.clone());
+                sha
+            }
+        };
+        let live_sidecar = match checked_files.get(&item.sidecar.relpath) {
+            Some(sha) => sha.clone(),
+            None => {
+                let sha = sha256_file(&strict_contained_path(root, &item.sidecar.relpath)?)?;
+                checked_files.insert(item.sidecar.relpath.clone(), sha.clone());
+                sha
+            }
+        };
+        if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
+            return Err(fail("source or sidecar changed during declaration verification"));
+        }
+        let (decl_kind_claim, decl_kind_tag) = if item.summary.is_deleted {
+            ("explicitly deleted C++ declaration", "decl-kind:deleted")
+        } else if item.summary.is_pure_virtual {
+            ("pure virtual C++ declaration", "decl-kind:pure-virtual")
+        } else {
+            (
+                "bodyless out-of-line or extern C++ declaration",
+                "decl-kind:extern-boundary",
+            )
+        };
+        let claims = BTreeSet::from([
+            decl_kind_claim.to_string(),
+            decl_kind_tag.to_string(),
+            format!("ast-sha256:{}", item.summary.ast_body_sha256),
+        ]);
+        entries.push(Evidence {
+            profile_id: profile.to_owned(),
+            target_id: item.target.bind.id.clone(),
+            qualified_name: item.target.qualified_name.clone(),
+            source_file: item.sidecar.source_relpath.clone(),
+            source_sha256: item.source_sha256,
+            sidecar_sha256: item.sidecar.sha256.clone(),
+            block_sha256: item.target.block_sha256.clone(),
+            facts: BTreeMap::from([(
+                Kind::Declaration,
+                Fact {
+                    receipt_sha256: receipt_sha256.clone(),
+                    claims,
+                    premises: decl_premises.clone(),
+                },
+            )]),
+        });
+    }
+
+    // 4c. Emit authentic `DeclarationWitness` entries for ALL `Kind::Declaration`
+    //     targets in `profile` (`obligations.rs`, `deleted.rs`, `members.rs`,
+    //     `sources.rs`, and `exits.rs`), backed by real dual-kernel AnTT
+    //     declaration-hygiene receipts (0 axioms, 0 holes).
+    let mut decl_obligations: Vec<(DeclarationKind, CppDeclarationHygieneObligation)> = Vec::new();
+    for e in entries.iter() {
+        if e.profile_id != profile {
+            continue;
+        }
+        let Some(fact) = e.facts.get(&Kind::Declaration) else {
+            continue;
+        };
+        let (decl_kind, antt_kind) = if fact.claims.contains("decl-kind:deleted") {
+            (DeclarationKind::Deleted, CppDeclarationHygieneKind::Deleted)
+        } else if fact.claims.contains("decl-kind:pure-virtual") {
+            (
+                DeclarationKind::PureVirtual,
+                CppDeclarationHygieneKind::PureVirtual,
+            )
+        } else if fact.claims.contains("decl-kind:extern-boundary") {
+            (
+                DeclarationKind::ExternBoundary,
+                CppDeclarationHygieneKind::ExternBoundary,
+            )
+        } else {
+            return Err(fail(format!(
+                "Kind::Declaration target {} in {profile} missing explicit decl-kind claim",
+                e.target_id
+            )));
+        };
+        let ast_body_sha256 = fact
+            .claims
+            .iter()
+            .find_map(|c| c.strip_prefix("ast-sha256:"))
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or_else(|| {
+                fail(format!(
+                    "Kind::Declaration target {} in {profile} missing valid ast-sha256 claim",
+                    e.target_id
+                ))
+            })?
+            .to_string();
+        decl_obligations.push((
+            decl_kind,
+            CppDeclarationHygieneObligation {
+                target_id: e.target_id.clone(),
+                qualified_name: e.qualified_name.clone(),
+                decl_kind: antt_kind,
+                ast_body_sha256,
+                block_sha256: e.block_sha256.clone(),
+            },
+        ));
+    }
+    decl_obligations.sort_by(|a, b| a.1.target_id.cmp(&b.1.target_id));
+
+    if !decl_obligations.is_empty() {
+        let decl_chunk_indices: Vec<(usize, usize, usize)> = decl_obligations
+            .chunks(CHUNK_SIZE)
+            .enumerate()
+            .map(|(chunk_idx, slice)| {
+                let start = chunk_idx * CHUNK_SIZE;
+                (chunk_idx, start, start + slice.len())
+            })
+            .collect();
+        type DeclChunkResult = Result<(usize, String, String), SeastarError>;
+        let decl_queue = Mutex::new(VecDeque::from(decl_chunk_indices));
+        let decl_results: Mutex<Vec<DeclChunkResult>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let next = { decl_queue.lock().expect("decl antt queue").pop_front() };
+                    let Some((chunk_idx, start, end)) = next else {
+                        break;
+                    };
+                    let slice = &decl_obligations[start..end];
+                    let obligations: Vec<CppDeclarationHygieneObligation> =
+                        slice.iter().map(|(_, o)| o.clone()).collect();
+                    let chunk_evidence = json!({
+                        "profile": profile,
+                        "chunk": chunk_idx,
+                        "declarations": obligations,
+                    });
+                    let project_name = format!("seastar_cpp_declarations_c{chunk_idx}");
+                    let res = (|| -> Result<(usize, String, String), SeastarError> {
+                        let project = build_cpp_declarations_project(
+                            &project_name,
+                            &chunk_evidence,
+                            &obligations,
+                        )
+                        .map_err(fail)?;
+                        let lib_sha = sha256_bytes(project.files["src/Lib.antt"].as_bytes());
+                        let receipt = runner.verify_project(&project)?;
+                        receipt.verify_integrity()?;
+                        if receipt.verdict != DualKernelVerdict::Passed
+                            || receipt.tools.antt_sha256 != crate::ANTT_SHA256
+                            || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+                            || receipt.dual_kernel.shown_theorems != project.shown_theorems
+                            || receipt.dual_kernel.axioms_none_count != obligations.len()
+                            || receipt.allow_axioms_used
+                            || receipt.allow_holes_used
+                        {
+                            return Err(fail(format!(
+                                "C++ declaration-hygiene dual-kernel AnTT chunk {chunk_idx} failed: {:?}",
+                                receipt.elaboration
+                            )));
+                        }
+                        Ok((chunk_idx, lib_sha, receipt.receipt_sha256))
+                    })();
+                    decl_results.lock().expect("decl antt results").push(res);
+                });
+            }
+        });
+        let mut decl_chunks = Vec::new();
+        for res in decl_results.into_inner().expect("decl antt results") {
+            decl_chunks.push(res?);
+        }
+        decl_chunks.sort_by_key(|(idx, _, _)| *idx);
+        for ((_, lib_sha, chunk_receipt_sha), slice) in
+            decl_chunks.into_iter().zip(decl_obligations.chunks(CHUNK_SIZE))
+        {
+            for (decl_kind, obl) in slice {
+                declaration_witnesses.push(DeclarationWitness {
+                    profile_id: profile.to_owned(),
+                    target_id: obl.target_id.clone(),
+                    decl_kind: *decl_kind,
+                    ast_body_sha256: obl.ast_body_sha256.clone(),
+                    block_sha256: obl.block_sha256.clone(),
+                    antt_lib_sha256: lib_sha.clone(),
+                    antt_receipt_sha256: chunk_receipt_sha.clone(),
+                });
+            }
+        }
+    }
+
     Ok(report)
 }
 
@@ -1124,6 +1355,7 @@ mod tests {
             .filter(|sc| sample_sources.contains(sc.source_relpath.as_str()))
             .collect();
         let mut entries = Vec::new();
+        let mut declaration_witnesses = Vec::new();
         let builds = std::env::var_os("CONTRACTS_TEST_CMAKE_DIR").map(std::path::PathBuf::from);
         let runner = AnTTRunner::discover().unwrap();
         let report = verify(
@@ -1133,21 +1365,32 @@ mod tests {
             &runner,
             "c++23-dev",
             &mut entries,
+            &mut declaration_witnesses,
             builds.as_deref(),
         )
         .unwrap();
         let count = report["evidence"]["verified_count"].as_u64().unwrap();
+        let decl_count = entries
+            .iter()
+            .filter(|e| e.facts.contains_key(&Kind::Declaration))
+            .count() as u64;
         let classes = report["evidence"]["class_counts"].as_object().unwrap();
         eprintln!(
-            "exits sample c++23-dev: {count} verified targets, classes={}",
+            "exits sample c++23-dev: {count} verified targets + {decl_count} decl ({} decl witnesses), classes={}",
+            declaration_witnesses.len(),
             report["evidence"]["class_counts"]
         );
+        assert_eq!(declaration_witnesses.len() as u64, decl_count);
+        let mut catalog = contracts_incremental::obligations::Catalog::new(entries.clone()).unwrap();
+        for w in declaration_witnesses {
+            catalog.add_declaration_witness(w).unwrap();
+        }
         assert!(count >= 150, "expected >=150 verified exit targets in sample slice, got {count}");
         assert!(classes.contains_key("noexcept-acyclic"));
         assert!(classes.contains_key("unwind-raii-cleanup"));
         assert!(classes.contains_key("coroutine-frame-cleanup"));
         assert!(classes.contains_key("external-boundary"));
-        assert_eq!(entries.len() as u64, count);
+        assert_eq!(entries.len() as u64, count + decl_count);
         let prog_summary = &report["evidence"]["progress_summary"];
         assert_eq!(prog_summary["discharged_by_safety"], json!(false));
         assert!(prog_summary["tier0_count"].as_u64().unwrap() > 0);

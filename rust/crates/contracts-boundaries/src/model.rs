@@ -55,8 +55,8 @@ pub const ASSUMPTION_CATEGORIES: &[&str] = &[
     "build_configuration_scope",
 ];
 
-/// Full proof/boundary verdict vocabulary.
-pub const ALL_VERDICTS: &[&str] = &[
+/// Core proof/boundary verdict vocabulary required in every registry.
+pub const CORE_VERDICTS: &[&str] = &[
     "proved",
     "conditional",
     "violated",
@@ -66,8 +66,32 @@ pub const ALL_VERDICTS: &[&str] = &[
     "unexamined",
 ];
 
+/// Full proof/boundary verdict vocabulary (including single-meaning declaration verdicts).
+pub const ALL_VERDICTS: &[&str] = &[
+    "proved",
+    "conditional",
+    "non-callable",
+    "interface-contract",
+    "assumed-boundary",
+    "violated",
+    "unproved",
+    "unsupported",
+    "tool-error",
+    "unexamined",
+];
+
+/// Core verdicts allowed for cataloged boundaries (NEVER `"proved"`).
+pub const CORE_ALLOWED_BOUNDARY_VERDICTS: &[&str] = &["conditional", "unsupported", "unexamined"];
+
 /// Verdicts allowed for cataloged non-provable boundaries (NEVER `"proved"`).
-pub const ALLOWED_BOUNDARY_VERDICTS: &[&str] = &["conditional", "unsupported", "unexamined"];
+pub const ALLOWED_BOUNDARY_VERDICTS: &[&str] = &[
+    "conditional",
+    "non-callable",
+    "interface-contract",
+    "assumed-boundary",
+    "unsupported",
+    "unexamined",
+];
 
 /// Annotation readiness statuses (strictly separate from proof verdicts).
 pub const ANNOTATION_READINESS_STATUSES: &[&str] = &["ready", "pending"];

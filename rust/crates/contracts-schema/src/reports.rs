@@ -362,7 +362,11 @@ impl ReportEnvelope {
         if !self.completed
             && matches!(
                 self.outcome,
-                BoundaryVerdict::Proved | BoundaryVerdict::Conditional
+                BoundaryVerdict::Proved
+                    | BoundaryVerdict::Conditional
+                    | BoundaryVerdict::NonCallable
+                    | BoundaryVerdict::InterfaceContract
+                    | BoundaryVerdict::AssumedBoundary
             )
         {
             return Err(SchemaError::Validation(format!(
@@ -400,11 +404,15 @@ impl ReportEnvelope {
         &self,
         payload: &serde_json::Map<String, Value>,
     ) -> Result<(), SchemaError> {
-        // 1. Non-proof stages can NEVER claim Proved or Conditional!
+        // 1. Non-proof stages can NEVER claim discharged verdicts!
         if self.kind.is_non_proof_stage() {
             if matches!(
                 self.outcome,
-                BoundaryVerdict::Proved | BoundaryVerdict::Conditional
+                BoundaryVerdict::Proved
+                    | BoundaryVerdict::Conditional
+                    | BoundaryVerdict::NonCallable
+                    | BoundaryVerdict::InterfaceContract
+                    | BoundaryVerdict::AssumedBoundary
             ) {
                 return Err(SchemaError::Validation(format!(
                     "non-proof report kind `{}` cannot claim `{}` outcome (annotation/metadata readiness is never a proof)",
@@ -677,7 +685,18 @@ fn reject_pending_promoted_in_payload(value: &Value) -> Result<(), SchemaError> 
                 .get("outcome")
                 .or_else(|| map.get("proof_status"))
                 .and_then(Value::as_str);
-            if ann == Some("pending") && matches!(out, Some("proved" | "conditional")) {
+            if ann == Some("pending")
+                && matches!(
+                    out,
+                    Some(
+                        "proved"
+                            | "conditional"
+                            | "non-callable"
+                            | "interface-contract"
+                            | "assumed-boundary"
+                    )
+                )
+            {
                 return Err(SchemaError::Validation(format!(
                     "pending annotation cannot be promoted to `{}`",
                     out.unwrap_or("")
@@ -732,7 +751,7 @@ fn validate_report(value: Cow<'_, Value>) -> Result<ReportEnvelope, SchemaError>
 
 /// Conservative worst-case outcome lattice rank (lower rank = worse outcome).
 ///
-/// Order: `ToolError < Violated < Unsupported < Unproved < Unexamined < Conditional < Proved`.
+/// Order: `ToolError < Violated < Unsupported < Unproved < Unexamined < AssumedBoundary < Conditional < Proved < NonCallable/InterfaceContract`.
 pub const fn outcome_rank(v: BoundaryVerdict) -> u8 {
     match v {
         BoundaryVerdict::ToolError => 0,
@@ -740,8 +759,10 @@ pub const fn outcome_rank(v: BoundaryVerdict) -> u8 {
         BoundaryVerdict::Unsupported => 2,
         BoundaryVerdict::Unproved => 3,
         BoundaryVerdict::Unexamined => 4,
-        BoundaryVerdict::Conditional => 5,
-        BoundaryVerdict::Proved => 6,
+        BoundaryVerdict::AssumedBoundary => 5,
+        BoundaryVerdict::Conditional => 6,
+        BoundaryVerdict::Proved => 7,
+        BoundaryVerdict::NonCallable | BoundaryVerdict::InterfaceContract => 8,
     }
 }
 

@@ -323,6 +323,7 @@ pub(crate) fn verify(
         for (id, decl) in &out.deleted {
             let (t, sc) = target_index[id];
             let excludes_call = contracts_frontend_cpp::deleted::contract_excludes_call(t);
+            let decl_sha = canonical_json_sha256(decl)?;
             del_verified.push(json!({
                 "target_id": id,
                 "name": t.qualified_name,
@@ -333,7 +334,7 @@ pub(crate) fn verify(
                 "sidecar_sha256": sc.sha256,
                 "source_sha256": out.include.source_sha256,
             }));
-            del_rows.push((t, sc, out.include.source_sha256.clone(), excludes_call));
+            del_rows.push((t, sc, out.include.source_sha256.clone(), excludes_call, decl_sha));
         }
         for (id, member) in &out.members {
             let (t, sc) = target_index[id];
@@ -462,13 +463,17 @@ pub(crate) fn verify(
     for declaration in declarations {
         entries.push(declaration.evidence(root, profile, &receipt_sha256)?);
     }
-    for (t, sc, src_sha, excludes_call) in del_rows {
+    for (t, sc, src_sha, excludes_call, decl_sha) in del_rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != src_sha
             || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("source TU file or sidecar changed during verification"));
         }
-        let mut claims = BTreeSet::from(["explicitly deleted C++ declaration".to_string()]);
+        let mut claims = BTreeSet::from([
+            "explicitly deleted C++ declaration".to_string(),
+            "decl-kind:deleted".to_string(),
+            format!("ast-sha256:{decl_sha}"),
+        ]);
         if excludes_call {
             claims.insert("contract excludes calls and runtime effects".to_string());
         }

@@ -90,6 +90,40 @@ fn stage_separation_and_progress_record_fail_closed() {
         serde_json::from_str::<ProofStatus>("\"proved\"").unwrap(),
         ProofStatus::Proved
     );
+    // Single-meaning declaration verdicts roundtrip cleanly and never conflate with AnnotationStatus.
+    for (wire, status) in [
+        ("non-callable", ProofStatus::NonCallable),
+        ("interface-contract", ProofStatus::InterfaceContract),
+        ("assumed-boundary", ProofStatus::AssumedBoundary),
+    ] {
+        assert_eq!(status.to_string(), wire);
+        assert_eq!(
+            serde_json::from_str::<ProofStatus>(&format!("\"{wire}\"")).unwrap(),
+            status
+        );
+        assert!(serde_json::from_str::<AnnotationStatus>(&format!("\"{wire}\"")).is_err());
+        assert!(status.is_declaration_discharged());
+        assert!(status.is_discharged());
+        assert_eq!(
+            contracts_schema::BoundaryVerdict::parse(wire)
+                .unwrap()
+                .as_str(),
+            wire
+        );
+    }
+    assert!(!ProofStatus::Proved.is_declaration_discharged());
+    assert!(!ProofStatus::Conditional.is_declaration_discharged());
+    assert!(ProofStatus::Proved.is_discharged());
+    assert!(ProofStatus::Conditional.is_discharged());
+    for blocking in [
+        ProofStatus::Unproved,
+        ProofStatus::Violated,
+        ProofStatus::Unsupported,
+        ProofStatus::ToolError,
+    ] {
+        assert!(!blocking.is_declaration_discharged());
+        assert!(!blocking.is_discharged());
+    }
 
     // ProgressRecord forbids discharged_by_safety == true
     let bad = ProgressRecord {

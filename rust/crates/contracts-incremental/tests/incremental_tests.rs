@@ -2066,3 +2066,362 @@ fn target_merge_preserves_order_counts_and_first_duplicate() {
         matches!(compare_clean_and_incremental(&clean, &inc), Err(IncrementalError::Integrity(msg)) if msg == "duplicate target (dev, d) in clean replay bundle")
     );
 }
+
+#[test]
+fn declaration_verdict_taxonomy_caching_replay_and_adversarial_controls() {
+    use contracts_incremental::{
+        obligations::{
+            Catalog, DeclarationKind, DeclarationWitness, Evidence, Fact, Kind, DECL_WITNESS_KEY,
+        },
+        BundledTargetVerdict,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("decl_repo");
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+
+    // Boundary registry matching ONLY `demo::ffi::ares_init` (not `demo::unreg_extern`).
+    let boundary_toml = r#"
+schema_version = 1
+kind = "boundary-registry"
+repository = "demo/decl"
+
+[scope]
+policy_statement = "Declaration verdict taxonomy test registry; progress.discharged_by_safety is always false."
+
+[[categories]]
+id = "ffi"
+title = "FFI"
+description = "External FFI boundaries"
+
+[[entries]]
+id = "ffi/c-ares"
+category = "ffi"
+title = "c-ares external library"
+boundary_kind = "external-trusted-component"
+target_patterns = ["demo::ffi::ares_*"]
+rationale = "External c-ares library lies outside first-party source verification."
+strongest_achievable_guarantee = "Assumed boundary under explicit ABI contract."
+allowed_verdicts = ["conditional", "assumed-boundary", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "include/demo/decls.hh"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "c_ares_ffi_abi_contract"
+category = "external_ffi_abi"
+description = "Pinned c-ares obeys C ABI."
+discharge_path = "Verify external c-ares binary."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "FFI boundary safety never discharges liveness."
+"#;
+    fs::write(repo.join("contracts/boundaries.toml"), boundary_toml).unwrap();
+
+    let hdr_src = r#"#pragma once
+namespace demo {
+struct noncopy {
+    noncopy(const noncopy&) = delete;
+};
+struct iface {
+    virtual void run() = 0;
+};
+namespace ffi {
+    extern "C" int ares_init();
+}
+extern "C" int unreg_extern();
+}
+"#;
+    fs::write(repo.join("include/demo/decls.hh"), hdr_src).unwrap();
+
+    let tid_del = format!("clang:{}", "1".repeat(64));
+    let tid_pv = format!("clang:{}", "2".repeat(64));
+    let tid_ext_matched = format!("clang:{}", "3".repeat(64));
+    let tid_ext_unreg = format!("clang:{}", "4".repeat(64));
+
+    let sidecar = format!(
+        "#pragma once\n\n\
+//@ target demo::noncopy::noncopy\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_del}\",\"canonical_signature\":\"void (const noncopy &)\",\"owner\":{{\"file\":\"include/demo/decls.hh\",\"line\":4,\"column\":5,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+void noncopy_del();\n\n\
+//@ target demo::iface::run\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_pv}\",\"canonical_signature\":\"void ()\",\"owner\":{{\"file\":\"include/demo/decls.hh\",\"line\":7,\"column\":18,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+void iface_run();\n\n\
+//@ target demo::ffi::ares_init\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_ext_matched}\",\"canonical_signature\":\"int ()\",\"owner\":{{\"file\":\"include/demo/decls.hh\",\"line\":10,\"column\":20,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+int ares_init();\n\n\
+//@ target demo::unreg_extern\n\
+//@ status ready\n\
+//@ bind {{\"id\":\"{tid_ext_unreg}\",\"canonical_signature\":\"int ()\",\"owner\":{{\"file\":\"include/demo/decls.hh\",\"line\":12,\"column\":16,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n\
+//@ throws false\n\
+//@ modifies nothing\n\
+int unreg_extern();\n"
+    );
+    fs::write(repo.join("include/demo/decls.hh.contracts.hpp"), sidecar).unwrap();
+
+    let selected = vec!["include/demo/decls.hh".to_string()];
+    let include_dirs = vec!["include".to_string()];
+    let profile = "c++23-dev".to_string();
+    let pinned = parse_and_pin_selected_sources(&repo, &selected, &include_dirs).unwrap();
+    let graphs = compute_profile_dependencies_from_pinned(
+        &pinned,
+        std::slice::from_ref(&profile),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let graph = &graphs[&profile];
+
+    let antt_lib_sha = sha256_bytes(b"-- genuine declaration hygiene AnTT module\n");
+    let antt_receipt_sha = sha256_bytes(b"genuine dual-kernel antt receipt");
+    let decl_receipt_sha = sha256_bytes(b"clang ast declaration batch receipt");
+
+    let mut entries = Vec::new();
+    let mut witnesses = Vec::new();
+    for (tid, kind, claim) in [
+        (&tid_del, DeclarationKind::Deleted, "decl-kind:deleted"),
+        (&tid_pv, DeclarationKind::PureVirtual, "decl-kind:pure-virtual"),
+        (
+            &tid_ext_matched,
+            DeclarationKind::ExternBoundary,
+            "decl-kind:extern-boundary",
+        ),
+        (
+            &tid_ext_unreg,
+            DeclarationKind::ExternBoundary,
+            "decl-kind:extern-boundary",
+        ),
+    ] {
+        let c = &graph.targets[tid];
+        let ast_sha = sha256_bytes(format!("ast:{tid}").as_bytes());
+        entries.push(Evidence {
+            profile_id: profile.clone(),
+            target_id: c.target_id.clone(),
+            qualified_name: c.qualified_name.clone(),
+            source_file: c.source_relpath.clone(),
+            source_sha256: c.source_sha256.clone(),
+            sidecar_sha256: c.sidecar_sha256.clone(),
+            block_sha256: c.block_sha256.clone(),
+            facts: BTreeMap::from([(
+                Kind::Declaration,
+                Fact {
+                    receipt_sha256: decl_receipt_sha.clone(),
+                    claims: BTreeSet::from([claim.into(), format!("ast-sha256:{ast_sha}")]),
+                    premises: BTreeSet::new(),
+                },
+            )]),
+        });
+        witnesses.push(DeclarationWitness {
+            profile_id: profile.clone(),
+            target_id: c.target_id.clone(),
+            decl_kind: kind,
+            ast_body_sha256: ast_sha,
+            block_sha256: c.block_sha256.clone(),
+            antt_lib_sha256: antt_lib_sha.clone(),
+            antt_receipt_sha256: antt_receipt_sha.clone(),
+        });
+    }
+
+    // Mixing Kind::Declaration with executable Kind::Exit/SourceContract/Preservation/Progress MUST fail closed!
+    for exec_kind in [
+        Kind::Exit,
+        Kind::SourceContract,
+        Kind::Preservation,
+        Kind::Progress,
+    ] {
+        let mut mixed = entries[0].clone();
+        mixed.facts.insert(
+            exec_kind,
+            Fact {
+                receipt_sha256: decl_receipt_sha.clone(),
+                claims: BTreeSet::from(["exec".into()]),
+                premises: BTreeSet::from(["p".into()]),
+            },
+        );
+        assert!(
+            Catalog::new([mixed]).is_err(),
+            "mixing Kind::Declaration with {exec_kind:?} must fail closed"
+        );
+    }
+
+    let mut catalog = Catalog::new(entries).unwrap();
+    for w in witnesses {
+        catalog.add_declaration_witness(w).unwrap();
+    }
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(profile.clone(), json!({"std": "c++23", "mode": "dev"}));
+    let cache_dir = tmp.path().join("decl-cache");
+    let cold_dir = tmp.path().join("decl-cold");
+    let warm_dir = tmp.path().join("decl-warm");
+
+    let cfg = IncrementalPassConfig {
+        repo_root: repo.clone(),
+        cache_dir: cache_dir.clone(),
+        bundle_out_dir: cold_dir.clone(),
+        selected_sources: selected.clone(),
+        include_dirs: include_dirs.clone(),
+        profiles: profiles.clone(),
+        boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+        validate_boundary_paths: true,
+        strategy: "modular".to_string(),
+        proof_scope: ProofScope::Full,
+        toolchain: demo_toolchain(),
+        source_revision: Some("a".repeat(40)),
+        source_dirty: false,
+        progress_premises: Vec::new(),
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+
+    let cold = run_incremental_pass(&cfg, |c, k| catalog.check(c, k)).unwrap();
+    let by_id: BTreeMap<&str, &BundledTargetVerdict> = cold
+        .manifest
+        .targets
+        .iter()
+        .map(|t| (t.target_id.as_str(), t))
+        .collect();
+    assert_eq!(by_id[tid_del.as_str()].outcome, ProofStatus::NonCallable);
+    assert_eq!(by_id[tid_pv.as_str()].outcome, ProofStatus::InterfaceContract);
+    assert_eq!(
+        by_id[tid_ext_matched.as_str()].outcome,
+        ProofStatus::AssumedBoundary
+    );
+    assert_eq!(by_id[tid_ext_unreg.as_str()].outcome, ProofStatus::Unproved);
+    // 3 discharged declarations stored in CacheStore; unregistered extern (Unproved) NEVER cached!
+    assert_eq!(cold.stored_entries, 3);
+    assert_eq!(cold.cache_misses, 4);
+    assert_eq!(cold.cache_hits, 0);
+    // Overall verdict is Unproved because of unregistered extern (NOT Unsupported).
+    assert_eq!(cold.manifest.overall_verdict, ProofStatus::Unproved);
+
+    // Warm pass: all 3 discharged declarations hit CacheStore; unregistered extern misses again!
+    let mut warm_cfg = cfg.clone();
+    warm_cfg.bundle_out_dir = warm_dir.clone();
+    let warm = run_incremental_pass(&warm_cfg, |c, k| catalog.check(c, k)).unwrap();
+    assert_eq!(warm.cache_hits, 3);
+    assert_eq!(warm.cache_misses, 1);
+    assert_eq!(warm.stored_entries, 0);
+    assert!(
+        compare_clean_and_incremental(&cold.manifest, &warm.manifest)
+            .unwrap()
+            .equivalent
+    );
+
+    // Phase 1 strict replay against live source succeeds for both cold and warm bundles.
+    let replay_opts = ReplayOptions {
+        verify_against_source: Some(repo.clone()),
+        strict: true,
+        expected_toolkit_digest: None,
+        include_dirs: include_dirs.clone(),
+    };
+    let r_cold = replay_bundle(&cold_dir, &replay_opts).unwrap();
+    let r_warm = replay_bundle(&warm_dir, &replay_opts).unwrap();
+    assert_eq!(r_cold.evidence_coverage.declaration_only, 4);
+    assert_eq!(r_warm.evidence_coverage.declaration_only, 4);
+    let stats = catalog.reconcile(&warm.manifest.targets).unwrap();
+    assert_eq!(stats.evidence_coverage.declaration_only, 4);
+    assert_eq!(stats.reused_targets, 4); // 3 from CacheStore + 1 partial in-memory
+
+    // Adversarial control 1: Unsupported is NEVER cacheable under ProofScope::Full.
+    let del_row = by_id[tid_del.as_str()].clone();
+    let del_closure = &graph.targets[&tid_del];
+    let sample_key_inputs = CacheKeyInputs {
+        profile_id: profile.clone(),
+        profile_configuration_fingerprint: cold.manifest.profiles[&profile]
+            .configuration_fingerprint
+            .clone(),
+        target_id: del_closure.target_id.clone(),
+        qualified_name: del_closure.qualified_name.clone(),
+        strategy: "modular".to_string(),
+        proof_scope: ProofScope::Full,
+        source_sha256: del_closure.source_sha256.clone(),
+        sidecar_sha256: del_closure.sidecar_sha256.clone(),
+        transitive_headers_sha256: del_closure.transitive_headers_sha256.clone(),
+        dependency_fingerprint: del_closure.dependency_fingerprint.clone(),
+        boundary_registry_sha256: cold.manifest.boundary_registry_sha256.clone(),
+        toolchain_digest: cfg.toolchain.toolkit_digest.clone(),
+        theorem_digest: del_row.theorem_digest.clone(),
+        assumptions: Vec::new(),
+        progress_premises: del_row.progress.premises.clone(),
+    };
+        let prepared_sample = sample_key_inputs.prepare().unwrap();
+        for uncacheable in [
+            ProofStatus::Unsupported,
+            ProofStatus::Unproved,
+            ProofStatus::Violated,
+            ProofStatus::ToolError,
+        ] {
+            assert!(
+                CacheEntry::build(
+                    &prepared_sample,
+                    AnnotationStatus::Ready,
+                    uncacheable,
+                    del_row.progress.clone(),
+                    del_row.checks.clone(),
+                    BTreeMap::from([("target_obligations".into(), "a".repeat(64))]),
+                    del_row.generated_inputs.clone(),
+                )
+                .is_err(),
+                "{uncacheable} must never be storable in CacheStore under Full scope"
+            );
+        }
+
+    // Adversarial control 2: Forging NonCallable / InterfaceContract / AssumedBoundary
+    // without authentic DeclarationWitness or with tampered witness fails closed in
+    // Evidence::from_row AND replay_bundle!
+    {
+        // (a) Stripping declaration_witness while claiming NonCallable fails closed.
+        let mut forged = del_row.clone();
+        forged.generated_inputs.remove(DECL_WITNESS_KEY);
+        assert!(Evidence::from_row(&forged).is_err());
+
+        // (b) Forging AssumedBoundary on unregistered target (empty assumptions/boundaries) fails closed.
+        let mut forged_unreg = by_id[tid_ext_unreg.as_str()].clone();
+        forged_unreg.outcome = ProofStatus::AssumedBoundary;
+        assert!(Evidence::from_row(&forged_unreg).is_err());
+
+        // (c) Mutating decl_kind in witness (ExternBoundary -> Deleted) fails closed.
+        let mut tampered_kind = by_id[tid_ext_matched.as_str()].clone();
+        tampered_kind.generated_inputs.get_mut(DECL_WITNESS_KEY).unwrap()["decl_kind"] =
+            json!("deleted");
+        assert!(Evidence::from_row(&tampered_kind).is_err());
+
+        // (d) Tampered bundle claiming NonCallable without target_obligations/DeclarationWitness fails replay_bundle.
+        let forged_bundle_dir = tmp.path().join("forged-decl-bundle");
+        let mut forged_manifest = cold.manifest.clone();
+        let target_mut = forged_manifest
+            .targets
+            .iter_mut()
+            .find(|t| t.target_id == tid_del)
+            .unwrap();
+        target_mut.generated_inputs.clear();
+        target_mut.checks.clear();
+        forged_manifest.seal().unwrap();
+        let mut file_contents = BTreeMap::new();
+        for (rel, rec) in &forged_manifest.files {
+            file_contents.insert(
+                rel.clone(),
+                fs::read(cold_dir.join(&rec.bundle_relpath)).unwrap(),
+            );
+        }
+        export_replay_bundle(forged_manifest, &file_contents, &forged_bundle_dir).unwrap();
+        assert!(
+            replay_bundle(&forged_bundle_dir, &replay_opts).is_err(),
+            "forged NonCallable without DeclarationWitness must fail replay_bundle"
+        );
+    }
+}

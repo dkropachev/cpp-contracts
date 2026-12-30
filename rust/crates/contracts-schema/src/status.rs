@@ -27,15 +27,57 @@ impl fmt::Display for AnnotationStatus {
 }
 
 /// Proof outcome vocabulary — strictly disjoint from `AnnotationStatus`.
+///
+/// Single-meaning verdict taxonomy:
+/// - `Proved` / `Conditional`: verified implemented definitions with a real body.
+/// - `NonCallable`: explicitly deleted C++ declaration (`= delete`), statically
+///   verified uncallable by Clang AST (`explicitlyDeleted == true`); zero runtime code.
+/// - `InterfaceContract`: pure-virtual / abstract interface declaration (`= 0` or
+///   bodyless trait method), verified by Clang AST (`pure == true`) + well-formed
+///   contract (concrete overrides refine it separately).
+/// - `AssumedBoundary`: bodyless `extern` / foreign ABI declaration registered in
+///   `#219` `boundaries.toml` (caps `unconditional_proved = false`; an unregistered
+///   bodyless `extern` MUST stay `Unproved`).
+/// - `Unsupported`: actual verifier gap on code that needs a proof (always blocks
+///   `whole_project_complete`, never cached).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProofStatus {
     Unproved,
     Proved,
     Conditional,
+    NonCallable,
+    InterfaceContract,
+    AssumedBoundary,
     Violated,
     Unsupported,
     ToolError,
+}
+
+impl ProofStatus {
+    /// Returns `true` for the three single-meaning non-body declaration verdicts.
+    pub const fn is_declaration_discharged(self) -> bool {
+        matches!(
+            self,
+            Self::NonCallable | Self::InterfaceContract | Self::AssumedBoundary
+        )
+    }
+
+    /// Returns `true` for any discharged verdict that passes coverage gating and
+    /// may be cached under `ProofScope::Full` (`Proved`, `Conditional`,
+    /// `NonCallable`, `InterfaceContract`, `AssumedBoundary`).
+    ///
+    /// `Unproved`, `Violated`, `Unsupported`, and `ToolError` are NEVER discharged.
+    pub const fn is_discharged(self) -> bool {
+        matches!(
+            self,
+            Self::Proved
+                | Self::Conditional
+                | Self::NonCallable
+                | Self::InterfaceContract
+                | Self::AssumedBoundary
+        )
+    }
 }
 
 impl fmt::Display for ProofStatus {
@@ -44,6 +86,9 @@ impl fmt::Display for ProofStatus {
             Self::Unproved => f.write_str("unproved"),
             Self::Proved => f.write_str("proved"),
             Self::Conditional => f.write_str("conditional"),
+            Self::NonCallable => f.write_str("non-callable"),
+            Self::InterfaceContract => f.write_str("interface-contract"),
+            Self::AssumedBoundary => f.write_str("assumed-boundary"),
             Self::Violated => f.write_str("violated"),
             Self::Unsupported => f.write_str("unsupported"),
             Self::ToolError => f.write_str("tool-error"),
@@ -57,6 +102,9 @@ impl fmt::Display for ProofStatus {
 pub enum BoundaryVerdict {
     Proved,
     Conditional,
+    NonCallable,
+    InterfaceContract,
+    AssumedBoundary,
     Violated,
     Unproved,
     Unsupported,
@@ -69,6 +117,9 @@ impl BoundaryVerdict {
         match self {
             Self::Proved => "proved",
             Self::Conditional => "conditional",
+            Self::NonCallable => "non-callable",
+            Self::InterfaceContract => "interface-contract",
+            Self::AssumedBoundary => "assumed-boundary",
             Self::Violated => "violated",
             Self::Unproved => "unproved",
             Self::Unsupported => "unsupported",
@@ -81,6 +132,9 @@ impl BoundaryVerdict {
         match s {
             "proved" => Some(Self::Proved),
             "conditional" => Some(Self::Conditional),
+            "non-callable" => Some(Self::NonCallable),
+            "interface-contract" => Some(Self::InterfaceContract),
+            "assumed-boundary" => Some(Self::AssumedBoundary),
             "violated" => Some(Self::Violated),
             "unproved" => Some(Self::Unproved),
             "unsupported" => Some(Self::Unsupported),

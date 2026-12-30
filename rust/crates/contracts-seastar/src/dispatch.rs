@@ -3,7 +3,7 @@
 use crate::SeastarError;
 use contracts_frontend_cpp::members::PureVirtual;
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
-use contracts_schema::{sha256_file, strict_contained_path};
+use contracts_schema::{canonical_json_sha256, sha256_file, strict_contained_path};
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use serde_json::{json, Value};
 use std::{
@@ -45,9 +45,14 @@ impl Binding<'_> {
                 "dispatch source or sidecar changed".into(),
             ));
         }
+        let ast_sha = canonical_json_sha256(self.declaration)?;
         let fact = Fact {
             receipt_sha256:receipt.into(),
-            claims:BTreeSet::from([format!("clang.pure_virtual.{}",t.bind.id)]),
+            claims:BTreeSet::from([
+                format!("clang.pure_virtual.{}",t.bind.id),
+                "decl-kind:pure-virtual".into(),
+                format!("ast-sha256:{ast_sha}"),
+            ]),
             premises:BTreeSet::from([
                 "The pinned Clang probe represents this declaration in the selected profile.".into(),
                 "Every dispatch target, override and separately defined body requires its own verification.".into()
