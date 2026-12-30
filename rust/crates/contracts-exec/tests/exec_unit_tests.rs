@@ -785,7 +785,7 @@ entry:
 #[test]
 fn matrix_evaluator_positive_and_adversarial_negative_controls() {
     // Positive 1: Seastar 6-profile matrix with #219 boundary -> CompleteConditional (NEVER CompleteProved!)
-    let seastar = build_canonical_matrix_fixture(MatrixRepoKind::Seastar, true);
+    let seastar = build_canonical_matrix_fixture(MatrixRepoKind::Cpp, true);
     let rep = evaluate_executable_matrix(&seastar, Some(&seastar)).unwrap();
     assert_eq!(rep.overall_verdict, MatrixVerdict::CompleteConditional);
     assert!(rep.unobserved_profiles.is_empty());
@@ -883,7 +883,7 @@ fn fail_closed_deserialization_blocks_forbidden_states_and_unknown_fields() {
 
     // 2. MatrixEvaluationReport rejects complete-proved with active boundaries
     let rep = evaluate_executable_matrix(
-        &build_canonical_matrix_fixture(MatrixRepoKind::Seastar, true),
+        &build_canonical_matrix_fixture(MatrixRepoKind::Cpp, true),
         None,
     )
     .unwrap();
@@ -1405,7 +1405,7 @@ entry:
 #[test]
 fn review1_finding6_matrix_complete_conditional_serde_duplicates_and_utf8_safety() {
     // 1. Custom Deserialize rejects `complete-conditional` with violations or unobserved profiles!
-    let spec = build_canonical_matrix_fixture(MatrixRepoKind::Seastar, true);
+    let spec = build_canonical_matrix_fixture(MatrixRepoKind::Cpp, true);
     let rep = evaluate_executable_matrix(&spec, Some(&spec)).unwrap();
     let mut forged = serde_json::to_value(&rep).unwrap();
     forged["overall_verdict"] = serde_json::json!("complete-conditional");

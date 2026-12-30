@@ -35,8 +35,8 @@ pub const MATRIX_SCHEMA_VERSION: u32 = 2;
 /// Matrix receipt kind identifier.
 pub const MATRIX_RECEIPT_KIND: &str = "checked-executable-matrix-evidence";
 
-/// Declared Linux x86-64 Seastar build profiles.
-pub const SEASTAR_DECLARED_PROFILES: [&str; 6] = [
+/// Declared default Linux x86-64 C++ build profiles.
+pub const CPP_DEFAULT_PROFILES: [&str; 6] = [
     "c++23-dev",
     "c++23-debug",
     "c++23-release",
@@ -142,7 +142,7 @@ impl MatrixVerdict {
 #[serde(rename_all = "kebab-case")]
 pub enum MatrixRepoKind {
     Generic,
-    Seastar,
+    Cpp,
     Rust,
 }
 
@@ -150,7 +150,7 @@ impl MatrixRepoKind {
     pub fn default_declared_profiles(self) -> Vec<String> {
         match self {
             Self::Generic => vec!["default".into()],
-            Self::Seastar => SEASTAR_DECLARED_PROFILES
+            Self::Cpp => CPP_DEFAULT_PROFILES
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
@@ -1345,11 +1345,11 @@ pub fn build_canonical_matrix_fixture(
     let declared_profiles = repo_kind.default_declared_profiles();
     let root_id = match repo_kind {
         MatrixRepoKind::Generic => "example::entry".to_string(),
-        MatrixRepoKind::Seastar => "seastar::gate::try_enter".to_string(),
+        MatrixRepoKind::Cpp => "example_cpp::gate::try_enter".to_string(),
         MatrixRepoKind::Rust => "example_crate::entry".to_string(),
     };
     let boundary_id = match repo_kind {
-        MatrixRepoKind::Seastar => "compiler/ordinary-clang-seastar-executable",
+        MatrixRepoKind::Cpp => "compiler/ordinary-clang-cpp-executable",
         _ => "compiler/unchecked-codegen",
     };
     let active_boundary_ids = if include_boundary {
@@ -1388,7 +1388,7 @@ pub fn build_canonical_matrix_fixture(
         let config_id = format!("linux-x86_64-{prof}");
         let feats = match repo_kind {
             MatrixRepoKind::Generic => Vec::new(),
-            MatrixRepoKind::Seastar => vec!["openssl".to_string()],
+            MatrixRepoKind::Cpp => vec!["tls".to_string()],
             MatrixRepoKind::Rust => vec!["feature_a".to_string(), "feature_b".to_string()],
         };
         let mk_stage = |stage: MatrixStageKind, ev_kind: &str, in_d: &str, out_d: &str| {

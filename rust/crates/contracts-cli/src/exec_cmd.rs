@@ -983,12 +983,12 @@ pub fn run<W1: Write, W2: Write>(
                 None => {
                     let rk = match repo.as_str() {
                         "generic" => MatrixRepoKind::Generic,
-                        "seastar" => MatrixRepoKind::Seastar,
+                        "cpp" => MatrixRepoKind::Cpp,
                         "rust" => MatrixRepoKind::Rust,
                         other => {
                             let _ = writeln!(
                                 err,
-                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `seastar`, or `rust`)"
+                                "contracts exec matrix: unknown --repo `{other}` (expected `generic`, `cpp`, or `rust`)"
                             );
                             return ExitCode::ToolOrIntegrityError;
                         }

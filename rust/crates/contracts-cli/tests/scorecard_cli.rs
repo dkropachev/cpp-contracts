@@ -80,7 +80,7 @@ target_triple = "x86_64-unknown-linux-gnu"
     let verify_path = root.join("verify-summary.json");
     let verify = json!({
         "schema_version": 10,
-        "kind": "seastar-full-verification-report",
+        "kind": "cpp-full-verification-report",
         "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "overall_verdict": "unproved",
         "unconditional_proved": false,

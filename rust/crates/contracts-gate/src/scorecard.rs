@@ -196,7 +196,7 @@ fn scan_progress_discharged_by_safety(v: &Value, axioms_or_holes: &mut bool) -> 
 }
 
 /// Build a canonical 5-axis `VerificationScorecard` from a verification JSON
-/// report (Seastar `seastar-full-verification-report`, `coverage-gate-report`,
+/// report (`cpp-full-verification-report`, `coverage-gate-report`,
 /// or generic/Rust verification report), optional M2 matrix JSON report, and
 /// optional live L2 `SpecRichnessSummary`.
 pub fn build_scorecard_from_reports(
@@ -548,22 +548,29 @@ pub fn build_scorecard_from_reports(
         }
     }
 
-    let inferred_name = project_name.unwrap_or_else(|| {
-        if verify
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k.starts_with("seastar-"))
-        {
-            "seastar".to_string()
-        } else {
-            "unknown".to_string()
-        }
-    });
+    let inferred_name = project_name
+        .or_else(|| {
+            verify
+                .get("project_name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| {
+            if verify
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.starts_with("cpp-"))
+            {
+                "cpp".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        });
     let inferred_lang = language.unwrap_or_else(|| {
         if verify
             .get("kind")
             .and_then(Value::as_str)
-            .is_some_and(|k| k.starts_with("seastar-"))
+            .is_some_and(|k| k.starts_with("cpp-"))
         {
             "cpp".to_string()
         } else {
@@ -1271,7 +1278,8 @@ mod tests {
     fn sample_verify_json() -> Value {
         json!({
             "schema_version": 10,
-            "kind": "seastar-full-verification-report",
+            "kind": "cpp-full-verification-report",
+            "project_name": "seastar",
             "source_revision": "6419a882f00ef9fb5d15ddeca3bde2bbcd3ff1c5",
             "overall_verdict": "unproved",
             "unconditional_proved": false,

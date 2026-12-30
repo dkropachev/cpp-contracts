@@ -5,7 +5,7 @@ stateful Seastar gate pilot and a checked process observation for its identified
 closed Rattle executable. The scheduling scalar probe exercises integration;
 it does not satisfy that acceptance criterion.
 
-`contracts-exec` / `contracts-seastar` (`contracts exec pilot`, `contracts exec verify`, and `contracts seastar pilot`) invokes the existing fresh
+`contracts-exec` / `contracts-cpp` (`contracts exec pilot`, `contracts exec verify`, and `contracts cpp pilot`) invokes the existing fresh
 source-contract and independent AST-model preservation APIs. Select actual
 canonical Clang identities with immutable `Target(profile_id, target_id, role)`
 values (`target_id` must match `clang:<64-lowercase-hex>`). The APIs reparse

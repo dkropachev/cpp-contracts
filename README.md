@@ -10,7 +10,7 @@ All core contract inventory, sidecar authoring/linting, boundary registry auditi
 - **`cpp-contracts-macros`** (`rust/contracts-macros`) — zero-dependency stable Rust annotation macro crate emitting inert `#[doc = "cpp-contracts:v1:..."]` metadata only.
 - **`cpp-contracts-rustc-driver`** (`rust/driver`) — pinned nightly `rustc_driver` MIR extractor (`nightly-2026-08-20`).
 - **Legacy in-tree pilot crate (to be migrated out to its target repository):**
-  - **`contracts-seastar`** (`rust/crates/contracts-seastar`, `contracts seastar`) — legacy Seastar C++ pilot models, harnesses, fixtures, and suites.
+  - **`contracts-cpp`** (`rust/crates/contracts-cpp`, `contracts cpp`) — generic, repository-agnostic C++ full verification, executable matrix, pilots, core-suite alignment, Tier 2 protocol progress (`contracts/protocols.toml`), and multi-profile coverage orchestration driven by `contracts.toml` and `contracts/cpp-project.toml`.
 
 ```text
 Actual C++ AST (libclang) / Rust MIR (rustc_driver)
@@ -63,7 +63,7 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
 
 ## Repository boundaries
 
-`dkropachev/cpp-contracts` is a **generic, repository-agnostic** verifier. Target-specific proof models, selector tables, harnesses, and fixtures belong in their target repositories, not in `cpp-contracts` (the remaining `contracts-seastar` crate is a legacy pilot artifact to be moved out).
+`dkropachev/cpp-contracts` is a **generic, repository-agnostic** verifier with zero target-specific crates. Target-specific proof models, protocol tables, selector tables, harnesses, and fixtures live in their target repositories (such as `dkropachev/seastar/contracts/` or `dkropachev/scylla-rust-driver/contracts/`), not in `cpp-contracts`.
 
 | Repository | Purpose |
 | --- | --- |

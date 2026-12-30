@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dkropachev/seastar
-          ref: 9baa370f172c1d0cc65ada52878945673a3604b4
+          ref: 74088da90f524c696937d1746a1748400a658975
           path: build/seastar
           persist-credentials: false
       - name: Compute Rust toolchain cache key
@@ -156,7 +156,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dkropachev/seastar
-          ref: 9baa370f172c1d0cc65ada52878945673a3604b4
+          ref: 74088da90f524c696937d1746a1748400a658975
           path: build/seastar
           persist-credentials: false
       - name: Compute Rust toolchain cache key
@@ -248,9 +248,9 @@ jobs:
                 -p contracts-gate \
                 -p contracts-cli
 
-              # Match the installed binaries used by the Seastar fork.
+              # Match the installed binaries used by downstream C++ repositories.
               ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
-                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-seastar
+                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-cpp
 
               cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
               CLI=/workspace/rust/target-container/debug/contracts
