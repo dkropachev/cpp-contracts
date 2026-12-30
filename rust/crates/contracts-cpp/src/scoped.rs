@@ -27,6 +27,7 @@ pub(crate) struct Scoped {
     pub member_reports: BTreeMap<String, Value>,
     pub source_tu_reports: BTreeMap<String, Value>,
     pub exit_reports: BTreeMap<String, Value>,
+    pub generated_reports: BTreeMap<String, Value>,
     pub decision_reports: BTreeMap<String, Value>,
 }
 
@@ -53,6 +54,17 @@ pub(crate) fn context(
             inputs.insert(rel, live);
         }
     }
+    let mut generated_repo_inputs = BTreeMap::new();
+    for spec in &project.generated_sources {
+        for rel in [&spec.generator_input, &spec.sidecar_path] {
+            let live = sha256_file(&strict_contained_path(root, rel)?)?;
+            generated_repo_inputs.insert(rel.as_str(), live);
+        }
+        if let Some(ref tu) = spec.translation_unit_anchor {
+            let live = sha256_file(&strict_contained_path(root, tu)?)?;
+            generated_repo_inputs.insert(tu.as_str(), live);
+        }
+    }
     let flags = declared_profiles
         .iter()
         .map(|p| project.profile_flags(root, p))
@@ -70,6 +82,7 @@ pub(crate) fn context(
         "boundaries": sha256_file(boundary)?,
         "lock": lock,
         "files": inputs,
+        "generated_repo_inputs": generated_repo_inputs,
         "profiles": profiles,
         "flags": flags,
         "antt": sha256_file(&tools.antt_bin)?,
@@ -115,6 +128,14 @@ impl Scoped {
                 project,
                 &batch,
                 self.exit_reports.get(profile).ok_or_else(missing)?,
+            )
+            .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
+            crate::generated::replay(
+                root,
+                project,
+                &batch,
+                builds,
+                self.generated_reports.get(profile),
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
         }
@@ -194,6 +215,7 @@ impl Scoped {
             );
         }
         let mut exit_reports = BTreeMap::new();
+        let mut generated_reports = BTreeMap::new();
         let mut declaration_witnesses = Vec::new();
         let mut m2_witnesses = Vec::new();
         for profile in declared_profiles {
@@ -212,6 +234,20 @@ impl Scoped {
                     builds,
                 )?,
             );
+            if let Some(gen_report) = crate::generated::verify_profile(
+                root,
+                project,
+                registry,
+                runner,
+                profile,
+                builds,
+                None,
+                None,
+                None,
+                None,
+            )? {
+                generated_reports.insert(profile.clone(), gen_report);
+            }
         }
         Ok(Self {
             callback_reports,
@@ -224,6 +260,7 @@ impl Scoped {
             member_reports,
             source_tu_reports,
             exit_reports,
+            generated_reports,
             decision_reports,
         })
     }

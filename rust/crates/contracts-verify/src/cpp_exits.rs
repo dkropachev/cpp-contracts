@@ -69,6 +69,11 @@ pub enum CppExitViolation {
         target_id: String,
         qualified_name: String,
     },
+    FsmViolation {
+        target_id: String,
+        qualified_name: String,
+        detail: String,
+    },
 }
 
 /// Verified per-target obligation ready to be batched into a dual-kernel AnTT module.
@@ -116,6 +121,13 @@ pub fn audit_cpp_exit(
         return Err(CppExitViolation::UncaughtThrowUnderThrowsFalse {
             target_id: target.bind.id.clone(),
             qualified_name: target.qualified_name.clone(),
+        });
+    }
+    if let Err(fsm_err) = crate::cpp_fsm::audit_cpp_fsm(target, summary) {
+        return Err(CppExitViolation::FsmViolation {
+            target_id: target.bind.id.clone(),
+            qualified_name: target.qualified_name.clone(),
+            detail: fsm_err.to_string(),
         });
     }
 
@@ -411,6 +423,7 @@ mod tests {
             std_callees: BTreeSet::new(),
             external_callees: BTreeSet::new(),
             functional: Default::default(),
+            fsm: None,
             ast_body_sha256: "a".repeat(64),
         }
     }

@@ -399,6 +399,8 @@ target_triple = "x86_64-unknown-linux-gnu"
             theorem_digest: theorem_digest.clone(),
             assumptions: sorted_assumptions.clone(),
             progress_premises: progress_premises.clone(),
+            generator_input_sha256: None,
+            generated_output_sha256: None,
         }
         .compute_key()
         .unwrap();

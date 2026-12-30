@@ -1,0 +1,565 @@
+//! Generic unit & integration tests for WS-1 (`#594`):
+//! - `[[generated_sources]]` config loading & dual-SHA resolution
+//! - Dual-SHA incremental cache key invalidation (`generator_input_sha256` + `generated_output_sha256`)
+//! - Real Clang AST + CFG FSM pointer-bounds & termination verification (positive + negative controls)
+//! - Fail-closed replay rejection when either generator input OR generated C++ output is tampered with.
+//!
+//! Uses strictly generic synthetic C++ fixtures (no target-repository files).
+
+use contracts_cpp::{
+    build_generated_cache_key, replay_profile_report, resolve_generated_sources,
+    run_generated_verification, CppProjectConfig, GeneratedSourceSpec,
+};
+use contracts_incremental::{CacheKeyInputs, ProofScope};
+use contracts_schema::sha256_bytes;
+use std::fs;
+use std::path::Path;
+
+const SYNTHETIC_CONTRACTS_TOML: &str = r#"schema_version = 1
+
+[project]
+name = "demo-gen"
+language = "cpp"
+source_roots = ["include", "src"]
+exclude_prefixes = ["build"]
+
+[toolchain]
+image = "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned"
+lock_file = "contracts/verifier.rev"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+
+[boundaries]
+registry = "contracts/boundaries.toml"
+require_canonical = false
+
+[profiles."c++23-dev"]
+std = "c++23"
+mode = "dev"
+target_triple = "x86_64-unknown-linux-gnu"
+
+[progress]
+discharged_by_safety = false
+"#;
+
+const SYNTHETIC_BOUNDARIES_TOML: &str = r#"schema_version = 1
+kind = "boundary-registry"
+repository = "demo/gen"
+
+[scope]
+declared_profiles = ["c++23-dev"]
+policy_statement = "Synthetic generated C++ verifier test registry."
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Compiler boundary"
+description = "Ordinary optimizing compiler boundary."
+
+[[entries]]
+id = "compiler/unchecked-codegen"
+category = "compiler_and_toolchain"
+title = "Ordinary C++ compiler codegen"
+boundary_kind = "unverified-toolchain"
+target_patterns = ["demo::*"]
+rationale = "Ordinary optimizing compiler codegen requires M2 preservation evidence."
+strongest_achievable_guarantee = "Conditional on checked M2 LLVM IR + ELF64 preservation."
+issues = ["dkropachev/cpp-contracts#594"]
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/driver.cc"
+generated = false
+scope = "whole-file"
+
+[[entries.required_assumptions]]
+id = "ordinary_compiler_codegen"
+category = "compiler_translation"
+description = "Pinned Clang compiles verified C++ to x86-64 ELF64 preserving source semantics."
+discharge_path = "Verify via M2 executable preservation."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = false
+note = "Codegen safety does not discharge liveness."
+"#;
+
+const SYNTHETIC_CPP_PROJECT_TOML: &str = r#"schema_version = 1
+
+[boundaries]
+compiler_boundary_id = "compiler/unchecked-codegen"
+require_canonical_registry = false
+
+[coverage]
+declared_profiles = ["c++23-dev"]
+
+[profile_flags]
+common = ["-O1"]
+std_flag_prefix = "-std=c++"
+
+[profile_flags.mode_flags]
+dev = ["-O1"]
+
+[probes]
+primary_namespace_filter = "demo::"
+
+[[probes.generated_build_dirs]]
+subdir = "gen/include"
+required_files = ["demo/parser.hh"]
+
+[[generated_sources]]
+generator = "ragel"
+generator_input = "src/parser.rl"
+generated_path = "gen/include/demo/parser.hh"
+sidecar_path = "contracts/generated/parser.hh.contracts.hpp"
+translation_unit_anchor = "src/driver.cc"
+"#;
+
+const SYNTHETIC_RL_INPUT: &str = r#"// Synthetic Ragel-style grammar specification
+machine hex_token_parser;
+main := [0-9a-fA-F]+ '\n';
+"#;
+
+const SYNTHETIC_DRIVER_CC: &str = r#"#include <demo/parser.hh>
+
+namespace demo {
+char* run_parser(hex_parser& parser, char* p, char* pe, char* eof) {
+    parser.init();
+    return parser.parse(p, pe, eof);
+}
+}
+"#;
+
+const SYNTHETIC_GOOD_PARSER_HH: &str = r#"#pragma once
+
+namespace demo {
+class hex_parser {
+public:
+    int _fsm_cs = 0;
+    bool _done = false;
+    bool _failed = false;
+
+    void init() noexcept {
+        _fsm_cs = 1;
+        _done = false;
+        _failed = false;
+    }
+
+    char* parse(char* p, char* pe, char* eof) noexcept {
+        (void)eof;
+        {
+            switch (_fsm_cs) {
+                case 1: goto st_case_1;
+                case 2: goto st_case_2;
+                case 0: goto st_case_0;
+            }
+            p += 1;
+            st_case_1:
+            if (p == pe)
+                goto _out1;
+            if (((unsigned char)(*p)) >= 48u && ((unsigned char)(*p)) <= 57u) {
+                goto _st2;
+            }
+            goto _st0;
+            _st0:
+            st_case_0:
+            _failed = true;
+            goto _out0;
+            _st2:
+            p += 1;
+            st_case_2:
+            if (p == pe)
+                goto _out2;
+            if (((unsigned char)(*p)) == 10u) {
+                _done = true;
+                { p += 1; _fsm_cs = 2; goto _out; }
+            }
+            if (((unsigned char)(*p)) >= 48u && ((unsigned char)(*p)) <= 57u) {
+                goto _st2;
+            }
+            goto _st0;
+            _out1: _fsm_cs = 1; goto _out;
+            _out2: _fsm_cs = 2; goto _out;
+            _out0: _fsm_cs = 0; goto _out;
+            _out: {}
+        }
+        if (!_done) {
+            p = nullptr;
+        }
+        return p;
+    }
+
+    bool done() const noexcept {
+        return _done;
+    }
+};
+}
+"#;
+
+const SYNTHETIC_SIDECAR: &str = r#"#pragma once
+namespace cpp_contract_sidecars {
+
+//@ target demo::hex_parser::init()
+//@ bind {"canonical_signature":"void () noexcept","id":"clang:1111111111111111111111111111111111111111111111111111111111111111","owner":{"column":10,"file":"gen/include/demo/parser.hh","line":10},"ownership":"definition","profiles":{"c++23-dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ ensures self._fsm_cs == 1 && self._done == false && self._failed == false
+//@ throws false
+//@ modifies self._fsm_cs, self._done, self._failed
+void c_init();
+
+//@ target demo::hex_parser::parse(char*, char*, char*)
+//@ bind {"canonical_signature":"char *(char *, char *, char *) noexcept","id":"clang:2222222222222222222222222222222222222222222222222222222222222222","owner":{"column":11,"file":"gen/include/demo/parser.hh","line":16},"ownership":"definition","profiles":{"c++23-dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires p <= pe
+//@ ensures result == nullptr || (p <= result && result <= pe)
+//@ throws false
+//@ modifies self._fsm_cs, self._done, self._failed
+char* c_parse(char* p, char* pe, char* eof);
+
+//@ target demo::hex_parser::done()
+//@ bind {"canonical_signature":"bool () const noexcept","id":"clang:3333333333333333333333333333333333333333333333333333333333333333","owner":{"column":10,"file":"gen/include/demo/parser.hh","line":60},"ownership":"definition","profiles":{"c++23-dev":{}},"qualifiers":{"const":true,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ ensures result == self._done
+//@ throws false
+//@ modifies nothing
+bool c_done();
+
+}
+"#;
+
+fn stage_synthetic_repo(repo_root: &Path, build_dir: &Path, parser_hh: &str) {
+    fs::create_dir_all(repo_root.join("contracts/generated")).unwrap();
+    fs::create_dir_all(repo_root.join("include")).unwrap();
+    fs::create_dir_all(repo_root.join("src")).unwrap();
+    fs::create_dir_all(build_dir.join("c++23-dev/gen/include/demo")).unwrap();
+
+    fs::write(repo_root.join("contracts.toml"), SYNTHETIC_CONTRACTS_TOML).unwrap();
+    fs::write(
+        repo_root.join("contracts/verifier.rev"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("contracts/boundaries.toml"),
+        SYNTHETIC_BOUNDARIES_TOML,
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("contracts/cpp-project.toml"),
+        SYNTHETIC_CPP_PROJECT_TOML,
+    )
+    .unwrap();
+    fs::write(repo_root.join("src/parser.rl"), SYNTHETIC_RL_INPUT).unwrap();
+    fs::write(repo_root.join("src/driver.cc"), SYNTHETIC_DRIVER_CC).unwrap();
+    fs::write(
+        repo_root.join("contracts/generated/parser.hh.contracts.hpp"),
+        SYNTHETIC_SIDECAR,
+    )
+    .unwrap();
+    fs::write(
+        build_dir.join("c++23-dev/gen/include/demo/parser.hh"),
+        parser_hh,
+    )
+    .unwrap();
+}
+
+#[test]
+fn dual_sha_resolution_and_cache_keys_fail_closed_on_missing_or_tampered_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+
+    let project = CppProjectConfig::load(&repo).unwrap();
+    assert_eq!(project.generated_sources.len(), 1);
+    assert_eq!(
+        project.generated_sources[0],
+        GeneratedSourceSpec {
+            generator: "ragel".into(),
+            generator_input: "src/parser.rl".into(),
+            generated_path: "gen/include/demo/parser.hh".into(),
+            sidecar_path: "contracts/generated/parser.hh.contracts.hpp".into(),
+            translation_unit_anchor: Some("src/driver.cc".into()),
+        }
+    );
+
+    let resolved_1 = resolve_generated_sources(&repo, &project, "c++23-dev", &build).unwrap();
+    assert_eq!(resolved_1.len(), 1);
+    assert_eq!(
+        resolved_1[0].generator_input_sha256,
+        sha256_bytes(SYNTHETIC_RL_INPUT.as_bytes())
+    );
+    assert_eq!(
+        resolved_1[0].generated_output_sha256,
+        sha256_bytes(SYNTHETIC_GOOD_PARSER_HH.as_bytes())
+    );
+
+    let sidecar = contracts_sidecar::parse_sidecar_str(
+        "contracts/generated/parser.hh.contracts.hpp",
+        SYNTHETIC_SIDECAR,
+        Some("gen/include/demo/parser.hh"),
+    )
+    .unwrap();
+    let parse_target = &sidecar.target_blocks[1];
+    let dummy_sha = "a".repeat(64);
+    let key_1 = build_generated_cache_key(
+        &resolved_1[0],
+        parse_target,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        key_1.inputs().generator_input_sha256.as_deref(),
+        Some(resolved_1[0].generator_input_sha256.as_str())
+    );
+    assert_eq!(
+        key_1.inputs().generated_output_sha256.as_deref(),
+        Some(resolved_1[0].generated_output_sha256.as_str())
+    );
+
+    // 1. Mutating generator_input (.rl) MUST change dual_binding_sha256 AND incremental cache key!
+    fs::write(
+        repo.join("src/parser.rl"),
+        format!("{SYNTHETIC_RL_INPUT}// mutated grammar\n"),
+    )
+    .unwrap();
+    let resolved_mut_rl = resolve_generated_sources(&repo, &project, "c++23-dev", &build).unwrap();
+    assert_ne!(
+        resolved_mut_rl[0].generator_input_sha256,
+        resolved_1[0].generator_input_sha256
+    );
+    assert_ne!(
+        resolved_mut_rl[0].dual_binding_sha256,
+        resolved_1[0].dual_binding_sha256
+    );
+    let key_mut_rl = build_generated_cache_key(
+        &resolved_mut_rl[0],
+        parse_target,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_ne!(key_mut_rl.key(), key_1.key());
+
+    // Restore .rl and mutate generated output (.hh) -> MUST ALSO change dual_binding_sha256 AND cache key!
+    fs::write(repo.join("src/parser.rl"), SYNTHETIC_RL_INPUT).unwrap();
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        format!("{SYNTHETIC_GOOD_PARSER_HH}\n// mutated generated header\n"),
+    )
+    .unwrap();
+    let resolved_mut_hh = resolve_generated_sources(&repo, &project, "c++23-dev", &build).unwrap();
+    assert_ne!(
+        resolved_mut_hh[0].generated_output_sha256,
+        resolved_1[0].generated_output_sha256
+    );
+    assert_ne!(
+        resolved_mut_hh[0].dual_binding_sha256,
+        resolved_1[0].dual_binding_sha256
+    );
+    let key_mut_hh = build_generated_cache_key(
+        &resolved_mut_hh[0],
+        parse_target,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &dummy_sha,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_ne!(key_mut_hh.key(), key_1.key());
+
+    // Missing generated file MUST fail closed.
+    fs::remove_file(build.join("c++23-dev/gen/include/demo/parser.hh")).unwrap();
+    assert!(resolve_generated_sources(&repo, &project, "c++23-dev", &build).is_err());
+
+    // Missing generator_input MUST fail closed.
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        SYNTHETIC_GOOD_PARSER_HH,
+    )
+    .unwrap();
+    fs::remove_file(repo.join("src/parser.rl")).unwrap();
+    assert!(resolve_generated_sources(&repo, &project, "c++23-dev", &build).is_err());
+
+    // Half-bound CacheKeyInputs (missing one of the two SHAs) MUST fail closed.
+    let half = CacheKeyInputs {
+        profile_id: "c++23-dev".into(),
+        profile_configuration_fingerprint: dummy_sha.clone(),
+        target_id: parse_target.bind.id.clone(),
+        qualified_name: parse_target.qualified_name.clone(),
+        strategy: "modular".into(),
+        proof_scope: ProofScope::Full,
+        source_sha256: dummy_sha.clone(),
+        sidecar_sha256: dummy_sha.clone(),
+        transitive_headers_sha256: dummy_sha.clone(),
+        dependency_fingerprint: dummy_sha.clone(),
+        boundary_registry_sha256: dummy_sha.clone(),
+        toolchain_digest: dummy_sha.clone(),
+        theorem_digest: dummy_sha.clone(),
+        assumptions: Vec::new(),
+        progress_premises: Vec::new(),
+        generator_input_sha256: Some(dummy_sha),
+        generated_output_sha256: None,
+    };
+    assert!(half.prepare().is_err());
+}
+
+#[test]
+fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+
+    // 1. Cold run: all 3 targets (including Ragel-style FSM `parse`) pass L1 + FSM + Progress + L3 + L4!
+    let cold = run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+        .unwrap();
+    assert_eq!(cold.total_generated_sources, 1);
+    assert_eq!(cold.total_verified_targets, 3);
+    assert_eq!(cold.total_fsm_verified, 1);
+    assert_eq!(cold.total_cache_hits, 0);
+    assert_eq!(cold.total_cache_misses, 3);
+    assert!(!cold.progress_discharged_by_safety);
+    let prof_report = &cold.profiles["c++23-dev"];
+    assert_eq!(prof_report["evidence"]["fsm_verified_count"], 1);
+    assert_eq!(prof_report["evidence"]["functional_verified_count"], 3);
+    assert_eq!(prof_report["evidence"]["m2_verified_count"], 3);
+    assert_eq!(prof_report["progress"]["discharged_by_safety"], false);
+
+    // 2. Warm run (untouched inputs): 100% cache hits!
+    let warm = run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+        .unwrap();
+    assert_eq!(warm.total_cache_hits, 3);
+    assert_eq!(warm.total_cache_misses, 0);
+
+    // 3. Tamper test A: mutate generator_input (.rl) -> replay fails closed AND cache invalidates!
+    let project = CppProjectConfig::load(&repo).unwrap();
+    let canonical_repo = repo.canonicalize().unwrap();
+    // Intact replay passes first.
+    replay_profile_report(
+        &canonical_repo,
+        &project,
+        "c++23-dev",
+        Some(&build),
+        Some(prof_report),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/parser.rl"),
+        format!("{SYNTHETIC_RL_INPUT}// grammar edited\n"),
+    )
+    .unwrap();
+    assert!(
+        replay_profile_report(
+            &canonical_repo,
+            &project,
+            "c++23-dev",
+            Some(&build),
+            Some(prof_report),
+        )
+        .is_err(),
+        "replay must fail closed when generator_input (.rl) is mutated"
+    );
+    let after_rl_edit =
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+            .unwrap();
+    assert_eq!(after_rl_edit.total_cache_hits, 0);
+    assert_eq!(after_rl_edit.total_cache_misses, 3);
+
+    // 4. Tamper test B: mutate generated C++ output (.hh) benignly -> replay fails closed AND cache invalidates!
+    let after_rl_report = &after_rl_edit.profiles["c++23-dev"];
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        format!("{SYNTHETIC_GOOD_PARSER_HH}\n// benign edit\n"),
+    )
+    .unwrap();
+    assert!(
+        replay_profile_report(
+            &canonical_repo,
+            &project,
+            "c++23-dev",
+            Some(&build),
+            Some(after_rl_report),
+        )
+        .is_err(),
+        "replay must fail closed when generated C++ output (.hh) is mutated"
+    );
+    let after_hh_edit =
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+            .unwrap();
+    assert_eq!(after_hh_edit.total_cache_hits, 0);
+    assert_eq!(after_hh_edit.total_cache_misses, 3);
+
+    // 5. Negative control 1: remove `if (p == pe) goto _out1;` -> unguarded `*p` FAILS CLOSED!
+    let unguarded = SYNTHETIC_GOOD_PARSER_HH.replace(
+        "if (p == pe)\n                goto _out1;",
+        "/* bounds guard removed! */\n                /* line preserved */",
+    );
+    fs::write(build.join("c++23-dev/gen/include/demo/parser.hh"), unguarded).unwrap();
+    let err_unguarded =
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err_unguarded.contains("unguarded cursor dereference"),
+        "expected unguarded dereference failure, got: {err_unguarded}"
+    );
+
+    // 6. Negative control 2: remove `p += 1;` inside `_st2` loop -> non-advancing goto cycle FAILS CLOSED!
+    let non_terminating = SYNTHETIC_GOOD_PARSER_HH.replace(
+        "_st2:\n            p += 1;",
+        "_st2:\n            /* p += 1 removed! */",
+    );
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        non_terminating,
+    )
+    .unwrap();
+    let err_non_term =
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err_non_term.contains("non-advancing goto cycle"),
+        "expected non-advancing cycle failure, got: {err_non_term}"
+    );
+
+    // 7. Negative control 3: change `p += 1;` to `p += 2;` -> unsafe stride FAILS CLOSED!
+    let bad_stride = SYNTHETIC_GOOD_PARSER_HH.replace(
+        "_st2:\n            p += 1;",
+        "_st2:\n            p += 2;",
+    );
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        bad_stride,
+    )
+    .unwrap();
+    let err_stride =
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err_stride.contains("unsafe non-unit cursor stride"),
+        "expected unsafe stride failure, got: {err_stride}"
+    );
+}

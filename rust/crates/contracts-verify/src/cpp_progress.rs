@@ -52,6 +52,10 @@ pub enum CppProgressTier {
     /// `//@ decreases(rank)` measure and base-case exit (`Temporal.antt::descend`,
     /// `discharged_by_safety == false`).
     WellFoundedRecursionTermination,
+    /// Tier 0: byte-slice `switch`/`goto` finite-state machine whose Clang AST CFG
+    /// strictly advances the cursor by 1 byte on every cycle (`pe - p` ranking measure,
+    /// `Temporal.antt::descend`, `discharged_by_safety == false`).
+    FsmMonotonicCursorTermination,
     /// Tier 1: C++20 coroutine under cooperative reactor fairness (`Temporal.antt::compose`
     /// + omission refutation `Temporal.antt::propagate`).
     CoroutineFairResumption,
@@ -76,6 +80,7 @@ impl CppProgressTier {
             Self::AcyclicSyncTermination => "tier0-acyclic-sync-termination",
             Self::BoundedLoopTermination => "tier0-bounded-loop-termination",
             Self::WellFoundedRecursionTermination => "tier0-well-founded-recursion-termination",
+            Self::FsmMonotonicCursorTermination => "tier0-fsm-monotonic-cursor-termination",
             Self::CoroutineFairResumption => "tier1-coroutine-fair-resumption",
             Self::FutureContinuationFairResumption => "tier1-future-continuation-fair-resumption",
             Self::ConcurrentSyncProtocol => "tier2-concurrent-sync-protocol",
@@ -333,6 +338,40 @@ pub fn classify_cpp_progress_with_clauses(
         }));
     }
 
+    // Byte-slice `switch`/`goto` FSMs with AST-verified bounds dominance and
+    // strictly advancing `pe - p` cursor cycles discharge as Tier 0
+    // `FsmMonotonicCursorTermination` (`progress.discharged_by_safety == false`).
+    // Unverified FSMs NEVER claim termination.
+    if let Some(ref fsm) = summary.fsm {
+        if !fsm.bounds_verified || !fsm.termination_verified {
+            return Ok(None);
+        }
+        let mut premises = BTreeSet::new();
+        premises.insert(
+            "progress.discharged_by_safety == false; tier0-fsm-monotonic-cursor-termination"
+                .to_string(),
+        );
+        premises.insert(format!(
+            "fsm-ranking-measure:{}-minus-{}",
+            fsm.end_param, fsm.cursor_param
+        ));
+        premises.insert(format!("fsm-cfg-sha256:{}", fsm.fsm_cfg_sha256));
+        if is_acyclic_closure_closed {
+            premises.insert("closure-verified:bounded-call-depth".to_string());
+        } else {
+            premises.insert("delegated-callees-terminate".to_string());
+        }
+        return Ok(Some(CppProgressObligation {
+            target_id: target_id.to_string(),
+            qualified_name: qualified_name.to_string(),
+            tier: CppProgressTier::FsmMonotonicCursorTermination,
+            discharged_by_safety: false,
+            closure_verified: is_acyclic_closure_closed,
+            canonical_premises: BTreeSet::new(),
+            premises,
+        }));
+    }
+
     // Goto-containing functions cannot claim Tier 0 termination without AST-validated `decreases`.
     if summary.has_goto && !has_valid_decreases {
         return Ok(None);
@@ -454,6 +493,9 @@ pub fn build_cpp_progress_project(
          -- Tier 0: well-founded recursion descent for AST-verified `//@ decreases` recursive SCCs\n\
          pub tier0_well_founded_recursion_descends : (depth : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (depth (suc n)) (depth n)) → (n : ℕ) → Leads (depth n) (depth zero)\n\
          tier0_well_founded_recursion_descends depth step n = descend depth step n\n\n\
+         -- Tier 0: well-founded `pe - p` cursor descent for AST-verified byte-slice FSMs\n\
+         pub tier0_fsm_cursor_descends : (rem : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (rem (suc n)) (rem n)) → (n : ℕ) → Leads (rem n) (rem zero)\n\
+         tier0_fsm_cursor_descends rem step n = descend rem step n\n\n\
          -- Tier 1: positive fair leads-to composition for C++20 coroutines under reactor fairness\n\
          pub tier1_coroutine_leads : {{Start Mid Done : ℕ → Type 0}} → Leads Start Mid → Leads Mid Done → Leads Start Done\n\
          tier1_coroutine_leads s1 s2 = compose s1 s2\n\n\
@@ -481,6 +523,7 @@ pub fn build_cpp_progress_project(
     project.show_theorem(format!(
         "{project_name}.tier0_well_founded_recursion_descends"
     ));
+    project.show_theorem(format!("{project_name}.tier0_fsm_cursor_descends"));
     project.show_theorem(format!("{project_name}.tier1_coroutine_leads"));
     project.show_theorem(format!("{project_name}.tier1_omission_refutes"));
     project.show_theorem(format!("{project_name}.tier2_concurrent_sync_leads"));
@@ -590,6 +633,7 @@ mod tests {
             std_callees: BTreeSet::new(),
             external_callees: BTreeSet::new(),
             functional: Default::default(),
+            fsm: None,
             ast_body_sha256: "b".repeat(64),
         }
     }
@@ -932,11 +976,15 @@ mod tests {
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
         assert!(!receipt.allow_axioms_used);
         assert!(!receipt.allow_holes_used);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 8);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 9);
         assert!(receipt
             .dual_kernel
             .shown_theorems
             .contains(&"cpp_progress_live.tier0_well_founded_recursion_descends".to_string()));
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier0_fsm_cursor_descends".to_string()));
         assert!(receipt
             .dual_kernel
             .shown_theorems

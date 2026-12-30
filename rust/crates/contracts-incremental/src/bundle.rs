@@ -1038,6 +1038,8 @@ pub fn export_replay_bundle_from_run_with_options(
                     theorem_digest: theorem_digest.clone(),
                     assumptions: Vec::new(),
                     progress_premises: v.progress.premises.clone(),
+                    generator_input_sha256: None,
+                    generated_output_sha256: None,
                 }
                 .compute_key()?;
 
@@ -1813,6 +1815,8 @@ pub fn replay_bundle_with_manifest(
             theorem_digest: t.theorem_digest.clone(),
             assumptions: t.assumptions.clone(),
             progress_premises: t.progress.premises.clone(),
+            generator_input_sha256: None,
+            generated_output_sha256: None,
         }
         .compute_key()?;
         if t.proof_input_key != expected_key {

@@ -91,6 +91,7 @@ pub struct CppFullVerificationReport {
     pub member_reports: BTreeMap<String, Value>,
     pub source_tu_reports: BTreeMap<String, Value>,
     pub exit_reports: BTreeMap<String, Value>,
+    pub generated_reports: BTreeMap<String, Value>,
     pub protocol_progress: Value,
     pub decision_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
@@ -435,6 +436,14 @@ pub fn run_cpp_full_verification(
             let db = strict_contained_path(dir, &format!("{pid}/compile_commands.json"))?;
             let sha = sha256_file(&db)?;
             prof_obj["compile_commands_sha256"] = json!(sha);
+            if !project.generated_sources.is_empty() {
+                let resolved_gen =
+                    crate::generated::resolve_generated_sources(repo_root, &project, pid, dir)?;
+                prof_obj["generated_sources"] = json!(resolved_gen
+                    .iter()
+                    .map(crate::generated::ResolvedGeneratedSource::digest_record)
+                    .collect::<Vec<_>>());
+            }
         }
         profiles_map.insert(pid.clone(), prof_obj);
     }
@@ -656,6 +665,19 @@ pub fn run_cpp_full_verification(
                     "compile database changed for {profile}"
                 )));
             }
+            if !project.generated_sources.is_empty() {
+                let live_gen =
+                    crate::generated::resolve_generated_sources(&root, &project, profile, dir)?;
+                let live_val = json!(live_gen
+                    .iter()
+                    .map(crate::generated::ResolvedGeneratedSource::digest_record)
+                    .collect::<Vec<_>>());
+                if info["generated_sources"] != live_val {
+                    return Err(CppError::FullVerify(format!(
+                        "generated source inputs or outputs changed during replay for {profile}"
+                    )));
+                }
+            }
         }
     }
     catalog.recheck_projections(opts.max_workers)?;
@@ -737,6 +759,7 @@ pub fn run_cpp_full_verification(
         member_reports: scoped.member_reports,
         source_tu_reports: scoped.source_tu_reports,
         exit_reports: scoped.exit_reports,
+        generated_reports: scoped.generated_reports,
         protocol_progress,
         decision_reports: scoped.decision_reports,
         deleted_overload_checks: scoped.deleted_overload_checks,

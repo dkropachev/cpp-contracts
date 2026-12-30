@@ -21,6 +21,7 @@ mod dispatch;
 pub mod error;
 mod exits;
 pub mod gate;
+pub mod generated;
 pub mod harnesses;
 pub mod library;
 pub mod matrix;
@@ -64,9 +65,14 @@ pub use pilot::{
     PreparedPilotWorkspace, CppPilotRunResult, VerifiedPilotAnchor,
 };
 pub use project::{
-    AreaSidecarSpec, CoreAreaSpec, CppProjectConfig, PilotMethodAnchor, PilotSpec,
-    RetainedAnchorSpec, CPP_PROJECT_MANIFEST_RELPATH, DEFAULT_CODEGEN_REPRESENTATION,
+    AreaSidecarSpec, CoreAreaSpec, CppProjectConfig, GeneratedSourceSpec, PilotMethodAnchor,
+    PilotSpec, RetainedAnchorSpec, CPP_PROJECT_MANIFEST_RELPATH, DEFAULT_CODEGEN_REPRESENTATION,
     DEFAULT_COMPILER_BOUNDARY_ID,
+};
+pub use generated::{
+    build_generated_cache_key, load_and_lint_generated_sidecars, replay_profile_report,
+    resolve_generated_sources, run_generated_verification, GeneratedVerificationReport,
+    ResolvedGeneratedSource,
 };
 pub use subsystems::{CoverageBySubsystem, SubsystemCoverage};
 pub use suite::{

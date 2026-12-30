@@ -91,6 +91,9 @@ pub enum Command {
     /// Verify a linked ELF64 executable against a deployment manifest, pinned `.so` digests, WS-2 kernel receipt, and `uninstantiated-template-unit == 0` (#599).
     VerifyBinary(VerifyBinaryArgs),
 
+    /// Directly verify declared `[[generated_sources]]` (e.g. Ragel/protoc C++ outputs) with dual-SHA binding and FSM bounds/termination audits.
+    Generated(GeneratedArgs),
+
     /// Run configured C++ pilot matrix builds and report missing preservation proofs (#210).
     Matrix(MatrixArgs),
 }
@@ -232,6 +235,22 @@ pub struct VerifyBinaryArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct GeneratedArgs {
+    /// Directory containing configured CMake profile builds (`<dir>/<profile>/...`).
+    #[arg(long)]
+    pub cmake_build_dir: PathBuf,
+    /// Optional single profile ID filter (defaults to all declared profiles).
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Optional incremental cache directory for dual-SHA cache persistence.
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    /// Emit canonical JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct MatrixArgs {
     /// Output directory for all pilot workspaces/receipts and the sealed matrix report.
     #[arg(long)]
@@ -343,6 +362,7 @@ pub fn execute(repo_root: &Path, args: &Args, out: &mut impl Write) -> Result<bo
         Command::Pilot(pargs) => run_pilot(repo_root, pargs, out),
         Command::Verify(vargs) => run_full_verify(repo_root, vargs, out),
         Command::VerifyBinary(bargs) => run_verify_binary(repo_root, bargs, out),
+        Command::Generated(gargs) => run_generated(repo_root, gargs, out),
         Command::Matrix(margs) => run_matrix(repo_root, margs, out),
     }
 }
@@ -425,6 +445,41 @@ fn run_verify_binary(
     }
 
     Ok(cert.passed)
+}
+
+fn run_generated(
+    repo_root: &Path,
+    args: &GeneratedArgs,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let toolchain = AnTTToolchain::discover().map_err(|e| e.to_string())?;
+    let runner = AnTTRunner::new(toolchain);
+    let report = crate::generated::run_generated_verification(
+        repo_root,
+        &runner,
+        &args.cmake_build_dir,
+        args.profile.as_deref(),
+        args.cache_dir.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if args.json {
+        let rendered = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+        writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+    } else {
+        writeln!(
+            out,
+            "contracts cpp generated: PASSED ({} generated source(s) across {} profile(s), {} verified targets, {} FSMs, cache_hits={}, cache_misses={}, progress.discharged_by_safety={})",
+            report.total_generated_sources,
+            report.profiles.len(),
+            report.total_verified_targets,
+            report.total_fsm_verified,
+            report.total_cache_hits,
+            report.total_cache_misses,
+            report.progress_discharged_by_safety
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
 }
 
 fn run_full_verify(
