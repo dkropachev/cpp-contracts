@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use crate::error::SidecarError;
 use crate::parser::{parse_sidecar_str, SidecarFile};
@@ -510,29 +511,74 @@ fn map_discovered<T: Send>(
         .par_iter()
         .map(|(rel, full_path)| {
             let text = read_regular_to_string(full_path)?;
-            let expected_src = rel.strip_suffix(".contracts.hpp");
-            match parse_sidecar_str(rel, &text, expected_src) {
-                Ok(parsed) => Ok(ParsedSidecarOutcome::Parsed(parsed)),
-                Err(SidecarError::Parse {
-                    file,
-                    line,
-                    message,
-                }) => Ok(ParsedSidecarOutcome::ParseError {
-                    relpath: file,
-                    line,
-                    message,
-                }),
-                Err(other) => Err(other),
-            }
-            .map(&finish)
+            parse_input(rel, &text).map(&finish)
         })
         .collect();
+    results.into_iter().collect()
+}
 
-    let mut outcomes = Vec::with_capacity(results.len());
-    for res in results {
-        outcomes.push(res?);
+fn parse_input(rel: &str, text: &str) -> Result<ParsedSidecarOutcome, SidecarError> {
+    match parse_sidecar_str(rel, text, rel.strip_suffix(".contracts.hpp")) {
+        Ok(parsed) => Ok(ParsedSidecarOutcome::Parsed(parsed)),
+        Err(SidecarError::Parse { file, line, message }) => {
+            Ok(ParsedSidecarOutcome::ParseError { relpath: file, line, message })
+        }
+        Err(other) => Err(other),
     }
-    Ok(outcomes)
+}
+
+/// Share the first successful parse within a batch of strict scans. Each
+/// request still discovers paths, checks adjacent sources and reads every file.
+#[derive(Default)]
+pub struct ScanCache {
+    first: OnceLock<(Vec<String>, Arc<Vec<SidecarFile>>)>,
+}
+
+impl ScanCache {
+    pub fn scan_files(
+        &self,
+        repo_root: &Path,
+        opts: &ScanOptions,
+    ) -> Result<Arc<Vec<SidecarFile>>, SidecarError> {
+        let discovered = discover_sidecars(repo_root, opts)?;
+        let inputs: Vec<_> = discovered
+            .par_iter()
+            .map(|(_, path)| read_regular_to_string(path))
+            .collect();
+        if let Some((texts, files)) = self.first.get() {
+            // The relative path also determines the expected source path.
+            if files.len() == discovered.len()
+                && files.iter().zip(&discovered).all(|(file, (rel, _))| file.relpath == *rel)
+                && texts.iter().zip(&inputs).all(|(old, new)| new.as_ref().is_ok_and(|s| s == old))
+            {
+                return Ok(Arc::clone(files));
+            }
+        }
+
+        // Parse the bytes we actually compared. As in scan_files, collect all
+        // read and integrity errors in discovery order before syntax errors.
+        let outcomes: Vec<Result<_, SidecarError>> = discovered
+            .par_iter()
+            .zip(inputs)
+            .map(|((rel, _), input)| {
+                let text = input?;
+                let outcome = parse_input(rel, &text)?;
+                Ok((text, outcome))
+            })
+            .collect();
+        let mut texts = Vec::with_capacity(outcomes.len());
+        let mut files = Vec::with_capacity(outcomes.len());
+        for result in outcomes {
+            let (text, outcome) = result?;
+            texts.push(text);
+            files.push(parsed(outcome));
+        }
+        let files = Arc::new(files.into_iter().collect::<Result<Vec<_>, _>>()?);
+        // Concurrent cold scans may differ. Return our own result even if a
+        // different worker was first to publish.
+        let _ = self.first.set((texts, Arc::clone(&files)));
+        Ok(files)
+    }
 }
 
 struct FileSummary {

@@ -19,7 +19,7 @@ use contracts_frontend_cpp::{probe::dependencies, split_shell_command, RawCompil
 use contracts_schema::{
     canonical_json_sha256, read_regular_bytes, sha256_bytes, sha256_file, strict_contained_path,
 };
-use contracts_sidecar::{scan_and_parse, ScanOptions, SidecarFile, TargetBlock};
+use contracts_sidecar::{scanner::scan_files, ScanOptions, SidecarFile, TargetBlock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -832,7 +832,7 @@ pub fn verify(
     database: &Path,
     image: &Path,
 ) -> Result<Value> {
-    verify_in_plan(root, config, profile, spec_file, database, image, &codegen::Cache::default())
+    verify_in_plan(root, config, profile, spec_file, database, image, &plan::Cache::default())
 }
 
 fn active_targets<'a>(
@@ -898,7 +898,7 @@ fn verify_in_plan(
     spec_file: &Path,
     database: &Path,
     image: &Path,
-    cache: &codegen::Cache,
+    cache: &plan::Cache,
 ) -> Result<Value> {
     let root = root.canonicalize()?;
     let config_sha = sha256_file(config)?;
@@ -906,14 +906,15 @@ fn verify_in_plan(
     let p = cfg.profiles.get(profile).ok_or("unknown profile")?;
     let spec_bytes = read_regular_bytes(spec_file)?;
     let selection: Selection = serde_json::from_slice(&spec_bytes)?;
-    let (sidecars, _) = scan_and_parse(
-        &root,
-        &ScanOptions {
-            source_roots: cfg.project.source_roots,
-            exclude_prefixes: cfg.project.exclude_prefixes,
-            paths: vec![],
-        },
-    )?;
+    let options = ScanOptions {
+        source_roots: cfg.project.source_roots,
+        exclude_prefixes: cfg.project.exclude_prefixes,
+        paths: vec![],
+    };
+    let sidecars = match &cache.sidecars {
+        Some(scans) => scans.scan_files(&root, &options)?,
+        None => scan_files(&root, &options)?.into(),
+    };
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
         Selection::Inline(s) => vec![&s.target_id],
@@ -1089,7 +1090,7 @@ fn verify_in_plan(
         &root, profile, &config_sha, &compiler, build, &args, &db_sha, &unit, &unit_sha,
         &expanded_sha, &deps_sha, &llvm_flags, &object_sha,
     ))?;
-    let generated = cache.get(key, || {
+    let generated = cache.units.get(key, || {
         let files = tempfile::tempdir()?;
         let rebuilt = files.path().join("unit.o");
         let (layout, llvm_deps) = compile(&llvm_flags, Some(&ll))?;

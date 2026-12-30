@@ -1738,6 +1738,52 @@ int contract_11111111111111111111(const type_0123456789abcdef& self) noexcept;")
 }
 
 #[test]
+fn repeated_scans_reuse_only_identical_inputs_and_preserve_error_order() {
+    use contracts_sidecar::scanner::{scan_files, ScanCache};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let opts = ScanOptions::default();
+    let cache = ScanCache::default();
+    let scan = || cache.scan_files(root, &opts);
+    fs::create_dir(root.join("include")).unwrap();
+    let a = root.join("include/a.hh.contracts.hpp");
+    let b = root.join("include/b.hh.contracts.hpp");
+    for name in ["a", "b"] {
+        fs::write(root.join(format!("include/{name}.hh")), "").unwrap();
+    }
+    fs::write(&a, "// A\n").unwrap();
+    let first = scan().unwrap();
+    assert!(Arc::ptr_eq(&first, &scan().unwrap()));
+
+    // The same text at a different path has a different expected source.
+    fs::rename(&a, &b).unwrap();
+    assert_eq!(scan().unwrap()[0].source_relpath, "include/b.hh");
+    fs::rename(&b, &a).unwrap();
+    fs::write(&a, "// B\n").unwrap();
+    assert_ne!(first[0].sha256, scan().unwrap()[0].sha256);
+    fs::write(&a, "// A\n").unwrap();
+    fs::write(&b, "// A\n").unwrap();
+    assert_eq!(scan().unwrap().len(), 2);
+    fs::remove_file(&b).unwrap();
+    assert!(Arc::ptr_eq(&first, &scan().unwrap()));
+
+    fs::write(&a, "//@ target missing()\n").unwrap();
+    for bad in [b"//@ target missing()\n".as_slice(), &[0xff]] {
+        fs::write(&b, bad).unwrap();
+        assert_eq!(
+            scan().unwrap_err().to_string(),
+            scan_files(root, &opts).unwrap_err().to_string()
+        );
+    }
+    fs::remove_file(&b).unwrap();
+    fs::write(&a, "// A\n").unwrap();
+    fs::remove_file(root.join("include/a.hh")).unwrap();
+    assert!(scan().unwrap_err().is_integrity_error());
+}
+
+#[test]
 fn summary_scan_preserves_full_report_and_first_syntax_error() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

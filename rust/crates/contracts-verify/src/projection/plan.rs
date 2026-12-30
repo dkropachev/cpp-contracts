@@ -4,6 +4,12 @@ use super::{codegen, verify_in_plan, Checked, Request, Result};
 use contracts_schema::strict_contained_path;
 use std::{collections::VecDeque, path::Path};
 
+#[derive(Default)]
+pub(super) struct Cache {
+    pub units: codegen::Cache,
+    pub sidecars: Option<contracts_sidecar::scanner::ScanCache>,
+}
+
 impl Checked {
     pub fn build(
         root: &Path,
@@ -14,7 +20,10 @@ impl Checked {
     ) -> Result<Vec<Self>> {
         let root = root.canonicalize()?;
         let mut proofs = Vec::new();
-        let units = codegen::Cache::default();
+        let inputs = Cache {
+            sidecars: (requests.len() > 1).then(Default::default),
+            ..Cache::default()
+        };
         ordered(
             requests,
             workers,
@@ -27,7 +36,7 @@ impl Checked {
                     &spec,
                     &request.database,
                     &request.image,
-                    &units,
+                    &inputs,
                 )?;
                 if source.get("site_outcome").is_some() {
                     return Err(
@@ -41,9 +50,9 @@ impl Checked {
                 Ok(())
             },
         )?;
-        // All workers have joined. Release the remaining compiler output
+        // All workers have joined. Release the compiler output and sidecars
         // before the next phase allocates its own ASTs and proof bundles.
-        drop(units);
+        drop(inputs);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if !requests.is_empty() {
             // SAFETY: glibc takes no pointers and only returns unused pages.
