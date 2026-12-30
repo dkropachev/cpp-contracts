@@ -1074,8 +1074,8 @@ impl<'a> Analyzer<'a> {
                         self.stats.invoked_helpers.insert(helper_id);
                         // Conservative BPF calling convention: R1..R5 clobbered, R0 = unknown scalar,
                         // packet bounds invalidated if helper could reallocate packet buffers.
-                        for r in 1..=5 {
-                            state.regs[r] = RegVal::Uninit;
+                        for reg in &mut state.regs[1..=5] {
+                            *reg = RegVal::Uninit;
                         }
                         state.regs[0] = RegVal::UNKNOWN_SCALAR;
                         state.packet_verified_len = 0;
