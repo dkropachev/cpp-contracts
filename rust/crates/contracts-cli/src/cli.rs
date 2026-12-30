@@ -555,6 +555,18 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub include_proc_macros: bool,
 
+    /// Comma-separated Cargo features to enable during Rust verification (#502 C-1)
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+
+    /// Disable default Cargo features during Rust verification (#502 C-1)
+    #[arg(long)]
+    pub no_default_features: bool,
+
+    /// Execute verification across the minimal FIM feature cover from `contracts.toml` across all declared profiles (#502 C-1)
+    #[arg(long)]
+    pub feature_plan: bool,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,

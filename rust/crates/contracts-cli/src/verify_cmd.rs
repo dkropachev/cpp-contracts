@@ -281,6 +281,16 @@ pub fn build_delegated_verify_args(
     if args.include_proc_macros {
         sub.push("--include-proc-macros".to_string());
     }
+    if !args.features.is_empty() {
+        sub.push("--features".to_string());
+        sub.push(args.features.join(","));
+    }
+    if args.no_default_features {
+        sub.push("--no-default-features".to_string());
+    }
+    if args.feature_plan {
+        sub.push("--feature-plan".to_string());
+    }
     Ok(sub)
 }
 
@@ -376,7 +386,7 @@ fn resolve_manifest_lib_packages(
 }
 
 fn verify_rust_manifest(
-    _cli: &Cli,
+    cli: &Cli,
     root: &Path,
     args: &VerifyArgs,
     engine: &VerificationEngine<AnTTRunner>,
@@ -403,69 +413,161 @@ fn verify_rust_manifest(
     let driver_env = verify_driver_toolchain_match(&pinned, &tc_info)
         .map_err(|e| format!("rustc driver toolchain mismatch: {e}"))?;
 
-    let cargo_profile = match args.profile.as_str() {
-        "default" | "rust-dev" | "dev" => "dev",
-        "rust-release" | "release" => "release",
-        other => other,
+    // C-1 (#502): Build the `(profile_label, cargo_profile, features, no_default_features)` matrix
+    // and track any `#339` excluded/omitted unstable features from `contracts.toml`.
+    let mut excluded_unstable_features: Vec<String> = Vec::new();
+    let run_cells: Vec<(String, String, Vec<String>, bool)> = if args.feature_plan {
+        let mut profiles: Vec<(String, String)> = Vec::new();
+        if let Some(cfg_path) = cli.config.clone().or_else(|| discover_config(root).ok()) {
+            if let Ok(cfg) = load_config(&cfg_path) {
+                if let Some(ref fcfg) = cfg.features {
+                    excluded_unstable_features.extend(fcfg.exclude.iter().cloned());
+                }
+                for (name, pcfg) in &cfg.profiles {
+                    let cp = pcfg.cargo_profile.clone().unwrap_or_else(|| {
+                        if name.contains("release") {
+                            "release".into()
+                        } else {
+                            "dev".into()
+                        }
+                    });
+                    profiles.push((name.clone(), cp));
+                }
+            }
+        }
+        if profiles.is_empty() {
+            profiles.push(("rust-dev".to_string(), "dev".to_string()));
+            profiles.push(("rust-release".to_string(), "release".to_string()));
+        }
+        let mut cells = Vec::new();
+        for (prof_label, cargo_prof) in profiles {
+            let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &prof_label)?;
+            for (feats, no_def) in planned {
+                cells.push((prof_label.clone(), cargo_prof.clone(), feats, no_def));
+            }
+        }
+        cells
+    } else {
+        let cargo_profile = match args.profile.as_str() {
+            "default" | "rust-dev" | "dev" => "dev",
+            "rust-release" | "release" => "release",
+            other => other,
+        };
+        vec![(
+            args.profile.clone(),
+            cargo_profile.to_string(),
+            args.features.clone(),
+            args.no_default_features,
+        )]
     };
+
     let work_dir =
         tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
 
     let mut all_verdicts = Vec::new();
-    let mut all_extractions = Vec::new();
-    for pkg in &packages {
-        let pkg_target_dir = work_dir.path().join(format!("target-{pkg}"));
-        let out_file = work_dir.path().join(format!("extract-{pkg}.json"));
-        let nonce = generate_random_nonce()
-            .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
-        let dcfg = DriverConfig {
-            manifest_path: manifest_path.clone(),
-            packages: vec![pkg.clone()],
-            profile: cargo_profile.to_string(),
-            features: Vec::new(),
-            no_default_features: false,
-            toolchain: Some(PINNED_NIGHTLY.to_string()),
-            target_dir: pkg_target_dir,
-            coverage_mode: false,
-        };
-        let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
-            .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
-        for (k, v) in &driver_env {
-            plan.env.insert(k.clone(), v.clone());
+    let mut cell_summaries: Vec<String> = Vec::new();
+    for (cell_idx, (prof_label, cargo_profile, cell_features, cell_no_default)) in
+        run_cells.iter().enumerate()
+    {
+        let mut cell_verdicts = Vec::new();
+        let mut cell_extractions = Vec::new();
+        for pkg in &packages {
+            let pkg_features: Vec<String> = cell_features
+                .iter()
+                .filter_map(|f| match f.split_once('/') {
+                    Some((p, feat)) if p == pkg => Some(feat.to_string()),
+                    Some(_) => None,
+                    None => Some(f.clone()),
+                })
+                .collect();
+            let pkg_target_dir = work_dir.path().join(format!("target-{cell_idx}-{pkg}"));
+            let out_file = work_dir.path().join(format!("extract-{cell_idx}-{pkg}.json"));
+            let nonce = generate_random_nonce()
+                .map_err(|e| format!("failed to generate extraction nonce: {e}"))?;
+            let dcfg = DriverConfig {
+                manifest_path: manifest_path.clone(),
+                packages: vec![pkg.clone()],
+                profile: cargo_profile.clone(),
+                features: pkg_features,
+                no_default_features: *cell_no_default,
+                toolchain: Some(PINNED_NIGHTLY.to_string()),
+                target_dir: pkg_target_dir,
+                coverage_mode: false,
+            };
+            let mut plan = build_driver_plan(&dcfg, pinned.clone(), out_file, nonce)
+                .map_err(|e| format!("failed to build Rust extraction plan for `{pkg}`: {e}"))?;
+            for (k, v) in &driver_env {
+                plan.env.insert(k.clone(), v.clone());
+            }
+            if args.include_proc_macros || args.package.is_some() {
+                plan.env.insert(
+                    "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
+                    "1".to_string(),
+                );
+            }
+            let extraction = execute_driver_plan(&plan, cargo_profile)
+                .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
+            let cell_profile_tag = format!(
+                "{prof_label}[opt={},overflow={},no_default={},features={}]",
+                extraction.extraction.opt_level,
+                extraction.extraction.overflow_checks,
+                cell_no_default,
+                if cell_features.is_empty() {
+                    "default".to_string()
+                } else {
+                    cell_features.join("+")
+                }
+            );
+            let pkg_receipt = verify_rust_extraction_report(
+                &extraction,
+                engine,
+                &cell_profile_tag,
+                args.target.as_deref(),
+            )
+            .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
+            cell_summaries.push(cell_profile_tag);
+            cell_verdicts.extend(pkg_receipt.verdicts);
+            cell_extractions.push(extraction);
         }
-        if args.include_proc_macros || args.package.is_some() {
-            plan.env.insert(
-                "CPP_CONTRACTS_RUST_INCLUDE_PROC_MACROS".to_string(),
-                "1".to_string(),
+
+        if cell_extractions.len() > 1 && args.target.is_none() {
+            let refs: Vec<&_> = cell_extractions.iter().collect();
+            contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
+                &mut cell_verdicts,
+                &refs,
             );
         }
-        let extraction = execute_driver_plan(&plan, cargo_profile)
-            .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
-        let pkg_receipt = verify_rust_extraction_report(
-            &extraction,
-            engine,
-            &args.profile,
-            args.target.as_deref(),
+        all_verdicts.extend(cell_verdicts);
+    }
+
+    let suite_label = if args.feature_plan {
+        format!(
+            "rust-source:feature-plan:{}cells:excluded_unstable={}",
+            run_cells.len(),
+            excluded_unstable_features.len()
         )
-        .map_err(|e| format!("Rust source verification failed for `{pkg}`: {e}"))?;
-        all_verdicts.extend(pkg_receipt.verdicts);
-        all_extractions.push(extraction);
-    }
-
-    if all_extractions.len() > 1 && args.target.is_none() {
-        let refs: Vec<&_> = all_extractions.iter().collect();
-        contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
-            &mut all_verdicts,
-            &refs,
-        );
-    }
-
-    let suite_label = if packages.len() == 1 {
+    } else if !args.features.is_empty() || args.no_default_features {
+        format!(
+            "rust-source:{}:features={}:no_default={}",
+            packages.join("+"),
+            if args.features.is_empty() {
+                "none".to_string()
+            } else {
+                args.features.join("+")
+            },
+            args.no_default_features
+        )
+    } else if packages.len() == 1 {
         format!("rust-source:{}", packages[0])
     } else {
         format!("rust-source:{}packages", packages.len())
     };
-    VerificationReceipt::build(suite_label, &args.profile, all_verdicts)
+    let effective_profile = if cell_summaries.len() == 1 {
+        cell_summaries[0].clone()
+    } else {
+        format!("{}:{}cells", args.profile, cell_summaries.len())
+    };
+    VerificationReceipt::build(suite_label, effective_profile, all_verdicts)
         .map_err(|e| format!("failed to seal Rust verification receipt: {e}"))
 }
 
