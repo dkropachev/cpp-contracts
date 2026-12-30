@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::error::CppFrontendError;
-use crate::ir::identity::{compute_function_ir_fingerprint, ir_implementation_identity};
+use crate::ir::identity::{compute_function_ir_fingerprint, current_identity};
 use crate::ir::schema::{
     validate_ir_function, validate_ir_report, ExtractionStatus, IrCatchHandler, IrCleanupPolicy,
     IrDomain, IrExceptionLifetime, IrExpr, IrFunction, IrPlace, IrProfile, IrReport, IrSourceLoc,
@@ -1474,12 +1474,11 @@ pub fn extract_scalar_ir_from_file(
     )?;
     let source_key = source_file.to_string_lossy().into_owned();
     let functions = lower_functions(&ast, &source_key)?;
-    let impl_id = ir_implementation_identity()?;
     let report = IrReport {
         schema_version: IR_SCHEMA_VERSION,
         kind: "verification-ir".to_string(),
         semantics: IR_SEMANTICS.to_string(),
-        implementation_fingerprint: impl_id.fingerprint,
+        implementation_fingerprint: current_identity()?.fingerprint.clone(),
         source_revision,
         profiles: vec![IrProfile {
             id: profile_id.to_string(),

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::error::CppFrontendError;
+use crate::ir::identity::current_identity;
 
 /// Scalar IR schema version.
 pub const IR_SCHEMA_VERSION: u32 = 1;
@@ -1126,6 +1127,11 @@ pub fn validate_ir_report(report: &IrReport) -> Result<(), CppFrontendError> {
     if report.implementation_fingerprint.trim().is_empty() {
         return Err(CppFrontendError::Ir(
             "missing extractor/semantics implementation identity".to_string(),
+        ));
+    }
+    if report.implementation_fingerprint != current_identity()?.fingerprint {
+        return Err(CppFrontendError::Ir(
+            "IR report was produced by a different extractor/semantics implementation".to_string(),
         ));
     }
     for profile in &report.profiles {

@@ -1483,4 +1483,17 @@ int effect(int x) { return ((x = 1), 3) + x; }
         .as_deref()
         .unwrap()
         .contains("unsequenced effectful"));
+
+    // Before transitive unsupported precedence the implementation key had no revision.
+    let identity = ir_implementation_identity().unwrap();
+    let previous = contracts_schema::canonical_json_sha256(&(
+        identity.extractor,
+        identity.crate_version,
+        identity.schema_version,
+        identity.semantics,
+    ))
+    .unwrap();
+    let mut stale = report;
+    stale.implementation_fingerprint = previous;
+    assert!(validate_ir_report(&stale).is_err());
 }
