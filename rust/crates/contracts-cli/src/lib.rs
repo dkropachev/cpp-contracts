@@ -15,6 +15,7 @@ pub mod gate_cmd;
 pub mod infer_cmd;
 pub mod init;
 pub mod inventory_cmd;
+pub mod kernel_abi_cmd;
 pub mod mutate_cmd;
 mod protocol_cmd;
 pub mod report_cmd;
@@ -187,5 +188,8 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
 
         // #185 / #339 Feature Interference Matrix & user-specific shrinking
         Commands::Features(args) => features_cmd::run(cli, args, out, err),
+
+        // #595 Formal Linux Kernel ABI contract, seccomp export & live host conformance
+        Commands::KernelAbi(args) => kernel_abi_cmd::run(cli, args, out, err),
     }
 }

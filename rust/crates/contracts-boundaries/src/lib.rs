@@ -7,6 +7,7 @@
 pub mod audit;
 pub mod diff;
 pub mod error;
+pub mod kernel_abi;
 pub mod matcher;
 pub mod model;
 pub mod validate;
