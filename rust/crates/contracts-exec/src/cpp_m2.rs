@@ -19,7 +19,9 @@ use contracts_antt::AnTTProjectInput;
 use contracts_schema::{canonical_json_sha256, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 
 use crate::error::ExecError;
@@ -152,6 +154,55 @@ pub struct CompiledTuArtifacts {
     /// Per-symbol ELF64 `.text` byte-slice hashes and x86-64 decode / relocation audits.
     #[serde(default)]
     pub symbol_evidence: BTreeMap<String, SymbolM2Evidence>,
+}
+
+/// Compact digest-backed summary of `CompiledTuArtifacts` suitable for sealing
+/// in multi-profile verification reports without retaining multi-gigabyte
+/// per-TU DWARF/ELF tables in heap memory or JSON artifacts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledTuSummary {
+    pub unit_name: String,
+    pub target_triple: String,
+    pub data_layout: String,
+    pub llvm_ir_sha256: String,
+    pub object_sha256: String,
+    pub llvm_defined_functions: usize,
+    pub elf_symbol_count: usize,
+    pub elf_text_bytes: usize,
+    pub debug_subprogram_count: usize,
+    pub has_module_asm: bool,
+    pub dwarf_subprograms_count: usize,
+    pub dwarf_location_symbols_sha256: String,
+    pub symbol_evidence_sha256: String,
+}
+
+impl CompiledTuArtifacts {
+    /// Summarize this TU's artifacts into a compact digest-committed record so
+    /// callers can immediately drop the full DWARF/ELF symbol tables after
+    /// resolving per-target symbol bindings.
+    pub fn summarize(&self) -> Result<CompiledTuSummary, ExecError> {
+        let dwarf_location_symbols_sha256 =
+            canonical_json_sha256(&self.dwarf_location_symbols)
+                .map_err(|e| ExecError::Extraction(e.to_string()))?;
+        let symbol_evidence_sha256 = canonical_json_sha256(&self.symbol_evidence)
+            .map_err(|e| ExecError::Extraction(e.to_string()))?;
+        Ok(CompiledTuSummary {
+            unit_name: self.unit_name.clone(),
+            target_triple: self.target_triple.clone(),
+            data_layout: self.data_layout.clone(),
+            llvm_ir_sha256: self.llvm_ir_sha256.clone(),
+            object_sha256: self.object_sha256.clone(),
+            llvm_defined_functions: self.llvm_defined_functions,
+            elf_symbol_count: self.elf_symbol_count,
+            elf_text_bytes: self.elf_text_bytes,
+            debug_subprogram_count: self.debug_subprogram_count,
+            has_module_asm: self.has_module_asm,
+            dwarf_subprograms_count: self.dwarf_subprograms.len(),
+            dwarf_location_symbols_sha256,
+            symbol_evidence_sha256,
+        })
+    }
 }
 
 fn normalize_path_components(raw: &str) -> String {
@@ -291,14 +342,19 @@ fn parse_define_symbol_and_dbg(trimmed: &str) -> Option<(String, Option<String>)
     Some((symbol, dbg_id))
 }
 
-/// Parse structural target properties and full DWARF `!DIFile` / `!DISubprogram` /
-/// `define ... @sym ... !dbg` bindings directly from Clang-emitted LLVM IR `.ll` text.
-pub fn parse_llvm_ir_metadata(ir_text: &str) -> Result<ParsedLlvmIrMetadata, ExecError> {
+/// Stream structural target properties, full DWARF `!DIFile` / `!DISubprogram` /
+/// `define ... @sym ... !dbg` bindings, and exact `llvm_ir_sha256` directly from
+/// a `BufRead` over Clang-emitted LLVM IR `.ll` bytes without buffering the full
+/// file in heap memory.
+pub fn parse_llvm_ir_metadata_and_sha256<R: BufRead>(
+    mut reader: R,
+) -> Result<(ParsedLlvmIrMetadata, String), ExecError> {
     let mut triple = String::new();
     let mut layout = String::new();
     let mut define_count = 0usize;
     let mut subprogram_count = 0usize;
     let mut has_module_asm = false;
+    let mut hasher = Sha256::new();
 
     struct RawSubprogram {
         md_id: String,
@@ -312,7 +368,17 @@ pub fn parse_llvm_ir_metadata(ir_text: &str) -> Result<ParsedLlvmIrMetadata, Exe
     let mut di_files: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_subprograms: Vec<RawSubprogram> = Vec::new();
 
-    for line in ir_text.lines() {
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| ExecError::Extraction(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf);
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("target triple = \"") {
             if let Some(end) = rest.find('"') {
@@ -409,15 +475,25 @@ pub fn parse_llvm_ir_metadata(ir_text: &str) -> Result<ParsedLlvmIrMetadata, Exe
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
 
-    Ok(ParsedLlvmIrMetadata {
-        target_triple: triple,
-        data_layout: layout,
-        llvm_defined_functions: define_count,
-        debug_subprogram_count: subprogram_count,
-        has_module_asm,
-        location_symbols,
-        subprograms,
-    })
+    let llvm_ir_sha256 = hex::encode(hasher.finalize());
+    Ok((
+        ParsedLlvmIrMetadata {
+            target_triple: triple,
+            data_layout: layout,
+            llvm_defined_functions: define_count,
+            debug_subprogram_count: subprogram_count,
+            has_module_asm,
+            location_symbols,
+            subprograms,
+        },
+        llvm_ir_sha256,
+    ))
+}
+
+/// Parse structural target properties and full DWARF `!DIFile` / `!DISubprogram` /
+/// `define ... @sym ... !dbg` bindings directly from Clang-emitted LLVM IR `.ll` text.
+pub fn parse_llvm_ir_metadata(ir_text: &str) -> Result<ParsedLlvmIrMetadata, ExecError> {
+    parse_llvm_ir_metadata_and_sha256(Cursor::new(ir_text.as_bytes())).map(|(meta, _)| meta)
 }
 
 /// Parse key structural & provenance properties directly from Clang-emitted LLVM IR text.
@@ -727,10 +803,9 @@ pub fn compile_and_inspect_tu_with_bytes(
             String::from_utf8_lossy(&ir_out.stderr)
         )));
     }
-    let ir_bytes = std::fs::read(&ll_path).map_err(|e| ExecError::Extraction(e.to_string()))?;
-    let ir_text = String::from_utf8_lossy(&ir_bytes);
-    let parsed_ir = parse_llvm_ir_metadata(&ir_text)?;
-    let llvm_ir_sha256 = sha256_bytes(&ir_bytes);
+    let ll_file = std::fs::File::open(&ll_path).map_err(|e| ExecError::Extraction(e.to_string()))?;
+    let (parsed_ir, llvm_ir_sha256) =
+        parse_llvm_ir_metadata_and_sha256(BufReader::with_capacity(64 * 1024, ll_file))?;
 
     // Stage 2: Compile that exact LLVM IR `.ll` into an authentic x86-64 ELF64 `.o` object.
     let mut obj_cmd = compiler_command(compiler);

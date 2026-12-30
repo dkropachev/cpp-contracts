@@ -260,6 +260,7 @@ pub fn build_cpp_exits_project(
 #[serde(rename_all = "kebab-case")]
 pub enum CppDeclarationHygieneKind {
     Deleted,
+    UnimplementedInLibrary,
     PureVirtual,
     ExternBoundary,
 }
@@ -268,6 +269,7 @@ impl CppDeclarationHygieneKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Deleted => "deleted",
+            Self::UnimplementedInLibrary => "unimplemented-in-library",
             Self::PureVirtual => "pure-virtual",
             Self::ExternBoundary => "extern-boundary",
         }
@@ -299,7 +301,7 @@ pub fn build_cpp_declarations_project(
         "-- Bound C++ declaration hygiene evidence digest: {digest}\n\
          from std.Bool use Bool, true, false, ◌&&◌\n\
          from std.Path use ◌≡◌, refl\n\n\
-         pub data DeclKind : Type 0 where\n  deleted pure_virtual extern_boundary : DeclKind\n\n\
+         pub data DeclKind : Type 0 where\n  deleted unimplemented_in_library pure_virtual extern_boundary : DeclKind\n\n\
          abbrev is_false : Bool → Bool\n\
          is_false false = true\n\
          is_false true = false\n\n\
@@ -307,6 +309,7 @@ pub fn build_cpp_declarations_project(
          has_body _ = false\n\n\
          abbrev is_non_callable : DeclKind → Bool\n\
          is_non_callable deleted = true\n\
+         is_non_callable unimplemented_in_library = true\n\
          is_non_callable _ = false\n\n\
          abbrev is_interface_contract : DeclKind → Bool\n\
          is_interface_contract pure_virtual = true\n\
@@ -320,6 +323,9 @@ pub fn build_cpp_declarations_project(
         let check = match obl.decl_kind {
             CppDeclarationHygieneKind::Deleted => {
                 "(is_non_callable deleted && is_false (has_body deleted))"
+            }
+            CppDeclarationHygieneKind::UnimplementedInLibrary => {
+                "(is_non_callable unimplemented_in_library && is_false (has_body unimplemented_in_library))"
             }
             CppDeclarationHygieneKind::PureVirtual => {
                 "(is_interface_contract pure_virtual && is_false (has_body pure_virtual))"
@@ -373,6 +379,7 @@ mod tests {
             is_defaulted: false,
             is_deleted: false,
             is_pure_virtual: false,
+            is_extern_decl: false,
             is_noexcept: true,
             stmt_count: 3,
             branch_count: 2,

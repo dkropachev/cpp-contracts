@@ -74,6 +74,8 @@ pub struct CppExitSummary {
     pub is_defaulted: bool,
     pub is_deleted: bool,
     pub is_pure_virtual: bool,
+    #[serde(default)]
+    pub is_extern_decl: bool,
     pub is_noexcept: bool,
     pub stmt_count: usize,
     pub branch_count: usize,
@@ -136,6 +138,7 @@ impl CppExitSummary {
         self.is_defaulted = self.is_defaulted && other.is_defaulted;
         self.is_deleted = self.is_deleted || other.is_deleted;
         self.is_pure_virtual = self.is_pure_virtual || other.is_pure_virtual;
+        self.is_extern_decl = self.is_extern_decl || other.is_extern_decl;
         self.is_noexcept = self.is_noexcept && other.is_noexcept;
         self.stmt_count = self.stmt_count.max(other.stmt_count);
         self.branch_count = self.branch_count.max(other.branch_count);
@@ -194,6 +197,7 @@ fn compute_summary_digest(s: &CppExitSummary) -> Result<String, CppFrontendError
         "is_defaulted": s.is_defaulted,
         "is_deleted": s.is_deleted,
         "is_pure_virtual": s.is_pure_virtual,
+        "is_extern_decl": s.is_extern_decl,
         "is_noexcept": s.is_noexcept,
         "stmt_count": s.stmt_count,
         "branch_count": s.branch_count,
@@ -2012,6 +2016,7 @@ fn build_summary(
     line: u64,
     col: u64,
     offset: u64,
+    in_extern_linkage: bool,
     file_cache: &mut BTreeMap<PathBuf, String>,
 ) -> Result<CppExitSummary, CppFrontendError> {
     let kind = node["kind"].as_str().unwrap_or_default().to_string();
@@ -2026,6 +2031,7 @@ fn build_summary(
         || node["explicitlyDefaulted"].as_str().is_some()
         || node["isImplicit"] == true;
     let is_pure_virtual = node["pure"] == true;
+    let is_extern_decl = in_extern_linkage || node["storageClass"].as_str() == Some("extern");
     let is_noexcept = is_noexcept_signature(&signature, node);
     let returns_future = signature_returns_future(&signature);
 
@@ -2096,6 +2102,7 @@ fn build_summary(
         is_defaulted,
         is_deleted,
         is_pure_virtual,
+        is_extern_decl,
         is_noexcept,
         stmt_count: audit.stmt_count,
         branch_count: audit.branch_count,
@@ -2440,6 +2447,7 @@ fn record_matched_node(
     col: u64,
     offset: u64,
     is_macro_expansion: bool,
+    in_extern_linkage: bool,
     found: &mut BTreeMap<String, CppExitSummary>,
     target_mangled_names: &mut BTreeMap<String, String>,
     poisoned: &mut BTreeSet<String>,
@@ -2466,6 +2474,7 @@ fn record_matched_node(
         line,
         col,
         offset,
+        in_extern_linkage,
         file_cache,
     )?;
     if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
@@ -2505,6 +2514,7 @@ fn walk_decl(
     node: &Value,
     root: &Path,
     skip_decls: bool,
+    in_extern_linkage: bool,
     cur_file: &mut String,
     cur_line: &mut Option<u64>,
     scope_stack: &mut Vec<String>,
@@ -2518,6 +2528,7 @@ fn walk_decl(
     file_cache: &mut BTreeMap<PathBuf, String>,
 ) -> Result<(), CppFrontendError> {
     let kind = node["kind"].as_str().unwrap_or_default();
+    let child_extern_linkage = in_extern_linkage || kind == "LinkageSpecDecl";
 
     // Follow Clang's exact JSON serialization order: `loc`, then `range.begin`,
     // then `range.end`, so the delta-encoded `(cur_file, cur_line)` cursor stays
@@ -2538,6 +2549,7 @@ fn walk_decl(
                                 *col,
                                 *offset,
                                 *is_macro,
+                                child_extern_linkage,
                                 found,
                                 target_mangled_names,
                                 poisoned,
@@ -2557,8 +2569,16 @@ fn walk_decl(
                         .iter()
                         .find(|(path, _, _, _, _)| path.as_path() == def_abs_path)
                     {
-                        let summary =
-                            build_summary(root, def_relpath, node, *line, *col, *offset, file_cache)?;
+                        let summary = build_summary(
+                            root,
+                            def_relpath,
+                            node,
+                            *line,
+                            *col,
+                            *offset,
+                            child_extern_linkage,
+                            file_cache,
+                        )?;
                         if summary.has_body {
                             let mangled_name = node["mangledName"]
                                 .as_str()
@@ -2631,6 +2651,7 @@ fn walk_decl(
                                         *col,
                                         *offset,
                                         *is_macro,
+                                        child_extern_linkage,
                                         found,
                                         target_mangled_names,
                                         poisoned,
@@ -2685,6 +2706,7 @@ fn walk_decl(
                 child,
                 root,
                 child_skip,
+                child_extern_linkage,
                 cur_file,
                 cur_line,
                 scope_stack,
@@ -2796,6 +2818,7 @@ fn inspect_chunk(
     walk_decl(
         &decl,
         root,
+        false,
         false,
         &mut cur_file,
         &mut cur_line,

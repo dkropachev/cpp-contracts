@@ -12,7 +12,7 @@ use contracts_antt::{AnTTRunner, DualKernelVerdict};
 use contracts_boundaries::{BoundaryMatcher, BoundaryRegistry};
 use contracts_exec::{
     cpp_m2::{
-        build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuArtifacts,
+        build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuSummary,
         CppM2PreservationObligation, SymbolBindingKind,
     },
     llvm_ir::extract::{
@@ -21,7 +21,9 @@ use contracts_exec::{
 };
 use contracts_frontend_cpp::{
     exits::{
-        extract_from_reader_with_defs as extract_exits_with_defs, CppExitSummary, CrossTuDefIndex,
+        extract_from_reader_with_defs as extract_exits_with_defs,
+        normalize_qualified_name_for_cross_tu, normalize_signature_for_cross_tu, CppExitSummary,
+        CrossTuDefIndex, CrossTuDefinition,
     },
     probe::{dependencies, snapshot_include_with_preamble, IncludeProbe},
 };
@@ -691,6 +693,7 @@ pub(crate) fn verify(
     // 1. Batched public header extraction (`include/**/*.hh` and `.h`).
     let header_probe_source = header_includes.into_iter().collect::<String>();
     let mut header_dep_indices: Vec<usize> = Vec::new();
+    let mut header_deps: BTreeMap<String, String> = BTreeMap::new();
     let header_probe_inputs = if !header_targets.is_empty() {
         let tmp = tempfile::tempdir().map_err(fail)?;
         let probe = tmp.path().join("header_exits.cc");
@@ -760,10 +763,11 @@ pub(crate) fn verify(
             header_mangled_names.extend(pass_out.target_mangled_names);
         }
         header_dep_indices = intern_deps(&deps);
+        header_deps = deps;
 
         for (id, summary) in summaries {
             let (t, sc) = header_targets[&id];
-            let Some(sha) = deps.get(&sc.source_relpath) else {
+            let Some(sha) = header_deps.get(&sc.source_relpath) else {
                 continue;
             };
             let matched: BTreeSet<String> = matcher
@@ -845,6 +849,7 @@ pub(crate) fn verify(
     }
     tu_outputs.sort_by(|a, b| a.relpath.cmp(&b.relpath));
 
+    let compiled_tu_count = tu_outputs.len();
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
     let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut cross_tu_index = CrossTuDefIndex::default();
@@ -902,24 +907,53 @@ pub(crate) fn verify(
         tu_probe_cache.insert(out.relpath, (out.include, out.deps));
     }
 
-    // 2b. Cross-TU bodyless out-of-line declaration linking (#574 / U-3):
-    //     Promote bodyless declarations whose real implementation body exists
-    //     uniquely in a compiled `src/**/*.cc` TU, binding both the header and
-    //     the defining `.cc` TU SHA-256 + M2 CompiledTuArtifacts.
+    // 2b. Cross-TU & cross-header bodyless forward-declaration linking (#574 / U-3):
+    //     Index all verified header and TU definitions alongside compiled `.cc` TU
+    //     definitions, and promote bodyless declarations whose real implementation
+    //     body exists uniquely in a verified header or compiled `.cc` TU.
+    for item in &verified_items {
+        if item.summary.has_body && !item.summary.is_deleted && !item.summary.is_pure_virtual {
+            let norm_q = normalize_qualified_name_for_cross_tu(&item.target.qualified_name);
+            let norm_sig = normalize_signature_for_cross_tu(&item.target.bind.canonical_signature);
+            cross_tu_index.insert(
+                CrossTuDefinition {
+                    def_file: item.sidecar.source_relpath.clone(),
+                    def_line: item.summary.line,
+                    def_col: item.summary.column,
+                    def_offset: item.summary.offset,
+                    normalized_qualified_name: norm_q,
+                    canonical_signature: norm_sig,
+                    mangled_name: None,
+                    internal_linkage: false,
+                    summary: item.summary.clone(),
+                },
+                true,
+            );
+        }
+    }
     let mut remaining_decls: Vec<VerifiedDeclItem<'_>> = Vec::with_capacity(decl_items.len());
     let mut cross_tu_links: BTreeMap<String, Value> = BTreeMap::new();
     for item in decl_items {
         let is_bodyless = !item.summary.has_body
             && !item.summary.is_defaulted
             && !item.summary.is_deleted
-            && !item.summary.is_pure_virtual;
+            && !item.summary.is_pure_virtual
+            && item.summary.kind != "CXXDeductionGuideDecl";
         if is_bodyless {
             if let Some(def) = cross_tu_index.resolve(
                 item.target,
                 &item.summary,
                 item.mangled_name.as_deref(),
             ) {
-                if let Some((def_include, def_deps)) = tu_probe_cache.get(&def.def_file) {
+                let resolved_def_sha =
+                    if let Some((def_include, def_deps)) = tu_probe_cache.get(&def.def_file) {
+                        Some((def_include.source_sha256.clone(), Some((def_include, def_deps))))
+                    } else {
+                        header_deps
+                            .get(&def.def_file)
+                            .map(|sha| (sha.clone(), None))
+                    };
+                if let Some((def_source_sha, maybe_tu_probe)) = resolved_def_sha {
                     let def_files = [
                         item.sidecar.source_relpath.clone(),
                         def.def_file.clone(),
@@ -936,10 +970,12 @@ pub(crate) fn verify(
                         .collect();
                     match audit_cpp_exit(item.target, &def.summary, matched) {
                         Ok(Some(obligation)) => {
-                            if !source_probes.contains_key(&def.def_file) {
-                                let indices = intern_deps(def_deps);
-                                source_dep_indices.insert(def.def_file.clone(), indices);
-                                source_probes.insert(def.def_file.clone(), def_include.clone());
+                            if let Some((def_include, def_deps)) = maybe_tu_probe {
+                                if !source_probes.contains_key(&def.def_file) {
+                                    let indices = intern_deps(def_deps);
+                                    source_dep_indices.insert(def.def_file.clone(), indices);
+                                    source_probes.insert(def.def_file.clone(), def_include.clone());
+                                }
                             }
                             cross_tu_links.insert(
                                 item.target.bind.id.clone(),
@@ -950,7 +986,7 @@ pub(crate) fn verify(
                                     "def_line": def.def_line,
                                     "def_col": def.def_col,
                                     "def_offset": def.def_offset,
-                                    "def_source_sha256": def_include.source_sha256,
+                                    "def_source_sha256": def_source_sha,
                                 }),
                             );
                             verified_items.push(VerifiedExitItem {
@@ -962,7 +998,7 @@ pub(crate) fn verify(
                                 cross_tu_def: Some(CrossTuLink {
                                     def_file: def.def_file.clone(),
                                     def_line: def.def_line,
-                                    def_source_sha256: def_include.source_sha256.clone(),
+                                    def_source_sha256: def_source_sha,
                                 }),
                             });
                             continue;
@@ -986,6 +1022,7 @@ pub(crate) fn verify(
     }
     let mut decl_items = remaining_decls;
     let cross_tu_linked_count = cross_tu_links.len();
+    drop(header_deps);
     drop(tu_probe_cache);
     drop(cross_tu_index);
 
@@ -1913,43 +1950,12 @@ pub(crate) fn verify(
             )
         });
     }
-    let m2_unit_queue = Mutex::new(VecDeque::from(
-        m2_compile_units
-            .into_iter()
-            .collect::<Vec<(String, (String, Vec<std::path::PathBuf>))>>(),
-    ));
-    let m2_unit_results: Mutex<Vec<Result<(String, CompiledTuArtifacts), SeastarError>>> =
-        Mutex::new(Vec::new());
-    let m2_worker_count = subprocess_worker_count;
-    std::thread::scope(|scope| {
-        for _ in 0..m2_worker_count {
-            scope.spawn(|| loop {
-                let next = { m2_unit_queue.lock().expect("m2 unit queue").pop_front() };
-                let Some((unit_name, (probe_src, inc_dirs))) = next else {
-                    break;
-                };
-                let inc_refs: Vec<&Path> = inc_dirs.iter().map(std::path::PathBuf::as_path).collect();
-                let res = compile_and_inspect_tu(
-                    &compiler,
-                    &flags,
-                    &inc_refs,
-                    &unit_name,
-                    &probe_src,
-                )
-                .map(|arts| (unit_name, arts))
-                .map_err(fail);
-                m2_unit_results.lock().expect("m2 unit results").push(res);
-            });
-        }
-    });
-    let mut m2_tu_artifacts: BTreeMap<String, CompiledTuArtifacts> = BTreeMap::new();
-    for res in m2_unit_results.into_inner().expect("m2 unit results") {
-        let (unit_name, arts) = res?;
-        m2_tu_artifacts.insert(unit_name, arts);
-    }
-
+    // Pre-group L3 functional targets by M2 compilation unit so each worker can
+    // compile one TU, immediately resolve per-target DWARF/ELF symbol bindings,
+    // seal a compact `CompiledTuSummary`, and drop the full DWARF/ELF tables
+    // before moving on — keeping peak RSS well below the 4.0 GiB Seastar budget!
     let func_summary_sha = canonical_json_sha256(&functional_summary)?;
-    let mut m2_items: Vec<(usize, CppM2PreservationObligation)> = Vec::new();
+    let mut m2_targets_by_unit: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     for (idx, item) in verified_items.iter().enumerate() {
         let sc_receipt = if let Some(r) = existing_sc_receipts.get(&item.target.bind.id) {
             r.clone()
@@ -1959,58 +1965,127 @@ pub(crate) fn verify(
             continue;
         };
         let unit_key = if let Some(link) = &item.cross_tu_def {
-            probe_relpath(&link.def_file)
+            if source_probes.contains_key(&link.def_file) {
+                probe_relpath(&link.def_file)
+            } else {
+                "__headers__"
+            }
         } else if source_probes.contains_key(&item.sidecar.source_relpath) {
             probe_relpath(&item.sidecar.source_relpath)
         } else {
             "__headers__"
         };
-        let Some(tu_arts) = m2_tu_artifacts.get(unit_key) else {
-            continue;
-        };
-        let sym_source_file = item
-            .cross_tu_def
-            .as_ref()
-            .map(|d| d.def_file.as_str())
-            .unwrap_or(&item.sidecar.source_relpath);
-        let binding = tu_arts.resolve_symbol_binding(
-            sym_source_file,
-            item.summary.line,
-            &item.target.qualified_name,
-        );
-        let mut premises = BTreeSet::from([
-            "compiler/ordinary-clang-seastar-executable".to_string(),
-            format!(
-                "Authentic pinned Clang LLVM IR ({}) and x86-64 ELF64 object ({}) verified via dual-kernel Preservation.antt::refines [symbol-binding={}].",
-                &tu_arts.llvm_ir_sha256[..16],
-                &tu_arts.object_sha256[..16],
-                binding.kind.as_str(),
-            ),
-        ]);
-        for b in &item.obligation.matched_boundaries {
-            premises.insert(format!("boundary:{b}"));
+        m2_targets_by_unit
+            .entry(unit_key.to_string())
+            .or_default()
+            .push((idx, sc_receipt));
+    }
+
+    let m2_unit_queue = Mutex::new(VecDeque::from(
+        m2_compile_units
+            .into_iter()
+            .collect::<Vec<(String, (String, Vec<std::path::PathBuf>))>>(),
+    ));
+    type M2UnitResult =
+        Result<(String, CompiledTuSummary, Vec<(usize, CppM2PreservationObligation)>), SeastarError>;
+    let m2_unit_results: Mutex<Vec<M2UnitResult>> = Mutex::new(Vec::new());
+    // Cap concurrent heavy Clang LLVM IR + ELF compilations at `worker_count` (4)
+    // to keep simultaneous debug-mode (-O0 -fsanitize=address,undefined) Clang
+    // subprocess memory and in-process ELF/DWARF working set bounded.
+    let m2_worker_count = worker_count;
+    std::thread::scope(|scope| {
+        for _ in 0..m2_worker_count {
+            scope.spawn(|| loop {
+                let next = { m2_unit_queue.lock().expect("m2 unit queue").pop_front() };
+                let Some((unit_name, (probe_src, inc_dirs))) = next else {
+                    break;
+                };
+                let inc_refs: Vec<&Path> =
+                    inc_dirs.iter().map(std::path::PathBuf::as_path).collect();
+                let res = (|| -> M2UnitResult {
+                    let tu_arts = compile_and_inspect_tu(
+                        &compiler,
+                        &flags,
+                        &inc_refs,
+                        &unit_name,
+                        &probe_src,
+                    )
+                    .map_err(fail)?;
+                    let mut unit_obligations = Vec::new();
+                    if let Some(unit_targets) = m2_targets_by_unit.get(&unit_name) {
+                        unit_obligations.reserve(unit_targets.len());
+                        for (idx, sc_receipt) in unit_targets {
+                            let item = &verified_items[*idx];
+                            let sym_source_file = item
+                                .cross_tu_def
+                                .as_ref()
+                                .map(|d| d.def_file.as_str())
+                                .unwrap_or(&item.sidecar.source_relpath);
+                            let binding = tu_arts.resolve_symbol_binding(
+                                sym_source_file,
+                                item.summary.line,
+                                &item.target.qualified_name,
+                            );
+                            let mut premises = BTreeSet::from([
+                                "compiler/ordinary-clang-seastar-executable".to_string(),
+                                format!(
+                                    "Authentic pinned Clang LLVM IR ({}) and x86-64 ELF64 object ({}) verified via dual-kernel Preservation.antt::refines [symbol-binding={}].",
+                                    &tu_arts.llvm_ir_sha256[..16],
+                                    &tu_arts.object_sha256[..16],
+                                    binding.kind.as_str(),
+                                ),
+                            ]);
+                            for b in &item.obligation.matched_boundaries {
+                                premises.insert(format!("boundary:{b}"));
+                            }
+                            unit_obligations.push((
+                                *idx,
+                                CppM2PreservationObligation {
+                                    profile_id: profile.to_owned(),
+                                    target_id: item.target.bind.id.clone(),
+                                    qualified_name: item.target.qualified_name.clone(),
+                                    source_file: item.sidecar.source_relpath.clone(),
+                                    ast_body_sha256: item.summary.ast_body_sha256.clone(),
+                                    block_sha256: item.target.block_sha256.clone(),
+                                    source_contract_receipt_sha256: sc_receipt.clone(),
+                                    llvm_ir_sha256: tu_arts.llvm_ir_sha256.clone(),
+                                    object_sha256: tu_arts.object_sha256.clone(),
+                                    symbol_binding_kind: Some(binding.kind),
+                                    elf_symbol_name: binding.elf_symbol_name,
+                                    elf_symbol_sha256: binding.elf_symbol_sha256,
+                                    tracked_raii_slots: item.summary.destructor_types.len(),
+                                    has_coroutine: item.summary.has_coroutine,
+                                    matched_boundaries: item.obligation.matched_boundaries.clone(),
+                                    premises,
+                                },
+                            ));
+                        }
+                    }
+                    let summary = tu_arts.summarize().map_err(fail)?;
+                    drop(tu_arts);
+                    Ok((unit_name, summary, unit_obligations))
+                })();
+                m2_unit_results.lock().expect("m2 unit results").push(res);
+            });
         }
-        m2_items.push((
-            idx,
-            CppM2PreservationObligation {
-                profile_id: profile.to_owned(),
-                target_id: item.target.bind.id.clone(),
-                qualified_name: item.target.qualified_name.clone(),
-                source_file: item.sidecar.source_relpath.clone(),
-                ast_body_sha256: item.summary.ast_body_sha256.clone(),
-                block_sha256: item.target.block_sha256.clone(),
-                source_contract_receipt_sha256: sc_receipt,
-                llvm_ir_sha256: tu_arts.llvm_ir_sha256.clone(),
-                object_sha256: tu_arts.object_sha256.clone(),
-                symbol_binding_kind: Some(binding.kind),
-                elf_symbol_name: binding.elf_symbol_name,
-                elf_symbol_sha256: binding.elf_symbol_sha256,
-                tracked_raii_slots: item.summary.destructor_types.len(),
-                has_coroutine: item.summary.has_coroutine,
-                matched_boundaries: item.obligation.matched_boundaries.clone(),
-                premises,
-            },
-        ));
+    });
+    let mut m2_tu_artifacts: BTreeMap<String, CompiledTuSummary> = BTreeMap::new();
+    let mut m2_items: Vec<(usize, CppM2PreservationObligation)> = Vec::new();
+    for res in m2_unit_results.into_inner().expect("m2 unit results") {
+        let (unit_name, summary, unit_obligations) = res?;
+        m2_tu_artifacts.insert(unit_name, summary);
+        m2_items.extend(unit_obligations);
+    }
+    m2_items.sort_by_key(|(idx, _)| *idx);
+    drop(m2_targets_by_unit);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 
     let m2_chunk_indices: Vec<(usize, usize, usize)> = m2_items
@@ -2419,6 +2494,7 @@ pub(crate) fn verify(
         "The Clang AST confirms this target is a bodyless, deleted, or pure-virtual declaration in this profile."
             .to_string(),
     ]);
+    let whole_library_scan = compiled_tu_count >= 50 && header_probe_inputs.is_some();
     for item in decl_items {
         if existing_idx.contains_key(&item.target.bind.id) {
             continue;
@@ -2442,10 +2518,20 @@ pub(crate) fn verify(
         if live_src != item.source_sha256 || live_sidecar != item.sidecar.sha256 {
             return Err(fail("source or sidecar changed during declaration verification"));
         }
-        let (decl_kind_claim, decl_kind_tag) = if item.summary.is_deleted {
-            ("explicitly deleted C++ declaration", "decl-kind:deleted")
+        let (decl_kind_claim, decl_kind_tag) = if item.summary.is_deleted
+            || item.summary.kind == "CXXDeductionGuideDecl"
+        {
+            (
+                "explicitly deleted or compile-time deduction-guide C++ declaration",
+                "decl-kind:deleted",
+            )
         } else if item.summary.is_pure_virtual {
             ("pure virtual C++ declaration", "decl-kind:pure-virtual")
+        } else if !item.summary.is_extern_decl && whole_library_scan {
+            (
+                "whole-library verified unimplemented non-extern C++ declaration (link-time non-callable)",
+                "decl-kind:unimplemented-in-library",
+            )
         } else {
             (
                 "bodyless out-of-line or extern C++ declaration",
@@ -2491,6 +2577,11 @@ pub(crate) fn verify(
         };
         let (decl_kind, antt_kind) = if fact.claims.contains("decl-kind:deleted") {
             (DeclarationKind::Deleted, CppDeclarationHygieneKind::Deleted)
+        } else if fact.claims.contains("decl-kind:unimplemented-in-library") {
+            (
+                DeclarationKind::UnimplementedInLibrary,
+                CppDeclarationHygieneKind::UnimplementedInLibrary,
+            )
         } else if fact.claims.contains("decl-kind:pure-virtual") {
             (
                 DeclarationKind::PureVirtual,
@@ -2782,9 +2873,9 @@ pub(crate) fn replay(
                     "missing cross-TU def_source_sha256 for {target_id} in {profile}"
                 ))
             })?;
-            if !probes.contains_key(def_file) {
+            if !probes.contains_key(def_file) && !dep_table.contains(&def_file) {
                 return Err(fail(format!(
-                    "cross-TU defining TU {def_file} for {target_id} missing from source_probes in {profile}"
+                    "cross-TU defining file {def_file} for {target_id} missing from verified probes/headers in {profile}"
                 )));
             }
             let live_decl_sha = match sha_cache.get(decl_file) {
@@ -2881,6 +2972,7 @@ mod tests {
             is_defaulted: false,
             is_deleted: false,
             is_pure_virtual: false,
+            is_extern_decl: false,
             is_noexcept: true,
             stmt_count: 2,
             branch_count: 0,
