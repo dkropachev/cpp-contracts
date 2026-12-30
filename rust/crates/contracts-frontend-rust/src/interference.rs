@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::coverage::{DependencyGraph, ProfileCoverage};
 use crate::error::RustFrontendError;
-use crate::features::{probe_features, CargoUnitGraph, FeatureRequest, FeatureSpace};
+use crate::features::{feature_probe, CargoUnitGraph, FeatureRequest, FeatureSpace};
 
 /// Schema version for Feature Interference Matrix reports.
 pub const FIM_SCHEMA_VERSION: u32 = 1;
@@ -1251,9 +1251,9 @@ fn canonical_axis_for_local_feature(
 /// Build the complete 5-edge `FeatureInterferenceMatrix` for a Rust workspace.
 ///
 /// When `probe_cargo_unification` is `true`, runs live `cargo --unit-graph` on
-/// baseline `∅`, each active singleton `{a}`, and `all-active` (only `2 + |A|`
-/// fast metadata probes, < 1s total!) to detect Cargo transitive feature unification
-/// and weak-dependency non-linearity.
+/// baseline `∅`, each active singleton `{a}`, and `all-active` to detect Cargo
+/// transitive feature unification and weak-dependency non-linearity. These graph
+/// requests share one pinned Cargo metadata lookup when any axes are active.
 pub fn build_feature_interference_matrix(
     workspace_root: &Path,
     manifest_path: &Path,
@@ -1465,30 +1465,17 @@ pub fn build_feature_interference_matrix(
         BTreeMap::new();
 
     if probe_cargo_unification && !active_axes.is_empty() {
-        let base_graph = probe_features(manifest_path, &space.packages, profile, &[], false, None)?;
+        let mut probe = feature_probe(manifest_path, &space.packages, profile, None);
+        let base_graph = probe(&[], false)?;
         let base_map = unit_feature_map(&base_graph);
 
         let mut single_maps = Vec::with_capacity(active_axes.len());
         for axis in &active_axes {
-            let g = probe_features(
-                manifest_path,
-                &space.packages,
-                profile,
-                std::slice::from_ref(axis),
-                false,
-                None,
-            )?;
+            let g = probe(std::slice::from_ref(axis), false)?;
             single_maps.push((axis.clone(), unit_feature_map(&g)));
         }
 
-        let all_graph = probe_features(
-            manifest_path,
-            &space.packages,
-            profile,
-            &active_axes,
-            false,
-            None,
-        )?;
+        let all_graph = probe(&active_axes, false)?;
         let all_map = unit_feature_map(&all_graph);
 
         // 4a. Check linearity: union(singletons) == all_active
