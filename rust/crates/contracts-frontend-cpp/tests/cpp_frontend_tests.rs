@@ -1440,3 +1440,99 @@ fn review_cycle1_est_serde_unwinding_durable_session_and_compile_commands_harden
         "deleted durable inventory manifest must fail closed in validate_session_receipt"
     );
 }
+
+#[test]
+fn live_profile_merges_repeated_contexts_and_keeps_late_definition() {
+    let Ok(clang) = LibClang::load(None) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("common.hh"),
+        "int callee(); inline int shared() { return callee(); } int later();",
+    )
+    .unwrap();
+    fs::write(root.join("z.cc"), "#include \"common.hh\"\n").unwrap();
+    fs::write(
+        root.join("a.cc"),
+        "#include \"common.hh\"\nint later() { return shared(); }",
+    )
+    .unwrap();
+    let commands = ["z.cc", "z.cc", "a.cc"]
+        .map(|file| json!({"directory": root, "file": file, "arguments": ["clang++", "-c", file]}));
+    let path = root.join("compile_commands.json");
+    fs::write(&path, serde_json::to_vec(&commands).unwrap()).unwrap();
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let db = load_compile_commands(&path, &scope).unwrap();
+    let profile = ProfileSpec::new("test", "c++23", "dev", vec![]);
+    let inv = clang
+        .extract_profile_parallel(&db, &profile, &scope, 2, false)
+        .unwrap();
+    assert_eq!(inv.status, "inventoried");
+    assert_eq!(inv.translation_units.len(), 3);
+    let mut eager = BTreeMap::new();
+    for tu in &inv.translation_units {
+        for func in &tu.functions {
+            assert_eq!(func.translation_units, [tu.context_id.as_str()]);
+            contracts_frontend_cpp::merge_extracted_function(&mut eager, func).unwrap();
+        }
+    }
+    assert_eq!(inv.functions, eager.into_values().collect::<Vec<_>>());
+    assert!(inv.functions.iter().all(|f| f.translation_units.len() == 2));
+    let later = inv
+        .functions
+        .iter()
+        .find(|f| f.qualified_name == "later")
+        .unwrap();
+    assert_eq!(later.owner.file, "a.cc");
+    let shared = inv
+        .functions
+        .iter()
+        .find(|f| f.qualified_name == "shared")
+        .unwrap();
+    assert_eq!(shared.references.len(), 1);
+}
+
+#[test]
+fn live_body_walk_keeps_local_declarations_beyond_reference_limit() {
+    let Ok(clang) = LibClang::load(None) else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    // The reference pass visits siblings in reverse. It must leave the
+    // first call out of the bounded reference set but still inventory Local.
+    let code = format!(
+        "void early(); void late(); void run() {{ struct Local {{}}; early(); {} late(); }}",
+        ";".repeat(50_000)
+    );
+    fs::write(root.join("body.cc"), code).unwrap();
+    let path = root.join("compile_commands.json");
+    let commands = json!([{
+        "directory": root, "file": "body.cc", "arguments": ["clang++", "-c", "body.cc"]
+    }]);
+    fs::write(&path, serde_json::to_vec(&commands).unwrap()).unwrap();
+    let scope = ScopeFilter::new(root, vec![".".into()], vec![]).unwrap();
+    let db = load_compile_commands(&path, &scope).unwrap();
+    let profile = ProfileSpec::new("test", "c++23", "dev", vec![]);
+    let unit = clang
+        .extract_translation_unit(&db.entries[0], &profile, &scope)
+        .unwrap();
+    assert_eq!(unit.status, "parsed", "{:?}", unit.diagnostics);
+    assert!(unit
+        .records
+        .iter()
+        .any(|r| r.qualified_name == "run::Local"));
+    let run = unit
+        .functions
+        .iter()
+        .find(|f| f.qualified_name == "run")
+        .unwrap();
+    let late = unit
+        .functions
+        .iter()
+        .find(|f| f.qualified_name == "late")
+        .unwrap();
+    assert_eq!(run.references, [late.usr.as_str()]);
+}

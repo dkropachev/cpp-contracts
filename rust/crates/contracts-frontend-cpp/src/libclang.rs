@@ -13,6 +13,7 @@ pub use constraints::Constraint;
 use contracts_schema::{canonical_json_sha256, sha256_bytes, sha256_file, strict_contained_path};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_longlong, c_uint, c_void};
@@ -197,6 +198,36 @@ pub struct MacroOwner {
     pub column: u32,
     pub begin_offset: u32,
     pub end_offset: u32,
+}
+
+/// Collected in preprocessing order, then queried during this TU's AST walk.
+#[derive(Default)]
+struct MacroExpansions {
+    ranges: Vec<MacroOwner>,
+    ordered: OnceCell<bool>,
+}
+
+impl MacroExpansions {
+    fn owners_at(&self, offset: u32) -> Vec<MacroOwner> {
+        // The intersecting ranges form a contiguous slice only if both
+        // endpoints are monotone. Nested expansions may violate this.
+        if *self.ordered.get_or_init(|| {
+            self.ranges.windows(2).all(|w| {
+                w[0].begin_offset <= w[1].begin_offset && w[0].end_offset <= w[1].end_offset
+            })
+        }) {
+            let first = self.ranges.partition_point(|m| m.end_offset < offset);
+            let tail = &self.ranges[first..];
+            let count = tail.partition_point(|m| m.begin_offset <= offset);
+            tail[..count].to_vec()
+        } else {
+            self.ranges
+                .iter()
+                .filter(|m| m.begin_offset <= offset && offset <= m.end_offset)
+                .cloned()
+                .collect()
+        }
+    }
 }
 
 /// Extracted concrete template argument.
@@ -869,7 +900,7 @@ impl LibClang {
         // 3. Collect macro expansions per file for macro-owner provenance.
         let root_cursor = unsafe { (self.vt.clang_getTranslationUnitCursor)(tu) };
         let top_children = self.cursor_children(root_cursor);
-        let mut macros_by_file: BTreeMap<String, Vec<MacroOwner>> = BTreeMap::new();
+        let mut macros_by_file: BTreeMap<String, MacroExpansions> = BTreeMap::new();
         for &child in &top_children {
             if self.cursor_kind_spelling(child) == "macro expansion" {
                 let extent = unsafe { (self.vt.clang_getCursorExtent)(child) };
@@ -886,14 +917,18 @@ impl LibClang {
                 if let (Some(b), Some(e)) = (start, end) {
                     if b.file == e.file {
                         let name = self.cursor_spelling(child);
-                        macros_by_file.entry(b.file.clone()).or_default().push(MacroOwner {
-                            name,
-                            file: b.file,
-                            line: b.line,
-                            column: b.column,
-                            begin_offset: b.offset,
-                            end_offset: e.offset,
-                        });
+                        macros_by_file
+                            .entry(b.file.clone())
+                            .or_default()
+                            .ranges
+                            .push(MacroOwner {
+                                name,
+                                file: b.file,
+                                line: b.line,
+                                column: b.column,
+                                begin_offset: b.offset,
+                                end_offset: e.offset,
+                            });
                     }
                 }
             }
@@ -904,29 +939,23 @@ impl LibClang {
         let mut records_map: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
         let mut canonical_identities: BTreeMap<String, CXCursor> = BTreeMap::new();
         let mut verified_exchange: BTreeMap<String, BTreeSet<(String, u64)>> = BTreeMap::new();
-        let mut visited_functions: HashSet<CXCursor> = HashSet::new();
-        let mut visited_records: HashSet<CXCursor> = HashSet::new();
-        let mut visited_lambdas: HashSet<CXCursor> = HashSet::new();
+        let mut walk = WalkState::default();
 
         for &child in &top_children {
             let kind = self.cursor_kind_spelling(child);
-            if matches!(
-                kind.as_str(),
-                "macro definition" | "macro expansion" | "inclusion directive"
-            ) {
+            if is_preprocessing(&kind) {
                 continue;
             }
             self.walk_cursor(
                 child,
+                &kind,
                 scope,
                 selected,
                 &entry.context_id,
                 &macros_by_file,
                 &dep_hashes,
                 &dep_fingerprint,
-                &mut visited_functions,
-                &mut visited_records,
-                &mut visited_lambdas,
+                &mut walk,
                 &mut canonical_identities,
                 exchange_targets,
                 &mut verified_exchange,
@@ -1065,7 +1094,7 @@ impl LibClang {
                 continue;
             }
             for func in &tu.functions {
-                merge_extracted_function(&mut merged_functions, func)?;
+                merge_function(&mut merged_functions, func, ContextMerge::Deferred)?;
             }
             for rec in &tu.records {
                 merged_records
@@ -1074,7 +1103,16 @@ impl LibClang {
             }
         }
 
-        let functions: Vec<ExtractedFunction> = merged_functions.into_values().collect();
+        // Each TU contributes a singleton context. No intermediate merge
+        // reads context membership, so normalize just once per function.
+        let functions = merged_functions
+            .into_values()
+            .map(|mut func| {
+                func.translation_units.sort_unstable();
+                func.translation_units.dedup();
+                func
+            })
+            .collect();
         let records: Vec<ExtractedRecord> = merged_records.into_values().collect();
         let input_fingerprint = canonical_json_sha256(&(
             &profile,
@@ -1318,7 +1356,12 @@ impl LibClang {
             .collect())
     }
 
-    fn semantic_contexts(&self, cursor: CXCursor, scope: &ScopeFilter) -> Result<Vec<ContextEntry>, CppFrontendError> {
+    fn semantic_contexts(
+        &self,
+        cursor: CXCursor,
+        scope: &ScopeFilter,
+        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
+    ) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
         while parent.kind != 0 {
@@ -1334,7 +1377,16 @@ impl LibClang {
             let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope);
             let constraints = if is_template_kind(&kind) {
                 let canon_parent = unsafe { (self.vt.clang_getCanonicalCursor)(parent) };
-                self.extract_constraint_tokens(canon_parent)?
+                match last_template {
+                    Some((previous, constraints)) if *previous == canon_parent => {
+                        constraints.clone()
+                    }
+                    _ => {
+                        let constraints = self.extract_constraint_tokens(canon_parent)?;
+                        *last_template = Some((canon_parent, constraints.clone()));
+                        constraints
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -1462,25 +1514,27 @@ impl LibClang {
         Ok(out)
     }
 
-    fn extract_body_references(&self, cursor: CXCursor) -> Vec<String> {
+    fn extract_body_references(&self, cursor: CXCursor) -> (Vec<String>, bool) {
         let mut refs = BTreeSet::new();
+        let mut needs_body_walk = false;
         let mut stack: Vec<CXCursor> = self
             .cursor_children(cursor)
             .into_iter()
-            .filter(|c| {
-                matches!(
-                    self.cursor_kind_spelling(*c).as_str(),
-                    "CompoundStmt" | "CXXTryStmt"
-                )
-            })
+            .filter(|c| is_body_root(&self.cursor_kind_spelling(*c)))
             .collect();
         let mut visited = 0usize;
         while let Some(node) = stack.pop() {
+            let ck = self.cursor_kind_spelling(node);
+            if is_preprocessing(&ck) {
+                continue;
+            }
             visited += 1;
             if visited > 50_000 {
+                // An unexamined suffix may still contain declarations.
+                needs_body_walk = true;
                 break;
             }
-            let ck = self.cursor_kind_spelling(node);
+            needs_body_walk = needs_body_walk || inventory_kind(&ck).is_some();
             if matches!(ck.as_str(), "CallExpr" | "DeclRefExpr" | "MemberRefExpr") {
                 let target = unsafe { (self.vt.clang_getCursorReferenced)(node) };
                 if target.kind != 0 && is_function_kind(&self.cursor_kind_spelling(target)) {
@@ -1491,17 +1545,9 @@ impl LibClang {
                     }
                 }
             }
-            for child in self.cursor_children(node) {
-                let k = self.cursor_kind_spelling(child);
-                if !matches!(
-                    k.as_str(),
-                    "macro definition" | "macro expansion" | "inclusion directive"
-                ) {
-                    stack.push(child);
-                }
-            }
+            stack.extend(self.cursor_children(node));
         }
-        refs.into_iter().collect()
+        (refs.into_iter().collect(), needs_body_walk)
     }
 
     fn extract_template_args(&self, cursor: CXCursor) -> Vec<TemplateArgInfo> {
@@ -1551,15 +1597,14 @@ impl LibClang {
     fn walk_cursor(
         &self,
         cursor: CXCursor,
+        kind: &str,
         scope: &ScopeFilter,
         selected: &BTreeSet<&str>,
         context_id: &str,
-        macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
+        macros_by_file: &BTreeMap<String, MacroExpansions>,
         dep_hashes: &BTreeMap<String, String>,
         dep_fingerprint: &str,
-        visited_functions: &mut HashSet<CXCursor>,
-        visited_records: &mut HashSet<CXCursor>,
-        visited_lambdas: &mut HashSet<CXCursor>,
+        walk: &mut WalkState,
         canonical_identities: &mut BTreeMap<String, CXCursor>,
         exchange_targets: &BTreeSet<String>,
         verified_exchange: &mut BTreeMap<String, BTreeSet<(String, u64)>>,
@@ -1572,21 +1617,29 @@ impl LibClang {
         if system && selected.is_empty() {
             return Ok(());
         }
-        let owner = self.location_info(loc, false, scope);
+        // Ordinary statements need no owner, but system-header filtering
+        // applies to every kind before descending into its children.
+        let candidate = inventory_kind(kind);
+        let owner = if system || candidate.is_some() {
+            self.location_info(loc, false, scope)
+        } else {
+            None
+        };
         let in_scope = owner.as_ref().is_some_and(|l| scope.is_rel_in_scope(&l.file));
         if system && !owner.as_ref().is_some_and(|l| {
             in_scope && selected.contains(l.file.as_str()) && dep_hashes.contains_key(&l.file)
         }) {
             return Ok(());
         }
-        let kind = self.cursor_kind_spelling(cursor);
-        if is_function_kind(&kind) {
-            if visited_functions.insert(cursor) && in_scope {
-                if let Some((func, canon_cursor)) = self.extract_function(
+        let mut needs_body_walk = true;
+        if candidate == Some(InventoryKind::Function) {
+            if walk.visited_functions.insert(cursor) && in_scope {
+                if let Some((func, canon_cursor, walk_body)) = self.extract_function(
                     cursor,
-                    &kind,
+                    kind,
                     is_lambda,
                     scope,
+                    &mut walk.last_template,
                     context_id,
                     macros_by_file,
                     dep_hashes,
@@ -1612,16 +1665,26 @@ impl LibClang {
                             verified_exchange.entry(func.id.clone()).or_default(),
                         );
                     }
-                    merge_extracted_function(functions_map, &func)?;
+                    if let Some(existing) = functions_map.get_mut(&func.id) {
+                        merge_observations(existing, &func, ContextMerge::Eager)?;
+                    } else {
+                        functions_map.insert(func.id.clone(), func);
+                    }
+                    needs_body_walk = walk_body;
                 }
             }
-        } else if is_record_kind(&kind) {
-            if visited_records.insert(cursor) && in_scope {
-                if let Some(rec) = self.extract_record(cursor, &kind, scope)? {
+        } else if candidate == Some(InventoryKind::Record) {
+            if walk.visited_records.insert(cursor) && in_scope {
+                if let Some(rec) =
+                    self.extract_record(cursor, kind, scope, &mut walk.last_template)?
+                {
                     records_map.entry(rec.id.clone()).or_insert(rec);
                 }
             }
-        } else if kind == "LambdaExpr" && in_scope && visited_lambdas.insert(cursor) {
+        } else if candidate == Some(InventoryKind::Lambda)
+            && in_scope
+            && walk.visited_lambdas.insert(cursor)
+        {
             let closure_ty = unsafe { (self.vt.clang_getCursorType)(cursor) };
             let closure_decl = unsafe { (self.vt.clang_getTypeDeclaration)(closure_ty) };
             for child in self.cursor_children(closure_decl) {
@@ -1629,15 +1692,14 @@ impl LibClang {
                 if is_function_kind(&ck) && self.cursor_spelling(child) == "operator()" {
                     self.walk_cursor(
                         child,
+                        &ck,
                         scope,
                         selected,
                         context_id,
                         macros_by_file,
                         dep_hashes,
                         dep_fingerprint,
-                        visited_functions,
-                        visited_records,
-                        visited_lambdas,
+                        walk,
                         canonical_identities,
                         exchange_targets,
                         verified_exchange,
@@ -1651,23 +1713,19 @@ impl LibClang {
 
         for child in self.cursor_children(cursor) {
             let ck = self.cursor_kind_spelling(child);
-            if matches!(
-                ck.as_str(),
-                "macro definition" | "macro expansion" | "inclusion directive"
-            ) {
+            if is_preprocessing(&ck) || (!needs_body_walk && is_body_root(&ck)) {
                 continue;
             }
             self.walk_cursor(
                 child,
+                &ck,
                 scope,
                 selected,
                 context_id,
                 macros_by_file,
                 dep_hashes,
                 dep_fingerprint,
-                visited_functions,
-                visited_records,
-                visited_lambdas,
+                walk,
                 canonical_identities,
                 exchange_targets,
                 verified_exchange,
@@ -1800,11 +1858,12 @@ impl LibClang {
         raw_kind: &str,
         is_lambda: bool,
         scope: &ScopeFilter,
+        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
         context_id: &str,
-        macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
+        macros_by_file: &BTreeMap<String, MacroExpansions>,
         dep_hashes: &BTreeMap<String, String>,
         dep_fingerprint: &str,
-    ) -> Result<Option<(ExtractedFunction, CXCursor)>, CppFrontendError> {
+    ) -> Result<Option<(ExtractedFunction, CXCursor, bool)>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
         let usr = normalize_anonymous_locations(&self.cursor_usr(canonical), scope);
         if usr.is_empty() {
@@ -1819,7 +1878,7 @@ impl LibClang {
             .location_info(loc, true, scope)
             .unwrap_or_else(|| owner.clone());
 
-        let contexts = self.semantic_contexts(canonical, scope)?;
+        let contexts = self.semantic_contexts(canonical, scope, last_template)?;
         let template_context: Vec<ContextEntry> = contexts
             .iter()
             .filter(|c| is_template_kind(&c.kind))
@@ -1973,12 +2032,7 @@ impl LibClang {
 
         let macro_owners: Vec<MacroOwner> = macros_by_file
             .get(&owner.file)
-            .map(|list| {
-                list.iter()
-                    .filter(|m| m.begin_offset <= owner.offset && owner.offset <= m.end_offset)
-                    .cloned()
-                    .collect()
-            })
+            .map(|macros| macros.owners_at(owner.offset))
             .unwrap_or_default();
 
         let source_fingerprint = dep_hashes.get(&owner.file).cloned().ok_or_else(|| {
@@ -1997,10 +2051,10 @@ impl LibClang {
             None
         };
 
-        let references = if is_def {
+        let (references, needs_body_walk) = if is_def {
             self.extract_body_references(cursor)
         } else {
-            Vec::new()
+            (Vec::new(), true)
         };
 
         Ok(Some((
@@ -2040,6 +2094,7 @@ impl LibClang {
                 references,
             },
             canonical,
+            needs_body_walk,
         )))
     }
 
@@ -2048,6 +2103,7 @@ impl LibClang {
         cursor: CXCursor,
         kind: &str,
         scope: &ScopeFilter,
+        last_template: &mut Option<(CXCursor, Vec<Constraint>)>,
     ) -> Result<Option<ExtractedRecord>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
         let usr = self.cursor_usr(canonical);
@@ -2059,7 +2115,7 @@ impl LibClang {
             return Ok(None);
         };
 
-        let contexts = self.semantic_contexts(cursor, scope)?;
+        let contexts = self.semantic_contexts(cursor, scope, last_template)?;
         let name = self.cursor_spelling(cursor);
         let mut qparts: Vec<String> = contexts
             .iter()
@@ -2169,6 +2225,46 @@ unsafe fn cx_string_to_rust(vt: &ClangVtable, s: CXString) -> String {
     };
     (vt.clang_disposeString)(s);
     out
+}
+
+/// All cursor identities here expire with the current translation unit.
+#[derive(Default)]
+struct WalkState {
+    visited_functions: HashSet<CXCursor>,
+    visited_records: HashSet<CXCursor>,
+    visited_lambdas: HashSet<CXCursor>,
+    last_template: Option<(CXCursor, Vec<Constraint>)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum InventoryKind {
+    Function,
+    Record,
+    Lambda,
+}
+
+// Keep body-scan pruning and declaration dispatch in lockstep.
+fn inventory_kind(kind: &str) -> Option<InventoryKind> {
+    if is_function_kind(kind) {
+        Some(InventoryKind::Function)
+    } else if is_record_kind(kind) {
+        Some(InventoryKind::Record)
+    } else if kind == "LambdaExpr" {
+        Some(InventoryKind::Lambda)
+    } else {
+        None
+    }
+}
+
+fn is_body_root(kind: &str) -> bool {
+    matches!(kind, "CompoundStmt" | "CXXTryStmt")
+}
+
+fn is_preprocessing(kind: &str) -> bool {
+    matches!(
+        kind,
+        "macro definition" | "macro expansion" | "inclusion directive"
+    )
 }
 
 fn is_function_kind(kind: &str) -> bool {
@@ -2304,49 +2400,115 @@ pub fn merge_extracted_function(
     table: &mut BTreeMap<String, ExtractedFunction>,
     incoming: &ExtractedFunction,
 ) -> Result<(), CppFrontendError> {
+    merge_function(table, incoming, ContextMerge::Eager)
+}
+
+enum ContextMerge {
+    Eager,
+    Deferred,
+}
+
+fn merge_function(
+    table: &mut BTreeMap<String, ExtractedFunction>,
+    incoming: &ExtractedFunction,
+    contexts: ContextMerge,
+) -> Result<(), CppFrontendError> {
     if let Some(existing) = table.get_mut(&incoming.id) {
-        if existing.qualified_name != incoming.qualified_name
-            || existing.canonical_signature != incoming.canonical_signature
-            || existing.kind != incoming.kind
-        {
-            return Err(CppFrontendError::Extraction(format!(
-                "conflicting canonical identity for `{}` (USR `{}`)",
-                incoming.id, incoming.usr
-            )));
-        }
-        // Switch the complete cursor record before combining observations.
-        // Copying just the owner can bind a .cc definition to the header hash.
-        let declaration;
-        let incoming = if existing.ownership != "definition" && incoming.ownership == "definition" {
-            declaration = std::mem::replace(existing, incoming.clone());
-            &declaration
-        } else {
-            incoming
-        };
-        for tu in &incoming.translation_units {
-            if !existing.translation_units.contains(tu) {
-                existing.translation_units.push(tu.clone());
+        merge_observations(existing, incoming, contexts)
+    } else {
+        table.insert(incoming.id.clone(), incoming.clone());
+        Ok(())
+    }
+}
+
+fn merge_observations(
+    existing: &mut ExtractedFunction,
+    incoming: &ExtractedFunction,
+    contexts: ContextMerge,
+) -> Result<(), CppFrontendError> {
+    if existing.qualified_name != incoming.qualified_name
+        || existing.canonical_signature != incoming.canonical_signature
+        || existing.kind != incoming.kind
+    {
+        return Err(CppFrontendError::Extraction(format!(
+            "conflicting canonical identity for `{}` (USR `{}`)",
+            incoming.id, incoming.usr
+        )));
+    }
+    // Switch the complete cursor record before combining observations.
+    // Copying just the owner can bind a .cc definition to the header hash.
+    let declaration;
+    let incoming = if existing.ownership != "definition" && incoming.ownership == "definition" {
+        declaration = std::mem::replace(existing, incoming.clone());
+        &declaration
+    } else {
+        incoming
+    };
+    match contexts {
+        ContextMerge::Eager => {
+            for tu in &incoming.translation_units {
+                if !existing.translation_units.contains(tu) {
+                    existing.translation_units.push(tu.clone());
+                }
             }
+            existing.translation_units.sort();
         }
-        existing.translation_units.sort();
-        for m in &incoming.macro_owners {
-            if !existing.macro_owners.contains(m) {
-                existing.macro_owners.push(m.clone());
-            }
+        ContextMerge::Deferred => existing
+            .translation_units
+            .extend_from_slice(&incoming.translation_units),
+    }
+    for m in &incoming.macro_owners {
+        if !existing.macro_owners.contains(m) {
+            existing.macro_owners.push(m.clone());
         }
-        existing.macro_owners.sort();
+    }
+    existing.macro_owners.sort();
+    if existing.references != incoming.references {
         for r in &incoming.references {
             if !existing.references.contains(r) {
                 existing.references.push(r.clone());
             }
         }
-        existing.references.sort();
-        if existing.constraints.is_empty() && !incoming.constraints.is_empty() {
-            existing.constraints = incoming.constraints.clone();
+    }
+    existing.references.sort();
+    if existing.constraints.is_empty() && !incoming.constraints.is_empty() {
+        existing.constraints = incoming.constraints.clone();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macro_lookup_matches_inclusive_scan_in_encounter_order() {
+        for endpoints in [
+            [(1, 2), (2, 2), (2, 2), (2, 6)],
+            [(1, 8), (2, 4), (3, 5), (8, 9)],
+            [(4, 5), (1, 5), (2, 6), (7, 8)],
+            [(1, 2), (4, 3), (6, 7), (8, u32::MAX)],
+        ] {
+            let mut macros = MacroExpansions::default();
+            for (i, (begin_offset, end_offset)) in endpoints.into_iter().enumerate() {
+                macros.ranges.push(MacroOwner {
+                    name: i.to_string(),
+                    file: "test.cc".into(),
+                    line: 1,
+                    column: 1,
+                    begin_offset,
+                    end_offset,
+                });
+            }
+            for offset in (0..=10).chain([u32::MAX]) {
+                let expected: Vec<_> = macros
+                    .ranges
+                    .iter()
+                    .filter(|m| (m.begin_offset..=m.end_offset).contains(&offset))
+                    .cloned()
+                    .collect();
+                assert_eq!(macros.owners_at(offset), expected);
+            }
         }
-        Ok(())
-    } else {
-        table.insert(incoming.id.clone(), incoming.clone());
-        Ok(())
     }
 }
