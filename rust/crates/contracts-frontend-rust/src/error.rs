@@ -1,5 +1,6 @@
 //! Error types for the native Rust frontend (`contracts-frontend-rust`).
 
+use contracts_ir::IrError;
 use contracts_schema::SchemaError;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -10,6 +11,9 @@ use thiserror::Error;
 pub enum RustFrontendError {
     #[error(transparent)]
     Schema(#[from] SchemaError),
+
+    #[error(transparent)]
+    Ir(#[from] IrError),
 
     #[error("shared IR validation error: {0}")]
     SharedIr(String),

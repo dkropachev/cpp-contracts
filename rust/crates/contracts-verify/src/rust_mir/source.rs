@@ -59,7 +59,7 @@ fn verify_one_definition<E: AnTTExecutor>(
     match &def.translation {
         Translation::Unsupported { reason } => {
             if let Some(meta) = def.annotation.as_ref() {
-                if let Some(verdict) = super::stateful::try_verify_stateful_rust_function(
+                if let Some(verdict) = crate::stateful::try_verify_stateful_rust_function(
                     raw,
                     &def.id,
                     meta,

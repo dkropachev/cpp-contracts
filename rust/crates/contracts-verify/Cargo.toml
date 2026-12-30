@@ -11,6 +11,7 @@ contracts-exec.workspace = true
 contracts-boundaries.workspace = true
 contracts-frontend-cpp.workspace = true
 contracts-frontend-rust.workspace = true
+contracts-ir.workspace = true
 contracts-schema.workspace = true
 contracts-sidecar.workspace = true
 serde.workspace = true

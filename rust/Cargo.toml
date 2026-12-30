@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/contracts-schema",
+    "crates/contracts-ir",
     "crates/contracts-boundaries",
     "crates/contracts-sidecar",
     "crates/contracts-frontend-rust",
@@ -41,6 +42,7 @@ tempfile = "3"
 thiserror = "2"
 toml = "1"
 contracts-schema = { path = "crates/contracts-schema" }
+contracts-ir = { path = "crates/contracts-ir" }
 contracts-boundaries = { path = "crates/contracts-boundaries" }
 contracts-sidecar = { path = "crates/contracts-sidecar" }
 contracts-frontend-rust = { path = "crates/contracts-frontend-rust" }

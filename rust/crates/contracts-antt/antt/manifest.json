@@ -119,6 +119,15 @@
       "sha256": "a23e114ef651c657855afbd4e061ebb208d7476ab409477d6b83b4f51d243db8"
     },
     {
+      "byte_len": 3179,
+      "domain": "verification",
+      "id": "verification/Codec",
+      "is_template": false,
+      "module_name": "Codec",
+      "relative_path": "verification/Codec.antt",
+      "sha256": "9c77ff39dc848528fc9fe15ea649cdfb32ac663e7c493ef901b67352c87da9ce"
+    },
+    {
       "byte_len": 6849,
       "domain": "verification",
       "id": "verification/Collections",
@@ -182,6 +191,15 @@
       "sha256": "e72e311d70cacd237a2dc1deaf120e6cd7817bc45bffc3547ac56487986f6bc7"
     },
     {
+      "byte_len": 3032,
+      "domain": "verification",
+      "id": "verification/Map",
+      "is_template": false,
+      "module_name": "Map",
+      "relative_path": "verification/Map.antt",
+      "sha256": "e590a34afa6d4c6d318d22823b7e17c0f3d13aa59e58e8a6ac23c56748acdce8"
+    },
+    {
       "byte_len": 3026,
       "domain": "verification",
       "id": "verification/Memory",
@@ -207,6 +225,15 @@
       "module_name": "Scalar",
       "relative_path": "verification/Scalar.antt",
       "sha256": "a479f5348b920b1f0fb096755042b0abe337bea48bb5a95bd41439207a7e9d54"
+    },
+    {
+      "byte_len": 2093,
+      "domain": "verification",
+      "id": "verification/Set",
+      "is_template": false,
+      "module_name": "Set",
+      "relative_path": "verification/Set.antt",
+      "sha256": "0f9506db2c0c14762e4013ef30faddec8201a205d453546966e7c165692f4ba0"
     },
     {
       "byte_len": 1887,

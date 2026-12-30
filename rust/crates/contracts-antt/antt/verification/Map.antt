@@ -1,0 +1,74 @@
+-- Constructive generic Map theory for routing tables, ring lookups,
+-- merge/replace operations, and metadata invariants (shared across C++ and Rust).
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.Path use ◌≡◌, refl, ap
+
+pub data Map : Type 0 where
+  empty_map : Map
+  put_entry : ℕ → ℕ → Map → Map
+
+abbrev pub has_key : Map → ℕ → Bool
+has_key empty_map k = false
+has_key (put_entry k1 v rest) k = eqb k1 k || has_key rest k
+
+abbrev pub lookup : Map → ℕ → ℕ
+lookup empty_map k = zero
+lookup (put_entry k1 v rest) k = cond (eqb k1 k) v (lookup rest k)
+
+abbrev pub remove_key : Map → ℕ → Map
+remove_key empty_map k = empty_map
+remove_key (put_entry k1 v rest) k =
+  cond (eqb k1 k) (remove_key rest k) (put_entry k1 v (remove_key rest k))
+
+-- Left-biased merge: entries in the first map override entries in the second map.
+abbrev pub merge_maps : Map → Map → Map
+merge_maps empty_map right = right
+merge_maps (put_entry k v rest) right = put_entry k v (merge_maps rest right)
+
+abbrev pub size_map : Map → ℕ
+size_map empty_map = zero
+size_map (put_entry k v rest) = suc (size_map rest)
+
+pub has_empty : (k : ℕ) → has_key empty_map k ≡ false
+has_empty k = refl
+
+pub lookup_empty : (k : ℕ) → lookup empty_map k ≡ zero
+lookup_empty k = refl
+
+pub lookup_put_same : (m : Map) → (k v : ℕ) → lookup (put_entry k v m) k ≡ v
+lookup_put_same m k v =
+  let same : eqb k k ≡ true = grind in
+  ap (λ b. cond b v (lookup m k)) same
+
+pub lookup_put_other : (m : Map) → (k1 k2 v : ℕ) → eqb k1 k2 ≡ false →
+  lookup (put_entry k1 v m) k2 ≡ lookup m k2
+lookup_put_other m k1 k2 v neq =
+  ap (λ b. cond b v (lookup m k2)) neq
+
+pub has_put_same : (m : Map) → (k v : ℕ) → has_key (put_entry k v m) k ≡ true
+has_put_same m k v =
+  let same : eqb k k ≡ true = grind in
+  ap (λ b. b || has_key m k) same
+
+pub has_put_other : (m : Map) → (k1 k2 v : ℕ) → eqb k1 k2 ≡ false →
+  has_key (put_entry k1 v m) k2 ≡ has_key m k2
+has_put_other m k1 k2 v neq =
+  ap (λ b. b || has_key m k2) neq
+
+-- Frame property for put_entry: reading back the written key returns `v`
+-- while reading any distinct key preserves its previous value.
+pub put_frame : (m : Map) → (k1 k2 v : ℕ) → eqb k1 k2 ≡ false →
+  (lookup (put_entry k1 v m) k1 ≡ v) × (lookup (put_entry k1 v m) k2 ≡ lookup m k2)
+put_frame m k1 k2 v neq = (lookup_put_same m k1 v, lookup_put_other m k1 k2 v neq)
+
+-- Left-biased merge lookup when the key is bound at the head of the left map.
+pub lookup_merge_left_head : (m1 m2 : Map) → (k v : ℕ) →
+  lookup (merge_maps (put_entry k v m1) m2) k ≡ v
+lookup_merge_left_head m1 m2 k v = lookup_put_same (merge_maps m1 m2) k v
+
+-- Left-biased merge lookup falls through to the right map when the left map is empty.
+pub lookup_merge_empty_left : (m2 : Map) → (k : ℕ) →
+  lookup (merge_maps empty_map m2) k ≡ lookup m2 k
+lookup_merge_empty_left m2 k = refl

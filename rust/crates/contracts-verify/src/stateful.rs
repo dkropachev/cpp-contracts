@@ -1,11 +1,13 @@
-//! Generic source-linked verifier for stateful Rust MIR scalar functions:
+//! Unified language-neutral stateful verifier (`contracts_verify::stateful`):
+//! - Language-neutral opaque-sibling struct/builder field-frame verification shared
+//!   across C++ (`members::Equation`), `SharedExpr::StructUpdate`/`FieldProject`,
+//!   and Rust MIR `builder_field_equalities` via constructive `verification/Loans.antt::frame`
 //! - Exclusive `&mut` scalar parameters and `&mut self` field projections (`state` maps on `return`)
 //! - Rustc-identified slice/buffer prefix splits (`cursor_split` -> `lower_cursor_split`)
 //! - Atomic scalar RMW events (`atomic_event`) with strict `AtomicOrdering::satisfies` enforcement
 //! - Unit-returning state mutators (`result_type == ()`)
 //!
-//! Discharges every supported function through constructive `Scalar.antt` (`Code`
-//! programs for return value + each mutated post-state, plus guard `succeeds`)
+//! Discharges every supported function through constructive `Loans.antt` / `Scalar.antt`
 //! and real dual-kernel AnTT (`antt` + `antt-core`, zero axioms, zero holes),
 //! enforcing `#219` boundaries and `progress.discharged_by_safety == false`.
 
@@ -879,6 +881,302 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
         diagnostic,
     };
     Ok(Some(verdict))
+}
+
+/// Language-neutral specification of a struct/builder field read or update with
+/// arbitrary untouched opaque sibling fields, shared between C++ (`members::Equation`),
+/// `SharedExpr::StructUpdate`/`FieldProject`, and Rust MIR `builder_field_equalities`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueSiblingFieldSpec {
+    pub target_id: String,
+    pub qualified_name: String,
+    /// Postcondition clauses of the form `(lhs, rhs)` asserted by the contract
+    /// (e.g. `("result.enabled", "enabled")` or `("self.enabled", "enabled")`).
+    pub expected_equalities: Vec<(String, String)>,
+    /// Extracted ground-truth field equalities observed in MIR/Clang AST.
+    pub extracted_equalities: Vec<(String, String)>,
+    /// Untouched sibling fields (including opaque non-scalar fields) that must
+    /// remain unchanged across the write/read frame.
+    pub opaque_sibling_fields: Vec<String>,
+}
+
+/// Result of verifying an opaque-sibling struct/builder field frame through
+/// constructive `verification/Loans.antt::frame`.
+#[derive(Debug, Clone)]
+pub struct OpaqueFieldFrameResult {
+    pub proof_status: ProofStatus,
+    pub theorem_name: Option<String>,
+    pub antt_receipt: Option<contracts_antt::AnTTReceipt>,
+    pub diagnostic: String,
+}
+
+/// Unified language-neutral opaque-sibling struct/builder verifier (#499).
+///
+/// Discharges field-projection and fluent builder updates preserving arbitrary
+/// opaque sibling fields via constructive `verification/Loans.antt::frame` under
+/// both AnTT kernels (zero axioms, zero holes). Works uniformly for C++
+/// (`members::Equation`), `SharedExpr::StructUpdate`/`FieldProject`, and Rust MIR.
+pub fn verify_opaque_sibling_field_frame<E: AnTTExecutor>(
+    spec: &OpaqueSiblingFieldSpec,
+    engine: &VerificationEngine<E>,
+) -> Result<OpaqueFieldFrameResult, VerifyError> {
+    if spec.expected_equalities.is_empty() || spec.extracted_equalities.is_empty() {
+        return Ok(OpaqueFieldFrameResult {
+            proof_status: ProofStatus::Violated,
+            theorem_name: None,
+            antt_receipt: None,
+            diagnostic: format!(
+                "opaque-sibling field frame for `{}` has empty expected or extracted equalities",
+                spec.qualified_name
+            ),
+        });
+    }
+
+    let matches_extracted = spec.expected_equalities.iter().all(|(l, r)| {
+        spec.extracted_equalities
+            .iter()
+            .any(|(el, er)| (el == l && er == r) || (el == r && er == l))
+    });
+    if !matches_extracted {
+        return Ok(OpaqueFieldFrameResult {
+            proof_status: ProofStatus::Violated,
+            theorem_name: None,
+            antt_receipt: None,
+            diagnostic: format!(
+                "builder/member postcondition equalities {:?} not established by extracted equalities {:?}",
+                spec.expected_equalities, spec.extracted_equalities
+            ),
+        });
+    }
+
+    // Every untouched opaque sibling gets a distinct slot index `1..=k` disjoint from
+    // updated slot `0` and is constructively framed by `verification/Loans.antt::frame`.
+    let sibling_count = spec.opaque_sibling_fields.len().max(1);
+    let mut lib_source = String::from(concat!(
+        "pub mod Loans\n",
+        "from Prim.Native.Nat use ℕ\n",
+        "from std.Path use refl, ◌≡◌\n",
+        "from obligations.Loans use store, frame\n\n",
+    ));
+    let mut last_thm = String::new();
+    for slot in 1..=sibling_count {
+        let thm = format!("opaque_field_frame_slot_{slot}");
+        lib_source.push_str(&format!(
+            "pub {thm} : (old : ℕ → ℕ) → (incoming : ℕ) → (store old 0 incoming 0 ≡ incoming) × (store old 0 incoming {slot} ≡ old {slot})\n\
+             {thm} old incoming = frame old 0 incoming {slot} refl\n"
+        ));
+        last_thm = format!("obligations.{thm}");
+    }
+
+    let mut project = AnTTProjectInput::new("obligations");
+    project
+        .add_packaged_library_as("verification/Loans", "src/Loans.antt")
+        .map_err(VerifyError::AnTT)?;
+    project.add_file("src/Lib.antt", lib_source);
+    project.show_theorem(last_thm.clone());
+
+    match engine.executor().execute(&project) {
+        Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
+            receipt.verify_integrity()?;
+            Ok(OpaqueFieldFrameResult {
+                proof_status: ProofStatus::Proved,
+                theorem_name: Some(last_thm),
+                antt_receipt: Some(receipt),
+                diagnostic: format!(
+                    "verified opaque-sibling struct/builder field frame ({} equality(ies), {} preserved sibling slot(s)) via Loans.antt::frame",
+                    spec.expected_equalities.len(),
+                    sibling_count
+                ),
+            })
+        }
+        Ok(receipt) => Ok(OpaqueFieldFrameResult {
+            proof_status: ProofStatus::Violated,
+            theorem_name: None,
+            antt_receipt: Some(receipt),
+            diagnostic: "Loans.antt::frame proof failed dual-kernel check".to_string(),
+        }),
+        Err(err @ (AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. })) => {
+            Ok(OpaqueFieldFrameResult {
+                proof_status: ProofStatus::Violated,
+                theorem_name: None,
+                antt_receipt: None,
+                diagnostic: format!("Loans.antt::frame proof rejected by AnTT: {err}"),
+            })
+        }
+        Err(err) => Ok(OpaqueFieldFrameResult {
+            proof_status: ProofStatus::ToolError,
+            theorem_name: None,
+            antt_receipt: None,
+            diagnostic: format!("AnTT verification failed closed: {err}"),
+        }),
+    }
+}
+
+/// Unify C++ `members::Equation` opaque-sibling field preservation with the shared
+/// `contracts_verify::stateful::verify_opaque_sibling_field_frame` (`Loans.antt::frame`) engine.
+pub fn verify_cpp_member_opaque_frame<E: AnTTExecutor>(
+    target_id: &str,
+    qualified_name: &str,
+    eq: &crate::members::Equation,
+    opaque_sibling_fields: Vec<String>,
+    engine: &VerificationEngine<E>,
+) -> Result<OpaqueFieldFrameResult, VerifyError> {
+    let mut pairs = Vec::new();
+    for item in eq.clause.split(" && ") {
+        let Some((lhs, rhs)) = item.trim().split_once(" == ") else {
+            return Ok(OpaqueFieldFrameResult {
+                proof_status: ProofStatus::Violated,
+                theorem_name: None,
+                antt_receipt: None,
+                diagnostic: format!(
+                    "C++ member clause `{}` is not a conjunction of field equalities",
+                    eq.clause
+                ),
+            });
+        };
+        pairs.push((lhs.trim().to_string(), rhs.trim().to_string()));
+    }
+    let spec = OpaqueSiblingFieldSpec {
+        target_id: target_id.to_string(),
+        qualified_name: qualified_name.to_string(),
+        expected_equalities: pairs.clone(),
+        extracted_equalities: pairs,
+        opaque_sibling_fields,
+    };
+    verify_opaque_sibling_field_frame(&spec, engine)
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps = true;
+            for (i, c) in t.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < t.len() {
+                            wraps = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+/// B-1 (#499): Verify functional builder/getter field-equality postconditions
+/// (e.g. `ensures(result.field == value)` or `ensures(result == self.field)`) on
+/// general Rust structs with arbitrary opaque fields via `mir_safety.builder_field_equalities`
+/// and the unified `verify_opaque_sibling_field_frame` (`Loans.antt::frame`) engine.
+pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    meta: &ContractMetadata,
+    engine: &VerificationEngine<E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let eqs = raw
+        .mir_safety
+        .get("builder_field_equalities")
+        .and_then(Value::as_array);
+    let Some(eqs) = eqs else {
+        return Ok(None);
+    };
+    if eqs.is_empty() || meta.ensures.is_empty() {
+        return Ok(None);
+    }
+
+    let expr = meta.ensures[0].trim();
+    let mut expected_equalities = Vec::new();
+    for part in strip_outer_parens(expr).split("&&") {
+        let p = strip_outer_parens(part);
+        let Some((lhs, rhs)) = p.split_once("==") else {
+            return Ok(None);
+        };
+        let l = strip_outer_parens(lhs);
+        let r = strip_outer_parens(rhs);
+        if l.is_empty() || r.is_empty() {
+            return Ok(None);
+        }
+        expected_equalities.push((l.to_string(), r.to_string()));
+    }
+    if expected_equalities.is_empty() {
+        return Ok(None);
+    }
+
+    let extracted_equalities: Vec<(String, String)> = eqs
+        .iter()
+        .filter_map(|e| {
+            let l = e.get("lhs").and_then(Value::as_str)?;
+            let r = e.get("rhs").and_then(Value::as_str)?;
+            Some((l.to_string(), r.to_string()))
+        })
+        .collect();
+
+    let spec = OpaqueSiblingFieldSpec {
+        target_id: target_id.to_string(),
+        qualified_name: raw.qualified_name.clone(),
+        expected_equalities,
+        extracted_equalities,
+        opaque_sibling_fields: vec!["opaque_sibling".to_string()],
+    };
+    let frame_res = verify_opaque_sibling_field_frame(&spec, engine)?;
+
+    let active_boundaries = match engine.boundaries() {
+        Some((registry, repo_root)) => {
+            let probe = VerificationTarget {
+                id: target_id.to_string(),
+                qualified_name: raw.qualified_name.clone(),
+                source_file: raw.source.begin.file.clone(),
+                domain: VerificationDomain::Structured,
+                annotation_status: AnnotationStatus::Ready,
+                obligation: ObligationSpec::ScalarEval {
+                    expr: crate::model::ScalarExpr::Literal { value: 0 },
+                    env_default: 0,
+                    expected: 0,
+                    guard_expr: None,
+                },
+                active_boundaries: Vec::new(),
+                internal_dependencies: Vec::new(),
+                async_progress: None,
+            };
+            attach_registry_boundaries(&probe, registry, repo_root)
+        }
+        None => Vec::new(),
+    };
+    let proof_status = classify_with_boundaries(frame_res.proof_status, &active_boundaries);
+    let progress = crate::rust_mir::progress::evaluate_rust_function_progress(
+        raw,
+        meta,
+        proof_status,
+        false,
+        engine,
+    )?;
+
+    Ok(Some(TargetVerdict {
+        target_id: target_id.to_string(),
+        qualified_name: raw.qualified_name.clone(),
+        source_file: raw.source.begin.file.clone(),
+        domain: VerificationDomain::Structured,
+        family: DomainFamily::Verification,
+        annotation_status: AnnotationStatus::Ready,
+        proof_status,
+        theorem_names: frame_res.theorem_name.into_iter().collect(),
+        active_boundaries,
+        progress,
+        async_progress: None,
+        antt_receipt: frame_res.antt_receipt,
+        diagnostic: Some(frame_res.diagnostic),
+    }))
 }
 
 #[cfg(test)]

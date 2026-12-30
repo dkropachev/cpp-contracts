@@ -53,6 +53,9 @@ pub enum VerifyError {
     #[error("C++ frontend error: {0}")]
     FrontendCpp(#[from] contracts_frontend_cpp::CppFrontendError),
 
+    #[error("shared IR error: {0}")]
+    Ir(#[from] contracts_ir::IrError),
+
     #[error("Rust frontend error: {0}")]
     FrontendRust(#[from] contracts_frontend_rust::RustFrontendError),
 

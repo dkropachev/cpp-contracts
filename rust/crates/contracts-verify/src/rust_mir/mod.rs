@@ -9,11 +9,11 @@
 pub mod async_mir;
 pub mod closure;
 pub mod concurrency;
+pub mod functional;
 pub mod ownership;
 pub mod progress;
 pub mod scalar;
 pub mod source;
-pub mod stateful;
 pub mod structural;
 
 pub use async_mir::{
@@ -42,3 +42,12 @@ pub use scalar::{
     StructuredCheckResult, StructuredValueSpec,
 };
 pub use source::verify_rust_extraction_report;
+pub use functional::{
+    verify_async_protocol_refinement, verify_codec_roundtrip_spec, verify_collection_buffer_spec,
+    verify_generic_specialization_spec, verify_map_semantics_spec,
+    verify_precondition_guarded_spec, verify_set_semantics_spec, verify_struct_opaque_fields_spec,
+    AsyncProtocolSpec, AsyncTransitionEdge, CodecRoundTripKind, CodecRoundTripSpec,
+    CollectionBufferSpec, FunctionalFamily, FunctionalVerdict, GenericSpecializationSpec,
+    MapOperationSpec, PreconditionGuardedSpec, SetOperationSpec, StructOpaqueFieldSpec,
+    TaggedCtorKind,
+};

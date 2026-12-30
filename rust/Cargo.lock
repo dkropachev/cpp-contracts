@@ -263,7 +263,7 @@ name = "contracts-frontend-cpp"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "contracts-frontend-rust",
+ "contracts-ir",
  "contracts-schema",
  "contracts-sidecar",
  "flate2",
@@ -282,6 +282,7 @@ name = "contracts-frontend-rust"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "contracts-ir",
  "contracts-schema",
  "hex",
  "serde",
@@ -325,6 +326,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "contracts-ir"
+version = "0.1.0"
+dependencies = [
+ "contracts-schema",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -390,6 +401,7 @@ dependencies = [
  "contracts-exec",
  "contracts-frontend-cpp",
  "contracts-frontend-rust",
+ "contracts-ir",
  "contracts-schema",
  "contracts-sidecar",
  "libc",

@@ -1,6 +1,6 @@
 //! Packaged & SHA-256 pinned `.antt` libraries embedded directly into `contracts-antt`.
 //!
-//! All 26 verification, lifetime, asynchronous, and preservation `.antt` modules
+//! All 29 verification, lifetime, asynchronous, and preservation `.antt` modules
 //! are embedded verbatim via `include_str!` alongside their pinned `manifest.json`
 //! SHA-256 digests.
 
@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::auditor::require_constructive_source;
 use crate::error::AnTTError;
 
-/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 26 `.antt` modules.
+/// Raw embedded `manifest.json` pinning exact SHA-256 digests for all 29 `.antt` modules.
 pub const EMBEDDED_MANIFEST_JSON: &str = include_str!("../antt/manifest.json");
 
 /// On-disk/embedded manifest entry for a packaged `.antt` library.
@@ -48,7 +48,7 @@ pub struct PackagedLibrary {
     pub content: &'static str,
 }
 
-/// All 26 packaged `.antt` libraries across verification, lifetime, asynchronous,
+/// All 29 packaged `.antt` libraries across verification, lifetime, asynchronous,
 /// and preservation domains, embedded verbatim at compile time.
 pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     PackagedLibrary {
@@ -156,6 +156,14 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
         content: include_str!("../antt/verification/Cleanup.antt"),
     },
     PackagedLibrary {
+        id: "verification/Codec",
+        domain: "verification",
+        module_name: "Codec",
+        relative_path: "verification/Codec.antt",
+        is_template: false,
+        content: include_str!("../antt/verification/Codec.antt"),
+    },
+    PackagedLibrary {
         id: "verification/Collections",
         domain: "verification",
         module_name: "Collections",
@@ -212,6 +220,14 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
         content: include_str!("../antt/verification/Loans.antt"),
     },
     PackagedLibrary {
+        id: "verification/Map",
+        domain: "verification",
+        module_name: "Map",
+        relative_path: "verification/Map.antt",
+        is_template: false,
+        content: include_str!("../antt/verification/Map.antt"),
+    },
+    PackagedLibrary {
         id: "verification/Memory",
         domain: "verification",
         module_name: "Memory",
@@ -234,6 +250,14 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
         relative_path: "verification/Scalar.antt",
         is_template: false,
         content: include_str!("../antt/verification/Scalar.antt"),
+    },
+    PackagedLibrary {
+        id: "verification/Set",
+        domain: "verification",
+        module_name: "Set",
+        relative_path: "verification/Set.antt",
+        is_template: false,
+        content: include_str!("../antt/verification/Set.antt"),
     },
     PackagedLibrary {
         id: "verification/Specialization",
@@ -261,7 +285,7 @@ pub static PACKAGED_LIBRARIES: &[PackagedLibrary] = &[
     },
 ];
 
-/// Return all 26 packaged `.antt` libraries.
+/// Return all 29 packaged `.antt` libraries.
 pub fn all_packaged_libraries() -> &'static [PackagedLibrary] {
     PACKAGED_LIBRARIES
 }

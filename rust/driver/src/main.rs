@@ -4471,6 +4471,10 @@ fn extract_mir_safety<'tcx>(
             ]),
         ),
         ("is_acyclic", Json::Bool(is_acyclic)),
+        (
+            "builder_field_equalities",
+            safety_analysis::extract_builder_field_equalities(tcx, body),
+        ),
         ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),

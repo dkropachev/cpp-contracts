@@ -18,7 +18,7 @@ use contracts_frontend_cpp::{
     ScopeFilter, SourceLoc, SynchronizationMethod, TuExtractionResult, BASELINE_KIND,
     BASELINE_SCHEMA_VERSION, NATIVE_AST_DEP_TARGET,
 };
-use contracts_frontend_rust::{SharedExpr, SharedLanguage};
+use contracts_ir::{SharedExpr, SharedLanguage};
 use contracts_schema::{sha256_bytes, AnnotationStatus, ProofStatus};
 use contracts_sidecar::{
     parse_contract_expression, ContractPhase, ExprContext, ExprDomainMode, ExprType, ValueCategory,

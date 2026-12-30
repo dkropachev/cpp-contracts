@@ -1,0 +1,77 @@
+-- Constructive generic byte-sequence (`Seq u8`) wire-codec round-trip theory
+-- (`deserialize(serialize(x)) == Ok(x)`) shared across C++ and Rust codecs.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.Path use ◌≡◌, refl, ap
+
+pub data ByteSeq : Type 0 where
+  nil_bytes : ByteSeq
+  cons_byte : ℕ → ByteSeq → ByteSeq
+
+abbrev pub append_bytes : ByteSeq → ByteSeq → ByteSeq
+append_bytes nil_bytes ys = ys
+append_bytes (cons_byte b xs) ys = cons_byte b (append_bytes xs ys)
+
+abbrev pub len_bytes : ByteSeq → ℕ
+len_bytes nil_bytes = zero
+len_bytes (cons_byte b xs) = suc (len_bytes xs)
+
+pub data DecodeResult : Type 0 where
+  decode_ok : ℕ → ByteSeq → DecodeResult
+  decode_err : ℕ → DecodeResult
+
+-- A byte fits in 8-bit unsigned range `[0, 255]`.
+abbrev pub is_byte : ℕ → Bool
+is_byte b = ltb b 256
+
+-- Single-byte codec (`u8`).
+abbrev pub encode_u8 : ℕ → ByteSeq
+encode_u8 b = cons_byte b nil_bytes
+
+abbrev pub decode_u8 : ByteSeq → DecodeResult
+decode_u8 nil_bytes = decode_err 0
+decode_u8 (cons_byte b rest) = cond (is_byte b) (decode_ok b rest) (decode_err 1)
+
+-- Tagged scalar frame codec (`[tag, payload]`).
+abbrev pub encode_tagged : ℕ → ℕ → ByteSeq
+encode_tagged tag payload = cons_byte tag (cons_byte payload nil_bytes)
+
+abbrev pub decode_tagged : ℕ → ByteSeq → DecodeResult
+decode_tagged expected nil_bytes = decode_err 0
+decode_tagged expected (cons_byte t nil_bytes) = decode_err 2
+decode_tagged expected (cons_byte t (cons_byte payload rest)) =
+  cond (eqb t expected && is_byte payload) (decode_ok payload rest) (decode_err 3)
+
+-- Round-trip specification: decoding an encoded value followed by any trailing
+-- bytes recovers the exact value and preserves the unread tail.
+abbrev pub RoundTrip : (ℕ → ByteSeq) → (ByteSeq → DecodeResult) → ℕ → ByteSeq → Type 0
+RoundTrip enc dec val tail = dec (append_bytes (enc val) tail) ≡ decode_ok val tail
+
+pub decode_u8_empty_fails : decode_u8 nil_bytes ≡ decode_err 0
+decode_u8_empty_fails = refl
+
+pub roundtrip_u8 : (b : ℕ) → is_byte b ≡ true →
+  decode_u8 (encode_u8 b) ≡ decode_ok b nil_bytes
+roundtrip_u8 b ok =
+  ap (λ valid. cond valid (decode_ok b nil_bytes) (decode_err 1)) ok
+
+pub roundtrip_u8_prefix : (b : ℕ) → (tail : ByteSeq) → is_byte b ≡ true →
+  RoundTrip encode_u8 decode_u8 b tail
+roundtrip_u8_prefix b tail ok =
+  ap (λ valid. cond valid (decode_ok b tail) (decode_err 1)) ok
+
+pub roundtrip_tagged : (tag val : ℕ) → (tail : ByteSeq) → is_byte val ≡ true →
+  RoundTrip (encode_tagged tag) (decode_tagged tag) val tail
+roundtrip_tagged tag val tail ok =
+  let both : (eqb tag tag && is_byte val) ≡ true = grind in
+  ap (λ valid. cond valid (decode_ok val tail) (decode_err 3)) both
+
+pub len_append_nil : (ys : ByteSeq) → len_bytes (append_bytes nil_bytes ys) ≡ len_bytes ys
+len_append_nil ys = refl
+
+pub len_encode_u8 : (b : ℕ) → len_bytes (encode_u8 b) ≡ 1
+len_encode_u8 b = refl
+
+pub len_encode_tagged : (tag val : ℕ) → len_bytes (encode_tagged tag val) ≡ 2
+len_encode_tagged tag val = refl

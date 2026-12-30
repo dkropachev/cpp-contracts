@@ -2032,3 +2032,186 @@ impl ExternContractTable {
         self.entries.is_empty()
     }
 }
+
+// ---------------------------------------------------------------------------
+// B-1 (#499): Generic opaque-field struct builder & getter field-equality extractor
+// ---------------------------------------------------------------------------
+
+/// Inspect straight-line / single-return MIR bodies on structs with arbitrary opaque
+/// fields (e.g. `ConfigBuilder`, `ClientOptions`) to extract
+/// exact field-projection equations proved directly from MIR:
+/// - Builder setter `(mut self, x: T) -> Self`: `self.field = x; self` => `result.field == x`
+/// - Struct constructor `(a, b, ...) -> Self`: `Self { f1: a, f2: b }` => `result.f1 == a`, ...
+/// - Getter `(&self) -> T`: `self.field` => `result == self.field`
+pub(crate) fn extract_builder_field_equalities<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+) -> Json {
+    let mut param_names: HashMap<mir::Local, String> = HashMap::new();
+    for (idx, arg) in body.args_iter().enumerate() {
+        let mut found = None;
+        for dbg in &body.var_debug_info {
+            if let mir::VarDebugInfoContents::Place(p) = dbg.value {
+                if p.projection.is_empty() && p.local == arg {
+                    found = Some(dbg.name.as_str().to_string());
+                    break;
+                }
+            }
+        }
+        param_names.insert(arg, found.unwrap_or_else(|| if idx == 0 { "self".into() } else { format!("arg{idx}") }));
+    }
+
+    let field_name_for = |ty: Ty<'tcx>, fidx: usize| -> Option<String> {
+        let inner = match ty.kind() {
+            TyKind::Ref(_, i, _) => *i,
+            _ => ty,
+        };
+        if let TyKind::Adt(adt_def, _) = inner.kind() {
+            if adt_def.is_struct() {
+                return adt_def
+                    .non_enum_variant()
+                    .fields
+                    .get(rustc_abi::FieldIdx::from_usize(fidx))
+                    .map(|f| f.name.as_str().to_string());
+            }
+        }
+        None
+    };
+
+    // Only extract on simple acyclic single-return bodies with no branches modifying fields
+    // ambiguously (sound over-approximation: straight-line path from START_BLOCK to Return).
+    if body.basic_blocks.is_empty() || !cfg_is_acyclic(body) {
+        return Json::Arr(Vec::new());
+    }
+
+    let mut local_source: HashMap<mir::Local, String> = HashMap::new();
+    for (&arg, name) in &param_names {
+        local_source.insert(arg, name.clone());
+    }
+    let mut field_writes: HashMap<(mir::Local, String), String> = HashMap::new();
+    let mut return_equalities: Vec<Json> = Vec::new();
+
+    // Follow unambiguous single-path blocks from START_BLOCK
+    let mut bb = mir::START_BLOCK;
+    let mut visited = HashSet::new();
+    while visited.insert(bb) {
+        let data = &body.basic_blocks[bb];
+        if data.is_cleanup {
+            break;
+        }
+        for stmt in &data.statements {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (dest, rval) = assign.as_ref();
+            match rval {
+                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _) => {
+                    let rhs_expr = match src.projection.as_slice() {
+                        [] => local_source.get(&src.local).cloned(),
+                        [mir::ProjectionElem::Field(f, _)]
+                        | [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] => {
+                            let base_ty = body.local_decls[src.local].ty;
+                            field_name_for(base_ty, f.index()).and_then(|fname| {
+                                field_writes
+                                    .get(&(src.local, fname.clone()))
+                                    .cloned()
+                                    .or_else(|| {
+                                        local_source
+                                            .get(&src.local)
+                                            .map(|b| format!("{b}.{fname}"))
+                                    })
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(expr) = rhs_expr {
+                        match dest.projection.as_slice() {
+                            [] => {
+                                // Carry over any field writes when `self` is moved into `_0` (RETURN_PLACE)
+                                if src.projection.is_empty() {
+                                    let copied: Vec<(String, String)> = field_writes
+                                        .iter()
+                                        .filter(|((l, _), _)| *l == src.local)
+                                        .map(|((_, f), v)| (f.clone(), v.clone()))
+                                        .collect();
+                                    for (f, v) in copied {
+                                        field_writes.insert((dest.local, f), v);
+                                    }
+                                }
+                                local_source.insert(dest.local, expr);
+                            }
+                            [mir::ProjectionElem::Field(f, _)]
+                            | [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] => {
+                                let base_ty = body.local_decls[dest.local].ty;
+                                if let Some(fname) = field_name_for(base_ty, f.index()) {
+                                    field_writes.insert((dest.local, fname), expr);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Rvalue::Aggregate(kind, ops) => {
+                    if let mir::AggregateKind::Adt(adt_did, _, _, _, _) = **kind {
+                        if dest.projection.is_empty() {
+                            let adt_def = _tcx.adt_def(adt_did);
+                            if adt_def.is_struct() {
+                                for (fidx, op) in ops.iter_enumerated() {
+                                    if let Some(fname) = adt_def
+                                        .non_enum_variant()
+                                        .fields
+                                        .get(fidx)
+                                        .map(|f| f.name.as_str().to_string())
+                                    {
+                                        if let mir::Operand::Copy(sp) | mir::Operand::Move(sp) = op {
+                                            if sp.projection.is_empty() {
+                                                if let Some(src_expr) = local_source.get(&sp.local) {
+                                                    field_writes.insert(
+                                                        (dest.local, fname),
+                                                        src_expr.clone(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Goto { target } => bb = *target,
+            TerminatorKind::Return => {
+                // Collect `result.<field> == <expr>` and `result == <expr>` facts for `_0`
+                if let Some(ret_expr) = local_source.get(&mir::RETURN_PLACE) {
+                    return_equalities.push(Json::obj(vec![
+                        ("lhs", Json::Str("result".to_string())),
+                        ("rhs", Json::Str(ret_expr.clone())),
+                    ]));
+                }
+                let mut ret_fields: Vec<(&String, &String)> = field_writes
+                    .iter()
+                    .filter(|((l, _), _)| *l == mir::RETURN_PLACE)
+                    .map(|((_, f), v)| (f, v))
+                    .collect();
+                ret_fields.sort();
+                for (fname, rhs) in ret_fields {
+                    return_equalities.push(Json::obj(vec![
+                        ("lhs", Json::Str(format!("result.{fname}"))),
+                        ("rhs", Json::Str(rhs.clone())),
+                    ]));
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    Json::Arr(return_equalities)
+}
+
+
+

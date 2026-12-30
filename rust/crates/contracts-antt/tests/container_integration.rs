@@ -36,12 +36,16 @@ fn real_dual_kernel_checks_all_25_packaged_antt_libraries() {
         "verification/Boundary",
         "verification/Callback",
         "verification/Cleanup",
+        "verification/Codec",
         "verification/Collections",
         "verification/Events",
         "verification/External",
+        "verification/LifetimeTokens",
         "verification/Loans",
+        "verification/Map",
         "verification/Memory",
         "verification/Scalar",
+        "verification/Set",
         "verification/Specialization",
         "verification/Structured",
         "asynchronous/Temporal",
@@ -195,8 +199,8 @@ increasing e0 = bottom
         .expect("Interference + Memory must pass");
     assert_eq!(r_interf.verdict, DualKernelVerdict::Passed);
 
-    // Confirm we covered all 26 packaged libraries!
-    assert_eq!(all_packaged_libraries().len(), 26);
+    // Confirm we covered all 29 packaged libraries!
+    assert_eq!(all_packaged_libraries().len(), 29);
 }
 
 #[test]

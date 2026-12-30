@@ -1,0 +1,12 @@
+[package]
+name = "contracts-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Language-neutral cross-language verification IR (SharedVerificationUnit, SharedExpr, SharedType) shared by C++ and Rust frontends and verifiers"
+
+[dependencies]
+contracts-schema.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+thiserror.workspace = true

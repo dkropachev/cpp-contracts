@@ -23,6 +23,7 @@ pub mod ownership;
 pub mod protocol;
 pub mod rust_mir;
 pub mod shared_scalar;
+pub mod stateful;
 pub mod suite;
 pub mod temporal;
 
@@ -50,6 +51,11 @@ pub use mutate::{
     ALLOWED_MUTATION_SUITES,
 };
 pub use rust_mir::verify_rust_extraction_report;
+pub use stateful::{
+    try_verify_builder_field_postcondition, try_verify_stateful_rust_function,
+    verify_cpp_member_opaque_frame, verify_opaque_sibling_field_frame, OpaqueFieldFrameResult,
+    OpaqueSiblingFieldSpec,
+};
 pub use shared_scalar::{
     emit_rattle_module, emit_shared_expr_to_rattle, evaluate_contract_clause, evaluate_shared_expr,
     extract_cpp_ir_counterexample, find_scalar_counterexample, generate_shared_scalar_artifacts,
