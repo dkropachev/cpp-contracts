@@ -84,7 +84,7 @@ fn import(image: &[u8], elf: &Elf64Envelope, address: u64, name: &str) -> Option
     let entries = mapping(image, elf, seg.virtual_address, seg.file_size, 6)?;
     let mut tags = BTreeMap::new();
     let mut terminated = false;
-    for entry in entries.chunks_exact(16) {
+    for entry in entries.as_chunks::<16>().0 {
         let tag = word(entry)?;
         if tag == 0 {
             terminated = true;
@@ -102,7 +102,7 @@ fn import(image: &[u8], elf: &Elf64Envelope, address: u64, name: &str) -> Option
         return None;
     }
     let table = mapping(image, elf, *tags.get(&23)?, size, 4)?;
-    let mut jumps = table.chunks_exact(24).filter(|row| word(row) == Some(slot));
+    let mut jumps = table.as_chunks::<24>().0.iter().filter(|&row| word(row) == Some(slot));
     let row = jumps.next()?;
     let info = word(&row[8..])?;
     // Exactly one R_X86_64_JUMP_SLOT with zero addend.
