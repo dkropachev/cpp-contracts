@@ -71,6 +71,14 @@ fn verify_one_definition<E: AnTTExecutor>(
                     return Ok(verdict);
                 }
                 if let Some(verdict) =
+                    super::functional::try_verify_functional_mir_rust_function(
+                        raw, &def.id, meta, engine,
+                    )?
+                {
+                    validate_target_verdict(&verdict)?;
+                    return Ok(verdict);
+                }
+                if let Some(verdict) =
                     super::structural::try_verify_structural_rust_function(raw, &def.id, meta, engine)?
                 {
                     validate_target_verdict(&verdict)?;
