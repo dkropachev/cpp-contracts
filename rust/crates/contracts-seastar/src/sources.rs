@@ -25,7 +25,7 @@ use contracts_schema::{
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::members::{
-    candidate, equation_for_target, pure_projection, pure_source_contract,
+    candidate, member_equation, pure_projection, pure_source_contract,
 };
 use serde_json::{json, Value};
 use std::{
@@ -337,11 +337,7 @@ pub(crate) fn verify(
         }
         for (id, member) in &out.members {
             let (t, sc) = target_index[id];
-            let Some(eq) = t
-                .ensures()
-                .into_iter()
-                .find_map(|c| equation_for_target(t, member, &c.text))
-            else {
+            let Some(eq) = member_equation(t, member) else {
                 continue;
             };
             let index = mem_proofs.len();

@@ -1,6 +1,6 @@
 //! A partial frame equation is insufficient to prove construction.
 use contracts_frontend_cpp::members::extract_with_primary_methods;
-use contracts_verify::members::{constructor_contract, equation};
+use contracts_verify::members::{constructor_contract, member_equation};
 use serde_json::json;
 use std::path::Path;
 
@@ -22,7 +22,7 @@ fn check(root: &Path, ast: &[u8], text: &str) -> (bool, bool) {
     let Some(m) = batch.members.get(&t.bind.id) else {
         return (false, false);
     };
-    let Some(eq) = equation(m, &t.ensures()[0].text) else {
+    let Some(eq) = member_equation(t, m) else {
         return (false, false);
     };
     (
@@ -92,6 +92,24 @@ fn require_all_fields_and_no_unmodeled_initialization() {
         }
         assert_eq!(f(&text), (true, true));
         assert_eq!(f(&contract(&unit, "self.size == n")), (true, false));
+        let split = text.replace(" && ", "\n//@ ensures ");
+        let frame = "modifies self.target\n//@ modifies self.ready\n//@ modifies self.size";
+        let both = split.replace("modifies self", frame);
+        assert_eq!(f(&split), (true, true));
+        assert_eq!(f(&both), (true, true));
+        assert_eq!(f(&text.replace("modifies self", frame)), (true, true));
+        for bad in [
+            both.replace("modifies self.target", "modifies self.ready"),
+            both.replace("modifies self.target", "modifies self.other"),
+            both.replace("modifies self.target", "modifies self"),
+            both.replace("//@ modifies self.target\n", ""),
+            both.replace("ensures self.ready == false", "ensures self.size == n"),
+            both.replace("ensures self.ready == false", "ensures self.ready == true"),
+            both.replace("//@ ensures self.target == &i\n", ""),
+            both.replace("throws false", "ensures true\n//@ throws false"),
+        ] {
+            assert!(!f(&bad).1, "{bad}");
+        }
         for bad in [
             text.replace("requires true", "requires false"),
             text.replace("throws false", "throws true"),
