@@ -741,24 +741,32 @@ fn check_acyclic_cfg(fn_ir: &LlvmFunction) -> Result<(), ExecError> {
     dfs(fn_ir.blocks[0].label.as_str(), &block_map, &mut color)
 }
 
-fn overlapping_slots(
-    mem: &BTreeMap<(String, usize), SymMemSlot>,
-    region: &str,
-    off: usize,
+// Accepted stack stores never overlap at different offsets. Only the
+// immediate predecessor can extend into the query from the left. A
+// compatible overwrite covers exactly the old slot, so the first hit
+// suffices even when the query spans multiple slots.
+fn first_stack_overlap<'a>(
+    mem: &'a BTreeMap<(String, usize), SymMemSlot>,
+    key: &(String, usize),
     size: usize,
-) -> Vec<(usize, SymMemSlot)> {
+) -> Option<(usize, &'a SymMemSlot)> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
+    let (region, off) = key;
     let end = off.saturating_add(size);
-    let mut hits = Vec::new();
-    for ((reg, existing_off), slot) in mem {
-        if reg != region {
-            continue;
-        }
-        let existing_end = existing_off.saturating_add(slot.size_bytes);
-        if *existing_off < end && off < existing_end {
-            hits.push((*existing_off, slot.clone()));
+    if *off > 0 {
+        if let Some(((reg, start), slot)) = mem.range((Unbounded, Excluded(key))).next_back() {
+            if reg == region && *off < start.saturating_add(slot.size_bytes) {
+                return Some((*start, slot));
+            }
         }
     }
-    hits
+    // A zero-sized slot exactly at the query start does not overlap.
+    // In that case check its successor as well.
+    mem.range((Included(key), Unbounded))
+        .take_while(|((reg, start), _)| reg == region && *start < end)
+        .find(|((_, start), slot)| *off < start.saturating_add(slot.size_bytes))
+        .map(|((_, start), slot)| (*start, slot))
 }
 
 fn extract_lifetime_ptr_arg(args: &[String]) -> Result<String, ExecError> {
@@ -1222,7 +1230,9 @@ pub fn explore_symbolic_cfg(
                             }
                         }
                         let val_fmt = val_ty.format();
-                        for (e_off, e_slot) in overlapping_slots(&stack_mem, &region, off, val_size)
+                        let key = (region, off);
+                        if let Some((e_off, e_slot)) =
+                            first_stack_overlap(&stack_mem, &key, val_size)
                         {
                             if e_off != off
                                 || e_slot.llvm_type != val_fmt
@@ -1231,12 +1241,13 @@ pub fn explore_symbolic_cfg(
                                 || e_slot.is_ptr != val_is_ptr
                             {
                                 return Err(ExecError::SymbolicUnsupported(format!(
-                                    "overlapping or differently-typed stack store at {region}+{off}"
+                                    "overlapping or differently-typed stack store at {}+{off}",
+                                    key.0
                                 )));
                             }
                         }
                         stack_mem.insert(
-                            (region, off),
+                            key,
                             SymMemSlot {
                                 expr: val,
                                 llvm_type: val_fmt,
@@ -1407,8 +1418,7 @@ pub fn explore_symbolic_cfg(
                                 )));
                             }
                             slot.expr.clone()
-                        } else if !overlapping_slots(&stack_mem, &region, off, load_size).is_empty()
-                        {
+                        } else if first_stack_overlap(&stack_mem, &key, load_size).is_some() {
                             return Err(ExecError::SymbolicViolation(format!(
                                 "misaligned or partially initialized overlapping stack load at {region}+{off}"
                             )));
@@ -3157,4 +3167,48 @@ pub fn verify_llvm_correspondence_dual_kernel(
     ev.evidence_sha256 = ev.compute_sha256()?;
     ev.verify_integrity()?;
     Ok(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_stack_overlap_matches_full_scan() {
+        let mut slots = BTreeMap::new();
+        // Adjacent slots, gaps, an empty slot before a wider one, and a
+        // saturating end. Query both populated and absent regions.
+        for region in ["a", "c"] {
+            for (off, size_bytes) in [(0, 4), (4, 2), (8, 0), (10, 4), (usize::MAX - 2, 4)] {
+                slots.insert(
+                    (region.to_owned(), off),
+                    SymMemSlot {
+                        expr: SymExpr::Const { value: 0, bits: 32 },
+                        llvm_type: "i32".into(),
+                        size_bytes,
+                        bits: 32,
+                        is_ptr: false,
+                    },
+                );
+            }
+        }
+        for region in ["a", "b", "c"] {
+            for off in (0usize..=16).chain(usize::MAX - 4..=usize::MAX) {
+                for size in (0..=16).chain([usize::MAX]) {
+                    let key = (region.to_owned(), off);
+                    let expected = slots.iter().find_map(|((reg, start), slot)| {
+                        (reg == region
+                            && *start < off.saturating_add(size)
+                            && off < start.saturating_add(slot.size_bytes))
+                        .then_some((*start, slot))
+                    });
+                    assert_eq!(
+                        first_stack_overlap(&slots, &key, size),
+                        expected,
+                        "{region} offset {off}, size {size}"
+                    );
+                }
+            }
+        }
+    }
 }
