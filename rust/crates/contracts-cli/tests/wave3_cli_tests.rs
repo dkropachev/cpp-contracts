@@ -430,6 +430,44 @@ fn contracts_inventory_live_cpp_durable_and_check_libclang_when_available() {
     let all_j: Value = serde_json::from_str(&all_out).unwrap();
     assert_eq!(all_j["unexamined_profiles"], json!([]));
 
+    // Durable output retains each profile's translation unit. Plain output
+    // must expose the same merged declarations and fingerprints without it.
+    let store = contracts_frontend_cpp::CombinedDurableInventory::open(Path::new(
+        all_j["durable_dir"].as_str().unwrap(),
+    ))
+    .unwrap();
+    store.verify_integrity().unwrap();
+    assert_eq!(store.manifest().profiles.len(), 2);
+    for profile in &store.manifest().profiles {
+        assert_eq!(profile.tu_chunks.len(), 1);
+    }
+    let (plain_code, plain_out, plain_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "--container",
+        "never",
+        "inventory",
+        "--all-profiles",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(plain_code, ExitCode::Pass, "err={plain_err}");
+    let plain: Value = serde_json::from_str(&plain_out).unwrap();
+    assert!(plain["durable_dir"].is_null());
+    assert_eq!(plain["profiles"], all_j["profiles"]);
+    let load = |summary: &Value| {
+        validate_run_seal(Path::new(summary["run_dir"].as_str().unwrap())).unwrap()
+    };
+    let durable_run = load(&all_j);
+    let plain_run = load(&plain);
+    for artifact in ["inventory.json", "initial-backlog.json"] {
+        assert_eq!(
+            plain_run.artifacts[artifact]["profiles"],
+            durable_run.artifacts[artifact]["profiles"]
+        );
+    }
+
     // 3. `contracts check` runs live libclang parse check on src/calc.cc!
     let (chk_code, chk_out, chk_err) = run_args(&[
         "contracts",

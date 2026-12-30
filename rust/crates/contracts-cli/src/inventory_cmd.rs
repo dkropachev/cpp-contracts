@@ -429,7 +429,7 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
             }
         };
 
-        let inv = match clang.extract_profile_parallel(&db, spec, &scope, args.jobs, true) {
+        let mut inv = match clang.extract_profile_parallel(&db, spec, &scope, args.jobs, true) {
             Ok(i) => i,
             Err(e) => {
                 let _ = writeln!(
@@ -441,6 +441,11 @@ fn run_cpp_inventory<W1: Write, W2: Write>(
         };
         if inv.status != "inventoried" {
             any_failed = true;
+        }
+        // Only durable output writes per-unit chunks. Release their declarations
+        // and dependencies before extracting the next profile.
+        if !args.durable {
+            inv.translation_units = Vec::new();
         }
         profile_inventories.push(inv);
     }
