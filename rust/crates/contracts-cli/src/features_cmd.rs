@@ -733,6 +733,38 @@ fn load_profile_coverage_from_receipt_dir(
     })
 }
 
+/// Compute planned `(features, no_default_features)` build cells for a given
+/// workspace & profile using `contracts.toml`'s `[features]` FIM planner (#502 C-1).
+pub(crate) fn compute_feature_plan_cells(
+    cli: &Cli,
+    root: &Path,
+    profile: &str,
+) -> Result<Vec<(Vec<String>, bool)>, String> {
+    let loaded = load_workspace_features(cli, root, &[], &[])?;
+    let fim = build_feature_interference_matrix(
+        &loaded.workspace_root,
+        &loaded.manifest_path,
+        &loaded.space,
+        &loaded.package_dirs,
+        profile,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let plan = plan_feature_builds(&fim, &loaded.features_cfg, loaded.usage_cfg.as_ref())
+        .map_err(|e| e.to_string())?;
+    let mut cells = Vec::new();
+    for build in &plan.planned_builds {
+        let mut feats: Vec<String> = build.request.features.clone();
+        feats.sort();
+        feats.dedup();
+        cells.push((feats, !build.request.defaults));
+    }
+    if cells.is_empty() {
+        cells.push((Vec::new(), false));
+    }
+    Ok(cells)
+}
+
 pub fn run<W1: Write, W2: Write>(
     cli: &Cli,
     args: &FeaturesArgs,
