@@ -129,6 +129,18 @@ pub struct BundledFileRecord {
     pub size_bytes: u64,
 }
 
+impl BundledFileRecord {
+    pub(crate) fn validate_paths(&self, relpath: &str) -> Result<(), IncrementalError> {
+        if !is_normalized_relpath(relpath) || !is_normalized_relpath(&self.bundle_relpath) {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned file path `{relpath}` / `{}` must be a normalized relative path",
+                self.bundle_relpath
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Profile configuration pinned inside a replay bundle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -537,12 +549,7 @@ pub fn export_replay_bundle(
     })?;
 
     for (relpath, rec) in &mut manifest.files {
-        if !is_normalized_relpath(relpath) || !is_normalized_relpath(&rec.bundle_relpath) {
-            return Err(IncrementalError::Integrity(format!(
-                "pinned file path `{relpath}` / `{}` must be a normalized relative path",
-                rec.bundle_relpath
-            )));
-        }
+        rec.validate_paths(relpath)?;
         let bytes = file_contents.get(relpath).ok_or_else(|| {
             IncrementalError::Integrity(format!(
                 "missing file contents for pinned bundle file `{relpath}`"

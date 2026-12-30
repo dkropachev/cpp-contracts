@@ -911,6 +911,7 @@ fn pr_ci_widens_transitively_diffs_boundaries_and_emits_sarif() {
     let mut req = PrCiRequest::for_repo(repo.clone());
     req.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
     req.budget_check = true;
+    req.cache_dir = Some(tmp.path().join("cache"));
     let rep = run_pr_ci(&req).unwrap();
     assert_eq!(rep.exit_code, 0, "findings: {:?}", rep.findings);
     assert_eq!(
@@ -922,6 +923,17 @@ fn pr_ci_widens_transitively_diffs_boundaries_and_emits_sarif() {
     );
     assert!(rep.budget_evaluation.as_ref().unwrap().passed);
     assert!(!rep.progress.discharged_by_safety);
+
+    let cold = rep.incremental_telemetry.as_ref().unwrap();
+    assert_eq!(cold.cache_hits, 0);
+    assert!(cold.cache_misses > 0);
+    let warm_report = run_pr_ci(&req).unwrap();
+    let warm = warm_report.incremental_telemetry.as_ref().unwrap();
+    assert_eq!(warm.cache_hits, cold.cache_misses);
+    assert_eq!(warm.cache_misses, 0);
+    assert_eq!(warm_report.exit_code, rep.exit_code);
+    assert_eq!(warm_report.findings, rep.findings);
+    assert!(warm_report.budget_evaluation.unwrap().passed);
 
     // Renderers including SARIF v2.1.0
     assert!(render_ci_human(&rep).contains("PASSED"));

@@ -1,6 +1,6 @@
 use contracts_incremental::{
     contracts_verify_source_check, run_and_verify_incremental_equivalence,
-    run_incremental_pass_parallel, run_targets_incremental_parallel,
+    run_incremental_pass_parallel, run_source_contracts_ci, run_targets_incremental_parallel,
     verify_incremental_equivalence, CheckReceipt, DirectTargetPassConfig, IncrementalError,
     IncrementalPassConfig, ProofScope, TargetCheckOutput, TargetLanguage, ToolchainIdentity,
     DEFAULT_PROGRESS_PREMISES, INCREMENTAL_EQUIVALENCE_REPORT_KIND,
@@ -209,6 +209,24 @@ fn parallel_workers_preserve_deterministic_order_and_verify_equivalence() {
         assert!(t.generated_inputs.contains_key("theorem_names"));
         assert_eq!(t.generated_inputs["language"], json!("cpp"));
     }
+
+    // CI publishes cache entries without exporting an otherwise unused bundle.
+    let ci_cfg = IncrementalPassConfig {
+        cache_dir: tmp.path().join("cache-ci"),
+        bundle_out_dir: tmp.path().join("bundle-ci"),
+        ..sc_cfg.clone()
+    };
+    let cold = run_source_contracts_ci(&ci_cfg, 2).unwrap();
+    let warm = run_source_contracts_ci(&ci_cfg, 2).unwrap();
+    assert_eq!((cold.cache_hits, cold.cache_misses), (0, 8));
+    assert_eq!((warm.cache_hits, warm.cache_misses), (8, 0));
+    assert!(!ci_cfg.bundle_out_dir.exists());
+    let replay = run_incremental_pass_parallel(&ci_cfg, 2, contracts_verify_source_check).unwrap();
+    assert_eq!(replay.cache_hits, 8);
+    assert!(ci_cfg.bundle_out_dir.join("bundle.json").is_file());
+    assert!(verify_incremental_equivalence(&sc_clean.manifest, &replay.manifest)
+        .unwrap()
+        .equivalent);
 
     // 2. Full-scope pass with 1 worker vs 4 workers produces bit-for-bit identical target ordering & digests!
     let full_1_cfg = IncrementalPassConfig {
@@ -460,6 +478,23 @@ fn adversarial_negative_controls_for_parallel_and_equivalence() {
             .collect(),
         incomplete_closure_targets: BTreeSet::new(),
     };
+
+    assert!(matches!(
+        run_source_contracts_ci(&cfg, 1),
+        Err(IncrementalError::Validation(_))
+    ));
+    let mut ci_cfg = cfg.clone();
+    ci_cfg.proof_scope = ProofScope::SourceContracts;
+    ci_cfg.bundle_out_dir = cfg.cache_dir.join("bundle");
+    assert!(matches!(
+        run_source_contracts_ci(&ci_cfg, 1),
+        Err(IncrementalError::Integrity(_))
+    ));
+    // Even summary-only runs must still reject invalid late file inputs.
+    ci_cfg.bundle_out_dir = tmp.path().join("bundle-ci");
+    fs::create_dir(repo.join("contracts.toml")).unwrap();
+    assert!(run_source_contracts_ci(&ci_cfg, 1).is_err());
+    fs::remove_dir(repo.join("contracts.toml")).unwrap();
 
     // 1. max_workers == 0 rejected fail-closed
     assert!(matches!(

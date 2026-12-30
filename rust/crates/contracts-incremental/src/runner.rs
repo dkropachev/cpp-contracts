@@ -1068,6 +1068,57 @@ where
         ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
+    let pass = prepare_parallel_pass(cfg, max_workers, preflight, checker)?;
+    let manifest = export_replay_bundle(pass.manifest, &pass.file_contents, &cfg.bundle_out_dir)?;
+    Ok(IncrementalPassResult {
+        manifest,
+        cache_hits: pass.telemetry.cache_hits,
+        cache_misses: pass.telemetry.cache_misses,
+        telemetry: pass.telemetry,
+        stored_entries: pass.stored_entries,
+    })
+}
+
+/// Run source-contract checks for PR CI without publishing a replay bundle.
+/// Keep the same input reads and telemetry boundary as a full pass. The configured
+/// bundle path is checked for cache overlap but no output is created there.
+pub fn run_source_contracts_ci(
+    cfg: &IncrementalPassConfig,
+    max_workers: usize,
+) -> Result<PhaseTelemetry, IncrementalError> {
+    if cfg.proof_scope != ProofScope::SourceContracts {
+        return Err(IncrementalError::Validation(
+            "PR CI requires source-contracts scope".to_string(),
+        ));
+    }
+    let pass = prepare_parallel_pass(cfg, max_workers, || Ok(()), contracts_verify_source_check)?;
+    for (relpath, record) in &pass.manifest.files {
+        record.validate_paths(relpath)?;
+    }
+    Ok(pass.telemetry)
+}
+
+// Keep the unsealed manifest private until the caller selects an export.
+struct PreparedParallelPass {
+    manifest: BundleManifest,
+    file_contents: BTreeMap<String, Vec<u8>>,
+    telemetry: PhaseTelemetry,
+    stored_entries: u64,
+}
+
+fn prepare_parallel_pass<F>(
+    cfg: &IncrementalPassConfig,
+    max_workers: usize,
+    preflight: impl FnOnce() -> Result<(), IncrementalError>,
+    checker: F,
+) -> Result<PreparedParallelPass, IncrementalError>
+where
+    F: Fn(
+            &TargetDependencyClosure,
+            &PreparedCacheKey,
+        ) -> Result<TargetCheckOutput, IncrementalError>
+        + Sync,
+{
     if max_workers == 0 {
         return Err(IncrementalError::Validation(
             "max_workers must be >= 1".to_string(),
@@ -1595,13 +1646,10 @@ where
         bundle_sha256: String::new(),
     };
 
-    let sealed_manifest = export_replay_bundle(manifest, &file_contents, &cfg.bundle_out_dir)?;
-
-    Ok(IncrementalPassResult {
-        manifest: sealed_manifest,
+    Ok(PreparedParallelPass {
+        manifest,
+        file_contents,
         telemetry,
-        cache_hits,
-        cache_misses,
         stored_entries,
     })
 }
