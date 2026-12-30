@@ -80,6 +80,8 @@ pub struct TrustMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_closed_acyclic_min: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_closed_well_founded_min: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_closed_concurrent_protocol_min: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_ratio_pct: Option<f64>,
@@ -145,6 +147,8 @@ pub struct ScorecardComparison {
     pub tier2_omission_lassos_delta: isize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_closed_acyclic_min_delta: Option<isize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure_closed_well_founded_min_delta: Option<isize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_closed_concurrent_protocol_min_delta: Option<isize>,
     pub regressions: Vec<String>,
@@ -382,6 +386,7 @@ pub fn build_scorecard_from_reports(
     let mut tier0_per_profile_min: Option<usize> = None;
     let mut tier1_per_profile_min: Option<usize> = None;
     let mut closure_closed_acyclic_min: Option<usize> = None;
+    let mut closure_closed_well_founded_min: Option<usize> = None;
     let mut closure_closed_concurrent_protocol_min: Option<usize> = None;
     let mut closure_ratio_min: Option<f64> = None;
     if let Some(exit_reports) = verify.get("exit_reports").and_then(Value::as_object) {
@@ -391,6 +396,18 @@ pub fn build_scorecard_from_reports(
             }
             if let Some(t1) = usize_at(report, &["evidence", "progress_summary", "tier1_count"]) {
                 tier1_per_profile_min = Some(tier1_per_profile_min.map_or(t1, |m| m.min(t1)));
+            }
+            let closed_well_founded = usize_at(
+                report,
+                &[
+                    "evidence",
+                    "closure_summary",
+                    "closed_well_founded_recursive_count",
+                ],
+            );
+            if let Some(wf) = closed_well_founded {
+                closure_closed_well_founded_min =
+                    Some(closure_closed_well_founded_min.map_or(wf, |m| m.min(wf)));
             }
             let closed_concurrent = usize_at(
                 report,
@@ -411,12 +428,18 @@ pub fn build_scorecard_from_reports(
                 closure_closed_acyclic_min =
                     Some(closure_closed_acyclic_min.map_or(closed, |m| m.min(closed)));
                 if let Some(vc) = usize_at(report, &["evidence", "verified_count"]) {
-                    let r = pct(closed + closed_concurrent.unwrap_or(0), vc);
+                    let r = pct(
+                        closed
+                            + closed_well_founded.unwrap_or(0)
+                            + closed_concurrent.unwrap_or(0),
+                        vc,
+                    );
                     closure_ratio_min = Some(closure_ratio_min.map_or(r, |m| m.min(r)));
                 }
             }
         }
     }
+    let closure_closed_well_founded_min = closure_closed_well_founded_min.filter(|&c| c > 0);
     let closure_closed_concurrent_protocol_min =
         closure_closed_concurrent_protocol_min.filter(|&c| c > 0);
 
@@ -604,6 +627,7 @@ pub fn build_scorecard_from_reports(
             allow_axioms_used: false,
             allow_holes_used: false,
             closure_closed_acyclic_min,
+            closure_closed_well_founded_min,
             closure_closed_concurrent_protocol_min,
             closure_ratio_pct: closure_ratio_min,
             boundary_entry_count,
@@ -673,6 +697,15 @@ pub fn compare_scorecards(
         (Some(c), Some(b)) => Some(diff(c, b)),
         _ => None,
     };
+    let closure_closed_well_founded_min_delta = match (
+        current.trust.closure_closed_well_founded_min,
+        baseline.trust.closure_closed_well_founded_min,
+    ) {
+        (Some(c), Some(b)) => Some(diff(c, b)),
+        (Some(c), None) => Some(c as isize),
+        (None, Some(b)) => Some(-(b as isize)),
+        (None, None) => None,
+    };
     let closure_closed_concurrent_protocol_min_delta = match (
         current.trust.closure_closed_concurrent_protocol_min,
         baseline.trust.closure_closed_concurrent_protocol_min,
@@ -727,23 +760,32 @@ pub fn compare_scorecards(
             "progress.tier2_omission_lassos regressed by {tier2_omission_lassos_delta}"
         ));
     }
+    let cur_closure_total = current.trust.closure_closed_acyclic_min.unwrap_or(0)
+        + current.trust.closure_closed_well_founded_min.unwrap_or(0)
+        + current
+            .trust
+            .closure_closed_concurrent_protocol_min
+            .unwrap_or(0);
+    let base_closure_total = baseline.trust.closure_closed_acyclic_min.unwrap_or(0)
+        + baseline.trust.closure_closed_well_founded_min.unwrap_or(0)
+        + baseline
+            .trust
+            .closure_closed_concurrent_protocol_min
+            .unwrap_or(0);
     if let Some(d) = closure_closed_acyclic_min_delta {
         if d < 0 {
             regressions.push(format!("trust.closure_closed_acyclic_min regressed by {d}"));
         }
     }
+    if let Some(d) = closure_closed_well_founded_min_delta {
+        if d < 0 && cur_closure_total < base_closure_total {
+            regressions.push(format!(
+                "trust.closure_closed_well_founded_min regressed by {d}"
+            ));
+        }
+    }
     if let Some(d) = closure_closed_concurrent_protocol_min_delta {
-        let cur_total = current.trust.closure_closed_acyclic_min.unwrap_or(0)
-            + current
-                .trust
-                .closure_closed_concurrent_protocol_min
-                .unwrap_or(0);
-        let base_total = baseline.trust.closure_closed_acyclic_min.unwrap_or(0)
-            + baseline
-                .trust
-                .closure_closed_concurrent_protocol_min
-                .unwrap_or(0);
-        if d < 0 && cur_total < base_total {
+        if d < 0 && cur_closure_total < base_closure_total {
             regressions.push(format!(
                 "trust.closure_closed_concurrent_protocol_min regressed by {d}"
             ));
@@ -773,6 +815,7 @@ pub fn compare_scorecards(
         tier2_protocols_delta,
         tier2_omission_lassos_delta,
         closure_closed_acyclic_min_delta,
+        closure_closed_well_founded_min_delta,
         closure_closed_concurrent_protocol_min_delta,
         regressions,
         passed,
@@ -859,22 +902,34 @@ pub fn render_scorecard_markdown(
         card.depth.l4_matrix_pilots,
         card.depth.l4_matrix_replayed_receipts
     );
-    let closure_val = match (
-        card.trust.closure_closed_acyclic_min,
-        card.trust
-            .closure_closed_concurrent_protocol_min
-            .filter(|&c| c > 0),
-        card.trust.closure_ratio_pct,
-    ) {
-        (Some(a), Some(c), Some(r)) => format!(
-            "**{r:.1}%** (`>={a}` acyclic + `>={c}` concurrent-protocol / profile)"
-        ),
-        (Some(a), Some(c), None) => {
-            format!("`>={a}` acyclic + `>={c}` concurrent-protocol / profile")
+    let closure_val = {
+        let mut parts = Vec::new();
+        if let Some(a) = card.trust.closure_closed_acyclic_min {
+            parts.push(format!("`>={a}` acyclic"));
         }
-        (Some(a), None, Some(r)) => format!("**{r:.1}%** (`>={a}` closed acyclic/profile)"),
-        (Some(a), None, None) => format!("`>={a}` closed acyclic/profile"),
-        _ => "n/a".to_string(),
+        if let Some(wf) = card.trust.closure_closed_well_founded_min.filter(|&c| c > 0) {
+            parts.push(format!("`>={wf}` well-founded"));
+        }
+        if let Some(c) = card
+            .trust
+            .closure_closed_concurrent_protocol_min
+            .filter(|&c| c > 0)
+        {
+            parts.push(format!("`>={c}` concurrent-protocol"));
+        }
+        match (parts.is_empty(), card.trust.closure_ratio_pct) {
+            (true, _) => "n/a".to_string(),
+            (false, Some(r)) if parts.len() == 1 && card.trust.closure_closed_acyclic_min.is_some() => {
+                let a = card.trust.closure_closed_acyclic_min.unwrap();
+                format!("**{r:.1}%** (`>={a}` closed acyclic/profile)")
+            }
+            (false, Some(r)) => format!("**{r:.1}%** ({} / profile)", parts.join(" + ")),
+            (false, None) if parts.len() == 1 && card.trust.closure_closed_acyclic_min.is_some() => {
+                let a = card.trust.closure_closed_acyclic_min.unwrap();
+                format!("`>={a}` closed acyclic/profile")
+            }
+            (false, None) => format!("{} / profile", parts.join(" + ")),
+        }
     };
     let budgets_val = format!(
         "equivalent=`{}` | cold=`{}` / `{}` | warm=`{}` / `{}` | cache_hit=`{}`",
@@ -1147,19 +1202,27 @@ pub fn render_scorecard_table(
         ),
         format!(
             "  4. Trust       : axioms/holes=0/0 | closure={} | boundaries={} (violations={})",
-            match (
-                card.trust.closure_ratio_pct,
-                card.trust.closure_closed_acyclic_min,
-                card.trust
-                    .closure_closed_concurrent_protocol_min
-                    .filter(|&c| c > 0),
-            ) {
-                (Some(r), Some(a), Some(c)) => {
-                    format!("{r:.1}% ({a} acyclic + {c} concurrent-protocol)")
+            {
+                let mut parts = Vec::new();
+                if let Some(a) = card.trust.closure_closed_acyclic_min {
+                    parts.push(format!("{a} acyclic"));
                 }
-                (Some(r), _, _) => format!("{r:.1}%"),
-                (None, Some(a), Some(c)) => format!("{a} acyclic + {c} concurrent-protocol"),
-                _ => "n/a".into(),
+                if let Some(wf) = card.trust.closure_closed_well_founded_min.filter(|&c| c > 0) {
+                    parts.push(format!("{wf} well-founded"));
+                }
+                if let Some(c) = card
+                    .trust
+                    .closure_closed_concurrent_protocol_min
+                    .filter(|&c| c > 0)
+                {
+                    parts.push(format!("{c} concurrent-protocol"));
+                }
+                match (card.trust.closure_ratio_pct, parts.len()) {
+                    (Some(r), n) if n > 1 => format!("{r:.1}% ({})", parts.join(" + ")),
+                    (Some(r), _) => format!("{r:.1}%"),
+                    (None, n) if n > 0 => parts.join(" + "),
+                    _ => "n/a".into(),
+                }
             },
             card.trust.boundary_entry_count,
             card.trust.boundary_violation_count,
@@ -1385,23 +1448,28 @@ mod tests {
         bad_assumed["unconditional_proved"] = json!(true);
         assert!(build_scorecard_from_reports(&bad_assumed, None, None, None, None).is_err());
 
-        // Two-tier closure rendering (`acyclic + concurrent-protocol`, zero conflation)
+        // Three-tier closure rendering (`acyclic + well-founded + concurrent-protocol`, zero conflation)
         let mut two_tier = verify.clone();
         two_tier["exit_reports"]["c++23-dev"]["evidence"]["closure_summary"] = json!({
             "closed_acyclic_count": 7000,
+            "closed_well_founded_recursive_count": 5,
             "closed_concurrent_protocol_count": 15,
         });
         let card2 =
             build_scorecard_from_reports(&two_tier, None, None, None, None).unwrap();
         assert_eq!(card2.trust.closure_closed_acyclic_min, Some(7000));
+        assert_eq!(card2.trust.closure_closed_well_founded_min, Some(5));
         assert_eq!(card2.trust.closure_closed_concurrent_protocol_min, Some(15));
-        assert_eq!(card2.trust.closure_ratio_pct, Some(98.0));
+        assert_eq!(card2.trust.closure_ratio_pct, Some(98.1));
         let md2 = render_scorecard_markdown(&card2, None);
-        assert!(md2.contains("`>=7000` acyclic + `>=15` concurrent-protocol / profile"));
+        assert!(md2.contains(
+            "`>=7000` acyclic + `>=5` well-founded + `>=15` concurrent-protocol / profile"
+        ));
         let tbl2 = render_scorecard_table(&card2, None);
-        assert!(tbl2.contains("98.0% (7000 acyclic + 15 concurrent-protocol)"));
+        assert!(tbl2.contains("98.1% (7000 acyclic + 5 well-founded + 15 concurrent-protocol)"));
 
-        // When concurrent_protocol_count == 0, `closure_closed_concurrent_protocol_min` is omitted (`None`).
+        // When optional tiers are 0, their fields are omitted (`None`).
+        assert_eq!(card.trust.closure_closed_well_founded_min, None);
         assert_eq!(card.trust.closure_closed_concurrent_protocol_min, None);
     }
 }

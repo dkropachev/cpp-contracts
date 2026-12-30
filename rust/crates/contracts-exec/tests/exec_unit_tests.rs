@@ -346,6 +346,27 @@ fn decoder_preserves_relocation_boundary_and_error_order() {
         decode(&[patch(4, 4), patch(1, 4), patch(5, 0)]),
         Err(ExecError::Decode { offset: 0, message, .. }) if message.contains("multiple")
     ));
+
+    // `movq $imm32, disp32(%rip)` (`48 c7 05 <disp32> <imm32>`) legitimately carries two
+    // non-overlapping relocations (disp32 at +3..+7 and imm32 at +7..+11), whereas
+    // overlapping relocations on the same instruction still fail closed.
+    let mov_rip_imm = [0x48, 0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0];
+    let decoded_dual = decode_x86_64_function(
+        &mov_rip_imm,
+        &[patch(7, 4), patch(3, 4)],
+        &[],
+        false,
+    )
+    .expect("movq disp32(%rip), imm32 accepts two non-overlapping relocations");
+    assert_eq!(decoded_dual.instructions[0].relocation, Some(patch(3, 4)));
+    assert_eq!(
+        decoded_dual.instructions[0].secondary_relocation,
+        Some(patch(7, 4))
+    );
+    assert!(matches!(
+        decode_x86_64_function(&mov_rip_imm, &[patch(3, 4), patch(5, 4)], &[], false),
+        Err(ExecError::Decode { offset: 0, message, .. }) if message.contains("multiple")
+    ));
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

@@ -44,10 +44,14 @@ pub use crate::temporal::premise_temporal_formula;
 pub enum CppProgressTier {
     /// Tier 0: acyclic synchronous function (`Temporal.antt::descend`).
     AcyclicSyncTermination,
-    /// Tier 0: synchronous function whose loops/recursion are discharged via
-    /// structurally bounded loop induction or explicit `//@ decreases(rank)`
+    /// Tier 0: synchronous function whose loops are discharged via structurally
+    /// bounded loop induction or AST-validated `//@ decreases(rank)`
     /// (`Temporal.antt::descend`).
     BoundedLoopTermination,
+    /// Tier 0: well-founded recursive function/SCC backed by an AST-validated
+    /// `//@ decreases(rank)` measure and base-case exit (`Temporal.antt::descend`,
+    /// `discharged_by_safety == false`).
+    WellFoundedRecursionTermination,
     /// Tier 1: C++20 coroutine under cooperative reactor fairness (`Temporal.antt::compose`
     /// + omission refutation `Temporal.antt::propagate`).
     CoroutineFairResumption,
@@ -59,6 +63,11 @@ pub enum CppProgressTier {
     /// `Temporal.antt::compose` / `cases` + mandatory omission counterexample
     /// `Temporal.antt::propagate` (`discharged_by_safety == false`).
     ConcurrentSyncProtocol,
+    /// Tier 2: explicit per-function event-loop / service-loop / spinlock /
+    /// directory-generator quiescence protocol (`//@ progress assumes(...) eventually(...)`)
+    /// discharged via `Temporal.antt::compose` + mandatory omission counterexample
+    /// `Temporal.antt::propagate` (`discharged_by_safety == false`).
+    ProtocolEventualQuiescence,
 }
 
 impl CppProgressTier {
@@ -66,11 +75,78 @@ impl CppProgressTier {
         match self {
             Self::AcyclicSyncTermination => "tier0-acyclic-sync-termination",
             Self::BoundedLoopTermination => "tier0-bounded-loop-termination",
+            Self::WellFoundedRecursionTermination => "tier0-well-founded-recursion-termination",
             Self::CoroutineFairResumption => "tier1-coroutine-fair-resumption",
             Self::FutureContinuationFairResumption => "tier1-future-continuation-fair-resumption",
             Self::ConcurrentSyncProtocol => "tier2-concurrent-sync-protocol",
+            Self::ProtocolEventualQuiescence => "tier2-protocol-eventual-quiescence",
         }
     }
+}
+
+/// Extract identifier tokens from a C++ `//@ decreases <measure>` expression.
+fn extract_decreases_idents(expr: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut cur = String::new();
+    for ch in expr.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if cur.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                out.insert(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty()
+        && cur
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        out.insert(cur);
+    }
+    out
+}
+
+/// Validate a `//@ decreases <measure>` clause against real Clang AST evidence
+/// (`loop_modified_vars`, `recursive_call_arg_exprs`, `has_base_case_return`).
+///
+/// Rejects empty, boolean/numeric constants (`true`, `false`, `0`, `1`), or any
+/// expression whose identifiers do NOT overlap the real AST-extracted witness!
+pub fn validate_decreases_against_ast(
+    measure: &str,
+    summary: &CppExitSummary,
+    is_cyclic: bool,
+) -> bool {
+    let trimmed = measure.trim();
+    if trimmed.is_empty()
+        || trimmed == "true"
+        || trimmed == "false"
+        || trimmed.chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        return false;
+    }
+    let idents = extract_decreases_idents(trimmed);
+    if idents.is_empty() {
+        return false;
+    }
+    if is_cyclic {
+        if !summary.has_base_case_return {
+            return false;
+        }
+        return idents.iter().any(|id| {
+            summary.recursive_call_arg_exprs.contains(id)
+                || summary.loop_modified_vars.contains(id)
+        });
+    }
+    if summary.has_loops || summary.has_goto {
+        return idents
+            .iter()
+            .any(|id| summary.loop_modified_vars.contains(id));
+    }
+    true
 }
 
 /// Per-target C++ progress obligation with mandatory non-empty premises
@@ -131,15 +207,27 @@ pub fn classify_cpp_progress_with_clauses(
 
     // Tier 2: Explicit per-function C-3 `//@ progress assumes(...) eventually(...)` clause.
     // Checked first (mirroring Rust `evaluate_rust_function_progress`) so blocking sync
-    // functions (`std::thread::join`, `std::barrier::arrive_and_wait`) or explicitly annotated
-    // functions discharge cleanly as `ConcurrentSyncProtocol` via `Temporal.antt::compose` +
-    // mandatory omission refutation `Temporal.antt::propagate` (`discharged_by_safety == false`).
+    // functions (`std::thread::join`, `std::barrier::arrive_and_wait`) discharge as
+    // `ConcurrentSyncProtocol` and reactor/event-loop/service-loop/spinlock/generator
+    // quiescence targets discharge as `ProtocolEventualQuiescence` via
+    // `Temporal.antt::compose` + mandatory omission refutation `Temporal.antt::propagate`
+    // (`discharged_by_safety == false`).
     if !progress_clauses.is_empty() {
+        let is_blocking_std_sync = summary
+            .std_callees
+            .iter()
+            .any(|c| is_concurrent_sync_std_callee(c));
+        let tier = if is_blocking_std_sync {
+            CppProgressTier::ConcurrentSyncProtocol
+        } else {
+            CppProgressTier::ProtocolEventualQuiescence
+        };
         let mut canonical_premises = BTreeSet::new();
         let mut premises = BTreeSet::new();
-        premises.insert(
-            "progress.discharged_by_safety == false; tier2-concurrent-sync-protocol".to_string(),
-        );
+        premises.insert(format!(
+            "progress.discharged_by_safety == false; {}",
+            tier.as_str()
+        ));
         premises.insert("environment/scheduler-and-resource-starvation (#219)".to_string());
         for raw in progress_clauses {
             let spec = parse_progress_clause_text(raw).map_err(|msg| {
@@ -165,7 +253,7 @@ pub fn classify_cpp_progress_with_clauses(
         return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
-            tier: CppProgressTier::ConcurrentSyncProtocol,
+            tier,
             discharged_by_safety: false,
             closure_verified: is_concurrent_protocol_closure_closed,
             canonical_premises,
@@ -175,7 +263,7 @@ pub fn classify_cpp_progress_with_clauses(
 
     let has_valid_decreases = decreases_clauses
         .iter()
-        .any(|c| !c.trim().is_empty() && c.trim() != "true" && c.trim() != "false");
+        .any(|c| validate_decreases_against_ast(c, summary, is_cyclic));
 
     if summary.has_coroutine {
         // Tier 1: suspending C++20 coroutine under Seastar cooperative reactor fairness.
@@ -200,8 +288,10 @@ pub fn classify_cpp_progress_with_clauses(
         }));
     }
 
-    // Inline assembly cannot claim AST-level termination without explicit premises.
-    if summary.has_inline_asm {
+    // Control-flow / context-switch inline assembly cannot claim AST-level termination
+    // without explicit Tier 2 premises. Non-control-flow single-instruction CPU fence /
+    // pause / CFI / SDT-nop asm terminates in bounded hardware cycles under `#219`.
+    if summary.has_control_flow_asm {
         return Ok(None);
     }
 
@@ -243,27 +333,31 @@ pub fn classify_cpp_progress_with_clauses(
         }));
     }
 
-    // Goto-containing functions cannot claim Tier 0 termination without explicit `decreases`.
+    // Goto-containing functions cannot claim Tier 0 termination without AST-validated `decreases`.
     if summary.has_goto && !has_valid_decreases {
         return Ok(None);
     }
 
-    // Cyclic recursion requires an explicit `//@ decreases <rank>` clause.
+    // Cyclic recursion requires an AST-validated `//@ decreases <rank>` clause
+    // and a base-case exit, discharging as `WellFoundedRecursionTermination`.
     if is_cyclic {
         if !has_valid_decreases {
             return Ok(None);
         }
         let mut premises = BTreeSet::new();
-        premises.insert("progress.discharged_by_safety == false; tier0-decreases-descend".to_string());
+        premises.insert(
+            "progress.discharged_by_safety == false; tier0-well-founded-recursion-descend"
+                .to_string(),
+        );
         for d in decreases_clauses {
-            if !d.trim().is_empty() {
+            if validate_decreases_against_ast(d, summary, true) {
                 premises.insert(format!("decreases-rank:{}", d.trim()));
             }
         }
         return Ok(Some(CppProgressObligation {
             target_id: target_id.to_string(),
             qualified_name: qualified_name.to_string(),
-            tier: CppProgressTier::BoundedLoopTermination,
+            tier: CppProgressTier::WellFoundedRecursionTermination,
             discharged_by_safety: false,
             closure_verified: is_acyclic_closure_closed,
             canonical_premises: BTreeSet::new(),
@@ -357,6 +451,9 @@ pub fn build_cpp_progress_project(
          -- Tier 0: well-founded rank descent for acyclic synchronous C++ bodies\n\
          pub tier0_acyclic_descends : (work : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (work (suc n)) (work n)) → (n : ℕ) → Leads (work n) (work zero)\n\
          tier0_acyclic_descends work step n = descend work step n\n\n\
+         -- Tier 0: well-founded recursion descent for AST-verified `//@ decreases` recursive SCCs\n\
+         pub tier0_well_founded_recursion_descends : (depth : ℕ → ℕ → Type 0) → ((n : ℕ) → Leads (depth (suc n)) (depth n)) → (n : ℕ) → Leads (depth n) (depth zero)\n\
+         tier0_well_founded_recursion_descends depth step n = descend depth step n\n\n\
          -- Tier 1: positive fair leads-to composition for C++20 coroutines under reactor fairness\n\
          pub tier1_coroutine_leads : {{Start Mid Done : ℕ → Type 0}} → Leads Start Mid → Leads Mid Done → Leads Start Done\n\
          tier1_coroutine_leads s1 s2 = compose s1 s2\n\n\
@@ -368,18 +465,31 @@ pub fn build_cpp_progress_project(
          tier2_concurrent_sync_leads peer_step on_signal on_drop = compose peer_step (cases on_signal on_drop)\n\n\
          -- Tier 2 omission counterexample: omitting the concurrent-sync premise leaves progress constructively refutable\n\
          pub tier2_concurrent_sync_omission_refutes : {{Waiting Done : ℕ → Type 0}} → Leads Waiting Done → ((t : ℕ) → Done t → false ≡ true) → (t : ℕ) → Waiting t → false ≡ true\n\
-         tier2_concurrent_sync_omission_refutes step blocked = propagate step blocked\n"
+         tier2_concurrent_sync_omission_refutes step blocked = propagate step blocked\n\n\
+         -- Tier 2: positive fair leads-to composition for event-loop / service-loop quiescence protocols\n\
+         pub tier2_protocol_quiescence_leads : {{Running Draining Quiescent : ℕ → Type 0}} → Leads Running Draining → Leads Draining Quiescent → Leads Running Quiescent\n\
+         tier2_protocol_quiescence_leads s1 s2 = compose s1 s2\n\n\
+         -- Tier 2 omission counterexample: omitting the quiescence premise leaves daemon/event loops constructively refutable\n\
+         pub tier2_protocol_quiescence_omission_refutes : {{Running Quiescent : ℕ → Type 0}} → Leads Running Quiescent → ((t : ℕ) → Quiescent t → false ≡ true) → (t : ℕ) → Running t → false ≡ true\n\
+         tier2_protocol_quiescence_omission_refutes step blocked = propagate step blocked\n"
     );
 
     let mut project = AnTTProjectInput::new(project_name);
     project.add_packaged_library_as("asynchronous/Temporal", "src/Temporal.antt")?;
     project.add_file("src/Lib.antt", lib);
     project.show_theorem(format!("{project_name}.tier0_acyclic_descends"));
+    project.show_theorem(format!(
+        "{project_name}.tier0_well_founded_recursion_descends"
+    ));
     project.show_theorem(format!("{project_name}.tier1_coroutine_leads"));
     project.show_theorem(format!("{project_name}.tier1_omission_refutes"));
     project.show_theorem(format!("{project_name}.tier2_concurrent_sync_leads"));
     project.show_theorem(format!(
         "{project_name}.tier2_concurrent_sync_omission_refutes"
+    ));
+    project.show_theorem(format!("{project_name}.tier2_protocol_quiescence_leads"));
+    project.show_theorem(format!(
+        "{project_name}.tier2_protocol_quiescence_omission_refutes"
     ));
     Ok(project)
 }
@@ -460,13 +570,18 @@ mod tests {
             has_uncaught_throw: false,
             has_try_catch: false,
             has_inline_asm: false,
+            has_control_flow_asm: false,
             has_raw_cast: false,
             has_new_delete: false,
             has_coroutine: false,
             returns_future: false,
             is_directly_self_recursive: false,
+            has_base_case_return: true,
             suspension_points: 0,
+            loop_modified_vars: BTreeSet::new(),
+            recursive_call_arg_exprs: BTreeSet::new(),
             first_party_callees: BTreeSet::new(),
+            free_first_party_callees: BTreeSet::new(),
             qualified_first_party_callees: BTreeSet::new(),
             callee_signatures: std::collections::BTreeMap::new(),
             destructor_types: BTreeSet::new(),
@@ -489,11 +604,38 @@ mod tests {
         // Cyclic recursion MUST NOT receive Tier 0 termination.
         assert!(classify_cpp_progress("id_cyc", "seastar::rec", &s_acyclic, true, false).is_none());
 
-        // Unbounded loops MUST NOT receive Tier 0 termination without explicit decreases(rank).
+        // Unbounded loops MUST NOT receive Tier 0 termination without AST-validated decreases(rank).
         let mut s_loop = base_summary();
         s_loop.has_loops = true;
         s_loop.unbounded_loop_count = 1;
+        s_loop.loop_modified_vars.insert("n".into());
         assert!(classify_cpp_progress("id_loop", "seastar::lp", &s_loop, false, false).is_none());
+
+        // Bogus/constant/unmodified `//@ decreases` MUST fail closed!
+        assert!(classify_cpp_progress_with_clauses(
+            "id_bogus1",
+            "seastar::lp",
+            &s_loop,
+            false,
+            false,
+            false,
+            &["1"],
+            &[],
+        )
+        .unwrap()
+        .is_none());
+        assert!(classify_cpp_progress_with_clauses(
+            "id_bogus2",
+            "seastar::lp",
+            &s_loop,
+            false,
+            false,
+            false,
+            &["unmodified_var"],
+            &[],
+        )
+        .unwrap()
+        .is_none());
 
         // Structurally bounded loops receive Tier 0 bounded-loop termination via Temporal.antt::descend.
         let mut s_bounded = base_summary();
@@ -502,7 +644,7 @@ mod tests {
         let ob = classify_cpp_progress("id_blp", "seastar::blp", &s_bounded, false, true).unwrap();
         assert_eq!(ob.tier, CppProgressTier::BoundedLoopTermination);
 
-        // Explicit `//@ decreases` discharges unbounded loops and cyclic recursion.
+        // Explicit AST-validated `//@ decreases` discharges unbounded loops.
         let od = classify_cpp_progress_with_clauses(
             "id_dec",
             "seastar::dec",
@@ -517,6 +659,76 @@ mod tests {
         .unwrap();
         assert_eq!(od.tier, CppProgressTier::BoundedLoopTermination);
         assert!(!od.discharged_by_safety);
+
+        // Well-founded recursion with AST-validated `//@ decreases` + base case discharges
+        // as `WellFoundedRecursionTermination`; missing base case or wrong var fails closed!
+        let mut s_rec = base_summary();
+        s_rec.is_directly_self_recursive = true;
+        s_rec.has_base_case_return = true;
+        s_rec.recursive_call_arg_exprs.insert("addr".into());
+        let orec = classify_cpp_progress_with_clauses(
+            "id_rec_ok",
+            "seastar::parse_numerical",
+            &s_rec,
+            true,
+            false,
+            false,
+            &["addr.size()"],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(orec.tier, CppProgressTier::WellFoundedRecursionTermination);
+        assert!(!orec.discharged_by_safety);
+
+        // Recursion without base case MUST stay unproved!
+        let mut s_rec_nobase = s_rec.clone();
+        s_rec_nobase.has_base_case_return = false;
+        assert!(classify_cpp_progress_with_clauses(
+            "id_rec_nb",
+            "seastar::inf_rec",
+            &s_rec_nobase,
+            true,
+            false,
+            false,
+            &["addr.size()"],
+            &[],
+        )
+        .unwrap()
+        .is_none());
+
+        // Event-loop / daemon loop with explicit `//@ progress` discharges as Tier 2
+        // `ProtocolEventualQuiescence` (`discharged_by_safety == false`).
+        let oq = classify_cpp_progress_with_clauses(
+            "id_quiesce",
+            "seastar::reactor::do_run",
+            &s_loop,
+            false,
+            false,
+            true,
+            &[],
+            &["assumes(runnable_eventually_polled, peer_eventually_signals_or_drops) eventually(reactor_stopped)"],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(oq.tier, CppProgressTier::ProtocolEventualQuiescence);
+        assert!(!oq.discharged_by_safety);
+        assert!(oq.closure_verified);
+
+        // Non-control-flow CPU fence/pause asm does not block Tier 0; control-flow asm DOES!
+        let mut s_fence = base_summary();
+        s_fence.has_inline_asm = true;
+        s_fence.has_control_flow_asm = false;
+        assert_eq!(
+            classify_cpp_progress("id_fence", "seastar::pause", &s_fence, false, true)
+                .unwrap()
+                .tier,
+            CppProgressTier::AcyclicSyncTermination
+        );
+        let mut s_cf_asm = base_summary();
+        s_cf_asm.has_inline_asm = true;
+        s_cf_asm.has_control_flow_asm = true;
+        assert!(classify_cpp_progress("id_cf", "seastar::jmp", &s_cf_asm, false, false).is_none());
 
         // Blocking thread sync (`join` / `arrive_and_wait`) WITHOUT `//@ progress` MUST stay unproved!
         let mut s_join = base_summary();
@@ -719,7 +931,11 @@ mod tests {
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
         assert!(!receipt.allow_axioms_used);
         assert!(!receipt.allow_holes_used);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 5);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 8);
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier0_well_founded_recursion_descends".to_string()));
         assert!(receipt
             .dual_kernel
             .shown_theorems
@@ -728,5 +944,13 @@ mod tests {
             .dual_kernel
             .shown_theorems
             .contains(&"cpp_progress_live.tier2_concurrent_sync_omission_refutes".to_string()));
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier2_protocol_quiescence_leads".to_string()));
+        assert!(receipt
+            .dual_kernel
+            .shown_theorems
+            .contains(&"cpp_progress_live.tier2_protocol_quiescence_omission_refutes".to_string()));
     }
 }

@@ -46,7 +46,7 @@ use contracts_verify::{
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
-        CppProgressObligation, CppProgressTier,
+        validate_decreases_against_ast, CppProgressObligation, CppProgressTier,
     },
     cpp_stdlib::{
         is_audited_terminating_std_callee, is_concurrent_sync_std_callee, normalize_cpp_type_name,
@@ -65,21 +65,26 @@ use std::{
 const CHUNK_SIZE: usize = 300;
 const SCHEDULER_STARVATION_BOUNDARY_ID: &str = "environment/scheduler-and-resource-starvation";
 
-/// Determine whether a C++ target calling blocking thread synchronization
-/// (`std::thread::join` / `std::barrier::arrive_and_wait`) satisfies BOTH:
-/// 1. a valid Tier 2 C-3 `//@ progress assumes(peer_eventually_signals_or_drops) eventually(...)`
-///    clause (with every listed premise in the 6 canonical C-3 premises), AND
-/// 2. the `#219` `environment/scheduler-and-resource-starvation` boundary (capping
-///    verdict at `Conditional`, `unconditional_proved == false`).
+/// Determine whether a C++ target carrying explicit Tier 2 C-3 `//@ progress`
+/// clauses and active `#219` boundaries is eligible for Tier 2 protocol closure
+/// (`closed_concurrent_protocol_nodes`, strictly disjoint from `closed_acyclic_nodes`,
+/// capped at `Conditional`, `unconditional_proved == false`).
 ///
-/// Returns `(has_concurrent_protocol_sync, has_unmodeled_std)`. If a target calls
-/// `join` or `arrive_and_wait` WITHOUT both requirements, `has_unmodeled_std` is
-/// `true` and `has_concurrent_protocol_sync` is `false` so it stays strictly unclosed.
-fn classify_concurrent_sync_closure_eligibility(
+/// Enforces fail-closed requirements:
+/// - Blocking thread sync (`std::thread::join` / `std::barrier::arrive_and_wait`)
+///   REQUIRES BOTH `peer_eventually_signals_or_drops` AND `#219`
+///   `environment/scheduler-and-resource-starvation`.
+/// - Blocking process/signal syscalls (`fork`, `execve`, `waitpid`, `kill`, `raise`)
+///   REQUIRE BOTH `external_call_eventually_completes` AND an active `#219` boundary.
+/// - Unbounded event/service/spin/protocol loops without AST-validated `//@ decreases`
+///   REQUIRE BOTH a valid canonical C-3 `//@ progress` clause AND an active `#219` boundary.
+///
+/// Returns `(has_concurrent_protocol_sync, has_unmodeled_std, has_unmodeled_process_ext, has_protocol_quiescence_loop)`.
+fn classify_protocol_closure_eligibility(
     target: &TargetBlock,
     summary: &CppExitSummary,
     matched_boundaries: &BTreeSet<String>,
-) -> Result<(bool, bool), SeastarError> {
+) -> Result<(bool, bool, bool, bool), SeastarError> {
     let has_concurrent_sync_std = summary
         .std_callees
         .iter()
@@ -88,11 +93,17 @@ fn classify_concurrent_sync_closure_eligibility(
         .std_callees
         .iter()
         .any(|c| !is_audited_terminating_std_callee(c) && !is_concurrent_sync_std_callee(c));
+    let has_blocking_process_ext = summary
+        .external_callees
+        .iter()
+        .any(|c| matches!(c.as_str(), "fork" | "execve" | "waitpid" | "kill" | "raise"));
 
     let parsed_progress = target
         .parsed_progress_clauses()
         .map_err(|msg| fail(format!("invalid //@ progress on {}: {msg}", target.qualified_name)))?;
+    let mut has_any_valid_progress = false;
     let mut has_peer_signal_premise = false;
+    let mut has_external_complete_premise = false;
     for spec in &parsed_progress {
         for p in &spec.assumes {
             if premise_temporal_formula(p).is_none() {
@@ -101,21 +112,51 @@ fn classify_concurrent_sync_closure_eligibility(
                     target.qualified_name
                 )));
             }
+            has_any_valid_progress = true;
             if p == "peer_eventually_signals_or_drops" {
                 has_peer_signal_premise = true;
+            }
+            if p == "external_call_eventually_completes" {
+                has_external_complete_premise = true;
             }
         }
     }
 
+    let has_any_boundary = !matched_boundaries.is_empty();
     let has_scheduler_boundary = matched_boundaries.contains(SCHEDULER_STARVATION_BOUNDARY_ID);
+
     let concurrent_sync_verified =
         has_concurrent_sync_std && has_peer_signal_premise && has_scheduler_boundary;
+    let process_ext_verified =
+        has_blocking_process_ext && has_external_complete_premise && has_any_boundary;
+    let protocol_quiescence_verified = has_any_valid_progress && has_any_boundary;
 
-    if concurrent_sync_verified {
-        Ok((true, has_other_unmodeled_std))
+    let unmodeled_std = if concurrent_sync_verified {
+        has_other_unmodeled_std
     } else {
-        Ok((false, has_other_unmodeled_std || has_concurrent_sync_std))
-    }
+        has_other_unmodeled_std || has_concurrent_sync_std
+    };
+    let unmodeled_process_ext = has_blocking_process_ext && !process_ext_verified;
+    let has_concurrent_protocol_sync =
+        concurrent_sync_verified || process_ext_verified || protocol_quiescence_verified;
+
+    Ok((
+        has_concurrent_protocol_sync,
+        unmodeled_std,
+        unmodeled_process_ext,
+        protocol_quiescence_verified,
+    ))
+}
+
+#[cfg(test)]
+fn classify_concurrent_sync_closure_eligibility(
+    target: &TargetBlock,
+    summary: &CppExitSummary,
+    matched_boundaries: &BTreeSet<String>,
+) -> Result<(bool, bool), SeastarError> {
+    let (concurrent, unmod_std, _, _) =
+        classify_protocol_closure_eligibility(target, summary, matched_boundaries)?;
+    Ok((concurrent, unmod_std))
 }
 
 /// Hash the canonical JSON array in theorem order without retaining its records.
@@ -962,6 +1003,7 @@ pub(crate) fn verify(
         )));
     }
 
+    type ChunkProofResult = Result<(usize, Value, Vec<String>), SeastarError>;
     // 3. Parallel chunked dual-kernel AnTT verification (`Cleanup.antt` + `External.antt`).
     let chunk_indices: Vec<(usize, usize, usize)> = verified_items
         .chunks(CHUNK_SIZE)
@@ -972,7 +1014,6 @@ pub(crate) fn verify(
         })
         .collect();
 
-    type ChunkProofResult = Result<(usize, Value, Vec<String>), SeastarError>;
     let antt_queue = Mutex::new(VecDeque::from(chunk_indices));
     let antt_results: Mutex<Vec<ChunkProofResult>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -1154,12 +1195,14 @@ pub(crate) fn verify(
         params: Vec<String>,
         arity: usize,
         has_variadic: bool,
+        is_member: bool,
     }
 
     fn resolve_overloads(
         cands: &[OverloadCandidate],
         call_sigs: Option<&BTreeSet<String>>,
         self_id: &str,
+        free_only: bool,
         verified_ids: &BTreeSet<String>,
         initially_closed: &BTreeSet<String>,
         out: &mut BTreeSet<String>,
@@ -1168,6 +1211,7 @@ pub(crate) fn verify(
             .iter()
             .filter(|c| {
                 c.id != self_id
+                    && (!free_only || !c.is_member)
                     && (verified_ids.contains(&c.id) || initially_closed.contains(&c.id))
             })
             .collect();
@@ -1225,9 +1269,17 @@ pub(crate) fn verify(
     let mut dtor_to_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut verified_ids: BTreeSet<String> = BTreeSet::new();
     let mut sig_by_id: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut is_member_by_id: BTreeMap<&str, bool> = BTreeMap::new();
     for item in &verified_items {
         verified_ids.insert(item.target.bind.id.clone());
         sig_by_id.insert(item.target.bind.id.as_str(), item.summary.signature.as_str());
+        is_member_by_id.insert(
+            item.target.bind.id.as_str(),
+            matches!(
+                item.summary.kind.as_str(),
+                "CXXMethodDecl" | "CXXConstructorDecl" | "CXXDestructorDecl" | "CXXConversionDecl"
+            ),
+        );
     }
     for sc in sidecars {
         for t in &sc.target_blocks {
@@ -1240,6 +1292,10 @@ pub(crate) fn verify(
                         .unwrap_or(t.bind.canonical_signature.as_str());
                     let (params, arity) = extract_param_types_and_arity(sig);
                     let has_variadic = sig.contains("...");
+                    let is_member = is_member_by_id
+                        .get(t.bind.id.as_str())
+                        .copied()
+                        .unwrap_or(false);
                     qualified_to_ids
                         .entry(norm_q.clone())
                         .or_default()
@@ -1248,6 +1304,7 @@ pub(crate) fn verify(
                             params,
                             arity,
                             has_variadic,
+                            is_member,
                         });
                 }
                 let (owner, tail) =
@@ -1298,6 +1355,7 @@ pub(crate) fn verify(
                         cands,
                         call_sigs,
                         self_id,
+                        false,
                         &verified_ids,
                         &initially_closed,
                         &mut local_callees,
@@ -1311,7 +1369,13 @@ pub(crate) fn verify(
             let (caller_owner, _) =
                 contracts_sidecar::hygiene::split_owner_and_fn(&item.target.qualified_name);
             let norm_caller_owner = normalize_cpp_type_name(&caller_owner);
-            for callee_name in &item.summary.first_party_callees {
+            for (callee_name, free_only) in item
+                .summary
+                .first_party_callees
+                .iter()
+                .map(|c| (c, false))
+                .chain(item.summary.free_first_party_callees.iter().map(|c| (c, true)))
+            {
                 let bare = callee_name
                     .split('<')
                     .next()
@@ -1326,16 +1390,21 @@ pub(crate) fn verify(
                 while !scope.is_empty() {
                     let cand = format!("{scope}::{bare}");
                     if let Some(cands) = qualified_to_ids.get(&cand) {
-                        resolve_overloads(
-                            cands,
-                            call_sigs,
-                            self_id,
-                            &verified_ids,
-                            &initially_closed,
-                            &mut local_callees,
-                        );
-                        resolved = true;
-                        break;
+                        let has_matching_kind =
+                            !free_only || cands.iter().any(|c| !c.is_member);
+                        if has_matching_kind {
+                            resolve_overloads(
+                                cands,
+                                call_sigs,
+                                self_id,
+                                free_only,
+                                &verified_ids,
+                                &initially_closed,
+                                &mut local_callees,
+                            );
+                            resolved = true;
+                            break;
+                        }
                     }
                     scope = match scope.rsplit_once("::") {
                         Some((parent, _)) => parent,
@@ -1348,6 +1417,7 @@ pub(crate) fn verify(
                             cands,
                             call_sigs,
                             self_id,
+                            free_only,
                             &verified_ids,
                             &initially_closed,
                             &mut local_callees,
@@ -1367,40 +1437,41 @@ pub(crate) fn verify(
                     }
                 }
             }
-            let (has_concurrent_protocol_sync, has_unmodeled_std) =
-                classify_concurrent_sync_closure_eligibility(
-                    item.target,
-                    &item.summary,
-                    &item.obligation.matched_boundaries,
-                )?;
-            // Process-spawning / blocking signal/process C calls (`fork`, `execve`,
-            // `waitpid`, `kill`, `raise`) never close acyclically. Immediate finite
-            // trap exits (`abort`, `_exit`) terminate in 1 step (`panicAbort` under
-            // `#219` `environment/process-termination-hardware-fault-and-oom`), and
-            // bounded non-aborting FFI/syscall wrappers remain `ExitClass::ExternalBoundary`
-            // (discharged via `External.antt::within` under `#219` `ProofStatus::Conditional`).
-            let has_blocking_process_ext = item.summary.external_callees.iter().any(|c| {
-                matches!(
-                    c.as_str(),
-                    "fork" | "execve" | "waitpid" | "kill" | "raise"
-                )
-            });
-            let has_valid_decreases = item
+            let (
+                has_concurrent_protocol_sync,
+                has_unmodeled_std,
+                has_unmodeled_process_ext,
+                has_protocol_quiescence_loop,
+            ) = classify_protocol_closure_eligibility(
+                item.target,
+                &item.summary,
+                &item.obligation.matched_boundaries,
+            )?;
+            let has_valid_loop_decreases = item
                 .target
                 .decreases()
                 .iter()
-                .any(|c| !c.text.trim().is_empty() && c.text.trim() != "true");
+                .any(|c| validate_decreases_against_ast(&c.text, &item.summary, false));
+            let has_valid_rec_decreases = item
+                .target
+                .decreases()
+                .iter()
+                .any(|c| validate_decreases_against_ast(&c.text, &item.summary, true));
             let loops_well_founded = !item.summary.has_loops
                 || (item.summary.bounded_loop_count > 0 && item.summary.unbounded_loop_count == 0)
-                || has_valid_decreases;
+                || has_valid_loop_decreases
+                || has_protocol_quiescence_loop;
             Ok(CallGraphNode {
                 id: item.target.bind.id.clone(),
                 is_acyclic: loops_well_founded
-                    && (!item.summary.has_goto || has_valid_decreases)
-                    && !item.summary.has_inline_asm,
-                has_external_callees: has_blocking_process_ext || has_unmodeled_std,
+                    && (!item.summary.has_goto
+                        || has_valid_loop_decreases
+                        || has_protocol_quiescence_loop)
+                    && (!item.summary.has_control_flow_asm || has_protocol_quiescence_loop),
+                has_external_callees: has_unmodeled_process_ext || has_unmodeled_std,
                 has_external_destructor: !item.summary.external_destructors.is_empty(),
                 has_concurrent_protocol_sync,
+                has_well_founded_measure: has_valid_rec_decreases,
                 local_callees,
                 destructor_callees,
             })
@@ -1417,6 +1488,7 @@ pub(crate) fn verify(
     let mut tier2_count = 0usize;
     let mut unproved_progress_count = 0usize;
     let mut closed_verified_count = 0usize;
+    let mut closed_well_founded_verified_count = 0usize;
     let mut closed_concurrent_protocol_verified_count = 0usize;
     let mut cyclic_verified_count = 0usize;
 
@@ -1427,11 +1499,17 @@ pub(crate) fn verify(
             .or_default() += 1;
         let is_cyclic = closure.cyclic_nodes.contains(&item.target.bind.id);
         let is_closed_acyclic = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        let is_closed_well_founded = closure
+            .closed_well_founded_recursive_nodes
+            .contains(&item.target.bind.id);
         let is_closed_concurrent = closure
             .closed_concurrent_protocol_nodes
             .contains(&item.target.bind.id);
         if is_closed_acyclic {
             closed_verified_count += 1;
+        }
+        if is_closed_well_founded {
+            closed_well_founded_verified_count += 1;
         }
         if is_closed_concurrent {
             closed_concurrent_protocol_verified_count += 1;
@@ -1456,21 +1534,26 @@ pub(crate) fn verify(
             &item.target.qualified_name,
             &item.summary,
             is_cyclic,
-            is_closed_acyclic,
+            is_closed_acyclic || is_closed_well_founded,
             is_closed_concurrent,
             &dec_clauses,
             &prog_clauses,
         )
         .map_err(fail)?;
         match prog.as_ref().map(|p| p.tier) {
-            Some(CppProgressTier::AcyclicSyncTermination | CppProgressTier::BoundedLoopTermination) => {
-                tier0_count += 1
-            }
+            Some(
+                CppProgressTier::AcyclicSyncTermination
+                | CppProgressTier::BoundedLoopTermination
+                | CppProgressTier::WellFoundedRecursionTermination,
+            ) => tier0_count += 1,
             Some(
                 CppProgressTier::CoroutineFairResumption
                 | CppProgressTier::FutureContinuationFairResumption,
             ) => tier1_count += 1,
-            Some(CppProgressTier::ConcurrentSyncProtocol) => tier2_count += 1,
+            Some(
+                CppProgressTier::ConcurrentSyncProtocol
+                | CppProgressTier::ProtocolEventualQuiescence,
+            ) => tier2_count += 1,
             None => unproved_progress_count += 1,
         }
         target_records.push(json!({
@@ -1484,6 +1567,7 @@ pub(crate) fn verify(
             "ast_body_sha256": item.summary.ast_body_sha256,
             "matched_boundaries": item.obligation.matched_boundaries,
             "closure_verified": is_closed_acyclic,
+            "closure_well_founded_recursive_verified": is_closed_well_founded,
             "closure_concurrent_protocol_verified": is_closed_concurrent,
             "progress_tier": prog.as_ref().map(|p| p.tier.as_str()),
             "theorem": theorem,
@@ -1539,6 +1623,9 @@ pub(crate) fn verify(
         }
         let mut root_blockers: Vec<(usize, String, &'static str)> = Vec::new();
         for (item, node) in verified_items.iter().zip(cg_nodes.iter()) {
+            if closure.is_closed(&node.id) {
+                continue;
+            }
             let reason = if closure.cyclic_nodes.contains(&node.id) {
                 Some("cycle")
             } else if !node.is_acyclic {
@@ -1577,8 +1664,11 @@ pub(crate) fn verify(
             .collect();
         let closure_summary = json!({
             "closed_acyclic_count": closed_verified_count,
+            "closed_well_founded_recursive_count": closed_well_founded_verified_count,
             "closed_concurrent_protocol_count": closed_concurrent_protocol_verified_count,
-            "total_closed_count": closed_verified_count + closed_concurrent_protocol_verified_count,
+            "total_closed_count": closed_verified_count
+                + closed_well_founded_verified_count
+                + closed_concurrent_protocol_verified_count,
             "cyclic_count": cyclic_verified_count,
             "initially_closed_seed_count": initially_closed.len(),
             "unclosed_loop": unclosed_loop,
@@ -2174,6 +2264,9 @@ pub(crate) fn verify(
             }
         }
         let is_closed_acyclic = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
+        let is_closed_well_founded = closure
+            .closed_well_founded_recursive_nodes
+            .contains(&item.target.bind.id);
         let is_closed_concurrent = closure
             .closed_concurrent_protocol_nodes
             .contains(&item.target.bind.id);
@@ -2190,6 +2283,8 @@ pub(crate) fn verify(
         }
         if is_closed_acyclic {
             claims.insert("interprocedural-closure-verified".to_string());
+        } else if is_closed_well_founded {
+            claims.insert("interprocedural-well-founded-recursive-closure-verified".to_string());
         } else if is_closed_concurrent {
             claims.insert("interprocedural-concurrent-protocol-closure-verified".to_string());
         }
@@ -2211,6 +2306,16 @@ pub(crate) fn verify(
                         p_claims.insert("interprocedural-closure-verified".to_string());
                     }
                 }
+                CppProgressTier::WellFoundedRecursionTermination => {
+                    p_claims.insert(
+                        "seastar_cpp_progress.tier0_well_founded_recursion_descends".to_string(),
+                    );
+                    if p.closure_verified {
+                        p_claims.insert(
+                            "interprocedural-well-founded-recursive-closure-verified".to_string(),
+                        );
+                    }
+                }
                 CppProgressTier::CoroutineFairResumption
                 | CppProgressTier::FutureContinuationFairResumption => {
                     p_claims.insert("seastar_cpp_progress.tier1_coroutine_leads".to_string());
@@ -2222,6 +2327,20 @@ pub(crate) fn verify(
                     );
                     p_claims.insert(
                         "seastar_cpp_progress.tier2_concurrent_sync_omission_refutes".to_string(),
+                    );
+                    if p.closure_verified {
+                        p_claims.insert(
+                            "interprocedural-concurrent-protocol-closure-verified".to_string(),
+                        );
+                    }
+                }
+                CppProgressTier::ProtocolEventualQuiescence => {
+                    p_claims.insert(
+                        "seastar_cpp_progress.tier2_protocol_quiescence_leads".to_string(),
+                    );
+                    p_claims.insert(
+                        "seastar_cpp_progress.tier2_protocol_quiescence_omission_refutes"
+                            .to_string(),
                     );
                     if p.closure_verified {
                         p_claims.insert(
@@ -2774,13 +2893,18 @@ mod tests {
             has_uncaught_throw: false,
             has_try_catch: false,
             has_inline_asm: false,
+            has_control_flow_asm: false,
             has_raw_cast: false,
             has_new_delete: false,
             has_coroutine: false,
             returns_future: false,
             is_directly_self_recursive: false,
+            has_base_case_return: true,
             suspension_points: 0,
+            loop_modified_vars: BTreeSet::new(),
+            recursive_call_arg_exprs: BTreeSet::new(),
             first_party_callees: BTreeSet::new(),
+            free_first_party_callees: BTreeSet::new(),
             qualified_first_party_callees: BTreeSet::new(),
             callee_signatures: BTreeMap::new(),
             destructor_types: BTreeSet::new(),
@@ -2828,6 +2952,28 @@ mod tests {
             classify_concurrent_sync_closure_eligibility(&t_with_prog, &summary, &with_scheduler)
                 .unwrap(),
             (true, true)
+        );
+
+        // 6. Blocking process syscall (`waitpid`) requires BOTH `external_call_eventually_completes`
+        //    AND an active `#219` boundary; missing either keeps it strictly unclosed.
+        let mut s_proc = summary.clone();
+        s_proc.std_callees.clear();
+        s_proc.external_callees.insert("waitpid".into());
+        let t_ext_prog = make_target(
+            "//@ progress assumes(external_call_eventually_completes) eventually(child_polled)\n",
+        );
+        let with_kernel = BTreeSet::from(["kernel/reactor-syscalls-and-async-io".to_string()]);
+        assert_eq!(
+            classify_protocol_closure_eligibility(&t_no_prog, &s_proc, &with_kernel).unwrap(),
+            (false, false, true, false)
+        );
+        assert_eq!(
+            classify_protocol_closure_eligibility(&t_ext_prog, &s_proc, &no_boundaries).unwrap(),
+            (false, false, true, false)
+        );
+        assert_eq!(
+            classify_protocol_closure_eligibility(&t_ext_prog, &s_proc, &with_kernel).unwrap(),
+            (true, false, false, true)
         );
     }
 
@@ -3007,7 +3153,7 @@ mod tests {
         assert_eq!(prog_summary["discharged_by_safety"], json!(false));
         assert!(prog_summary["tier0_count"].as_u64().unwrap() > 0);
         assert!(prog_summary["tier1_count"].as_u64().unwrap() > 0);
-        let closed = report["evidence"]["closure_summary"]["closed_acyclic_count"]
+        let closed = report["evidence"]["closure_summary"]["total_closed_count"]
             .as_u64()
             .unwrap();
         assert!(closed > 0);
