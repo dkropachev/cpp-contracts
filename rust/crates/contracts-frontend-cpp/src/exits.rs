@@ -790,18 +790,18 @@ fn inspect_chunk(
     let matches_any = if !initial_file.is_empty() {
         files
             .get(Path::new(initial_file))
-            .is_some_and(|offsets| offsets.iter().any(|m| part.contains(m)))
+            .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets))
             || (part.contains(root_marker)
                 && part
                     .split_once("\"file\": \"")
                     .and_then(|(_, r)| r.split_once('"'))
                     .and_then(|(f, _)| files.get(Path::new(f)))
-                    .is_some_and(|offsets| offsets.iter().any(|m| part.contains(m))))
+                    .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets)))
     } else {
         part.split_once("\"file\": \"")
             .and_then(|(_, r)| r.split_once('"'))
             .and_then(|(f, _)| files.get(Path::new(f)))
-            .is_some_and(|offsets| offsets.iter().any(|m| part.contains(m)))
+            .is_some_and(|offsets| crate::ast_json::contains_offset(part, offsets))
     };
     if !matches_any {
         return Ok(());
@@ -865,10 +865,7 @@ pub fn extract_from_reader<R: BufRead>(
         let path = root.join(&t.bind.owner.file);
         let key = (path.clone(), t.bind.owner.line as u64, col, offset);
         wanted.entry(key).or_default().push(t);
-        files
-            .entry(path)
-            .or_default()
-            .push(format!("\"offset\": {offset}"));
+        files.entry(path).or_default().push(offset.to_string());
     }
 
     let root_marker = root.to_string_lossy().into_owned();

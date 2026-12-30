@@ -6,9 +6,9 @@ use contracts_antt::AnTTRunner;
 use contracts_boundaries::load_registry;
 use contracts_gate::{evaluate_coverage_gate, CoverageGateReport, CoverageGateRequest};
 use contracts_incremental::{
-    compare_clean_and_incremental, load_replay_bundle, replay_bundle,
-    run_incremental_pass_parallel, BudgetThresholds, EquivalenceReport, IncrementalPassConfig,
-    ProofScope, ReplayOptions, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+    compare_clean_and_incremental, replay_bundle_with_manifest, run_incremental_pass_parallel,
+    BudgetThresholds, EquivalenceReport, IncrementalPassConfig, ProofScope, ReplayOptions,
+    ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, load_config, reject_symlink_ancestors, sha256_file,
@@ -531,12 +531,11 @@ pub fn run_seastar_full_verification(
         expected_toolkit_digest: Some(toolchain.toolkit_digest.clone()),
         include_dirs: cfg.project.source_roots.clone(),
     };
-    let clean = replay_bundle(&clean_bundle_dir, &replay_opts)?;
-    let warm = replay_bundle(&incremental_bundle_dir, &replay_opts)?;
-
     let (equivalence, subsystem_coverage, scoped_obligations) = {
-        let (_, _, clean_manifest) = load_replay_bundle(&clean_bundle_dir)?;
-        let (_, _, inc_manifest) = load_replay_bundle(&incremental_bundle_dir)?;
+        // Compare the exact snapshots from strict replay and release both before the gate.
+        let (clean, clean_manifest) = replay_bundle_with_manifest(&clean_bundle_dir, &replay_opts)?;
+        let (warm, inc_manifest) =
+            replay_bundle_with_manifest(&incremental_bundle_dir, &replay_opts)?;
         let cold = catalog.reconcile(&clean_manifest.targets)?;
         let stats = catalog.reconcile(&inc_manifest.targets)?;
         if cold.evidence_coverage != stats.evidence_coverage

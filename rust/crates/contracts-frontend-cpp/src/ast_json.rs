@@ -6,6 +6,16 @@ use serde_json::{Deserializer, Error, Value};
 
 const MAX_NESTING: usize = 256;
 
+/// This is a prefilter only. Keep decimal prefix hits (even in malformed
+/// chunks) so the same declarations reach parsing and exact location checks.
+pub(super) fn contains_offset(text: &str, offsets: &[String]) -> bool {
+    const MARKER: &str = r#""offset": "#;
+    text.match_indices(MARKER).any(|(start, _)| {
+        let suffix = &text[start + MARKER.len()..];
+        offsets.iter().any(|offset| suffix.starts_with(offset))
+    })
+}
+
 fn nesting(text: &str) -> Result<usize, Error> {
     let (mut depth, mut peak) = (0usize, 0usize);
     let (mut quoted, mut escaped) = (false, false);
@@ -82,4 +92,26 @@ fn accepts_deep_clang_records_but_keeps_a_bound() {
     let quoted = serde_json::json!({"text":"\\\"[]{}\\\\".repeat(512)}).to_string();
     assert_eq!(nesting(&quoted).unwrap(), 1);
     assert!(declaration(&quoted).is_ok());
+}
+
+#[test]
+fn offset_prefilter_matches_literal_substrings() {
+    let offsets = ["123".to_owned(), "0".to_owned(), u64::MAX.to_string()];
+    for text in [
+        r#""offset": 1234, "file": "x""#,
+        r#""offset": 12, "offset": 00"#,
+        r#""offset": "offset": 18446744073709551616"#,
+        r#""offset": 184467440737095516159"#,
+        r#""offset":123, "offset":  123, "offset": +123"#,
+        r#""offset": -123, "offset": "#,
+        r#"λ"offset": "offset": 123"#,
+    ] {
+        assert_eq!(
+            contains_offset(text, &offsets),
+            offsets
+                .iter()
+                .any(|n| text.contains(&format!(r#""offset": {n}"#))),
+            "{text}"
+        );
+    }
 }
