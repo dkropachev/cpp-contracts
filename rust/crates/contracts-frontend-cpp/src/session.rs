@@ -17,7 +17,7 @@ use contracts_schema::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::durable::CombinedDurableInventory;
@@ -153,7 +153,7 @@ impl AnnotationSession {
         reject_symlink_ancestors(output_dir, None)?;
 
         let inventory = CombinedDurableInventory::open(inventory_dir)?;
-        inventory.verify_integrity()?;
+        inventory.verify_aggregate_archives()?;
         let manifest = inventory.manifest();
 
         if manifest.profiles.is_empty() {
@@ -169,7 +169,16 @@ impl AnnotationSession {
         let mut source_file_digests = BTreeMap::new();
         let mut pinned_files = PinnedFileSet::new();
 
+        // stream_tu_chunks looks up the first matching ID. Reject duplicates
+        // so each manifest entry has its own verified stream before publication.
+        let mut profile_ids = BTreeSet::new();
         for prof in &manifest.profiles {
+            if !profile_ids.insert(prof.id.as_str()) {
+                return Err(CppFrontendError::Session(format!(
+                    "duplicate profile `{}` in annotation inventory",
+                    prof.id
+                )));
+            }
             if prof.status == "unexamined" {
                 total_unexamined += 1;
             }

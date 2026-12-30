@@ -458,6 +458,23 @@ impl CombinedDurableInventory {
     /// variant archive on disk against its recorded SHA-256 digest (rejecting symlinks
     /// and any tampered or missing artifact).
     pub fn verify_integrity(&self) -> Result<(), CppFrontendError> {
+        self.verify_aggregate_archives()?;
+        for prof in &self.manifest.profiles {
+            for chunk in &prof.tu_chunks {
+                verify_gzip_artifact(
+                    &self.dir,
+                    &chunk.rel_path,
+                    &chunk.compressed_sha256,
+                    Some(&chunk.uncompressed_sha256),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the manifest and non-TU archives. Callers must still verify every
+    /// TU chunk, either explicitly or by exhausting each verified TU stream.
+    pub(crate) fn verify_aggregate_archives(&self) -> Result<(), CppFrontendError> {
         validate_manifest_seal(&self.manifest)?;
 
         verify_gzip_artifact(
@@ -480,14 +497,6 @@ impl CombinedDurableInventory {
                 &prof.records_compressed_sha256,
                 None,
             )?;
-            for chunk in &prof.tu_chunks {
-                verify_gzip_artifact(
-                    &self.dir,
-                    &chunk.rel_path,
-                    &chunk.compressed_sha256,
-                    Some(&chunk.uncompressed_sha256),
-                )?;
-            }
         }
         Ok(())
     }
