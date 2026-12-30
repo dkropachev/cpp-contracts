@@ -289,16 +289,26 @@ fn parse_rlib_members_with_name_offsets(data: &[u8]) -> Result<RlibParseOutput, 
 /// normalizing only paired 7-char per-build CGU suffixes between `//` and `lib.rmeta-link`.
 pub fn workspace_archive_digest(data: &[u8]) -> Result<String, ExecError> {
     let (files, name_offsets) = parse_rlib_members_with_name_offsets(data)?;
-    let Some(rmeta) = files.get("lib.rmeta-link") else {
-        return Ok(sha256_bytes(data));
-    };
+    Ok(
+        normalized_archive_digest(data, &files, &name_offsets)
+            .unwrap_or_else(|| sha256_bytes(data)),
+    )
+}
+
+// None means normalization does not apply and the raw digest should be used.
+fn normalized_archive_digest(
+    data: &[u8],
+    files: &BTreeMap<String, RlibMember>,
+    name_offsets: &BTreeMap<Vec<u8>, usize>,
+) -> Option<String> {
+    let rmeta = files.get("lib.rmeta-link")?;
     let cgu_re = Regex::new(r"^[A-Za-z0-9_]+-[0-9a-f]{16}\.[a-z0-9]{25}\.([a-z0-9]{7})\.rcgu\.o$")
         .expect("valid regex");
 
     let mut edits = Vec::new();
     let mut suffixes = BTreeSet::new();
 
-    for (raw_name, &name_pos) in &name_offsets {
+    for (raw_name, &name_pos) in name_offsets {
         let Ok(name_str) = std::str::from_utf8(raw_name) else {
             continue;
         };
@@ -327,7 +337,7 @@ pub fn workspace_archive_digest(data: &[u8]) -> Result<String, ExecError> {
     }
 
     if suffixes.len() != 1 {
-        return Ok(sha256_bytes(data));
+        return None;
     }
     let mut normalized = data.to_vec();
     for off in edits {
@@ -335,20 +345,22 @@ pub fn workspace_archive_digest(data: &[u8]) -> Result<String, ExecError> {
             normalized[off..off + 7].copy_from_slice(b"_______");
         }
     }
-    Ok(sha256_bytes(&normalized))
+    Some(sha256_bytes(&normalized))
 }
 
 /// Inspect a full `.rlib` archive and index all members & `.o` objects.
 pub fn inspect_rlib_archive(data: &[u8]) -> Result<RlibArchiveIndex, ExecError> {
-    let members = parse_rlib_members(data)?;
+    let (members, name_offsets) = parse_rlib_members_with_name_offsets(data)?;
     let object_members: Vec<String> = members
         .keys()
         .filter(|k| k.ends_with(".o"))
         .cloned()
         .collect();
-    let workspace_digest = workspace_archive_digest(data)?;
+    let archive_sha256 = sha256_bytes(data);
+    let workspace_digest = normalized_archive_digest(data, &members, &name_offsets)
+        .unwrap_or_else(|| archive_sha256.clone());
     Ok(RlibArchiveIndex {
-        archive_sha256: sha256_bytes(data),
+        archive_sha256,
         workspace_digest,
         members,
         object_members,

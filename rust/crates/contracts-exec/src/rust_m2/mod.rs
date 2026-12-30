@@ -24,10 +24,11 @@ pub use events::{
     lower_driver_handoff, parse_lsda_landing_pads, validate_event_path,
     verify_coroutine_frame_mapping, verify_fence_barrier, verify_rust_event_traces,
     CoroutineFrameSpec, CoroutineVariantLayout, DriverTransitionEdge, EventAddress,
-    EventInstruction, EventMachine, EventObjectTables, EventRunOutcome, EventTraceRecord,
-    EventValue, LockOrderKind, LoweredHandoffGraph, LsdaCallSite, MemoryOrderObservation,
-    RmwVerification, RustEventVerificationReceipt, RustEventVerificationSpec,
-    CANONICAL_EVENT_OPERATIONS, RUST_EVENTS_RECEIPT_KIND, RUST_EVENTS_SCHEMA_VERSION,
+    EventInstruction, EventMachine, EventObjectTables, EventRunOutcome, EventTableIndex,
+    EventTraceRecord, EventValue, LockOrderKind, LoweredHandoffGraph, LsdaCallSite,
+    MemoryOrderObservation, RmwVerification, RustEventVerificationReceipt,
+    RustEventVerificationSpec, CANONICAL_EVENT_OPERATIONS, RUST_EVENTS_RECEIPT_KIND,
+    RUST_EVENTS_SCHEMA_VERSION,
 };
 pub use linkage::{
     assess_composition_boundaries, decode_loaded_tag_predicate, default_backend_assumptions,

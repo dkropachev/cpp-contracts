@@ -789,6 +789,13 @@ fn rust_m2_linkage_rlib_loaded_tag_static_and_abi_boundaries() {
     let ar2 = build_gnu_ar_archive(&[(name2, b"obj-payload-1"), ("lib.rmeta-link", &rmeta2)]);
     let idx1 = inspect_rlib_archive(&ar1).unwrap();
     assert_eq!(idx1.object_members, vec![name1.to_string()]);
+    assert_eq!(idx1.archive_sha256, sha256_bytes(&ar1));
+    assert_ne!(idx1.archive_sha256, idx1.workspace_digest);
+    assert_eq!(
+        idx1.workspace_digest,
+        workspace_archive_digest(&ar1).unwrap()
+    );
+    assert_eq!(idx1.members, parse_rlib_members(&ar1).unwrap());
     assert_ne!(idx1.archive_sha256, sha256_bytes(&ar2));
     assert_eq!(
         workspace_archive_digest(&ar1).unwrap(),
@@ -796,8 +803,29 @@ fn rust_m2_linkage_rlib_loaded_tag_static_and_abi_boundaries() {
         "workspace_archive_digest must normalize paired 7-char CGU suffixes"
     );
 
+    // Missing metadata, ambiguous occurrences, and distinct suffixes all use raw bytes.
+    for archive in [
+        build_gnu_ar_archive(&[(name1, b"obj")]),
+        build_gnu_ar_archive(&[(name1, b"obj"), ("lib.rmeta-link", &rmeta1.repeat(2))]),
+        build_gnu_ar_archive(&[
+            (name1, b"obj"),
+            (name2, b"obj"),
+            ("lib.rmeta-link", &[rmeta1, rmeta2].concat()),
+        ]),
+    ] {
+        let idx = inspect_rlib_archive(&archive).unwrap();
+        assert_eq!(idx.archive_sha256, sha256_bytes(&archive));
+        assert_eq!(idx.workspace_digest, idx.archive_sha256);
+        assert_eq!(
+            workspace_archive_digest(&archive).unwrap(),
+            idx.archive_sha256
+        );
+    }
+
     // Negative ar: thin archive & bad padding rejected
     assert!(parse_rlib_members(b"!<thin>\n").is_err());
+    assert!(inspect_rlib_archive(b"!<thin>\n").is_err());
+    assert!(workspace_archive_digest(b"!<thin>\n").is_err());
     let mut bad_pad = ar1.clone();
     let bad_idx = ar1.len() - 1;
     if bad_pad[bad_idx] == b'\n' {
