@@ -1,7 +1,7 @@
 use contracts_boundaries::{
     build_compliant_template, diff_registries, evaluate_report, fnmatchcase, load_registry,
     parse_registry_toml, registry_digest, registry_to_toml_string, strip_template_args,
-    validate_registry, BoundaryError,
+    validate_registry, BoundaryClass, BoundaryError,
 };
 use serde_json::json;
 use std::fs;
@@ -25,7 +25,11 @@ fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml
     assert_eq!(summary.status, "passed");
     assert_eq!(summary.category_count, 5);
     assert_eq!(summary.entry_count, 27);
+    assert_eq!(summary.unverified_tcb_count(), 22);
+    assert_eq!(summary.specification_premise_count(), 5);
     assert_eq!(registry.entries.len(), 27);
+    assert_eq!(registry.unverified_tcb_count(), 22);
+    assert_eq!(registry.specification_premise_count(), 5);
 
     // TOML serialization roundtrips with exact equality & identical digest
     let toml_text = registry_to_toml_string(&registry).unwrap();
@@ -780,4 +784,103 @@ fn declaration_verdicts_validate_on_boundaries_and_forbid_unregistered_or_uncond
         .violations
         .iter()
         .any(|v| v.code == "disallowed_verdict"));
+}
+
+#[test]
+fn boundary_class_validation_audit_and_diff_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 1. Explicit boundary_class on Seastar fixture (22 unverified-tcb, 5 specification-premise)
+    //    validates, round-trips TOML, and passes diff against implicit base with 0 regressions.
+    let (base_seastar, base_summary) =
+        load_registry(&fixture_seastar_toml_path(), root, false).unwrap();
+    assert_eq!(base_summary.unverified_tcb_count, 22);
+    assert_eq!(base_summary.specification_premise_count, 5);
+
+    let mut tagged = base_seastar.clone();
+    for entry in &mut tagged.entries {
+        entry.boundary_class = Some(BoundaryClass::default_for_kind(&entry.boundary_kind));
+    }
+    let tagged_toml = registry_to_toml_string(&tagged).unwrap();
+    let reparsed = parse_registry_toml(&tagged_toml).unwrap();
+    let tagged_summary = validate_registry(&reparsed, root, false).unwrap();
+    assert_eq!(tagged_summary.unverified_tcb_count(), 22);
+    assert_eq!(tagged_summary.specification_premise_count(), 5);
+    let no_reg_diff = diff_registries(&base_seastar, &reparsed);
+    assert!(
+        no_reg_diff.passed(),
+        "explicit tagging matching defaults must not regress: {:?}",
+        no_reg_diff.regressions
+    );
+
+    // 2. Negative: classifying non-impossible boundary kinds as `specification-premise` fails closed.
+    for kind in [
+        "external-trusted-component",
+        "unverified-toolchain",
+        "generated-code-boundary",
+        "unexamined-configuration-dimension",
+    ] {
+        let mut reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+        reg.entries[0].boundary_kind = kind.to_string();
+        reg.entries[0].boundary_class = Some(BoundaryClass::SpecificationPremise);
+        let err = validate_registry(&reg, root, false).unwrap_err();
+        assert!(
+            err.violations()
+                .iter()
+                .any(|v| v.code == "invalid_boundary_class"),
+            "kind {kind} should reject specification-premise: {:?}",
+            err.violations()
+        );
+    }
+
+    // 3. Negative: unknown boundary_class value fails at parse time.
+    let bad_class_toml = NATIVE_BOUNDARIES_TOML.replace(
+        "boundary_kind = \"external-trusted-component\"",
+        "boundary_kind = \"external-trusted-component\"\nboundary_class = \"trusted-magic\"",
+    );
+    assert!(parse_registry_toml(&bad_class_toml).is_err());
+
+    // 4. Positive: conservative override (`impossible-unconditional-guarantee` -> `unverified-tcb`) validates,
+    //    and downgrading it back (`unverified-tcb` -> `specification-premise`) fails closed in `diff_registries`.
+    let mut base_strict = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    base_strict.entries[0].boundary_kind = "impossible-unconditional-guarantee".to_string();
+    base_strict.entries[0].boundary_class = Some(BoundaryClass::UnverifiedTcb);
+    let strict_sum = validate_registry(&base_strict, root, false).unwrap();
+    assert_eq!(strict_sum.unverified_tcb_count(), 1);
+    assert_eq!(strict_sum.specification_premise_count(), 0);
+
+    let mut head_downgraded = base_strict.clone();
+    head_downgraded.entries[0].boundary_class = Some(BoundaryClass::SpecificationPremise);
+    let down_sum = validate_registry(&head_downgraded, root, false).unwrap();
+    assert_eq!(down_sum.unverified_tcb_count(), 0);
+    assert_eq!(down_sum.specification_premise_count(), 1);
+
+    let diff_down = diff_registries(&base_strict, &head_downgraded);
+    assert!(!diff_down.passed());
+    assert!(diff_down
+        .regressions
+        .iter()
+        .any(|r| r.code == "downgraded_boundary_class"));
+
+    // Upgrading specification-premise -> unverified-tcb is tightening and MUST pass diff.
+    let diff_up = diff_registries(&head_downgraded, &base_strict);
+    assert!(diff_up.passed(), "tightening failed: {:?}", diff_up.regressions);
+
+    // 5. Negative: report audit rejects mismatched boundary_class in report.boundaries.
+    let reg = parse_registry_toml(NATIVE_BOUNDARIES_TOML).unwrap();
+    let mut bad_class_report = build_compliant_template(&reg, true);
+    assert_eq!(
+        bad_class_report["boundaries"][0]["boundary_class"],
+        json!("unverified-tcb")
+    );
+    bad_class_report["boundaries"][0]["boundary_class"] = json!("specification-premise");
+    let eval = evaluate_report(&reg, &bad_class_report, root, false).unwrap();
+    assert!(!eval.passed());
+    assert_eq!(eval.unverified_tcb_count(), 1);
+    assert_eq!(eval.specification_premise_count(), 0);
+    assert!(eval
+        .violations
+        .iter()
+        .any(|v| v.code == "mismatched_boundary_class"));
 }

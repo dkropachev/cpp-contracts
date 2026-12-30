@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use crate::error::{BoundaryError, PolicyViolation};
 use crate::model::{
-    BoundaryEntry, BoundaryRegistry, ALLOWED_BOUNDARY_VERDICTS, ALL_VERDICTS,
+    BoundaryClass, BoundaryEntry, BoundaryRegistry, ALLOWED_BOUNDARY_VERDICTS, ALL_VERDICTS,
     ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_KINDS,
     CORE_ALLOWED_BOUNDARY_VERDICTS, CORE_VERDICTS, NATIVE_CATEGORIES, NATIVE_REGISTRY_KIND,
     REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES, SEASTAR_CANONICAL_CATEGORIES,
@@ -43,7 +43,19 @@ pub struct ValidationSummary {
     pub registry_sha256: String,
     pub category_count: usize,
     pub entry_count: usize,
+    pub unverified_tcb_count: usize,
+    pub specification_premise_count: usize,
     pub covered_issues: Vec<String>,
+}
+
+impl ValidationSummary {
+    pub fn unverified_tcb_count(&self) -> usize {
+        self.unverified_tcb_count
+    }
+
+    pub fn specification_premise_count(&self) -> usize {
+        self.specification_premise_count
+    }
 }
 
 /// Compute the deterministic canonical JSON SHA-256 digest of a registry.
@@ -319,6 +331,19 @@ pub fn validate_registry(
                     PolicyViolation::new(
                         "invalid_boundary_kind",
                         format!("invalid boundary_kind: {:?}", entry.boundary_kind),
+                    )
+                    .with_boundary(&entry_id),
+                );
+            } else if entry.boundary_class == Some(BoundaryClass::SpecificationPremise)
+                && entry.boundary_kind != "impossible-unconditional-guarantee"
+            {
+                violations.push(
+                    PolicyViolation::new(
+                        "invalid_boundary_class",
+                        format!(
+                            "boundary_kind {:?} cannot be classified as 'specification-premise' (must be 'unverified-tcb')",
+                            entry.boundary_kind
+                        ),
                     )
                     .with_boundary(&entry_id),
                 );
@@ -791,11 +816,12 @@ pub fn validate_registry(
                         .target_patterns
                         .iter()
                         .any(|p| p == "ordinary_clang_seastar_executable")
+                    || !entry.is_unverified_tcb()
                 {
                     violations.push(
                         PolicyViolation::new(
                             "weakened_ordinary_clang_boundary",
-                            "ordinary_clang_seastar_executable must remain strictly 'unsupported' (forbidding both 'proved' and 'conditional')",
+                            "ordinary_clang_seastar_executable must remain strictly 'unsupported' and 'unverified-tcb' (forbidding both 'proved' and 'conditional')",
                         )
                         .with_boundary("compiler/ordinary-clang-seastar-executable"),
                     );
@@ -815,6 +841,8 @@ pub fn validate_registry(
         registry_sha256: registry_digest(registry)?,
         category_count: registry.categories.len(),
         entry_count: registry.entries.len(),
+        unverified_tcb_count: registry.unverified_tcb_count(),
+        specification_premise_count: registry.specification_premise_count(),
         covered_issues: covered_issues.into_iter().collect(),
     })
 }

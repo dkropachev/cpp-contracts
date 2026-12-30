@@ -40,6 +40,59 @@ pub const BOUNDARY_KINDS: &[&str] = &[
     "unexamined-configuration-dimension",
 ];
 
+/// Allowed `boundary_class` values.
+pub const BOUNDARY_CLASSES: &[&str] = &["unverified-tcb", "specification-premise"];
+
+/// Classification separating genuinely unverified external code/toolchains
+/// (`unverified-tcb`) from domain/liveness/environment premises referenced by
+/// contracts (`specification-premise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoundaryClass {
+    /// External binaries/FFI, OS kernel, unverified optimizing compiler passes,
+    /// generated code boundaries, or unexamined configuration dimensions.
+    UnverifiedTcb,
+    /// Domain, liveness, or environment premises referenced by contracts
+    /// (e.g., silent remote peers, arbitrary caller callbacks, scheduler fairness)
+    /// — never counted as unverified external code.
+    SpecificationPremise,
+}
+
+impl BoundaryClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnverifiedTcb => "unverified-tcb",
+            Self::SpecificationPremise => "specification-premise",
+        }
+    }
+
+    pub const fn is_unverified_tcb(self) -> bool {
+        matches!(self, Self::UnverifiedTcb)
+    }
+
+    pub const fn is_specification_premise(self) -> bool {
+        matches!(self, Self::SpecificationPremise)
+    }
+
+    /// Derive the default `BoundaryClass` for a given `boundary_kind`.
+    ///
+    /// Only `impossible-unconditional-guarantee` defaults to
+    /// `SpecificationPremise`; all external/toolchain/generated/unexamined
+    /// boundary kinds default fail-closed to `UnverifiedTcb`.
+    pub fn default_for_kind(boundary_kind: &str) -> Self {
+        match boundary_kind {
+            "impossible-unconditional-guarantee" => Self::SpecificationPremise,
+            _ => Self::UnverifiedTcb,
+        }
+    }
+}
+
+impl std::fmt::Display for BoundaryClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Allowed `required_assumptions[].category` values.
 pub const ASSUMPTION_CATEGORIES: &[&str] = &[
     "external_ffi_abi",
@@ -128,6 +181,21 @@ pub struct BoundaryRegistry {
     pub entries: Vec<BoundaryEntry>,
 }
 
+impl BoundaryRegistry {
+    /// Count of cataloged boundaries classified as `unverified-tcb`.
+    pub fn unverified_tcb_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_unverified_tcb()).count()
+    }
+
+    /// Count of cataloged boundaries classified as `specification-premise`.
+    pub fn specification_premise_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.is_specification_premise())
+            .count()
+    }
+}
+
 /// Scope metadata for a boundary registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +234,8 @@ pub struct BoundaryEntry {
     pub category: String,
     pub title: String,
     pub boundary_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_class: Option<BoundaryClass>,
     pub sources: Vec<SourceDescriptor>,
     pub target_patterns: Vec<String>,
     pub rationale: String,
@@ -176,6 +246,23 @@ pub struct BoundaryEntry {
     pub allowed_verdicts: Vec<String>,
     pub forbidden_verdicts: Vec<String>,
     pub progress_policy: ProgressPolicy,
+}
+
+impl BoundaryEntry {
+    /// Effective boundary classification: explicit `boundary_class` if set,
+    /// otherwise derived deterministically from `boundary_kind`.
+    pub fn effective_boundary_class(&self) -> BoundaryClass {
+        self.boundary_class
+            .unwrap_or_else(|| BoundaryClass::default_for_kind(&self.boundary_kind))
+    }
+
+    pub fn is_unverified_tcb(&self) -> bool {
+        self.effective_boundary_class().is_unverified_tcb()
+    }
+
+    pub fn is_specification_premise(&self) -> bool {
+        self.effective_boundary_class().is_specification_premise()
+    }
 }
 
 /// Source file descriptor within a boundary entry.

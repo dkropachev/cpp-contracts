@@ -105,6 +105,10 @@ pub struct CppFullVerificationReport {
     pub overall_verdict: ProofStatus,
     pub unconditional_proved: bool,
     pub whole_project_complete: bool,
+    pub proved_pure_targets: usize,
+    pub conditional_tcb_targets: usize,
+    pub unverified_tcb_boundaries: usize,
+    pub specification_premises: usize,
     pub progress: ProgressRecord,
     pub fingerprint: String,
 }
@@ -694,6 +698,10 @@ pub fn run_cpp_full_verification(
     let overall_verdict = gate_report.overall_verdict;
     let unconditional_proved = gate_report.unconditional_proved;
     let whole_project_complete = gate_report.whole_project_complete;
+    let proved_pure_targets = gate_report.proved_pure_targets;
+    let conditional_tcb_targets = gate_report.conditional_tcb_targets;
+    let unverified_tcb_boundaries = gate_report.boundary_audit.unverified_tcb_boundaries;
+    let specification_premises = gate_report.boundary_audit.specification_premises;
 
     let mut report = CppFullVerificationReport {
         schema_version: 10,
@@ -744,6 +752,10 @@ pub fn run_cpp_full_verification(
         overall_verdict,
         unconditional_proved,
         whole_project_complete,
+        proved_pure_targets,
+        conditional_tcb_targets,
+        unverified_tcb_boundaries,
+        specification_premises,
         progress,
         fingerprint: String::new(),
     };

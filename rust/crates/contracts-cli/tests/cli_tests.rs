@@ -230,6 +230,8 @@ fn boundaries_validate_audit_and_diff_end_to_end() {
     assert_eq!(code, ExitCode::Pass, "err={err}");
     let summary: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(summary["entry_count"], 27);
+    assert_eq!(summary["unverified_tcb_count"], 22);
+    assert_eq!(summary["specification_premise_count"], 5);
     assert_eq!(summary["category_count"], 5);
 
     // Copy TOML to temp dir and diff against itself -> 0 regressions
@@ -280,6 +282,80 @@ fn boundaries_validate_audit_and_diff_end_to_end() {
     ]);
     // Either validation (if missing required Seastar issue/category) or diff fails with GateFailed (1)
     assert_eq!(dcode2, ExitCode::GateFailed, "out={dout2}");
+
+    // Downgrading unverified-tcb -> specification-premise fails closed in `contracts boundaries diff` (exit 1)
+    let base_strict_path = tmp.path().join("base-strict.toml");
+    let head_down_path = tmp.path().join("head-downgraded.toml");
+    let base_strict_toml = r#"schema_version = 1
+kind = "boundary-registry"
+repository = "demo/diff"
+
+[scope]
+policy_statement = "Test boundary_class downgrade rejection."
+
+[[categories]]
+id = "impossibility"
+title = "Impossibility"
+description = "Premises"
+
+[[entries]]
+id = "environment/scheduler"
+category = "impossibility"
+title = "Scheduler fairness"
+boundary_kind = "impossible-unconditional-guarantee"
+boundary_class = "unverified-tcb"
+target_patterns = ["demo::wait*"]
+rationale = "Fairness premise."
+strongest_achievable_guarantee = "Conditional."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "src/wait.cc"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "scheduler_fair"
+category = "scheduler_fairness"
+description = "Fair OS scheduler."
+discharge_path = "OS scheduling."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "Safety never discharges progress."
+"#;
+    fs::write(&base_strict_path, base_strict_toml).unwrap();
+    fs::write(
+        &head_down_path,
+        base_strict_toml.replace(
+            "boundary_class = \"unverified-tcb\"",
+            "boundary_class = \"specification-premise\"",
+        ),
+    )
+    .unwrap();
+    let (dcode3, dout3, _) = run_args(&[
+        "contracts",
+        "--root",
+        root,
+        "--format",
+        "json",
+        "boundaries",
+        "diff",
+        "--base",
+        base_strict_path.to_str().unwrap(),
+        "--head",
+        head_down_path.to_str().unwrap(),
+        "--no-path-check",
+    ]);
+    assert_eq!(dcode3, ExitCode::GateFailed, "out={dout3}");
+    let diff3: Value = serde_json::from_str(&dout3).unwrap();
+    assert!(diff3["regressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == "downgraded_boundary_class"));
 
     // Audit compliant vs non-compliant report
     let (reg, _) = load_registry(&fixture, tmp.path(), false).unwrap();

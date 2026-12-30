@@ -50,7 +50,8 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 | --- | --- | --- |
 | **Dual-Kernel Axioms / Holes** | `dual_kernel.terminal_passed`, `allow_axioms_used`, `allow_holes_used`, `axioms_none_count` | Must be **0 axioms, 0 holes** across both independent AnTT kernels (`antt` and `antt-core --kernel both`). |
 | **Interprocedural Closure Ratio** | `(closure_summary.closed_acyclic_count + closure_summary.closed_concurrent_protocol_count) / exits_verified_count` (scorecard fields `closure_closed_acyclic_min` + `closure_closed_concurrent_protocol_min` when > 0) | Two strictly disjoint closure tiers (zero contamination, zero double-counting): **`closed_acyclic_count`** tracks strictly single-thread, non-blocking, acyclic Tarjan SCC closure; **`closed_concurrent_protocol_count`** tracks functions performing or calling verified Tier 2 C-3 concurrent-sync protocols (`join`, `arrive_and_wait`) under `#219` `environment/scheduler-and-resource-starvation` (verdict capped at `Conditional`, `unconditional_proved == false`). Always rendered separately as `acyclic + concurrent-protocol`. |
-| **Boundary Exposure (`#219`)** | `boundary_audit.entry_count`, `boundary_audit.violation_count`, matched `#219` boundary IDs | Explicit inventory of unverified external boundaries (ordinary Clang/rustc codegen, libc/glibc, OS syscalls, hardware/DPDK, third-party FFI). Any active `#219` boundary caps the strongest achievable verdict at `Conditional` (`unconditional_proved == false`). |
+| **Boundary Exposure (`#219`)** | `boundary_audit.entry_count`, `boundary_audit.unverified_tcb_boundaries`, `boundary_audit.specification_premises`, `boundary_audit.violation_count`, matched `#219` boundary IDs | Explicitly separates genuinely unverified external code/toolchains (`boundary_class = "unverified-tcb"`: ordinary Clang/rustc codegen, libc/glibc, OS syscalls, hardware/DPDK, third-party FFI, generated parsers, unexamined build dimensions) from domain/liveness/environment premises (`boundary_class = "specification-premise"`: silent remote peers, arbitrary caller callbacks, scheduler fairness, fatal hardware/OOM faults, cooperative reactor deadlines). Whole-repo `unconditional_proved` MUST stay `false` whenever `unverified_tcb_boundaries > 0`, any `assumed-boundary` target, or any external assumption exists. |
+| **Per-Target `Proved` vs. `Conditional`** | `proved_pure_targets`, `conditional_tcb_targets` (in gate & scorecard `trust`) | Pure, self-contained functions backed by full L3 + L4 evidence with zero external assumptions and zero matched `unverified-tcb` boundaries honestly carry per-target `ProofStatus::Proved` (`proved_pure_targets`). Any target matching an `unverified-tcb` boundary (including a matching profile-wide compiler boundary) or carrying external assumptions MUST stay `Conditional` (`conditional_tcb_targets`, never `Proved`). |
 
 ---
 
@@ -71,8 +72,8 @@ Every target carries a single unambiguous `ProofStatus` (strictly disjoint from 
 
 | Verdict | Scope | Cached (`Full`)? | Blocks Gate? | Meaning & Required Evidence |
 | --- | --- | --- | --- | --- |
-| `proved` | Executable body | Yes | No | Implemented definition with real body proved at both L3 (`source-contract`) and L4 (`preservation`) with zero external assumptions and zero active `#219` boundaries. |
-| `conditional` | Executable body | Yes | No | Implemented definition with real body proved at L3 + L4 under explicit assumptions or active `#219` boundaries (`unconditional_proved == false`). |
+| `proved` | Executable body | Yes | No | Implemented definition with real body proved at both L3 (`source-contract`) and L4 (`preservation`) with zero external assumptions and zero matched `#219` / `unverified-tcb` boundaries. Reported per target in `proved_pure_targets` even when other targets or repo-level `unverified-tcb` boundaries keep whole-repo `unconditional_proved == false`. |
+| `conditional` | Executable body | Yes | No | Implemented definition with real body proved at L3 + L4 under explicit assumptions or matched `#219` boundaries (`conditional_tcb_targets`; caps whole-repo `unconditional_proved == false`). |
 | `non-callable` | Non-body declaration (`L0`) | Yes | No | Explicitly deleted C++ declaration (`= delete`), verified statically uncallable by Clang AST (`explicitlyDeleted == true`) + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). Zero runtime code; never inflates L1/L3/L4. |
 | `interface-contract` | Non-body declaration (`L0`) | Yes | No | Pure-virtual / abstract interface declaration (`= 0` or bodyless trait method), verified by Clang AST (`pure == true`) + well-formed contract + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). Concrete overrides refine it separately; never inflates L1/L3/L4. |
 | `assumed-boundary` | Non-body declaration (`L0`) | Yes | No *(caps `unconditional_proved = false`)* | Bodyless `extern` / foreign ABI declaration explicitly registered in `#219` `boundaries.toml` with required assumptions + dual-kernel AnTT declaration-hygiene receipt (`DeclarationWitness`). An unregistered bodyless `extern` MUST stay `unproved`. |
@@ -82,8 +83,15 @@ Every target carries a single unambiguous `ProofStatus` (strictly disjoint from 
 | `tool-error` | Infrastructure failure | **Never** | **Yes** | Tooling, toolchain, or integrity error (exit code `2`). |
 
 **Overall Verdict Precedence:**
-`tool-error` > `violated` > `unsupported` > `unproved` > `conditional` *(if any `conditional`, any `assumed-boundary`, or any `#219` boundary entry is present)* > `proved`.
+`tool-error` > `violated` > `unsupported` > `unproved` > `conditional` *(if any `conditional`, any `assumed-boundary`, any external assumption, or any `unverified-tcb` boundary entry is present)* > `proved`.
 `non-callable` and `interface-contract` never drag `overall_verdict` to `unsupported` or `unproved`, and `Kind::Declaration` can never be mixed with any executable `Kind` (`exit`, `source-contract`, `preservation`, `progress`).
+
+### `#219` Boundary Classes (`unverified-tcb` vs. `specification-premise`)
+
+Every entry in `boundaries.toml` carries an explicit (or `boundary_kind`-derived) `boundary_class`:
+
+- **`unverified-tcb`**: External binaries/FFI (`external-trusted-component`), unverified optimizing compilers (`unverified-toolchain`), build-time generated code (`generated-code-boundary`), and unexamined configuration dimensions (`unexamined-configuration-dimension`). Cannot be downgraded to `specification-premise` in `boundaries validate` or `boundaries diff`. Any active `unverified-tcb` entry forces whole-repo `unconditional_proved == false`, and any target matching an `unverified-tcb` boundary can never promote to `Proved`.
+- **`specification-premise`**: Irreducible domain, liveness, or environment premises (`impossible-unconditional-guarantee`) such as silent remote peers, arbitrary caller callbacks, cooperative reactor deadlines, scheduler starvation, or abrupt process/hardware faults. Never counted as unverified external code, while still requiring explicit assumptions and `progress.discharged_by_safety == false` on matching targets.
 
 ---
 
@@ -103,7 +111,8 @@ Every repository milestone, wave PR, or release status update should report the 
 | **3. Progress** | Tier 2 Protocols & Omission Refutation | `P/P` protocols (`L/L` lassos) | 100% non-vacuous fairness |
 | **4. Trust** | Dual-Kernel Axioms / Holes | `0 / 0` | `antt` + `antt-core` |
 | **4. Trust** | Interprocedural Closure Ratio | `closed / checked` (`%`) | Tarjan SCC acyclic closure |
-| **4. Trust** | `#219` Boundaries & Verdict Cap | `B` entries, `0` violations | Max verdict: `Conditional` |
+| **4. Trust** | `#219` Boundaries & Verdict Cap | `B` total (`T` `unverified-tcb`, `P` `specification-premise`), `0` violations | Whole-repo `unconditional_proved == false` while `T > 0` |
+| **4. Trust** | Per-Target Verdicts | `X` `proved` (pure) \| `Y` `conditional` (TCB/assumptions) | Pure L3+L4 targets vs. TCB/assumption-bound targets |
 | **5. Integrity** | Replay Equivalence & CI Budgets | `equivalent == true`, RSS/time | Warm cache hit rate: `%` |
 ```
 
@@ -112,5 +121,5 @@ Every repository milestone, wave PR, or release status update should report the 
 1. **Never conflate annotation readiness with proof status** (`ready` sidecars/annotations are `unproved` until discharged by real extraction and dual-kernel AnTT).
 2. **Never collapse L1–L4 into one headline percentage**; always report L2 (concrete spec ratio), L3 (`source-contract`), and L4 (`preservation`) explicitly alongside L1 (`exit`).
 3. **Never count safety as progress** (`progress.discharged_by_safety == false` must hold in every report).
-4. **Never promote `#219` boundaries to unconditional `Proved`** (`unconditional_proved == false` whenever an active external/compiler/runtime boundary applies).
+4. **Never promote `unverified-tcb` boundaries to `Proved` or `specification-premise`** (`unconditional_proved == false` whenever `unverified_tcb_boundaries > 0`, any `assumed-boundary` target, or any external assumption exists; `boundaries diff` rejects downgrading `unverified-tcb` to `specification-premise`).
 5. **Keep target-repository scorecards in the target repository** (for example, in `<target-repo>/contracts/ci/coverage-gate.md`), not in `cpp-contracts`.

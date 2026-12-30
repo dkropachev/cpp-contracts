@@ -86,7 +86,11 @@ pub struct TrustMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_ratio_pct: Option<f64>,
     pub boundary_entry_count: usize,
+    pub unverified_tcb_boundaries: usize,
+    pub specification_premises: usize,
     pub boundary_violation_count: usize,
+    pub proved_pure_targets: usize,
+    pub conditional_tcb_targets: usize,
     pub unconditional_proved: bool,
     pub overall_verdict: String,
     pub whole_project_complete: bool,
@@ -458,10 +462,115 @@ pub fn build_scorecard_from_reports(
     .unwrap_or(0);
 
     // Axis 4: Trust & Boundaries
-    let boundary_entry_count = usize_at(gate, &["boundary_audit", "entry_count"])
-        .or_else(|| usize_at(verify, &["boundary_entry_count"]))
-        .unwrap_or(0);
+    let explicit_entry_count = usize_at(gate, &["boundary_audit", "entry_count"])
+        .or_else(|| usize_at(verify, &["boundary_entry_count"]));
+    let explicit_unverified_tcb = usize_at(gate, &["boundary_audit", "unverified_tcb_boundaries"])
+        .or_else(|| usize_at(verify, &["unverified_tcb_boundaries"]));
+    let explicit_spec_premises = usize_at(gate, &["boundary_audit", "specification_premises"])
+        .or_else(|| usize_at(verify, &["specification_premises"]));
+
+    if let (Some(total), Some(tcb), Some(premises)) = (
+        explicit_entry_count,
+        explicit_unverified_tcb,
+        explicit_spec_premises,
+    ) {
+        if tcb + premises != total {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: unverified_tcb_boundaries ({tcb}) + specification_premises ({premises}) != boundary_entry_count ({total})"
+            )));
+        }
+    }
+
+    let boundary_entry_count = explicit_entry_count.unwrap_or_else(|| {
+        explicit_unverified_tcb.unwrap_or(0) + explicit_spec_premises.unwrap_or(0)
+    });
+    // Fail-closed: if a report supplies boundary_entry_count without explicit class counts,
+    // conservatively classify every entry as unverified-tcb.
+    let unverified_tcb_boundaries = explicit_unverified_tcb.unwrap_or_else(|| {
+        boundary_entry_count.saturating_sub(explicit_spec_premises.unwrap_or(0))
+    });
+    let specification_premises = explicit_spec_premises
+        .unwrap_or_else(|| boundary_entry_count.saturating_sub(unverified_tcb_boundaries));
     let boundary_violation_count = usize_at(gate, &["boundary_audit", "violation_count"]).unwrap_or(0);
+
+    // Reject forged per-target `proved` verdict carrying assumptions or matched boundaries.
+    if let Some(arr) = verify.get("targets").and_then(Value::as_array) {
+        for t in arr {
+            let outcome = t
+                .get("outcome")
+                .or_else(|| t.get("verdict"))
+                .and_then(Value::as_str);
+            if outcome == Some("proved") {
+                let has_assump = t
+                    .get("assumptions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let has_bounds = t
+                    .get("matched_boundaries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|b| !b.is_empty());
+                if has_assump || has_bounds {
+                    return Err(GateError::Integrity(
+                        "scorecard rejected: target claiming `proved` cannot carry assumptions or matched boundaries".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let proved_pure_targets = usize_at(gate, &["proved_pure_targets"])
+        .or_else(|| usize_at(verify, &["proved_pure_targets"]))
+        .or_else(|| {
+            gate.get("profiles").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .map(|p| {
+                        usize_at(p, &["proved_pure_targets"])
+                            .or_else(|| usize_at(p, &["verdict_counts", "proved"]))
+                            .unwrap_or(0)
+                    })
+                    .sum()
+            })
+        })
+        .or_else(|| {
+            verify.get("targets").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter(|t| {
+                        t.get("outcome")
+                            .or_else(|| t.get("verdict"))
+                            .and_then(Value::as_str)
+                            == Some("proved")
+                    })
+                    .count()
+            })
+        })
+        .unwrap_or(0);
+    let conditional_tcb_targets = usize_at(gate, &["conditional_tcb_targets"])
+        .or_else(|| usize_at(verify, &["conditional_tcb_targets"]))
+        .or_else(|| {
+            gate.get("profiles").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .map(|p| {
+                        usize_at(p, &["conditional_tcb_targets"])
+                            .or_else(|| usize_at(p, &["verdict_counts", "conditional"]))
+                            .unwrap_or(0)
+                    })
+                    .sum()
+            })
+        })
+        .or_else(|| {
+            verify.get("targets").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter(|t| {
+                        t.get("outcome")
+                            .or_else(|| t.get("verdict"))
+                            .and_then(Value::as_str)
+                            == Some("conditional")
+                    })
+                    .count()
+            })
+        })
+        .unwrap_or(0);
+
     let unconditional_proved = verify
         .get("unconditional_proved")
         .and_then(Value::as_bool)
@@ -470,12 +579,38 @@ pub fn build_scorecard_from_reports(
         .get("targets")
         .and_then(Value::as_array)
         .is_some_and(|arr| {
-            arr.iter()
-                .any(|t| t.get("outcome").and_then(Value::as_str) == Some("assumed-boundary"))
+            arr.iter().any(|t| {
+                t.get("outcome")
+                    .or_else(|| t.get("verdict"))
+                    .and_then(Value::as_str)
+                    == Some("assumed-boundary")
+            })
+        })
+        || gate
+            .get("profiles")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| usize_at(p, &["verdict_counts", "assumed-boundary"]).unwrap_or(0) > 0)
+            });
+    let has_external_assumptions = verify
+        .get("targets")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|t| {
+                t.get("assumptions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            })
         });
-    if unconditional_proved && (boundary_entry_count > 0 || has_assumed_boundary) {
+    if unconditional_proved
+        && (unverified_tcb_boundaries > 0
+            || has_assumed_boundary
+            || conditional_tcb_targets > 0
+            || has_external_assumptions)
+    {
         return Err(GateError::Integrity(
-            "scorecard rejected: unconditional_proved == true under active #219 boundaries or assumed-boundary targets".into(),
+            "scorecard rejected: unconditional_proved == true under active unverified-tcb boundaries, conditional targets, external assumptions, or assumed-boundary targets".into(),
         ));
     }
     let overall_verdict = verify
@@ -638,7 +773,11 @@ pub fn build_scorecard_from_reports(
             closure_closed_concurrent_protocol_min,
             closure_ratio_pct: closure_ratio_min,
             boundary_entry_count,
+            unverified_tcb_boundaries,
+            specification_premises,
             boundary_violation_count,
+            proved_pure_targets,
+            conditional_tcb_targets,
             unconditional_proved,
             overall_verdict,
             whole_project_complete,
@@ -1035,8 +1174,15 @@ pub fn render_scorecard_markdown(
                 .unwrap_or_else(|| "n/a".into()),
         ));
         out.push_str(&format!(
-            "| **4. Trust** | `#219` Boundaries | `{}` entries (`{}` violations) | — |\n",
-            card.trust.boundary_entry_count, card.trust.boundary_violation_count,
+            "| **4. Trust** | `#219` Boundaries | `{}` total (`{}` `unverified-tcb`, `{}` `specification-premise`; `{}` violations) | — |\n",
+            card.trust.boundary_entry_count,
+            card.trust.unverified_tcb_boundaries,
+            card.trust.specification_premises,
+            card.trust.boundary_violation_count,
+        ));
+        out.push_str(&format!(
+            "| **4. Trust** | Per-Target Verdicts | `{}` `proved` (pure) \\| `{}` `conditional` (TCB/assumptions) | — |\n",
+            card.trust.proved_pure_targets, card.trust.conditional_tcb_targets,
         ));
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} | — |\n",
@@ -1102,8 +1248,15 @@ pub fn render_scorecard_markdown(
             "| **4. Trust** | Interprocedural Closure Ratio | {closure_val} |\n",
         ));
         out.push_str(&format!(
-            "| **4. Trust** | `#219` Boundaries | `{}` entries (`{}` violations) |\n",
-            card.trust.boundary_entry_count, card.trust.boundary_violation_count,
+            "| **4. Trust** | `#219` Boundaries | `{}` total (`{}` `unverified-tcb`, `{}` `specification-premise`; `{}` violations) |\n",
+            card.trust.boundary_entry_count,
+            card.trust.unverified_tcb_boundaries,
+            card.trust.specification_premises,
+            card.trust.boundary_violation_count,
+        ));
+        out.push_str(&format!(
+            "| **4. Trust** | Per-Target Verdicts | `{}` `proved` (pure) \\| `{}` `conditional` (TCB/assumptions) |\n",
+            card.trust.proved_pure_targets, card.trust.conditional_tcb_targets,
         ));
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} |\n",
@@ -1208,7 +1361,7 @@ pub fn render_scorecard_table(
             card.progress.tier2_omission_lassos,
         ),
         format!(
-            "  4. Trust       : axioms/holes=0/0 | closure={} | boundaries={} (violations={})",
+            "  4. Trust       : axioms/holes=0/0 | closure={} | boundaries={} (unverified-tcb={}, spec-premises={}, violations={}) | targets: proved={}, conditional={}",
             {
                 let mut parts = Vec::new();
                 if let Some(a) = card.trust.closure_closed_acyclic_min {
@@ -1232,7 +1385,11 @@ pub fn render_scorecard_table(
                 }
             },
             card.trust.boundary_entry_count,
+            card.trust.unverified_tcb_boundaries,
+            card.trust.specification_premises,
             card.trust.boundary_violation_count,
+            card.trust.proved_pure_targets,
+            card.trust.conditional_tcb_targets,
         ),
         format!(
             "  5. Integrity   : replay_eq={} | cold_ms={} | warm_ms={} | warm_rss_kib={}",
@@ -1479,5 +1636,87 @@ mod tests {
         // When optional tiers are 0, their fields are omitted (`None`).
         assert_eq!(card.trust.closure_closed_well_founded_min, None);
         assert_eq!(card.trust.closure_closed_concurrent_protocol_min, None);
+
+        // WS-0: Distinguish unverified-tcb vs specification-premise and report per-target Proved vs Conditional.
+        let mut ws0_verify = verify.clone();
+        ws0_verify["gate_report"]["boundary_audit"] = json!({
+            "entry_count": 27,
+            "unverified_tcb_boundaries": 22,
+            "specification_premises": 5,
+            "violation_count": 0
+        });
+        ws0_verify["gate_report"]["proved_pure_targets"] = json!(120);
+        ws0_verify["gate_report"]["conditional_tcb_targets"] = json!(45);
+        let ws0_card = build_scorecard_from_reports(&ws0_verify, None, None, None, None).unwrap();
+        assert_eq!(ws0_card.trust.boundary_entry_count, 27);
+        assert_eq!(ws0_card.trust.unverified_tcb_boundaries, 22);
+        assert_eq!(ws0_card.trust.specification_premises, 5);
+        assert_eq!(ws0_card.trust.proved_pure_targets, 120);
+        assert_eq!(ws0_card.trust.conditional_tcb_targets, 45);
+        assert!(!ws0_card.trust.unconditional_proved);
+
+        let ws0_md = render_scorecard_markdown(&ws0_card, None);
+        assert!(ws0_md.contains("`22` `unverified-tcb`, `5` `specification-premise`"));
+        assert!(ws0_md.contains("`120` `proved` (pure)"));
+        assert!(ws0_md.contains("`45` `conditional` (TCB/assumptions)"));
+        let ws0_tbl = render_scorecard_table(&ws0_card, None);
+        assert!(ws0_tbl.contains("unverified-tcb=22, spec-premises=5"));
+        assert!(ws0_tbl.contains("targets: proved=120, conditional=45"));
+
+        // Negative control: unconditional_proved=true with unverified_tcb_boundaries > 0 fails closed.
+        let mut ws0_bad_uncond = ws0_verify.clone();
+        ws0_bad_uncond["unconditional_proved"] = json!(true);
+        assert!(build_scorecard_from_reports(&ws0_bad_uncond, None, None, None, None).is_err());
+
+        // Negative control: inconsistent boundary class counts fail closed.
+        let mut ws0_bad_sum = ws0_verify.clone();
+        ws0_bad_sum["gate_report"]["boundary_audit"]["unverified_tcb_boundaries"] = json!(10);
+        assert!(build_scorecard_from_reports(&ws0_bad_sum, None, None, None, None).is_err());
+
+        // Negative control: target claiming `proved` with matched_boundaries or assumptions fails closed.
+        let bad_target_proved = json!({
+            "overall_verdict": "conditional",
+            "unconditional_proved": false,
+            "whole_project_complete": true,
+            "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": [] },
+            "profiles": { "c++23-dev": {} },
+            "targets": [
+                {
+                    "outcome": "proved",
+                    "matched_boundaries": ["ffi/openssl"],
+                    "assumptions": ["openssl_abi_contract"]
+                }
+            ]
+        });
+        assert!(build_scorecard_from_reports(&bad_target_proved, None, None, None, None).is_err());
+
+        // Positive control: 0 unverified_tcb_boundaries + 5 specification_premises + all targets pure Proved
+        // allows honest unconditional_proved = true.
+        let pure_with_unused_premises = json!({
+            "overall_verdict": "proved",
+            "unconditional_proved": true,
+            "whole_project_complete": true,
+            "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": [] },
+            "gate_report": {
+                "declared_profiles": ["c++23-dev"],
+                "unexamined_profiles": [],
+                "proved_pure_targets": 10,
+                "conditional_tcb_targets": 0,
+                "boundary_audit": {
+                    "entry_count": 5,
+                    "unverified_tcb_boundaries": 0,
+                    "specification_premises": 5,
+                    "violation_count": 0
+                }
+            }
+        });
+        let pure_card =
+            build_scorecard_from_reports(&pure_with_unused_premises, None, None, None, None)
+                .unwrap();
+        assert!(pure_card.trust.unconditional_proved);
+        assert_eq!(pure_card.trust.unverified_tcb_boundaries, 0);
+        assert_eq!(pure_card.trust.specification_premises, 5);
+        assert_eq!(pure_card.trust.proved_pure_targets, 10);
+        assert_eq!(pure_card.trust.conditional_tcb_targets, 0);
     }
 }

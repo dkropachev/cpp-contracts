@@ -67,15 +67,24 @@ pub fn render_gate_table(report: &CoverageGateReport) -> String {
     );
     let _ = writeln!(
         out,
+        "| Per-Target Verdicts        | {:<52} |",
+        format!(
+            "{} proved (pure), {} conditional (TCB/assumptions)",
+            report.proved_pure_targets, report.conditional_tcb_targets
+        )
+    );
+    let _ = writeln!(
+        out,
         "| #219 Boundary Audit        | {:<52} |",
         format!(
-            "{} ({} entries, {} violations)",
+            "{} ({} tcb / {} premises, {} violations)",
             if report.boundary_audit.passed {
                 "passed"
             } else {
                 "failed"
             },
-            report.boundary_audit.entry_count,
+            report.boundary_audit.unverified_tcb_boundaries,
+            report.boundary_audit.specification_premises,
             report.boundary_audit.violation_count
         )
     );
@@ -162,9 +171,16 @@ pub fn render_gate_markdown(report: &CoverageGateReport) -> String {
     );
     let _ = writeln!(
         out,
-        "| `#219` Boundary Audit | `passed={}`, `entries={}`, `violations={}`, `sha256={}` |\n",
+        "| Per-Target Verdicts | `proved_pure={}`, `conditional_tcb={}` |",
+        report.proved_pure_targets, report.conditional_tcb_targets
+    );
+    let _ = writeln!(
+        out,
+        "| `#219` Boundary Audit | `passed={}`, `entries={}` (`unverified_tcb={}`, `specification_premises={}`), `violations={}`, `sha256={}` |\n",
         report.boundary_audit.passed,
         report.boundary_audit.entry_count,
+        report.boundary_audit.unverified_tcb_boundaries,
+        report.boundary_audit.specification_premises,
         report.boundary_audit.violation_count,
         report.boundary_audit.registry_sha256
     );
@@ -270,6 +286,10 @@ pub fn render_gate_sarif(report: &CoverageGateReport) -> Result<String, GateErro
                 "overall_verdict": report.overall_verdict.to_string(),
                 "whole_project_complete": report.whole_project_complete,
                 "unconditional_proved": report.unconditional_proved,
+                "proved_pure_targets": report.proved_pure_targets,
+                "conditional_tcb_targets": report.conditional_tcb_targets,
+                "unverified_tcb_boundaries": report.boundary_audit.unverified_tcb_boundaries,
+                "specification_premises": report.boundary_audit.specification_premises,
                 "progress_discharged_by_safety": report.progress.discharged_by_safety,
                 "report_sha256": report.report_sha256,
             },
