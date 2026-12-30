@@ -10,6 +10,7 @@ pub mod async_mir;
 pub mod closure;
 pub mod concurrency;
 pub mod ownership;
+pub mod progress;
 pub mod scalar;
 pub mod source;
 pub mod stateful;

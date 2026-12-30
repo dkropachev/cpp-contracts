@@ -242,6 +242,16 @@ pub fn apply_workspace_call_graph_closure(
             if all_callees_proved && all_drops_proved {
                 v.active_boundaries.clear();
                 v.proof_status = ProofStatus::Proved;
+                // C-3 (#504) Tier 0: Acyclic synchronous function whose entire call graph is
+                // acyclic & proved terminating achieves unconditional Tier 0 termination
+                // (independently proved from CFG + call-graph acyclicity; discharged_by_safety == false).
+                if v.progress.outcome == ProofStatus::Unproved && v.progress.premises.is_empty() {
+                    if let Ok(prog) =
+                        crate::classify::build_progress_record(ProofStatus::Proved, Vec::new())
+                    {
+                        v.progress = prog;
+                    }
+                }
                 let extra = format!(
                     " [B-2 call-graph closure discharged {} callee(s) and {} local drop(s)]",
                     info.unresolved_callees.len(),

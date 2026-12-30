@@ -496,8 +496,8 @@ fn contracts_toml_features_and_usage_sections_validate_and_fail_closed() {
     let with_features_and_usage = format!(
         r#"{VALID_TOML}
 [features]
-packages = ["scylla", "scylla-cql", "scylla-cql-core", "scylla-macros"]
-exclude = ["scylla/unstable-testing"]
+packages = ["demo-client", "demo-codec", "demo-core", "demo-macros"]
+exclude = ["demo-client/unstable-testing"]
 strategy = "interference-components"
 max_component_size = 6
 max_builds_per_profile = 32
@@ -505,14 +505,14 @@ equivalence_mode = "mir-and-normalized-elf"
 
 [usage]
 consumer_name = "payments-rustls"
-features = ["scylla/rustls-023", "scylla/metrics"]
+features = ["demo-client/rustls", "demo-client/metrics"]
 no_default_features = true
 pin_features = true
 entrypoints = [
-    "scylla::client::session_builder::SessionBuilder::build",
-    "scylla::client::session::Session::query_unpaged",
+    "demo_client::session::SessionBuilder::build",
+    "demo_client::session::Session::query_unpaged",
 ]
-crates = ["scylla"]
+crates = ["demo-client"]
 "#
     );
     let cfg = parse_config_str(&with_features_and_usage).expect("valid features + usage config");
