@@ -460,14 +460,36 @@ fn verify_synchronization<E: AnTTExecutor>(
             sa.wake_sites.len()
         ),
     )?;
+    // A-2 (#497): if the synchronization CFG invokes `mem::forget`, require validated
+    // replacement-cleanup evidence from `mir_safety.mem_forget_paths` and never
+    // silently promote to unconditional `Proved`.
+    let mut verdict = verdict;
     if !sa.forget_sites.is_empty() {
-        return Ok(Some(violated_verdict(
-            engine,
-            raw,
-            target_id,
-            VerificationDomain::Interference,
-            &["synchronization CFG invokes `mem::forget`".to_string()],
-        )?));
+        match validate_mem_forget_paths(&raw.mir_safety, &raw.def_path) {
+            Ok(cleanups) => {
+                verdict.active_boundaries.push(crate::model::ActiveBoundary {
+                    boundary_id: "mir-mem-forget-replacement-cleanup".to_string(),
+                    category: "third_party".to_string(),
+                    reason: "mem-forget-replacement-cleanup".to_string(),
+                    assumption_text: format!(
+                        "validated std::mem::forget path at lock depth 0 with non-dropping fields and post-dominating replacement cleanup ({}); skipped Drop branch relies on caller typestate",
+                        cleanups.join(", ")
+                    ),
+                });
+                if verdict.proof_status == ProofStatus::Proved {
+                    verdict.proof_status = ProofStatus::Conditional;
+                }
+            }
+            Err(reasons) => {
+                return Ok(Some(violated_verdict(
+                    engine,
+                    raw,
+                    target_id,
+                    VerificationDomain::Interference,
+                    &reasons,
+                )?));
+            }
+        }
     }
     Ok(Some(verdict))
 }
@@ -720,9 +742,71 @@ fn audit_effects_graph(
 }
 
 fn is_forbidden_even_under_unwind(callee: &str) -> bool {
-    callee.ends_with("::mem::forget")
-        || callee.ends_with("::unreachable_unchecked")
-        || callee.ends_with("::abort")
+    callee.ends_with("::unreachable_unchecked") || callee.ends_with("::abort")
+}
+
+/// A-2 (#497): Validate every `std::mem::forget` site in `mir_safety.mem_forget_paths`.
+/// Returns `Ok(cleanup_names)` iff every `mem::forget` call satisfies:
+/// - local ADT with zero lock-guard fields,
+/// - all fields satisfy `!needs_drop`,
+/// - replacement cleanup matching `T::drop` post-dominates `mem::forget`,
+/// - zero asserts/panics/unwind edges between `mem::forget` and cleanup.
+fn validate_mem_forget_paths(summary: &Value, label: &str) -> Result<Vec<String>, Vec<String>> {
+    let Some(paths) = summary.get("mem_forget_paths").and_then(Value::as_array) else {
+        return Err(vec![format!(
+            "{label}: `mem::forget` lacks MIR replacement-cleanup path evidence"
+        )]);
+    };
+    if paths.is_empty() {
+        return Err(vec![format!(
+            "{label}: `mem::forget` invoked with empty MIR path validation list"
+        )]);
+    }
+    let mut errors = Vec::new();
+    let mut cleanups = Vec::new();
+    for entry in paths {
+        let bb = entry.get("block").and_then(Value::as_u64).unwrap_or(0);
+        let arg_ty = entry
+            .get("arg_type")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        let valid = entry.get("valid").and_then(Value::as_bool).unwrap_or(false);
+        if valid {
+            let cleanup = entry
+                .get("replacement_cleanup")
+                .and_then(Value::as_str)
+                .unwrap_or("<cleanup>");
+            cleanups.push(format!("{arg_ty}@bb{bb} -> {cleanup}"));
+        } else {
+            let is_local_adt = entry
+                .get("is_local_adt")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let contains_lock = entry
+                .get("contains_lock_guard")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let fields_no_drop = entry
+                .get("all_fields_no_drop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let post_dom = entry
+                .get("cleanup_post_dominates")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let zero_panics = entry
+                .get("zero_panics_before_cleanup")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            errors.push(format!(
+                "{label}: unsafe `mem::forget` of `{arg_ty}` at bb{bb} rejected (local_adt={is_local_adt}, lock_guard={contains_lock}, fields_no_drop={fields_no_drop}, post_dom_cleanup={post_dom}, zero_panics_before_cleanup={zero_panics})"
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(cleanups)
 }
 
 #[derive(Default)]
@@ -732,6 +816,7 @@ struct MirSafetyAudit {
     total_blocks: usize,
     external_callees: BTreeSet<String>,
     normal_drops: BTreeSet<String>,
+    validated_mem_forgets: Vec<String>,
 }
 
 fn audit_mir_safety_summary(
@@ -825,9 +910,12 @@ fn audit_mir_safety_summary(
             ));
         }
     }
+    let mut saw_mem_forget = false;
     if let Some(callees) = summary.get("callees").and_then(Value::as_array) {
         for c in callees.iter().filter_map(Value::as_str) {
-            if is_forbidden_even_under_unwind(c) {
+            if c.ends_with("::mem::forget") {
+                saw_mem_forget = true;
+            } else if is_forbidden_even_under_unwind(c) {
                 audit.violations.push(format!(
                     "{label}: unsafe-leak or abort call `{c}` violates safe exits"
                 ));
@@ -842,6 +930,12 @@ fn audit_mir_safety_summary(
             } else if !c.is_empty() {
                 audit.external_callees.insert(c.to_string());
             }
+        }
+    }
+    if saw_mem_forget {
+        match validate_mem_forget_paths(summary, label) {
+            Ok(cleanups) => audit.validated_mem_forgets.extend(cleanups),
+            Err(errs) => audit.violations.extend(errs),
         }
     }
     if let Some(drops) = summary.get("normal_drops").and_then(Value::as_array) {
@@ -1072,6 +1166,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
         total_blocks,
         external_callees: callees,
         normal_drops,
+        validated_mem_forgets,
     } = audit;
 
     if !violations.is_empty() {
@@ -1124,8 +1219,17 @@ fn verify_effects_exits<E: AnTTExecutor>(
             (
                 "exits_unwind_safe_ok",
                 format!(
-                    "verified safe-Rust UB-free unwind exits ({total_blocks} block(s), 0 unsafe, 0 inline_asm, {} runtime panic/assert site(s) NOT proved unreachable; panic-freedom remains unproved)",
+                    "verified safe-Rust UB-free unwind exits ({total_blocks} block(s), 0 unsafe, 0 inline_asm, {} validated mem::forget(s), {} runtime panic/assert site(s) NOT proved unreachable; panic-freedom remains unproved)",
+                    validated_mem_forgets.len(),
                     panic_sites.len()
+                ),
+            )
+        } else if !validated_mem_forgets.is_empty() {
+            (
+                "mem_forget_replacement_cleanup_ok",
+                format!(
+                    "verified A-2 std::mem::forget replacement-cleanup path ({total_blocks} block(s), {} validated forget site(s), 0 asserts, 0 unsafe)",
+                    validated_mem_forgets.len()
                 ),
             )
         } else {
@@ -1175,6 +1279,21 @@ fn verify_effects_exits<E: AnTTExecutor>(
             assumption_text: format!(
                 "U3 audited unsafe boundary `{}` (mir_sha256={mir_sha}): {}",
                 ub.id, ub.safety
+            ),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+
+    if !validated_mem_forgets.is_empty() {
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "mir-mem-forget-replacement-cleanup".to_string(),
+            category: "third_party".to_string(),
+            reason: "mem-forget-replacement-cleanup".to_string(),
+            assumption_text: format!(
+                "validated std::mem::forget path with non-dropping fields and post-dominating replacement cleanup ({}); skipped Drop branch relies on caller typestate",
+                validated_mem_forgets.join(", ")
             ),
         });
         if verdict.proof_status == ProofStatus::Proved {
@@ -1698,6 +1817,41 @@ mod tests {
                 .unwrap()
                 .expect("should reject unsafe even under unwind");
         assert_eq!(v_u_bad.proof_status, ProofStatus::Violated);
+
+        // A-2 (#497): validated std::mem::forget with non-dropping fields + post-dominating cleanup -> Conditional
+        let mut valid_forget = pure.clone();
+        valid_forget.mir_safety["callees"] = json!(["core::mem::forget", "StreamSlots::release"]);
+        valid_forget.mir_safety["mem_forget_paths"] = json!([{
+            "block": 1,
+            "arg_type": "OwnedHandle<'_>",
+            "is_local_adt": true,
+            "contains_lock_guard": false,
+            "all_fields_no_drop": true,
+            "has_destructor": true,
+            "replacement_cleanup": "StreamSlots::release",
+            "cleanup_post_dominates": true,
+            "zero_panics_before_cleanup": true,
+            "valid": true
+        }]);
+        let v_valid_fgt =
+            try_verify_structural_rust_function(&valid_forget, "ms11", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should accept validated mem::forget path");
+        assert_eq!(v_valid_fgt.proof_status, ProofStatus::Conditional);
+        assert!(v_valid_fgt
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "mir-mem-forget-replacement-cleanup"));
+
+        // A-2 negative: dropping field -> Violated
+        let mut bad_forget = valid_forget.clone();
+        bad_forget.mir_safety["mem_forget_paths"][0]["all_fields_no_drop"] = json!(false);
+        bad_forget.mir_safety["mem_forget_paths"][0]["valid"] = json!(false);
+        let v_bad_fgt =
+            try_verify_structural_rust_function(&bad_forget, "ms12", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should reject mem::forget with dropping field");
+        assert_eq!(v_bad_fgt.proof_status, ProofStatus::Violated);
 
         // A-1 U2+U4: compiler-verified covariant lifetime erasure -> Proved (pure) via LifetimeTokens
         let mut u2_ok = pure.clone();

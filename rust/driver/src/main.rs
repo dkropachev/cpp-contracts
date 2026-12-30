@@ -4284,12 +4284,19 @@ fn extract_mir_safety<'tcx>(
         Json::Null
     };
 
-    let _ = discharged_assert_blocks;
+    let mem_forget_paths = safety_analysis::analyze_mem_forget_paths(
+        tcx,
+        local_def_id,
+        body,
+        &reachable,
+        &discharged_assert_blocks,
+    );
 
     Json::obj(vec![
         ("has_unsafe_block", Json::Bool(has_unsafe_block)),
         ("mir_sha256", Json::Str(mir_sha256)),
         ("covariant_lifetime_erasure", covariant_lifetime_erasure),
+        ("mem_forget_paths", Json::Arr(mem_forget_paths)),
         ("has_uninhabited_param", Json::Bool(has_uninhabited_param)),
         ("block_count", Json::Uint(reachable.len() as u128)),
         ("has_normal_return", Json::Bool(has_normal_return)),

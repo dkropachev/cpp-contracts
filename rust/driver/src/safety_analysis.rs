@@ -1076,3 +1076,347 @@ pub(crate) fn analyze_covariant_lifetime_erasure<'tcx>(
 // A-2: Generic MIR `std::mem::forget` path validator
 // ---------------------------------------------------------------------------
 
+const LOCK_GUARD_FRAGMENTS: &[&str] = &[
+    "MutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+];
+
+fn ty_contains_lock_guard<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    visited: &mut HashSet<DefId>,
+) -> bool {
+    match ty.kind() {
+        TyKind::Adt(adt_def, args) => {
+            let def_id = adt_def.did();
+            let path = tcx.def_path_str(def_id);
+            if LOCK_GUARD_FRAGMENTS.iter().any(|f| path.contains(f)) {
+                return true;
+            }
+            if visited.insert(def_id) {
+                for variant in adt_def.variants() {
+                    for field in &variant.fields {
+                        let fty = field.ty(tcx, args).skip_norm_wip();
+                        if ty_contains_lock_guard(tcx, fty, visited) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        TyKind::Ref(_, inner, _) | TyKind::RawPtr(inner, _) | TyKind::Array(inner, _) | TyKind::Slice(inner) => {
+            ty_contains_lock_guard(tcx, *inner, visited)
+        }
+        TyKind::Tuple(elems) => elems
+            .iter()
+            .any(|e| ty_contains_lock_guard(tcx, e, visited)),
+        _ => false,
+    }
+}
+
+fn is_mem_forget_callee(path: &str) -> bool {
+    path == "core::mem::forget" || path == "std::mem::forget" || path.ends_with("::mem::forget")
+}
+
+fn is_panicking_callee_path(callee: &str) -> bool {
+    callee.contains("::panicking::")
+        || callee.contains("begin_panic")
+        || callee.contains("panic_fmt")
+        || callee.ends_with("::unwrap")
+        || callee.ends_with("::unwrap_err")
+        || callee.ends_with("::expect")
+        || callee.ends_with("::expect_err")
+        || callee.ends_with("::panic")
+        || callee.ends_with("::abort")
+        || callee.ends_with("::unreachable_unchecked")
+}
+
+fn collect_destructor_callees<'tcx>(tcx: TyCtxt<'tcx>, dtor_did: DefId) -> HashSet<DefId> {
+    let mut callees = HashSet::new();
+    let collect_from_body = |body: &Body<'tcx>, out: &mut HashSet<DefId>| {
+        for data in body.basic_blocks.iter() {
+            if data.is_cleanup {
+                continue;
+            }
+            if let TerminatorKind::Call { func, .. } = &data.terminator().kind {
+                if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
+                    out.insert(*callee_id);
+                }
+            }
+        }
+    };
+    if let Some(local) = dtor_did.as_local() {
+        let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+        if !mir.is_stolen() {
+            collect_from_body(&mir.borrow(), &mut callees);
+            return callees;
+        }
+    }
+    if tcx.is_mir_available(dtor_did) {
+        let body = tcx.optimized_mir(dtor_did);
+        collect_from_body(body, &mut callees);
+    }
+    callees
+}
+
+/// Compute post-dominators on the normal CFG starting from `start_bb`.
+fn compute_post_dominators(
+    body: &Body<'_>,
+    start_bb: BasicBlock,
+) -> (HashSet<BasicBlock>, HashMap<BasicBlock, HashSet<BasicBlock>>) {
+    let mut reachable = HashSet::new();
+    let mut queue = VecDeque::new();
+    if !body.basic_blocks[start_bb].is_cleanup {
+        reachable.insert(start_bb);
+        queue.push_back(start_bb);
+    }
+    while let Some(bb) = queue.pop_front() {
+        for succ in body.basic_blocks[bb].terminator().successors() {
+            if !body.basic_blocks[succ].is_cleanup && reachable.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+    let mut pdom: HashMap<BasicBlock, HashSet<BasicBlock>> = HashMap::new();
+    for &bb in &reachable {
+        let normal_succs: Vec<BasicBlock> = body.basic_blocks[bb]
+            .terminator()
+            .successors()
+            .filter(|s| reachable.contains(s))
+            .collect();
+        if normal_succs.is_empty() {
+            pdom.insert(bb, HashSet::from([bb]));
+        } else {
+            pdom.insert(bb, reachable.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in &reachable {
+            let normal_succs: Vec<BasicBlock> = body.basic_blocks[bb]
+                .terminator()
+                .successors()
+                .filter(|s| reachable.contains(s))
+                .collect();
+            if normal_succs.is_empty() {
+                continue;
+            }
+            let mut inter = pdom[&normal_succs[0]].clone();
+            for s in &normal_succs[1..] {
+                inter.retain(|x| pdom[s].contains(x));
+            }
+            inter.insert(bb);
+            if inter != pdom[&bb] {
+                pdom.insert(bb, inter);
+                changed = true;
+            }
+        }
+    }
+    (reachable, pdom)
+}
+
+pub(crate) fn analyze_mem_forget_paths<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+    reachable: &HashSet<BasicBlock>,
+    discharged_assert_blocks: &HashSet<BasicBlock>,
+) -> Vec<Json> {
+    let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
+    let mut out = Vec::new();
+
+    for bb in body.basic_blocks.indices() {
+        if !reachable.contains(&bb) {
+            continue;
+        }
+        let data = &body.basic_blocks[bb];
+        let TerminatorKind::Call {
+            func,
+            args,
+            target,
+            ..
+        } = &data.terminator().kind
+        else {
+            continue;
+        };
+        let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() else {
+            continue;
+        };
+        let callee_path = tcx.def_path_str(*callee_id);
+        if !is_mem_forget_callee(&callee_path) {
+            continue;
+        }
+
+        let Some(arg0) = args.first() else {
+            out.push(Json::obj(vec![
+                ("block", Json::Uint(bb.index() as u128)),
+                ("valid", Json::Bool(false)),
+                ("reason", Json::Str("mem::forget missing argument".into())),
+            ]));
+            continue;
+        };
+        let arg_ty = arg0.node.ty(body, tcx);
+        let mut visited_guards = HashSet::new();
+        let contains_lock_guard = ty_contains_lock_guard(tcx, arg_ty, &mut visited_guards);
+
+        let (is_local_adt, all_fields_no_drop, has_destructor, dtor_callees) = match arg_ty.kind() {
+            TyKind::Adt(adt_def, substs) if adt_def.did().is_local() => {
+                let fields_no_drop = adt_def.variants().iter().all(|v| {
+                    v.fields.iter().all(|f| {
+                        let fty = f.ty(tcx, substs).skip_norm_wip();
+                        !fty.needs_drop(tcx, typing_env)
+                    })
+                });
+                let dtor = adt_def.destructor(tcx);
+                let callees = dtor
+                    .map(|d| collect_destructor_callees(tcx, d.did))
+                    .unwrap_or_default();
+                (true, fields_no_drop, dtor.is_some(), callees)
+            }
+            _ => (false, false, false, HashSet::new()),
+        };
+
+        // Check post-dominating replacement cleanup after `mem::forget`
+        let mut replacement_cleanup: Option<String> = None;
+        let mut cleanup_post_dominates = false;
+        let mut zero_panics_before_cleanup = false;
+
+        if let Some(next_bb) = *target {
+            let (after_reach, pdom) = compute_post_dominators(body, next_bb);
+            let pdoms_of_next = pdom.get(&next_bb).cloned().unwrap_or_default();
+
+            // Find a block post-dominating `next_bb` that invokes a destructor helper callee.
+            let mut chosen_cleanup_bb: Option<(BasicBlock, String)> = None;
+            for &cand in &pdoms_of_next {
+                if let TerminatorKind::Call { func: cf, .. } = &body.basic_blocks[cand].terminator().kind {
+                    if let TyKind::FnDef(cid, _) = cf.ty(body, tcx).kind() {
+                        if dtor_callees.contains(cid) {
+                            chosen_cleanup_bb = Some((cand, tcx.def_path_str(*cid)));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((cleanup_bb, cleanup_name)) = chosen_cleanup_bb {
+                cleanup_post_dominates = true;
+                replacement_cleanup = Some(cleanup_name);
+
+                // Walk every path from `next_bb` up to (not past) `cleanup_bb` and verify
+                // zero asserts, zero panicking calls, zero unreachable traps, and zero
+                // intermediate calls before `cleanup_bb`.
+                let mut clean = true;
+                let mut q = VecDeque::from([next_bb]);
+                let mut seen = HashSet::from([next_bb]);
+                while let Some(cur) = q.pop_front() {
+                    if cur == cleanup_bb {
+                        continue;
+                    }
+                    let term = &body.basic_blocks[cur].terminator().kind;
+                    match term {
+                        TerminatorKind::Goto { target: t } => {
+                            if after_reach.contains(t) && seen.insert(*t) {
+                                q.push_back(*t);
+                            }
+                        }
+                        TerminatorKind::SwitchInt { targets, .. } => {
+                            for t in targets.all_targets() {
+                                if after_reach.contains(t) && seen.insert(*t) {
+                                    q.push_back(*t);
+                                }
+                            }
+                        }
+                        TerminatorKind::Assert { target: t, .. } => {
+                            if !discharged_assert_blocks.contains(&cur) {
+                                clean = false;
+                                break;
+                            }
+                            if after_reach.contains(t) && seen.insert(*t) {
+                                q.push_back(*t);
+                            }
+                        }
+                        TerminatorKind::Call { func: cf, target: ct, unwind, .. } => {
+                            // Any call strictly before `cleanup_bb` that could panic or unwind
+                            // could skip cleanup after `mem::forget`!
+                            let cpath = match cf.ty(body, tcx).kind() {
+                                TyKind::FnDef(cid, _) => tcx.def_path_str(*cid),
+                                _ => "<indirect>".to_string(),
+                            };
+                            if is_panicking_callee_path(&cpath)
+                                || matches!(unwind, mir::UnwindAction::Cleanup(_))
+                            {
+                                clean = false;
+                                break;
+                            }
+                            if let Some(t) = ct {
+                                if after_reach.contains(t) && seen.insert(*t) {
+                                    q.push_back(*t);
+                                }
+                            } else {
+                                clean = false;
+                                break;
+                            }
+                        }
+                        TerminatorKind::Drop { place, target: t, .. } => {
+                            let dty = place.ty(body, tcx).ty;
+                            if dty.needs_drop(tcx, typing_env) {
+                                clean = false;
+                                break;
+                            }
+                            if after_reach.contains(t) && seen.insert(*t) {
+                                q.push_back(*t);
+                            }
+                        }
+                        TerminatorKind::FalseEdge { real_target, .. }
+                        | TerminatorKind::FalseUnwind { real_target, .. } => {
+                            if after_reach.contains(real_target) && seen.insert(*real_target) {
+                                q.push_back(*real_target);
+                            }
+                        }
+                        _ => {
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+                zero_panics_before_cleanup = clean;
+            }
+        }
+
+        let valid = is_local_adt
+            && !contains_lock_guard
+            && all_fields_no_drop
+            && has_destructor
+            && cleanup_post_dominates
+            && zero_panics_before_cleanup;
+
+        out.push(Json::obj(vec![
+            ("block", Json::Uint(bb.index() as u128)),
+            ("arg_type", Json::Str(arg_ty.to_string())),
+            ("is_local_adt", Json::Bool(is_local_adt)),
+            ("contains_lock_guard", Json::Bool(contains_lock_guard)),
+            ("all_fields_no_drop", Json::Bool(all_fields_no_drop)),
+            ("has_destructor", Json::Bool(has_destructor)),
+            (
+                "replacement_cleanup",
+                replacement_cleanup.map_or(Json::Null, Json::Str),
+            ),
+            ("cleanup_post_dominates", Json::Bool(cleanup_post_dominates)),
+            (
+                "zero_panics_before_cleanup",
+                Json::Bool(zero_panics_before_cleanup),
+            ),
+            ("valid", Json::Bool(valid)),
+        ]));
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// B-2 (#500): Pinned Rust sysroot `core`/`alloc` MIR verification, concrete
+// trait impl resolution, drop-glue closure, and CFG acyclicity check
+// ---------------------------------------------------------------------------
