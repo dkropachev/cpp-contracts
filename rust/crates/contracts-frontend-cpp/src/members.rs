@@ -11,6 +11,7 @@ use contracts_sidecar::TargetBlock;
 pub use primary::{PrimaryBoolean, PrimaryEmpty, PrimaryRead};
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -1811,7 +1812,7 @@ fn cleanup_with(n: &Value, empty_teardown: bool) -> Option<Member> {
     {
         return empty_teardown.then_some(Member::EmptyDestructor);
     }
-    let [body] = executable.as_slice() else {
+    let [body] = executable.as_ref() else {
         return None;
     };
     if body["kind"] != "CompoundStmt" {
@@ -3559,24 +3560,33 @@ fn copy_field(n: &Value, result_ty: &str) -> Option<String> {
     member_path(arg)
 }
 
-fn strip_comments(nodes: &[Value]) -> Vec<Value> {
-    nodes
-        .iter()
-        .filter(|c| {
-            !matches!(
-                c["kind"].as_str(),
-                Some(
-                    "FullComment"
-                        | "OverrideAttr"
-                        | "FinalAttr"
-                        | "AlwaysInlineAttr"
-                        | "WarnUnusedResultAttr"
-                        | "DeprecatedAttr"
-                )
+fn strip_comments(nodes: &[Value]) -> Cow<'_, [Value]> {
+    let executable = |c: &&Value| {
+        !matches!(
+            c["kind"].as_str(),
+            Some(
+                "FullComment"
+                    | "OverrideAttr"
+                    | "FinalAttr"
+                    | "AlwaysInlineAttr"
+                    | "WarnUnusedResultAttr"
+                    | "DeprecatedAttr"
             )
-        })
-        .cloned()
-        .collect()
+        )
+    };
+    // Borrow the common contiguous run, including bodies flanked by attributes.
+    let mut span = 0..0;
+    for (i, node) in nodes.iter().enumerate() {
+        if executable(&node) {
+            if span.is_empty() {
+                span.start = i;
+            } else if span.end != i {
+                return Cow::Owned(nodes.iter().filter(executable).cloned().collect());
+            }
+            span.end = i + 1;
+        }
+    }
+    Cow::Borrowed(&nodes[span])
 }
 
 fn negated_unsigned_field(n: &Value, record: &str) -> Option<(String, String)> {
@@ -4570,7 +4580,7 @@ fn walk_decl(
 fn inspect_chunk(
     root: &Path,
     part: &str,
-    files: &BTreeMap<PathBuf, Vec<String>>,
+    files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
     state: &mut Extraction,
 ) -> Result<(), serde_json::Error> {
@@ -4581,9 +4591,7 @@ fn inspect_chunk(
         return Ok(());
     };
     let path = Path::new(f);
-    let selected = files
-        .get(path)
-        .is_some_and(|offsets| offsets.iter().any(|s| part.contains(s)));
+    let selected = files.get(path).is_some_and(|offsets| offsets.matches(part));
     // The copied record or enum may live in another header with no target of its own.
     // Ignore unsupported unrelated declarations and leave their IDs unknown.
     let has_default = path.starts_with(root)
@@ -4679,24 +4687,17 @@ pub fn extract_with_primary_methods<R: BufRead>(
                 .or_insert(Some(*t));
         }
     }
-    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((path, _, _, offset), slot) in &wanted {
-        if slot.is_some() {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push(format!("\"offset\": {offset}"));
-        }
-    }
+    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
+        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
+    ));
     let mut state = Extraction::default();
     let mut chunk = String::new();
-    let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let start = chunk.len();
+        if reader.read_line(&mut chunk)? == 0 {
             break;
         }
-        chunk.push_str(&line);
+        let line = &chunk[start..];
         if line == "}\n" || line == "}" {
             inspect_chunk(root, &chunk, &files, &wanted, &mut state)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -4772,15 +4773,9 @@ pub fn extract(
                 .or_insert(Some(*t));
         }
     }
-    let mut files = BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((path, _, _, offset), slot) in &wanted {
-        if slot.is_some() {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push(format!("\"offset\": {offset}"));
-        }
-    }
+    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
+        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
+    ));
     let mut state = Extraction::default();
     for part in ast.split_inclusive("\n}\n") {
         inspect_chunk(root, part, &files, &wanted, &mut state)?;
@@ -4792,6 +4787,41 @@ pub fn extract(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strip_comments_borrows_contiguous_children_and_preserves_order_across_gaps() {
+        let nodes = [
+            json!({"kind": "FullComment"}),
+            json!({"kind": "ParmVarDecl"}),
+            json!({"kind": "CompoundStmt", "inner": [{"kind": "FullComment"}]}),
+            json!({"kind": "FinalAttr"}),
+            json!({"kind": "OverrideAttr"}),
+            json!({}),
+            json!({"kind": "UnknownAttr"}),
+        ];
+        assert!(matches!(strip_comments(&nodes[3..5]), Cow::Borrowed([])));
+        let Cow::Borrowed(body) = strip_comments(&nodes[..5]) else {
+            panic!("contiguous children should not be cloned");
+        };
+        assert!(std::ptr::eq(body, &nodes[1..3]));
+        assert_eq!(
+            strip_comments(&nodes).as_ref(),
+            [
+                nodes[1].clone(),
+                nodes[2].clone(),
+                nodes[5].clone(),
+                nodes[6].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn member_reader_rejects_invalid_utf8_even_in_unselected_chunks() {
+        let reader = std::io::BufReader::with_capacity(1, &b"{\n}\n{\n\xff\n}"[..]);
+        let err = extract_from_reader(Path::new("/"), reader, &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     #[test]
     fn booleans_reject_effectful_rhs_and_unrelated_receivers() {
         let value = json!({"kind":"ImplicitCastExpr","type":{"qualType":"bool"},"castKind":"LValueToRValue",
@@ -6723,6 +6753,12 @@ void c11(void* self, int b);
             let extracted =
                 extract_from_reader(dir.path(), std::io::Cursor::new(e2e_json.as_bytes()), &refs)
                     .unwrap();
+            let fragmented =
+                std::io::BufReader::with_capacity(7, e2e_json.trim_end_matches('\n').as_bytes());
+            assert_eq!(
+                extract_from_reader(dir.path(), fragmented, &refs).unwrap(),
+                extracted
+            );
             assert_eq!(
                 extracted.get("clang:e2e_nz"),
                 Some(&Member::Getter(Read::Predicate(Predicate::And(

@@ -6,9 +6,9 @@ use contracts_antt::AnTTRunner;
 use contracts_boundaries::load_registry;
 use contracts_gate::{evaluate_coverage_gate, CoverageGateReport, CoverageGateRequest};
 use contracts_incremental::{
-    compare_clean_and_incremental, load_replay_bundle, replay_bundle,
-    run_incremental_pass_parallel, BudgetThresholds, EquivalenceReport, IncrementalPassConfig,
-    ProofScope, ReplayOptions, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+    compare_clean_and_incremental, replay_bundle_with_manifest, run_incremental_pass_parallel,
+    BudgetThresholds, EquivalenceReport, IncrementalPassConfig, ProofScope, ReplayOptions,
+    ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, load_config, reject_symlink_ancestors, sha256_file,
@@ -181,6 +181,20 @@ fn probe_git_revision_and_dirty(repo_root: &Path) -> (String, bool) {
         .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
 
     (rev, dirty)
+}
+
+// The gate reopens both paths. Its equivalence result includes both bundle
+// digests and must describe exactly the snapshots reconciled with live checks.
+fn require_same_replays(
+    reconciled: &EquivalenceReport,
+    gate: Option<&EquivalenceReport>,
+) -> Result<(), SeastarError> {
+    if gate != Some(reconciled) {
+        return Err(SeastarError::FullVerify(
+            "coverage gate replay differs from reconciled bundles".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Execute Seastar's complete 6-profile source verification, clean-vs-incremental
@@ -531,12 +545,11 @@ pub fn run_seastar_full_verification(
         expected_toolkit_digest: Some(toolchain.toolkit_digest.clone()),
         include_dirs: cfg.project.source_roots.clone(),
     };
-    let clean = replay_bundle(&clean_bundle_dir, &replay_opts)?;
-    let warm = replay_bundle(&incremental_bundle_dir, &replay_opts)?;
-
     let (equivalence, subsystem_coverage, scoped_obligations) = {
-        let (_, _, clean_manifest) = load_replay_bundle(&clean_bundle_dir)?;
-        let (_, _, inc_manifest) = load_replay_bundle(&incremental_bundle_dir)?;
+        // Compare the exact snapshots from strict replay and release both before the gate.
+        let (clean, clean_manifest) = replay_bundle_with_manifest(&clean_bundle_dir, &replay_opts)?;
+        let (warm, inc_manifest) =
+            replay_bundle_with_manifest(&incremental_bundle_dir, &replay_opts)?;
         let cold = catalog.reconcile(&clean_manifest.targets)?;
         let stats = catalog.reconcile(&inc_manifest.targets)?;
         if cold.evidence_coverage != stats.evidence_coverage
@@ -598,6 +611,7 @@ pub fn run_seastar_full_verification(
     }
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
+    require_same_replays(&equivalence, gate_report.equivalence.as_ref())?;
 
     let progress = gate_report.progress.clone();
     let overall_verdict = gate_report.overall_verdict;
@@ -662,4 +676,26 @@ pub fn run_seastar_full_verification(
         &report.gate_report,
     )?;
     Ok(report)
+}
+
+#[test]
+fn gate_must_replay_both_reconciled_snapshots() {
+    let reconciled = EquivalenceReport {
+        schema_version: 1,
+        kind: "equivalence".into(),
+        equivalent: true,
+        clean_bundle_sha256: "1".repeat(64),
+        incremental_bundle_sha256: "2".repeat(64),
+        checked_profile_count: 1,
+        checked_target_pairs: 1,
+        mismatches: Vec::new(),
+    };
+    assert!(require_same_replays(&reconciled, Some(&reconciled)).is_ok());
+    assert!(require_same_replays(&reconciled, None).is_err());
+    let mut changed = reconciled.clone();
+    changed.incremental_bundle_sha256 = "3".repeat(64);
+    assert!(require_same_replays(&reconciled, Some(&changed)).is_err());
+    changed = reconciled.clone();
+    changed.clean_bundle_sha256 = "4".repeat(64);
+    assert!(require_same_replays(&reconciled, Some(&changed)).is_err());
 }

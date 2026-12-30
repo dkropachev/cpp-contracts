@@ -30,6 +30,7 @@ use contracts_verify::{
     },
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::BufReader,
@@ -39,6 +40,36 @@ use std::{
 };
 
 const CHUNK_SIZE: usize = 300;
+
+/// Hash the canonical JSON array in theorem order without retaining its records.
+struct ExitTargetDigest {
+    digest: Sha256,
+    count: usize,
+}
+
+impl ExitTargetDigest {
+    fn new() -> Self {
+        Self {
+            digest: Sha256::new_with_prefix(b"["),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, mut record: Value) -> Result<(), contracts_schema::SchemaError> {
+        if self.count != 0 {
+            self.digest.update(b",");
+        }
+        record.sort_all_objects();
+        serde_json::to_writer(&mut self.digest, &record)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> (usize, String) {
+        self.digest.update(b"]");
+        (self.count, format!("{:x}", self.digest.finalize()))
+    }
+}
 
 /// Source TUs that require generated headers absent in source-only checkouts
 /// (when `builds == None`).
@@ -637,7 +668,6 @@ pub(crate) fn verify(
     chunk_receipts_raw.sort_by_key(|(idx, _, _)| *idx);
 
     let mut class_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut target_records = Vec::with_capacity(verified_items.len());
     let mut all_theorems: Vec<String> = Vec::with_capacity(verified_items.len());
     let mut chunk_receipts = Vec::with_capacity(chunk_receipts_raw.len());
     for (_, receipt, theorems) in chunk_receipts_raw {
@@ -718,6 +748,7 @@ pub(crate) fn verify(
     let mut closed_verified_count = 0usize;
     let mut cyclic_verified_count = 0usize;
 
+    let mut target_records = ExitTargetDigest::new();
     for (item, theorem) in verified_items.iter().zip(all_theorems.iter()) {
         *class_counts
             .entry(item.obligation.exit_class.as_str().to_string())
@@ -755,9 +786,10 @@ pub(crate) fn verify(
             "closure_verified": is_closed,
             "progress_tier": prog.as_ref().map(|p| p.tier.as_str()),
             "theorem": theorem,
-        }));
+        }))?;
         progress_obligations.push(prog);
     }
+    let (verified_count, exit_targets_sha256) = target_records.finish();
 
     let progress_summary = json!({
         "discharged_by_safety": false,
@@ -777,7 +809,7 @@ pub(crate) fn verify(
             "profile": profile,
             "progress_summary": &progress_summary,
             "closure_summary": &closure_summary,
-            "verified_count": target_records.len(),
+            "verified_count": verified_count,
         }),
     )
     .map_err(fail)?;
@@ -800,9 +832,6 @@ pub(crate) fn verify(
     }
 
     let inc_tree_sha = include_tree_sha256(root, &flags)?;
-    let verified_count = target_records.len();
-    let exit_targets_sha256 = canonical_json_sha256(&target_records)?;
-    drop(target_records);
     let evidence = json!({
         "profile": profile,
         "compiler": compiler,
@@ -1036,6 +1065,25 @@ pub(crate) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_target_digest_matches_canonical_arrays() {
+        let records = [
+            json!({"z": [{"b": 1, "a": 2}], "a": null}),
+            json!({"name": "λ\n\"", "flags": [true, false]}),
+            json!({"empty": []}),
+        ];
+        for len in 0..=records.len() {
+            let mut digest = ExitTargetDigest::new();
+            for record in &records[..len] {
+                digest.push(record.clone()).unwrap();
+            }
+            assert_eq!(
+                digest.finish(),
+                (len, canonical_json_sha256(&records[..len]).unwrap())
+            );
+        }
+    }
 
     #[test]
     fn real_seastar_exits_verification_and_replay() {
