@@ -696,11 +696,18 @@ impl<'a> BoundaryMatcher<'a> {
             }
         }
         if scanned != 0 && source_files.len() == 1 {
-            let _ =
-                self.scan_budget
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                        Some(remaining.saturating_sub(scanned))
-                    });
+            let mut remaining = self.scan_budget.load(Ordering::Relaxed);
+            while remaining != 0 {
+                match self.scan_budget.compare_exchange_weak(
+                    remaining,
+                    remaining.saturating_sub(scanned),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => remaining = current,
+                }
+            }
         }
         matched
     }
