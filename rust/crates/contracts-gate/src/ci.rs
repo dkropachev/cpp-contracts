@@ -11,7 +11,7 @@ use contracts_boundaries::{
     diff_registries, load_registry, parse_registry_toml, DiffReport,
 };
 use contracts_incremental::{
-    contracts_verify_source_check, evaluate_budgets, peak_rss_kib, run_incremental_pass_parallel,
+    evaluate_budgets, peak_rss_kib, run_source_contracts_ci,
     select_affected_by_changed_files, BudgetEvaluation, BudgetThresholds, IncrementalPassConfig,
     PhaseTelemetry, ProofScope, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
@@ -528,28 +528,26 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
             };
 
             let workers = req.max_workers.max(1);
-            let pass_res =
-                run_incremental_pass_parallel(&inc_cfg, workers, contracts_verify_source_check)?;
-            incremental_telemetry = Some(pass_res.telemetry.clone());
+            let telemetry = run_source_contracts_ci(&inc_cfg, workers)?;
 
             if req.budget_check {
                 let thresholds = req
                     .budget_thresholds
                     .clone()
                     .unwrap_or_default();
-                let eval = if pass_res.cache_hits == 0 {
-                    evaluate_budgets(&pass_res.telemetry, None, None, &thresholds)?
+                let eval = if telemetry.cache_hits == 0 {
+                    evaluate_budgets(&telemetry, None, None, &thresholds)?
                 } else {
                     // When cache is warm, construct a valid synthetic cold reference
                     // using measured elapsed and evaluate this pass as incremental/warm.
                     let synthetic_cold = PhaseTelemetry::from_measured(
-                        pass_res.telemetry.elapsed_ms,
-                        pass_res.telemetry.peak_memory_kib,
+                        telemetry.elapsed_ms,
+                        telemetry.peak_memory_kib,
                         0,
-                        (pass_res.cache_hits + pass_res.cache_misses).max(1),
+                        (telemetry.cache_hits + telemetry.cache_misses).max(1),
                         false,
                     )?;
-                    evaluate_budgets(&synthetic_cold, None, Some(&pass_res.telemetry), &thresholds)?
+                    evaluate_budgets(&synthetic_cold, None, Some(&telemetry), &thresholds)?
                 };
                 if !eval.passed {
                     for v in &eval.violations {
@@ -564,6 +562,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
                 }
                 budget_evaluation = Some(eval);
             }
+            incremental_telemetry = Some(telemetry);
         } else if req.budget_check {
             let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             let telem = PhaseTelemetry::from_measured(

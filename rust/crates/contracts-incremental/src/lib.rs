@@ -37,7 +37,7 @@ pub use runner::{
     build_verification_target_from_closure, contracts_verify_source_check,
     default_source_contract_check, run_and_verify_incremental_equivalence, run_incremental_pass,
     run_incremental_pass_parallel, run_incremental_pass_parallel_with_preflight,
-    run_targets_incremental_parallel,
+    run_source_contracts_ci, run_targets_incremental_parallel,
     target_check_output_from_verdict, verify_equivalence_with_contracts_verify,
     verify_targets_with_contracts_verify, verify_with_contracts_verify,
     verify_with_contracts_verify_custom, DirectTargetPassConfig, IncrementalPassConfig,
