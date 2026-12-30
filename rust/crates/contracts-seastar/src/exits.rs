@@ -984,12 +984,6 @@ pub(crate) fn replay(
                     let path = if Path::new(key).is_absolute() {
                         Path::new(key).canonicalize().map_err(fail)?
                     } else {
-                        if Path::new(key)
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
-                        {
-                            return Err(fail(format!("invalid exits dep path {key}")));
-                        }
                         let canon = root.join(key).canonicalize().map_err(fail)?;
                         if !canon.starts_with(root) {
                             return Err(fail(format!("exits dep path escapes root: {key}")));
