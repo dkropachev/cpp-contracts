@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod evidence;
 pub mod getter_backend;
+pub mod kernel_abi;
 pub mod projection;
 pub mod members;
 pub mod model;

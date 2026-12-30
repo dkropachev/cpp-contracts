@@ -171,6 +171,110 @@ pub enum Commands {
 
     /// Analyze feature interference matrices, plan sound minimal builds, and shrink to user-specific usage (#185, #339)
     Features(FeaturesArgs),
+
+    /// Validate Linux Kernel ABI contracts, export seccomp profiles, audit async rings, and run live kernel conformance probes (#595)
+    KernelAbi(KernelAbiArgs),
+}
+
+/// Default fail-closed seccomp action override for `contracts kernel-abi export-seccomp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SeccompActionArg {
+    Errno,
+    KillProcess,
+}
+
+impl SeccompActionArg {
+    pub const fn as_scmp_action(self) -> &'static str {
+        match self {
+            Self::Errno => "SCMP_ACT_ERRNO",
+            Self::KillProcess => "SCMP_ACT_KILL_PROCESS",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct KernelAbiArgs {
+    #[command(subcommand)]
+    pub command: KernelAbiCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KernelAbiCommand {
+    /// Validate a formal Linux Kernel ABI contract (`kernel-abi.toml`) fail-closed
+    Validate {
+        /// Path to `kernel-abi.toml`
+        #[arg(long)]
+        contract: PathBuf,
+
+        /// Output format override (human, json, markdown)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Export a canonical Docker/OCI seccomp JSON allowlist bound to `kernel-abi.toml`
+    ExportSeccomp {
+        /// Path to `kernel-abi.toml`
+        #[arg(long)]
+        contract: PathBuf,
+
+        /// Destination file path for the generated seccomp JSON profile
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Override default fail-closed seccomp action (`errno` or `kill-process`)
+        #[arg(long, value_enum)]
+        default_action: Option<SeccompActionArg>,
+
+        /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Execute live standalone Linux host/AWS kernel conformance probes and emit a sealed receipt
+    Check {
+        /// Path to `kernel-abi.toml`
+        #[arg(long)]
+        contract: PathBuf,
+
+        /// Optional destination path to write sealed `KernelConformanceReceipt` JSON atomically
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Allow probes blocked by container sandboxes (`EPERM`/`ENOSYS`) without failing the receipt (never fakes `passed`)
+        #[arg(long)]
+        allow_sandbox_skip: bool,
+
+        /// Output format override (human, json, markdown)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Audit caller-side async-ring buffer lifetime, alignment, and error-handling invariants
+    Audit {
+        /// Path to `kernel-abi.toml`
+        #[arg(long)]
+        contract: PathBuf,
+
+        /// Optional path to project `boundaries.toml` to verify async-ring boundary coverage
+        #[arg(long)]
+        boundaries: Option<PathBuf>,
+
+        /// Optional path to caller-side `AsyncBufferLifetimeEvidence` JSON
+        #[arg(long)]
+        evidence: Option<PathBuf>,
+
+        /// Skip on-disk source path existence verification
+        #[arg(long)]
+        no_path_check: bool,
+
+        /// Optional destination path to write sealed `AsyncBufferLifetimeAuditReport` JSON atomically
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
 }
 
 #[derive(Debug, Args)]
