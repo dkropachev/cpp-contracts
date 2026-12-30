@@ -315,6 +315,10 @@ pub fn build_delegated_verify_args(
     if args.feature_plan {
         sub.push("--feature-plan".to_string());
     }
+    if let Some(ref shard) = args.shard {
+        sub.push("--shard".to_string());
+        sub.push(shard.clone());
+    }
     if !args.verify_dep.is_empty() {
         sub.push("--verify-dep".to_string());
         sub.push(args.verify_dep.join(","));
@@ -634,6 +638,63 @@ fn clean_package_in_shared_target(
     let _ = cmd.output();
 }
 
+fn parse_shard_spec(raw: &str) -> Result<(usize, usize), String> {
+    let (k_str, n_str) = raw
+        .split_once('/')
+        .ok_or_else(|| format!("invalid --shard `{raw}`: expected `K/N` (1-indexed)"))?;
+    let k: usize = k_str
+        .parse()
+        .map_err(|_| format!("invalid --shard `{raw}`: shard index `{k_str}` is not a positive integer"))?;
+    let n: usize = n_str
+        .parse()
+        .map_err(|_| format!("invalid --shard `{raw}`: shard count `{n_str}` is not a positive integer"))?;
+    if n == 0 || k == 0 || k > n {
+        return Err(format!(
+            "invalid --shard `{raw}`: require 1 <= K <= N with N >= 1"
+        ));
+    }
+    Ok((k, n))
+}
+
+fn select_feature_plan_profiles(
+    configured: Vec<(String, String)>,
+    requested_profile: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if requested_profile == "default" {
+        return Ok(configured);
+    }
+    if let Some(found) = configured
+        .iter()
+        .find(|(name, cargo_prof)| name == requested_profile || cargo_prof == requested_profile)
+        .cloned()
+    {
+        return Ok(vec![found]);
+    }
+    let declared: Vec<&str> = configured.iter().map(|(n, _)| n.as_str()).collect();
+    Err(format!(
+        "unknown --profile `{requested_profile}` for --feature-plan (declared: {})",
+        declared.join(", ")
+    ))
+}
+
+fn shard_feature_plan_requests<T>(requests: Vec<T>, shard: Option<&str>) -> Result<Vec<T>, String> {
+    let Some(spec) = shard else {
+        return Ok(requests);
+    };
+    let (k, n) = parse_shard_spec(spec)?;
+    let selected: Vec<T> = requests
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| (idx % n == k - 1).then_some(item))
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "--shard `{spec}` selected 0 feature-plan cells; reduce shard count N"
+        ));
+    }
+    Ok(selected)
+}
+
 fn verify_rust_manifest(
     cli: &Cli,
     root: &Path,
@@ -712,11 +773,16 @@ fn verify_rust_manifest(
             profiles.push(("rust-dev".to_string(), "dev".to_string()));
             profiles.push(("rust-release".to_string(), "release".to_string()));
         }
+        let profiles = select_feature_plan_profiles(profiles, &args.profile)?;
         // With Cargo unification probes disabled, only fingerprints and labels
         // depend on the profile. Share just the projected requests for this run.
         let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
+        let planned = shard_feature_plan_requests(planned, args.shard.as_deref())?;
         (profiles, planned)
     } else {
+        if args.shard.is_some() {
+            return Err("--shard is only supported together with --feature-plan".to_string());
+        }
         let cargo_profile = match args.profile.as_str() {
             "default" | "rust-dev" | "dev" => "dev",
             "rust-release" | "release" => "release",
@@ -1014,11 +1080,19 @@ fn verify_rust_manifest(
     }
 
     let suite_label = if args.feature_plan {
-        format!(
-            "rust-source:feature-plan:{}cells:excluded_unstable={}",
-            cell_count,
-            excluded_unstable_features.len()
-        )
+        if let Some(ref shard) = args.shard {
+            format!(
+                "rust-source:feature-plan:shard={shard}:{}cells:excluded_unstable={}",
+                cell_count,
+                excluded_unstable_features.len()
+            )
+        } else {
+            format!(
+                "rust-source:feature-plan:{}cells:excluded_unstable={}",
+                cell_count,
+                excluded_unstable_features.len()
+            )
+        }
     } else if !args.features.is_empty() || args.no_default_features {
         format!(
             "rust-source:{}:features={}:no_default={}",
@@ -1471,5 +1545,66 @@ required-features = ["extra"]
 
         let resolved_c = resolve_cache_root(Some(&explicit_cache), tmp.path(), &work).unwrap();
         assert_eq!(resolved_c, explicit_cache);
+    }
+
+    #[test]
+    fn feature_plan_profile_selection_and_sharding_partition_disjointly() {
+        let configured = vec![
+            ("rust-dev".to_string(), "dev".to_string()),
+            ("rust-release".to_string(), "release".to_string()),
+        ];
+        assert_eq!(
+            select_feature_plan_profiles(configured.clone(), "default").unwrap(),
+            configured
+        );
+        assert_eq!(
+            select_feature_plan_profiles(configured.clone(), "rust-dev").unwrap(),
+            vec![("rust-dev".to_string(), "dev".to_string())]
+        );
+        assert_eq!(
+            select_feature_plan_profiles(configured.clone(), "release").unwrap(),
+            vec![("rust-release".to_string(), "release".to_string())]
+        );
+        assert!(select_feature_plan_profiles(configured, "unknown").is_err());
+
+        for bad in ["0/2", "3/2", "1/0", "abc", "1/", "/2"] {
+            assert!(parse_shard_spec(bad).is_err(), "expected error for {bad}");
+        }
+
+        let all: Vec<usize> = (0..45).collect();
+        let s1 = shard_feature_plan_requests(all.clone(), Some("1/3")).unwrap();
+        let s2 = shard_feature_plan_requests(all.clone(), Some("2/3")).unwrap();
+        let s3 = shard_feature_plan_requests(all.clone(), Some("3/3")).unwrap();
+        assert_eq!(s1.len(), 15);
+        assert_eq!(s2.len(), 15);
+        assert_eq!(s3.len(), 15);
+        let mut combined: Vec<usize> = [s1, s2, s3].concat();
+        combined.sort();
+        assert_eq!(combined, all);
+
+        assert!(shard_feature_plan_requests(vec![1usize], Some("2/2")).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = Cli::try_parse_from([
+            "contracts",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "verify",
+            "--manifest-path",
+            "Cargo.toml",
+            "--feature-plan",
+            "--profile",
+            "rust-release",
+            "--shard",
+            "2/3",
+        ])
+        .unwrap();
+        let crate::cli::Commands::Verify(ref vargs) = cli.command else {
+            panic!("expected Verify command");
+        };
+        let mapped = build_delegated_verify_args(&cli, vargs, tmp.path()).unwrap();
+        assert!(mapped.contains(&"--feature-plan".to_string()));
+        assert!(mapped.contains(&"--shard".to_string()));
+        assert!(mapped.contains(&"2/3".to_string()));
     }
 }

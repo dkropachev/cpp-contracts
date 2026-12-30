@@ -70,6 +70,7 @@ pub struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// Initialize contracts.toml, contracts/boundaries.toml, and CI workflow
     Init(InitArgs),
@@ -589,9 +590,13 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub no_default_features: bool,
 
-    /// Execute verification across the minimal FIM feature cover from `contracts.toml` across all declared profiles (#502 C-1)
+    /// Execute verification across the minimal FIM feature cover from `contracts.toml` across all declared profiles (or a single `--profile` when specified) (#502 C-1)
     #[arg(long)]
     pub feature_plan: bool,
+
+    /// Optional deterministic 1-indexed shard `K/N` (`1 <= K <= N`) for partitioning `--feature-plan` cells across parallel CI workers
+    #[arg(long)]
+    pub shard: Option<String>,
 
     /// Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph (#503 C-2)
     #[arg(long, value_delimiter = ',')]
