@@ -2071,6 +2071,7 @@ pub fn check_record(report: &Value) -> Result<()> {
     if source["symbol_outcome"] != "conditional"
         || backend["scope"] != scope
         || data["projection_binding"] != binding
+        || data["actions_bytes"].as_u64().is_none()
         || backend["evidence_sha256"] != canonical_json_sha256(data)?
         || artifacts["checked"] != artifacts["checked.verdict"]
         || ["checked", "checked.theorem"].iter().any(|k| {
