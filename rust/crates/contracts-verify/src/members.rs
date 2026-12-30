@@ -380,6 +380,29 @@ pub fn candidate(t: &TargetBlock) -> bool {
                 }
             }
         }
+        // RAII move assignment (`if (this != &x) { ... } return *this;`) requiring `&self != &x`.
+        if !t.bind.qualifiers.is_static
+            && !t.bind.qualifiers.is_const
+            && move_transfer_clauses(&c.text).is_some_and(|(param, _)| {
+                t.requires()
+                    .iter()
+                    .any(|req| req.text == format!("&self != &{param}"))
+            })
+        {
+            if let Some((ret, rest)) = split_signature(&t.bind.canonical_signature) {
+                if (ret == "void" || lvalue_ref_type(ret))
+                    && split_params_and_suffix(rest).is_some_and(|(list, _)| {
+                        split_top_level_params(list).is_some_and(|ps| {
+                            ps.len() == 1
+                                && !ps[0].starts_with("const ")
+                                && ps[0].ends_with(" &&")
+                        })
+                    })
+                {
+                    return true;
+                }
+            }
+        }
         // `return std::exchange(self.f, val)` ensuring `result == old(self.f) && self.f == val`.
         if !t.bind.qualifiers.is_static
             && !t.bind.qualifiers.is_const
@@ -806,10 +829,10 @@ fn write_sequence(
                 )
             }
         };
-        if expected
-            .remove(key.as_str())
-            .is_some_and(|want| name != want)
-        {
+        if expected.remove(key.as_str()).is_some_and(|want| match value {
+            Initial::Zero => !matches!(want, "0" | "nullptr"),
+            _ => name != want,
+        }) {
             return None;
         }
         body = format!("sequence ({body}) (write (literal {slot}) ({expr}))");
@@ -848,6 +871,15 @@ pub fn equation_for_target(t: &TargetBlock, member: &Member, clause: &str) -> Op
             .requires()
             .iter()
             .any(|req| req.text == format!("self.{f} != nullptr"))
+        {
+            return None;
+        }
+    }
+    if let Member::MoveAssign { param, .. } = member {
+        if !t
+            .requires()
+            .iter()
+            .any(|req| req.text == format!("&self != &{param}"))
         {
             return None;
         }
@@ -1351,7 +1383,7 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             )
         }
         Member::Constructor { parameters, fields } => write_sequence(parameters, fields, clause)?,
-        Member::MoveConstructor { param, transfers } => {
+        Member::MoveConstructor { param, transfers } | Member::MoveAssign { param, transfers } => {
             let (want_param, expected) = move_transfer_clauses(clause)?;
             if want_param != *param || expected.is_empty() || transfers.is_empty() {
                 return None;
@@ -1393,7 +1425,15 @@ pub fn equation(member: &Member, clause: &str) -> Option<Equation> {
             if matched != expected.len() {
                 return None;
             }
-            (body, result, names)
+            if matches!(member, Member::MoveAssign { .. }) {
+                (
+                    format!("branch (input 0) ({body}) skip"),
+                    format!("cond (truth (args 0)) ({result}) m"),
+                    names,
+                )
+            } else {
+                (body, result, names)
+            }
         }
         Member::ExchangeField {
             field,
@@ -2958,6 +2998,80 @@ void p4(void* self);
     assert!(equation(&swap_m, "self._bufp == old(x._bufp) && x._bufp == old(self._bufp)").is_none());
     let noop_true_res = equation_for_target(&parsed_pr485.target_blocks[2], &Member::NoOp, "true").unwrap();
 
+    // PR #488: MoveAssign (`if (this != &x) { ... } return *this;`) requiring `&self != &x`,
+    // and Constructor with `nullptr` for `Initial::Zero`.
+    let sc_pr488 = r#"
+//@ target demo::tbuf::operator=(demo::tbuf &&) noexcept
+//@ bind {"canonical_signature": "demo::tbuf &(demo::tbuf &&) noexcept", "id": "clang:pr488_ma", "owner": {"column": 1, "file": "include/a.hh", "line": 1, "offset": 0}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires &self != &x
+//@ ensures self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0
+//@ throws false
+//@ modifies self
+//@ modifies x
+void* q1(void* self, void* x) noexcept;
+
+//@ target demo::tbuf::operator=(demo::tbuf &&) noexcept
+//@ bind {"canonical_signature": "demo::tbuf &(demo::tbuf &&) noexcept", "id": "clang:pr488_ma_bad", "owner": {"column": 1, "file": "include/a.hh", "line": 2, "offset": 10}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0
+//@ throws false
+//@ modifies self
+//@ modifies x
+void* q2(void* self, void* x) noexcept;
+
+//@ target demo::fmap::fmap() noexcept
+//@ bind {"canonical_signature": "void () noexcept", "id": "clang:pr488_fm", "owner": {"column": 1, "file": "include/a.hh", "line": 3, "offset": 20}, "ownership": "definition", "profiles": {}, "qualifiers": {"const": false, "exception_specification": 4, "ref": "none", "static": false}, "template_context": [], "template_parameters": [], "toolchain": "tc"}
+//@ status ready
+//@ requires true
+//@ ensures self._addr == nullptr && self._length == 0
+//@ throws false
+//@ modifies self
+void q3(void* self) noexcept;
+"#;
+    let parsed_pr488 = contracts_sidecar::parse_sidecar_str(
+        "include/a.hh.contracts.hpp",
+        sc_pr488,
+        Some("include/a.hh"),
+    )
+    .unwrap();
+    let ma_m = Member::MoveAssign {
+        param: "x".into(),
+        transfers: std::collections::BTreeMap::from([
+            ("_buffer".into(), Initial::Zero),
+            ("_size".into(), Initial::Zero),
+        ]),
+    };
+    let fm_m = Member::Constructor {
+        parameters: vec![],
+        fields: std::collections::BTreeMap::from([
+            ("_addr".into(), Initial::Zero),
+            ("_length".into(), Initial::Zero),
+        ]),
+    };
+    assert!(candidate(&parsed_pr488.target_blocks[0]));
+    assert!(!candidate(&parsed_pr488.target_blocks[1]));
+    assert!(candidate(&parsed_pr488.target_blocks[2]));
+    let ma_res = equation_for_target(
+        &parsed_pr488.target_blocks[0],
+        &ma_m,
+        "self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0",
+    )
+    .unwrap();
+    assert!(equation_for_target(
+        &parsed_pr488.target_blocks[1],
+        &ma_m,
+        "self._buffer == old(x._buffer) && x._buffer == nullptr && self._size == old(x._size) && x._size == 0",
+    )
+    .is_none());
+    let fm_res = equation_for_target(
+        &parsed_pr488.target_blocks[2],
+        &fm_m,
+        "self._addr == nullptr && self._length == 0",
+    )
+    .unwrap();
+
     if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_some() {
         let mut code = String::new();
         let mut project = contracts_antt::AnTTProjectInput::new("member_cmp_test");
@@ -3005,6 +3119,8 @@ void p4(void* self);
             &cond_deref_res,
             &swap_res,
             &noop_true_res,
+            &ma_res,
+            &fm_res,
         ]
         .into_iter()
         .enumerate()
@@ -3019,7 +3135,7 @@ void p4(void* self);
             .verify_project(&project)
             .unwrap();
         assert_eq!(receipt.verdict, contracts_antt::DualKernelVerdict::Passed);
-        assert_eq!(receipt.dual_kernel.axioms_none_count, 43);
+        assert_eq!(receipt.dual_kernel.axioms_none_count, 45);
     }
 }
 
