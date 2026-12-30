@@ -5,7 +5,7 @@ use regex::Regex;
 use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::model::{BoundaryEntry, BoundaryRegistry};
@@ -536,7 +536,7 @@ type WholeFileIndex<'a> = HashMap<&'a str, Vec<usize>>;
 pub struct BoundaryMatcher<'a> {
     registry: &'a BoundaryRegistry,
     rules: Vec<Rule>,
-    saw_single_file: AtomicBool,
+    scan_budget: AtomicUsize,
     whole_files: OnceLock<WholeFileIndex<'a>>,
     entries_by_id: HashMap<&'a str, &'a BoundaryEntry>,
     generated_paths: HashSet<String>,
@@ -545,6 +545,7 @@ pub struct BoundaryMatcher<'a> {
 impl<'a> BoundaryMatcher<'a> {
     pub fn new(registry: &'a BoundaryRegistry) -> Self {
         let mut generated_paths = HashSet::new();
+        let mut scan_budget = 0;
         let rules = registry
             .entries
             .iter()
@@ -556,6 +557,9 @@ impl<'a> BoundaryMatcher<'a> {
                     }
                     has_whole_file |= source.scope == "whole-file";
                 }
+                if has_whole_file {
+                    scan_budget += entry.sources.len();
+                }
                 Rule {
                     name: NameRule::new(entry),
                     has_whole_file,
@@ -564,7 +568,7 @@ impl<'a> BoundaryMatcher<'a> {
             .collect();
         Self {
             registry,
-            saw_single_file: AtomicBool::new(false),
+            scan_budget: AtomicUsize::new(scan_budget),
             whole_files: OnceLock::new(),
             rules,
             entries_by_id: registry
@@ -588,13 +592,14 @@ impl<'a> BoundaryMatcher<'a> {
         normalize_target_source_path(source_file, repo_root, &self.generated_paths)
     }
 
-    // A one-shot caller cannot amortize an index. Use a direct scan until
-    // the second single-file lookup. OnceLock publishes only registry data.
+    // Wait until single-file queries have scanned the equivalent of a full
+    // pass over eligible sources. Cheap early hits can stay on the direct path.
+    // The counter only guides setup. OnceLock publishes the registry data.
     fn single_file_index(&self) -> Option<&WholeFileIndex<'a>> {
         if let Some(files) = self.whole_files.get() {
             return Some(files);
         }
-        if !self.saw_single_file.swap(true, Ordering::Relaxed) {
+        if self.scan_budget.load(Ordering::Relaxed) != 0 {
             return None;
         }
         Some(self.whole_files.get_or_init(|| {
@@ -654,6 +659,7 @@ impl<'a> BoundaryMatcher<'a> {
         // walking overlapping lists of positions for every supplied path.
         let indexed = LazyCell::new(|| self.indexed_positions(source_files, repo_root));
         let mut cursor = 0;
+        let mut scanned = 0;
         let files = LazyCell::new(|| {
             source_files
                 .iter()
@@ -667,11 +673,15 @@ impl<'a> BoundaryMatcher<'a> {
                 }
                 return positions.get(cursor) == Some(&index);
             }
-            !source_files.is_empty()
-                && entry
-                    .sources
-                    .iter()
-                    .any(|s| s.scope == "whole-file" && files.contains(&s.path))
+            if source_files.is_empty() {
+                return false;
+            }
+            let hit = entry
+                .sources
+                .iter()
+                .position(|s| s.scope == "whole-file" && files.contains(&s.path));
+            scanned += hit.map_or(entry.sources.len(), |i| i + 1);
+            hit.is_some()
         };
         for (index, entry) in self.registry.entries.iter().enumerate() {
             if seen.contains(entry.id.as_str()) {
@@ -684,6 +694,13 @@ impl<'a> BoundaryMatcher<'a> {
                 matched.push(entry);
                 seen.insert(entry.id.as_str());
             }
+        }
+        if scanned != 0 && source_files.len() == 1 {
+            let _ =
+                self.scan_budget
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                        Some(remaining.saturating_sub(scanned))
+                    });
         }
         matched
     }
@@ -726,11 +743,35 @@ mod tests {
             matcher.match_target(&["demo::tls::send".into()], &files[..1], None, root);
             matcher.match_target(&[], &files, None, root);
         }
-        assert!(!matcher.saw_single_file.load(Ordering::Relaxed));
+        assert_eq!(matcher.scan_budget.load(Ordering::Relaxed), 1);
         for indexed in [false, true] {
             let hits = matcher.match_target(&[], &files[..1], None, root);
             assert_eq!(hits, [&registry.entries[0]]);
             assert_eq!(matcher.whole_files.get().is_some(), indexed);
         }
+    }
+
+    #[test]
+    fn early_whole_file_hits_do_not_trigger_a_full_index_build() {
+        let mut registry =
+            parse_registry_toml(include_str!("../tests/fixtures/native-boundaries.toml")).unwrap();
+        let sources = &mut registry.entries[0].sources;
+        let first = sources[0].clone();
+        for i in 0..100 {
+            let mut source = first.clone();
+            source.path = format!("src/z{i:02}.cc");
+            sources.push(source);
+        }
+        let matcher = BoundaryMatcher::new(&registry);
+        let root = Path::new(".");
+        let files = [first.path];
+        let hits = matcher.match_target(&[], &files, None, root);
+        assert_eq!(hits, [&registry.entries[0]]);
+        let mut report = crate::build_compliant_template(&registry, false);
+        report["targets"] = serde_json::json!([{"file":files[0], "verdict":"proved"}]);
+        let audit = matcher.evaluate_report(&report, root, false).unwrap();
+        assert_eq!(audit.violations[0].code, "forbidden_verdict");
+        assert_eq!(matcher.scan_budget.load(Ordering::Relaxed), 99);
+        assert!(matcher.whole_files.get().is_none());
     }
 }

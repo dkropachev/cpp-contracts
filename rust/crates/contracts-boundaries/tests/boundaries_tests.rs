@@ -657,7 +657,10 @@ fn overlapping_files_match_once_and_keep_late_hits() {
         .collect();
     reg.entries.push(other);
     let matcher = contracts_boundaries::BoundaryMatcher::new(&reg);
-    // Warm the single-file index, then skip early positions by ID and name.
+    // Scan every source once, then skip early indexed positions by ID and name.
+    assert!(matcher
+        .match_target(&[], &["unlisted.cc".into()], None, tmp.path())
+        .is_empty());
     let first = matcher.match_target(&[], &files[..1], None, tmp.path());
     assert_eq!(first.len(), 8);
     let indexed = matcher.match_target(&["ffi/1".into()], &files[..1], Some("ffi/0"), tmp.path());
