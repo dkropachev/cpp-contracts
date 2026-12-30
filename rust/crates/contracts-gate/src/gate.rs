@@ -21,6 +21,7 @@ use contracts_boundaries::{
     build_compliant_template, diff_registries, evaluate_report, load_registry, BoundaryMatcher,
     BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
 };
+use contracts_frontend_rust::{validate_coverage, WorkspaceCoverageReport};
 use contracts_incremental::{
     compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
     load_replay_bundle, replay_bundle, BudgetEvaluation, BudgetThresholds, BundleManifest,
@@ -267,6 +268,11 @@ pub struct CoverageGateRequest {
     pub warm_replay: bool,
     pub budget_thresholds: Option<BudgetThresholds>,
     pub budget_evaluation: Option<BudgetEvaluation>,
+    /// Optional live compiler-extracted Rust workspace coverage report used to
+    /// reconcile every in-scope Rust definition when a repository has no C++ sidecars.
+    pub rust_coverage_report: Option<WorkspaceCoverageReport>,
+    /// Optional path to a JSON `WorkspaceCoverageReport` file (validated symlink-free).
+    pub rust_coverage_path: Option<PathBuf>,
 }
 
 impl CoverageGateRequest {
@@ -300,6 +306,8 @@ impl CoverageGateRequest {
             warm_replay: false,
             budget_thresholds: None,
             budget_evaluation: None,
+            rust_coverage_report: None,
+            rust_coverage_path: None,
         }
     }
 }
@@ -620,12 +628,13 @@ struct LiveTargetInfo {
     qualified_name: String,
     source_file: String,
     status: AnnotationStatus,
+    require_exact_source_file: bool,
 }
 
 type LiveTargetsByProfile = BTreeMap<String, BTreeMap<String, LiveTargetInfo>>;
 
 // A canonical domain regression has no production body. Keep its kernel
-// result out of the Seastar coverage numerator even when a caller supplies
+// result out of ANY repository's coverage numerator even when a caller supplies
 // a fresh target ID, model digest, profile and pair of agreeing bundles.
 fn domain_fixture_digests() -> Result<HashSet<String>, GateError> {
     use contracts_incremental::contracts_verify::{
@@ -644,7 +653,7 @@ fn domain_fixture_digests() -> Result<HashSet<String>, GateError> {
         .collect()
 }
 
-fn seastar_proof_input_error(
+fn bundle_proof_input_error(
     inputs: &BTreeMap<String, Value>,
     fixtures: &HashSet<String>,
 ) -> Option<&'static str> {
@@ -661,7 +670,7 @@ fn seastar_proof_input_error(
     }
 }
 
-fn check_seastar_proof_inputs<'a>(
+fn check_bundle_proof_inputs<'a>(
     bundle: &'a BundleManifest,
     accepted: &mut HashSet<(&'a str, &'a str)>,
 ) -> Result<Vec<GateBlocker>, GateError> {
@@ -674,7 +683,7 @@ fn check_seastar_proof_inputs<'a>(
         ) {
             continue;
         }
-        let Some(code) = seastar_proof_input_error(&target.generated_inputs, &fixtures) else {
+        let Some(code) = bundle_proof_input_error(&target.generated_inputs, &fixtures) else {
             accepted.insert((&target.profile_id, &target.target_id));
             continue;
         };
@@ -694,6 +703,176 @@ fn check_seastar_proof_inputs<'a>(
             .with_target(first)
         })
         .collect())
+}
+
+fn load_rust_coverage_report(
+    req: &CoverageGateRequest,
+) -> Result<Option<WorkspaceCoverageReport>, GateError> {
+    let report = if let Some(ref explicit) = req.rust_coverage_report {
+        Some(explicit.clone())
+    } else if let Some(ref path) = req.rust_coverage_path {
+        let full = if path.is_absolute() {
+            path.clone()
+        } else {
+            req.repo_root.join(path)
+        };
+        reject_symlink_ancestors(&full, None)?;
+        let raw = read_regular_to_string(&full)?;
+        let parsed: WorkspaceCoverageReport = serde_json::from_str(&raw)?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if let Some(ref cov) = report {
+        validate_coverage(cov, None).map_err(|e| {
+            GateError::Integrity(format!("invalid Rust workspace coverage report: {e}"))
+        })?;
+    }
+    Ok(report)
+}
+
+fn match_rust_coverage_profile<'a>(
+    cov: &'a WorkspaceCoverageReport,
+    declared_pid: &str,
+    declared_cfg: Option<&ProfileConfig>,
+) -> Option<&'a contracts_frontend_rust::ProfileCoverage> {
+    if let Some(p) = cov.profiles.iter().find(|p| p.id == declared_pid) {
+        return Some(p);
+    }
+    if let Some(cfg) = declared_cfg {
+        if let Some(ref cargo_prof) = cfg.cargo_profile {
+            if let Some(p) = cov.profiles.iter().find(|p| p.id == *cargo_prof) {
+                return Some(p);
+            }
+        }
+        if let Some(ref mode) = cfg.mode {
+            if let Some(p) = cov
+                .profiles
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(mode))
+            {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(stripped) = declared_pid.strip_prefix("rust-") {
+        if let Some(p) = cov.profiles.iter().find(|p| p.id == stripped) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn expand_live_rust_targets_by_profile(
+    cov: &WorkspaceCoverageReport,
+    declared_profiles: &[String],
+    declared_map: &BTreeMap<String, ProfileConfig>,
+) -> (LiveTargetsByProfile, usize, usize, usize, Vec<GateBlocker>) {
+    let mut per_profile: LiveTargetsByProfile = BTreeMap::new();
+    let mut total_expanded = 0usize;
+    let mut unique_defs: BTreeMap<String, AnnotationStatus> = BTreeMap::new();
+    let mut blockers = Vec::new();
+
+    for pid in declared_profiles {
+        let mut bucket = BTreeMap::new();
+        match match_rust_coverage_profile(cov, pid, declared_map.get(pid)) {
+            None => {
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "unexamined-rust-coverage-profile",
+                        format!(
+                            "declared profile `{pid}` is missing from the Rust workspace coverage inventory"
+                        ),
+                    )
+                    .with_profile(pid.clone()),
+                );
+            }
+            Some(prof) => {
+                for (def_id, def) in &prof.definitions {
+                    let status = if def
+                        .annotation
+                        .as_deref()
+                        .is_some_and(|a| !a.trim().is_empty() && a.trim() != "pending")
+                    {
+                        AnnotationStatus::Ready
+                    } else {
+                        AnnotationStatus::Pending
+                    };
+                    let entry = unique_defs
+                        .entry(def_id.clone())
+                        .or_insert(AnnotationStatus::Ready);
+                    if status == AnnotationStatus::Pending {
+                        *entry = AnnotationStatus::Pending;
+                    }
+                    bucket.insert(
+                        def_id.clone(),
+                        LiveTargetInfo {
+                            qualified_name: def.name.clone(),
+                            source_file: def.unit.clone(),
+                            status,
+                            require_exact_source_file: false,
+                        },
+                    );
+                    total_expanded += 1;
+                }
+            }
+        }
+        per_profile.insert(pid.clone(), bucket);
+    }
+
+    let ready = unique_defs
+        .values()
+        .filter(|&&s| s == AnnotationStatus::Ready)
+        .count();
+    let pending = unique_defs.len() - ready;
+    (per_profile, total_expanded, ready, pending, blockers)
+}
+
+fn has_live_rust_sources(
+    repo_root: &Path,
+    source_roots: &[String],
+    exclude_prefixes: &[String],
+) -> bool {
+    let mut stack: Vec<PathBuf> = source_roots.iter().map(|r| repo_root.join(r)).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(repo_root) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if exclude_prefixes
+                .iter()
+                .any(|p| rel_posix == *p || rel_posix.starts_with(&format!("{p}/")))
+            {
+                continue;
+            }
+            let Ok(emeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if emeta.file_type().is_symlink() {
+                continue;
+            }
+            if emeta.file_type().is_dir() {
+                stack.push(path);
+            } else if emeta.file_type().is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("rs")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Expand live parsed sidecars across `declared_profiles`, strictly respecting
@@ -734,6 +913,7 @@ fn expand_live_targets_by_profile(
                         qualified_name: tgt.qualified_name.clone(),
                         source_file: sc.source_relpath.clone(),
                         status: tgt.status,
+                        require_exact_source_file: true,
                     },
                 );
                 total_expanded += 1;
@@ -769,17 +949,22 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         ));
     }
 
-    // 2. Scan ALL live sidecars fail-closed (symlink-safe, orphan-safe, #229 disjoint).
+    // 2. Scan ALL live sidecars fail-closed (symlink-safe, orphan-safe, #229 disjoint),
+    //    or load and validate a compiler-extracted Rust workspace coverage inventory.
     let scan_opts = ScanOptions {
         source_roots: req.source_roots.clone(),
         exclude_prefixes: req.exclude_prefixes.clone(),
         paths: Vec::new(),
     };
     let (sidecars, backlog) = scan_and_parse(&req.repo_root, &scan_opts)?;
-    let (live_by_profile, expanded_entries) =
+    let (mut live_by_profile, mut expanded_entries) =
         expand_live_targets_by_profile(&sidecars, &declared_profiles)?;
 
-    let annotation_readiness = GateAnnotationReadiness {
+    let rust_coverage = load_rust_coverage_report(req)?;
+    let mut rust_inventory_blockers = Vec::new();
+    let mut using_rust_inventory = false;
+
+    let mut annotation_readiness = GateAnnotationReadiness {
         sidecar_files: backlog.sidecar_files,
         sidecars_with_targets: backlog.sidecars_with_targets,
         type_blocks: backlog.type_blocks,
@@ -793,6 +978,21 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         subsystems: backlog.subsystems,
     };
 
+    if expanded_entries == 0 {
+        if let Some(ref cov) = rust_coverage {
+            using_rust_inventory = true;
+            let (rust_by_profile, rust_expanded, rust_ready, rust_pending, rust_blockers) =
+                expand_live_rust_targets_by_profile(cov, &declared_profiles, declared_map);
+            live_by_profile = rust_by_profile;
+            expanded_entries = rust_expanded;
+            annotation_readiness.total_targets = rust_ready + rust_pending;
+            annotation_readiness.ready = rust_ready;
+            annotation_readiness.pending = rust_pending;
+            annotation_readiness.expanded_profile_target_entries = expanded_entries;
+            rust_inventory_blockers = rust_blockers;
+        }
+    }
+
     // 3. Load and validate #219 boundary registry fail-closed.
     let reg_path =
         resolve_boundary_registry_path(&req.repo_root, req.boundary_registry_path.as_deref())?;
@@ -802,7 +1002,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let matcher = BoundaryMatcher::new(&registry);
 
     let mut boundary_violations: Vec<PolicyViolation> = Vec::new();
-    let mut blockers: Vec<GateBlocker> = Vec::new();
+    let mut blockers: Vec<GateBlocker> = rust_inventory_blockers;
 
     // Anti-hollowing diff against optional canonical baseline registry.
     if let Some(ref canon_path) = req.canonical_boundary_registry_path {
@@ -871,6 +1071,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
 
     record_revision(req.top_level_source_revision.as_deref(), "request")?;
+    if let Some(ref cov) = rust_coverage {
+        record_revision(cov.source_revision.as_deref(), "rust_coverage_report")?;
+        if cov.source_dirty == Some(true) {
+            any_dirty = true;
+        }
+    }
 
     let replay_opts = ReplayOptions {
         verify_against_source: Some(req.repo_root.clone()),
@@ -1015,16 +1221,20 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         equivalence = Some(eq);
     }
 
-    let mut accepted_seastar_inputs = HashSet::new();
+    let has_replay_bundle = inc_manifest.is_some() || clean_manifest.is_some();
+    let mut accepted_bundle_inputs = HashSet::new();
+    // Enforce production AnTT proof inputs and reject canonical domain fixtures
+    // across ALL repositories (C++ and Rust), not only Seastar.
+    if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
+        blockers.extend(check_bundle_proof_inputs(
+            bundle,
+            &mut accepted_bundle_inputs,
+        )?);
+    }
+
     // A Seastar summary alone is not evidence of a clean and incremental run.
     // Preserve the no-input inventory diagnostics for the bounded PR lane.
     if registry.kind == SEASTAR_REGISTRY_KIND {
-        if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
-            blockers.extend(check_seastar_proof_inputs(
-                bundle,
-                &mut accepted_seastar_inputs,
-            )?);
-        }
         for (id, expected) in seastar_declared_profiles() {
             if !declared_map.get(&id).is_some_and(|p| {
                 p.std == expected.std
@@ -1196,15 +1406,33 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         ));
     }
 
-    // 7. Enforce pending == 0 across all live sidecars.
+    // 7. Enforce pending == 0 across all live targets (C++ sidecars or Rust coverage).
     if annotation_readiness.pending > 0 {
+        let kind_label = if using_rust_inventory {
+            "live Rust workspace definition(s) lack ready `#[contract(...)]` annotations"
+        } else {
+            "live sidecar target(s) still have `//@ status pending`"
+        };
         blockers.push(GateBlocker::policy(
             "pending-annotations",
-            format!(
-                "{} live sidecar target(s) still have `//@ status pending`",
-                annotation_readiness.pending
-            ),
+            format!("{} {kind_label}", annotation_readiness.pending),
         ));
+    }
+
+    // Fail closed if the repository has live Rust sources under `source_roots`
+    // but neither C++ sidecars nor a verified `WorkspaceCoverageReport` was supplied.
+    if expanded_entries == 0 && !using_rust_inventory {
+        if has_live_rust_sources(&req.repo_root, &req.source_roots, &req.exclude_prefixes) {
+            blockers.push(GateBlocker::incomplete(
+                "missing-live-rust-inventory",
+                "repository contains live `.rs` files under configured source_roots, but no verified Rust WorkspaceCoverageReport (--rust-coverage) was supplied; self-reported function subsets cannot establish whole-project completeness",
+            ));
+        } else {
+            blockers.push(GateBlocker::incomplete(
+                "missing-live-target-inventory",
+                "repository has neither live C++ sidecar targets nor a verified Rust workspace coverage inventory; whole-project completeness cannot be established",
+            ));
+        }
     }
 
     // 8. Reconcile EVERY declared profile against ALL live sidecar targets for that profile.
@@ -1370,21 +1598,43 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             }
         }
 
-        // Reconcile EVERY live sidecar target against this examined profile!
+        // Reconcile EVERY live target (C++ sidecar or Rust workspace definition)
+        // against this examined profile.
+        let mut reported_by_qname: BTreeMap<&str, &ProfileReportTarget> = BTreeMap::new();
+        for f in &pr.functions {
+            reported_by_qname
+                .entry(f.qualified_name.as_str())
+                .or_insert(f);
+        }
+
         let mut missing_live = 0usize;
+        let mut pending_live = 0usize;
         let mut checked_count = 0usize;
         let mut verdict_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut matched_reported_ids: HashSet<&str> = HashSet::new();
 
         for (tid, live_t) in live_targets {
-            match reported_by_tid.get(tid.as_str()) {
+            let matched_rep = reported_by_tid.get(tid.as_str()).copied().or_else(|| {
+                if !live_t.require_exact_source_file {
+                    reported_by_qname.get(live_t.qualified_name.as_str()).copied()
+                } else {
+                    None
+                }
+            });
+            match matched_rep {
                 None => {
                     missing_live += 1;
                     if missing_live <= 20 {
+                        let source_kind = if live_t.require_exact_source_file {
+                            "live sidecar target"
+                        } else {
+                            "live Rust definition"
+                        };
                         blockers.push(
                             GateBlocker::policy(
                                 "unchecked-covered-target",
                                 format!(
-                                    "live sidecar target `{}` ({}) in `{}` was omitted from profile `{pid}` report",
+                                    "{source_kind} `{}` ({}) in `{}` was omitted from profile `{pid}` report",
                                     live_t.qualified_name, tid, live_t.source_file
                                 ),
                             )
@@ -1394,12 +1644,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     }
                 }
                 Some(rep) => {
-                    // Enforce exact qualified_name and source_file consistency against live sidecar (prevents spoofing)!
+                    matched_reported_ids.insert(rep.target_id.as_str());
+                    // Enforce exact qualified_name (and source_file for sidecars) to prevent spoofing!
                     if rep.qualified_name != live_t.qualified_name
-                        || rep.source_file != live_t.source_file
+                        || (live_t.require_exact_source_file
+                            && rep.source_file != live_t.source_file)
                     {
                         return Err(GateError::Integrity(format!(
-                            "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live sidecar has (`{}`, `{}`)",
+                            "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live inventory has (`{}`, `{}`)",
                             rep.qualified_name,
                             rep.source_file,
                             live_t.qualified_name,
@@ -1407,26 +1659,29 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         )));
                     }
 
-                    // Live pending sidecar overrides any stale ready claim in report!
+                    // Live pending target overrides any stale ready claim in report!
                     if live_t.status == AnnotationStatus::Pending {
-                        blockers.push(
-                            GateBlocker::policy(
-                                "pending-annotations",
-                                format!(
-                                    "live sidecar target `{}` ({}) is `pending` in profile `{pid}`",
-                                    live_t.qualified_name, tid
-                                ),
-                            )
-                            .with_profile(pid.clone())
-                            .with_target(tid.clone()),
-                        );
+                        pending_live += 1;
+                        if pending_live <= 20 {
+                            blockers.push(
+                                GateBlocker::policy(
+                                    "pending-annotations",
+                                    format!(
+                                        "live target `{}` ({}) is `pending` in profile `{pid}`",
+                                        live_t.qualified_name, tid
+                                    ),
+                                )
+                                .with_profile(pid.clone())
+                                .with_target(tid.clone()),
+                            );
+                        }
                     }
-                    let rejected = registry.kind == SEASTAR_REGISTRY_KIND
+                    let rejected = has_replay_bundle
                         && matches!(
                             rep.proof_status,
                             ProofStatus::Conditional | ProofStatus::Proved
                         )
-                        && !accepted_seastar_inputs.contains(&(pid.as_str(), tid.as_str()));
+                        && !accepted_bundle_inputs.contains(&(pid.as_str(), rep.target_id.as_str()));
                     let outcome = if rejected {
                         ProofStatus::Unproved
                     } else {
@@ -1436,7 +1691,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     all_verdicts.insert(outcome);
 
                     match outcome {
-                        // The input validation above reports these failures by profile.
+                        // The bundle proof-input validation above reports these failures by profile.
                         ProofStatus::Unproved if rejected => {}
                         ProofStatus::Proved | ProofStatus::Conditional => {
                             checked_count += 1;
@@ -1461,9 +1716,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
                     // Match EVERY live target against #219 boundary registry regardless of whether
                     // rep.assumptions is empty, populating exact assumption categories/descriptions!
+                    let boundary_file = if live_t.require_exact_source_file {
+                        &live_t.source_file
+                    } else {
+                        &rep.source_file
+                    };
                     let matched = matcher.match_target(
                         std::slice::from_ref(&live_t.qualified_name),
-                        std::slice::from_ref(&live_t.source_file),
+                        std::slice::from_ref(boundary_file),
                         None,
                         &req.repo_root,
                     );
@@ -1495,8 +1755,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
                         all_boundary_audit_targets.push(json!({
                             "target": live_t.qualified_name,
-                            "file": live_t.source_file,
-                            "verdict": rep.proof_status.to_string(),
+                            "file": boundary_file,
+                            "verdict": outcome.to_string(),
                             "assumptions": assumption_objs,
                             "progress": rep.progress.as_ref().map(|p| json!({
                                 "outcome": p.outcome.to_string(),
@@ -1517,37 +1777,38 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 GateBlocker::policy(
                     "unchecked-covered-target",
                     format!(
-                        "profile `{pid}` omitted {missing_live} total live sidecar target(s) (first 20 listed)"
+                        "profile `{pid}` omitted {missing_live} total live target(s) (first 20 listed)"
+                    ),
+                )
+                .with_profile(pid.clone()),
+            );
+        }
+        if pending_live > 20 {
+            blockers.push(
+                GateBlocker::policy(
+                    "pending-annotations",
+                    format!(
+                        "profile `{pid}` has {pending_live} total live pending target(s) (first 20 listed)"
                     ),
                 )
                 .with_profile(pid.clone()),
             );
         }
 
-        // For bundle-backed Rust repositories (which use inline Rust contract
-        // attributes / rustc_driver inventories rather than C++ `.contracts.hpp`
-        // sidecars), reconcile every reported function target directly against
-        // proof-status policy and the `#219` boundary registry.
-        if live_targets.is_empty() && !req.require_seastar_registry && !pr.functions.is_empty() {
+        // Reject reported targets that do not exist in the live Rust inventory
+        // (prevents synthetic fixture/model IDs from inflating Rust proof counts).
+        if using_rust_inventory {
+            let mut unknown_count = 0usize;
             for rep in &pr.functions {
-                *verdict_counts
-                    .entry(rep.proof_status.to_string())
-                    .or_insert(0) += 1;
-                all_verdicts.insert(rep.proof_status);
-                match rep.proof_status {
-                    ProofStatus::Proved | ProofStatus::Conditional => {
-                        checked_count += 1;
-                    }
-                    ProofStatus::Unproved
-                    | ProofStatus::Violated
-                    | ProofStatus::Unsupported
-                    | ProofStatus::ToolError => {
+                if !matched_reported_ids.contains(rep.target_id.as_str()) {
+                    unknown_count += 1;
+                    if unknown_count <= 20 {
                         blockers.push(
                             GateBlocker::policy(
-                                "proof-not-passing",
+                                "unknown-target-not-in-live-inventory",
                                 format!(
-                                    "target `{}` ({}) in profile `{pid}` has non-passing proof_status `{}`",
-                                    rep.qualified_name, rep.target_id, rep.proof_status
+                                    "reported target `{}` ({}) in profile `{pid}` does not match any live Rust workspace definition",
+                                    rep.qualified_name, rep.target_id
                                 ),
                             )
                             .with_profile(pid.clone())
@@ -1555,85 +1816,27 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         );
                     }
                 }
-                let matched = matcher.match_target(
-                    std::slice::from_ref(&rep.qualified_name),
-                    std::slice::from_ref(&rep.source_file),
-                    None,
-                    &req.repo_root,
+            }
+            if unknown_count > 20 {
+                blockers.push(
+                    GateBlocker::policy(
+                        "unknown-target-not-in-live-inventory",
+                        format!(
+                            "profile `{pid}` reported {unknown_count} target(s) absent from the live Rust workspace inventory (first 20 listed)"
+                        ),
+                    )
+                    .with_profile(pid.clone()),
                 );
-                if !matched.is_empty() {
-                    let mut req_assumption_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-                    for entry in &matched {
-                        for ra in &entry.required_assumptions {
-                            req_assumption_meta.insert(
-                                ra.id.as_str(),
-                                (ra.category.as_str(), ra.description.as_str()),
-                            );
-                        }
-                    }
-                    let assumption_objs: Vec<Value> = rep
-                        .assumptions
-                        .iter()
-                        .map(|a| {
-                            let (cat, desc) = req_assumption_meta
-                                .get(a.as_str())
-                                .copied()
-                                .unwrap_or(("unrecognized", "Reported assumption"));
-                            json!({
-                                "id": a,
-                                "category": cat,
-                                "description": desc,
-                            })
-                        })
-                        .collect();
-                    all_boundary_audit_targets.push(json!({
-                        "target": rep.qualified_name,
-                        "file": rep.source_file,
-                        "verdict": rep.proof_status.to_string(),
-                        "assumptions": assumption_objs,
-                        "progress": rep.progress.as_ref().map(|p| json!({
-                            "outcome": p.outcome.to_string(),
-                            "discharged_by_safety": p.discharged_by_safety,
-                            "premises": p.premises,
-                        })).unwrap_or_else(|| json!({
-                            "outcome": "unproved",
-                            "discharged_by_safety": false,
-                            "premises": ["safety verification never discharges progress"],
-                        })),
-                    }));
-                }
             }
         }
-
-        let effective_expected = if live_targets.is_empty() && !req.require_seastar_registry {
-            pr.functions.len()
-        } else {
-            live_targets.len()
-        };
-        let effective_ready = if live_targets.is_empty() && !req.require_seastar_registry {
-            pr.functions
-                .iter()
-                .filter(|f| f.annotation_status == AnnotationStatus::Ready)
-                .count()
-        } else {
-            live_ready
-        };
-        let effective_pending = if live_targets.is_empty() && !req.require_seastar_registry {
-            pr.functions
-                .iter()
-                .filter(|f| f.annotation_status == AnnotationStatus::Pending)
-                .count()
-        } else {
-            live_pending
-        };
 
         profile_summaries.push(ProfileGateSummary {
             profile_id: pid.clone(),
             status: pr.status.clone(),
             configuration_fingerprint: pr.configuration_fingerprint.clone(),
-            live_expected_targets: effective_expected,
-            ready_targets: effective_ready,
-            pending_targets: effective_pending,
+            live_expected_targets: live_targets.len(),
+            ready_targets: live_ready,
+            pending_targets: live_pending,
             checked_targets: checked_count,
             missing_live_targets: missing_live,
             unobserved_source_files: pr.unobserved_source_files.clone(),
@@ -1902,7 +2105,7 @@ mod proof_input_tests {
     fn relabeling_a_domain_example_does_not_change_the_kernel_input() {
         let fixtures = domain_fixture_digests().unwrap();
         assert_eq!(
-            seastar_proof_input_error(&BTreeMap::new(), &fixtures),
+            bundle_proof_input_error(&BTreeMap::new(), &fixtures),
             Some("missing-antt-proof-input")
         );
         for &domain in VerificationDomain::ALL {
@@ -1917,7 +2120,7 @@ mod proof_input_tests {
                 ("antt_receipt_sha256".into(), json!("b".repeat(64))),
             ]);
             assert_eq!(
-                seastar_proof_input_error(&inputs, &fixtures),
+                bundle_proof_input_error(&inputs, &fixtures),
                 Some("domain-fixture-as-proof"),
                 "{domain:?}"
             );

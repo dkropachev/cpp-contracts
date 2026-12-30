@@ -656,7 +656,7 @@ where
             };
 
             let storable = match cfg.proof_scope {
-                ProofScope::Full => {
+                ProofScope::Full | ProofScope::SourceProofs => {
                     matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
                 }
                 ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
@@ -1320,7 +1320,7 @@ where
             };
 
             let storable = match cfg.proof_scope {
-                ProofScope::Full => {
+                ProofScope::Full | ProofScope::SourceProofs => {
                     matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
                 }
                 ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
@@ -2003,7 +2003,7 @@ where
             premises: premises.clone(),
         };
         let storable = match cfg.proof_scope {
-            ProofScope::Full => {
+            ProofScope::Full | ProofScope::SourceProofs => {
                 matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
             }
             ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,

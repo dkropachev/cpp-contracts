@@ -8,6 +8,7 @@ description = "Complete-coverage CI gate, PR incremental CI runner, and consolid
 [dependencies]
 chrono = { workspace = true }
 contracts-boundaries = { workspace = true }
+contracts-frontend-rust = { workspace = true }
 contracts-incremental = { workspace = true }
 contracts-schema = { workspace = true }
 contracts-sidecar = { workspace = true }

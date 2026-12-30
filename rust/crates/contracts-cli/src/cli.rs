@@ -86,10 +86,6 @@ pub enum Commands {
     /// Run Seastar C++ pilot, core-suite, coverage, and embedded asset checks.
     Seastar(contracts_seastar::cli::Args),
 
-    /// Run or gate the Scylla Rust driver contract suites.
-    #[cfg(target_os = "linux")]
-    Scylla(contracts_scylla::cli::Args),
-
     /// Extract durable multi-profile C++/Rust function inventory
     Inventory(InventoryArgs),
 
@@ -238,7 +234,7 @@ pub enum FeaturesCommand {
         #[arg(long)]
         consumer_manifest: Option<PathBuf>,
 
-        /// Concrete features enabled by the consumer (e.g. `scylla/rustls-023`)
+        /// Concrete features enabled by the consumer (e.g. `my_crate/tls`)
         #[arg(long = "feature")]
         features: Vec<String>,
 
@@ -402,6 +398,10 @@ pub struct InventoryArgs {
     /// Expected SHA-256 hex digest of pinned rustc_driver binary
     #[arg(long)]
     pub driver_sha256: Option<String>,
+
+    /// Emit a sealed Rust `WorkspaceCoverageReport` JSON file (consumable by `contracts gate --rust-coverage`)
+    #[arg(long)]
+    pub workspace_coverage: Option<PathBuf>,
 
     /// Output format override (human, json)
     #[arg(long, value_enum)]
@@ -711,6 +711,10 @@ pub struct GateArgs {
     /// Optional explicit boundary audit report JSON file
     #[arg(long)]
     pub boundary_report: Option<PathBuf>,
+
+    /// Path to a compiler-extracted Rust WorkspaceCoverageReport JSON for live Rust target reconciliation
+    #[arg(long)]
+    pub rust_coverage: Option<PathBuf>,
 
     /// Skip on-disk source path existence verification on boundary registry
     #[arg(long)]

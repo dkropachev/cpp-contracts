@@ -40,6 +40,7 @@ pub const VALID_STRATEGIES: &[&str] = &["shared", "async", "modular", "bounded",
 #[serde(rename_all = "kebab-case")]
 pub enum ProofScope {
     Full,
+    SourceProofs,
     SourceContracts,
 }
 
@@ -47,6 +48,7 @@ impl std::fmt::Display for ProofScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Full => f.write_str("full"),
+            Self::SourceProofs => f.write_str("source-proofs"),
             Self::SourceContracts => f.write_str("source-contracts"),
         }
     }
@@ -475,11 +477,11 @@ impl CacheEntry {
         }
 
         match self.proof_scope {
-            ProofScope::Full => {
+            ProofScope::Full | ProofScope::SourceProofs => {
                 if !matches!(self.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
                     return Err(IncrementalError::Validation(format!(
-                        "cannot store non-passing outcome `{}` in full-scope evidence cache",
-                        self.outcome
+                        "cannot store non-passing outcome `{}` in `{}` evidence cache",
+                        self.outcome, self.proof_scope
                     )));
                 }
                 if self.outcome == ProofStatus::Proved && !self.assumptions.is_empty() {

@@ -47,8 +47,7 @@ For C++ inventory and IR extraction, point `LIBCLANG_LIBRARY` to pinned Clang
 22.1.8 or allow `--container auto` (default) to delegate toolchain-dependent
 commands to the pinned proof image (`--rm --network none`).
 
-The workspace and both pilots (`contracts-seastar` and `contracts-scylla`) are
-100% native Rust with zero Python code or packaging.
+The workspace is 100% native Rust with zero Python code or packaging.
 
 ### 3. Rust MIR Extractor Driver (`cpp-contracts-rustc-driver`)
 

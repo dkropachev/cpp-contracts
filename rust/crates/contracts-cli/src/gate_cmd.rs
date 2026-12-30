@@ -176,6 +176,7 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.require_all_profiles = true;
     req.clean_reference_bundle = args.clean_reference.clone();
     req.incremental_bundle = args.incremental.clone();
+    req.rust_coverage_path = args.rust_coverage.clone();
     req.validate_boundary_paths = !args.no_path_check;
 
     let mut budget_thresholds = BudgetThresholds::default();

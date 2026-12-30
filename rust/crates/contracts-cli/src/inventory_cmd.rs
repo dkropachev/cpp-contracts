@@ -12,11 +12,14 @@ use contracts_frontend_cpp::{
     load_compile_commands, merge_cross_profile_variants, CombinedDurableInventory, LibClang,
     ProfileInventory, ProfileSpec, ScopeFilter,
 };
-use contracts_frontend_rust::{partition_feature_space, FeatureSpace, PinnedDriver};
+use contracts_frontend_rust::{
+    inventory_workspace_coverage, partition_feature_space, FeatureSpace, PinnedDriver,
+    WorkspaceCoverageConfig, PINNED_NIGHTLY,
+};
 use contracts_schema::{
-    canonical_json_sha256, discover_config, load_config, reject_symlink_ancestors,
-    to_pretty_canonical_json_string, AnnotationStatus, ContractsConfig, ExitCode, ProjectLanguage,
-    ProofStatus, RunManager, SchemaError,
+    atomic_write_json, canonical_json_sha256, discover_config, load_config,
+    reject_symlink_ancestors, to_pretty_canonical_json_string, AnnotationStatus, ContractsConfig,
+    ExitCode, ProjectLanguage, ProofStatus, RunManager, SchemaError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -560,12 +563,31 @@ fn run_rust_inventory<W1: Write, W2: Write>(
     let repo_root = ctx.repo_root;
     let cfg = ctx.cfg;
 
-    let driver_path = args.driver.clone().or_else(|| {
-        std::env::var("CPP_CONTRACTS_RUSTC_DRIVER")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-    });
+    let driver_path = args
+        .driver
+        .clone()
+        .or_else(|| {
+            std::env::var("CPP_CONTRACTS_RUSTC_DRIVER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var("CPP_CONTRACTS_DRIVER_BIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                let sibling = exe
+                    .parent()?
+                    .parent()?
+                    .parent()?
+                    .join("driver/target/debug/cpp-contracts-rustc-driver");
+                sibling.is_file().then_some(sibling)
+            })
+        });
     let host_has_driver = driver_path
         .as_deref()
         .map(Path::is_file)
@@ -578,6 +600,104 @@ fn run_rust_inventory<W1: Write, W2: Write>(
     }
 
     let manifest_path = repo_root.join("Cargo.toml");
+
+    // Emit a sealed 2-profile Rust WorkspaceCoverageReport JSON when `--workspace-coverage` is requested.
+    if let Some(ref cov_out) = args.workspace_coverage {
+        let Some(ref dpath) = driver_path else {
+            let _ = writeln!(
+                err,
+                "contracts inventory: `--workspace-coverage` requires `--driver <PATH>` or `CPP_CONTRACTS_DRIVER_BIN`"
+            );
+            return ExitCode::ToolOrIntegrityError;
+        };
+        if let Err(e) = PinnedDriver::locate_and_pin(dpath, args.driver_sha256.as_deref()) {
+            let _ = writeln!(err, "contracts inventory: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        let packages: Vec<String> = if let Some(c) = cfg {
+            if let Some(ref fcfg) = c.features {
+                if !fcfg.packages.is_empty() {
+                    fcfg.packages.clone()
+                } else {
+                    match rust::select(repo_root, c.project.source_roots.as_slice()) {
+                        Ok(sel) => sel.packages,
+                        Err(e) => {
+                            let _ = writeln!(err, "contracts inventory: {e}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    }
+                }
+            } else {
+                match rust::select(repo_root, c.project.source_roots.as_slice()) {
+                    Ok(sel) => sel.packages,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts inventory: {e}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                }
+            }
+        } else {
+            match rust::select(repo_root, &[]) {
+                Ok(sel) => sel.packages,
+                Err(e) => {
+                    let _ = writeln!(err, "contracts inventory: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        };
+
+        let verifier_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let candidate = exe.parent()?.parent()?.parent()?.parent()?.to_path_buf();
+                candidate
+                    .join("rust/driver/Cargo.toml")
+                    .is_file()
+                    .then_some(candidate)
+            })
+            .unwrap_or_else(|| repo_root.to_path_buf());
+        let mut cov_cfg = WorkspaceCoverageConfig::new(&manifest_path, verifier_root, packages);
+        cov_cfg.toolchain = PINNED_NIGHTLY.to_string();
+        cov_cfg.driver_binary = Some(dpath.clone());
+        let report = match inventory_workspace_coverage(&cov_cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts inventory: Rust workspace coverage failed: {e}"
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        let target_out = if cov_out.is_absolute() {
+            cov_out.clone()
+        } else {
+            repo_root.join(cov_out)
+        };
+        if let Err(e) = atomic_write_json(&target_out, &report) {
+            let _ = writeln!(
+                err,
+                "contracts inventory: failed to write workspace coverage report `{}`: {e}",
+                target_out.display()
+            );
+            return ExitCode::ToolOrIntegrityError;
+        }
+        if fmt == OutputFormat::Json {
+            if let Ok(s) = to_pretty_canonical_json_string(&report) {
+                let _ = write!(out, "{s}");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "Rust workspace coverage written to `{}` (profiles={}, whole_driver={}, fingerprint={})",
+                target_out.display(),
+                report.profiles.len(),
+                report.whole_driver,
+                report.fingerprint
+            );
+        }
+        return ExitCode::Pass;
+    }
     let selection = if driver_path.is_some() {
         let roots = cfg
             .map(|c| c.project.source_roots.as_slice())

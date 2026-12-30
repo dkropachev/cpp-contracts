@@ -80,7 +80,7 @@ jobs:
             -e PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin" \
             "$PROOF_IMAGE" \
             cargo-contracts --container never --root /source --output /source/build/contracts-pr \
-              verify --suite all --profile rust-dev --json
+              verify --manifest-path /source/Cargo.toml --package downstream_rust_example --profile rust-dev --json
       - name: Retain immutable proof evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -126,7 +126,7 @@ jobs:
             -e PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin" \
             "$PROOF_IMAGE" \
             cargo-contracts --container never --root /source --output /source/build/contracts-nightly \
-              verify --suite all --profile rust-release --json
+              verify --manifest-path /source/Cargo.toml --package downstream_rust_example --profile rust-release --json
       - name: Retain immutable nightly proof evidence
         if: always()
         uses: actions/upload-artifact@v4

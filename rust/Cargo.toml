@@ -13,7 +13,6 @@ members = [
     "crates/contracts-exec",
     "crates/contracts-cli",
     "crates/contracts-seastar",
-    "crates/contracts-scylla",
     "cargo-contracts",
     "contracts-macros",
     "xtask",
@@ -53,4 +52,3 @@ contracts-gate = { path = "crates/contracts-gate" }
 contracts-exec = { path = "crates/contracts-exec" }
 contracts-cli = { path = "crates/contracts-cli" }
 contracts-seastar = { path = "crates/contracts-seastar" }
-contracts-scylla = { path = "crates/contracts-scylla" }

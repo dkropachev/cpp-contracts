@@ -204,9 +204,9 @@ contracts exec matrix --repo seastar --eval-only --json
 
 ---
 
-## Flow 6: Rust Driver Flow (`cargo contracts` & `contracts scylla`)
+## Flow 6: Generic Rust Verification Flow (`cargo contracts`)
 
-Verify Rust crates and the Scylla Rust driver using stable Cargo builds (zero nightly requirement for ordinary builds/tests) alongside pinned `rustc_driver` MIR extraction, M2 executable assurance, Scylla driver suites, and downstream telemetry:
+Verify Rust crates using stable Cargo builds (zero nightly requirement for ordinary builds/tests) alongside pinned `rustc_driver` MIR extraction, dual-kernel source-linked verification, M2 executable assurance, complete-coverage gating, and downstream telemetry:
 
 ```bash
 # 1. Ordinary stable Cargo build/test (proc-macro crate has zero proof-tool dependencies)
@@ -217,17 +217,18 @@ cargo contracts inventory --profile rust-dev \
   --driver rust/driver/target/debug/cpp-contracts-rustc-driver \
   --format json
 
-# 3. Dual-kernel verification and 5-stage executable coverage matrix for Rust driver
-cargo contracts verify --suite all --manifest-path examples/downstream-rust/Cargo.toml --json
+# 3. Source-linked dual-kernel Rust MIR verification and 5-stage executable matrix
+cargo contracts verify --manifest-path examples/downstream-rust/Cargo.toml \
+  --driver-bin rust/driver/target/debug/cpp-contracts-rustc-driver \
+  --profile rust-dev --json
 cargo contracts exec matrix --repo rust-driver --json
 
-# 4. Scylla Rust driver native suites (inventory, backlog, ledger, job execution, and gate)
-contracts --root /path/to/scylla-rust-driver scylla collect build/inventory \
-  --rustc-wrapper rust/driver/target/debug/cpp-contracts-rustc-driver
-contracts --root /path/to/scylla-rust-driver scylla backlog build/inventory
-contracts --root /path/to/scylla-rust-driver scylla ledger source build/inventory
-contracts --root /path/to/scylla-rust-driver scylla run source --verifier . --run-id local-001
-contracts --root /path/to/scylla-rust-driver scylla gate source --verifier . --run-id local-001
+# 4. Complete-coverage gate reconciled against a live Rust WorkspaceCoverageReport
+cargo contracts gate --all-profiles \
+  --rust-coverage build/rust-workspace-coverage.json \
+  --clean-reference build/clean-bundle \
+  --incremental build/incremental-bundle \
+  --format markdown
 
 # 5. Measure cold/warm downstream wall time, Linux wait4 peak RSS, and cache reuse
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \

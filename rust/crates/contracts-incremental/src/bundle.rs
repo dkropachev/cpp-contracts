@@ -694,6 +694,233 @@ pub fn export_replay_bundle_from_run(
         }
     }
 
+    let mut proof_scope = ProofScope::SourceContracts;
+    let mut targets: Vec<BundledTargetVerdict> = Vec::new();
+    let mut overall_verdict = ProofStatus::Unproved;
+
+    // Populate real source-linked target verdicts when `verification-report.json` is present.
+    if let Some(report_val) = validated.artifacts.get("verification-report.json") {
+        if let Ok(receipt) =
+            serde_json::from_value::<contracts_verify::VerificationReceipt>(report_val.clone())
+        {
+            proof_scope = ProofScope::SourceProofs;
+            let report_profile = receipt.profile.clone();
+            if !profiles.contains_key(&report_profile) {
+                let p_cfg = json!({ "profile_id": report_profile });
+                let fp = canonical_json_sha256(&p_cfg)?;
+                profiles.insert(
+                    report_profile.clone(),
+                    BundledProfileConfig {
+                        profile_id: report_profile.clone(),
+                        std: None,
+                        mode: None,
+                        configuration: p_cfg,
+                        configuration_fingerprint: fp,
+                        status: "checked".to_string(),
+                        checked_targets: 0,
+                    },
+                );
+            }
+            let profile_fp = profiles[&report_profile].configuration_fingerprint.clone();
+            let canonical_root = fs::canonicalize(&source_root).unwrap_or_else(|_| source_root.clone());
+
+            for v in &receipt.verdicts {
+                // Normalize source_file relative to source_root.
+                let sf_path = Path::new(&v.source_file);
+                let rel_source = if sf_path.is_absolute() {
+                    sf_path
+                        .strip_prefix(&canonical_root)
+                        .or_else(|_| sf_path.strip_prefix(&source_root))
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| v.source_file.clone())
+                } else {
+                    v.source_file.replace('\\', "/")
+                };
+                if !is_normalized_relpath(&rel_source) {
+                    continue;
+                }
+                let Ok(src_full) = strict_contained_path(&source_root, &rel_source) else {
+                    continue;
+                };
+                if !src_full.is_file() {
+                    continue;
+                }
+                let src_bytes = read_regular_bytes(&src_full)?;
+                let src_sha = sha256_bytes(&src_bytes);
+                files.entry(rel_source.clone()).or_insert_with(|| BundledFileRecord {
+                    relpath: rel_source.clone(),
+                    bundle_relpath: format!("files/{rel_source}"),
+                    role: BundledFileRole::Source,
+                    sha256: src_sha.clone(),
+                    size_bytes: src_bytes.len() as u64,
+                });
+                contents.entry(rel_source.clone()).or_insert_with(|| src_bytes.clone());
+
+                let (sidecar_rel, sidecar_sha) = if rel_source.ends_with(".rs") {
+                    let inline_rel = format!("inline/{rel_source}");
+                    files.entry(inline_rel.clone()).or_insert_with(|| BundledFileRecord {
+                        relpath: inline_rel.clone(),
+                        bundle_relpath: format!("files/{inline_rel}"),
+                        role: BundledFileRole::InlineSpec,
+                        sha256: src_sha.clone(),
+                        size_bytes: src_bytes.len() as u64,
+                    });
+                    contents.entry(inline_rel.clone()).or_insert_with(|| src_bytes.clone());
+                    (inline_rel, src_sha.clone())
+                } else {
+                    let sc_cand = format!("{rel_source}.contracts");
+                    if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
+                        if sc_full.is_file() {
+                            let sc_bytes = read_regular_bytes(&sc_full)?;
+                            let sc_sha = sha256_bytes(&sc_bytes);
+                            files.entry(sc_cand.clone()).or_insert_with(|| BundledFileRecord {
+                                relpath: sc_cand.clone(),
+                                bundle_relpath: format!("files/{sc_cand}"),
+                                role: BundledFileRole::Sidecar,
+                                sha256: sc_sha.clone(),
+                                size_bytes: sc_bytes.len() as u64,
+                            });
+                            contents.entry(sc_cand.clone()).or_insert(sc_bytes);
+                            (sc_cand, sc_sha)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                };
+
+                let mut generated_inputs = BTreeMap::new();
+                let mut checks = BTreeMap::new();
+                let mut theorem_digest = canonical_json_sha256(&v.theorem_names)?;
+                if let Some(ref antt) = v.antt_receipt {
+                    if antt.verify_integrity().is_ok()
+                        && antt.elaboration.exit_code == 0
+                        && antt.dual_kernel.terminal_passed
+                        && !antt.allow_axioms_used
+                        && !antt.allow_holes_used
+                        && is_valid_sha256_hex(&antt.receipt_sha256)
+                    {
+                        if let Some(lib_sha) = antt
+                            .input_digests
+                            .get("src/Lib.antt")
+                            .filter(|s| is_valid_sha256_hex(s))
+                        {
+                            theorem_digest = lib_sha.clone();
+                            generated_inputs.insert("antt_lib_sha256".into(), json!(lib_sha));
+                            generated_inputs.insert(
+                                "antt_receipt_sha256".into(),
+                                json!(antt.receipt_sha256),
+                            );
+                            checks.insert(
+                                "source_to_model".into(),
+                                CheckReceipt {
+                                    status: "checked".into(),
+                                    log_sha256: Some(lib_sha.clone()),
+                                    selected_verdict: None,
+                                    retained_artifacts: None,
+                                },
+                            );
+                            checks.insert(
+                                "source_contract".into(),
+                                CheckReceipt {
+                                    status: "checked".into(),
+                                    log_sha256: Some(antt.receipt_sha256.clone()),
+                                    selected_verdict: None,
+                                    retained_artifacts: None,
+                                },
+                            );
+                            checks.insert(
+                                "source_contract_kernel".into(),
+                                CheckReceipt {
+                                    status: "checked".into(),
+                                    log_sha256: Some(antt.receipt_sha256.clone()),
+                                    selected_verdict: None,
+                                    retained_artifacts: None,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                let matched_boundaries: Vec<String> = v
+                    .active_boundaries
+                    .iter()
+                    .map(|b| b.boundary_id.clone())
+                    .collect();
+                let transitive_headers_sha256 = sha256_bytes(b"");
+                let dependency_fingerprint =
+                    canonical_json_sha256(&(rel_source.as_str(), src_sha.as_str()))?;
+                let proof_input_key = CacheKeyInputs {
+                    profile_id: report_profile.clone(),
+                    profile_configuration_fingerprint: profile_fp.clone(),
+                    target_id: v.target_id.clone(),
+                    qualified_name: v.qualified_name.clone(),
+                    strategy: "shared".to_string(),
+                    proof_scope,
+                    source_sha256: src_sha.clone(),
+                    sidecar_sha256: sidecar_sha.clone(),
+                    transitive_headers_sha256: transitive_headers_sha256.clone(),
+                    dependency_fingerprint: dependency_fingerprint.clone(),
+                    boundary_registry_sha256: boundary_registry_sha256.clone(),
+                    toolchain_digest: toolchain.toolkit_digest.clone(),
+                    theorem_digest: theorem_digest.clone(),
+                    assumptions: Vec::new(),
+                    progress_premises: v.progress.premises.clone(),
+                }
+                .compute_key()?;
+
+                let mut row = BundledTargetVerdict {
+                    profile_id: report_profile.clone(),
+                    target_id: v.target_id.clone(),
+                    qualified_name: v.qualified_name.clone(),
+                    source_file: rel_source,
+                    sidecar_file: sidecar_rel,
+                    annotation_status: v.annotation_status,
+                    outcome: v.proof_status,
+                    proof_input_key,
+                    theorem_digest,
+                    source_sha256: src_sha,
+                    sidecar_sha256: sidecar_sha,
+                    transitive_headers_sha256,
+                    dependency_fingerprint,
+                    assumptions: Vec::new(),
+                    matched_boundaries,
+                    progress: v.progress.clone(),
+                    checks,
+                    generated_inputs,
+                    cache_hit: false,
+                    target_sha256: String::new(),
+                };
+                row.target_sha256 = row.compute_target_sha256()?;
+                if matches!(row.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                    if let Some(p) = profiles.get_mut(&report_profile) {
+                        p.checked_targets += 1;
+                    }
+                }
+                targets.push(row);
+            }
+
+            if !targets.is_empty() {
+                overall_verdict = if targets.iter().any(|t| t.outcome == ProofStatus::ToolError) {
+                    ProofStatus::ToolError
+                } else if targets.iter().any(|t| t.outcome == ProofStatus::Violated) {
+                    ProofStatus::Violated
+                } else if targets.iter().any(|t| t.outcome == ProofStatus::Unsupported) {
+                    ProofStatus::Unsupported
+                } else if targets.iter().any(|t| t.outcome == ProofStatus::Unproved) {
+                    ProofStatus::Unproved
+                } else if targets.iter().any(|t| t.outcome == ProofStatus::Conditional)
+                    || boundary_entry_count > 0
+                {
+                    ProofStatus::Conditional
+                } else {
+                    ProofStatus::Proved
+                };
+            }
+        }
+    }
+
     if profiles.is_empty() {
         let default_cfg = json!({ "profile_id": "default" });
         let fp = canonical_json_sha256(&default_cfg)?;
@@ -719,7 +946,7 @@ pub fn export_replay_bundle_from_run(
         source_dirty: false,
         project_manifest_path,
         project_manifest_sha256,
-        proof_scope: ProofScope::SourceContracts,
+        proof_scope,
         strategy: "shared".to_string(),
         toolchain,
         boundary_registry_path,
@@ -727,8 +954,8 @@ pub fn export_replay_bundle_from_run(
         boundary_entry_count,
         profiles,
         files,
-        targets: Vec::new(),
-        overall_verdict: ProofStatus::Unproved,
+        targets,
+        overall_verdict,
         progress: ProgressRecord {
             outcome: ProofStatus::Unproved,
             discharged_by_safety: false,

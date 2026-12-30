@@ -2,15 +2,15 @@
 
 Source-linked formal contract verification infrastructure for C++ and Rust, with Seastar and `scylla-rust-driver` as pilots.
 
-All core contract inventory, sidecar authoring/linting, boundary registry auditing, dual-kernel axiom-free AnTT verification, mutation testing, incremental replay, complete-coverage gating, M2 executable assurance, Seastar and Scylla driver pilots, and CI/toolchain automation run 100% natively in Rust with zero Python via the workspace in [`rust/`](rust/Cargo.toml):
+All core contract inventory, sidecar authoring/linting, boundary registry auditing, dual-kernel axiom-free AnTT verification, mutation testing, incremental replay, complete-coverage gating, M2 executable assurance, and CI/toolchain automation run 100% natively in Rust with zero Python via the workspace in [`rust/`](rust/Cargo.toml):
 
 - **`contracts`** (`rust/crates/contracts-cli`) — unified native CLI for C++ and Rust repositories.
 - **`cargo contracts`** (`rust/cargo-contracts`) — native Cargo subcommand forwarding identically to `contracts-cli`.
-- **`contracts-seastar`** (`rust/crates/contracts-seastar`, `contracts seastar`) — embedded Seastar C++ `.antt` models, harnesses, fixtures, 7-area core suite, coverage policy auditor, and 4-stage executable pilots (`align`, `gate`).
-- **`contracts-scylla`** (`rust/crates/contracts-scylla`, `contracts scylla`) — 100% zero-Python Scylla Rust driver `.antt` models, harnesses, selector specs, job runner, loaded executable replay, and coverage gate.
 - **`xtask`** (`rust/xtask`) — native CI orchestration, Linux proof-resource preflight, accepted-toolchain verification/publication (`publish-worker`, `publish-guard`, `publish-selftest`), and downstream CI telemetry (`cargo run --manifest-path rust/Cargo.toml -p xtask -- ...`).
 - **`cpp-contracts-macros`** (`rust/contracts-macros`) — zero-dependency stable Rust annotation macro crate emitting inert `#[doc = "cpp-contracts:v1:..."]` metadata only.
 - **`cpp-contracts-rustc-driver`** (`rust/driver`) — pinned nightly `rustc_driver` MIR extractor (`nightly-2026-08-20`).
+- **Legacy in-tree pilot crate (to be migrated out to its target repository):**
+  - **`contracts-seastar`** (`rust/crates/contracts-seastar`, `contracts seastar`) — legacy Seastar C++ pilot models, harnesses, fixtures, and suites.
 
 ```text
 Actual C++ AST (libclang) / Rust MIR (rustc_driver)
@@ -20,7 +20,7 @@ Actual C++ AST (libclang) / Rust MIR (rustc_driver)
   → fail-closed JSON / Markdown / SARIF reports, replay bundles, and complete-coverage gates
 ```
 
-The entire repository and both pilots (`contracts-seastar` and `contracts-scylla`) are 100% native Rust with zero Python code or runtime dependency.
+The entire repository is 100% native Rust with zero Python code or runtime dependency.
 
 ## Documentation
 
@@ -62,11 +62,13 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
 
 ## Repository boundaries
 
+`dkropachev/cpp-contracts` is a **generic, repository-agnostic** verifier. Target-specific proof models, selector tables, harnesses, and fixtures belong in their target repositories, not in `cpp-contracts` (the remaining `contracts-seastar` crate is a legacy pilot artifact to be moved out).
+
 | Repository | Purpose |
 | --- | --- |
-| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Reusable native Rust tooling, pinned proof environment, verification infrastructure, pilot `.antt` models, harnesses, fixtures, selector specs, proof suites (`contracts-seastar`, `contracts-scylla`), and project planning (`main`). |
-| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Thin Seastar overlay: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, adjacent `*.contracts.hpp` sidecars, library tests, and thin CI workflows (`experiments/cpp-contracts`). |
-| [dkropachev/scylla-rust-driver](https://github.com/dkropachev/scylla-rust-driver) | Thin Scylla Rust driver overlay: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, `#[contract(...)]` source annotations, library tests, and thin CI workflows (`experiments/cpp-contracts`). |
+| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Generic, repository-agnostic native Rust verification tooling, frontends, proof engines, incremental replay, coverage/boundary gates, pinned proof environment, and project planning (`main`). Must not accumulate target-specific `.antt` models, harnesses, selector specs, or hardcoded mock bindings. |
+| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Seastar integration: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, adjacent `*.contracts.hpp` sidecars, Seastar-specific `.antt` models/harnesses/fixtures, library tests, and CI workflows (`experiments/cpp-contracts`). |
+| [dkropachev/scylla-rust-driver](https://github.com/dkropachev/scylla-rust-driver) | Scylla Rust driver integration: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, `#[contract(...)]` source annotations, Scylla-specific `.antt` models/harnesses/specs, library tests, and CI workflows (`experiments/cpp-contracts`). |
 | [scylladb/seastar](https://github.com/scylladb/seastar) | Read-only upstream synchronization source. |
 | [scylladb/scylla-rust-driver](https://github.com/scylladb/scylla-rust-driver) | Read-only upstream synchronization source. |
 
@@ -74,8 +76,9 @@ Never push, open PRs, comment, or trigger workflows on read-only upstream reposi
 
 ## Verification principles
 
+- **Repository-agnostic verifier:** Keep `cpp-contracts` strictly generic across C++ and Rust repositories. Do not place target-specific proof models, selector catalogs, harnesses, or hardcoded mock bindings in `cpp-contracts`.
 - **Inventory and explicit coverage:** Inventory all in-scope first-party library functions. Bootstrap explicit `pending` contracts, reject missing entries, and require completed contracts for new or changed functions.
-- **Annotation readiness != proof verdict:** Keep annotation readiness (`ready`/`pending`) strictly separate from proof outcomes (`proved`, `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`, `unexamined`). Source-linked correspondence is required; a handwritten model alone cannot certify the original C++ or Rust function.
+- **Annotation readiness != proof verdict:** Keep annotation readiness (`ready`/`pending`) strictly separate from proof outcomes (`proved`, `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`, `unexamined`). Source-linked correspondence is required; handwritten models, hardcoded template bindings, canonical domain fixtures, name-only anchor checks, copied standalone pilot snippets, or catch-all prefix classification never certify the original C++ or Rust functions and must never satisfy a whole-project coverage gate.
 - **Safety != progress:** Safety proofs never discharge liveness/progress (`progress.discharged_by_safety = false`). Conditional progress requires explicit scheduler, fairness, wakeup, timer, memory, and I/O premises.
 - **Dual-kernel, axiom-free checking:** Verification requires both `antt` and `antt-core` (`antt_kernel = "both"`) with `allow_axioms = false` and `allow_holes = false`; `--allow-axioms` and `--allow-holes` fail closed everywhere.
 - **Explicit trust boundaries & provenance:** State trusted components, external assumptions, and examined build profiles in `contracts/boundaries.toml`. Unsupported constructs and incomplete dependencies propagate to callers. Bind evidence and caches to source, contracts, dependencies, models, profiles, and toolchains; executable assurance also binds build/link inputs and binary artifacts.

@@ -123,8 +123,7 @@ bound.
 
 ## Checking the transfer
 
-Run transfer verification natively via `contracts verify` / `contracts-verify`
-(and `contracts scylla` for driver temporal obligations). Supply a fresh output
+Run transfer verification natively via `contracts verify` / `contracts-verify`. Supply a fresh output
 directory, the pinned toolchain lock, and dual-kernel AnTT binaries. The
 independent derivation runs before and after the proof. The selected sources,
 the plan, the proof generator, the libraries, and the checker identities bind
@@ -186,12 +185,12 @@ fixture's conditional source verdict. This example covers the scalar
 step and the stated calling convention. It has no Rust Future, runtime
 or concurrent memory semantics.
 
-For diagnostics, concrete progress trace checking in `contracts-verify` /
-`contracts-scylla` searches the concrete graph for a fair violating prefix and
+For diagnostics, concrete progress trace checking in `contracts-verify`
+searches the concrete graph for a fair violating prefix and
 cycle after dropping a selected justice condition. Each triple records source,
 edge ID and destination. A null ID denotes terminal padding. Run the native
 Rust regression tests with:
 
 ```sh
-cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-scylla
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify
 ```

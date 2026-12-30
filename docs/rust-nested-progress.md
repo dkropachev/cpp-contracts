@@ -8,8 +8,7 @@ continuation for these behaviors.
 
 ## Deriving a plan
 
-Invoke nested progress verification via `contracts verify` / `contracts-verify`
-(and `contracts scylla` for driver progress suites). Supply a new output
+Invoke nested progress verification via `contracts verify` / `contracts-verify`. Supply a new output
 directory and independently re-extracted Rust bodies before and after kernel
 replay.
 
@@ -105,7 +104,7 @@ The derivation is rebuilt before and after kernel replay.
 
 A passing result is conditional. It does not bound elapsed time, prove
 executor fairness, or establish executable preservation. Run
-`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-scylla` in the pinned proof image.
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify` in the pinned proof image.
 The controls include a removed wake, a retained obsolete waker, an
 immediately ready loop, a missing drop, an unfair silent loop and a
 circular service dependency.

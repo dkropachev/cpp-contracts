@@ -2,7 +2,7 @@
 //! controls (`run_complete_coverage_controls`), replacing
 //! `tests/test_complete_coverage_gate.py` with zero Python dependency.
 //!
-//! Directly callable in-process by `contracts-scylla`, `contracts-cli`, and
+//! Directly callable in-process by `contracts-cli` and
 //! Rust integration test suites. Covers:
 //! - 6-profile C++/Seastar complete conditional + clean/incremental equivalence
 //! - 6-profile C++ unconditional proved (zero boundaries, zero assumptions)
@@ -583,6 +583,18 @@ fn control_full_checker(
         },
     );
     out.outcome = outcome;
+    out.generated_inputs.insert(
+        "antt_lib_sha256".to_string(),
+        json!(sha256_bytes(
+            format!("control-prod-antt:{}:{}", closure.profile_id, closure.target_id).as_bytes()
+        )),
+    );
+    out.generated_inputs.insert(
+        "antt_receipt_sha256".to_string(),
+        json!(sha256_bytes(
+            format!("control-prod-receipt:{}:{}", closure.profile_id, closure.target_id).as_bytes()
+        )),
+    );
     Ok(out)
 }
 

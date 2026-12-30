@@ -101,7 +101,7 @@ edges while changing the manifests. The warm times include priming the
 compiler cache. Peak RSS is a process-lifetime high-water mark on Linux.
 Times vary with contention on the shared host.
 
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-incremental -p contracts-scylla` in the pinned image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-incremental` in the pinned image.
 The Rust workflow retains fixture source and replay packages, excluding
 private proof caches. Tests include late source mutation, changed feature,
 contract and toolchain selection, helper and macro edits, failed checks,

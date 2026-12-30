@@ -33,7 +33,7 @@ consumer supplies its own type layouts, call contracts and entry cases.
    across calls. Unknown branch inputs, foreign jump entries, unexpected
    relocation forms and unaccounted cycles fail the check. The consumer
    supplies and validates the ABI at each call boundary.
-5. Run event verification (`contracts-verify` / `contracts-scylla`) with an
+5. Run event verification (`contracts-verify`) with an
    adapter that freshly selects source and object code. Both AnTT kernels
    check the event laws and the temporal transfer. The checker repeats
    extraction after replay and compares the complete binding before
@@ -84,7 +84,7 @@ publication and progress argument. Invalid Rust values, unknown memory
 aliases, double panics, foreign exceptions, arbitrary callers, link-time
 changes and release-mode copies lie outside this proof.
 
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-scylla` in the proof image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-verify` in the proof image.
 The fixture exercises actual emitted atomics, frame layout and drop glue.
 Independent event cases exercise the positive and negative kernel inputs.
 The driver suite performs the complete integration on production objects.

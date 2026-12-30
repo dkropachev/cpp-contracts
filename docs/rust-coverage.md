@@ -153,7 +153,7 @@ The second clean extraction including comparison took 27.36 seconds with
 peak RSS 783,032 KiB. Both coverage files were byte-identical. Times and
 memory describe these local runs. The verifier runs only during the build.
 
-Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-scylla` for the generated impl,
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust` for the generated impl,
 same-named methods, optional helper, external library, async and dispatch
 cases. The tests also remove a reachable edge, omit a compiler invocation,
 alter a selection and inject a false whole-driver verdict.

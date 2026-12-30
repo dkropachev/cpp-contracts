@@ -137,17 +137,16 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 collections = { path = "$PWD/tests/fixtures/collections" }
-scylla-cql = { path = "../driver/scylla-cql" }
+frame-codec = { path = "../target-repo/frame-codec" }
 TOML
 cat >"$work/client/src/lib.rs" <<'RS'
 #[test]
 fn request_buffers() {
     use collections::{borrow, consume, empty, upgrade};
-    use scylla_cql::frame::{SerializedRequest, request::options::Options};
+    use frame_codec::SerializedRequest;
     use std::sync::Arc;
     let request = |stream| {
-        let mut r = SerializedRequest::make(&Options, None, false).unwrap();
-        r.set_stream(stream);
+        let mut r = SerializedRequest::new(stream);
         r
     };
     let first = request(1);
