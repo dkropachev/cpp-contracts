@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
-/// Compiler-extracted functional C++ AST summary for L3 source-contract verification (`#541`).
+/// Compiler-extracted functional C++ / GNU-C AST summary for L3 source-contract verification (`#541`, `#602`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CppFunctionalAst {
@@ -44,6 +44,32 @@ pub struct CppFunctionalAst {
     pub mutates_receiver: bool,
     #[serde(default)]
     pub uses_collections_or_buffers: bool,
+    #[serde(default)]
+    pub gnu_stmt_expr_count: usize,
+    #[serde(default)]
+    pub uses_builtin_expect: bool,
+    #[serde(default)]
+    pub uses_typeof: bool,
+    #[serde(default)]
+    pub has_container_of: bool,
+    #[serde(default)]
+    pub volatile_reads: BTreeSet<String>,
+    #[serde(default)]
+    pub volatile_writes: BTreeSet<String>,
+    #[serde(default)]
+    pub acquire_barriers: BTreeSet<String>,
+    #[serde(default)]
+    pub release_barriers: BTreeSet<String>,
+    #[serde(default)]
+    pub bitmask_idents: BTreeSet<String>,
+    #[serde(default)]
+    pub returned_int_literals: BTreeSet<i64>,
+    #[serde(default)]
+    pub assigned_int_literals: BTreeMap<String, BTreeSet<i64>>,
+    #[serde(default)]
+    pub max_sequential_calls: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub post_call_accesses: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CppFunctionalAst {
@@ -57,6 +83,38 @@ impl CppFunctionalAst {
         self.returns_null_literal |= other.returns_null_literal;
         self.mutates_receiver |= other.mutates_receiver;
         self.uses_collections_or_buffers |= other.uses_collections_or_buffers;
+        self.gnu_stmt_expr_count = self.gnu_stmt_expr_count.max(other.gnu_stmt_expr_count);
+        self.uses_builtin_expect |= other.uses_builtin_expect;
+        self.uses_typeof |= other.uses_typeof;
+        self.has_container_of |= other.has_container_of;
+        self.volatile_reads
+            .extend(other.volatile_reads.iter().cloned());
+        self.volatile_writes
+            .extend(other.volatile_writes.iter().cloned());
+        self.acquire_barriers
+            .extend(other.acquire_barriers.iter().cloned());
+        self.release_barriers
+            .extend(other.release_barriers.iter().cloned());
+        self.bitmask_idents
+            .extend(other.bitmask_idents.iter().cloned());
+        self.returned_int_literals
+            .extend(other.returned_int_literals.iter().copied());
+        for (k, vs) in &other.assigned_int_literals {
+            self.assigned_int_literals
+                .entry(k.clone())
+                .or_default()
+                .extend(vs.iter().copied());
+        }
+        for (k, &v) in &other.max_sequential_calls {
+            let entry = self.max_sequential_calls.entry(k.clone()).or_insert(0);
+            *entry = (*entry).max(v);
+        }
+        for (k, vs) in &other.post_call_accesses {
+            self.post_call_accesses
+                .entry(k.clone())
+                .or_default()
+                .extend(vs.iter().cloned());
+        }
     }
 }
 
@@ -1493,6 +1551,9 @@ fn classify_call_node(
                 || name.starts_with("fmt::")
                 || name.starts_with("boost::")
                 || name.starts_with("__builtin_")
+                || name.starts_with("__atomic_")
+                || name.starts_with("__c11_atomic_")
+                || name.starts_with("__sync_")
             {
                 std_callees.insert(name.to_string());
             } else if name.contains("::") {
@@ -1617,25 +1678,127 @@ struct BodyAudit {
 }
 
 fn unwrap_ast_expr(mut node: &Value) -> &Value {
-    while matches!(
-        node["kind"].as_str().unwrap_or_default(),
-        "ImplicitCastExpr"
+    loop {
+        match node["kind"].as_str().unwrap_or_default() {
+            "ImplicitCastExpr"
             | "ParenExpr"
             | "ExprWithCleanups"
             | "MaterializeTemporaryExpr"
             | "CXXBindTemporaryExpr"
+            | "ConstantExpr" => {
+                if let Some(next) = node
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                {
+                    node = next;
+                    continue;
+                }
+            }
+            "StmtExpr" => {
+                // GNU statement expression `({ ...; expr; })` evaluates to the last
+                // expression inside its `CompoundStmt`.
+                if let Some(last) = node
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .filter(|c| c["kind"].as_str() == Some("CompoundStmt"))
+                    .and_then(|cs| cs.get("inner").and_then(Value::as_array))
+                    .and_then(|stmts| stmts.last())
+                {
+                    node = last;
+                    continue;
+                }
+            }
+            "CallExpr" => {
+                // Transparently unwrap `__builtin_expect(expr, expected)` (Linux `likely`/`unlikely`).
+                if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+                    if inner.len() >= 2 && call_callee_bare_name(node) == Some("__builtin_expect") {
+                        node = &inner[1];
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    node
+}
+
+fn call_callee_bare_name(call_node: &Value) -> Option<&str> {
+    let first = call_node
+        .get("inner")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())?;
+    let mut cur = first;
+    while matches!(
+        cur["kind"].as_str().unwrap_or_default(),
+        "ImplicitCastExpr" | "ParenExpr" | "MaterializeTemporaryExpr"
     ) {
-        if let Some(next) = node
+        if let Some(next) = cur
             .get("inner")
             .and_then(Value::as_array)
             .and_then(|a| a.first())
         {
-            node = next;
+            cur = next;
         } else {
             break;
         }
     }
-    node
+    let raw = cur["referencedDecl"]["name"]
+        .as_str()
+        .or_else(|| cur["name"].as_str())?;
+    let bare = raw.rsplit("::").next().unwrap_or(raw);
+    (!bare.is_empty()).then_some(bare)
+}
+
+fn extract_int_literal(node: &Value) -> Option<i64> {
+    let n = unwrap_ast_expr(node);
+    match n["kind"].as_str().unwrap_or_default() {
+        "IntegerLiteral" => {
+            let s = n["value"].as_str()?;
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| s.parse::<u64>().ok().map(|u| u as i64))
+        }
+        "UnaryOperator" => {
+            let op = n["opcode"].as_str().unwrap_or_default();
+            let inner = n
+                .get("inner")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let val = extract_int_literal(inner)?;
+            match op {
+                "-" => val.checked_neg(),
+                "+" => Some(val),
+                _ => None,
+            }
+        }
+        "CStyleCastExpr" | "CXXStaticCastExpr" => {
+            let qt = n["type"]["desugaredQualType"]
+                .as_str()
+                .or_else(|| n["type"]["qualType"].as_str())
+                .unwrap_or_default();
+            if qt.contains('*') {
+                return None;
+            }
+            let inner = n
+                .get("inner")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            extract_int_literal(inner)
+        }
+        "DeclRefExpr" => {
+            if n["referencedDecl"]["kind"].as_str() == Some("EnumConstantDecl") {
+                if let Some(s) = n["referencedDecl"]["value"].as_str() {
+                    return s.parse::<i64>().ok();
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn extract_member_field_on_this(node: &Value) -> Option<String> {
@@ -1656,7 +1819,321 @@ fn extract_member_field_on_this(node: &Value) -> Option<String> {
     }
 }
 
+/// Extract `(optional_root_param, field_name)` from a C/C++ member access
+/// such as `ring->head`, `ctx->rings->sq_tail`, or `req.flags`.
+fn extract_member_field_on_param(node: &Value) -> Option<(Option<String>, String)> {
+    let n = unwrap_ast_expr(node);
+    if n["kind"].as_str() != Some("MemberExpr") {
+        return None;
+    }
+    let field = n["name"].as_str().filter(|s| !s.is_empty())?.to_string();
+    let mut cur = n
+        .get("inner")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .map(unwrap_ast_expr)?;
+    while cur["kind"].as_str() == Some("MemberExpr")
+        || cur["kind"].as_str() == Some("ArraySubscriptExpr")
+        || (cur["kind"].as_str() == Some("UnaryOperator")
+            && matches!(cur["opcode"].as_str(), Some("*" | "&")))
+    {
+        if let Some(next) = cur
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .map(unwrap_ast_expr)
+        {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    if cur["kind"].as_str() == Some("CXXThisExpr") {
+        return None;
+    }
+    let root = if cur["kind"].as_str() == Some("DeclRefExpr") {
+        cur["referencedDecl"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+    Some((root, field))
+}
+
+fn node_type_is_volatile(node: &Value) -> bool {
+    let qt = node["type"]["qualType"].as_str().unwrap_or_default();
+    let dqt = node["type"]["desugaredQualType"]
+        .as_str()
+        .unwrap_or_default();
+    qt.contains("volatile") || dqt.contains("volatile")
+}
+
+/// Extract target identifiers from a `volatile` dereference (e.g. Linux kernel
+/// `READ_ONCE(ring->head)` / `WRITE_ONCE(ring->tail, v)` expanding to
+/// `*(const volatile typeof(x) *)&(x)`).
+fn collect_volatile_deref_targets(node: &Value, out: &mut BTreeSet<String>) {
+    let n = unwrap_ast_expr(node);
+    if n["kind"].as_str() == Some("UnaryOperator") && n["opcode"].as_str() == Some("*") {
+        let operand = n
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first());
+        let is_vol = node_type_is_volatile(n) || operand.is_some_and(node_type_is_volatile);
+        if is_vol {
+            if let Some(op) = operand {
+                collect_expr_idents(op, out);
+            }
+        }
+    } else if node_type_is_volatile(n)
+        && matches!(n["kind"].as_str(), Some("MemberExpr" | "DeclRefExpr"))
+    {
+        collect_expr_idents(n, out);
+    }
+}
+
+fn node_is_barrier_stmt(node: &Value) -> bool {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    match kind {
+        "GCCAsmStmt" => true,
+        "CallExpr" => {
+            matches!(
+                call_callee_bare_name(node),
+                Some(
+                    "barrier"
+                        | "smp_mb"
+                        | "smp_rmb"
+                        | "smp_wmb"
+                        | "__smp_mb"
+                        | "__smp_rmb"
+                        | "__smp_wmb"
+                        | "__atomic_thread_fence"
+                        | "__atomic_signal_fence"
+                        | "__c11_atomic_thread_fence"
+                        | "__sync_synchronize"
+                )
+            )
+        }
+        "DoStmt" | "CompoundStmt" | "StmtExpr" => node
+            .get("inner")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(node_is_barrier_stmt)),
+        _ => false,
+    }
+}
+
+fn collect_volatile_reads_in_stmt(node: &Value, out: &mut BTreeSet<String>) {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    if matches!(kind, "LambdaExpr" | "CXXRecordDecl" | "FunctionDecl" | "CXXMethodDecl") {
+        return;
+    }
+    if kind == "BinaryOperator" && node["opcode"].as_str() == Some("=") {
+        // Only walk RHS for reads; LHS is a write target.
+        if let Some(rhs) = node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+        {
+            collect_volatile_reads_in_stmt(rhs, out);
+        }
+        return;
+    }
+    if kind == "CallExpr"
+        && matches!(call_callee_bare_name(node), Some("READ_ONCE" | "__READ_ONCE"))
+    {
+        if let Some(arg0) = node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+        {
+            collect_expr_idents(arg0, out);
+        }
+    }
+    collect_volatile_deref_targets(node, out);
+    if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+        for c in inner {
+            collect_volatile_reads_in_stmt(c, out);
+        }
+    }
+}
+
+fn collect_volatile_writes_in_stmt(node: &Value, out: &mut BTreeSet<String>) {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    if matches!(kind, "LambdaExpr" | "CXXRecordDecl" | "FunctionDecl" | "CXXMethodDecl") {
+        return;
+    }
+    if kind == "BinaryOperator" && node["opcode"].as_str() == Some("=") {
+        if let Some(lhs) = node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            collect_volatile_deref_targets(lhs, out);
+        }
+    } else if kind == "CallExpr"
+        && matches!(call_callee_bare_name(node), Some("WRITE_ONCE" | "__WRITE_ONCE"))
+    {
+        if let Some(arg0) = node
+            .get("inner")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+        {
+            collect_expr_idents(arg0, out);
+        }
+    }
+    if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+        for c in inner {
+            collect_volatile_writes_in_stmt(c, out);
+        }
+    }
+}
+
+#[derive(Default)]
+struct StmtFlowSummary {
+    max_calls: BTreeMap<String, usize>,
+    post_call_accesses: BTreeMap<String, BTreeSet<String>>,
+    all_accesses: BTreeSet<String>,
+    always_exits: bool,
+}
+
+impl StmtFlowSummary {
+    fn merge_branch(a: Self, b: Self) -> Self {
+        let mut out = Self {
+            max_calls: a.max_calls,
+            post_call_accesses: a.post_call_accesses,
+            all_accesses: a.all_accesses,
+            always_exits: a.always_exits && b.always_exits,
+        };
+        for (k, v) in b.max_calls {
+            let e = out.max_calls.entry(k).or_insert(0);
+            *e = (*e).max(v);
+        }
+        for (k, vs) in b.post_call_accesses {
+            out.post_call_accesses.entry(k).or_default().extend(vs);
+        }
+        out.all_accesses.extend(b.all_accesses);
+        out
+    }
+
+    fn sequence(mut self, next: Self) -> Self {
+        if self.always_exits {
+            return self;
+        }
+        for (callee, &count) in &self.max_calls {
+            if count > 0 {
+                self.post_call_accesses
+                    .entry(callee.clone())
+                    .or_default()
+                    .extend(next.all_accesses.iter().cloned());
+            }
+        }
+        for (k, v) in next.max_calls {
+            *self.max_calls.entry(k).or_insert(0) += v;
+        }
+        for (k, vs) in next.post_call_accesses {
+            self.post_call_accesses.entry(k).or_default().extend(vs);
+        }
+        self.all_accesses.extend(next.all_accesses);
+        self.always_exits = next.always_exits;
+        self
+    }
+}
+
+fn collect_direct_calls_in_expr(node: &Value, calls: &mut BTreeMap<String, usize>) {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    if matches!(kind, "LambdaExpr" | "CXXRecordDecl" | "FunctionDecl" | "CXXMethodDecl") {
+        return;
+    }
+    if matches!(kind, "CallExpr" | "CXXMemberCallExpr") {
+        if let Some(name) = call_callee_bare_name(node) {
+            *calls.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+    if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+        for c in inner {
+            collect_direct_calls_in_expr(c, calls);
+        }
+    }
+}
+
+fn analyze_stmt_flow(node: &Value) -> StmtFlowSummary {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    match kind {
+        "LambdaExpr" | "CXXRecordDecl" | "FunctionDecl" | "CXXMethodDecl" => {
+            StmtFlowSummary::default()
+        }
+        "CompoundStmt" => {
+            let mut acc = StmtFlowSummary::default();
+            if let Some(stmts) = node.get("inner").and_then(Value::as_array) {
+                for stmt in stmts {
+                    let s = analyze_stmt_flow(stmt);
+                    acc = acc.sequence(s);
+                }
+            }
+            acc
+        }
+        "IfStmt" => {
+            let Some(inner) = node.get("inner").and_then(Value::as_array) else {
+                return StmtFlowSummary::default();
+            };
+            // IfStmt inner in Clang JSON: [cond, then_branch] or [cond, then_branch, else_branch]
+            // (or optional init/cond_var prefixes — last 1 or 2 non-cond nodes are branches).
+            let has_else = node["hasElse"] == true;
+            let (cond_nodes, then_node, else_node) = if has_else && inner.len() >= 3 {
+                (&inner[..inner.len() - 2], Some(&inner[inner.len() - 2]), Some(&inner[inner.len() - 1]))
+            } else if inner.len() >= 2 {
+                (&inner[..inner.len() - 1], Some(&inner[inner.len() - 1]), None)
+            } else {
+                (&inner[..], None, None)
+            };
+            let mut cond_summary = StmtFlowSummary::default();
+            for c in cond_nodes {
+                cond_summary = cond_summary.sequence(analyze_stmt_flow(c));
+            }
+            let then_s = then_node.map(analyze_stmt_flow).unwrap_or_default();
+            let else_s = else_node.map(analyze_stmt_flow).unwrap_or_default();
+            cond_summary.sequence(StmtFlowSummary::merge_branch(then_s, else_s))
+        }
+        "ReturnStmt" | "CoreturnStmt" | "GotoStmt" | "BreakStmt" | "ContinueStmt" => {
+            let mut s = StmtFlowSummary {
+                always_exits: true,
+                ..Default::default()
+            };
+            collect_direct_calls_in_expr(node, &mut s.max_calls);
+            collect_expr_idents(node, &mut s.all_accesses);
+            s
+        }
+        "ForStmt" | "WhileStmt" | "DoStmt" | "CXXForRangeStmt" | "SwitchStmt" => {
+            let mut s = StmtFlowSummary::default();
+            if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+                for c in inner {
+                    let sub = analyze_stmt_flow(c);
+                    for (k, v) in sub.max_calls {
+                        let e = s.max_calls.entry(k).or_insert(0);
+                        *e = (*e).max(v);
+                    }
+                    for (k, vs) in sub.post_call_accesses {
+                        s.post_call_accesses.entry(k).or_default().extend(vs);
+                    }
+                    s.all_accesses.extend(sub.all_accesses);
+                }
+            }
+            s
+        }
+        _ => {
+            let mut s = StmtFlowSummary::default();
+            collect_direct_calls_in_expr(node, &mut s.max_calls);
+            collect_expr_idents(node, &mut s.all_accesses);
+            s
+        }
+    }
+}
+
 fn classify_return_expr(node: &Value, func: &mut CppFunctionalAst) {
+    if let Some(val) = extract_int_literal(node) {
+        func.returned_int_literals.insert(val);
+    }
     let n = unwrap_ast_expr(node);
     match n["kind"].as_str().unwrap_or_default() {
         "CXXNullPtrLiteralExpr" | "GNUNullExpr" => {
@@ -1666,6 +2143,12 @@ fn classify_return_expr(node: &Value, func: &mut CppFunctionalAst) {
         "MemberExpr" => {
             if let Some(f) = extract_member_field_on_this(n) {
                 func.read_fields.insert(f.clone());
+                func.return_kinds.insert(format!("field:{f}"));
+            } else if let Some((root, f)) = extract_member_field_on_param(n) {
+                func.read_fields.insert(f.clone());
+                if let Some(r) = root {
+                    func.read_fields.insert(format!("{r}.{f}"));
+                }
                 func.return_kinds.insert(format!("field:{f}"));
             } else {
                 func.return_kinds.insert("expr".to_string());
@@ -1883,24 +2366,185 @@ fn walk_body(
                 classify_return_expr(val, &mut audit.functional);
             }
         }
+        "StmtExpr" => {
+            audit.functional.gnu_stmt_expr_count += 1;
+        }
+        "AtomicExpr" => {
+            // Clang represents `__atomic_load_n`, `__atomic_store_n`, `__c11_atomic_load`,
+            // `__c11_atomic_store`, etc. as `AtomicExpr` with `inner[0] = ptr` and
+            // `inner[1] = memory_order` (2=ACQUIRE, 3=RELEASE, 4=ACQ_REL, 5=SEQ_CST).
+            let aname = node["name"].as_str().unwrap_or_default();
+            if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+                let order = inner.get(1).and_then(extract_int_literal);
+                if matches!(
+                    aname,
+                    "__atomic_load_n" | "__atomic_load" | "__c11_atomic_load"
+                ) {
+                    if let Some(ord) = order {
+                        if matches!(ord, 2 | 4 | 5) {
+                            if let Some(ptr_expr) = inner.first() {
+                                collect_expr_idents(ptr_expr, &mut audit.functional.acquire_barriers);
+                                collect_expr_idents(ptr_expr, &mut audit.functional.read_fields);
+                            }
+                            audit.functional.acquire_barriers.insert("any".to_string());
+                        }
+                    }
+                } else if matches!(
+                    aname,
+                    "__atomic_store_n" | "__atomic_store" | "__c11_atomic_store"
+                ) {
+                    if let Some(ord) = order {
+                        if matches!(ord, 3..=5) {
+                            if let Some(ptr_expr) = inner.first() {
+                                collect_expr_idents(ptr_expr, &mut audit.functional.release_barriers);
+                                collect_expr_idents(ptr_expr, &mut audit.functional.written_fields);
+                            }
+                            audit.functional.release_barriers.insert("any".to_string());
+                        }
+                    }
+                } else if matches!(
+                    aname,
+                    "__atomic_exchange_n"
+                        | "__atomic_exchange"
+                        | "__atomic_compare_exchange_n"
+                        | "__atomic_compare_exchange"
+                        | "__atomic_fetch_add"
+                        | "__atomic_fetch_sub"
+                        | "__c11_atomic_exchange"
+                        | "__c11_atomic_compare_exchange_strong"
+                        | "__c11_atomic_compare_exchange_weak"
+                        | "__c11_atomic_fetch_add"
+                        | "__c11_atomic_fetch_sub"
+                ) {
+                    if let Some(ord) = order {
+                        if matches!(ord, 2 | 4 | 5) {
+                            if let Some(ptr_expr) = inner.first() {
+                                collect_expr_idents(ptr_expr, &mut audit.functional.acquire_barriers);
+                            }
+                            audit.functional.acquire_barriers.insert("any".to_string());
+                        }
+                        if matches!(ord, 3..=5) {
+                            if let Some(ptr_expr) = inner.first() {
+                                collect_expr_idents(ptr_expr, &mut audit.functional.release_barriers);
+                                collect_expr_idents(ptr_expr, &mut audit.functional.written_fields);
+                            }
+                            audit.functional.release_barriers.insert("any".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        "OffsetOfExpr" => {
+            audit.functional.has_container_of = true;
+        }
+        "UnaryExprOrTypeTraitExpr" => {
+            let qt = node["type"]["qualType"].as_str().unwrap_or_default();
+            if qt.contains("typeof") {
+                audit.functional.uses_typeof = true;
+            }
+        }
+        "CompoundStmt" => {
+            // Detect Linux x86-64 macro expansions of `smp_load_acquire`
+            // (`volatile read` followed by `barrier()`) and `smp_store_release`
+            // (`barrier()` followed by `volatile write`) in statement order.
+            if let Some(stmts) = node.get("inner").and_then(Value::as_array) {
+                let mut prior_vol_reads = BTreeSet::new();
+                let mut saw_barrier = false;
+                for stmt in stmts {
+                    let mut stmt_vol_reads = BTreeSet::new();
+                    let mut stmt_vol_writes = BTreeSet::new();
+                    collect_volatile_reads_in_stmt(stmt, &mut stmt_vol_reads);
+                    collect_volatile_writes_in_stmt(stmt, &mut stmt_vol_writes);
+                    if saw_barrier && !stmt_vol_writes.is_empty() {
+                        audit.functional.release_barriers.extend(stmt_vol_writes.iter().cloned());
+                        audit.functional.release_barriers.insert("any".to_string());
+                    }
+                    if node_is_barrier_stmt(stmt) {
+                        saw_barrier = true;
+                        if !prior_vol_reads.is_empty() {
+                            audit.functional.acquire_barriers.extend(prior_vol_reads.iter().cloned());
+                            audit.functional.acquire_barriers.insert("any".to_string());
+                        }
+                    }
+                    prior_vol_reads.extend(stmt_vol_reads);
+                }
+            }
+        }
         "BinaryOperator" | "CompoundAssignOperator" => {
             let op = node["opcode"].as_str().unwrap_or_default();
+            if matches!(op, "&" | "&=") {
+                if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+                    for operand in inner {
+                        collect_expr_idents(operand, &mut audit.functional.bitmask_idents);
+                    }
+                }
+            }
             if matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") {
-                if let Some(lhs) = node
-                    .get("inner")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                {
-                    collect_expr_idents(lhs, &mut audit.body_modified_vars);
-                    if let Some(f) = extract_member_field_on_this(lhs) {
-                        audit.functional.written_fields.insert(f);
-                        audit.functional.mutates_receiver = true;
+                if let Some(inner) = node.get("inner").and_then(Value::as_array) {
+                    if let Some(lhs) = inner.first() {
+                        collect_expr_idents(lhs, &mut audit.body_modified_vars);
+                        let mut vol_w = BTreeSet::new();
+                        collect_volatile_deref_targets(lhs, &mut vol_w);
+                        if !vol_w.is_empty() {
+                            audit.functional.volatile_writes.extend(vol_w.iter().cloned());
+                            audit.functional.written_fields.extend(vol_w);
+                        }
+                        if let Some(f) = extract_member_field_on_this(lhs) {
+                            audit.functional.written_fields.insert(f.clone());
+                            audit.functional.mutates_receiver = true;
+                            if op == "=" {
+                                if let Some(val) = inner.get(1).and_then(extract_int_literal) {
+                                    audit.functional.assigned_int_literals.entry(f).or_default().insert(val);
+                                }
+                            }
+                        } else if let Some((root_p, f)) = extract_member_field_on_param(lhs) {
+                            audit.functional.written_fields.insert(f.clone());
+                            if let Some(ref r) = root_p {
+                                audit.functional.written_fields.insert(format!("{r}.{f}"));
+                            }
+                            if op == "=" {
+                                if let Some(val) = inner.get(1).and_then(extract_int_literal) {
+                                    audit.functional.assigned_int_literals.entry(f.clone()).or_default().insert(val);
+                                    if let Some(r) = root_p {
+                                        audit
+                                            .functional
+                                            .assigned_int_literals
+                                            .entry(format!("{r}.{f}"))
+                                            .or_default()
+                                            .insert(val);
+                                    }
+                                }
+                            }
+                        } else if op == "=" {
+                            let ulhs = unwrap_ast_expr(lhs);
+                            if ulhs["kind"].as_str() == Some("DeclRefExpr") {
+                                if let (Some(vname), Some(val)) = (
+                                    ulhs["referencedDecl"]["name"].as_str(),
+                                    inner.get(1).and_then(extract_int_literal),
+                                ) {
+                                    audit
+                                        .functional
+                                        .assigned_int_literals
+                                        .entry(vname.to_string())
+                                        .or_default()
+                                        .insert(val);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         "UnaryOperator" => {
             let op = node["opcode"].as_str().unwrap_or_default();
+            if op == "*" {
+                let mut vol_r = BTreeSet::new();
+                collect_volatile_deref_targets(node, &mut vol_r);
+                if !vol_r.is_empty() {
+                    audit.functional.volatile_reads.extend(vol_r.iter().cloned());
+                    audit.functional.read_fields.extend(vol_r);
+                }
+            }
             if matches!(op, "++" | "--") {
                 if let Some(arg) = node
                     .get("inner")
@@ -1911,6 +2555,11 @@ fn walk_body(
                     if let Some(f) = extract_member_field_on_this(arg) {
                         audit.functional.written_fields.insert(f);
                         audit.functional.mutates_receiver = true;
+                    } else if let Some((root_p, f)) = extract_member_field_on_param(arg) {
+                        audit.functional.written_fields.insert(f.clone());
+                        if let Some(r) = root_p {
+                            audit.functional.written_fields.insert(format!("{r}.{f}"));
+                        }
                     }
                 }
             }
@@ -1918,6 +2567,11 @@ fn walk_body(
         "MemberExpr" => {
             if let Some(f) = extract_member_field_on_this(node) {
                 audit.functional.read_fields.insert(f);
+            } else if let Some((root_p, f)) = extract_member_field_on_param(node) {
+                audit.functional.read_fields.insert(f.clone());
+                if let Some(r) = root_p {
+                    audit.functional.read_fields.insert(format!("{r}.{f}"));
+                }
             }
             let ty = node["type"]["desugaredQualType"]
                 .as_str()
@@ -1932,6 +2586,12 @@ fn walk_body(
             audit.suspension_points += 1;
         }
         "VarDecl" => {
+            if node["type"]["qualType"]
+                .as_str()
+                .is_some_and(|qt| qt.contains("typeof"))
+            {
+                audit.functional.uses_typeof = true;
+            }
             if node["storageClass"].as_str() != Some("static") {
                 audit.raii_local_count += 1;
                 let raw_ty = node["type"]["desugaredQualType"]
@@ -1954,7 +2614,6 @@ fn walk_body(
             }
         }
         "CallExpr" | "CXXMemberCallExpr" | "CXXOperatorCallExpr" => {
-            // `std::exchange(this->field, val)` and `std::swap(this->a, this->b)` mutate member fields!
             if kind == "CallExpr" {
                 if let Some(inner) = node.get("inner").and_then(Value::as_array) {
                     let callee_name = inner
@@ -1967,7 +2626,95 @@ fn walk_body(
                         })
                         .unwrap_or_default();
                     let bare = callee_name.rsplit("::").next().unwrap_or(callee_name);
-                    if bare == "exchange" {
+                    if bare == "__builtin_expect" {
+                        audit.functional.uses_builtin_expect = true;
+                    } else if bare == "__builtin_offsetof" {
+                        audit.functional.has_container_of = true;
+                    } else if matches!(bare, "READ_ONCE" | "__READ_ONCE") {
+                        if let Some(arg0) = inner.get(1) {
+                            let mut idents = BTreeSet::new();
+                            collect_expr_idents(arg0, &mut idents);
+                            audit.functional.volatile_reads.extend(idents.iter().cloned());
+                            audit.functional.read_fields.extend(idents);
+                        }
+                    } else if matches!(bare, "WRITE_ONCE" | "__WRITE_ONCE") {
+                        if let Some(arg0) = inner.get(1) {
+                            let mut idents = BTreeSet::new();
+                            collect_expr_idents(arg0, &mut idents);
+                            audit.functional.volatile_writes.extend(idents.iter().cloned());
+                            audit.functional.written_fields.extend(idents);
+                        }
+                    } else if matches!(
+                        bare,
+                        "smp_load_acquire"
+                            | "__smp_load_acquire"
+                            | "io_uring_smp_load_acquire"
+                            | "atomic_load_acquire"
+                    ) {
+                        if let Some(arg0) = inner.get(1) {
+                            collect_expr_idents(arg0, &mut audit.functional.acquire_barriers);
+                        }
+                        audit.functional.acquire_barriers.insert("any".to_string());
+                    } else if matches!(
+                        bare,
+                        "smp_store_release"
+                            | "__smp_store_release"
+                            | "io_uring_smp_store_release"
+                            | "atomic_store_release"
+                    ) {
+                        if let Some(arg0) = inner.get(1) {
+                            collect_expr_idents(arg0, &mut audit.functional.release_barriers);
+                        }
+                        audit.functional.release_barriers.insert("any".to_string());
+                    } else if matches!(
+                        bare,
+                        "__atomic_load_n" | "__atomic_load" | "__c11_atomic_load"
+                    ) {
+                        // C11/GNU memory order: 2=ACQUIRE, 4=ACQ_REL, 5=SEQ_CST (0=RELAXED is NOT acquire).
+                        if let Some(order) = inner.last().and_then(extract_int_literal) {
+                            if matches!(order, 2 | 4 | 5) {
+                                if let Some(arg0) = inner.get(1) {
+                                    collect_expr_idents(arg0, &mut audit.functional.acquire_barriers);
+                                }
+                                audit.functional.acquire_barriers.insert("any".to_string());
+                            }
+                        }
+                    } else if matches!(
+                        bare,
+                        "__atomic_store_n" | "__atomic_store" | "__c11_atomic_store"
+                    ) {
+                        // C11/GNU memory order: 3=RELEASE, 4=ACQ_REL, 5=SEQ_CST (0=RELAXED is NOT release).
+                        if let Some(order) = inner.last().and_then(extract_int_literal) {
+                            if matches!(order, 3..=5) {
+                                if let Some(arg0) = inner.get(1) {
+                                    collect_expr_idents(arg0, &mut audit.functional.release_barriers);
+                                }
+                                audit.functional.release_barriers.insert("any".to_string());
+                            }
+                        }
+                    } else if matches!(bare, "__atomic_thread_fence" | "__c11_atomic_thread_fence") {
+                        if let Some(order) = inner.get(1).and_then(extract_int_literal) {
+                            if matches!(order, 2 | 4 | 5) {
+                                audit.functional.acquire_barriers.insert("fence".to_string());
+                                audit.functional.acquire_barriers.insert("any".to_string());
+                            }
+                            if matches!(order, 3..=5) {
+                                audit.functional.release_barriers.insert("fence".to_string());
+                                audit.functional.release_barriers.insert("any".to_string());
+                            }
+                        }
+                    } else if matches!(bare, "__sync_synchronize" | "smp_mb" | "__smp_mb") {
+                        audit.functional.acquire_barriers.insert("fence".to_string());
+                        audit.functional.acquire_barriers.insert("any".to_string());
+                        audit.functional.release_barriers.insert("fence".to_string());
+                        audit.functional.release_barriers.insert("any".to_string());
+                    } else if matches!(bare, "smp_rmb" | "__smp_rmb") {
+                        audit.functional.acquire_barriers.insert("fence".to_string());
+                        audit.functional.acquire_barriers.insert("any".to_string());
+                    } else if matches!(bare, "smp_wmb" | "__smp_wmb") {
+                        audit.functional.release_barriers.insert("fence".to_string());
+                        audit.functional.release_barriers.insert("any".to_string());
+                    } else if bare == "exchange" {
                         if let Some(arg0) = inner.get(1) {
                             if let Some(f) = extract_member_field_on_this(arg0) {
                                 audit.functional.written_fields.insert(f);
@@ -1979,6 +2726,19 @@ fn walk_body(
                             if let Some(f) = extract_member_field_on_this(arg) {
                                 audit.functional.written_fields.insert(f);
                                 audit.functional.mutates_receiver = true;
+                            }
+                        }
+                    }
+                    // Record any integer literal arguments passed to a callee (e.g. `post_cqe(..., -ECANCELED)`).
+                    if !bare.is_empty() {
+                        for arg in inner.iter().skip(1) {
+                            if let Some(val) = extract_int_literal(arg) {
+                                audit
+                                    .functional
+                                    .assigned_int_literals
+                                    .entry(bare.to_string())
+                                    .or_default()
+                                    .insert(val);
                             }
                         }
                     }
@@ -2088,6 +2848,21 @@ fn build_summary(
                     file_cache,
                     &mut audit,
                 );
+                if ck == "CompoundStmt" {
+                    let flow = analyze_stmt_flow(child);
+                    for (k, v) in flow.max_calls {
+                        let e = audit.functional.max_sequential_calls.entry(k).or_insert(0);
+                        *e = (*e).max(v);
+                    }
+                    for (k, vs) in flow.post_call_accesses {
+                        audit
+                            .functional
+                            .post_call_accesses
+                            .entry(k)
+                            .or_default()
+                            .extend(vs);
+                    }
+                }
             }
         }
     }

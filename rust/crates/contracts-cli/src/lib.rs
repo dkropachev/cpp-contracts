@@ -106,6 +106,12 @@ pub(crate) fn resolve_root(cli: &Cli) -> Result<PathBuf, String> {
     }
 }
 
+pub(crate) fn resolve_contracts_root(cli: &Cli, repo_root: &std::path::Path) -> PathBuf {
+    cli.contracts_dir
+        .clone()
+        .unwrap_or_else(|| repo_root.to_path_buf())
+}
+
 fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> ExitCode {
     match &cli.command {
         Commands::Init(args) => init::run(cli, args, out, err),
@@ -116,8 +122,14 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         }
         Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
         Commands::Cpp(args) => {
-            let result = resolve_root(cli)
-                .and_then(|root| contracts_cpp::cli::execute(&root, args, out));
+            let result = resolve_root(cli).and_then(|root| {
+                contracts_cpp::cli::execute_with_contracts_dir(
+                    &root,
+                    cli.contracts_dir.as_deref(),
+                    args,
+                    out,
+                )
+            });
             match result {
                 Ok(true) => ExitCode::Pass,
                 Ok(false) => ExitCode::GateFailed,

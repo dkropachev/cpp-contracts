@@ -53,6 +53,7 @@ pub use runner::{
 };
 pub use widening::{
     compute_profile_dependencies, compute_profile_dependencies_from_pinned,
-    parse_and_pin_selected_sources, select_affected_by_changed_files, select_affected_targets,
-    DependencyEdge, ParsedSourceUnit, ProfileDependencyGraph, TargetDependencyClosure,
+    parse_and_pin_selected_sources, parse_and_pin_selected_sources_with_overlay,
+    select_affected_by_changed_files, select_affected_targets, DependencyEdge, ParsedSourceUnit,
+    ProfileDependencyGraph, TargetDependencyClosure,
 };

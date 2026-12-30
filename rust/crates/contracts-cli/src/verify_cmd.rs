@@ -29,10 +29,10 @@ use std::time::Instant;
 
 use crate::cli::{Cli, OutputFormat, VerifyArgs};
 use crate::container::{
-    build_container_argv, detect_in_container, plan_container_execution, ContainerPlan,
-    ContainerRuntime, HostProbeEnv,
+    build_container_argv_with_overlay, detect_in_container, plan_container_execution,
+    ContainerPlan, ContainerRuntime, HostProbeEnv,
 };
-use crate::resolve_root;
+use crate::{resolve_contracts_root, resolve_root};
 
 pub(crate) fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -117,12 +117,13 @@ pub(crate) fn build_host_probe_env(
     root: &Path,
     explicit_tools_present: bool,
 ) -> Result<(HostProbeEnv, Option<contracts_schema::ContractsConfig>), String> {
+    let contracts_root = resolve_contracts_root(cli, root);
     let (config_path, loaded_cfg) = match &cli.config {
         Some(explicit) => {
             let cfg = load_config(explicit).map_err(|e| format!("failed to load config: {e}"))?;
             (Some(explicit.clone()), Some(cfg))
         }
-        None => match discover_config(root) {
+        None => match discover_config(&contracts_root).or_else(|_| discover_config(root)) {
             Ok(found) => {
                 let cfg =
                     load_config(&found).map_err(|e| format!("failed to load config: {e}"))?;
@@ -150,6 +151,7 @@ pub(crate) fn build_host_probe_env(
         image: loaded_cfg.as_ref().map(|c| c.toolchain.image.clone()),
         repo_root: root.to_path_buf(),
         config_path,
+        contracts_dir: cli.contracts_dir.clone(),
     };
     Ok((env, loaded_cfg))
 }
@@ -1188,11 +1190,12 @@ pub fn run<W1: Write, W2: Write>(
             reason,
             ..
         } => match build_delegated_verify_args(cli, args, &root) {
-            Ok(mapped_args) => match build_container_argv(
+            Ok(mapped_args) => match build_container_argv_with_overlay(
                 runtime,
                 &image,
                 &probe_env.repo_root,
                 probe_env.config_path.as_deref(),
+                probe_env.contracts_dir.as_deref(),
                 &mapped_args,
             ) {
                 Ok(argv) => ContainerPlan::Delegate {

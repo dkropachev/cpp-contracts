@@ -6,6 +6,7 @@ pub mod buffer_lifetime;
 pub mod conformance;
 pub mod model;
 pub mod seccomp;
+pub mod slice;
 pub mod syscalls_table;
 pub mod validate;
 
@@ -29,6 +30,11 @@ pub use model::{
     SUPPORTED_TARGET_OS,
 };
 pub use seccomp::{export_seccomp_profile, verify_seccomp_profile};
+pub use slice::{
+    validate_third_party_kernel_slice, verify_third_party_kernel_slice_fingerprint,
+    ThirdPartyKernelSliceOptions, ThirdPartyKernelSliceReceipt, THIRD_PARTY_KERNEL_SLICE_KIND,
+    THIRD_PARTY_KERNEL_SLICE_SCHEMA_VERSION,
+};
 pub use syscalls_table::{
     canonical_syscall_nr, errno_is_allowed, is_known_linux_errno, KNOWN_LINUX_ERRNOS,
     LINUX_SYSCALL_TABLE,

@@ -54,8 +54,18 @@ pub struct CppCoveragePolicyReport {
 /// Construct the repository's first-party `ScopeFilter` from `contracts.toml`
 /// and `contracts/cpp-project.toml`.
 pub fn cpp_scope_filter(repo_root: &Path) -> Result<ScopeFilter, CppError> {
-    let cfg = load_config(&strict_contained_path(repo_root, "contracts.toml")?)?;
-    let project = CppProjectConfig::load(repo_root)?;
+    cpp_scope_filter_with_overlay(repo_root, None)
+}
+
+/// Like [`cpp_scope_filter`], loading `contracts.toml` and `cpp-project.toml`
+/// from `contracts_dir` when set while anchoring the `ScopeFilter` at `repo_root`.
+pub fn cpp_scope_filter_with_overlay(
+    repo_root: &Path,
+    contracts_dir: Option<&Path>,
+) -> Result<ScopeFilter, CppError> {
+    let contracts_root = contracts_dir.unwrap_or(repo_root);
+    let cfg = load_config(&strict_contained_path(contracts_root, "contracts.toml")?)?;
+    let project = CppProjectConfig::load(contracts_root)?;
     let excludes = if !project.coverage.scope_exclude_prefixes.is_empty() {
         project.coverage.scope_exclude_prefixes
     } else {
@@ -81,10 +91,24 @@ pub fn audit_cpp_coverage_policy(
     repo_root: &Path,
     cmake_listed_headers: Option<&BTreeSet<String>>,
 ) -> Result<CppCoveragePolicyReport, CppError> {
-    reject_symlink_ancestors(repo_root, None)?;
+    audit_cpp_coverage_policy_with_overlay(repo_root, None, cmake_listed_headers)
+}
 
-    let cfg = load_config(&strict_contained_path(repo_root, "contracts.toml")?)?;
-    let project = CppProjectConfig::load(repo_root)?;
+/// Like [`audit_cpp_coverage_policy`], reading `contracts.toml`, `cpp-project.toml`,
+/// and unlisted-header sidecars from an optional external `--contracts-dir` overlay.
+pub fn audit_cpp_coverage_policy_with_overlay(
+    repo_root: &Path,
+    contracts_dir: Option<&Path>,
+    cmake_listed_headers: Option<&BTreeSet<String>>,
+) -> Result<CppCoveragePolicyReport, CppError> {
+    reject_symlink_ancestors(repo_root, None)?;
+    let contracts_root = contracts_dir.unwrap_or(repo_root);
+    if contracts_root != repo_root {
+        reject_symlink_ancestors(contracts_root, None)?;
+    }
+
+    let cfg = load_config(&strict_contained_path(contracts_root, "contracts.toml")?)?;
+    let project = CppProjectConfig::load(contracts_root)?;
     let expected_profiles = project.declared_profiles(&cfg);
     let mut diagnostics = Vec::new();
 
@@ -103,7 +127,7 @@ pub fn audit_cpp_coverage_policy(
         let header_path = strict_contained_path(repo_root, header_rel)?;
         let header_sha256 = sha256_file(&header_path)?;
         let sidecar_rel = format!("{header_rel}.contracts.hpp");
-        let sidecar_path = strict_contained_path(repo_root, &sidecar_rel)?;
+        let sidecar_path = strict_contained_path(contracts_root, &sidecar_rel)?;
         let sidecar_text = read_regular_to_string(&sidecar_path)?;
         let parsed = parse_sidecar_str(&sidecar_rel, &sidecar_text, Some(header_rel))?;
         let ready_targets = parsed
@@ -138,7 +162,7 @@ pub fn audit_cpp_coverage_policy(
         .iter()
         .cloned()
         .collect();
-    let scope = cpp_scope_filter(repo_root)?;
+    let scope = cpp_scope_filter_with_overlay(repo_root, contracts_dir)?;
     let header_policy = match cmake_listed_headers {
         Some(listed) => {
             let mut declared: BTreeSet<String> = listed.clone();

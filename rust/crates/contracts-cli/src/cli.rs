@@ -45,6 +45,12 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub root: Option<PathBuf>,
 
+    /// External contract overlay directory (`contracts.toml`, `cpp-project.toml`,
+    /// `boundaries.toml`, and `*.contracts.hpp` sidecars) for verifying an unmodified,
+    /// read-only upstream repository at `--root`
+    #[arg(long, global = true)]
+    pub contracts_dir: Option<PathBuf>,
+
     /// Output directory for run artifacts or generated files
     #[arg(long, global = true)]
     pub output: Option<PathBuf>,
@@ -272,6 +278,41 @@ pub enum KernelAbiCommand {
         output: Option<PathBuf>,
 
         /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Bind Mode A static verification + Mode B live kernel conformance receipt + consumer `kernel-abi.toml` into a sealed 3rd-party kernel slice receipt (#602)
+    ValidateSlice {
+        /// Path to consumer formal Linux Kernel ABI contract (`kernel-abi.toml`)
+        #[arg(long)]
+        contract: PathBuf,
+
+        /// Path to Mode A static verification report (`cpp-full-verification-report.json`) or sealed replay bundle directory
+        #[arg(long)]
+        static_report: PathBuf,
+
+        /// Path to Mode B live `KernelConformanceReceipt` JSON from `contracts kernel-abi check`
+        #[arg(long)]
+        live_receipt: PathBuf,
+
+        /// Optional path to upstream source repository root to verify pinned source SHA-256s live
+        #[arg(long)]
+        source_root: Option<PathBuf>,
+
+        /// Optional expected 40-hex upstream git commit SHA
+        #[arg(long)]
+        expected_revision: Option<String>,
+
+        /// Optional expected live host kernel release (`uname -r`)
+        #[arg(long)]
+        expected_kernel_release: Option<String>,
+
+        /// Optional destination path to write sealed `ThirdPartyKernelSliceReceipt` JSON atomically
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Output format override (human, json, markdown)
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },

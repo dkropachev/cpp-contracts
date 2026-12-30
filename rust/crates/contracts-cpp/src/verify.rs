@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::coverage::audit_cpp_coverage_policy;
+use crate::coverage::audit_cpp_coverage_policy_with_overlay;
 use crate::error::CppError;
 use crate::library::project_manifest_sha256;
 use crate::project::CppProjectConfig;
@@ -70,6 +70,16 @@ pub struct CppFullVerificationReport {
     pub project_name: String,
     pub source_revision: String,
     pub source_dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contracts_dir_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_commands_sha256: Option<String>,
+    #[serde(default)]
+    pub source_file_sha256s: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sidecar_sha256s: BTreeMap<String, String>,
+    #[serde(default)]
+    pub residual_tcb_boundary_ids: Vec<String>,
     pub lint_files_checked: usize,
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
@@ -119,7 +129,9 @@ pub struct CppFullVerificationReport {
 pub struct CppVerifyOptions {
     pub work_dir: PathBuf,
     pub max_workers: usize,
+    pub contracts_dir: Option<PathBuf>,
     pub cmake_build_dir: Option<PathBuf>,
+    pub compile_commands: Option<PathBuf>,
     pub source_revision: Option<String>,
     pub allow_dirty: bool,
     pub projection_plan: Option<PathBuf>,
@@ -212,21 +224,59 @@ pub fn run_cpp_full_verification(
 ) -> Result<CppFullVerificationReport, CppError> {
     reject_symlink_ancestors(repo_root, None)?;
     reject_symlink_ancestors(&opts.work_dir, None)?;
+    if opts.cmake_build_dir.is_some() && opts.compile_commands.is_some() {
+        return Err(CppError::FullVerify(
+            "cannot combine --cmake-build-dir and --compile-commands".into(),
+        ));
+    }
+    let contracts_root_buf = match &opts.contracts_dir {
+        Some(dir) => {
+            reject_symlink_ancestors(dir, None)?;
+            dir.canonicalize()
+                .map_err(|e| CppError::FullVerify(format!("invalid --contracts-dir `{}`: {e}", dir.display())))?
+        }
+        None => repo_root
+            .canonicalize()
+            .map_err(|e| CppError::FullVerify(e.to_string()))?,
+    };
+    let contracts_root = contracts_root_buf.as_path();
+    let compile_commands_sha256 = match &opts.compile_commands {
+        Some(db) => {
+            reject_symlink_ancestors(db, None)?;
+            Some(sha256_file(db)?)
+        }
+        None => None,
+    };
     fs::create_dir_all(&opts.work_dir).map_err(|source| CppError::Io {
         path: opts.work_dir.clone(),
         source,
     })?;
 
-    let cfg = load_config(&strict_contained_path(repo_root, "contracts.toml")?)?;
-    let project = CppProjectConfig::load(repo_root)?;
+    let (git_rev, source_dirty) = probe_git_revision_and_dirty(repo_root);
+    if opts.contracts_dir.is_some() && source_dirty && !opts.allow_dirty {
+        return Err(CppError::FullVerify(
+            "upstream repository has unexpected modifications (dirty git working tree) while verifying with --contracts-dir; pass --allow-dirty only for local development".into(),
+        ));
+    }
+
+    let cfg_path = strict_contained_path(contracts_root, "contracts.toml")?;
+    let cfg_sha = sha256_file(&cfg_path)?;
+    let cfg = load_config(&cfg_path)?;
+    let project = CppProjectConfig::load(contracts_root)?;
     let declared_profiles = project.declared_profiles(&cfg);
     if declared_profiles.is_empty() {
         return Err(CppError::FullVerify(
             "contracts.toml declares no verification profiles".into(),
         ));
     }
-    let boundary_path = strict_contained_path(repo_root, &cfg.boundaries.registry)?;
-    let (registry, _) = load_registry(&boundary_path, repo_root, true)?;
+    let boundary_path = strict_contained_path(contracts_root, &cfg.boundaries.registry)?;
+    let (registry, reg_summary) = load_registry(&boundary_path, repo_root, true)?;
+    let residual_tcb_boundary_ids: Vec<String> = registry
+        .entries
+        .iter()
+        .filter(|e| e.is_unverified_tcb())
+        .map(|e| e.id.clone())
+        .collect();
 
     // 1. Live scan + zero-error hygiene lint across all project sidecars.
     let (sidecars, _backlog) = scan_and_parse(
@@ -235,6 +285,7 @@ pub fn run_cpp_full_verification(
             source_roots: cfg.project.source_roots.clone(),
             exclude_prefixes: cfg.project.exclude_prefixes.clone(),
             paths: Vec::new(),
+            sidecar_root: opts.contracts_dir.clone(),
         },
     )?;
     let lint_report = lint_sidecars(
@@ -257,8 +308,26 @@ pub fn run_cpp_full_verification(
     }
     drop(lint_report);
 
+    let mut source_file_sha256s = BTreeMap::new();
+    let mut sidecar_sha256s = BTreeMap::new();
+    for sc in &sidecars {
+        sidecar_sha256s.insert(sc.relpath.clone(), sc.sha256.clone());
+        let src_sha = sha256_file(&strict_contained_path(repo_root, &sc.source_relpath)?)?;
+        source_file_sha256s.insert(sc.source_relpath.clone(), src_sha);
+    }
+    let contracts_dir_sha256 = if opts.contracts_dir.is_some() {
+        Some(canonical_json_sha256(&(
+            &cfg_sha,
+            &reg_summary.registry_sha256,
+            &sidecar_sha256s,
+        ))?)
+    } else {
+        None
+    };
+
     // 2. Coverage policy & optional core-suite alignment.
-    let cov_policy = audit_cpp_coverage_policy(repo_root, None)?;
+    let cov_policy =
+        audit_cpp_coverage_policy_with_overlay(repo_root, opts.contracts_dir.as_deref(), None)?;
     if !cov_policy.passed {
         return Err(CppError::FullVerify(format!(
             "C++ multi-profile coverage policy failed: {:?}",
@@ -271,11 +340,10 @@ pub fn run_cpp_full_verification(
     let engine = VerificationEngine::new(runner.clone())
         .with_boundaries(registry.clone(), repo_root.to_path_buf());
 
-    let (git_rev, source_dirty) = probe_git_revision_and_dirty(repo_root);
     let source_revision = opts.source_revision.clone().unwrap_or(git_rev);
-    let lock_path = strict_contained_path(repo_root, &cfg.toolchain.lock_file)?;
+    let lock_path = strict_contained_path(contracts_root, &cfg.toolchain.lock_file)?;
     let lock_sha256 = sha256_file(&lock_path)?;
-    let antt_manifest_sha = project_manifest_sha256(repo_root)?;
+    let antt_manifest_sha = project_manifest_sha256(contracts_root)?;
 
     let core_suite_report = if !project.core_areas.is_empty() {
         let core_alignment = inspect_cpp_core_suite(repo_root)?;
@@ -444,6 +512,8 @@ pub fn run_cpp_full_verification(
                     .map(crate::generated::ResolvedGeneratedSource::digest_record)
                     .collect::<Vec<_>>());
             }
+        } else if let Some(ref sha) = compile_commands_sha256 {
+            prof_obj["compile_commands_sha256"] = json!(sha);
         }
         profiles_map.insert(pid.clone(), prof_obj);
     }
@@ -452,10 +522,12 @@ pub fn run_cpp_full_verification(
         .canonicalize()
         .map_err(|e| CppError::FullVerify(e.to_string()))?;
     let builds = opts.cmake_build_dir.as_deref();
+    let compile_db = opts.compile_commands.as_deref();
     let snapshot_path = opts.work_dir.join("scoped-evidence.json");
     let context = || {
         crate::scoped::context(
             &root,
+            contracts_root,
             &project,
             &declared_profiles,
             &sidecars,
@@ -463,6 +535,7 @@ pub fn run_cpp_full_verification(
             runner,
             &boundary_path,
             &lock_sha256,
+            compile_db,
         )
     };
     let before = context()?;
@@ -471,7 +544,7 @@ pub fn run_cpp_full_verification(
         crate::production::verify(&root, opts, &before, &profiles_map)?;
     let projection_preparation_ms = preparing.elapsed().as_millis() as u64;
     let production_projections: Vec<_> = projections.iter().map(|p| p.report().clone()).collect();
-    let protocol_progress = crate::protocol_progress::verify(&root, runner)?;
+    let protocol_progress = crate::protocol_progress::verify(contracts_root, runner)?;
     let core_suite_sha = core_suite_report
         .as_ref()
         .map(|r| r.report_sha256.as_str())
@@ -512,6 +585,7 @@ pub fn run_cpp_full_verification(
 
     let clean_cfg = IncrementalPassConfig {
         repo_root: repo_root.to_path_buf(),
+        contracts_dir: opts.contracts_dir.clone(),
         cache_dir: cache_dir.clone(),
         bundle_out_dir: clean_bundle_dir.clone(),
         selected_sources: selected_sources.clone(),
@@ -534,17 +608,30 @@ pub fn run_cpp_full_verification(
             &snapshot_path,
             pin,
             &before,
-            |saved: &crate::scoped::Scoped| saved.replay(&root, &project, &declared_profiles, builds),
+            |saved: &crate::scoped::Scoped| {
+                saved.replay(
+                    &root,
+                    contracts_root,
+                    &project,
+                    &declared_profiles,
+                    builds,
+                    compile_db,
+                )
+            },
         )?
     } else {
         crate::scoped::Scoped::extract(
             &root,
+            contracts_root,
             &project,
             &declared_profiles,
             &sidecars,
             &registry,
             runner,
             builds,
+            compile_db,
+            &cfg.project.source_roots,
+            &cfg.project.exclude_prefixes,
         )?
     };
     let scoped_preparation_ms = started.elapsed().as_millis() as u64;
@@ -599,7 +686,14 @@ pub fn run_cpp_full_verification(
             &warm_cfg,
             opts.max_workers,
             || {
-                scoped.replay(&root, &project, &declared_profiles, builds)?;
+                scoped.replay(
+                    &root,
+                    contracts_root,
+                    &project,
+                    &declared_profiles,
+                    builds,
+                    compile_db,
+                )?;
                 catalog.recheck_projections(opts.max_workers)
             },
             check_target,
@@ -615,6 +709,7 @@ pub fn run_cpp_full_verification(
     // 5. Phase 1 independent replay + Phase 2 clean-vs-incremental equivalence (#186).
     let replay_opts = ReplayOptions {
         verify_against_source: Some(repo_root.to_path_buf()),
+        contracts_dir: opts.contracts_dir.clone(),
         strict: true,
         expected_toolkit_digest: Some(toolchain.toolkit_digest.clone()),
         include_dirs: cfg.project.source_roots.clone(),
@@ -680,6 +775,13 @@ pub fn run_cpp_full_verification(
             }
         }
     }
+    if let (Some(db), Some(ref expected_sha)) = (compile_db, &compile_commands_sha256) {
+        if sha256_file(db)? != *expected_sha {
+            return Err(CppError::FullVerify(
+                "compile_commands.json changed during verification".into(),
+            ));
+        }
+    }
     catalog.recheck_projections(opts.max_workers)?;
     if before != context()? {
         return Err(CppError::FullVerify(
@@ -696,6 +798,7 @@ pub fn run_cpp_full_verification(
 
     // 6. Complete-coverage CI gate evaluation (#189).
     let mut gate_req = CoverageGateRequest::for_repo(repo_root.to_path_buf());
+    gate_req.contracts_dir = opts.contracts_dir.clone();
     gate_req.declared_profiles = cfg.profiles.clone();
     gate_req.source_roots = cfg.project.source_roots.clone();
     gate_req.exclude_prefixes = cfg.project.exclude_prefixes.clone();
@@ -732,6 +835,11 @@ pub fn run_cpp_full_verification(
         project_name: cfg.project.name,
         source_revision,
         source_dirty,
+        contracts_dir_sha256,
+        compile_commands_sha256,
+        source_file_sha256s,
+        sidecar_sha256s,
+        residual_tcb_boundary_ids,
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,

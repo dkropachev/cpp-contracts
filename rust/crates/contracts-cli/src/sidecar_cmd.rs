@@ -14,10 +14,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{BacklogArgs, Cli, LintArgs, OutputFormat, ScaffoldArgs};
-use crate::resolve_root;
+use crate::{resolve_contracts_root, resolve_root};
 
 struct ResolvedProjectScan {
     repo_root: PathBuf,
+    contracts_dir: Option<PathBuf>,
     source_roots: Vec<String>,
     exclude_prefixes: Vec<String>,
     configured_boundary_registry: Option<PathBuf>,
@@ -25,9 +26,10 @@ struct ResolvedProjectScan {
 
 fn resolve_project_scan(cli: &Cli) -> Result<ResolvedProjectScan, String> {
     let root = resolve_root(cli)?;
+    let contracts_root = resolve_contracts_root(cli, &root);
     let cfg_path = match &cli.config {
         Some(p) => Some(p.clone()),
-        None => match discover_config(&root) {
+        None => match discover_config(&contracts_root).or_else(|_| discover_config(&root)) {
             Ok(found) => Some(found),
             Err(SchemaError::ConfigNotFound { .. }) => None,
             Err(e) => return Err(format!("failed to discover contracts.toml: {e}")),
@@ -37,10 +39,15 @@ fn resolve_project_scan(cli: &Cli) -> Result<ResolvedProjectScan, String> {
     if let Some(cfg_path) = cfg_path {
         let cfg = load_config(&cfg_path)
             .map_err(|e| format!("failed to load `{}`: {e}", cfg_path.display()))?;
-        let base = cfg_path.parent().unwrap_or(&root).to_path_buf();
+        let base = cfg_path.parent().unwrap_or(&contracts_root).to_path_buf();
         let reg = base.join(&cfg.boundaries.registry);
         return Ok(ResolvedProjectScan {
-            repo_root: if cli.root.is_some() { root } else { base },
+            repo_root: if cli.root.is_some() || cli.contracts_dir.is_some() {
+                root
+            } else {
+                base
+            },
+            contracts_dir: cli.contracts_dir.clone(),
             source_roots: cfg.project.source_roots,
             exclude_prefixes: cfg.project.exclude_prefixes,
             configured_boundary_registry: Some(reg),
@@ -49,6 +56,7 @@ fn resolve_project_scan(cli: &Cli) -> Result<ResolvedProjectScan, String> {
 
     Ok(ResolvedProjectScan {
         repo_root: root,
+        contracts_dir: cli.contracts_dir.clone(),
         source_roots: DEFAULT_SOURCE_ROOTS.iter().map(|s| (*s).to_string()).collect(),
         exclude_prefixes: DEFAULT_EXCLUDE_PREFIXES
             .iter()
@@ -115,6 +123,7 @@ pub fn run_backlog<W1: Write, W2: Write>(
         source_roots: resolved.source_roots,
         exclude_prefixes: resolved.exclude_prefixes,
         paths: args.paths.clone(),
+        sidecar_root: resolved.contracts_dir,
     };
 
     let report = match scan_repository(&resolved.repo_root, &opts) {
@@ -287,6 +296,7 @@ pub fn run_lint<W1: Write, W2: Write>(
         source_roots: resolved.source_roots,
         exclude_prefixes: resolved.exclude_prefixes,
         paths: args.paths.clone(),
+        sidecar_root: resolved.contracts_dir,
     };
 
     let (outcomes, context) = match discover_lint_inputs(&resolved.repo_root, &scan_opts) {

@@ -57,6 +57,7 @@ pub fn run(
                 source_roots: cfg.project.source_roots,
                 exclude_prefixes: cfg.project.exclude_prefixes,
                 paths: vec![],
+                sidecar_root: cli.contracts_dir.clone(),
             },
         )?;
         let report =

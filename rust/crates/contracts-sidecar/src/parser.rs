@@ -637,6 +637,13 @@ fn clause_is_concrete_functional(text: &str, antt_names: &std::collections::BTre
             || p.contains("result")
             || p.contains("self.")
             || p.contains("old(")
+            || p.starts_with("bounded_by_mask(")
+            || p.starts_with("acquire_load(")
+            || p.starts_with("release_store(")
+            || p.starts_with("emits_value(")
+            || p.starts_with("calls_at_most_once(")
+            || p.starts_with("calls_at_least_once(")
+            || p.starts_with("no_access_after(")
         {
             return true;
         }

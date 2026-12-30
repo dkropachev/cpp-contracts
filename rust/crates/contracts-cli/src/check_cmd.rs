@@ -594,6 +594,7 @@ pub fn run<W1: Write, W2: Write>(
                 source_roots: source_roots.clone(),
                 exclude_prefixes: exclude_prefixes.clone(),
                 paths: sidecar_paths,
+                sidecar_root: cli.contracts_dir.clone(),
             };
 
             let (outcomes, context) = match discover_lint_inputs(&repo_root, &scan_opts) {
@@ -934,6 +935,7 @@ pub fn run<W1: Write, W2: Write>(
                     baseline.scope.exclude_prefixes.clone()
                 },
                 paths: Vec::new(),
+                sidecar_root: cli.contracts_dir.clone(),
             };
             let full_outcomes = match discover_and_parse_parallel(&repo_root, &full_scan_opts) {
                 Ok(o) => o,

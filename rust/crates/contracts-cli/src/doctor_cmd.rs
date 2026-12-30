@@ -146,6 +146,7 @@ pub fn run<W1: Write, W2: Write>(
         image,
         repo_root: root.clone(),
         config_path: config_path.clone(),
+        contracts_dir: cli.contracts_dir.clone(),
     };
 
     let preview_args = vec!["doctor".to_string()];

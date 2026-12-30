@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::coverage::audit_cpp_coverage_policy;
+use crate::coverage::audit_cpp_coverage_policy_with_overlay;
 use crate::harnesses::{
     stage_all_harnesses, stage_core_suite_fixtures, verify_project_harnesses_and_fixtures,
 };
@@ -199,8 +199,11 @@ pub struct VerifyArgs {
     #[arg(long, default_value_t = 4)]
     pub workers: usize,
     /// Optional directory containing configured CMake profile builds (`<dir>/<profile>/compile_commands.json`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "compile_commands")]
     pub cmake_build_dir: Option<PathBuf>,
+    /// Direct path to a single `compile_commands.json` file (for non-CMake / Kbuild / Makefile C/C++ projects).
+    #[arg(long, conflicts_with = "cmake_build_dir")]
+    pub compile_commands: Option<PathBuf>,
     /// Optional explicit 40-hex Git source revision (useful for read-only worktree container mounts).
     #[arg(long)]
     pub source_revision: Option<String>,
@@ -287,6 +290,19 @@ struct AssetVerificationSummary {
 /// Returns `Ok(true)` on pass, `Ok(false)` on policy/verification failure (exit 1),
 /// or `Err(message)` on tool/input integrity error (exit 2).
 pub fn execute(repo_root: &Path, args: &Args, out: &mut impl Write) -> Result<bool, String> {
+    execute_with_contracts_dir(repo_root, None, args, out)
+}
+
+/// Execute a `contracts cpp` subcommand against `repo_root` with an optional
+/// external `--contracts-dir` overlay holding `contracts.toml`, `cpp-project.toml`,
+/// `boundaries.toml`, and `*.contracts.hpp` sidecars.
+pub fn execute_with_contracts_dir(
+    repo_root: &Path,
+    contracts_dir: Option<&Path>,
+    args: &Args,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    let contracts_root = contracts_dir.unwrap_or(repo_root);
     match &args.command {
         Command::AlignValues {
             profile,
@@ -356,11 +372,11 @@ pub fn execute(repo_root: &Path, args: &Args, out: &mut impl Write) -> Result<bo
             }
             Ok(true)
         }
-        Command::VerifyAssets(vargs) => run_verify_assets(repo_root, vargs, out),
+        Command::VerifyAssets(vargs) => run_verify_assets(contracts_root, vargs, out),
         Command::Suite(sargs) => run_suite(repo_root, sargs, out),
-        Command::Coverage(cargs) => run_coverage(repo_root, cargs, out),
+        Command::Coverage(cargs) => run_coverage(repo_root, contracts_dir, cargs, out),
         Command::Pilot(pargs) => run_pilot(repo_root, pargs, out),
-        Command::Verify(vargs) => run_full_verify(repo_root, vargs, out),
+        Command::Verify(vargs) => run_full_verify(repo_root, contracts_dir, vargs, out),
         Command::VerifyBinary(bargs) => run_verify_binary(repo_root, bargs, out),
         Command::Generated(gargs) => run_generated(repo_root, gargs, out),
         Command::Matrix(margs) => run_matrix(repo_root, margs, out),
@@ -484,18 +500,21 @@ fn run_generated(
 
 fn run_full_verify(
     repo_root: &Path,
+    contracts_dir: Option<&Path>,
     args: &VerifyArgs,
     out: &mut impl Write,
 ) -> Result<bool, String> {
     let toolchain = AnTTToolchain::discover().map_err(|e| e.to_string())?;
     let runner = AnTTRunner::new(toolchain);
     let opts = CppVerifyOptions {
+        contracts_dir: contracts_dir.map(Path::to_path_buf),
         projection_plan: args.projection_plan.clone(),
         reuse_projections_sha256: args.reuse_projections_sha256.clone(),
         reuse_scoped_sha256: args.reuse_scoped_sha256.clone(),
         work_dir: args.output.clone(),
         max_workers: args.workers.max(1),
         cmake_build_dir: args.cmake_build_dir.clone(),
+        compile_commands: args.compile_commands.clone(),
         source_revision: args.source_revision.clone(),
         allow_dirty: args.allow_dirty,
     };
@@ -638,6 +657,7 @@ fn run_suite(repo_root: &Path, args: &SuiteArgs, out: &mut impl Write) -> Result
 
 fn run_coverage(
     repo_root: &Path,
+    contracts_dir: Option<&Path>,
     args: &CoverageArgs,
     out: &mut impl Write,
 ) -> Result<bool, String> {
@@ -655,7 +675,8 @@ fn run_coverage(
     };
 
     let report =
-        audit_cpp_coverage_policy(repo_root, listed.as_ref()).map_err(|e| e.to_string())?;
+        audit_cpp_coverage_policy_with_overlay(repo_root, contracts_dir, listed.as_ref())
+            .map_err(|e| e.to_string())?;
     if args.json {
         let rendered = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
         writeln!(out, "{rendered}").map_err(|e| e.to_string())?;

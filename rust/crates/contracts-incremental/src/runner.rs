@@ -34,7 +34,7 @@ use crate::cache::{
 };
 use crate::error::IncrementalError;
 use crate::widening::{
-    parse_and_pin_selected_sources, ProfileDependencyBuilder, TargetDependencyClosure,
+    parse_and_pin_selected_sources_with_overlay, ProfileDependencyBuilder, TargetDependencyClosure,
 };
 
 /// Default explicit `#216` progress premises (safety NEVER discharges progress).
@@ -123,6 +123,9 @@ fn publish_cache_entries(
 #[derive(Debug, Clone)]
 pub struct IncrementalPassConfig {
     pub repo_root: PathBuf,
+    /// Optional external `--contracts-dir` overlay holding `contracts.toml`,
+    /// `boundaries.toml`, and `*.contracts.hpp` sidecars while `repo_root` stays read-only.
+    pub contracts_dir: Option<PathBuf>,
     pub cache_dir: PathBuf,
     pub bundle_out_dir: PathBuf,
     pub selected_sources: Vec<String>,
@@ -484,7 +487,8 @@ where
     }
 
     // Load & validate #219 boundary registry fail-closed.
-    let reg_path = strict_contained_path(&cfg.repo_root, &cfg.boundary_registry_relpath)?;
+    let contracts_root = cfg.contracts_dir.as_deref().unwrap_or(&cfg.repo_root);
+    let reg_path = strict_contained_path(contracts_root, &cfg.boundary_registry_relpath)?;
     let reg_bytes = read_regular_bytes(&reg_path)?;
     let (registry, reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
@@ -492,8 +496,12 @@ where
     let matcher = BoundaryMatcher::new(&registry);
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
-    let pinned_sources =
-        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
+    let pinned_sources = parse_and_pin_selected_sources_with_overlay(
+        &cfg.repo_root,
+        cfg.contracts_dir.as_deref(),
+        &cfg.selected_sources,
+        &cfg.include_dirs,
+    )?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
 
@@ -797,8 +805,12 @@ where
     drop(dep_builder);
 
     // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
-    let fresh_sources =
-        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
+    let fresh_sources = parse_and_pin_selected_sources_with_overlay(
+        &cfg.repo_root,
+        cfg.contracts_dir.as_deref(),
+        &cfg.selected_sources,
+        &cfg.include_dirs,
+    )?;
     let (_, fresh_reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let fresh_reg_sha = fresh_reg_summary.registry_sha256;
@@ -837,10 +849,10 @@ where
     // Optional contracts.toml — only ignore genuine NotFound; propagate symlink/IO/traversal errors fail-closed!
     let mut project_manifest_path = None;
     let mut project_manifest_sha256 = None;
-    let cfg_candidate = cfg.repo_root.join("contracts.toml");
+    let cfg_candidate = contracts_root.join("contracts.toml");
     match fs::symlink_metadata(&cfg_candidate) {
         Ok(_) => {
-            let cfg_path = strict_contained_path(&cfg.repo_root, "contracts.toml")?;
+            let cfg_path = strict_contained_path(contracts_root, "contracts.toml")?;
             let bytes = read_regular_bytes(&cfg_path)?;
             let sha = sha256_bytes(&bytes);
             project_manifest_path = Some("contracts.toml".to_string());
@@ -881,7 +893,7 @@ where
         );
         file_contents.insert(unit.source_relpath.clone(), src_bytes);
 
-        let sc_path = strict_contained_path(&cfg.repo_root, &unit.sidecar_relpath)?;
+        let sc_path = strict_contained_path(contracts_root, &unit.sidecar_relpath)?;
         let sc_bytes = read_regular_bytes(&sc_path)?;
         files.insert(
             unit.sidecar_relpath.clone(),
@@ -1165,7 +1177,8 @@ where
     }
 
     // Load & validate #219 boundary registry fail-closed.
-    let reg_path = strict_contained_path(&cfg.repo_root, &cfg.boundary_registry_relpath)?;
+    let contracts_root = cfg.contracts_dir.as_deref().unwrap_or(&cfg.repo_root);
+    let reg_path = strict_contained_path(contracts_root, &cfg.boundary_registry_relpath)?;
     let reg_bytes = read_regular_bytes(&reg_path)?;
     let (registry, reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
@@ -1173,8 +1186,12 @@ where
     let matcher = BoundaryMatcher::new(&registry);
 
     // Parse & pin selected sources + transitive includes + cross-file disjointness.
-    let pinned_sources =
-        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
+    let pinned_sources = parse_and_pin_selected_sources_with_overlay(
+        &cfg.repo_root,
+        cfg.contracts_dir.as_deref(),
+        &cfg.selected_sources,
+        &cfg.include_dirs,
+    )?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
 
@@ -1522,8 +1539,12 @@ where
     }
 
     // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
-    let fresh_sources =
-        parse_and_pin_selected_sources(&cfg.repo_root, &cfg.selected_sources, &cfg.include_dirs)?;
+    let fresh_sources = parse_and_pin_selected_sources_with_overlay(
+        &cfg.repo_root,
+        cfg.contracts_dir.as_deref(),
+        &cfg.selected_sources,
+        &cfg.include_dirs,
+    )?;
     let (_, fresh_reg_summary) =
         load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
     let fresh_input_digest = canonical_json_sha256(&json!({
@@ -1564,10 +1585,10 @@ where
 
     let mut project_manifest_path = None;
     let mut project_manifest_sha256 = None;
-    let cfg_candidate = cfg.repo_root.join("contracts.toml");
+    let cfg_candidate = contracts_root.join("contracts.toml");
     match fs::symlink_metadata(&cfg_candidate) {
         Ok(_) => {
-            let cfg_path = strict_contained_path(&cfg.repo_root, "contracts.toml")?;
+            let cfg_path = strict_contained_path(contracts_root, "contracts.toml")?;
             let bytes = read_regular_bytes(&cfg_path)?;
             let sha = sha256_bytes(&bytes);
             project_manifest_path = Some("contracts.toml".to_string());
@@ -1608,7 +1629,7 @@ where
         );
         file_contents.insert(unit.source_relpath.clone(), src_bytes);
 
-        let sc_path = strict_contained_path(&cfg.repo_root, &unit.sidecar_relpath)?;
+        let sc_path = strict_contained_path(contracts_root, &unit.sidecar_relpath)?;
         let sc_bytes = read_regular_bytes(&sc_path)?;
         files.insert(
             unit.sidecar_relpath.clone(),

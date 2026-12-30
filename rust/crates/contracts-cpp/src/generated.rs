@@ -857,6 +857,79 @@ pub fn verify_profile(
                         violations.push(detail);
                         continue;
                     }
+                    Err(CppFunctionalViolation::MissingBitmaskBounds {
+                        target_id,
+                        qualified_name,
+                        expected_mask,
+                    }) => {
+                        violations.push(format!(
+                            "missing bitwise mask bounds on `{expected_mask}` required by `bounded_by_mask({expected_mask})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::MissingAcquireBarrier {
+                        target_id,
+                        qualified_name,
+                        expected_target,
+                    }) => {
+                        violations.push(format!(
+                            "missing acquire memory barrier on `{expected_target}` required by `acquire_load({expected_target})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::MissingReleaseBarrier {
+                        target_id,
+                        qualified_name,
+                        expected_target,
+                    }) => {
+                        violations.push(format!(
+                            "missing release memory barrier on `{expected_target}` required by `release_store({expected_target})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::MissingEmittedValue {
+                        target_id,
+                        qualified_name,
+                        target,
+                        expected_value,
+                    }) => {
+                        violations.push(format!(
+                            "missing emitted value `{expected_value}` on `{target}` required by `emits_value({target}, {expected_value})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::ExcessiveSequentialCalls {
+                        target_id,
+                        qualified_name,
+                        callee,
+                        observed_max_calls,
+                    }) => {
+                        violations.push(format!(
+                            "callee `{callee}` invoked {observed_max_calls} times on a single path, violating `calls_at_most_once({callee})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::MissingRequiredCall {
+                        target_id,
+                        qualified_name,
+                        callee,
+                    }) => {
+                        violations.push(format!(
+                            "required callee `{callee}` never invoked, violating `calls_at_least_once({callee})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
+                    Err(CppFunctionalViolation::ForbiddenPostCallAccess {
+                        target_id,
+                        qualified_name,
+                        callee,
+                        accessed_target,
+                    }) => {
+                        violations.push(format!(
+                            "forbidden post-call access to `{accessed_target}` after `{callee}`, violating `no_access_after({callee}, {accessed_target})`: {qualified_name} ({target_id})"
+                        ));
+                        continue;
+                    }
                 };
 
             let cache_key = build_generated_cache_key(

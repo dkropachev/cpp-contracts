@@ -218,13 +218,23 @@ fn run_tu(
 
 pub(crate) fn verify(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     sidecars: &[SidecarFile],
     profile: &str,
     entries: &mut Vec<Evidence>,
     builds: Option<&Path>,
 ) -> Result<Value, CppError> {
-    let batch = crate::probes::Batch::new(root, project, profile, builds)?;
+    if crate::project::is_c_profile(profile) {
+        return Ok(json!({
+            "status": "conditional",
+            "executable_outcome": "unproved",
+            "whole_project_complete": false,
+            "evidence": Value::Null,
+            "antt_receipt": Value::Null,
+        }));
+    }
+    let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)?;
     let known: BTreeSet<_> = entries
         .iter()
         .filter(|e| e.profile_id == profile)
@@ -517,7 +527,7 @@ pub(crate) fn verify(
     }
     for (t, sc, src_sha, excludes_call, decl_sha) in del_rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != src_sha
-            || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
+            || sha256_file(&strict_contained_path(contracts_root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("source TU file or sidecar changed during verification"));
         }
@@ -550,7 +560,7 @@ pub(crate) fn verify(
 
     for (t, sc, src_sha, theorem, full_source) in mem_rows {
         if sha256_file(&strict_contained_path(root, &sc.source_relpath)?)? != src_sha
-            || sha256_file(&strict_contained_path(root, &sc.relpath)?)? != sc.sha256
+            || sha256_file(&strict_contained_path(contracts_root, &sc.relpath)?)? != sc.sha256
         {
             return Err(fail("source TU file or sidecar changed during verification"));
         }

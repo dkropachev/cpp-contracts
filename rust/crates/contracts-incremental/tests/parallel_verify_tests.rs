@@ -164,6 +164,7 @@ fn parallel_workers_preserve_deterministic_order_and_verify_equivalence() {
     // 1. Source-contracts pass via real contracts_verify_source_check (emits real AnTT modules!)
     let sc_cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache-sc"),
         bundle_out_dir: tmp.path().join("bundle-sc-clean"),
         selected_sources: vec!["include/demo/ops.hh".to_string()],
@@ -460,6 +461,7 @@ fn adversarial_negative_controls_for_parallel_and_equivalence() {
     );
     let cfg = IncrementalPassConfig {
         repo_root: repo.clone(),
+            contracts_dir: None,
         cache_dir: tmp.path().join("cache"),
         bundle_out_dir: tmp.path().join("clean"),
         selected_sources: vec!["include/demo/ops.hh".to_string()],

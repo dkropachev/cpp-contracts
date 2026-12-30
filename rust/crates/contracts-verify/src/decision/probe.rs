@@ -49,6 +49,7 @@ impl Probe<'_> {
                 source_roots: vec!["include".into()],
                 exclude_prefixes: vec![],
                 paths: vec![],
+                sidecar_root: None,
             },
         )?;
         let mut reports = std::collections::BTreeMap::new();

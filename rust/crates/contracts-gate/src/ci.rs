@@ -55,6 +55,7 @@ pub struct CiFinding {
 #[derive(Debug, Clone)]
 pub struct PrCiRequest {
     pub repo_root: PathBuf,
+    pub contracts_dir: Option<PathBuf>,
     pub base_ref: Option<String>,
     pub head_ref: Option<String>,
     /// Optional explicit changed files (repo-relative POSIX paths) used instead of `git diff`.
@@ -77,6 +78,7 @@ impl PrCiRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
             repo_root,
+            contracts_dir: None,
             base_ref: None,
             head_ref: None,
             changed_files_override: None,
@@ -321,6 +323,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
         source_roots: req.source_roots.clone(),
         exclude_prefixes: req.exclude_prefixes.clone(),
         paths: Vec::new(),
+        sidecar_root: req.contracts_dir.clone(),
     };
     let discovered = discover_sidecars(&req.repo_root, &scan_opts)?;
     let all_sources: Vec<String> = discovered
@@ -351,8 +354,9 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
     let widened_sources: Vec<String> = widened_set.into_iter().collect();
 
     // 4. Boundary registry validation and optional diff against base.
+    let contracts_root = req.contracts_dir.as_deref().unwrap_or(&req.repo_root);
     let reg_rel = discover_boundary_registry_relpath(
-        &req.repo_root,
+        contracts_root,
         req.boundary_registry_relpath.as_deref(),
     );
     let mut loaded_registry = None;
@@ -360,7 +364,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
     let mut findings: Vec<CiFinding> = Vec::new();
 
     if let Some(ref rel) = reg_rel {
-        let head_path = strict_contained_path(&req.repo_root, rel)?;
+        let head_path = strict_contained_path(contracts_root, rel)?;
         let (head_reg, _) = load_registry(&head_path, &req.repo_root, req.validate_boundary_paths)?;
 
         if let Some(ref base_path) = req.base_boundary_registry_path {
@@ -416,6 +420,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
             source_roots: req.source_roots.clone(),
             exclude_prefixes: req.exclude_prefixes.clone(),
             paths: lint_paths,
+            sidecar_root: req.contracts_dir.clone(),
         };
         let (outcomes, context) = discover_lint_inputs(&req.repo_root, &lint_scan)?;
         let mut parsed_sidecars = Vec::new();
@@ -500,6 +505,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
 
             let inc_cfg = IncrementalPassConfig {
                 repo_root: req.repo_root.clone(),
+                contracts_dir: req.contracts_dir.clone(),
                 cache_dir,
                 bundle_out_dir: bundle_dir,
                 selected_sources: widened_sources.clone(),

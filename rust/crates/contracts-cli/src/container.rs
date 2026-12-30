@@ -60,6 +60,7 @@ pub struct HostProbeEnv {
     pub image: Option<String>,
     pub repo_root: PathBuf,
     pub config_path: Option<PathBuf>,
+    pub contracts_dir: Option<PathBuf>,
 }
 
 /// Resolution result for `--container auto|always|never`.
@@ -120,6 +121,21 @@ pub fn build_container_argv(
     image: &str,
     repo_root: &Path,
     config_path: Option<&Path>,
+    subcommand_args: &[String],
+) -> Result<Vec<String>, String> {
+    build_container_argv_with_overlay(runtime, image, repo_root, config_path, None, subcommand_args)
+}
+
+/// Like [`build_container_argv`], also bind-mounting an optional external
+/// `--contracts-dir` overlay read-only at `/etc/contracts/overlay:ro` (or mapping
+/// it inside `/workspace` when contained within `repo_root`) and forwarding
+/// `--contracts-dir` inside the container.
+pub fn build_container_argv_with_overlay(
+    runtime: ContainerRuntime,
+    image: &str,
+    repo_root: &Path,
+    config_path: Option<&Path>,
+    contracts_dir: Option<&Path>,
     subcommand_args: &[String],
 ) -> Result<Vec<String>, String> {
     if !is_safe_container_image(image) {
@@ -191,6 +207,40 @@ pub fn build_container_argv(
         }
     }
 
+    let mut container_overlay_flag: Option<String> = None;
+    if let Some(overlay) = contracts_dir {
+        reject_symlink_ancestors(overlay, None)
+            .map_err(|e| format!("invalid contracts_dir for container mount: {e}"))?;
+        let ov_meta = fs::symlink_metadata(overlay)
+            .map_err(|e| format!("contracts_dir `{}` is not accessible: {e}", overlay.display()))?;
+        if ov_meta.file_type().is_symlink() || !ov_meta.file_type().is_dir() {
+            return Err(format!(
+                "contracts_dir `{}` must be an existing regular non-symlink directory",
+                overlay.display()
+            ));
+        }
+        let canonical_ov = fs::canonicalize(overlay)
+            .map_err(|e| format!("failed to resolve contracts_dir `{}`: {e}", overlay.display()))?;
+        if canonical_ov == Path::new("/") {
+            return Err("refusing to mount filesystem root `/` as contracts_dir".to_string());
+        }
+        if let Ok(rel) = canonical_ov.strip_prefix(&canonical_root) {
+            container_overlay_flag = Some(if rel.as_os_str().is_empty() {
+                "/workspace".to_string()
+            } else {
+                format!("/workspace/{}", rel.display())
+            });
+        } else {
+            validate_bind_host_path(&canonical_ov, "contracts_dir")?;
+            argv.push("-v".to_string());
+            argv.push(format!(
+                "{}:/etc/contracts/overlay:ro",
+                canonical_ov.display()
+            ));
+            container_overlay_flag = Some("/etc/contracts/overlay".to_string());
+        }
+    }
+
     argv.push(image.to_string());
     argv.push("contracts".to_string());
     argv.push("--container".to_string());
@@ -198,6 +248,10 @@ pub fn build_container_argv(
     if let Some(cfg_arg) = container_config_flag {
         argv.push("--config".to_string());
         argv.push(cfg_arg);
+    }
+    if let Some(ov_arg) = container_overlay_flag {
+        argv.push("--contracts-dir".to_string());
+        argv.push(ov_arg);
     }
     argv.extend(subcommand_args.iter().cloned());
 
@@ -232,11 +286,12 @@ pub fn plan_container_execution(
                     reason: "--container always requested, but no `[toolchain].image` is configured in contracts.toml".to_string(),
                 };
             };
-            match build_container_argv(
+            match build_container_argv_with_overlay(
                 runtime,
                 image,
                 &env.repo_root,
                 env.config_path.as_deref(),
+                env.contracts_dir.as_deref(),
                 subcommand_args,
             ) {
                 Ok(argv) => ContainerPlan::Delegate {
@@ -278,11 +333,12 @@ pub fn plan_container_execution(
                     reason: "host proof toolchain is incomplete and no `[toolchain].image` is configured in contracts.toml".to_string(),
                 };
             };
-            match build_container_argv(
+            match build_container_argv_with_overlay(
                 runtime,
                 image,
                 &env.repo_root,
                 env.config_path.as_deref(),
+                env.contracts_dir.as_deref(),
                 subcommand_args,
             ) {
                 Ok(argv) => ContainerPlan::Delegate {

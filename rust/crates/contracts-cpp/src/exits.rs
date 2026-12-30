@@ -21,12 +21,14 @@ use contracts_exec::{
     },
 };
 use contracts_frontend_cpp::{
+    compile_commands::{load_compile_commands, CompileCommandEntry, ProfileSpec, ScopeFilter},
     exits::{
         extract_from_reader_with_defs as extract_exits_with_defs,
         normalize_qualified_name_for_cross_tu, normalize_signature_for_cross_tu, CppExitSummary,
         CrossTuDefIndex, CrossTuDefinition,
     },
-    probe::{dependencies, snapshot_include_with_preamble, IncludeProbe},
+    native_replay::parse_make_depfile,
+    probe::{dependencies, snapshot_include_with_preamble, IncludeProbe, ProbeInputs},
 };
 use contracts_incremental::obligations::{
     DeclarationKind, DeclarationWitness, Evidence, Fact, Kind, M2PreservationWitness,
@@ -228,6 +230,9 @@ fn source_probe_preamble<'a>(
 }
 
 fn is_allowed_source_probe(project: &CppProjectConfig, rel: &str, probe: &str) -> bool {
+    if probe == format!("/* compile-db */ {rel}\n") {
+        return true;
+    }
     let base = format!("#include \"{}\"\n", probe_relpath(project, rel));
     if probe == base {
         return true;
@@ -271,6 +276,7 @@ struct TuExitOutput {
     summaries: BTreeMap<String, CppExitSummary>,
     target_mangled_names: BTreeMap<String, String>,
     cross_tu_defs: CrossTuDefIndex,
+    compile_db_args: Option<Vec<String>>,
 }
 
 /// Hash the sorted directory tree of all project & generated include directories
@@ -530,6 +536,151 @@ fn run_source_tu_exits(
         summaries,
         target_mangled_names,
         cross_tu_defs,
+        compile_db_args: None,
+    })
+}
+
+/// Extract AST exit & functional summaries directly for a C / `compile_commands.json`
+/// translation unit (such as a Linux kernel `.c` file with `-std=gnu11`, `-nostdinc`,
+/// `-D__KERNEL__`, `-isystem`, `-include`, and stripped GCC-only Kbuild flags).
+#[allow(clippy::too_many_arguments)]
+fn run_compile_db_tu_exits(
+    root: &Path,
+    project: &CppProjectConfig,
+    compiler: &CompilerIdentity,
+    entry: Option<&CompileCommandEntry>,
+    profile_spec: &ProfileSpec,
+    fallback_flags: &[String],
+    profile: &str,
+    rel: &str,
+    targets: &[&TargetBlock],
+) -> Result<TuExitOutput, CppError> {
+    let abs_file = strict_contained_path(root, rel)?;
+    let source_sha256 = sha256_file(&abs_file)?;
+    let tu_args: Vec<String> = match entry {
+        Some(e) => e.arguments_for_profile(profile_spec, None),
+        None => {
+            let mut a: Vec<String> = fallback_flags
+                .iter()
+                .filter(|f| !contracts_frontend_cpp::is_cpp_only_flag(f))
+                .cloned()
+                .collect();
+            a.push("-x".to_string());
+            a.push(if rel.ends_with(".h") {
+                "c-header".to_string()
+            } else {
+                "c".to_string()
+            });
+            a.push("-I".to_string());
+            a.push(root.display().to_string());
+            a.push("-I".to_string());
+            a.push(root.join("include").display().to_string());
+            a
+        }
+    };
+    let work_dir = entry
+        .map(|e| e.directory.as_path())
+        .unwrap_or(root);
+    let tmp = tempfile::tempdir().map_err(fail)?;
+    let dep = tmp.path().join("c_exits.d");
+    let stderr_path = tmp.path().join("c_exits.stderr");
+
+    let filters = ast_dump_filters_for_targets(project, targets);
+    let collect_defs_rel = (rel.ends_with(".c") || rel.ends_with(".cc") || rel.ends_with(".cpp"))
+        .then_some(rel);
+    let mut summaries = BTreeMap::new();
+    let mut target_mangled_names = BTreeMap::new();
+    let mut cross_tu_defs = CrossTuDefIndex::default();
+    let mut tu_deps = BTreeMap::new();
+    tu_deps.insert(rel.to_string(), source_sha256.clone());
+
+    for (pass_idx, filter) in filters.iter().enumerate() {
+        let pass_targets: Vec<&TargetBlock> = targets
+            .iter()
+            .copied()
+            .filter(|t| target_matches_filter(project, t, filter))
+            .collect();
+        if pass_targets.is_empty() {
+            continue;
+        }
+        let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
+        let mut cmd = compiler_command(compiler);
+        cmd.args(&tu_args).args([
+            "-Xclang",
+            "-ast-dump=json",
+            "-Xclang",
+            &format!("-ast-dump-filter={filter}"),
+            "-fsyntax-only",
+        ]);
+        if pass_idx == 0 {
+            cmd.args(["-MD", "-MT", "c_exits", "-MF"]).arg(&dep);
+        }
+        let mut child = cmd
+            .arg(&abs_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .map_err(fail)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| fail("failed to capture C exits Clang AST stdout"))?;
+        let pass_out = extract_exits_with_defs(
+            root,
+            BufReader::new(stdout),
+            &pass_targets,
+            collect_defs_rel,
+        )
+        .map_err(fail)?;
+        let status = child.wait().map_err(fail)?;
+        if !status.success() {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(fail(format!(
+                "Clang C/compile-db exits extraction failed for {rel} in {profile} (filter={filter}): {stderr}"
+            )));
+        }
+        if pass_idx == 0 {
+            let dep_text = contracts_schema::read_regular_to_string(&dep)?;
+            for raw_dep in parse_make_depfile(&dep_text, "c_exits:").map_err(fail)? {
+                let p = Path::new(&raw_dep);
+                let resolved = if p.is_absolute() {
+                    p.canonicalize().map_err(fail)?
+                } else {
+                    work_dir.join(p).canonicalize().map_err(fail)?
+                };
+                let key = resolved
+                    .strip_prefix(root)
+                    .unwrap_or(&resolved)
+                    .display()
+                    .to_string();
+                let sha = sha256_file(&resolved)?;
+                tu_deps.insert(key, sha);
+            }
+        }
+        summaries.extend(pass_out.summaries);
+        target_mangled_names.extend(pass_out.target_mangled_names);
+        cross_tu_defs.merge(pass_out.cross_tu_defs);
+    }
+
+    let probe_marker = format!("/* compile-db */ {rel}\n");
+    let include = IncludeProbe {
+        probe: probe_marker.clone(),
+        probe_inputs: ProbeInputs {
+            dependencies_sha256: canonical_json_sha256(&tu_deps)?,
+            preprocessed_sha256: source_sha256.clone(),
+            probe_sha256: sha256_bytes(probe_marker.as_bytes()),
+        },
+        source_sha256,
+    };
+
+    Ok(TuExitOutput {
+        relpath: rel.to_string(),
+        include,
+        deps: tu_deps,
+        summaries,
+        target_mangled_names,
+        cross_tu_defs,
+        compile_db_args: Some(tu_args),
     })
 }
 
@@ -559,6 +710,7 @@ struct VerifiedDeclItem<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     sidecars: &[SidecarFile],
     registry: &BoundaryRegistry,
@@ -568,8 +720,42 @@ pub(crate) fn verify(
     declaration_witnesses: &mut Vec<DeclarationWitness>,
     m2_witnesses: &mut Vec<(M2PreservationWitness, Fact)>,
     builds: Option<&Path>,
+    compile_commands: Option<&Path>,
+    source_roots: &[String],
+    exclude_prefixes: &[String],
 ) -> Result<Value, CppError> {
-    let batch = crate::probes::Batch::new(root, project, profile, builds)?;
+    let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)?;
+    let is_c_prof = crate::project::is_c_profile(profile);
+    let loaded_compile_db = match compile_commands {
+        Some(db_path) => {
+            let roots_vec = if source_roots.is_empty() {
+                vec![".".to_string()]
+            } else {
+                source_roots.to_vec()
+            };
+            let scope = ScopeFilter::new(root, roots_vec, exclude_prefixes.to_vec())?;
+            Some(load_compile_commands(db_path, &scope)?)
+        }
+        None => None,
+    };
+    let compile_db_sha256 = loaded_compile_db.as_ref().map(|db| db.sha256.clone());
+    let (raw_std, mode_str) = profile.rsplit_once('-').unwrap_or((profile, "dev"));
+    let dialect_str = raw_std.strip_prefix("c-").unwrap_or(raw_std);
+    let profile_spec = ProfileSpec::new(
+        profile,
+        dialect_str,
+        mode_str,
+        ProfileSpec::default_mode_flags(mode_str),
+    );
+    let cdb_entries_by_rel: BTreeMap<String, &CompileCommandEntry> = loaded_compile_db
+        .as_ref()
+        .map(|db| {
+            db.entries
+                .iter()
+                .filter_map(|e| e.rel_path.as_ref().map(|r| (r.clone(), e)))
+                .collect()
+        })
+        .unwrap_or_default();
     // Skip only declaration-only targets (`Kind::Declaration`); targets that
     // already carry implementation facts (`MemberEquation`, `SourceContract`,
     // `FiniteDecision`, `Ownership`, etc.) still need `Kind::Exit`, `Kind::Progress`,
@@ -588,11 +774,33 @@ pub(crate) fn verify(
     let mut header_includes = batch.headers(project);
     let mut header_targets: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
     let mut tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
+    let mut c_tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
     let mut tu_target_index: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
 
     for sc in sidecars {
         let rel = sc.source_relpath.as_str();
         if rel.contains(['>', '"', '\n', '\r']) {
+            continue;
+        }
+        let has_cdb_entry = cdb_entries_by_rel.contains_key(rel);
+        let is_c_tu = rel.ends_with(".c")
+            || has_cdb_entry
+            || (is_c_prof && (rel.ends_with(".h") || rel.ends_with(".c")));
+        if is_c_tu {
+            let mut list = Vec::new();
+            for t in &sc.target_blocks {
+                if t.status == AnnotationStatus::Ready
+                    && t.effective_profiles.iter().any(|p| p == profile)
+                    && !declaration_known.contains(&t.bind.id)
+                    && t.bind.owner.file == rel
+                {
+                    list.push(t);
+                    tu_target_index.insert(t.bind.id.clone(), (t, sc));
+                }
+            }
+            if !list.is_empty() {
+                c_tu_tasks.push((rel, list));
+            }
             continue;
         }
         if is_tracepoint_header(project, rel) {
@@ -669,6 +877,15 @@ pub(crate) fn verify(
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("exits verification requires pinned Clang"));
     }
+    let c_compiler = if !c_tu_tasks.is_empty() {
+        let cc = probe_compiler_identity(&discover_compiler("clang")?)?;
+        if cc.binary_sha256 != crate::CLANG_SHA256 {
+            return Err(fail("C exits verification requires pinned Clang"));
+        }
+        Some(cc)
+    } else {
+        None
+    };
     let flags = batch.flags;
     let matcher = BoundaryMatcher::new(registry);
 
@@ -816,8 +1033,9 @@ pub(crate) fn verify(
         None
     };
 
-    // 2. Parallel per-TU source extraction (`src/**/*.cc` and private `.hh`).
+    // 2. Parallel per-TU source extraction (`src/**/*.cc`, private `.hh`, and C / compile-DB TUs).
     let queue = Mutex::new(VecDeque::from(tu_tasks));
+    let c_queue = Mutex::new(VecDeque::from(c_tu_tasks));
     let tu_results: Mutex<Vec<Result<TuExitOutput, CppError>>> = Mutex::new(Vec::new());
     // Keep in-process Clang JSON AST streaming bounded to 4 threads so peak RSS
     // stays safely under the 4.0 GiB Seastar CI memory budget (`ru_maxrss`).
@@ -836,13 +1054,32 @@ pub(crate) fn verify(
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| loop {
-                let next = { queue.lock().expect("exits TU queue").pop_front() };
-                let Some((rel, targets)) = next else {
-                    break;
-                };
-                let res =
-                    run_source_tu_exits(root, project, &compiler, &flags, profile, rel, &targets);
-                tu_results.lock().expect("exits TU results").push(res);
+                let next_cpp = queue.lock().expect("exits TU queue").pop_front();
+                if let Some((rel, targets)) = next_cpp {
+                    let res =
+                        run_source_tu_exits(root, project, &compiler, &flags, profile, rel, &targets);
+                    tu_results.lock().expect("exits TU results").push(res);
+                    continue;
+                }
+                let next_c = c_queue.lock().expect("C exits TU queue").pop_front();
+                if let Some((rel, targets)) = next_c {
+                    let cc = c_compiler.as_ref().unwrap_or(&compiler);
+                    let cdb_entry = cdb_entries_by_rel.get(rel).copied();
+                    let res = run_compile_db_tu_exits(
+                        root,
+                        project,
+                        cc,
+                        cdb_entry,
+                        &profile_spec,
+                        &flags,
+                        profile,
+                        rel,
+                        &targets,
+                    );
+                    tu_results.lock().expect("exits TU results").push(res);
+                    continue;
+                }
+                break;
             });
         }
     });
@@ -856,10 +1093,14 @@ pub(crate) fn verify(
     let compiled_tu_count = tu_outputs.len();
     let mut source_probes: BTreeMap<String, IncludeProbe> = BTreeMap::new();
     let mut source_dep_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut compile_db_tu_args: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut cross_tu_index = CrossTuDefIndex::default();
     let mut tu_probe_cache: BTreeMap<String, (IncludeProbe, BTreeMap<String, String>)> =
         BTreeMap::new();
     for mut out in tu_outputs {
+        if let Some(c_args) = out.compile_db_args.take() {
+            compile_db_tu_args.insert(out.relpath.clone(), c_args);
+        }
         cross_tu_index.merge(out.cross_tu_defs);
         let before = verified_items.len();
         let before_decl = decl_items.len();
@@ -1837,6 +2078,58 @@ pub(crate) fn verify(
             Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
                 func_violations.push(detail)
             }
+            Err(CppFunctionalViolation::MissingBitmaskBounds {
+                target_id,
+                qualified_name,
+                expected_mask,
+            }) => func_violations.push(format!(
+                "missing bitwise mask bounds on `{expected_mask}` required by `bounded_by_mask({expected_mask})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::MissingAcquireBarrier {
+                target_id,
+                qualified_name,
+                expected_target,
+            }) => func_violations.push(format!(
+                "missing acquire memory barrier on `{expected_target}` required by `acquire_load({expected_target})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::MissingReleaseBarrier {
+                target_id,
+                qualified_name,
+                expected_target,
+            }) => func_violations.push(format!(
+                "missing release memory barrier on `{expected_target}` required by `release_store({expected_target})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::MissingEmittedValue {
+                target_id,
+                qualified_name,
+                target,
+                expected_value,
+            }) => func_violations.push(format!(
+                "missing emitted value `{expected_value}` on `{target}` required by `emits_value({target}, {expected_value})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::ExcessiveSequentialCalls {
+                target_id,
+                qualified_name,
+                callee,
+                observed_max_calls,
+            }) => func_violations.push(format!(
+                "callee `{callee}` invoked {observed_max_calls} times on a single path, violating `calls_at_most_once({callee})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::MissingRequiredCall {
+                target_id,
+                qualified_name,
+                callee,
+            }) => func_violations.push(format!(
+                "required callee `{callee}` never invoked, violating `calls_at_least_once({callee})`: {qualified_name} ({target_id})"
+            )),
+            Err(CppFunctionalViolation::ForbiddenPostCallAccess {
+                target_id,
+                qualified_name,
+                callee,
+                accessed_target,
+            }) => func_violations.push(format!(
+                "forbidden post-call access to `{accessed_target}` after `{callee}`, violating `no_access_after({callee}, {accessed_target})`: {qualified_name} ({target_id})"
+            )),
         }
     }
     if !func_violations.is_empty() {
@@ -1953,21 +2246,44 @@ pub(crate) fn verify(
                 .map(|f| (e.target_id.clone(), f.receipt_sha256.clone()))
         })
         .collect();
-    let mut m2_compile_units: BTreeMap<String, (String, Vec<std::path::PathBuf>)> = BTreeMap::new();
+    type M2UnitSpec = (String, Vec<std::path::PathBuf>, Option<Vec<String>>);
+    let mut m2_compile_units: BTreeMap<String, M2UnitSpec> = BTreeMap::new();
     if header_probe_inputs.is_some() {
         m2_compile_units.insert(
             "__headers__".to_string(),
-            (header_probe_source.clone(), vec![root.join("include")]),
+            (header_probe_source.clone(), vec![root.join("include")], None),
         );
     }
     for (rel, probe) in &source_probes {
         let unit = probe_relpath(project, rel).to_string();
-        m2_compile_units.entry(unit).or_insert_with(|| {
-            (
-                probe.probe.clone(),
-                vec![root.to_path_buf(), root.join("include"), root.join("src")],
-            )
-        });
+        if let Some(c_args) = compile_db_tu_args.get(rel) {
+            let abs_path = strict_contained_path(root, rel)?;
+            // For M2 LLVM IR / ELF64 object compilation, compile `-x c-header` / `-x c++-header`
+            // entries as translation units (`-x c` / `-x c++`) so Clang emits IR/ELF rather than PCH.
+            let m2_args: Vec<String> = c_args
+                .iter()
+                .map(|arg| match arg.as_str() {
+                    "c-header" => "c".to_string(),
+                    "c++-header" => "c++".to_string(),
+                    _ => arg.clone(),
+                })
+                .collect();
+            m2_compile_units.entry(unit).or_insert_with(|| {
+                (
+                    format!("#include \"{}\"\n", abs_path.display()),
+                    Vec::new(),
+                    Some(m2_args),
+                )
+            });
+        } else {
+            m2_compile_units.entry(unit).or_insert_with(|| {
+                (
+                    probe.probe.clone(),
+                    vec![root.to_path_buf(), root.join("include"), root.join("src")],
+                    None,
+                )
+            });
+        }
     }
     // Pre-group L3 functional targets by M2 compilation unit so each worker can
     // compile one TU, immediately resolve per-target DWARF/ELF symbol bindings,
@@ -2003,7 +2319,7 @@ pub(crate) fn verify(
     let m2_unit_queue = Mutex::new(VecDeque::from(
         m2_compile_units
             .into_iter()
-            .collect::<Vec<(String, (String, Vec<std::path::PathBuf>))>>(),
+            .collect::<Vec<(String, M2UnitSpec)>>(),
     ));
     type M2UnitResult =
         Result<(String, CompiledTuSummary, Vec<(usize, CppM2PreservationObligation)>), CppError>;
@@ -2016,15 +2332,20 @@ pub(crate) fn verify(
         for _ in 0..m2_worker_count {
             scope.spawn(|| loop {
                 let next = { m2_unit_queue.lock().expect("m2 unit queue").pop_front() };
-                let Some((unit_name, (probe_src, inc_dirs))) = next else {
+                let Some((unit_name, (probe_src, inc_dirs, custom_flags))) = next else {
                     break;
                 };
                 let inc_refs: Vec<&Path> =
                     inc_dirs.iter().map(std::path::PathBuf::as_path).collect();
                 let res = (|| -> M2UnitResult {
+                    let (unit_compiler, unit_flags): (&CompilerIdentity, &[String]) =
+                        match custom_flags.as_deref() {
+                            Some(cf) => (c_compiler.as_ref().unwrap_or(&compiler), cf),
+                            None => (&compiler, &flags),
+                        };
                     let tu_arts = compile_and_inspect_tu(
-                        &compiler,
-                        &flags,
+                        unit_compiler,
+                        unit_flags,
                         &inc_refs,
                         &unit_name,
                         &probe_src,
@@ -2248,6 +2569,7 @@ pub(crate) fn verify(
         "profile": profile,
         "compiler": compiler,
         "flags": flags,
+        "compile_commands_sha256": compile_db_sha256,
         "include_tree_sha256": inc_tree_sha,
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
@@ -2351,7 +2673,8 @@ pub(crate) fn verify(
         let live_sidecar = match checked_files.get(&item.sidecar.relpath) {
             Some(sha) => sha.clone(),
             None => {
-                let sha = sha256_file(&strict_contained_path(root, &item.sidecar.relpath)?)?;
+                let sha =
+                    sha256_file(&strict_contained_path(contracts_root, &item.sidecar.relpath)?)?;
                 checked_files.insert(item.sidecar.relpath.clone(), sha.clone());
                 sha
             }
@@ -2561,7 +2884,8 @@ pub(crate) fn verify(
         let live_sidecar = match checked_files.get(&item.sidecar.relpath) {
             Some(sha) => sha.clone(),
             None => {
-                let sha = sha256_file(&strict_contained_path(root, &item.sidecar.relpath)?)?;
+                let sha =
+                    sha256_file(&strict_contained_path(contracts_root, &item.sidecar.relpath)?)?;
                 checked_files.insert(item.sidecar.relpath.clone(), sha.clone());
                 sha
             }
@@ -2846,6 +3170,7 @@ pub(crate) fn replay(
     project: &CppProjectConfig,
     batch: &crate::probes::Batch<'_>,
     report: &Value,
+    compile_commands: Option<&Path>,
 ) -> Result<(), CppError> {
     let profile = batch.profile;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
@@ -2857,6 +3182,18 @@ pub(crate) fn replay(
         return Err(fail(format!(
             "exits flags changed in {profile}, repeat extraction"
         )));
+    }
+    if let Some(saved_cdb_sha) = ev.get("compile_commands_sha256").and_then(Value::as_str) {
+        let Some(cdb_path) = compile_commands else {
+            return Err(fail(format!(
+                "exits replay requires compile_commands.json in {profile}"
+            )));
+        };
+        if sha256_file(cdb_path)? != saved_cdb_sha {
+            return Err(fail(format!(
+                "compile_commands.json changed during exits replay in {profile}"
+            )));
+        }
     }
     let flags = &batch.flags;
     let live_tree_sha = include_tree_sha256(root, flags)?;
@@ -3220,6 +3557,7 @@ mod tests {
                 source_roots: cfg.project.source_roots.clone(),
                 exclude_prefixes: cfg.project.exclude_prefixes.clone(),
                 paths: vec![],
+                sidecar_root: None,
             },
         )
         .unwrap();
@@ -3254,6 +3592,7 @@ mod tests {
         let runner = AnTTRunner::discover().unwrap();
         let report = verify(
             &root,
+            &root,
             &project,
             &sidecars,
             &registry,
@@ -3263,6 +3602,9 @@ mod tests {
             &mut declaration_witnesses,
             &mut m2_witnesses,
             builds.as_deref(),
+            None,
+            &cfg.project.source_roots,
+            &cfg.project.exclude_prefixes,
         )
         .unwrap();
         let count = report["evidence"]["verified_count"].as_u64().unwrap();
@@ -3410,19 +3752,19 @@ mod tests {
                 .is_some_and(|f| f.claims.contains("interprocedural-closure-verified"))
         }));
         let batch = crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
-        replay(&root, &project, &batch, &report).unwrap();
+        replay(&root, &project, &batch, &report, None).unwrap();
         // Negative controls: tampering with header probe dependency digest, include tree digest,
         // source TU dependency closure digest, or a cross-TU defining `.cc` digest must all fail replay.
         let mut tampered = report.clone();
         tampered["evidence"]["header_probe_inputs"]["dependencies_sha256"] = json!("0".repeat(64));
-        assert!(replay(&root, &project, &batch, &tampered).is_err());
+        assert!(replay(&root, &project, &batch, &tampered, None).is_err());
         let mut tampered_tree = report.clone();
         tampered_tree["evidence"]["include_tree_sha256"] = json!("0".repeat(64));
-        assert!(replay(&root, &project, &batch, &tampered_tree).is_err());
+        assert!(replay(&root, &project, &batch, &tampered_tree, None).is_err());
         let mut tampered_src = report.clone();
         tampered_src["evidence"]["source_probes"]["src/core/file.cc"]["probe_inputs"]
             ["dependencies_sha256"] = json!("0".repeat(64));
-        assert!(replay(&root, &project, &batch, &tampered_src).is_err());
+        assert!(replay(&root, &project, &batch, &tampered_src, None).is_err());
         let first_link_id = report["evidence"]["cross_tu_links"]
             .as_object()
             .unwrap()
@@ -3433,7 +3775,7 @@ mod tests {
         let mut tampered_def = report.clone();
         tampered_def["evidence"]["cross_tu_links"][&first_link_id]["def_source_sha256"] =
             json!("0".repeat(64));
-        assert!(replay(&root, &project, &batch, &tampered_def).is_err());
+        assert!(replay(&root, &project, &batch, &tampered_def, None).is_err());
         let def_file = report["evidence"]["cross_tu_links"][&first_link_id]["def_file"]
             .as_str()
             .unwrap()
@@ -3441,6 +3783,6 @@ mod tests {
         let mut tampered_def_tu = report.clone();
         tampered_def_tu["evidence"]["source_probes"][&def_file]["source_sha256"] =
             json!("0".repeat(64));
-        assert!(replay(&root, &project, &batch, &tampered_def_tu).is_err());
+        assert!(replay(&root, &project, &batch, &tampered_def_tu, None).is_err());
     }
 }

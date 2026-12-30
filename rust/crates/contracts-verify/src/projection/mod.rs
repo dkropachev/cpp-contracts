@@ -910,6 +910,7 @@ fn verify_in_plan(
         source_roots: cfg.project.source_roots,
         exclude_prefixes: cfg.project.exclude_prefixes,
         paths: vec![],
+        sidecar_root: None,
     };
     let sidecars = match &cache.sidecars {
         Some(scans) => scans.scan_files(&root, &options)?,

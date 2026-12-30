@@ -50,12 +50,12 @@ impl<'a> Batch<'a> {
     }
 
     pub fn new(
-        root: &Path,
+        contracts_root: &Path,
         project: &CppProjectConfig,
         profile: &'a str,
         builds: Option<&Path>,
     ) -> Result<Self, CppError> {
-        let mut flags = project.profile_flags(root, profile)?;
+        let mut flags = project.profile_flags(contracts_root, profile)?;
         if let Some(path) = builds {
             let mut dirs = Vec::new();
             for spec in &project.probes.generated_build_dirs {
@@ -110,6 +110,7 @@ pub(crate) fn inputs(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replay(
     root: &Path,
+    contracts_root: &Path,
     project: &CppProjectConfig,
     batch: &Batch<'_>,
     gate: Option<&Value>,
@@ -120,7 +121,7 @@ pub(crate) fn replay(
 ) -> Result<(), CppError> {
     let profile = batch.profile;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
-    let flags = project.profile_flags(root, profile)?;
+    let flags = project.profile_flags(contracts_root, profile)?;
     let fail = || {
         CppError::FullVerify(format!(
             "compiler or preprocessor inputs changed in {profile}, repeat extraction"
@@ -191,7 +192,7 @@ pub(crate) fn replay(
             }
         }
     }
-    let spec = root.join("contracts/decisions.json");
+    let spec = contracts_root.join("contracts/decisions.json");
     if spec.try_exists().map_err(|_| fail())? != decisions.is_some() {
         return Err(fail());
     }
