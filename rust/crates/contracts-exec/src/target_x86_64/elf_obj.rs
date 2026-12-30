@@ -276,7 +276,10 @@ impl ElfObjectArtifact {
     }
 }
 
-fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), ExecError> {
+fn parse_gnu_property_note(
+    data: &[u8],
+    seen: &mut std::collections::BTreeSet<u32>,
+) -> Result<(Vec<String>, Vec<String>), ExecError> {
     let mut features = Vec::new();
     let mut isa_needed = Vec::new();
     let mut pos = 0usize;
@@ -328,7 +331,6 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
         }
         // Relocatable objects from GNU as can contain non-monotonic ISA and
         // feature usage notes. Reject duplicates without assuming link order.
-        let mut seen = std::collections::BTreeSet::new();
         let mut dpos = 0usize;
         while dpos < desc.len() {
             let pr_type = read_u32(desc, dpos)?;
@@ -542,6 +544,7 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
     let mut executable_stack = false;
     let mut gnu_features = Vec::new();
     let mut gnu_isa_needed = Vec::new();
+    let mut property_types = std::collections::BTreeSet::new();
 
     for sec in &sections {
         if sec.name == ".note.GNU-stack" {
@@ -550,7 +553,10 @@ pub fn parse_elf64_object_bytes(data: &[u8], file_path: &str) -> Result<ElfObjec
                 executable_stack = true;
             }
         } else if sec.name == ".note.gnu.property" && sec.sh_type == SHT_NOTE {
-            let (f, isa) = parse_gnu_property_note(&data[sec.sh_offset..sec.sh_offset + sec.sh_size])?;
+            let (f, isa) = parse_gnu_property_note(
+                &data[sec.sh_offset..sec.sh_offset + sec.sh_size],
+                &mut property_types,
+            )?;
             gnu_features.extend(f);
             gnu_isa_needed.extend(isa);
         }
@@ -1012,41 +1018,49 @@ fn gnu_property_descriptor_alignment_includes_note_header() {
     .into_iter()
     .flat_map(u32::to_le_bytes)
     .collect::<Vec<_>>();
-    let (features, _) = parse_gnu_property_note(&note).unwrap();
+    let parse = |data: &[u8]| parse_gnu_property_note(data, &mut Default::default());
+    let (features, _) = parse(&note).unwrap();
     assert_eq!(features, ["ibt"]);
-    assert!(parse_gnu_property_note(&note[..note.len() - 1]).is_err());
+    assert!(parse(&note[..note.len() - 1]).is_err());
 
     let mut malformed = note.clone();
     malformed[4] = 12;
-    assert!(parse_gnu_property_note(&malformed[..28]).is_err());
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed[..28]).is_err());
+    assert!(parse(&malformed).is_err());
     malformed = note.clone();
     malformed[0] = 3;
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed).is_err());
     malformed = note.clone();
     malformed[20] = 3;
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed).is_err());
     malformed = note[..16].to_vec();
     malformed[4] = 0;
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed).is_err());
 
     malformed = note.clone();
     malformed[4] = 32;
     malformed.extend_from_slice(&note[16..]);
     malformed[40] = 2;
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed).is_err());
 
     // GNU as 2.46.1 with -mx86-used-note=yes emits these in descending order.
     let mut usage = malformed;
     usage[16..20].copy_from_slice(&0xc001_0002u32.to_le_bytes());
     usage[32..36].copy_from_slice(&0xc001_0001u32.to_le_bytes());
     usage[40] = 1;
-    let (features, needed) = parse_gnu_property_note(&usage).unwrap();
+    let (features, needed) = parse(&usage).unwrap();
     assert!(features.is_empty() && needed.is_empty());
+
+    let mut second = note.clone();
+    second[24..28].copy_from_slice(&GNU_PROPERTY_X86_FEATURE_1_SHSTK.to_le_bytes());
+    assert!(parse(&[note.as_slice(), second.as_slice()].concat()).is_err());
+    let mut property_types = Default::default();
+    parse_gnu_property_note(&note, &mut property_types).unwrap();
+    assert!(parse_gnu_property_note(&second, &mut property_types).is_err());
 
     malformed = note;
     malformed.push(0);
-    assert!(parse_gnu_property_note(&malformed).is_err());
+    assert!(parse(&malformed).is_err());
 }
 
 #[cfg(test)]
