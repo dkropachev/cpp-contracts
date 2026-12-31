@@ -2168,3 +2168,46 @@ int c_sample(int x);
     let report: Value = serde_json::from_str(&output.stdout).unwrap();
     assert_eq!(report["assessment"]["adequacy"]["non_vacuous"], 1);
 }
+
+#[test]
+fn replay_requires_the_same_profile_scope_and_complete_inventory() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let (code, _, err) = run_args(&[
+        "contracts", "--root", root, "init", "--lang", "cpp", "--build", "cmake", "--name", "test",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    let path = tmp.path().join("contracts/expectations.json");
+    let inventory = json!({"repository":"demo/project","expectations":[{
+        "id":"retain","behavior":"preserve flag","profiles":["cpp23-dev"],
+        "evidence":["intent.md"],"assumptions":[],"exclusions":[],
+        "trigger":"flag","property":"after","required_mutations":[],"require_executable":false,
+        "binding":{"kind":"transition","operations":["step"],"fairness":[],
+                   "variables":{"flag":"bool","after":"bool"}}
+    }]});
+    fs::write(tmp.path().join("intent.md"), "preserve flag").unwrap();
+    fs::write(path, inventory.to_string()).unwrap();
+    let check = |extra: &[&str]| {
+        let mut args = vec!["contracts", "--root", root, "expectations", "validate"];
+        args.extend_from_slice(extra);
+        run_args(&args)
+    };
+    let (code, report, err) = check(&["--all-profiles"]);
+    assert_eq!(code, ExitCode::Pass, "{err} {report}");
+    let receipt = tmp.path().join("receipt.json");
+    fs::write(&receipt, &report).unwrap();
+    let replay = ["--all-profiles", "--replay", receipt.to_str().unwrap()];
+    assert_eq!(check(&replay).0, ExitCode::Pass);
+    assert_eq!(check(&replay[1..]).0, ExitCode::ToolOrIntegrityError);
+    fs::write(&receipt, report.replacen('{', r#"{"stage":"Validate","#, 1)).unwrap();
+    assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);
+    fs::write(&receipt, report).unwrap();
+    let cfg = tmp.path().join("contracts.toml");
+    let mut text = fs::read_to_string(&cfg).unwrap();
+    text.push_str("\n[profiles.extra]\nmode = 'dev'\n");
+    fs::write(cfg, text).unwrap();
+    let (code, table, _) = check(&["--all-profiles", "--format", "table"]);
+    assert_eq!(code, ExitCode::GateFailed);
+    assert!(table.contains("no expectations cover profile extra"));
+    assert_eq!(check(&replay).0, ExitCode::ToolOrIntegrityError);
+}
