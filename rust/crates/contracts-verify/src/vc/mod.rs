@@ -115,6 +115,7 @@ pub(crate) fn receipt_matches_vcs(
         return false;
     };
     !results.is_empty()
+        && results.iter().all(|result| result.outcome.is_proved())
         && project == &expected.project
         && receipt.verify_integrity().is_ok()
         && receipt.verdict == DualKernelVerdict::Passed
@@ -123,6 +124,8 @@ pub(crate) fn receipt_matches_vcs(
         && receipt.project_name == project.project_name
         && receipt.dual_kernel.shown_theorems == project.shown_theorems
         && receipt.dual_kernel.axioms_none_count == results.len()
+        && receipt.input_digests.len() == project.files.len() + 1
+        && receipt.input_digests.contains_key("antt-project.json")
         && project.files.iter().all(|(file, src)| {
             receipt.input_digests.get(file) == Some(&contracts_schema::sha256_bytes(src.as_bytes()))
         })
@@ -151,12 +154,13 @@ impl FunctionVcReport {
         // Fail-closed: `ProofStatus::Proved` requires a verified dual-kernel AnTT receipt!
         let (proof_status, theorem_strength) = match (self.overall_status, &self.antt_receipt) {
             (ProofStatus::Proved, Some(r))
-                if receipt_matches_vcs(
-                    self.antt_project.as_ref(),
-                    &self.cfg_fingerprint,
-                    &self.vc_results,
-                    r,
-                ) =>
+                if self.all_vcs_proved()
+                    && receipt_matches_vcs(
+                        self.antt_project.as_ref(),
+                        &self.cfg_fingerprint,
+                        &self.vc_results,
+                        r,
+                    ) =>
             {
                 (ProofStatus::Proved, Some(TheoremStrength::SemanticVcProved))
             }
@@ -391,11 +395,13 @@ pub fn verify_cfg_function_with_antt(
     let receipt = runner.verify_project(project)?;
     receipt.verify_integrity()?;
 
-    if receipt.verdict != DualKernelVerdict::Passed
-        || receipt.allow_axioms_used
-        || receipt.allow_holes_used
-        || receipt.dual_kernel.shown_theorems != project.shown_theorems
-        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
+    if !report.all_vcs_proved()
+        || !receipt_matches_vcs(
+            Some(project),
+            &report.cfg_fingerprint,
+            &report.vc_results,
+            &receipt,
+        )
     {
         report.overall_status = ProofStatus::ToolError;
         report.theorem_strength = None;
