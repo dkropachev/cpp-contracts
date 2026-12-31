@@ -93,3 +93,13 @@ Initial C++ target profiles are Linux x86-64, C++23/26 and dev/debug/release; Ru
 ## License
 
 [Apache License 2.0](LICENSE).
+
+### Checking derive macros in a Rust workspace
+
+Run `contracts --root . verify-macros --dep demo_macros=demo-macros --derive demo_macros::MyDerive --target-dir build/probes`.
+The dependency key is the Rust import alias. The package name comes from the
+dependency manifest. Each temporary crate starts with a copy of the workspace
+lockfile when available. Cargo can update that copy offline without modifying
+the workspace. The optional target directory reuses compiled dependencies
+across runs. Configure supported field types and attributes in `[proc_macros]`
+in `contracts.toml`. Probe results describe compilation of the generated code.

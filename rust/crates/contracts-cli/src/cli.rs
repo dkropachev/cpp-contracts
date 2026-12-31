@@ -1396,6 +1396,10 @@ pub struct VerifyMacrosArgs {
     #[arg(long)]
     pub driver_bin: Option<PathBuf>,
 
+    /// Optional shared Cargo target directory reused across synthesized probes
+    #[arg(long)]
+    pub target_dir: Option<PathBuf>,
+
     /// Optional output path to write the sealed JSON report
     #[arg(long)]
     pub out: Option<PathBuf>,

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::cli::{Cli, OutputFormat, VerifyMacrosArgs};
@@ -326,9 +326,20 @@ pub struct AttrComboProbe{idx} {{
     probes
 }
 
+fn read_package_name_from_manifest(dep_dir: &Path) -> Option<String> {
+    let manifest_path = dep_dir.join("Cargo.toml");
+    let text = fs::read_to_string(manifest_path).ok()?;
+    let val: toml::Value = toml::from_str(&text).ok()?;
+    val.get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string)
+}
+
 fn run_single_probe(
     work_root: &Path,
     shared_target_dir: &Path,
+    workspace_lock: Option<&Path>,
     deps_toml: &str,
     probe_id: &str,
     source_code: &str,
@@ -344,12 +355,16 @@ name = "macro_probe_{probe_id}"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
 {deps_toml}
 "#
     );
     if let Err(e) = fs::write(crate_dir.join("Cargo.toml"), cargo_toml) {
         return (false, Some(format!("failed to write probe Cargo.toml: {e}")));
+    }
+    if let Some(lock_path) = workspace_lock {
+        if let Err(e) = fs::copy(lock_path, crate_dir.join("Cargo.lock")) {
+            return (false, Some(format!("failed to seed probe Cargo.lock: {e}")));
+        }
     }
     if let Err(e) = fs::write(src_dir.join("lib.rs"), source_code) {
         return (false, Some(format!("failed to write probe lib.rs: {e}")));
@@ -361,7 +376,8 @@ edition = "2021"
         .arg("--manifest-path")
         .arg(crate_dir.join("Cargo.toml"))
         .arg("--offline")
-        .env("CARGO_TARGET_DIR", shared_target_dir)
+        .arg("--target-dir")
+        .arg(shared_target_dir)
         .output()
     {
         Ok(out) => out,
@@ -379,6 +395,7 @@ edition = "2021"
                     || l.contains("panic")
                     || l.contains("-->")
                     || l.contains("unhygienic")
+                    || l.contains("message:")
             })
             .take(12)
             .collect::<Vec<_>>()
@@ -479,16 +496,25 @@ pub fn run<W1: Write, W2: Write>(
     }
 
     // Build absolute `[dependencies]` block for synthesized probe crates
-    let mut deps_toml = String::new();
+    let mut dependencies = toml::Table::new();
     for (dep_name, rel_path) in &cfg.dependencies {
-        let abs: PathBuf = if Path::new(rel_path).is_absolute() {
-            PathBuf::from(rel_path)
-        } else {
-            repo_root.join(rel_path)
-        };
-        let escaped = abs.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        deps_toml.push_str(&format!("{dep_name} = {{ path = \"{escaped}\" }}\n"));
+        let abs = repo_root.join(rel_path);
+        let mut dep = toml::Table::new();
+        dep.insert("path".into(), abs.to_string_lossy().into_owned().into());
+        if let Some(package) = read_package_name_from_manifest(&abs) {
+            if &package != dep_name {
+                dep.insert("package".into(), package.into());
+            }
+        }
+        dependencies.insert(dep_name.clone(), toml::Value::Table(dep));
     }
+    let deps_toml = match toml::to_string(&BTreeMap::from([("dependencies", dependencies)])) {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = writeln!(err, "contracts verify-macros: invalid dependencies: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
 
     let tmp_dir = match tempfile::tempdir() {
         Ok(d) => d,
@@ -497,7 +523,14 @@ pub fn run<W1: Write, W2: Write>(
             return ExitCode::ToolOrIntegrityError;
         }
     };
-    let shared_target_dir = tmp_dir.path().join("target");
+    let shared_target_dir = args
+        .target_dir
+        .clone()
+        .unwrap_or_else(|| tmp_dir.path().join("target"));
+    let workspace_lock = {
+        let candidate = repo_root.join("Cargo.lock");
+        candidate.is_file().then_some(candidate)
+    };
     let value_types = default_value_types(&cfg);
     let borrowed_types = default_borrowed_types(&cfg);
 
@@ -509,6 +542,7 @@ pub fn run<W1: Write, W2: Write>(
             let (passed, diagnostic) = run_single_probe(
                 tmp_dir.path(),
                 &shared_target_dir,
+                workspace_lock.as_deref(),
                 &deps_toml,
                 &probe_id,
                 &src,
