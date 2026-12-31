@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::error::{BoundaryError, PolicyViolation};
 use crate::matcher::BoundaryMatcher;
 use crate::model::{BoundaryEntry, BoundaryRegistry, ALL_VERDICTS, ANNOTATION_READINESS_STATUSES};
-use crate::validate::validate_registry;
+use crate::validate::validate_registry_with_regexes;
 
 const WEAKENING_BOOL_FLAGS: &[&str] = &[
     "weakened",
@@ -465,7 +465,12 @@ fn evaluate_report_inner<'a>(
     repo_root: &Path,
     validate_registry_paths: bool,
 ) -> Result<EvaluationReport, BoundaryError> {
-    let reg_summary = validate_registry(registry, repo_root, validate_registry_paths)?;
+    let (reg_summary, compiled_regexes) = validate_registry_with_regexes(
+        registry,
+        repo_root,
+        validate_registry_paths,
+        prepared.map(BoundaryMatcher::compiled_regexes),
+    )?;
     let reg_sha = reg_summary.registry_sha256;
     let unverified_tcb_count = reg_summary.unverified_tcb_count;
     let specification_premise_count = reg_summary.specification_premise_count;
@@ -683,7 +688,7 @@ fn evaluate_report_inner<'a>(
                 let matcher = match prepared {
                     Some(matcher) => matcher,
                     None => {
-                        local = BoundaryMatcher::new(registry);
+                        local = BoundaryMatcher::with_compiled_regexes(registry, &compiled_regexes);
                         &local
                     }
                 };

@@ -64,7 +64,7 @@ impl System<'_> {
             .collect::<Vec<_>>();
         let states = pending.keys().copied().collect::<Vec<_>>();
         let order = components(&states, &pending);
-        if let Some((start, witnesses)) = fair_cyclic_components(
+        if let Some((start, members, witnesses)) = fair_cyclic_components(
             &order,
             &pending,
             &self.graph,
@@ -79,7 +79,7 @@ impl System<'_> {
             ));
             finding
                 .traces
-                .push(self.pending_trace(trigger, &pending, start, &witnesses));
+                .push(self.pending_trace(trigger, &pending, &members, start, &witnesses));
             return Ok(finding);
         }
         Ok(match deadline {
@@ -94,6 +94,7 @@ impl System<'_> {
         &self,
         trigger: &States,
         pending: &Graph<&Transition>,
+        members: &[StateId],
         start: StateId,
         witnesses: &[&Transition],
     ) -> Vec<Transition> {
@@ -102,7 +103,7 @@ impl System<'_> {
         let origin = suffix.first().map_or(start, |edge| edge.from);
         let mut trace = shortest_path(&[self.model.initial], &self.graph, origin);
         trace.extend(suffix);
-        trace.extend(fair_cycle(pending, start, witnesses));
+        trace.extend(fair_cycle(pending, members, start, witnesses));
         trace
     }
 
@@ -140,7 +141,7 @@ impl System<'_> {
                                 ));
                                 finding
                                     .traces
-                                    .push(self.pending_trace(trigger, pending, *s, &[e]));
+                                    .push(self.pending_trace(trigger, pending, states, *s, &[e]));
                                 return finding;
                             }
                             continue;

@@ -320,12 +320,34 @@ struct NameRule {
 
 impl NameRule {
     fn new(entry: &BoundaryEntry) -> Self {
+        let mut out_compiled = HashMap::new();
+        Self::with_compiled_regexes(entry, &HashMap::new(), &mut out_compiled)
+    }
+
+    fn with_compiled_regexes(
+        entry: &BoundaryEntry,
+        compiled: &HashMap<&str, Regex>,
+        out_compiled: &mut HashMap<String, Regex>,
+    ) -> Self {
         // Registry validation rejects invalid expressions before verification.
         let patterns = entry
             .target_patterns
             .iter()
             .filter_map(|pattern| match pattern.strip_prefix("re:") {
-                Some(re) => Regex::new(re).ok().map(Pattern::Regex),
+                Some(re) => {
+                    if let Some(existing) = out_compiled.get(re) {
+                        Some(Pattern::Regex(existing.clone()))
+                    } else if let Some(existing) = compiled.get(re) {
+                        out_compiled.insert(re.to_string(), existing.clone());
+                        Some(Pattern::Regex(existing.clone()))
+                    } else {
+                        #[cfg(test)]
+                        crate::validate::record_regex_compile();
+                        let built = Regex::new(re).ok()?;
+                        out_compiled.insert(re.to_string(), built.clone());
+                        Some(Pattern::Regex(built))
+                    }
+                }
                 None => {
                     let lower = pattern.to_lowercase();
                     Some(Pattern::Glob(
@@ -536,6 +558,7 @@ type WholeFileIndex<'a> = HashMap<&'a str, Vec<usize>>;
 pub struct BoundaryMatcher<'a> {
     registry: &'a BoundaryRegistry,
     rules: Vec<Rule>,
+    compiled_regexes: HashMap<String, Regex>,
     scan_budget: AtomicUsize,
     whole_files: OnceLock<WholeFileIndex<'a>>,
     entries_by_id: HashMap<&'a str, &'a BoundaryEntry>,
@@ -544,7 +567,15 @@ pub struct BoundaryMatcher<'a> {
 
 impl<'a> BoundaryMatcher<'a> {
     pub fn new(registry: &'a BoundaryRegistry) -> Self {
+        Self::with_compiled_regexes(registry, &HashMap::new())
+    }
+
+    pub(crate) fn with_compiled_regexes(
+        registry: &'a BoundaryRegistry,
+        compiled: &HashMap<&str, Regex>,
+    ) -> Self {
         let mut generated_paths = HashSet::new();
+        let mut compiled_regexes = HashMap::with_capacity(compiled.len());
         let mut scan_budget = 0;
         let rules = registry
             .entries
@@ -561,7 +592,7 @@ impl<'a> BoundaryMatcher<'a> {
                     scan_budget += entry.sources.len();
                 }
                 Rule {
-                    name: NameRule::new(entry),
+                    name: NameRule::with_compiled_regexes(entry, compiled, &mut compiled_regexes),
                     has_whole_file,
                 }
             })
@@ -571,6 +602,7 @@ impl<'a> BoundaryMatcher<'a> {
             scan_budget: AtomicUsize::new(scan_budget),
             whole_files: OnceLock::new(),
             rules,
+            compiled_regexes,
             entries_by_id: registry
                 .entries
                 .iter()
@@ -582,6 +614,10 @@ impl<'a> BoundaryMatcher<'a> {
 
     pub(crate) fn registry(&self) -> &'a BoundaryRegistry {
         self.registry
+    }
+
+    pub(crate) fn compiled_regexes(&self) -> &HashMap<String, Regex> {
+        &self.compiled_regexes
     }
 
     pub(crate) fn normalize_source_path(

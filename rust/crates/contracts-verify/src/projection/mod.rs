@@ -22,8 +22,146 @@ use contracts_schema::{
 use contracts_sidecar::{scanner::scan_files, ScanOptions, SidecarFile, TargetBlock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPILE_DB_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SIDECAR_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum CompileDbEntry {
+    One(RawCompileCommand),
+    Duplicate,
+}
+
+pub(super) struct ParsedCompileDb {
+    raw: Vec<u8>,
+    sha256: String,
+    by_file: HashMap<PathBuf, CompileDbEntry>,
+}
+
+impl ParsedCompileDb {
+    fn parse(raw: Vec<u8>) -> Result<Self> {
+        #[cfg(test)]
+        TEST_COMPILE_DB_PARSES.with(|c| c.set(c.get() + 1));
+        let rows: Vec<RawCompileCommand> = serde_json::from_slice(&raw)?;
+        let sha256 = sha256_bytes(&raw);
+        let mut by_file: HashMap<PathBuf, CompileDbEntry> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let key = PathBuf::from(&row.file);
+            match by_file.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(CompileDbEntry::One(row));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.insert(CompileDbEntry::Duplicate);
+                }
+            }
+        }
+        Ok(Self {
+            raw,
+            sha256,
+            by_file,
+        })
+    }
+
+    fn row_for(&self, unit: &Path) -> Result<&RawCompileCommand> {
+        match self.by_file.get(unit) {
+            Some(CompileDbEntry::One(row)) => Ok(row),
+            _ => Err("expected one exact compile command".into()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CompileDbCache {
+    entries: Mutex<HashMap<PathBuf, Arc<ParsedCompileDb>>>,
+}
+
+impl CompileDbCache {
+    fn load(&self, database: &Path) -> Result<Arc<ParsedCompileDb>> {
+        let raw = read_regular_bytes(database)?;
+        {
+            let guard = self
+                .entries
+                .lock()
+                .map_err(|_| "compile database cache poisoned")?;
+            if let Some(existing) = guard.get(database) {
+                if existing.raw == raw {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+        let parsed = Arc::new(ParsedCompileDb::parse(raw)?);
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| "compile database cache poisoned")?;
+        guard.insert(database.to_path_buf(), Arc::clone(&parsed));
+        Ok(parsed)
+    }
+}
+
+pub(super) struct SidecarIndex {
+    by_id: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl SidecarIndex {
+    fn build(sidecars: &[SidecarFile]) -> Self {
+        #[cfg(test)]
+        TEST_SIDECAR_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
+        let mut by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (sc_idx, sc) in sidecars.iter().enumerate() {
+            for (tb_idx, tb) in sc.target_blocks.iter().enumerate() {
+                by_id
+                    .entry(tb.bind.id.clone())
+                    .or_default()
+                    .push((sc_idx, tb_idx));
+            }
+        }
+        Self { by_id }
+    }
+}
+
+type CachedSidecarIndex = (Arc<Vec<SidecarFile>>, Arc<SidecarIndex>);
+
+#[derive(Default)]
+pub(super) struct SidecarIndexCache {
+    scans: contracts_sidecar::scanner::ScanCache,
+    index: Mutex<Option<CachedSidecarIndex>>,
+}
+
+impl SidecarIndexCache {
+    fn load(
+        &self,
+        root: &Path,
+        options: &ScanOptions,
+    ) -> Result<(Arc<Vec<SidecarFile>>, Arc<SidecarIndex>)> {
+        let sidecars = self.scans.scan_files(root, options)?;
+        {
+            let guard = self
+                .index
+                .lock()
+                .map_err(|_| "sidecar index cache poisoned")?;
+            if let Some((cached_sidecars, cached_index)) = guard.as_ref() {
+                if Arc::ptr_eq(cached_sidecars, &sidecars) {
+                    return Ok((sidecars, Arc::clone(cached_index)));
+                }
+            }
+        }
+        let built = Arc::new(SidecarIndex::build(&sidecars));
+        let mut guard = self
+            .index
+            .lock()
+            .map_err(|_| "sidecar index cache poisoned")?;
+        *guard = Some((Arc::clone(&sidecars), Arc::clone(&built)));
+        Ok((sidecars, built))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -884,6 +1022,43 @@ fn active_targets<'a>(
     Ok(targets)
 }
 
+fn active_targets_indexed<'a>(
+    sidecars: &'a [SidecarFile],
+    index: &SidecarIndex,
+    profile: &str,
+    ids: &[&str],
+) -> Result<Vec<(&'a SidecarFile, &'a TargetBlock)>> {
+    const INVALID: &str = "expected one to 128 distinct projection targets";
+    if !(1..=128).contains(&ids.len()) {
+        return Err(INVALID.into());
+    }
+    if ids.len() > 1 {
+        let mut unique = std::collections::HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if !unique.insert(id) {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    let active = |t: &TargetBlock| t.effective_profiles.iter().any(|v| v == profile);
+    let mut targets = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let mut matches = index
+            .by_id
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|&(sc_idx, tb_idx)| (&sidecars[sc_idx], &sidecars[sc_idx].target_blocks[tb_idx]))
+            .filter(|(_, t)| active(t));
+        let (sc, t) = matches.next().ok_or("missing active target")?;
+        if matches.next().is_some() || sc.source_relpath != t.bind.owner.file {
+            return Err("expected one active definition".into());
+        }
+        targets.push((sc, t));
+    }
+    Ok(targets)
+}
+
 fn write_typed_input(path: &Path, expanded: &[u8], checks: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
@@ -912,9 +1087,12 @@ fn verify_in_plan(
         paths: vec![],
         sidecar_root: None,
     };
-    let sidecars = match &cache.sidecars {
-        Some(scans) => scans.scan_files(&root, &options)?,
-        None => scan_files(&root, &options)?.into(),
+    let (sidecars, sidecar_index) = match &cache.sidecars {
+        Some(scans) => {
+            let (files, idx) = scans.load(&root, &options)?;
+            (files, Some(idx))
+        }
+        None => (Arc::new(scan_files(&root, &options)?), None),
     };
     let ids: Vec<&str> = match &selection {
         Selection::Nullable(s) => vec![&s.target_id],
@@ -930,7 +1108,10 @@ fn verify_in_plan(
         Selection::Pair(s) => vec![&s.target_id],
         Selection::Scalar { methods, .. } => methods.iter().map(|g| g.target_id.as_str()).collect(),
     };
-    let targets = active_targets(&sidecars, profile, &ids)?;
+    let targets = match &sidecar_index {
+        Some(idx) => active_targets_indexed(&sidecars, idx, profile, &ids)?,
+        None => active_targets(&sidecars, profile, &ids)?,
+    };
     let (sc, first) = targets[0];
     let receiver = first
         .qualified_name
@@ -948,15 +1129,11 @@ fn verify_in_plan(
     let unit_rel = selection.unit(&sc.source_relpath);
     let unit = strict_contained_path(&root, unit_rel)?;
     let unit_sha = sha256_file(&unit)?;
-    let db = read_regular_bytes(database)?;
-    let rows: Vec<RawCompileCommand> = serde_json::from_slice(&db)?;
-    let selected = rows
-        .iter()
-        .filter(|e| Path::new(&e.file) == unit)
-        .collect::<Vec<_>>();
-    let [row] = selected.as_slice() else {
-        return Err("expected one exact compile command".into());
+    let parsed_db = match &cache.databases {
+        Some(dbs) => dbs.load(database)?,
+        None => Arc::new(ParsedCompileDb::parse(read_regular_bytes(database)?)?),
     };
+    let row = parsed_db.row_for(&unit)?;
     let args = match (&row.arguments, &row.command) {
         (Some(a), None) => a.clone(),
         (None, Some(s)) => split_shell_command(s)?,
@@ -1083,7 +1260,7 @@ fn verify_in_plan(
     }
     let expanded_sha = sha256_bytes(&expanded);
     let deps_sha = canonical_json_sha256(&deps)?;
-    let db_sha = sha256_bytes(&db);
+    let db_sha = parsed_db.sha256.as_str();
     let object_sha = sha256_file(&object)?;
     // The filter affects only the per-request AST. Every input to the two
     // code generation commands must agree before their output can be shared.
@@ -1526,7 +1703,7 @@ fn verify_in_plan(
         || sha256_file(&strict_contained_path(&root, &sc.relpath)?)? != sc.sha256
         || sha256_file(&object)? != object_sha
         || sha256_file(image)? != image_sha
-        || db != read_regular_bytes(database)?
+        || parsed_db.raw != read_regular_bytes(database)?
         || spec_bytes != read_regular_bytes(spec_file)?
         || compile(&["-E"], None)? != (expanded, deps)
     {
@@ -2219,5 +2396,101 @@ mod tests {
         )
         .is_err());
         assert!(validate(&prove_project(&source, 31).unwrap(), &receipt).is_err());
+    }
+
+    #[test]
+    fn compile_db_cache_shares_parsed_database_and_reloads_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("compile_commands.json");
+        let content1 = serde_json::to_vec(&json!([
+            {
+                "directory": "/build",
+                "file": "/src/a.cc",
+                "arguments": ["/usr/bin/clang++", "-c", "/src/a.cc"]
+            },
+            {
+                "directory": "/build",
+                "file": "/src/dup.cc",
+                "arguments": ["/usr/bin/clang++", "-c", "/src/dup.cc"]
+            },
+            {
+                "directory": "/build",
+                "file": "/src/dup.cc",
+                "arguments": ["/usr/bin/clang++", "-O2", "-c", "/src/dup.cc"]
+            }
+        ]))
+        .unwrap();
+        std::fs::write(&db_path, &content1).unwrap();
+
+        TEST_COMPILE_DB_PARSES.with(|c| c.set(0));
+        let cache = CompileDbCache::default();
+        let first = cache.load(&db_path).unwrap();
+        let second = cache.load(&db_path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(TEST_COMPILE_DB_PARSES.with(|c| c.get()), 1);
+        assert_eq!(first.row_for(Path::new("/src/a.cc")).unwrap().file, "/src/a.cc");
+        assert!(first.row_for(Path::new("/src/dup.cc")).is_err());
+        assert!(first.row_for(Path::new("/src/missing.cc")).is_err());
+
+        // Modifying the database on disk invalidates the cached entry fail-closed.
+        let content2 = serde_json::to_vec(&json!([
+            {
+                "directory": "/build",
+                "file": "/src/b.cc",
+                "arguments": ["/usr/bin/clang++", "-c", "/src/b.cc"]
+            }
+        ]))
+        .unwrap();
+        std::fs::write(&db_path, &content2).unwrap();
+        let third = cache.load(&db_path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(TEST_COMPILE_DB_PARSES.with(|c| c.get()), 2);
+        assert!(third.row_for(Path::new("/src/a.cc")).is_err());
+        assert_eq!(third.row_for(Path::new("/src/b.cc")).unwrap().file, "/src/b.cc");
+    }
+
+    #[test]
+    fn sidecar_index_cache_shares_index_and_matches_active_targets_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("include")).unwrap();
+        for (name, id) in [("a", "a"), ("b", "b")] {
+            let src = format!("include/{name}.hh");
+            std::fs::write(root.join(&src), "").unwrap();
+            let bind = json!({"id": id, "owner": {"file": src, "line": 1}, "profiles": {"dev": {}}});
+            let text = format!(
+                "//@ target demo::view::{id}()\n//@ bind {bind}\n//@ status ready\nvoid c_{id}();\n"
+            );
+            std::fs::write(root.join(format!("{src}.contracts.hpp")), text).unwrap();
+        }
+        let opts = ScanOptions {
+            source_roots: vec!["include".into()],
+            exclude_prefixes: vec![],
+            paths: vec![],
+            sidecar_root: None,
+        };
+
+        TEST_SIDECAR_INDEX_BUILDS.with(|c| c.set(0));
+        let cache = SidecarIndexCache::default();
+        let (sc1, idx1) = cache.load(root, &opts).unwrap();
+        let (sc2, idx2) = cache.load(root, &opts).unwrap();
+        assert!(Arc::ptr_eq(&sc1, &sc2));
+        assert!(Arc::ptr_eq(&idx1, &idx2));
+        assert_eq!(TEST_SIDECAR_INDEX_BUILDS.with(|c| c.get()), 1);
+
+        let direct = active_targets(&sc1, "dev", &["b", "a"]).unwrap();
+        let indexed = active_targets_indexed(&sc1, &idx1, "dev", &["b", "a"]).unwrap();
+        assert_eq!(direct.len(), indexed.len());
+        for ((da, dt), (ia, it)) in direct.iter().zip(&indexed) {
+            assert_eq!(da.relpath, ia.relpath);
+            assert_eq!(dt.bind.id, it.bind.id);
+        }
+        assert!(active_targets_indexed(&sc1, &idx1, "dev", &["a", "a"]).is_err());
+        assert_eq!(
+            active_targets_indexed(&sc1, &idx1, "dev", &["missing", "a"])
+                .unwrap_err()
+                .to_string(),
+            "missing active target"
+        );
     }
 }

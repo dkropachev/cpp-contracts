@@ -6,9 +6,36 @@ use contracts_schema::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FS_CHECK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_REGEX_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_counters() {
+    TEST_FS_CHECK_COUNT.with(|c| c.set(0));
+    TEST_REGEX_COMPILE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_fs_check_count() -> usize {
+    TEST_FS_CHECK_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_regex_compile_count() -> usize {
+    TEST_REGEX_COMPILE_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn record_regex_compile() {
+    TEST_REGEX_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+}
 
 use crate::attestation::validate_external_attestation;
 use crate::error::{BoundaryError, PolicyViolation};
@@ -94,11 +121,12 @@ pub fn load_registry(
     Ok((registry, summary))
 }
 
-fn check_regular_source_file(
+fn check_regular_source_file<'a>(
     repo_root: &Path,
-    relpath: &str,
+    relpath: &'a str,
     label: &str,
     entry_id: &str,
+    path_cache: &mut HashMap<&'a str, Result<(), (&'static str, String)>>,
     violations: &mut Vec<PolicyViolation>,
 ) {
     if !is_normalized_relpath(relpath) {
@@ -111,30 +139,39 @@ fn check_regular_source_file(
         );
         return;
     }
-    match strict_contained_path(repo_root, relpath) {
-        Ok(full) => {
-            if let Err(err) = open_regular_no_symlink(&full) {
+    let outcome = path_cache.entry(relpath).or_insert_with(|| {
+        #[cfg(test)]
+        TEST_FS_CHECK_COUNT.with(|c| c.set(c.get() + 1));
+        match strict_contained_path(repo_root, relpath) {
+            Ok(full) => match open_regular_no_symlink(&full) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let code = match err {
+                        contracts_schema::SchemaError::SymlinkRejected { .. } => {
+                            "symlink_source_path"
+                        }
+                        contracts_schema::SchemaError::PathTraversal { .. } => {
+                            "escaped_source_path"
+                        }
+                        _ => "missing_source_path",
+                    };
+                    Err((code, err.to_string()))
+                }
+            },
+            Err(err) => {
                 let code = match err {
                     contracts_schema::SchemaError::SymlinkRejected { .. } => "symlink_source_path",
-                    contracts_schema::SchemaError::PathTraversal { .. } => "escaped_source_path",
-                    _ => "missing_source_path",
+                    _ => "escaped_source_path",
                 };
-                violations.push(
-                    PolicyViolation::new(code, format!("{label} (`{relpath}`): {err}"))
-                        .with_boundary(entry_id),
-                );
+                Err((code, err.to_string()))
             }
         }
-        Err(err) => {
-            let code = match err {
-                contracts_schema::SchemaError::SymlinkRejected { .. } => "symlink_source_path",
-                _ => "escaped_source_path",
-            };
-            violations.push(
-                PolicyViolation::new(code, format!("{label} (`{relpath}`): {err}"))
-                    .with_boundary(entry_id),
-            );
-        }
+    });
+    if let Err((code, err_msg)) = outcome {
+        violations.push(
+            PolicyViolation::new(*code, format!("{label} (`{relpath}`): {err_msg}"))
+                .with_boundary(entry_id),
+        );
     }
 }
 
@@ -148,7 +185,23 @@ pub fn validate_registry(
     repo_root: &Path,
     validate_paths: bool,
 ) -> Result<ValidationSummary, BoundaryError> {
+    validate_registry_with_regexes(registry, repo_root, validate_paths, None)
+        .map(|(summary, _)| summary)
+}
+
+/// Validate a parsed `BoundaryRegistry` fail-closed while deduplicating
+/// filesystem checks on shared paths and retaining compiled `re:` target
+/// regexes so downstream audit matchers do not recompile them.
+pub(crate) fn validate_registry_with_regexes<'a>(
+    registry: &'a BoundaryRegistry,
+    repo_root: &Path,
+    validate_paths: bool,
+    existing_regexes: Option<&HashMap<String, Regex>>,
+) -> Result<(ValidationSummary, HashMap<&'a str, Regex>), BoundaryError> {
     let mut violations: Vec<PolicyViolation> = Vec::new();
+    let mut path_cache: HashMap<&'a str, Result<(), (&'static str, String)>> = HashMap::new();
+    let mut compiled_regexes: HashMap<&'a str, Regex> = HashMap::new();
+    let mut failed_regexes: HashMap<&'a str, String> = HashMap::new();
     let is_seastar = registry.kind == SEASTAR_REGISTRY_KIND;
 
     if registry.schema_version != REGISTRY_SCHEMA_VERSION {
@@ -435,6 +488,7 @@ pub fn validate_registry(
                                         gen_src,
                                         &format!("sources[{s_idx}].generator_source"),
                                         &entry_id,
+                                        &mut path_cache,
                                         &mut violations,
                                     );
                                 } else if !is_normalized_relpath(gen_src) {
@@ -477,6 +531,7 @@ pub fn validate_registry(
                                 &src.path,
                                 &format!("sources[{s_idx}].path"),
                                 &entry_id,
+                                &mut path_cache,
                                 &mut violations,
                             );
                         }
@@ -517,14 +572,38 @@ pub fn validate_registry(
                         );
                     }
                     if let Some(re_pat) = pat.strip_prefix("re:") {
-                        if let Err(err) = Regex::new(re_pat) {
+                        if existing_regexes.is_some_and(|m| m.contains_key(re_pat))
+                            || compiled_regexes.contains_key(re_pat)
+                        {
+                            continue;
+                        }
+                        if let Some(err_msg) = failed_regexes.get(re_pat) {
                             violations.push(
                                 PolicyViolation::new(
                                     "invalid_target_patterns",
-                                    format!("invalid regex target_pattern `{pat}`: {err}"),
+                                    format!("invalid regex target_pattern `{pat}`: {err_msg}"),
                                 )
                                 .with_boundary(&entry_id),
                             );
+                            continue;
+                        }
+                        #[cfg(test)]
+                        record_regex_compile();
+                        match Regex::new(re_pat) {
+                            Ok(re) => {
+                                compiled_regexes.insert(re_pat, re);
+                            }
+                            Err(err) => {
+                                let err_msg = err.to_string();
+                                failed_regexes.insert(re_pat, err_msg.clone());
+                                violations.push(
+                                    PolicyViolation::new(
+                                        "invalid_target_patterns",
+                                        format!("invalid regex target_pattern `{pat}`: {err_msg}"),
+                                    )
+                                    .with_boundary(&entry_id),
+                                );
+                            }
                         }
                     }
                 }
@@ -853,17 +932,20 @@ pub fn validate_registry(
         return Err(BoundaryError::policy_failed(violations));
     }
 
-    Ok(ValidationSummary {
-        status: "passed".to_string(),
-        schema_version: registry.schema_version,
-        kind: registry.kind.clone(),
-        registry_sha256: registry_digest(registry)?,
-        category_count: registry.categories.len(),
-        entry_count: registry.entries.len(),
-        unverified_tcb_count: registry.unverified_tcb_count(),
-        specification_premise_count: registry.specification_premise_count(),
-        covered_issues: covered_issues.into_iter().collect(),
-    })
+    Ok((
+        ValidationSummary {
+            status: "passed".to_string(),
+            schema_version: registry.schema_version,
+            kind: registry.kind.clone(),
+            registry_sha256: registry_digest(registry)?,
+            category_count: registry.categories.len(),
+            entry_count: registry.entries.len(),
+            unverified_tcb_count: registry.unverified_tcb_count(),
+            specification_premise_count: registry.specification_premise_count(),
+            covered_issues: covered_issues.into_iter().collect(),
+        },
+        compiled_regexes,
+    ))
 }
 
 fn check_bounded_set(
@@ -902,5 +984,122 @@ fn check_exact_set(
             "invalid_verdict_vocabulary",
             format!("{label} must contain exact unique entries {expected_set:?}"),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_compliant_template, evaluate_report, parse_registry_toml, BoundaryMatcher};
+
+    #[test]
+    fn deduplicates_filesystem_checks_on_shared_source_and_generator_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("src/shared.cc"), "// shared\n").unwrap();
+        std::fs::write(root.join("scripts/gen.py"), "# gen\n").unwrap();
+
+        let mut registry =
+            parse_registry_toml(include_str!("../tests/fixtures/native-boundaries.toml")).unwrap();
+        let mut e1 = registry.entries[0].clone();
+        e1.id = "ffi/shared-a".into();
+        e1.sources = vec![
+            crate::SourceDescriptor {
+                path: "gen/out_a.cc".into(),
+                generated: true,
+                generator: Some("gen.py".into()),
+                generator_source: Some("scripts/gen.py".into()),
+                scope: "symbol-scoped".into(),
+            },
+            crate::SourceDescriptor {
+                path: "src/shared.cc".into(),
+                generated: false,
+                generator: None,
+                generator_source: None,
+                scope: "symbol-scoped".into(),
+            },
+        ];
+        let mut e2 = e1.clone();
+        e2.id = "ffi/shared-b".into();
+        e2.sources[0].path = "gen/out_b.cc".into();
+        let mut e3 = e1.clone();
+        e3.id = "ffi/shared-c".into();
+        e3.sources[0].path = "gen/out_c.cc".into();
+        registry.entries = vec![e1, e2, e3];
+
+        reset_test_counters();
+        validate_registry(&registry, root, true).unwrap();
+        // 3 entries share `src/shared.cc` and `scripts/gen.py` -> only 2 unique FS checks!
+        assert_eq!(test_fs_check_count(), 2);
+
+        // Removing the shared source fails closed and still reports a violation for EVERY entry.
+        std::fs::remove_file(root.join("src/shared.cc")).unwrap();
+        reset_test_counters();
+        let err = validate_registry(&registry, root, true).unwrap_err();
+        assert_eq!(test_fs_check_count(), 2);
+        let missing: Vec<_> = err
+            .violations()
+            .iter()
+            .filter(|v| v.code == "missing_source_path")
+            .collect();
+        assert_eq!(missing.len(), 3);
+    }
+
+    #[test]
+    fn retains_compiled_target_regexes_across_validation_and_audit() {
+        let mut registry =
+            parse_registry_toml(include_str!("../tests/fixtures/native-boundaries.toml")).unwrap();
+        let mut e1 = registry.entries[0].clone();
+        e1.id = "ffi/regex-a".into();
+        e1.target_patterns = vec!["re:^demo::alpha::.*$".into(), "re:^demo::shared::.*$".into()];
+        let mut e2 = e1.clone();
+        e2.id = "ffi/regex-b".into();
+        e2.target_patterns = vec!["re:^demo::beta::.*$".into(), "re:^demo::shared::.*$".into()];
+        registry.entries = vec![e1, e2];
+
+        let mut report = build_compliant_template(&registry, false);
+        report["targets"] = serde_json::json!([
+            {"name": "demo::alpha::fn1", "verdict": "proved"},
+            {"name": "demo::beta::fn2", "verdict": "unsupported"},
+            {"name": "demo::shared::fn3", "verdict": "proved"}
+        ]);
+
+        // Single evaluate_report compiles each unique regex ONCE across validation + matching.
+        reset_test_counters();
+        let eval = evaluate_report(&registry, &report, Path::new("."), false).unwrap();
+        assert_eq!(test_regex_compile_count(), 3);
+        assert_eq!(
+            eval.violations
+                .iter()
+                .filter(|v| v.code == "forbidden_verdict")
+                .count(),
+            3
+        );
+
+        // Prepared BoundaryMatcher compiles once at construction, then ZERO times during evaluate_report.
+        reset_test_counters();
+        let matcher = BoundaryMatcher::new(&registry);
+        assert_eq!(test_regex_compile_count(), 3);
+        let eval2 = matcher
+            .evaluate_report(&report, Path::new("."), false)
+            .unwrap();
+        assert_eq!(test_regex_compile_count(), 3);
+        assert_eq!(eval.violations, eval2.violations);
+
+        // Invalid regex still fails closed even through a prepared BoundaryMatcher.
+        let mut bad_registry = registry.clone();
+        bad_registry.entries[0]
+            .target_patterns
+            .push("re:[unclosed".into());
+        let bad_matcher = BoundaryMatcher::new(&bad_registry);
+        let err = bad_matcher
+            .evaluate_report(&report, Path::new("."), false)
+            .unwrap_err();
+        assert!(err
+            .violations()
+            .iter()
+            .any(|v| v.code == "invalid_target_patterns"));
     }
 }

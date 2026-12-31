@@ -2843,7 +2843,7 @@ fn ty_is_trivially_uninhabited<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     ty_is_trivially_uninhabited_depth(tcx, ty, 6)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum IntervalPlace {
     Local(Local),
     Field(Local, bool, u32),
@@ -2895,44 +2895,364 @@ struct EqFact {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalBounds {
+    local: Option<Interval>,
+    len: Option<Interval>,
+    /// Sorted by `(is_deref, field_idx)`.
+    fields: Vec<(bool, u32, Interval)>,
+}
+
+impl LocalBounds {
+    fn is_empty(&self) -> bool {
+        self.local.is_none() && self.len.is_none() && self.fields.is_empty()
+    }
+
+    fn get(&self, place: IntervalPlace) -> Option<Interval> {
+        match place {
+            IntervalPlace::Local(_) => self.local,
+            IntervalPlace::Len(_) => self.len,
+            IntervalPlace::Field(_, deref, idx) => self
+                .fields
+                .binary_search_by_key(&(deref, idx), |&(d, i, _)| (d, i))
+                .ok()
+                .map(|pos| self.fields[pos].2),
+        }
+    }
+
+    fn insert(&mut self, place: IntervalPlace, iv: Interval) {
+        match place {
+            IntervalPlace::Local(_) => self.local = Some(iv),
+            IntervalPlace::Len(_) => self.len = Some(iv),
+            IntervalPlace::Field(_, deref, idx) => match self
+                .fields
+                .binary_search_by_key(&(deref, idx), |&(d, i, _)| (d, i))
+            {
+                Ok(pos) => self.fields[pos].2 = iv,
+                Err(pos) => self.fields.insert(pos, (deref, idx, iv)),
+            },
+        }
+    }
+
+    fn remove(&mut self, place: IntervalPlace) {
+        match place {
+            IntervalPlace::Local(_) => self.local = None,
+            IntervalPlace::Len(_) => self.len = None,
+            IntervalPlace::Field(_, deref, idx) => {
+                if let Ok(pos) = self
+                    .fields
+                    .binary_search_by_key(&(deref, idx), |&(d, i, _)| (d, i))
+                {
+                    self.fields.remove(pos);
+                }
+            }
+        }
+    }
+
+    fn join(&self, other: &Self, widen: bool) -> Self {
+        let join_opt = |a: Option<Interval>, b: Option<Interval>| match (a, b) {
+            (Some(va), Some(vb)) if !widen || va == vb => Some(va.join(vb)),
+            _ => None,
+        };
+        let mut fields = Vec::new();
+        for &(d, i, va) in &self.fields {
+            if let Ok(pos) = other
+                .fields
+                .binary_search_by_key(&(d, i), |&(od, oi, _)| (od, oi))
+            {
+                let vb = other.fields[pos].2;
+                if !widen || va == vb {
+                    fields.push((d, i, va.join(vb)));
+                }
+            }
+        }
+        Self {
+            local: join_opt(self.local, other.local),
+            len: join_opt(self.len, other.len),
+            fields,
+        }
+    }
+}
+
+fn push_unique_local(map: &mut HashMap<Local, Vec<Local>>, key: Local, val: Local) {
+    let entry = map.entry(key).or_default();
+    if !entry.contains(&val) {
+        entry.push(val);
+    }
+}
+
+fn insert_sorted_pair(
+    map: &mut HashMap<Local, Vec<(IntervalPlace, IntervalPlace)>>,
+    pair: (IntervalPlace, IntervalPlace),
+) {
+    let ra = pair.0.root_local();
+    let rb = pair.1.root_local();
+    let insert_in = |bucket: &mut Vec<(IntervalPlace, IntervalPlace)>| {
+        if let Err(pos) = bucket.binary_search(&pair) {
+            bucket.insert(pos, pair);
+        }
+    };
+    insert_in(map.entry(ra).or_default());
+    if rb != ra {
+        insert_in(map.entry(rb).or_default());
+    }
+}
+
+fn remove_root_pairs(
+    map: &mut HashMap<Local, Vec<(IntervalPlace, IntervalPlace)>>,
+    root: Local,
+) {
+    if let Some(removed) = map.remove(&root) {
+        for (a, b) in removed {
+            let other = if a.root_local() == root {
+                b.root_local()
+            } else {
+                a.root_local()
+            };
+            if other != root {
+                if let Some(bucket) = map.get_mut(&other) {
+                    bucket.retain(|(pa, pb)| pa.root_local() != root && pb.root_local() != root);
+                    if bucket.is_empty() {
+                        map.remove(&other);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remove_place_pairs(
+    map: &mut HashMap<Local, Vec<(IntervalPlace, IntervalPlace)>>,
+    place: IntervalPlace,
+) {
+    let root = place.root_local();
+    let mut removed = Vec::new();
+    if let Some(bucket) = map.get_mut(&root) {
+        bucket.retain(|&(a, b)| {
+            if a == place || b == place {
+                removed.push((a, b));
+                false
+            } else {
+                true
+            }
+        });
+        if bucket.is_empty() {
+            map.remove(&root);
+        }
+    }
+    for (a, b) in removed {
+        let other = if a.root_local() == root {
+            b.root_local()
+        } else {
+            a.root_local()
+        };
+        if other != root {
+            if let Some(bucket) = map.get_mut(&other) {
+                bucket.retain(|&(pa, pb)| pa != place && pb != place);
+                if bucket.is_empty() {
+                    map.remove(&other);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct IntervalState<'tcx> {
-    bounds: HashMap<IntervalPlace, Interval>,
+    bounds: HashMap<Local, LocalBounds>,
     cmps: HashMap<Local, CmpFact>,
+    cmps_by_root: HashMap<Local, Vec<Local>>,
     eqs: HashMap<Local, EqFact>,
-    active_eqs: Vec<(IntervalPlace, IntervalPlace)>,
+    eqs_by_root: HashMap<Local, Vec<Local>>,
+    /// Indexed by both `a.root_local()` and `b.root_local()`; each bucket is sorted & deduplicated.
+    active_eqs: HashMap<Local, Vec<(IntervalPlace, IntervalPlace)>>,
     /// Maps a local holding a `Discriminant<T>` or `Rvalue::Discriminant(place)`
     /// back to the place whose enum discriminant was observed.
     discr_origins: HashMap<Local, IntervalPlace>,
-    /// Maps a shared reference place (`&x`, `&*x`, or tuple field `(_5.0)`) back to the underlying local `x`.
-    ref_origins: HashMap<IntervalPlace, Local>,
-    /// Pairs of enum root places known to have equal discriminants on this path.
-    eq_discr_roots: Vec<(IntervalPlace, IntervalPlace)>,
+    discr_origins_by_root: HashMap<Local, Vec<Local>>,
+    /// Maps a shared reference place (`&x`, `&*x`, or tuple field `(_5.0)`) back to the underlying local `x`,
+    /// indexed by `place.root_local()` (each bucket sorted by `IntervalPlace`).
+    ref_origins: HashMap<Local, Vec<(IntervalPlace, Local)>>,
+    ref_origins_by_target: HashMap<Local, Vec<Local>>,
+    /// Pairs of enum root places known to have equal discriminants on this path,
+    /// indexed by both endpoints' root locals (sorted & deduplicated per bucket).
+    eq_discr_roots: HashMap<Local, Vec<(IntervalPlace, IntervalPlace)>>,
     /// Maps an `Ordering` local returned by `Ord::cmp(&d1, &d2)` to the pair of
     /// enum root places whose discriminants were compared.
     ord_cmp_origins: HashMap<Local, (IntervalPlace, IntervalPlace)>,
+    ord_cmp_origins_by_root: HashMap<Local, Vec<Local>>,
     /// Maps a discriminant local to the enum `Ty` it was extracted from, so
     /// exhaustiveness holds even when rustc hoists `Rvalue::Discriminant` to an earlier block.
     discr_enum_tys: HashMap<Local, Ty<'tcx>>,
-    /// Relational bounds `(lhs, rhs, offset)` encoding `lhs + offset <= rhs` (#501 B-3).
-    rel_le: Vec<(IntervalPlace, IntervalPlace, i128)>,
+    /// Relational bounds `(lhs, rhs, offset)` encoding `lhs + offset <= rhs` (#501 B-3),
+    /// indexed by `lhs.root_local()` (sorted by `(lhs, rhs)` per bucket).
+    rel_le: HashMap<Local, Vec<(IntervalPlace, IntervalPlace, i128)>>,
+    rel_le_by_rhs: HashMap<Local, Vec<Local>>,
+    rel_le_count: usize,
     /// Records relational comparisons `(lhs, op, rhs)` stored into a boolean local.
     rel_cmps: HashMap<Local, (IntervalPlace, BinOp, IntervalPlace)>,
+    rel_cmps_by_root: HashMap<Local, Vec<Local>>,
+}
+
+impl<'tcx> PartialEq for IntervalState<'tcx> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.cmps == other.cmps
+            && self.eqs == other.eqs
+            && self.active_eqs == other.active_eqs
+            && self.discr_origins == other.discr_origins
+            && self.ref_origins == other.ref_origins
+            && self.eq_discr_roots == other.eq_discr_roots
+            && self.ord_cmp_origins == other.ord_cmp_origins
+            && self.discr_enum_tys == other.discr_enum_tys
+            && self.rel_le == other.rel_le
+            && self.rel_cmps == other.rel_cmps
+    }
+}
+
+impl<'tcx> Eq for IntervalState<'tcx> {}
+
+impl<'tcx> IntervalState<'tcx> {
+    fn get_bound(&self, place: IntervalPlace) -> Option<Interval> {
+        self.bounds.get(&place.root_local())?.get(place)
+    }
+
+    fn contains_bound(&self, place: IntervalPlace) -> bool {
+        self.get_bound(place).is_some()
+    }
+
+    fn insert_bound(&mut self, place: IntervalPlace, iv: Interval) {
+        self.bounds
+            .entry(place.root_local())
+            .or_default()
+            .insert(place, iv);
+    }
+
+    fn remove_bound(&mut self, place: IntervalPlace) {
+        let root = place.root_local();
+        if let Some(entry) = self.bounds.get_mut(&root) {
+            entry.remove(place);
+            if entry.is_empty() {
+                self.bounds.remove(&root);
+            }
+        }
+    }
+
+    fn insert_cmp(&mut self, local: Local, fact: CmpFact) {
+        self.cmps.insert(local, fact);
+        push_unique_local(&mut self.cmps_by_root, fact.key.root_local(), local);
+    }
+
+    fn insert_eq(&mut self, local: Local, fact: EqFact) {
+        self.eqs.insert(local, fact);
+        push_unique_local(&mut self.eqs_by_root, fact.lhs.root_local(), local);
+        push_unique_local(&mut self.eqs_by_root, fact.rhs.root_local(), local);
+    }
+
+    fn insert_active_eq(&mut self, lhs: IntervalPlace, rhs: IntervalPlace) {
+        insert_sorted_pair(&mut self.active_eqs, (lhs, rhs));
+    }
+
+    fn insert_discr_origin(&mut self, local: Local, orig: IntervalPlace) {
+        self.discr_origins.insert(local, orig);
+        push_unique_local(&mut self.discr_origins_by_root, orig.root_local(), local);
+    }
+
+    fn get_ref_origin(&self, place: IntervalPlace) -> Option<Local> {
+        let bucket = self.ref_origins.get(&place.root_local())?;
+        bucket
+            .binary_search_by_key(&place, |&(p, _)| p)
+            .ok()
+            .map(|pos| bucket[pos].1)
+    }
+
+    fn insert_ref_origin(&mut self, place: IntervalPlace, target: Local) {
+        let root = place.root_local();
+        let bucket = self.ref_origins.entry(root).or_default();
+        match bucket.binary_search_by_key(&place, |&(p, _)| p) {
+            Ok(pos) => bucket[pos].1 = target,
+            Err(pos) => bucket.insert(pos, (place, target)),
+        }
+        push_unique_local(&mut self.ref_origins_by_target, target, root);
+    }
+
+    fn insert_eq_discr_root(&mut self, a: IntervalPlace, b: IntervalPlace) {
+        insert_sorted_pair(&mut self.eq_discr_roots, (a, b));
+    }
+
+    fn insert_ord_cmp_origin(&mut self, local: Local, pair: (IntervalPlace, IntervalPlace)) {
+        self.ord_cmp_origins.insert(local, pair);
+        push_unique_local(&mut self.ord_cmp_origins_by_root, pair.0.root_local(), local);
+        push_unique_local(&mut self.ord_cmp_origins_by_root, pair.1.root_local(), local);
+    }
+
+    fn insert_rel_cmp(&mut self, local: Local, fact: (IntervalPlace, BinOp, IntervalPlace)) {
+        self.rel_cmps.insert(local, fact);
+        push_unique_local(&mut self.rel_cmps_by_root, fact.0.root_local(), local);
+        push_unique_local(&mut self.rel_cmps_by_root, fact.2.root_local(), local);
+    }
+
+    fn active_eq_partners(&self, place: IntervalPlace) -> Vec<IntervalPlace> {
+        let mut out = Vec::new();
+        if let Some(bucket) = self.active_eqs.get(&place.root_local()) {
+            for &(a, b) in bucket {
+                if a == place && !out.contains(&b) {
+                    out.push(b);
+                } else if b == place && !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+        out
+    }
+
+    fn havoc_place(&mut self, k: IntervalPlace) {
+        self.remove_bound(k);
+        let root = k.root_local();
+        if let Some(locals) = self.cmps_by_root.get(&root) {
+            let to_remove: Vec<Local> = locals
+                .iter()
+                .copied()
+                .filter(|l| self.cmps.get(l).is_some_and(|f| f.key == k))
+                .collect();
+            for l in to_remove {
+                self.cmps.remove(&l);
+            }
+        }
+        if let Some(locals) = self.eqs_by_root.get(&root) {
+            let to_remove: Vec<Local> = locals
+                .iter()
+                .copied()
+                .filter(|l| self.eqs.get(l).is_some_and(|f| f.lhs == k || f.rhs == k))
+                .collect();
+            for l in to_remove {
+                self.eqs.remove(&l);
+            }
+        }
+        remove_place_pairs(&mut self.active_eqs, k);
+    }
 }
 
 fn add_rel_le(state: &mut IntervalState<'_>, lhs: IntervalPlace, rhs: IntervalPlace, offset: i128) {
     if lhs == rhs {
         return;
     }
-    if let Some(existing) = state
-        .rel_le
-        .iter_mut()
-        .find(|(a, b, _)| *a == lhs && *b == rhs)
-    {
-        if offset > existing.2 {
-            existing.2 = offset;
+    let lroot = lhs.root_local();
+    let bucket = state.rel_le.entry(lroot).or_default();
+    match bucket.binary_search_by_key(&(lhs, rhs), |&(a, b, _)| (a, b)) {
+        Ok(pos) => {
+            if offset > bucket[pos].2 {
+                bucket[pos].2 = offset;
+            }
         }
-    } else if state.rel_le.len() < 64 {
-        state.rel_le.push((lhs, rhs, offset));
+        Err(pos) => {
+            if state.rel_le_count < 64 {
+                bucket.insert(pos, (lhs, rhs, offset));
+                state.rel_le_count += 1;
+                push_unique_local(&mut state.rel_le_by_rhs, rhs.root_local(), lroot);
+            } else if bucket.is_empty() {
+                state.rel_le.remove(&lroot);
+            }
+        }
     }
 }
 
@@ -2945,9 +3265,7 @@ fn apply_rel_cmp(state: &mut IntervalState<'_>, lhs: IntervalPlace, op: BinOp, r
         BinOp::Eq => {
             add_rel_le(state, lhs, rhs, 0);
             add_rel_le(state, rhs, lhs, 0);
-            if !state.active_eqs.contains(&(lhs, rhs)) {
-                state.active_eqs.push((lhs, rhs));
-            }
+            state.insert_active_eq(lhs, rhs);
         }
         _ => {}
     }
@@ -2963,11 +3281,13 @@ fn rel_proves_le(
 ) -> bool {
     let equiv = |p: IntervalPlace| -> Vec<IntervalPlace> {
         let mut out = vec![p];
-        for &(a, b) in &state.active_eqs {
-            if a == p && !out.contains(&b) {
-                out.push(b);
-            } else if b == p && !out.contains(&a) {
-                out.push(a);
+        if let Some(bucket) = state.active_eqs.get(&p.root_local()) {
+            for &(a, b) in bucket {
+                if a == p && !out.contains(&b) {
+                    out.push(b);
+                } else if b == p && !out.contains(&a) {
+                    out.push(a);
+                }
             }
         }
         out
@@ -2978,24 +3298,24 @@ fn rel_proves_le(
         return true;
     }
     for &l in &lhs_set {
-        for &r in &rhs_set {
-            if state
-                .rel_le
-                .iter()
-                .any(|&(a, b, off)| a == l && b == r && off >= min_offset)
-            {
+        let Some(l_bucket) = state.rel_le.get(&l.root_local()) else {
+            continue;
+        };
+        for &(a, b, off) in l_bucket {
+            if a != l {
+                continue;
+            }
+            if rhs_set.contains(&b) && off >= min_offset {
                 return true;
             }
-        }
-    }
-    // 1-hop transitivity: l + o1 <= mid && mid + o2 <= r => l + (o1+o2) <= r
-    for &(a, mid, o1) in &state.rel_le {
-        if lhs_set.contains(&a) {
-            for &(mid2, b, o2) in &state.rel_le {
-                if mid2 == mid && rhs_set.contains(&b) {
-                    if let Some(sum) = o1.checked_add(o2) {
-                        if sum >= min_offset {
-                            return true;
+            // 1-hop transitivity: l + o1 <= mid && mid + o2 <= r => l + (o1+o2) <= r
+            if let Some(mid_bucket) = state.rel_le.get(&b.root_local()) {
+                for &(mid2, r, o2) in mid_bucket {
+                    if mid2 == b && rhs_set.contains(&r) {
+                        if let Some(sum) = off.checked_add(o2) {
+                            if sum >= min_offset {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -3066,7 +3386,7 @@ fn eval_operand_interval<'tcx>(
     match op {
         Operand::Copy(p) | Operand::Move(p) => {
             if let Some(k) = place_key(*p) {
-                if let Some(&iv) = state.bounds.get(&k) {
+                if let Some(iv) = state.get_bound(k) {
                     return Some(iv);
                 }
             }
@@ -3121,9 +3441,7 @@ fn flip_cmp(op: BinOp) -> Option<BinOp> {
 fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: BinOp, rhs: i128) {
     let apply_one = |state: &mut IntervalState, target: IntervalPlace| {
         let cur = state
-            .bounds
-            .get(&target)
-            .copied()
+            .get_bound(target)
             .unwrap_or(Interval { lo: i128::MIN, hi: i128::MAX });
         let constraint = match op {
             BinOp::Lt => rhs.checked_sub(1).map(|h| Interval { lo: i128::MIN, hi: h }),
@@ -3144,50 +3462,114 @@ fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: 
         };
         if let Some(c) = constraint {
             if let Some(next) = cur.intersect(c) {
-                state.bounds.insert(target, next);
+                state.insert_bound(target, next);
             }
         }
     };
     apply_one(state, key);
-    let partners: Vec<IntervalPlace> = state
-        .active_eqs
-        .iter()
-        .filter_map(|&(a, b)| {
-            if a == key {
-                Some(b)
-            } else if b == key {
-                Some(a)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let partners = state.active_eq_partners(key);
     for p in partners {
         apply_one(state, p);
     }
 }
 
 fn havoc_root(state: &mut IntervalState<'_>, root: Local) {
-    let is_root = |p: IntervalPlace| p.root_local() == root;
-    state.bounds.retain(|k, _| !is_root(*k));
-    state.cmps.retain(|&l, f| l != root && !is_root(f.key));
-    state
-        .eqs
-        .retain(|&l, f| l != root && !is_root(f.lhs) && !is_root(f.rhs));
-    state
-        .active_eqs
-        .retain(|(a, b)| !is_root(*a) && !is_root(*b));
-    state.discr_origins.retain(|&l, &mut orig| l != root && !is_root(orig));
-    state.ref_origins.retain(|k, &mut orig| !is_root(*k) && orig != root);
-    state.eq_discr_roots.retain(|&(a, b)| !is_root(a) && !is_root(b));
-    state
-        .ord_cmp_origins
-        .retain(|&l, &mut (a, b)| l != root && !is_root(a) && !is_root(b));
+    state.bounds.remove(&root);
+
+    state.cmps.remove(&root);
+    if let Some(deps) = state.cmps_by_root.remove(&root) {
+        for l in deps {
+            if state.cmps.get(&l).is_some_and(|f| f.key.root_local() == root) {
+                state.cmps.remove(&l);
+            }
+        }
+    }
+
+    state.eqs.remove(&root);
+    if let Some(deps) = state.eqs_by_root.remove(&root) {
+        for l in deps {
+            if state
+                .eqs
+                .get(&l)
+                .is_some_and(|f| f.lhs.root_local() == root || f.rhs.root_local() == root)
+            {
+                state.eqs.remove(&l);
+            }
+        }
+    }
+
+    remove_root_pairs(&mut state.active_eqs, root);
+
+    state.discr_origins.remove(&root);
+    if let Some(deps) = state.discr_origins_by_root.remove(&root) {
+        for l in deps {
+            if state
+                .discr_origins
+                .get(&l)
+                .is_some_and(|orig| orig.root_local() == root)
+            {
+                state.discr_origins.remove(&l);
+            }
+        }
+    }
+
+    state.ref_origins.remove(&root);
+    if let Some(place_roots) = state.ref_origins_by_target.remove(&root) {
+        for pr in place_roots {
+            if let Some(bucket) = state.ref_origins.get_mut(&pr) {
+                bucket.retain(|&(_, orig)| orig != root);
+                if bucket.is_empty() {
+                    state.ref_origins.remove(&pr);
+                }
+            }
+        }
+    }
+
+    remove_root_pairs(&mut state.eq_discr_roots, root);
+
+    state.ord_cmp_origins.remove(&root);
+    if let Some(deps) = state.ord_cmp_origins_by_root.remove(&root) {
+        for l in deps {
+            if state
+                .ord_cmp_origins
+                .get(&l)
+                .is_some_and(|(a, b)| a.root_local() == root || b.root_local() == root)
+            {
+                state.ord_cmp_origins.remove(&l);
+            }
+        }
+    }
+
     state.discr_enum_tys.remove(&root);
-    state.rel_le.retain(|&(a, b, _)| !is_root(a) && !is_root(b));
-    state
-        .rel_cmps
-        .retain(|&l, &mut (a, _, b)| l != root && !is_root(a) && !is_root(b));
+
+    if let Some(removed) = state.rel_le.remove(&root) {
+        state.rel_le_count = state.rel_le_count.saturating_sub(removed.len());
+    }
+    if let Some(lhs_roots) = state.rel_le_by_rhs.remove(&root) {
+        for lr in lhs_roots {
+            if let Some(bucket) = state.rel_le.get_mut(&lr) {
+                let before = bucket.len();
+                bucket.retain(|&(_, b, _)| b.root_local() != root);
+                state.rel_le_count = state.rel_le_count.saturating_sub(before - bucket.len());
+                if bucket.is_empty() {
+                    state.rel_le.remove(&lr);
+                }
+            }
+        }
+    }
+
+    state.rel_cmps.remove(&root);
+    if let Some(deps) = state.rel_cmps_by_root.remove(&root) {
+        for l in deps {
+            if state
+                .rel_cmps
+                .get(&l)
+                .is_some_and(|(a, _, b)| a.root_local() == root || b.root_local() == root)
+            {
+                state.rel_cmps.remove(&l);
+            }
+        }
+    }
 }
 
 fn transfer_statement<'tcx>(
@@ -3204,12 +3586,7 @@ fn transfer_statement<'tcx>(
     // Any write to a place invalidates previous facts about that root local or field.
     match dest_key {
         Some(IntervalPlace::Local(l)) => havoc_root(state, l),
-        Some(k) => {
-            state.bounds.remove(&k);
-            state.cmps.retain(|_, f| f.key != k);
-            state.eqs.retain(|_, f| f.lhs != k && f.rhs != k);
-            state.active_eqs.retain(|(a, b)| *a != k && *b != k);
-        }
+        Some(k) => state.havoc_place(k),
         None => havoc_root(state, dest.local),
     }
 
@@ -3224,19 +3601,15 @@ fn transfer_statement<'tcx>(
             if let Some(dk) = dest_key {
                 let root = match target.projection.as_slice() {
                     [] | [mir::ProjectionElem::Deref] => state
-                        .ref_origins
-                        .get(&IntervalPlace::Local(target.local))
-                        .copied()
+                        .get_ref_origin(IntervalPlace::Local(target.local))
                         .unwrap_or(target.local),
                     [mir::ProjectionElem::Field(f, _)]
                     | [mir::ProjectionElem::Field(f, _), mir::ProjectionElem::Deref] => state
-                        .ref_origins
-                        .get(&IntervalPlace::Field(target.local, false, f.index() as u32))
-                        .copied()
+                        .get_ref_origin(IntervalPlace::Field(target.local, false, f.index() as u32))
                         .unwrap_or(target.local),
                     _ => return,
                 };
-                state.ref_origins.insert(dk, root);
+                state.insert_ref_origin(dk, root);
             }
             return;
         }
@@ -3245,8 +3618,8 @@ fn transfer_statement<'tcx>(
                 for (fidx, op) in fields.iter_enumerated() {
                     if let Operand::Copy(sp) | Operand::Move(sp) = op {
                         if let Some(sk) = place_key(*sp) {
-                            let root = state.ref_origins.get(&sk).copied().unwrap_or(sp.local);
-                            state.ref_origins.insert(
+                            let root = state.get_ref_origin(sk).unwrap_or(sp.local);
+                            state.insert_ref_origin(
                                 IntervalPlace::Field(dl, false, fidx.index() as u32),
                                 root,
                             );
@@ -3265,24 +3638,19 @@ fn transfer_statement<'tcx>(
                 let root = match target.projection.as_slice() {
                     [] | [mir::ProjectionElem::Deref] => IntervalPlace::Local(
                         state
-                            .ref_origins
-                            .get(&IntervalPlace::Local(target.local))
-                            .copied()
+                            .get_ref_origin(IntervalPlace::Local(target.local))
                             .unwrap_or(target.local),
                     ),
                     [mir::ProjectionElem::Field(f, _)] => {
                         let fk = IntervalPlace::Field(target.local, false, f.index() as u32);
                         state
-                            .ref_origins
-                            .get(&fk)
-                            .copied()
+                            .get_ref_origin(fk)
                             .map(IntervalPlace::Local)
                             .unwrap_or(fk)
                     }
                     [mir::ProjectionElem::Field(f, _), mir::ProjectionElem::Deref] => {
-                        let Some(&r) = state
-                            .ref_origins
-                            .get(&IntervalPlace::Field(target.local, false, f.index() as u32))
+                        let Some(r) = state
+                            .get_ref_origin(IntervalPlace::Field(target.local, false, f.index() as u32))
                         else {
                             return;
                         };
@@ -3290,28 +3658,38 @@ fn transfer_statement<'tcx>(
                     }
                     _ => return,
                 };
-                state.discr_origins.insert(dl, root);
+                state.insert_discr_origin(dl, root);
                 // Link against any existing discriminant local whose root equals `root` via `eq_discr_roots`.
-                let mut links = Vec::new();
-                for (&other_l, &other_root) in &state.discr_origins {
-                    if other_l != dl
-                        && (other_root == root
-                            || state.eq_discr_roots.contains(&(root, other_root))
-                            || state.eq_discr_roots.contains(&(other_root, root)))
-                    {
-                        links.push((IntervalPlace::Local(dl), IntervalPlace::Local(other_l)));
-                        if let Some(&iv) = state.bounds.get(&IntervalPlace::Local(other_l)) {
-                            let next = state
-                                .bounds
-                                .get(&IntervalPlace::Local(dl))
-                                .copied()
-                                .and_then(|cur| cur.intersect(iv))
-                                .unwrap_or(iv);
-                            state.bounds.insert(IntervalPlace::Local(dl), next);
+                let mut matching_roots = vec![root];
+                if let Some(eq_bucket) = state.eq_discr_roots.get(&root.root_local()) {
+                    for &(a, b) in eq_bucket {
+                        if a == root && !matching_roots.contains(&b) {
+                            matching_roots.push(b);
+                        } else if b == root && !matching_roots.contains(&a) {
+                            matching_roots.push(a);
                         }
                     }
                 }
-                state.active_eqs.extend(links);
+                let mut links = Vec::new();
+                for cand_root in matching_roots {
+                    if let Some(other_locals) = state.discr_origins_by_root.get(&cand_root.root_local()) {
+                        for &other_l in other_locals {
+                            if other_l != dl && state.discr_origins.get(&other_l) == Some(&cand_root) {
+                                links.push((IntervalPlace::Local(dl), IntervalPlace::Local(other_l)));
+                            }
+                        }
+                    }
+                }
+                for (a, b) in links {
+                    if let Some(iv) = state.get_bound(b) {
+                        let next = state
+                            .get_bound(a)
+                            .and_then(|cur| cur.intersect(iv))
+                            .unwrap_or(iv);
+                        state.insert_bound(a, next);
+                    }
+                    state.insert_active_eq(a, b);
+                }
             }
             return;
         }
@@ -3326,55 +3704,53 @@ fn transfer_statement<'tcx>(
         Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
             if let Operand::Copy(target) | Operand::Move(target) = op {
                 let root = state
-                    .ref_origins
-                    .get(&IntervalPlace::Local(target.local))
-                    .copied()
+                    .get_ref_origin(IntervalPlace::Local(target.local))
                     .unwrap_or(target.local);
                 let len_place = IntervalPlace::Len(root);
-                state.active_eqs.push((dk, len_place));
-                if let Some(&iv) = state.bounds.get(&len_place) {
-                    state.bounds.insert(dk, iv);
+                state.insert_active_eq(dk, len_place);
+                if let Some(iv) = state.get_bound(len_place) {
+                    state.insert_bound(dk, iv);
                 } else if let Some(tb) = int_type_bounds(tcx, tcx.types.usize) {
-                    state.bounds.insert(dk, tb);
+                    state.insert_bound(dk, tb);
                 }
             }
         }
         Rvalue::CopyForDeref(sp) => {
             if let Some(sk) = place_key(*sp) {
-                if let Some(&orig) = state.ref_origins.get(&sk) {
-                    state.ref_origins.insert(dk, orig);
+                if let Some(orig) = state.get_ref_origin(sk) {
+                    state.insert_ref_origin(dk, orig);
                 }
             }
         }
         Rvalue::Use(op, _) => {
             if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
-                state.bounds.insert(dk, iv);
+                state.insert_bound(dk, iv);
             }
             if let (IntervalPlace::Local(dl), Operand::Copy(sp) | Operand::Move(sp)) = (dk, op) {
                 if let Some(sk) = place_key(*sp) {
-                    let orig = state.ref_origins.get(&sk).copied().unwrap_or(sp.local);
-                    state.ref_origins.insert(dk, orig);
+                    let orig = state.get_ref_origin(sk).unwrap_or(sp.local);
+                    state.insert_ref_origin(dk, orig);
                     if let IntervalPlace::Local(sl) = sk {
                         if let Some(&cf) = state.cmps.get(&sl) {
-                            state.cmps.insert(dl, cf);
+                            state.insert_cmp(dl, cf);
                         }
                         if let Some(&ef) = state.eqs.get(&sl) {
-                            state.eqs.insert(dl, ef);
+                            state.insert_eq(dl, ef);
                         }
                         if let Some(&rc) = state.rel_cmps.get(&sl) {
-                            state.rel_cmps.insert(dl, rc);
+                            state.insert_rel_cmp(dl, rc);
                         }
                         if let Some(&orig) = state.discr_origins.get(&sl) {
-                            state.discr_origins.insert(dl, orig);
+                            state.insert_discr_origin(dl, orig);
                         }
                         if let Some(&pair) = state.ord_cmp_origins.get(&sl) {
-                            state.ord_cmp_origins.insert(dl, pair);
+                            state.insert_ord_cmp_origin(dl, pair);
                         }
                         if let Some(&ety) = state.discr_enum_tys.get(&sl) {
                             state.discr_enum_tys.insert(dl, ety);
                         }
                     }
-                    state.active_eqs.push((dk, sk));
+                    state.insert_active_eq(dk, sk);
                 }
             }
         }
@@ -3384,9 +3760,9 @@ fn transfer_statement<'tcx>(
                 int_type_bounds(tcx, *target_ty),
             ) {
                 if iv.lo >= tb.lo && iv.hi <= tb.hi {
-                    state.bounds.insert(dk, iv);
+                    state.insert_bound(dk, iv);
                 } else {
-                    state.bounds.insert(dk, tb);
+                    state.insert_bound(dk, tb);
                 }
             }
         }
@@ -3394,9 +3770,9 @@ fn transfer_statement<'tcx>(
             if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
                 if op.ty(body, tcx) == tcx.types.bool {
                     if iv == Interval::constant(0) {
-                        state.bounds.insert(dk, Interval::constant(1));
+                        state.insert_bound(dk, Interval::constant(1));
                     } else if iv == Interval::constant(1) {
-                        state.bounds.insert(dk, Interval::constant(0));
+                        state.insert_bound(dk, Interval::constant(0));
                     }
                 }
             }
@@ -3404,12 +3780,12 @@ fn transfer_statement<'tcx>(
                 if sp.projection.is_empty() {
                     if let Some(&cf) = state.cmps.get(&sp.local) {
                         if let Some(inv) = invert_cmp(cf.op) {
-                            state.cmps.insert(dl, CmpFact { op: inv, ..cf });
+                            state.insert_cmp(dl, CmpFact { op: inv, ..cf });
                         }
                     }
                     if let Some(&(la, rop, lb)) = state.rel_cmps.get(&sp.local) {
                         if let Some(inv) = invert_cmp(rop) {
-                            state.rel_cmps.insert(dl, (la, inv, lb));
+                            state.insert_rel_cmp(dl, (la, inv, lb));
                         }
                     }
                 }
@@ -3452,10 +3828,11 @@ fn transfer_statement<'tcx>(
                             _ => None,
                         };
                         if let Some(res_iv) = checked {
-                            state.bounds.insert(IntervalPlace::Field(dl, false, 0), res_iv);
-                            state
-                                .bounds
-                                .insert(IntervalPlace::Field(dl, false, 1), Interval::constant(0));
+                            state.insert_bound(IntervalPlace::Field(dl, false, 0), res_iv);
+                            state.insert_bound(
+                                IntervalPlace::Field(dl, false, 1),
+                                Interval::constant(0),
+                            );
                         } else {
                             // B-3 relational overflow discharge: for unsigned `a - b`, if `b <= a`
                             // in `rel_le`, subtraction cannot underflow!
@@ -3463,8 +3840,8 @@ fn transfer_statement<'tcx>(
                                 && t.lo == 0
                                 && matches!((&args.0, &args.1), (Operand::Copy(pa) | Operand::Move(pa), Operand::Copy(pb) | Operand::Move(pb))
                                     if place_key(*pa).zip(place_key(*pb)).is_some_and(|(ka, kb)| rel_proves_le(state, kb, ka, 0)));
-                            state.bounds.insert(IntervalPlace::Field(dl, false, 0), t);
-                            state.bounds.insert(
+                            state.insert_bound(IntervalPlace::Field(dl, false, 0), t);
+                            state.insert_bound(
                                 IntervalPlace::Field(dl, false, 1),
                                 if rel_no_underflow {
                                     Interval::constant(0)
@@ -3479,7 +3856,7 @@ fn transfer_statement<'tcx>(
                     if let (Some(a), Some(b), Some(t)) = (lhs_iv, rhs_iv, tb) {
                         if let (Some(lo), Some(hi)) = (a.lo.checked_add(b.lo), a.hi.checked_add(b.hi)) {
                             if lo >= t.lo && hi <= t.hi {
-                                state.bounds.insert(dk, Interval { lo, hi });
+                                state.insert_bound(dk, Interval { lo, hi });
                             }
                         }
                     }
@@ -3488,7 +3865,7 @@ fn transfer_statement<'tcx>(
                     if let (Some(a), Some(b), Some(t)) = (lhs_iv, rhs_iv, tb) {
                         if let (Some(lo), Some(hi)) = (a.lo.checked_sub(b.hi), a.hi.checked_sub(b.lo)) {
                             if lo >= t.lo && hi <= t.hi {
-                                state.bounds.insert(dk, Interval { lo, hi });
+                                state.insert_bound(dk, Interval { lo, hi });
                             }
                         }
                     }
@@ -3511,7 +3888,7 @@ fn transfer_statement<'tcx>(
                             _ => None,
                         };
                         if let Some(v) = res {
-                            state.bounds.insert(dk, Interval::constant(v));
+                            state.insert_bound(dk, Interval::constant(v));
                         }
                     }
                     if let IntervalPlace::Local(dl) = dk {
@@ -3525,12 +3902,12 @@ fn transfer_statement<'tcx>(
                         };
                         if let (Some(lk), Some(b)) = (lp, rhs_iv) {
                             if b.lo == b.hi {
-                                state.cmps.insert(dl, CmpFact { key: lk, op: *op, rhs: b.lo });
+                                state.insert_cmp(dl, CmpFact { key: lk, op: *op, rhs: b.lo });
                             }
                         } else if let (Some(a), Some(rk)) = (lhs_iv, rp) {
                             if a.lo == a.hi {
                                 if let Some(flipped) = flip_cmp(*op) {
-                                    state.cmps.insert(
+                                    state.insert_cmp(
                                         dl,
                                         CmpFact {
                                             key: rk,
@@ -3543,11 +3920,11 @@ fn transfer_statement<'tcx>(
                         }
                         if matches!(op, BinOp::Eq) {
                             if let (Some(lk), Some(rk)) = (lp, rp) {
-                                state.eqs.insert(dl, EqFact { lhs: lk, rhs: rk });
+                                state.insert_eq(dl, EqFact { lhs: lk, rhs: rk });
                             }
                         }
                         if let (Some(lk), Some(rk)) = (lp, rp) {
-                            state.rel_cmps.insert(dl, (lk, *op, rk));
+                            state.insert_rel_cmp(dl, (lk, *op, rk));
                             // Also discharge boolean comparison immediately if `rel_le` implies it!
                             let implied = match op {
                                 BinOp::Lt if rel_proves_le(state, lk, rk, 1) => Some(1),
@@ -3557,7 +3934,7 @@ fn transfer_statement<'tcx>(
                                 _ => None,
                             };
                             if let Some(v) = implied {
-                                state.bounds.insert(dk, Interval::constant(v));
+                                state.insert_bound(dk, Interval::constant(v));
                             }
                         }
                     }
@@ -3574,114 +3951,98 @@ fn join_interval_states<'tcx>(
     b: &IntervalState<'tcx>,
     widen: bool,
 ) -> IntervalState<'tcx> {
-    let mut bounds = HashMap::new();
-    for (&k, &va) in &a.bounds {
-        if let Some(&vb) = b.bounds.get(&k) {
-            if !widen || va == vb {
-                bounds.insert(k, va.join(vb));
+    let mut joined = IntervalState::default();
+    for (&local, ba) in &a.bounds {
+        if let Some(bb) = b.bounds.get(&local) {
+            let jb = ba.join(bb, widen);
+            if !jb.is_empty() {
+                joined.bounds.insert(local, jb);
             }
         }
     }
-    let mut cmps = HashMap::new();
     for (&l, &fa) in &a.cmps {
         if b.cmps.get(&l) == Some(&fa) {
-            cmps.insert(l, fa);
+            joined.insert_cmp(l, fa);
         }
     }
-    let mut eqs = HashMap::new();
     for (&l, &ea) in &a.eqs {
         if b.eqs.get(&l) == Some(&ea) {
-            eqs.insert(l, ea);
+            joined.insert_eq(l, ea);
         }
     }
-    let active_eqs: Vec<_> = a
-        .active_eqs
-        .iter()
-        .copied()
-        .filter(|pair| b.active_eqs.contains(pair))
-        .collect();
-    let mut discr_origins = HashMap::new();
+    for (&root, pairs_a) in &a.active_eqs {
+        if let Some(pairs_b) = b.active_eqs.get(&root) {
+            for &pair in pairs_a {
+                if pair.0.root_local() == root && pairs_b.binary_search(&pair).is_ok() {
+                    joined.insert_active_eq(pair.0, pair.1);
+                }
+            }
+        }
+    }
     for (&l, &o) in &a.discr_origins {
         if b.discr_origins.get(&l) == Some(&o) {
-            discr_origins.insert(l, o);
+            joined.insert_discr_origin(l, o);
         }
     }
-    let mut ref_origins = HashMap::new();
-    for (&l, &o) in &a.ref_origins {
-        if b.ref_origins.get(&l) == Some(&o) {
-            ref_origins.insert(l, o);
+    for (&root, bucket_a) in &a.ref_origins {
+        if let Some(bucket_b) = b.ref_origins.get(&root) {
+            for &(place, orig) in bucket_a {
+                if bucket_b
+                    .binary_search_by_key(&place, |&(p, _)| p)
+                    .ok()
+                    .is_some_and(|pos| bucket_b[pos].1 == orig)
+                {
+                    joined.insert_ref_origin(place, orig);
+                }
+            }
         }
     }
-    let eq_discr_roots: Vec<_> = a
-        .eq_discr_roots
-        .iter()
-        .copied()
-        .filter(|pair| b.eq_discr_roots.contains(pair))
-        .collect();
-    let mut ord_cmp_origins = HashMap::new();
+    for (&root, pairs_a) in &a.eq_discr_roots {
+        if let Some(pairs_b) = b.eq_discr_roots.get(&root) {
+            for &pair in pairs_a {
+                if pair.0.root_local() == root && pairs_b.binary_search(&pair).is_ok() {
+                    joined.insert_eq_discr_root(pair.0, pair.1);
+                }
+            }
+        }
+    }
     for (&l, &pair) in &a.ord_cmp_origins {
         if b.ord_cmp_origins.get(&l) == Some(&pair) {
-            ord_cmp_origins.insert(l, pair);
+            joined.insert_ord_cmp_origin(l, pair);
         }
     }
-    let mut discr_enum_tys = HashMap::new();
     for (&l, &ety) in &a.discr_enum_tys {
         if b.discr_enum_tys.get(&l) == Some(&ety) {
-            discr_enum_tys.insert(l, ety);
+            joined.discr_enum_tys.insert(l, ety);
         }
     }
-    let rel_le: Vec<_> = a
-        .rel_le
-        .iter()
-        .filter_map(|&(la, ra, oa)| {
-            b.rel_le
-                .iter()
-                .find(|&&(lb, rb, _)| la == lb && ra == rb)
-                .map(|&(_, _, ob)| (la, ra, oa.min(ob)))
-        })
-        .collect();
-    let mut rel_cmps = HashMap::new();
+    for (&lroot, bucket_a) in &a.rel_le {
+        if let Some(bucket_b) = b.rel_le.get(&lroot) {
+            for &(la, ra, oa) in bucket_a {
+                if let Ok(pos) = bucket_b.binary_search_by_key(&(la, ra), |&(lb, rb, _)| (lb, rb)) {
+                    let ob = bucket_b[pos].2;
+                    add_rel_le(&mut joined, la, ra, oa.min(ob));
+                }
+            }
+        }
+    }
     for (&l, &rc) in &a.rel_cmps {
         if b.rel_cmps.get(&l) == Some(&rc) {
-            rel_cmps.insert(l, rc);
+            joined.insert_rel_cmp(l, rc);
         }
     }
-    IntervalState {
-        bounds,
-        cmps,
-        eqs,
-        active_eqs,
-        discr_origins,
-        ref_origins,
-        eq_discr_roots,
-        ord_cmp_origins,
-        discr_enum_tys,
-        rel_le,
-        rel_cmps,
-    }
+    joined
 }
 
 fn propagate_equal_interval(state: &mut IntervalState<'_>, key: IntervalPlace, iv: Interval) {
-    state.bounds.insert(key, iv);
-    let eqs = state.active_eqs.clone();
-    for (a, b) in eqs {
-        if a == key {
-            let next = state
-                .bounds
-                .get(&b)
-                .copied()
-                .and_then(|cur| cur.intersect(iv))
-                .unwrap_or(iv);
-            state.bounds.insert(b, next);
-        } else if b == key {
-            let next = state
-                .bounds
-                .get(&a)
-                .copied()
-                .and_then(|cur| cur.intersect(iv))
-                .unwrap_or(iv);
-            state.bounds.insert(a, next);
-        }
+    state.insert_bound(key, iv);
+    let partners = state.active_eq_partners(key);
+    for partner in partners {
+        let next = state
+            .get_bound(partner)
+            .and_then(|cur| cur.intersect(iv))
+            .unwrap_or(iv);
+        state.insert_bound(partner, next);
     }
 }
 
@@ -3750,7 +4111,7 @@ fn analyze_mir_intervals<'tcx>(
     let mut init = IntervalState::default();
     for (local, decl) in body.local_decls.iter_enumerated() {
         if let Some(tb) = int_type_bounds(tcx, decl.ty) {
-            init.bounds.insert(IntervalPlace::Local(local), tb);
+            init.insert_bound(IntervalPlace::Local(local), tb);
         }
     }
     // B-3 (#501): Seed entry intervals & relational bounds from `requires(...)` and
@@ -3760,9 +4121,9 @@ fn analyze_mir_intervals<'tcx>(
         match hint {
             safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
                 if let Some(pk) = resolve_hint_place(tcx, body, &name) {
-                    if !init.bounds.contains_key(&pk) {
+                    if !init.contains_bound(pk) {
                         if let Some(tb) = int_type_bounds(tcx, tcx.types.usize) {
-                            init.bounds.insert(pk, tb);
+                            init.insert_bound(pk, tb);
                         }
                     }
                     refine_place_with_cmp(&mut init, pk, op, val);
@@ -3897,7 +4258,7 @@ fn analyze_mir_intervals<'tcx>(
                                     state.discr_origins.get(&dl)
                                 {
                                     if let Some(&(ra, rb)) = state.ord_cmp_origins.get(&ord_local) {
-                                        edge.eq_discr_roots.push((ra, rb));
+                                        edge.insert_eq_discr_root(ra, rb);
                                     }
                                 }
                             }
@@ -3918,10 +4279,10 @@ fn analyze_mir_intervals<'tcx>(
                                 }
                                 if val != 0 {
                                     if let Some(&ef) = state.eqs.get(&dl) {
-                                        edge.active_eqs.push((ef.lhs, ef.rhs));
+                                        edge.insert_active_eq(ef.lhs, ef.rhs);
                                         if let (IntervalPlace::Local(la), IntervalPlace::Local(lb)) = (ef.lhs, ef.rhs) {
                                             if let (Some(&ra), Some(&rb)) = (state.discr_origins.get(&la), state.discr_origins.get(&lb)) {
-                                                edge.eq_discr_roots.push((ra, rb));
+                                                edge.insert_eq_discr_root(ra, rb);
                                             }
                                         }
                                     }
@@ -3979,10 +4340,10 @@ fn analyze_mir_intervals<'tcx>(
                         }
                         if val != 0 {
                             if let Some(&ef) = state.eqs.get(&dl) {
-                                otherwise_edge.active_eqs.push((ef.lhs, ef.rhs));
+                                otherwise_edge.insert_active_eq(ef.lhs, ef.rhs);
                                 if let (IntervalPlace::Local(la), IntervalPlace::Local(lb)) = (ef.lhs, ef.rhs) {
                                     if let (Some(&ra), Some(&rb)) = (state.discr_origins.get(&la), state.discr_origins.get(&lb)) {
-                                        otherwise_edge.eq_discr_roots.push((ra, rb));
+                                        otherwise_edge.insert_eq_discr_root(ra, rb);
                                     }
                                 }
                             }
@@ -4025,13 +4386,12 @@ fn analyze_mir_intervals<'tcx>(
                         if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
                             if p.projection.is_empty() {
                                 let root = state
-                                    .ref_origins
-                                    .get(&IntervalPlace::Local(p.local))
-                                    .copied()
+                                    .get_ref_origin(IntervalPlace::Local(p.local))
                                     .unwrap_or(p.local);
-                                state
-                                    .discr_origins
-                                    .insert(destination.local, IntervalPlace::Local(root));
+                                state.insert_discr_origin(
+                                    destination.local,
+                                    IntervalPlace::Local(root),
+                                );
                             }
                         }
                     } else if matches!(krate.as_str(), "core" | "alloc")
@@ -4045,19 +4405,15 @@ fn analyze_mir_intervals<'tcx>(
                         {
                             if pa.projection.is_empty() && pb.projection.is_empty() {
                                 let la = state
-                                    .ref_origins
-                                    .get(&IntervalPlace::Local(pa.local))
-                                    .copied()
+                                    .get_ref_origin(IntervalPlace::Local(pa.local))
                                     .unwrap_or(pa.local);
                                 let lb = state
-                                    .ref_origins
-                                    .get(&IntervalPlace::Local(pb.local))
-                                    .copied()
+                                    .get_ref_origin(IntervalPlace::Local(pb.local))
                                     .unwrap_or(pb.local);
                                 if state.discr_origins.contains_key(&la)
                                     && state.discr_origins.contains_key(&lb)
                                 {
-                                    state.eqs.insert(
+                                    state.insert_eq(
                                         destination.local,
                                         EqFact {
                                             lhs: IntervalPlace::Local(la),
@@ -4078,19 +4434,15 @@ fn analyze_mir_intervals<'tcx>(
                         {
                             if pa.projection.is_empty() && pb.projection.is_empty() {
                                 let la = state
-                                    .ref_origins
-                                    .get(&IntervalPlace::Local(pa.local))
-                                    .copied()
+                                    .get_ref_origin(IntervalPlace::Local(pa.local))
                                     .unwrap_or(pa.local);
                                 let lb = state
-                                    .ref_origins
-                                    .get(&IntervalPlace::Local(pb.local))
-                                    .copied()
+                                    .get_ref_origin(IntervalPlace::Local(pb.local))
                                     .unwrap_or(pb.local);
                                 if let (Some(&ra), Some(&rb)) =
                                     (state.discr_origins.get(&la), state.discr_origins.get(&lb))
                                 {
-                                    state.ord_cmp_origins.insert(destination.local, (ra, rb));
+                                    state.insert_ord_cmp_origin(destination.local, (ra, rb));
                                 }
                             }
                         }
@@ -4101,14 +4453,12 @@ fn analyze_mir_intervals<'tcx>(
                     {
                         if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
                             let root = state
-                                .ref_origins
-                                .get(&IntervalPlace::Local(p.local))
-                                .copied()
+                                .get_ref_origin(IntervalPlace::Local(p.local))
                                 .unwrap_or(p.local);
                             let lp = IntervalPlace::Len(root);
-                            state.active_eqs.push((IntervalPlace::Local(destination.local), lp));
-                            if let Some(&iv) = state.bounds.get(&lp) {
-                                state.bounds.insert(IntervalPlace::Local(destination.local), iv);
+                            state.insert_active_eq(IntervalPlace::Local(destination.local), lp);
+                            if let Some(iv) = state.get_bound(lp) {
+                                state.insert_bound(IntervalPlace::Local(destination.local), iv);
                             }
                         }
                     }
@@ -4126,7 +4476,7 @@ fn analyze_mir_intervals<'tcx>(
                             refined.lo = 1;
                         }
                     }
-                    state.bounds.insert(IntervalPlace::Local(destination.local), refined);
+                    state.insert_bound(IntervalPlace::Local(destination.local), refined);
                 }
                 if let Some(t) = target {
                     push_edge(*t, state, &mut entry_states, &mut visits, &mut worklist);
@@ -4447,9 +4797,7 @@ fn extract_mir_safety<'tcx>(
                                 ) = (&args[0].node, &args[1].node)
                                 {
                                     let root = st
-                                        .ref_origins
-                                        .get(&IntervalPlace::Local(sp.local))
-                                        .copied()
+                                        .get_ref_origin(IntervalPlace::Local(sp.local))
                                         .unwrap_or(sp.local);
                                     if let Some(mk) = place_key(*mp) {
                                         return rel_proves_le(st, mk, IntervalPlace::Len(root), 0);
@@ -5665,4 +6013,219 @@ fn main() {
         rustc_args: rustc_args.to_vec(),
     };
     rustc_driver::run_compiler(&driver_args, &mut callbacks);
+}
+
+#[cfg(test)]
+mod interval_state_tests {
+    use super::*;
+
+    fn loc(i: usize) -> Local {
+        Local::from_usize(i)
+    }
+
+    #[test]
+    fn havoc_root_invalidates_only_target_local_and_dependent_facts() {
+        let mut state = IntervalState::default();
+        let a = loc(1);
+        let b = loc(2);
+        let c = loc(3);
+        let cmp_ab = loc(4);
+        let cmp_c = loc(5);
+        let eq_ab = loc(6);
+        let eq_bc = loc(7);
+        let discr_a = loc(8);
+        let discr_c = loc(9);
+        let ord_ac = loc(10);
+        let rel_cmp_ab = loc(11);
+        let rel_cmp_bc = loc(12);
+
+        state.insert_bound(IntervalPlace::Local(a), Interval { lo: 0, hi: 10 });
+        state.insert_bound(IntervalPlace::Field(a, false, 0), Interval { lo: 1, hi: 5 });
+        state.insert_bound(IntervalPlace::Len(a), Interval::constant(4));
+        state.insert_bound(IntervalPlace::Local(b), Interval { lo: 2, hi: 8 });
+        state.insert_bound(IntervalPlace::Local(c), Interval { lo: 3, hi: 9 });
+
+        state.insert_cmp(
+            cmp_ab,
+            CmpFact {
+                key: IntervalPlace::Local(a),
+                op: BinOp::Lt,
+                rhs: 10,
+            },
+        );
+        state.insert_cmp(
+            cmp_c,
+            CmpFact {
+                key: IntervalPlace::Local(c),
+                op: BinOp::Ge,
+                rhs: 3,
+            },
+        );
+        state.insert_eq(
+            eq_ab,
+            EqFact {
+                lhs: IntervalPlace::Local(a),
+                rhs: IntervalPlace::Local(b),
+            },
+        );
+        state.insert_eq(
+            eq_bc,
+            EqFact {
+                lhs: IntervalPlace::Local(b),
+                rhs: IntervalPlace::Local(c),
+            },
+        );
+        state.insert_active_eq(IntervalPlace::Local(a), IntervalPlace::Local(b));
+        state.insert_active_eq(IntervalPlace::Local(b), IntervalPlace::Local(c));
+        state.insert_discr_origin(discr_a, IntervalPlace::Local(a));
+        state.insert_discr_origin(discr_c, IntervalPlace::Local(c));
+        state.insert_ref_origin(IntervalPlace::Local(b), a);
+        state.insert_ref_origin(IntervalPlace::Local(c), c);
+        state.insert_eq_discr_root(IntervalPlace::Local(a), IntervalPlace::Local(c));
+        state.insert_ord_cmp_origin(ord_ac, (IntervalPlace::Local(a), IntervalPlace::Local(c)));
+        add_rel_le(&mut state, IntervalPlace::Local(a), IntervalPlace::Local(b), 1);
+        add_rel_le(&mut state, IntervalPlace::Local(b), IntervalPlace::Local(c), 1);
+        state.insert_rel_cmp(
+            rel_cmp_ab,
+            (IntervalPlace::Local(a), BinOp::Lt, IntervalPlace::Local(b)),
+        );
+        state.insert_rel_cmp(
+            rel_cmp_bc,
+            (IntervalPlace::Local(b), BinOp::Lt, IntervalPlace::Local(c)),
+        );
+
+        assert!(rel_proves_le(
+            &state,
+            IntervalPlace::Local(a),
+            IntervalPlace::Local(c),
+            2
+        ));
+
+        havoc_root(&mut state, a);
+
+        // Facts rooted at `a` or referencing `a` are invalidated.
+        assert_eq!(state.get_bound(IntervalPlace::Local(a)), None);
+        assert_eq!(state.get_bound(IntervalPlace::Field(a, false, 0)), None);
+        assert_eq!(state.get_bound(IntervalPlace::Len(a)), None);
+        assert!(!state.cmps.contains_key(&cmp_ab));
+        assert!(!state.eqs.contains_key(&eq_ab));
+        assert!(!state.discr_origins.contains_key(&discr_a));
+        assert_eq!(state.get_ref_origin(IntervalPlace::Local(b)), None);
+        assert!(!state.ord_cmp_origins.contains_key(&ord_ac));
+        assert!(!state.rel_cmps.contains_key(&rel_cmp_ab));
+        assert!(!rel_proves_le(
+            &state,
+            IntervalPlace::Local(a),
+            IntervalPlace::Local(b),
+            1
+        ));
+        assert_eq!(state.active_eq_partners(IntervalPlace::Local(a)), vec![]);
+        assert_eq!(
+            state.active_eq_partners(IntervalPlace::Local(b)),
+            vec![IntervalPlace::Local(c)]
+        );
+        assert!(state.eq_discr_roots.is_empty());
+
+        // Unrelated facts for `b` and `c` are completely preserved.
+        assert_eq!(
+            state.get_bound(IntervalPlace::Local(b)),
+            Some(Interval { lo: 2, hi: 8 })
+        );
+        assert_eq!(
+            state.get_bound(IntervalPlace::Local(c)),
+            Some(Interval { lo: 3, hi: 9 })
+        );
+        assert!(state.cmps.contains_key(&cmp_c));
+        assert!(state.eqs.contains_key(&eq_bc));
+        assert!(state.discr_origins.contains_key(&discr_c));
+        assert_eq!(state.get_ref_origin(IntervalPlace::Local(c)), Some(c));
+        assert!(state.rel_cmps.contains_key(&rel_cmp_bc));
+        assert!(rel_proves_le(
+            &state,
+            IntervalPlace::Local(b),
+            IntervalPlace::Local(c),
+            1
+        ));
+        assert_eq!(state.rel_le_count, 1);
+    }
+
+    #[test]
+    fn field_havoc_and_join_preserve_exact_semantics() {
+        let mut s1 = IntervalState::default();
+        let x = loc(1);
+        let y = loc(2);
+        let f0 = IntervalPlace::Field(x, false, 0);
+        let f1 = IntervalPlace::Field(x, false, 1);
+        s1.insert_bound(f0, Interval { lo: 0, hi: 5 });
+        s1.insert_bound(f1, Interval { lo: 10, hi: 20 });
+        s1.insert_bound(IntervalPlace::Local(y), Interval { lo: 1, hi: 3 });
+        s1.insert_active_eq(f0, IntervalPlace::Local(y));
+        s1.insert_cmp(
+            loc(3),
+            CmpFact {
+                key: f0,
+                op: BinOp::Lt,
+                rhs: 6,
+            },
+        );
+        s1.insert_cmp(
+            loc(4),
+            CmpFact {
+                key: f1,
+                op: BinOp::Ge,
+                rhs: 10,
+            },
+        );
+
+        let mut s2 = s1.clone();
+        s1.havoc_place(f0);
+        assert_eq!(s1.get_bound(f0), None);
+        assert_eq!(s1.get_bound(f1), Some(Interval { lo: 10, hi: 20 }));
+        assert!(!s1.cmps.contains_key(&loc(3)));
+        assert!(s1.cmps.contains_key(&loc(4)));
+        assert!(s1.active_eq_partners(IntervalPlace::Local(y)).is_empty());
+
+        s2.insert_bound(f1, Interval { lo: 15, hi: 30 });
+        let joined = join_interval_states(&s1, &s2, false);
+        assert_eq!(joined.get_bound(f0), None);
+        assert_eq!(joined.get_bound(f1), Some(Interval { lo: 10, hi: 30 }));
+        assert_eq!(
+            joined.get_bound(IntervalPlace::Local(y)),
+            Some(Interval { lo: 1, hi: 3 })
+        );
+        assert!(joined.cmps.contains_key(&loc(4)));
+        assert!(!joined.cmps.contains_key(&loc(3)));
+
+        let widened = join_interval_states(&s1, &s2, true);
+        assert_eq!(widened.get_bound(f1), None);
+        assert_eq!(
+            widened.get_bound(IntervalPlace::Local(y)),
+            Some(Interval { lo: 1, hi: 3 })
+        );
+    }
+
+    #[test]
+    fn repeated_local_writes_remain_local_indexed_with_many_unrelated_locals() {
+        let mut state = IntervalState::default();
+        for i in 1..=2_000 {
+            let l = loc(i);
+            state.insert_bound(IntervalPlace::Local(l), Interval { lo: 0, hi: i as i128 });
+            state.insert_ref_origin(IntervalPlace::Local(l), l);
+        }
+        let hot = loc(1);
+        for step in 0..2_000 {
+            havoc_root(&mut state, hot);
+            state.insert_bound(IntervalPlace::Local(hot), Interval::constant(step));
+            propagate_equal_interval(&mut state, IntervalPlace::Local(hot), Interval::constant(step));
+        }
+        assert_eq!(
+            state.get_bound(IntervalPlace::Local(hot)),
+            Some(Interval::constant(1_999))
+        );
+        assert_eq!(
+            state.get_bound(IntervalPlace::Local(loc(2_000))),
+            Some(Interval { lo: 0, hi: 2_000 })
+        );
+        assert_eq!(state.bounds.len(), 2_000);
+    }
 }
