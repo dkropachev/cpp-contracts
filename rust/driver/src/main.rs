@@ -3141,6 +3141,9 @@ struct IntervalState<'tcx> {
     /// WS-5: Scalar locals holding `Duration::as_nanos/as_secs/as_millis/as_micros(&d)`:
     /// maps result local -> `(duration_place, is_secs_unit)`.
     duration_accessor_origins: HashMap<Local, (IntervalPlace, bool)>,
+    /// Snapshot of an immutable scalar borrow. Keep pointee facts separate
+    /// from facts about the reference and retain only identical snapshots at joins.
+    borrowed_scalars: HashMap<Local, (Option<Interval>, u8)>,
 }
 
 impl<'tcx> PartialEq for IntervalState<'tcx> {
@@ -3159,6 +3162,7 @@ impl<'tcx> PartialEq for IntervalState<'tcx> {
             && self.domain_facts == other.domain_facts
             && self.domain_bools == other.domain_bools
             && self.duration_accessor_origins == other.duration_accessor_origins
+            && self.borrowed_scalars == other.borrowed_scalars
     }
 }
 
@@ -3577,6 +3581,7 @@ fn havoc_root(state: &mut IntervalState<'_>, root: Local) {
     state
         .domain_bools
         .retain(|_, (p, _, _)| p.root_local() != root);
+    state.borrowed_scalars.remove(&root);
     state.duration_accessor_origins.remove(&root);
     state
         .duration_accessor_origins
@@ -3678,6 +3683,20 @@ fn havoc_root(state: &mut IntervalState<'_>, root: Local) {
     }
 }
 
+fn is_scalar_clone_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    match ty.kind() {
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) => true,
+        TyKind::Adt(adt, _) => {
+            tcx.crate_name(adt.did().krate).as_str() == "core"
+                && matches!(
+                    tcx.def_path_str(adt.did()).as_str(),
+                    "std::time::Duration" | "core::time::Duration"
+                )
+        }
+        _ => false,
+    }
+}
+
 fn transfer_statement<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -3704,6 +3723,20 @@ fn transfer_statement<'tcx>(
             return;
         }
         Rvalue::Ref(_, _, target) => {
+            if let Some(IntervalPlace::Local(dl)) = dest_key {
+                if is_scalar_clone_type(tcx, target.ty(body, tcx).ty) {
+                    let snapshot = match target.projection.as_slice() {
+                        [mir::ProjectionElem::Deref] => {
+                            state.borrowed_scalars.get(&target.local).copied()
+                        }
+                        _ => place_key(*target)
+                            .map(|src| (state.get_bound(src), state.get_domain_flags(src))),
+                    };
+                    if let Some(value) = snapshot.filter(|v| *v != (None, 0)) {
+                        state.borrowed_scalars.insert(dl, value);
+                    }
+                }
+            }
             if let Some(dk) = dest_key {
                 let root = match target.projection.as_slice() {
                     [] | [mir::ProjectionElem::Deref] => state
@@ -4280,6 +4313,11 @@ fn join_interval_states<'tcx>(
             joined.domain_bools.insert(l, dba);
         }
     }
+    for (&local, snapshot) in &a.borrowed_scalars {
+        if b.borrowed_scalars.get(&local) == Some(snapshot) {
+            joined.borrowed_scalars.insert(local, *snapshot);
+        }
+    }
     for (&l, &daa) in &a.duration_accessor_origins {
         if b.duration_accessor_origins.get(&l) == Some(&daa) {
             joined.duration_accessor_origins.insert(l, daa);
@@ -4689,11 +4727,32 @@ fn analyze_mir_intervals<'tcx>(
                     }
                 }
                 havoc_root(&mut state, destination.local);
+                let mut cloned_bound = None;
                 let dest_ty = destination.ty(body, tcx).ty;
                 if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
                     let krate = tcx.crate_name(callee_id.krate);
                     let path = tcx.def_path_str(*callee_id);
-                    if matches!(krate.as_str(), "core" | "alloc")
+                    if args.len() == 1
+                        && destination.projection.is_empty()
+                        && krate.as_str() == "core"
+                        && tcx.trait_of_assoc(*callee_id).is_some()
+                        && tcx.trait_of_assoc(*callee_id) == tcx.lang_items().clone_trait()
+                        && tcx
+                            .opt_item_name(*callee_id)
+                            .is_some_and(|name| name.as_str() == "clone")
+                        && is_scalar_clone_type(tcx, dest_ty)
+                    {
+                        if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                            if p.projection.is_empty() {
+                                if let Some(&(bound, flags)) = state.borrowed_scalars.get(&p.local)
+                                {
+                                    let key = IntervalPlace::Local(destination.local);
+                                    cloned_bound = bound;
+                                    state.add_domain_flags(key, flags);
+                                }
+                            }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "alloc")
                         && (path.ends_with("::mem::discriminant")
                             || path.ends_with("::discriminant_value"))
                         && args.len() == 1
@@ -4882,7 +4941,7 @@ fn analyze_mir_intervals<'tcx>(
                     }
                 }
                 if let Some(tb) = int_type_bounds(tcx, dest_ty) {
-                    let mut refined = tb;
+                    let mut refined = cloned_bound.and_then(|iv| tb.intersect(iv)).unwrap_or(tb);
                     if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
                         let krate = tcx.crate_name(callee_id.krate);
                         let path = tcx.def_path_str(*callee_id);
