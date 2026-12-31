@@ -1110,6 +1110,16 @@ fn kernel_discharge_cannot_reuse_a_solver_certificate_for_another_goal() {
         .unwrap()
         .vc_results;
     let original = build_vc_antt_project("mask", &cfg, &results).unwrap();
+    use contracts_verify::vc::antt_discharge::build_obligation_project;
+    assert!(build_obligation_project("mask", "low_bits", "missing", &results).is_err());
+    let changed_input = build_obligation_project(
+        "mask",
+        "low_bits",
+        &sha256_bytes(b"another source revision"),
+        &results,
+    )
+    .unwrap();
+    assert_ne!(original.vc_bundle_sha256, changed_input.vc_bundle_sha256);
     assert!(original
         .theorem_tiers
         .values()
