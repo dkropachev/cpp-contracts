@@ -3800,14 +3800,10 @@ fn short_symbol(sym: &str) -> &str {
 
 fn is_explicit_user_assert(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("signed arithmetic")
+    !(lower.contains("signed arithmetic")
         || lower.contains("implicit narrowing")
         || lower.contains("divisor is non-zero")
-        || lower.contains("shift count")
-    {
-        return false;
-    }
-    true
+        || lower.contains("shift count"))
 }
 
 fn is_abort_sink(callee_symbol: &str, short: &str) -> bool {
