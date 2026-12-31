@@ -29,7 +29,7 @@ fn real_dual_kernel_checks_all_25_packaged_antt_libraries() {
     let Some(toolchain) = discover_or_skip() else {
         return;
     };
-    let runner = AnTTRunner::new(toolchain);
+    let runner = AnTTRunner::new(toolchain).with_project_cache();
 
     // 1. All standalone modules in one library (`obligations`).
     let standalone_ids = [
@@ -200,6 +200,15 @@ increasing e0 = bottom
         .verify_project(&interf_proj)
         .expect("Interference + Memory must pass");
     assert_eq!(r_interf.verdict, DualKernelVerdict::Passed);
+    r_interf.verify_integrity().unwrap();
+    assert_eq!(
+        r_interf.tools.antt_sha256,
+        contracts_schema::sha256_file(&runner.toolchain().antt_bin).unwrap()
+    );
+    assert_eq!(
+        r_interf.tools.antt_core_sha256,
+        contracts_schema::sha256_file(&runner.toolchain().antt_core_bin).unwrap()
+    );
 
     // Confirm we covered all 30 packaged libraries!
     assert_eq!(all_packaged_libraries().len(), 30);
