@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod boundaries;
+mod box_checks;
 mod external;
 mod atomic;
 mod coverage;
@@ -5704,7 +5705,10 @@ fn extract_mir_safety<'tcx>(
                 {
                     coroutine_resume_guards += 1;
                     discharged_assert_blocks.insert(bb);
-                } else if discharged_interval || discharged_relational {
+                } else if discharged_interval
+                    || discharged_relational
+                    || (!has_unsafe_block && box_checks::proven(tcx, body, bb))
+                {
                     discharged_asserts += 1;
                     discharged_assert_blocks.insert(bb);
                 } else {

@@ -679,6 +679,9 @@ fn real_cargo_wrapper() {
             x?;
             Ok(())
         }
+        pub async fn boxed_value(x: Box<u64>) -> u64 { *x }
+        pub async fn raw_value(x: *const u64) -> u64 { unsafe { *x } }
+        pub async fn boxed_plus(x: Box<u64>) -> u64 { *x + 1 }
         pub async fn nested(x: Option<u8>) -> u8 {
             std::future::ready(()).await;
             x.unwrap()
@@ -1017,6 +1020,19 @@ fn real_cargo_wrapper() {
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
         assert!(child["callees"].to_string().contains("unwrap"), "{child}");
+        let boxed = &safety("boxed_value")["coroutine_bodies"][0]["mir_safety"];
+        assert_eq!(boxed["asserts"], json!([]), "{boxed}");
+        assert!(
+            boxed["discharged_asserts"].as_u64().unwrap() >= 1,
+            "{boxed}"
+        );
+        let raw = &safety("raw_value")["coroutine_bodies"][0]["mir_safety"];
+        assert!(
+            raw["asserts"].to_string().contains("PointerDereference"),
+            "{raw}"
+        );
+        let plus = &safety("boxed_plus")["coroutine_bodies"][0]["mir_safety"];
+        assert!(plus["asserts"].to_string().contains("Overflow"), "{plus}");
         for (name, method) in [
             ("checked_split", "split_at_checked"),
             ("first_array", "split_first_chunk"),
