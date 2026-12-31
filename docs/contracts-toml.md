@@ -30,6 +30,7 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `profiles` | map of tables | Yes | Non-empty map of `[profiles.<id>]` build/verification configurations. |
 | `features` | table | No | Optional compile-time feature-space strategy, exclusions, and FIM caps (`#185`, `#339`). |
 | `usage` | table | No | Optional downstream/user-specific feature & API entrypoint shrinking slice. |
+| `progress` | table | No | Optional 3-tier progress defaults (`discharged_by_safety` MUST remain `false`; Tier 1 async premises only). |
 | `budgets` | table | No | Optional incremental latency, hit-rate, and RSS budgets. |
 | `exec` | table | No | Optional M2 executable assurance pilot declarations (`[exec.pilots.<name>]`). |
 
@@ -70,6 +71,8 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `target_triple` | `string` | No | Target triple (e.g. `"x86_64-unknown-linux-gnu"`). |
 | `features` | `string[]` | No | Cargo feature list (entries must be non-empty). |
 | `cargo_profile` | `string` | No | Cargo profile name (e.g. `"dev"`, `"release"`). |
+| `cfgs` | `string[]` | No | Optional custom `--cfg` flags forwarded to `rustc` during extraction and feature planning (no whitespace/control chars). |
+| `rustflags` | `string[]` | No | Optional raw `rustc` flags forwarded via `CARGO_ENCODED_RUSTFLAGS` (no control chars). |
 
 #### `[features]` (Optional — `#185` / `#339` Feature-Space Policy)
 
@@ -85,6 +88,7 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `max_component_size` | `usize` | `6` | Fail-closed cap in `1..=16` on coupled FIM component size. |
 | `max_builds_per_profile` | `usize` | `64` | Fail-closed cap (`>= 1`) on planned builds per profile. |
 | `equivalence_mode` | `"mir-and-normalized-elf" \| "strict-byte-hash"` | `"mir-and-normalized-elf"` | Artifact equivalence criterion across orthogonal / dead-`cfg` builds. |
+| `target_kinds` | `string[]` | `[]` | Cargo target kinds included in workspace verification (`"lib"`, `"proc-macro"`, `"bin"`, `"example"`, `"bench"`; empty defaults to `["lib"]`). |
 
 #### `[usage]` (Optional — User-Specific Verification Shrinking)
 
@@ -97,6 +101,14 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 | `consumer_manifest` | `string` | None | Normalized relative POSIX path to a consumer `Cargo.toml`. |
 | `entrypoints` | `string[]` | `[]` | Public API symbols or prefixes invoked by the consumer; call-graph closure shrinks definitions, instances, boundaries, and AnTT obligations to this reachable slice. |
 | `crates` | `string[]` | `[]` | Optional subset of workspace crates directly imported by the consumer. |
+
+#### `[progress]` (Optional — 3-Tier Liveness & Progress Policy)
+
+| Field | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `discharged_by_safety` | `bool` | `false` | **MUST strictly be `false`**; setting `true` fails closed. |
+| `defaults.async_premises` | `string[]` | `[]` | Applies strictly to suspending `async fn`s; only Tier 1 premises (`"runnable_eventually_polled"`, `"wake_eventually_delivered"`) are permitted here. Tier 2 timer/peer/external premises must be declared explicitly per function or trait. |
+| `defaults.boundary_id` | `string` | None | Optional non-empty `#219` boundary ID for default async executor fairness. |
 
 #### `[budgets]` (Optional)
 
@@ -236,14 +248,18 @@ The boundary registry explicitly catalogs components where unconditional source-
 | `[verdict_vocabulary]` | table | Optional explicit vocabulary assertion (`all`, `allowed_for_boundaries`, `unconditionally_forbidden_for_boundaries`, `annotation_readiness_separate`). |
 | `[[categories]]` | array | Category definitions (`id`, `title`, `description`). |
 | `[[entries]]` | array | Cataloged boundary entries. |
+| `[[external_attestations]]` | array | Optional inline `ExternalProofAttestation` records (`#600`, see [`docs/schemas-v0.1.md`](schemas-v0.1.md#22-externalproofattestation-external_attestations--contractsattestationstoml)). |
 
 #### Allowed Values
 
 - **Native `categories[].id` allowlist**: `impossibility`, `ffi`, `syscall_and_kernel`, `compiler_and_toolchain`, `callback_and_policy`, `generated_and_unexamined`.
 - **Seastar canonical `categories[].id` (exact required order)**: `third-party-ffi-and-libraries`, `kernel-hardware-and-low-level-runtime`, `optimizing-compiler-and-coroutine-lowering`, `undecidable-environment-and-caller-generality`, `generated-and-unexamined-dimensions`.
 - **`boundary_kind` allowlist**: `external-trusted-component`, `impossible-unconditional-guarantee`, `unverified-toolchain`, `generated-code-boundary`, `unexamined-configuration-dimension`.
+- **`boundary_class` allowlist** (optional; derived from `boundary_kind` when omitted):
+  - `unverified-tcb` — external binaries/FFI, unverified compilers, generated code, unexamined build dimensions (cannot be downgraded to `specification-premise`; forces whole-repo `unconditional_proved = false` and caps matching targets at `conditional`).
+  - `specification-premise` — irreducible domain/liveness/environment premises (`impossible-unconditional-guarantee` only).
 - **`required_assumptions[].category` allowlist**: `external_ffi_abi`, `os_kernel_syscall`, `hardware_dma_memory`, `compiler_translation`, `peer_network_liveness`, `scheduler_fairness`, `realtime_timing_bound`, `caller_callback_contract`, `fault_termination_model`, `generator_interface_contract`, `build_configuration_scope`.
-- **`allowed_verdicts` allowlist**: subset of `["conditional", "unsupported", "unexamined"]` — **`"proved"` is unconditionally forbidden** and must appear in `forbidden_verdicts`.
+- **`allowed_verdicts` allowlist**: subset of `["conditional", "non-callable", "interface-contract", "assumed-boundary", "unsupported", "unexamined"]` — **`"proved"` is unconditionally forbidden** and must appear in `forbidden_verdicts`.
 - **`sources[].scope` allowlist**: `"whole-file"` or `"symbol-scoped"`.
 - **`progress_policy`**:
   - `discharged_by_safety` **MUST be `false`**.
@@ -311,6 +327,7 @@ note = "Event-loop liveness requires explicit kernel wakeup and reactor fairness
 Any PR modifying `contracts/boundaries.toml` is checked fail-closed by `contracts boundaries diff --base ... --head ...`. The diff fails with exit code `1` if the head registry:
 
 - Drops an existing boundary entry ID.
+- Downgrades `boundary_class` from `unverified-tcb` to `specification-premise` or changes `boundary_kind`.
 - Removes any `sources` entry, `target_patterns` entry, or `required_assumptions` entry.
 - Adds `"proved"` to `allowed_verdicts` or removes `"proved"` from `forbidden_verdicts`.
 - Adds weakening keys (`enforced = false`, `weakened = true`, `active = false`, `required = false`, `waived = true` — rejected at parse time by `deny_unknown_fields`).
@@ -320,5 +337,8 @@ Any PR modifying `contracts/boundaries.toml` is checked fail-closed by `contract
 
 ## Related Documents
 
+- [Frozen `v0.1.0` Schema Inventory](schemas-v0.1.md)
+- [Quickstarts (`v0.1.0`)](quickstart.md)
 - [Native Rust CLI Reference](cli.md)
+- [Verification Coverage Metrics](verification-metrics.md)
 - [End-to-End User Flows](user-flows.md)
