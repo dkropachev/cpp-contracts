@@ -5930,6 +5930,8 @@ fn extract_mir_safety<'tcx>(
                             callee_qualified_names.insert(qname.clone());
                             let class = if needs_positive_size || scales_duration {
                                 safety_analysis::SysrootCalleeClass::KnownMayPanic
+                            } else if safety_analysis::constant_fence(tcx, body, bb, *callee_id) {
+                                safety_analysis::SysrootCalleeClass::Opaque
                             } else {
                                 safety_analysis::classify_sysroot_callee_mir(
                                     tcx,

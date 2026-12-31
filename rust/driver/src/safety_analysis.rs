@@ -1667,6 +1667,107 @@ pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
     true
 }
 
+/// A fence with a statically known ordering can select just one arm of the
+/// sysroot's ordering switch. Keep the atomic operation delegated. Never
+/// cache this result by DefId, since another call can select the panic arm.
+pub(crate) fn constant_fence<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: &Body<'tcx>,
+    bb: BasicBlock,
+    id: DefId,
+) -> bool {
+    let data = &caller.basic_blocks[bb];
+    let TerminatorKind::Call { args, .. } = &data.terminator().kind else {
+        return false;
+    };
+    if args.len() != 1
+        || tcx.crate_name(id.krate).as_str() != "core"
+        || !tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "fence")
+        || !tcx.is_mir_available(id)
+    {
+        return false;
+    }
+    let arg = &args[0].node;
+    let TyKind::Adt(adt, _) = arg.ty(caller, tcx).kind() else {
+        return false;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::Symbol::intern("Ordering"), adt.did())
+        || !adt.is_enum()
+        || !adt.variants().iter().all(|v| v.fields.is_empty())
+    {
+        return false;
+    }
+    let value = match arg {
+        mir::Operand::Constant(c) => {
+            if c.const_.has_non_region_param() || c.const_.has_aliases() {
+                return false;
+            }
+            let Some(bits) = c.const_.try_eval_bits(tcx, caller.typing_env(tcx)) else {
+                return false;
+            };
+            bits
+        }
+        mir::Operand::Move(place) | mir::Operand::Copy(place) if place.projection.is_empty() => {
+            let Some(stmt) = data.statements.last() else {
+                return false;
+            };
+            let StatementKind::Assign(assignment) = &stmt.kind else {
+                return false;
+            };
+            let (dest, Rvalue::Aggregate(kind, fields)) = assignment.as_ref() else {
+                return false;
+            };
+            let mir::AggregateKind::Adt(did, variant, ..) = **kind else {
+                return false;
+            };
+            if dest != place || !fields.is_empty() || did != adt.did() {
+                return false;
+            }
+            adt.discriminant_for_variant(tcx, variant).val
+        }
+        _ => return false,
+    };
+    let body = tcx.optimized_mir(id);
+    let entry = &body.basic_blocks[mir::START_BLOCK];
+    let [stmt] = entry.statements.as_slice() else {
+        return false;
+    };
+    let StatementKind::Assign(assignment) = &stmt.kind else {
+        return false;
+    };
+    let (key, Rvalue::Discriminant(src)) = assignment.as_ref() else {
+        return false;
+    };
+    let TerminatorKind::SwitchInt { discr, targets } = &entry.terminator().kind else {
+        return false;
+    };
+    if src.as_local() != Some(mir::Local::from_usize(1)) || discr.place() != Some(*key) {
+        return false;
+    }
+    let arm = &body.basic_blocks[targets.target_for_value(value)];
+    let TerminatorKind::Call {
+        func,
+        target: Some(ret),
+        unwind: mir::UnwindAction::Unreachable,
+        ..
+    } = &arm.terminator().kind
+    else {
+        return false;
+    };
+    let TyKind::FnDef(intrinsic, _) = func.ty(body, tcx).kind() else {
+        return false;
+    };
+    arm.statements.is_empty()
+        && tcx
+            .intrinsic(*intrinsic)
+            .is_some_and(|i| i.name.as_str() == "atomic_fence")
+        && body.basic_blocks[*ret].statements.is_empty()
+        && matches!(
+            body.basic_blocks[*ret].terminator().kind,
+            TerminatorKind::Return
+        )
+}
+
 /// A compiler UB check can abort on an invalid unsafe precondition, but it
 /// cannot unwind. Keep this dependency on the sysroot termination boundary.
 /// Require the actual compiler switch, the exclusive enabled edge, and a
@@ -1812,7 +1913,9 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     saw_opaque = true;
                     continue;
                 };
-                if sysroot_precondition_check(tcx, body, bb, *sub_id) {
+                if sysroot_precondition_check(tcx, body, bb, *sub_id)
+                    || constant_fence(tcx, body, bb, *sub_id)
+                {
                     saw_opaque = true;
                     continue;
                 }
