@@ -2195,6 +2195,9 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     None => {}
                 }
                 match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
+                    SysrootCalleeClass::KnownMayPanic
+                        if acyclic
+                            && crate::guarded_call::selects_fast_arm(tcx, body, bb, *sub_id) => {}
                     SysrootCalleeClass::PanicFree => {}
                     SysrootCalleeClass::KnownMayPanic => {
                         cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);

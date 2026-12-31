@@ -678,6 +678,11 @@ fn real_cargo_wrapper() {
             out.truncate(old);
             Err(())
         }
+        pub fn sat_add_time(x: Duration, y: Duration) -> Duration { x.saturating_add(y) }
+        pub fn sat_sub_time(x: Duration, y: Duration) -> Duration { x.saturating_sub(y) }
+        pub fn from_float_time(x: f64) -> Option<Duration> { Duration::try_from_secs_f64(x).ok() }
+        pub fn unchecked_time(x: u64, y: u32) -> Duration { Duration::new(x, y) }
+        pub fn overflow_time(x: f64) -> Duration { Duration::from_secs_f64(x) }
         fn pair(_x: u16, _y: u16) {}
         pub fn ordered(x: u16, n: std::num::NonZeroU16) {
             let y = n.get();
@@ -928,6 +933,22 @@ fn real_cargo_wrapper() {
                 facts["known_panicking_sysroot_callees"]
                     .to_string()
                     .contains("fence"),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["sat_add_time", "sat_sub_time", "from_float_time"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["unchecked_time", "overflow_time"] {
+            let facts = safety(name);
+            assert_ne!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
                 "{name}: {facts}"
             );
         }
