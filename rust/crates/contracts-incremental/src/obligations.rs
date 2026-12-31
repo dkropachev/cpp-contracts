@@ -424,6 +424,15 @@ fn covers_source(old: &BTreeMap<Kind, Fact>, new: &BTreeMap<Kind, Fact>) -> bool
         .filter(|(k, _)| !matches!(k, Kind::Exit | Kind::Progress))
         .map(|(k, v)| (*k, v))
         .collect();
+    // A nullable projection supplies the contract and preservation without a
+    // member equation. There is no overlapping claim if we have only exits
+    // and progress for this exact source binding.
+    if old_core.is_empty() {
+        return !old.is_empty()
+            && new.len() == 2
+            && new.contains_key(&Kind::SourceContract)
+            && new.contains_key(&Kind::Preservation);
+    }
     if let Some(full) = new.get(&Kind::FiniteDecision) {
         let Some(&source) = old_core.get(&Kind::FiniteDecision) else {
             return false;
@@ -921,7 +930,9 @@ impl Catalog {
             let mut same = e.clone();
             same.facts.clone_from(&old.facts);
             if *old != same || !covers_source(&old.facts, &e.facts) {
-                return Err(invalid("ambiguous production projection"));
+                return Err(IncrementalError::Integrity(format!(
+                    "ambiguous production projection for {profile_id} {target_id}"
+                )));
             }
             for aux in [Kind::Exit, Kind::Progress] {
                 if let std::collections::btree_map::Entry::Vacant(slot) = e.facts.entry(aux) {
@@ -1114,6 +1125,38 @@ fn production_decision_must_cover_the_same_contract() {
     assert!(!covers_source(&split, &new));
     full.claims.insert("unrelated".into());
     assert!(!covers_source(&old, &pair(&full)));
+}
+
+#[test]
+fn projection_can_complement_only_auxiliary_source_checks() {
+    use Kind::{Declaration, Exit, MemberEquation, Preservation, Progress, SourceContract};
+    let facts = |kinds: &[Kind]| {
+        kinds
+            .iter()
+            .map(|&kind| {
+                let fact = Fact {
+                    receipt_sha256: "a".repeat(64),
+                    claims: BTreeSet::from([format!("{kind:?}")]),
+                    premises: BTreeSet::from(["precondition".into()]),
+                };
+                (kind, fact)
+            })
+            .collect()
+    };
+    let aux = facts(&[Exit, Progress]);
+    let full = facts(&[SourceContract, Preservation]);
+    assert!(covers_source(&aux, &full));
+    assert!(!covers_source(&facts(&[]), &full));
+    assert!(!covers_source(&facts(&[Declaration]), &full));
+    assert!(!covers_source(&facts(&[Exit, SourceContract]), &full));
+    assert!(!covers_source(&facts(&[Progress, Preservation]), &full));
+    assert!(!covers_source(&full, &full));
+    assert!(!covers_source(&aux, &facts(&[SourceContract])));
+    assert!(!covers_source(&aux, &facts(&[Preservation])));
+    assert!(!covers_source(
+        &aux,
+        &facts(&[MemberEquation, SourceContract, Preservation])
+    ));
 }
 
 #[test]
