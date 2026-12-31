@@ -3876,118 +3876,26 @@ fn extract_state_delta_facts<'tcx>(
                             }
                         }
 
-                        // 4. `backoff_strictly_grows`: check whether multiplicative updates
-                        // to a field `self.<f>` guard against the zero fixed-point (`0 * k == 0`).
-                        let entry_hints = extract_entry_bound_hints(tcx, local_def_id, contract_docs);
-                        let mut written_fields: HashSet<u32> = HashSet::new();
-                        let mut has_mul = false;
-                        let mut has_pos_floor_or_add = false;
-                        for data in body.basic_blocks.iter() {
-                            if data.is_cleanup {
-                                continue;
-                            }
-                            for stmt in &data.statements {
-                                if let StatementKind::Assign(assign) = &stmt.kind {
-                                    let (dest, rval) = assign.as_ref();
-                                    if aliases.contains_key(&dest.local)
-                                        && dest
-                                            .projection
-                                            .iter()
-                                            .any(|p| matches!(p, mir::ProjectionElem::Deref))
-                                    {
-                                        if let Some(fi) = dest.projection.iter().find_map(|p| {
-                                            if let mir::ProjectionElem::Field(f, _) = p {
-                                                Some(f.index() as u32)
-                                            } else {
-                                                None
-                                            }
-                                        }) {
-                                            written_fields.insert(fi);
-                                        }
-                                    }
-                                    if let Rvalue::BinaryOp(op, ops) = rval {
-                                        if matches!(
-                                            op,
-                                            BinOp::Mul
-                                                | BinOp::MulUnchecked
-                                                | BinOp::MulWithOverflow
-                                        ) {
-                                            has_mul = true;
-                                        } else if matches!(
-                                            op,
-                                            BinOp::Add
-                                                | BinOp::AddUnchecked
-                                                | BinOp::AddWithOverflow
-                                        ) {
-                                            if let mir::Operand::Constant(c) = &ops.1 {
-                                                if !c.const_.has_non_region_param()
-                                                    && !c.const_.has_aliases()
-                                                    && c.const_
-                                                        .try_eval_bits(tcx, body.typing_env(tcx))
-                                                        .is_some_and(|v| v > 0)
-                                                {
-                                                    has_pos_floor_or_add = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-                                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                                    let p = tcx.def_path_str(*did);
-                                    if p.ends_with("::saturating_mul")
-                                        || p.ends_with("::checked_mul")
-                                        || p.ends_with("::mul_f64")
-                                        || p.ends_with("::mul_f32")
-                                    {
-                                        has_mul = true;
-                                    }
-                                    if p.ends_with("::max") || p.ends_with("::clamp") {
-                                        // Check if any constant argument is positive (`>= 1`)
-                                        for a in args {
-                                            if let mir::Operand::Constant(c) = &a.node {
-                                                if !c.const_.has_non_region_param()
-                                                    && !c.const_.has_aliases()
-                                                    && c.const_
-                                                        .try_eval_bits(tcx, body.typing_env(tcx))
-                                                        .is_some_and(|v| v > 0)
-                                                {
-                                                    has_pos_floor_or_add = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if p.ends_with("::saturating_add") || p.ends_with("::checked_add")
-                                    {
-                                        has_pos_floor_or_add = true;
-                                    }
-                                }
-                            }
-                        }
-                        for &(fi, ref fname) in &fields {
-                            if !written_fields.contains(&fi) {
-                                continue;
-                            }
-                            let assumed_positive = entry_hints.iter().any(|h| match h {
-                                ParsedBoundHint::ConstCmp { name, op, val } => {
-                                    let target = format!("self.{fname}");
-                                    let matches_field = name == &target
-                                        || name == &format!("{target}.as_nanos()")
-                                        || name == &format!("{target}.as_millis()")
-                                        || name == &format!("{target}.as_secs()");
-                                    matches_field
-                                        && ((matches!(op, BinOp::Gt) && *val >= 0)
-                                            || (matches!(op, BinOp::Ge) && *val >= 1))
-                                }
-                                _ => false,
+                        if let Some((field, cap)) = capped_duration_update(tcx, body) {
+                            let entry_hints =
+                                extract_entry_bound_hints(tcx, local_def_id, contract_docs);
+                            let name = &fields[field as usize].1;
+                            let positive = entry_hints.iter().any(|hint| {
+                                let ParsedBoundHint::ConstCmp { name: key, op, val } = hint else {
+                                    return false;
+                                };
+                                ["as_nanos", "as_micros", "as_millis", "as_secs"]
+                                    .iter()
+                                    .any(|unit| *key == format!("self.{name}.{unit}()"))
+                                    && (matches!(op, BinOp::Gt) && *val >= 0
+                                        || matches!(op, BinOp::Ge) && *val >= 1)
                             });
-                            let grows = if has_mul {
-                                assumed_positive || has_pos_floor_or_add
-                            } else {
-                                has_pos_floor_or_add
-                            };
-                            backoff_entries.push((fname.clone(), Json::Bool(grows)));
+                            if positive {
+                                backoff_entries.push((
+                                    name.clone(),
+                                    Json::Str(fields[cap as usize].1.clone()),
+                                ));
+                            }
                         }
                     }
                 }
@@ -4021,6 +3929,126 @@ fn extract_state_delta_facts<'tcx>(
             Json::Obj(backoff_entries.into_iter().collect()),
         ),
     ])
+}
+
+/// A positive duration scaled by an integer greater than one grows unless
+/// it saturates. In that case the minimum must equal the supplied cap.
+/// Recognize only straight-line MIR with a single receiver write. Tracking
+/// the cap as well as the destination prevents reuse for a different clause.
+fn capped_duration_update<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<(u32, u32)> {
+    #[derive(Clone, Copy)]
+    enum Value {
+        Field(u32),
+        Scaled(u32),
+        Capped(u32, u32),
+    }
+
+    let receiver = mir::Local::from_usize(1);
+    let field = |p: mir::Place<'tcx>| match p.projection.as_slice() {
+        [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] if p.local == receiver => {
+            Some(f.as_u32())
+        }
+        _ => None,
+    };
+    let read = |op: &mir::Operand<'tcx>, locals: &HashMap<mir::Local, Value>| {
+        let (mir::Operand::Copy(p) | mir::Operand::Move(p)) = op else {
+            return None;
+        };
+        if p.projection.is_empty() {
+            locals.get(&p.local).copied()
+        } else {
+            field(*p).map(Value::Field)
+        }
+    };
+    let mut locals = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut bb = mir::START_BLOCK;
+    let mut update = None;
+    while seen.insert(bb) {
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
+                    locals.remove(l);
+                }
+                StatementKind::Nop => {}
+                StatementKind::Assign(assign) => {
+                    let (dst, rv) = assign.as_ref();
+                    if dst.local == mir::RETURN_PLACE
+                        && dst.projection.is_empty()
+                        && body.return_ty().is_unit()
+                    {
+                        continue;
+                    }
+                    let Rvalue::Use(src, _) = rv else {
+                        return None;
+                    };
+                    let value = read(src, &locals)?;
+                    if dst.local == receiver {
+                        let Value::Capped(original, cap) = value else {
+                            return None;
+                        };
+                        if update.is_some() || original != field(*dst)? || cap == original {
+                            return None;
+                        }
+                        update = Some((original, cap));
+                    } else if dst.projection.is_empty() {
+                        locals.insert(dst.local, value);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Return => return update,
+            TerminatorKind::Goto { target } => bb = *target,
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(next),
+                ..
+            } if args.len() == 2 && destination.projection.is_empty() => {
+                let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+                    return None;
+                };
+                let lhs = read(&args[0].node, &locals)?;
+                let value =
+                    match crate::duration_operation(tcx, *did, destination.ty(body, tcx).ty)? {
+                        crate::DurationOperation::SaturatingMul => {
+                            let Value::Field(idx) = lhs else {
+                                return None;
+                            };
+                            let mir::Operand::Constant(k) = &args[1].node else {
+                                return None;
+                            };
+                            if k.const_.has_non_region_param()
+                                || k.const_.has_aliases()
+                                || k.const_.try_eval_bits(tcx, body.typing_env(tcx))? < 2
+                            {
+                                return None;
+                            }
+                            Value::Scaled(idx)
+                        }
+                        crate::DurationOperation::Min => {
+                            match (lhs, read(&args[1].node, &locals)?) {
+                                (Value::Field(cap), Value::Scaled(idx))
+                                | (Value::Scaled(idx), Value::Field(cap)) => {
+                                    Value::Capped(idx, cap)
+                                }
+                                _ => return None,
+                            }
+                        }
+                    };
+                locals.insert(destination.local, value);
+                bb = *next;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Extract generic source-linked MIR loop-rank facts (#529 G-3) directly from
