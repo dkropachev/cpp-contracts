@@ -744,7 +744,15 @@ fn live_repo_core_suite_alignment_and_coverage_policy() {
     assert_eq!(report.status, ProofStatus::Unproved);
     assert!(!report.full_suite_acceptance);
     assert!(!report.progress.discharged_by_safety);
-    assert_eq!(report.boundary_entry_count, 27);
+    let registry_path =
+        contracts_schema::strict_contained_path(&repo, &cfg.boundaries.registry).unwrap();
+    let (registry, _) = load_registry(&registry_path, &repo, true).unwrap();
+    assert!(!registry.entries.is_empty());
+    assert_eq!(report.boundary_entry_count, registry.entries.len());
+    assert_eq!(
+        report.boundary_registry_sha256,
+        sha256_file(&registry_path).unwrap()
+    );
     assert_eq!(report.required_areas.len(), 7);
     assert_eq!(report.areas.len(), 7);
     assert_eq!(
