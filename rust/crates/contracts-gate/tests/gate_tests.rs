@@ -245,7 +245,9 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
         .is_file());
 
     let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
-    req.declared_profiles = seastar_declared_profiles();
+    req.declared_profiles = contracts_schema::load_config(&seastar_root.join("contracts.toml"))
+        .unwrap()
+        .profiles;
     let toml_reg = seastar_root.join("contracts/boundaries.toml");
     let json_reg = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
     req.boundary_registry_path = Some(if toml_reg.symlink_metadata().is_ok() {

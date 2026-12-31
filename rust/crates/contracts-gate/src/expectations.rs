@@ -358,8 +358,11 @@ pub fn assess_with_databases(
     if stage == Stage::Inventory || (present && configured) {
         let text = live.read_input(root, "contracts.toml")?;
         let config = contracts_schema::parse_config_str(&text).map_err(|e| e.to_string())?;
-        if &config.profiles != profiles {
+        if profiles.iter().any(|(id, cfg)| config.profiles.get(id) != Some(cfg)) {
             return Err("effective profiles differ from live contracts.toml".into());
+        }
+        for id in config.profiles.keys().filter(|id| !profiles.contains_key(*id)) {
+            out.gaps.push(format!("missing declared profile {id}"));
         }
         if stage == Stage::Inventory {
             out.discovered = contracts_sidecar::expectations::discover(root, &config.project)?;

@@ -2417,7 +2417,7 @@ int c_pick(int x, int y);
         .remove(0);
         let ast = contracts_antt::run_command_isolated(
             std::path::Path::new("clang++"),
-            &["-fsyntax-only".into(), "-Xclang".into(), "-ast-dump=json".into(), "pick.cc".into()],
+            &["-fsyntax-only".into(), "-Xclang".into(), "-ast-dump=json".into(), path.display().to_string()],
             root.path(),
             &[],
             false,
