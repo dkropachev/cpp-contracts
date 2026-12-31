@@ -2982,6 +2982,14 @@ pub(crate) fn extract_builder_field_equalities<'tcx>(
                         }
                     }
                 }
+                // A reborrow is not a copy of its referent. Record no
+                // equation for it. All calls and writes through derefs
+                // already stop extraction of the enclosing path.
+                Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                    if matches!(place.projection.as_slice(), [mir::ProjectionElem::Deref])
+                        && matches!(body.local_decls[place.local].ty.kind(),
+                            TyKind::Ref(_, _, mutability) if mutability.is_mut())
+                        && args.contains_key(&place.local.as_usize()) => {}
                 Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, _) | Rvalue::RawPtr(..) => {
                     return empty()
                 }

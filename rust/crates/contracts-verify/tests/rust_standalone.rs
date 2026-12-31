@@ -74,7 +74,12 @@ pub fn guarded(n: usize) -> Option<usize> {
 #[contract(ensures(true))]
 pub async fn delayed(f: impl std::future::Future<Output = usize>) -> usize { f.await }
 pub struct Config { pub flag: bool, pub name: String }
+pub struct Borrowed<'a> { owner: &'a mut Config, pub flag: bool }
 impl Config {
+    #[contract(ensures(result.flag == flag))]
+    pub fn borrow(&mut self, flag: bool) -> Borrowed<'_> {
+        Borrowed { owner: self, flag }
+    }
     #[contract(ensures(result.flag == flag))]
     pub fn stale(mut self, flag: bool) -> Self {
         self.flag = flag;
@@ -128,7 +133,7 @@ impl Config {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 9);
+        assert_eq!(receipt.target_count, 10);
         assert_eq!(
             receipt.violated_count,
             4,
@@ -179,7 +184,9 @@ impl Config {
                 "nested_test::checked" => Some("stateful_delta_ok_exhausted_ok"),
                 "nested_test::wrapped" => Some("tagged_ctor_ok"),
                 "nested_test::guarded" => Some("guarded_tag"),
-                name if name.ends_with("::update") => Some("mir_field_transfer_0"),
+                "nested_test::Config::borrow" | "nested_test::Config::update" => {
+                    Some("mir_field_transfer_0")
+                }
                 _ => None,
             };
             if let Some(primary) = expected {
