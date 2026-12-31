@@ -182,21 +182,7 @@ fn check_inputs(
             return Err(format!("invalid inventory input path {rel}"));
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(rel) {
-            let file = root.join(path);
-            // Match coverage's handling of compiler inputs such as include_str!
-            // documentation links. Manifests and parent directories stay strict.
-            let file = if file.is_symlink() && !inventory.cargo_inputs.contains_key(rel) {
-                reject_symlink_ancestors(file.parent().ok_or("missing input parent")?, None)
-                    .map_err(|e| e.to_string())?;
-                let resolved = fs::canonicalize(&file).map_err(|e| e.to_string())?;
-                if !resolved.starts_with(root) {
-                    return Err(format!("compiler input escapes workspace: {rel}"));
-                }
-                resolved
-            } else {
-                file
-            };
-            reject_symlink_ancestors(&file, None).map_err(|e| e.to_string())?;
+            let file = input_path(root, path, inventory.cargo_inputs.contains_key(rel))?;
             entry.insert(sha256_file(&file).map_err(|e| e.to_string())?);
         }
         if &seen[rel] != expected {
@@ -206,10 +192,52 @@ fn check_inputs(
     Ok(())
 }
 
+fn input_path(root: &Path, path: &Path, manifest: bool) -> Result<PathBuf, String> {
+    let file = root.join(path);
+    // Match coverage's handling of compiler inputs such as include_str!
+    // documentation links. Manifests and parent directories stay strict.
+    let file = if file.is_symlink() && !manifest {
+        reject_symlink_ancestors(file.parent().ok_or("missing input parent")?, None)
+            .map_err(|e| e.to_string())?;
+        let resolved = fs::canonicalize(&file).map_err(|e| e.to_string())?;
+        if !resolved.starts_with(root) {
+            return Err(format!(
+                "compiler input escapes workspace: {}",
+                path.display()
+            ));
+        }
+        resolved
+    } else {
+        file
+    };
+    reject_symlink_ancestors(&file, None).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_compiler_inputs_can_link_to_files_within_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("guide.md"), "guide").unwrap();
+        fs::write(tmp.path().join("outside.md"), "outside").unwrap();
+        symlink("guide.md", root.join("readme.md")).unwrap();
+        symlink("../outside.md", root.join("external.md")).unwrap();
+        let doc = Path::new("readme.md");
+        assert_eq!(
+            input_path(&root, doc, false).unwrap(),
+            root.join("guide.md")
+        );
+        assert!(input_path(&root, doc, true).is_err());
+        assert!(input_path(&root, Path::new("external.md"), false).is_err());
+    }
 
     #[test]
     fn joint_build_requires_full_selection_and_forwards_inventory() {
