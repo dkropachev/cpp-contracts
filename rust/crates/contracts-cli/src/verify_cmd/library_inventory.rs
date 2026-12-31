@@ -6,8 +6,16 @@ use contracts_frontend_rust::{
     WorkspaceCoverageReport,
 };
 
+pub(super) fn read_inventory(path: &Path) -> Result<WorkspaceCoverageReport, String> {
+    let inventory: WorkspaceCoverageReport =
+        serde_json::from_str(&read_regular_to_string(path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("invalid library inventory: {e}"))?;
+    validate_coverage(&inventory, None).map_err(|e| e.to_string())?;
+    Ok(inventory)
+}
+
 pub(super) fn extract(
-    path: &Path,
+    inventory: &WorkspaceCoverageReport,
     manifest: &Path,
     profile: &str,
     libraries: BTreeSet<&str>,
@@ -15,10 +23,6 @@ pub(super) fn extract(
     env: BTreeMap<String, String>,
     flags: Option<String>,
 ) -> Result<Vec<RustExtractionReport>, String> {
-    let inventory: WorkspaceCoverageReport =
-        serde_json::from_str(&read_regular_to_string(path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("invalid library inventory: {e}"))?;
-    validate_coverage(&inventory, None).map_err(|e| e.to_string())?;
     let selected = inventory
         .profiles
         .iter()
@@ -33,7 +37,7 @@ pub(super) fn extract(
         return Err("library inventory and workspace library selection differ".into());
     }
     let root = manifest.parent().ok_or("missing manifest parent")?;
-    check_inputs(root, &inventory, selected)?;
+    check_inputs(root, inventory, selected)?;
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let receipts = work.path().join("units");
     fs::create_dir(&receipts).map_err(|e| e.to_string())?;
@@ -101,7 +105,7 @@ pub(super) fn extract(
     if !units.keys().eq(selected.invocations.keys()) || units.is_empty() {
         return Err(format!("incomplete compiler unit set for {profile}"));
     }
-    check_inputs(root, &inventory, selected)?;
+    check_inputs(root, inventory, selected)?;
     Ok(units.into_values().collect())
 }
 
@@ -214,10 +218,100 @@ fn input_path(root: &Path, path: &Path, manifest: bool) -> Result<PathBuf, Strin
     Ok(file)
 }
 
+/// Gate mode never reads a verdict from disk. Repeat the joint selection
+/// and keep the proof result in memory through policy evaluation.
+pub(crate) fn replay_gate(
+    req: &mut contracts_gate::CoverageGateRequest,
+    output: &Path,
+) -> Result<(), String> {
+    let root = &req.repo_root;
+    let path = req
+        .rust_coverage_path
+        .as_ref()
+        .ok_or("missing Rust inventory")?;
+    let manifest = root.join("Cargo.toml");
+    reject_symlink_ancestors(&manifest, None).map_err(|e| e.to_string())?;
+    reject_symlink_ancestors(output, None).map_err(|e| e.to_string())?;
+    let registry_path = req
+        .boundary_registry_path
+        .as_ref()
+        .ok_or("missing boundary registry")?;
+    let (registry, _) = load_registry(registry_path, root, false).map_err(|e| e.to_string())?;
+    let runner = AnTTRunner::new(resolve_toolchain(None, None, None)?);
+    let engine = VerificationEngine::new(runner)
+        .with_check_error_sources(true)
+        .with_deny_anti_masking(true)
+        .with_boundaries(registry, root.clone());
+    let driver = resolve_rust_driver_binary(None, root)?;
+    let pinned = PinnedDriver::locate_and_pin(&driver, None).map_err(|e| e.to_string())?;
+    let tc = verify_toolchain(PINNED_NIGHTLY).map_err(|e| e.to_string())?;
+    let env = verify_driver_toolchain_match(&pinned, &tc).map_err(|e| e.to_string())?;
+    let targets = resolve_manifest_targets(&manifest, None, true, false, false, false)?;
+    let libraries: BTreeSet<_> = targets
+        .iter()
+        .filter(|(_, kind, _)| matches!(kind, RustTargetKind::Lib))
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let inventory = read_inventory(path)?;
+    fs::create_dir(output).map_err(|e| format!("cannot create {}: {e}", output.display()))?;
+    let mut proofs = Vec::new();
+    for (name, config) in &req.declared_profiles {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(format!("invalid Rust profile {name}"));
+        }
+        let cargo = config
+            .cargo_profile
+            .as_deref()
+            .or(config.mode.as_deref())
+            .unwrap_or_else(|| name.strip_prefix("rust-").unwrap_or(name));
+        let flags =
+            contracts_frontend_rust::encode_cargo_rustflags(&config.cfgs, &config.rustflags)
+                .map_err(|e| e.to_string())?;
+        let units = extract(
+            &inventory,
+            &manifest,
+            cargo,
+            libraries.clone(),
+            &pinned,
+            env.clone(),
+            flags,
+        )?;
+        let proof = contracts_verify::rust_mir::source::LibraryReplay::run(&units, &engine, name)
+            .map_err(|e| e.to_string())?;
+        atomic_write_json(&output.join(format!("{name}.json")), proof.receipt())
+            .map_err(|e| e.to_string())?;
+        proofs.push(proof);
+    }
+    req.install_rust_replays(inventory, proofs)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn live_gate_proofs_cannot_be_combined_with_imported_claims() {
+        let base = ["contracts", "gate", "--rust-library-proofs", "proofs"];
+        assert!(Cli::try_parse_from(base).is_err());
+        let args = [base.as_slice(), &["--rust-coverage", "inventory.json"]].concat();
+        Cli::try_parse_from(&args).unwrap();
+        for flag in [
+            "--profile-reports",
+            "--boundary-report",
+            "--clean-reference",
+            "--incremental",
+        ] {
+            let mut hybrid = args.clone();
+            hybrid.extend([flag, "import.json"]);
+            assert!(Cli::try_parse_from(hybrid).is_err());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

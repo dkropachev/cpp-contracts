@@ -429,3 +429,26 @@ Keep the separate `verify --all-targets` run for binaries, examples and
 benchmarks. The library report covers functions and methods with MIR bodies.
 It grants no proof credit to other graph entries such as declarations,
 constant evaluation or generated coroutine bodies.
+
+## Replay library proofs inside the gate
+
+Run the gate in the same proof environment that produced the inventory.
+Set `CPP_CONTRACTS_DRIVER_BIN` to the pinned driver and choose a new output directory.
+
+```sh
+contracts gate --rust-coverage build/coverage.json \
+  --rust-library-proofs build/library-proofs --deny-unwind-in-public-api
+```
+
+This rebuilds every declared library profile, checks the error chains and
+runs the proof kernels without the project cache. Each profile produces a
+sealed JSON receipt in the new directory. The gate accepts a local termination
+proof only for its original profile and definition from this run. Imported
+reports cannot authorize that claim. A local proof at a catalogued boundary
+is conditional on the exact premises attached by the verifier. The raw
+receipt retains the local result. Unproved progress remains unproved.
+
+The command rejects combinations with supplied profile reports, boundary
+reports or replay bundles. It still checks all remaining inventory entries,
+policy restrictions and independent expectation approvals. Run the separate
+all-target verification for examples, benchmarks and binaries.

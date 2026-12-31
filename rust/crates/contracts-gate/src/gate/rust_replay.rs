@@ -1,0 +1,180 @@
+//! Keep the live verifier result separate from user-supplied JSON reports.
+use super::*;
+use contracts_verify::rust_mir::source::LibraryReplay;
+use contracts_verify::TargetVerdict;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone)]
+pub(super) struct LiveProofs {
+    inventory: String,
+    registry: String,
+    profiles: String,
+    termination: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl CoverageGateRequest {
+    /// Install the result of a fresh in-process verification. No deserialized
+    /// gate input or receipt can construct a LibraryReplay.
+    pub fn install_rust_replays(
+        &mut self,
+        inventory: WorkspaceCoverageReport,
+        proofs: Vec<LibraryReplay>,
+    ) -> Result<(), GateError> {
+        if self.profile_reports.is_some()
+            || self.boundary_report.is_some()
+            || self.incremental_bundle.is_some()
+            || self.clean_reference_bundle.is_some()
+        {
+            return Err(GateError::InvalidInput(
+                "cannot combine live Rust proofs with other reports".into(),
+            ));
+        }
+        let path = resolve_boundary_registry_path(
+            &self.repo_root,
+            self.boundary_registry_path.as_deref(),
+        )?;
+        let (registry, _) = load_registry(&path, &self.repo_root, self.validate_boundary_paths)?;
+        let registry_digest = canonical_json_sha256(&registry)?;
+        let mut profiles = Vec::new();
+        let mut termination = BTreeMap::new();
+        for proof in proofs {
+            let receipt = proof.receipt();
+            receipt
+                .verify_integrity()
+                .map_err(|e| GateError::Integrity(e.to_string()))?;
+            let pid = &receipt.profile;
+            let config = self
+                .declared_profiles
+                .get(pid)
+                .ok_or_else(|| GateError::Integrity(format!("unrequested replay profile {pid}")))?;
+            if termination.contains_key(pid)
+                || receipt.verdicts.is_empty()
+                || proof.registry_sha256() != registry_digest
+            {
+                return Err(GateError::Integrity(format!(
+                    "invalid Rust replay for {pid}"
+                )));
+            }
+            let mut functions = Vec::new();
+            let mut terminating = BTreeSet::new();
+            for verdict in &receipt.verdicts {
+                if verdict.proof_status.is_discharged()
+                    && !verdict.antt_receipt.as_ref().is_some_and(|r| {
+                        r.dual_kernel.terminal_passed && !r.allow_axioms_used && !r.allow_holes_used
+                    })
+                {
+                    return Err(GateError::Integrity(format!(
+                        "missing dual-kernel evidence for {}",
+                        verdict.target_id
+                    )));
+                }
+                if verdict.progress.outcome == ProofStatus::Proved
+                    && verdict.progress.premises.is_empty()
+                    && !verdict.progress.discharged_by_safety
+                    && matches!(
+                        verdict.proof_status,
+                        ProofStatus::Proved | ProofStatus::Conditional
+                    )
+                {
+                    terminating.insert(verdict.target_id.clone());
+                }
+                functions.push(project(verdict, &registry));
+            }
+            termination.insert(pid.clone(), terminating);
+            profiles.push(ProfileReportInput {
+                id: pid.clone(),
+                status: "checked".into(),
+                std: None,
+                mode: None,
+                configuration: Some(serde_json::to_value(config)?),
+                configuration_fingerprint: None,
+                source_revision: inventory.source_revision.clone(),
+                source_dirty: inventory.source_dirty.unwrap_or(true),
+                unobserved_source_files: Vec::new(),
+                functions,
+            });
+        }
+        if !termination.keys().eq(self.declared_profiles.keys()) {
+            return Err(GateError::Integrity("incomplete Rust replay".into()));
+        }
+        self.live_rust = Some(LiveProofs {
+            inventory: inventory.fingerprint.clone(),
+            registry: registry_digest,
+            profiles: canonical_json_sha256(&profiles)?,
+            termination,
+        });
+        self.rust_coverage_report = Some(inventory);
+        self.rust_coverage_path = None;
+        self.profile_reports = Some(profiles);
+        Ok(())
+    }
+}
+
+impl LiveProofs {
+    pub(super) fn proved_termination(&self, profile: &str, id: &str) -> bool {
+        self.termination
+            .get(profile)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    pub(super) fn check(
+        &self,
+        req: &CoverageGateRequest,
+        registry: &BoundaryRegistry,
+        inventory: Option<&WorkspaceCoverageReport>,
+    ) -> Result<(), GateError> {
+        if inventory.map(|c| &c.fingerprint) != Some(&self.inventory)
+            || self.registry != canonical_json_sha256(registry)?
+            || self.profiles != canonical_json_sha256(&req.profile_reports)?
+            || req.clean_reference_bundle.is_some()
+            || req.incremental_bundle.is_some()
+            || req.boundary_report.is_some()
+        {
+            return Err(GateError::Integrity("Rust replay inputs changed".into()));
+        }
+        Ok(())
+    }
+}
+
+fn project(verdict: &TargetVerdict, registry: &BoundaryRegistry) -> ProfileReportTarget {
+    let mut assumptions = BTreeSet::new();
+    let mut premises = BTreeSet::new();
+    for active in &verdict.active_boundaries {
+        assumptions.insert(active.boundary_id.clone());
+        let Some(entry) = registry.entries.iter().find(|e| e.id == active.boundary_id) else {
+            continue;
+        };
+        // A call-site obligation can carry the same ID but different text.
+        let text = entry
+            .required_assumptions
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if active.category == entry.category
+            && active.reason == entry.rationale
+            && active.assumption_text == text
+        {
+            for required in &entry.required_assumptions {
+                assumptions.insert(required.id.clone());
+                premises.insert(required.description.clone());
+            }
+        }
+    }
+    let mut progress = verdict.progress.clone();
+    // The raw local termination proof remains in the receipt. At an open
+    // boundary the guarantee extends only to the stated environment.
+    if progress.outcome == ProofStatus::Proved && !premises.is_empty() {
+        progress.outcome = ProofStatus::Conditional;
+        progress.premises.extend(premises);
+    }
+    ProfileReportTarget {
+        target_id: verdict.target_id.clone(),
+        qualified_name: verdict.qualified_name.clone(),
+        source_file: verdict.source_file.clone(),
+        annotation_status: verdict.annotation_status,
+        proof_status: verdict.proof_status,
+        assumptions: assumptions.into_iter().collect(),
+        progress: Some(progress),
+    }
+}
