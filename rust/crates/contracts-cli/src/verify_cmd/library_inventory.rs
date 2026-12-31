@@ -239,6 +239,16 @@ pub(crate) fn replay_gate(
     req: &mut contracts_gate::CoverageGateRequest,
     output: &Path,
 ) -> Result<(), String> {
+    replay_libraries(req,output,false)
+}
+
+/// Standalone assessments can deduplicate identical kernel inputs within a
+/// process. The release gate always invokes the uncached path above.
+pub(crate) fn replay_libraries(
+    req: &mut contracts_gate::CoverageGateRequest,
+    output: &Path,
+    deduplicate: bool,
+) -> Result<(), String> {
     let root = &req.repo_root;
     let path = req
         .rust_coverage_path
@@ -253,6 +263,7 @@ pub(crate) fn replay_gate(
         .ok_or("missing boundary registry")?;
     let (registry, _) = load_registry(registry_path, root, false).map_err(|e| e.to_string())?;
     let runner = AnTTRunner::new(resolve_toolchain(None, None, None)?);
+    let runner = if deduplicate { runner.with_project_cache() } else { runner };
     let engine = VerificationEngine::new(runner)
         .with_check_error_sources(true)
         .with_deny_anti_masking(true)

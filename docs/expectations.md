@@ -79,3 +79,28 @@ Exit code 0 means the requested stage passed. Exit code 1 indicates incomplete c
 ### Checking fairness premises
 
 For transition expectations, the prove, mutate and verify stages check finite protocol models supplied among the reviewed JSON evidence. They report reachable states and edges separately from the response checks. After a passing baseline, the verifier removes one service from one response at a time. The remaining services and the transition graph stay fixed. Inspect the recorded trace for each model counterexample. Redundant or inconclusive controls leave gaps. Model results cannot satisfy source mutation or implementation proof requirements.
+
+### Boolean predicates in Rust
+
+Use a `rust-boolean` binding with `source`, `qualified_name`, ordered
+`parameters` and a `targets` map from every requested profile to its full
+`rustc:` target ID from joint library verification. Approval covers the
+inline contract and source file, the binding and the independent evidence.
+The checker requires the actual source bytes at the compiler span. It accepts
+at most ten plain Boolean arguments and a Boolean result, with a pure
+expression body. Rust calls, projections, integer operations and remapped
+source are outside this fragment.
+
+Pass `--rust-coverage build/coverage.json` to `contracts expectations` for
+validation, proofs and controls. Each run rebuilds the libraries and requires
+the checked definition from the live dual-kernel run. At release use
+`contracts gate --rust-coverage build/coverage.json --rust-library-proofs build/proofs`.
+An imported profile report cannot supply this evidence.
+
+The checker enumerates every input under the assumptions and trigger. It
+checks that the preconditions hold, the extracted body satisfies the
+postconditions, and every result permitted by the postconditions satisfies
+the required observation. Mutate and verify also flip the output on each
+triggered truth-table row independently. A surviving change blocks release.
+These controls cover the finite input and output relation. They do not
+exercise source edits, side effects, progress or machine code.

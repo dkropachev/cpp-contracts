@@ -195,7 +195,12 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
         Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
-        Commands::Expectations { stage, replay, all_profiles } => {
+        Commands::Expectations {
+            stage,
+            replay,
+            all_profiles,
+            rust_coverage,
+        } => {
             use cli::ExpectationStage as E;
             use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
             let result = (|| -> Result<_, String> {
@@ -216,14 +221,30 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                 let flags = contracts_cpp::CppProjectConfig::load(&root)
                     .and_then(|project| project.expectation_flags(&root, &root, &cfg))
                     .map_err(|e| e.to_string())?;
-                let mut assessment = assess_with_databases(
-                    &root,
-                    &cfg.profiles,
-                    baseline_path().as_deref(),
-                    stage,
-                    &Default::default(),
-                    &flags,
-                )?;
+                let mut assessment = if let Some(path) = rust_coverage {
+                    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                    let mut req = contracts_gate::CoverageGateRequest::for_repo(root.clone());
+                    req.rust_coverage_path = Some(path.clone());
+                    req.declared_profiles = cfg.profiles.clone();
+                    req.expectation_baseline = baseline_path();
+                    req.expectation_flags = flags;
+                    req.boundary_registry_path = Some(root.join(&cfg.boundaries.registry));
+                    verify_cmd::library_inventory::replay_libraries(
+                        &mut req,
+                        &dir.path().join("proofs"),
+                        true,
+                    )?;
+                    req.assess_rust_expectations(stage)?
+                } else {
+                    assess_with_databases(
+                        &root,
+                        &cfg.profiles,
+                        baseline_path().as_deref(),
+                        stage,
+                        &Default::default(),
+                        &flags,
+                    )?
+                };
                 if *all_profiles && !matches!(stage, Stage::Approvals | Stage::Verify) {
                     let covered: std::collections::BTreeSet<_> = assessment.results.iter()
                         .filter_map(|r| r["expectation"]["profiles"].as_array())

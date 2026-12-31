@@ -2519,13 +2519,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     );
     let check_databases = || validate_expectation_databases(req, &inputs);
     check_databases()?;
-    let expectations = crate::expectations::assess_with_databases(
+    let expectations = crate::expectations::assess_inputs(
         &req.repo_root,
         &req.declared_profiles,
         req.expectation_baseline.as_deref(),
         crate::expectations::Stage::Verify,
         &req.expectation_databases,
         &req.expectation_flags,
+        req.live_rust.as_ref().map(|live| &live.scalars),
     )
     .map_err(GateError::InvalidInput)?;
     check_databases()?;

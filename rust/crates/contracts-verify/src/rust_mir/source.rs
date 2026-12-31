@@ -741,6 +741,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 #[derive(Debug, Clone)]
 pub struct LibraryReplay {
     observations: std::collections::BTreeMap<String, CompilerItem>,
+    scalars: std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit>,
     nested: nested::NestedProofs,
     receipt: VerificationReceipt,
     registry_sha256: String,
@@ -753,6 +754,7 @@ impl LibraryReplay {
         profile: &str,
     ) -> Result<Self, VerifyError> {
         let mut verdicts = Vec::new();
+        let mut scalars = std::collections::BTreeMap::new();
         let mut observations = std::collections::BTreeMap::new();
         let nested = Mutex::new(nested::NestedProofs::default());
         for unit in units {
@@ -773,6 +775,26 @@ impl LibraryReplay {
                     )));
                 }
             }
+            for def in &unit.units {
+                if let Translation::Shared { unit: scalar } = &def.translation {
+                    if matches!(
+                        scalar.return_type,
+                        contracts_frontend_rust::SharedType::Bool { .. }
+                    ) && scalar
+                        .parameters
+                        .iter()
+                        .all(|p| matches!(p.ty, contracts_frontend_rust::SharedType::Bool { .. }))
+                        && scalars
+                            .insert(def.id.clone(), scalar.as_ref().clone())
+                            .is_some()
+                    {
+                        return Err(VerifyError::RustMir(format!(
+                            "duplicate scalar target {}",
+                            def.id
+                        )));
+                    }
+                }
+            }
             let results = verify_definitions(unit, engine, None, None, false, Some(&nested))?;
             for result in &results {
                 validate_verdict_structure(result)?;
@@ -787,6 +809,7 @@ impl LibraryReplay {
         )?;
         Ok(Self {
             observations,
+            scalars,
             nested: nested.into_inner().unwrap(),
             receipt,
             registry_sha256: engine.boundary_registry_sha256()?,
@@ -795,6 +818,12 @@ impl LibraryReplay {
 
     pub fn observations(&self) -> &std::collections::BTreeMap<String, CompilerItem> {
         &self.observations
+    }
+
+    pub fn boolean_units(
+        &self,
+    ) -> &std::collections::BTreeMap<String, contracts_frontend_rust::SharedVerificationUnit> {
+        &self.scalars
     }
 
     pub fn nested_bodies(&self) -> &std::collections::BTreeMap<String, NestedBody> {
