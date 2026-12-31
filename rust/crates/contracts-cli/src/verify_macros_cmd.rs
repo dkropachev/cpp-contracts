@@ -18,10 +18,12 @@
 //! 6. `attr_combinations` — pairwise combinations of declared `container_attrs`
 //!    × `field_attrs`
 
+use clap::Parser;
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, discover_config, load_config, DeriveProbeConfig,
     ExitCode, ProcMacrosConfig,
 };
+use contracts_verify::VerificationReceipt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,11 +31,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use crate::cli::{Cli, OutputFormat, VerifyMacrosArgs};
+use crate::cli::{Cli, Commands, OutputFormat, VerifyMacrosArgs};
 use crate::{resolve_contracts_root, resolve_root};
 
 pub const MACRO_PROBE_REPORT_KIND: &str = "rust-proc-macro-probe-report";
-pub const MACRO_PROBE_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const MACRO_PROBE_REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacroProbeOutcome {
@@ -43,12 +45,15 @@ pub struct MacroProbeOutcome {
     pub passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded_mir: Option<VerificationReceipt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacroProbeReport {
     pub schema_version: u32,
     pub kind: String,
+    pub expanded_mir_requested: bool,
     pub overall_passed: bool,
     pub total_probes: usize,
     pub passed_probes: usize,
@@ -58,13 +63,17 @@ pub struct MacroProbeReport {
 }
 
 impl MacroProbeReport {
-    fn build(outcomes: Vec<MacroProbeOutcome>) -> Result<Self, String> {
+    fn build(
+        outcomes: Vec<MacroProbeOutcome>,
+        expanded_mir_requested: bool,
+    ) -> Result<Self, String> {
         let total_probes = outcomes.len();
         let passed_probes = outcomes.iter().filter(|o| o.passed).count();
         let failed_probes = total_probes - passed_probes;
         let mut rep = Self {
             schema_version: MACRO_PROBE_REPORT_SCHEMA_VERSION,
             kind: MACRO_PROBE_REPORT_KIND.to_string(),
+            expanded_mir_requested,
             overall_passed: total_probes > 0 && failed_probes == 0,
             total_probes,
             passed_probes,
@@ -409,6 +418,49 @@ edition = "2021"
     }
 }
 
+/// Run the normal source verifier in process, preserving its driver pinning,
+/// boundary checks and receipt validation. Never accept a compile-only result
+/// when expanded MIR was requested.
+fn verify_expansion(
+    cli: &Cli,
+    args: &VerifyMacrosArgs,
+    manifest: &Path,
+    target_dir: &Path,
+) -> Result<VerificationReceipt, String> {
+    let mut argv = vec![
+        "contracts".into(),
+        "verify".into(),
+        "--cargo-check".into(),
+        "--no-cache".into(),
+        "--json".into(),
+        "--manifest-path".into(),
+        manifest.as_os_str().to_owned(),
+        "--target-dir".into(),
+        target_dir.join("expanded-mir").into_os_string(),
+    ];
+    if let Some(driver) = &args.driver_bin {
+        argv.extend(["--driver-bin".into(), driver.clone().into_os_string()]);
+    }
+    let mut nested = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+    nested.root = cli.root.clone();
+    nested.config = cli.config.clone();
+    nested.contracts_dir = cli.contracts_dir.clone();
+    nested.container = cli.container;
+    let Commands::Verify(verify) = &nested.command else {
+        unreachable!()
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = crate::verify_cmd::run(&nested, verify, &mut stdout, &mut stderr);
+    if !matches!(status, ExitCode::Pass | ExitCode::GateFailed) {
+        return Err(String::from_utf8_lossy(&stderr).trim().to_string());
+    }
+    let receipt: VerificationReceipt = serde_json::from_slice(&stdout)
+        .map_err(|e| format!("invalid expanded MIR receipt: {e}"))?;
+    receipt.verify_integrity().map_err(|e| e.to_string())?;
+    Ok(receipt)
+}
+
 fn sanitize_ident(raw: &str) -> String {
     raw.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
@@ -539,7 +591,7 @@ pub fn run<W1: Write, W2: Write>(
         let probes = synthesize_derive_probes(spec, &value_types, &borrowed_types);
         for (probe_name, src) in probes {
             let probe_id = format!("{}_{}", sanitize_ident(derive_name), sanitize_ident(&probe_name));
-            let (passed, diagnostic) = run_single_probe(
+            let (mut passed, mut diagnostic) = run_single_probe(
                 tmp_dir.path(),
                 &shared_target_dir,
                 workspace_lock.as_deref(),
@@ -547,7 +599,29 @@ pub fn run<W1: Write, W2: Write>(
                 &probe_id,
                 &src,
             );
+            let mut expanded_mir = None;
+            if passed && args.verify_expanded_mir {
+                let manifest = tmp_dir.path().join(&probe_id).join("Cargo.toml");
+                let receipt = match verify_expansion(cli, args, &manifest, &shared_target_dir) {
+                    Ok(receipt) => receipt,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts verify-macros: {probe_id}: {e}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                };
+                passed = receipt.passed();
+                if !passed {
+                    diagnostic =
+                        Some(format!(
+                        "expanded MIR: {:?} ({} targets, {} violated, {} unproved, {} unsupported)",
+                        receipt.overall_status, receipt.target_count, receipt.violated_count,
+                        receipt.unproved_count, receipt.unsupported_count,
+                    ));
+                }
+                expanded_mir = Some(receipt);
+            }
             outcomes.push(MacroProbeOutcome {
+                expanded_mir,
                 derive_name: derive_name.clone(),
                 derive_path: spec.derive_path.clone(),
                 probe: probe_name,
@@ -557,7 +631,7 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
-    let report = match MacroProbeReport::build(outcomes) {
+    let report = match MacroProbeReport::build(outcomes, args.verify_expanded_mir) {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "contracts verify-macros: {e}");

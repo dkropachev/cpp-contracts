@@ -103,3 +103,10 @@ lockfile when available. Cargo can update that copy offline without modifying
 the workspace. The optional target directory reuses compiled dependencies
 across runs. Configure supported field types and attributes in `[proc_macros]`
 in `contracts.toml`. Probe results describe compilation of the generated code.
+
+To check generated methods too, run the command inside the proof environment
+with `--container never` and append `--verify-expanded-mir --driver-bin <path>`.
+For every probe that compiles, this runs fresh source verification with the
+pinned driver and embeds the verification receipt in the JSON report.
+Methods without contracts can compile and still be unproved. A failed probe
+or proof returns exit code 1. A verifier or receipt error returns 2.

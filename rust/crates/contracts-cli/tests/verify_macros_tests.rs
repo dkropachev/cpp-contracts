@@ -162,6 +162,15 @@ pub fn clean_derive(input: TokenStream) -> TokenStream {
     .parse()
     .unwrap()
 }
+
+#[proc_macro_derive(ContractedDerive)]
+pub fn contracted_derive(input: TokenStream) -> TokenStream {
+    let (name, generics, _) = parse_struct_header(input);
+    format!("impl{generics} {name}{generics} {{
+        #[cpp_contracts_macros::contract(ensures(result == x))]
+        pub fn identity(x: u32) -> u32 {{ x }}
+    }}").parse().unwrap()
+}
 "#,
     )
     .unwrap();
@@ -205,6 +214,8 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
     );
     let rep: MacroProbeReport = serde_json::from_str(&stdout).unwrap();
     assert!(rep.overall_passed);
+    assert!(!rep.expanded_mir_requested);
+    assert!(rep.outcomes.iter().all(|o| o.expanded_mir.is_none()));
     assert_eq!(rep.failed_probes, 0);
     assert!(rep.total_probes >= 5);
     assert!(target_dir.is_dir());
@@ -250,4 +261,92 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
             rep.outcomes
         );
     }
+}
+
+fn check_expanded_derive(driver: &str, derive: &str) -> (ExitCode, Vec<u8>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_proc_macro_crate(tmp.path());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_io(
+        [
+            "contracts",
+            "--container",
+            "never",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "verify-macros",
+            "--dep",
+            "demo_macros=demo_macros",
+            "--derive",
+            derive,
+            "--dep",
+            concat!(
+                "cpp_contracts_macros=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../contracts-macros"
+            ),
+            "--verify-expanded-mir",
+            "--driver-bin",
+            driver,
+            "--json",
+        ],
+        &mut out,
+        &mut err,
+    );
+    (code, out, String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn expanded_mir_cannot_pass_without_a_driver() {
+    let (code, out, err) = check_expanded_derive(
+        "/nonexistent/missing-rustc-driver",
+        "demo_macros::CleanDerive",
+    );
+    assert_eq!(code, ExitCode::ToolOrIntegrityError, "{err}");
+    assert!(err.contains("cli_derive_0_"), "{err}");
+    assert!(out.is_empty());
+}
+
+#[test]
+#[ignore = "requires pinned CPP_CONTRACTS_DRIVER_BIN and AnTT toolchain"]
+fn compiling_generated_methods_without_contracts_remain_unproved() {
+    let driver = std::env::var("CPP_CONTRACTS_DRIVER_BIN").unwrap();
+    let (code, out, err) = check_expanded_derive(&driver, "demo_macros::CleanDerive");
+    assert_eq!(code, ExitCode::GateFailed, "{err}");
+    let report: MacroProbeReport = serde_json::from_slice(&out).unwrap();
+    assert!(report.expanded_mir_requested);
+    assert!(!report.overall_passed);
+    assert!(report.total_probes >= 5);
+    for outcome in report.outcomes {
+        assert!(!outcome.passed);
+        let receipt = outcome.expanded_mir.expect("missing verifier receipt");
+        receipt.verify_integrity().unwrap();
+        assert!(receipt.unproved_count > 0);
+        assert!(receipt
+            .verdicts
+            .iter()
+            .any(|v| v.qualified_name.contains("__probe_clean")));
+    }
+}
+
+#[test]
+#[ignore = "requires pinned CPP_CONTRACTS_DRIVER_BIN and AnTT toolchain"]
+fn contracted_generated_methods_have_checked_receipts() {
+    let driver = std::env::var("CPP_CONTRACTS_DRIVER_BIN").unwrap();
+    let (code, out, err) = check_expanded_derive(&driver, "demo_macros::ContractedDerive");
+    let report: MacroProbeReport =
+        serde_json::from_slice(&out).unwrap_or_else(|e| panic!("{e}: {err}"));
+    for outcome in report.outcomes {
+        assert!(outcome.passed, "{:?}", outcome.diagnostic);
+        let receipt = outcome.expanded_mir.unwrap();
+        receipt.verify_integrity().unwrap();
+        assert!(receipt.passed());
+        assert!(receipt
+            .verdicts
+            .iter()
+            .any(|v| v.qualified_name.contains("identity")));
+    }
+    assert_eq!(code, ExitCode::Pass, "{err}");
+    assert!(report.overall_passed);
 }
