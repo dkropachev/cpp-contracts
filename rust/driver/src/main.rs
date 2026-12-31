@@ -5290,6 +5290,76 @@ fn analyze_mir_intervals<'tcx>(
     exit_states
 }
 
+/// Optimized drop paths can switch a second time on a discriminant
+/// computed several blocks earlier, even on paths pruned by interval
+/// analysis. Recover its enum type only for a single dominating store
+/// to a temporary that is never borrowed or written by another operation.
+fn dominating_discriminant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    local: Local,
+    switch: BasicBlock,
+) -> Option<Ty<'tcx>> {
+    use mir::visit::{MutatingUseContext as M, NonMutatingUseContext as N, PlaceContext, Visitor};
+    struct Writes {
+        local: Local,
+        store: Option<mir::Location>,
+        escaped: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Writes {
+        fn visit_place(
+            &mut self,
+            place: &mir::Place<'tcx>,
+            context: PlaceContext,
+            at: mir::Location,
+        ) {
+            if place.local != self.local {
+                return;
+            }
+            match context {
+                PlaceContext::NonMutatingUse(N::Copy | N::Move | N::Inspect)
+                | PlaceContext::NonUse(_) => {}
+                PlaceContext::MutatingUse(M::Store)
+                    if place.projection.is_empty() && self.store.is_none() =>
+                {
+                    self.store = Some(at)
+                }
+                _ => self.escaped = true,
+            }
+        }
+    }
+    if local.index() <= body.arg_count {
+        return None;
+    }
+    let mut writes = Writes {
+        local,
+        store: None,
+        escaped: false,
+    };
+    writes.visit_body(body);
+    let store = writes.store?;
+    if writes.escaped
+        || !body
+            .basic_blocks
+            .dominators()
+            .dominates(store.block, switch)
+    {
+        return None;
+    }
+    let StatementKind::Assign(pair) = &body.basic_blocks[store.block]
+        .statements
+        .get(store.statement_index)?
+        .kind
+    else {
+        return None;
+    };
+    let Rvalue::Discriminant(place) = pair.1 else {
+        return None;
+    };
+    let ty = place.ty(body, tcx).ty;
+    matches!(ty.kind(), TyKind::Adt(def, _) if def.is_enum()).then_some(ty)
+}
+
 fn is_compiler_exhaustive_unreachable<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -5365,7 +5435,8 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                 exit_states
                     .get(&pred_bb)
                     .and_then(|st| st.discr_enum_tys.get(&discr_place.local).copied())
-            });
+            })
+            .or_else(|| dominating_discriminant(tcx, body, discr_place.local, pred_bb));
         let Some(enum_ty) = enum_ty else {
             return false;
         };
@@ -5376,7 +5447,8 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                         || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
                 })
             }
-            TyKind::Coroutine(..) => {
+            TyKind::Coroutine(id, _) if *id == body.source.def_id() => {
+                use rustc_middle::ty::CoroutineArgsExt;
                 // `rustc`'s coroutine state-machine transform emits an exhaustive
                 // `SwitchInt` on `Rvalue::Discriminant(coro)` covering every state
                 // variant with `otherwise -> Unreachable`.
@@ -5384,7 +5456,19 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                     layout
                         .variant_fields
                         .indices()
-                        .all(|variant_idx| covered.contains(&(variant_idx.as_u32() as u128)))
+                        .all(|variant_idx| {
+                            if covered.contains(&(variant_idx.as_u32() as u128)) { return true; }
+                            // A leaf coroutine without any cleanup paths cannot
+                            // enter the poison state. Check the transformed
+                            // body itself for explicit state writes too.
+                            pred_bb == mir::START_BLOCK
+                                && layout.variant_fields.len() == 3
+                                && variant_idx.index() == ty::CoroutineArgs::POISONED
+                                && body.basic_blocks.iter().all(|block| {
+                                    !block.is_cleanup && block.statements.iter().all(|stmt|
+                                        !matches!(stmt.kind, StatementKind::SetDiscriminant {variant_index, ..} if variant_index == variant_idx))
+                                })
+                        })
                 })
             }
             _ => false,

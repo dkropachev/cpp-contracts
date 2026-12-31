@@ -703,6 +703,12 @@ fn real_cargo_wrapper() {
             x?;
             Ok(())
         }
+        pub async fn leaf() -> u32 { 42 }
+        pub async fn fallible_leaf(x: Option<u32>) -> u32 { x.unwrap() }
+        pub async fn repeated_tag(x: Option<Result<String, u8>>) -> Option<String> {
+            let result = std::future::ready(x).await;
+            Some(result?.ok()?)
+        }
         pub async fn boxed_value(x: Box<u64>) -> u64 { *x }
         pub async fn raw_value(x: *const u64) -> u64 { unsafe { *x } }
         pub async fn boxed_plus(x: Box<u64>) -> u64 { *x + 1 }
@@ -1033,6 +1039,19 @@ fn real_cargo_wrapper() {
         assert_eq!(
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false
+        );
+        for name in ["leaf", "repeated_tag"] {
+            let facts = &safety(name)["coroutine_bodies"][0]["mir_safety"];
+            assert_eq!(
+                facts["non_exhaustive_unreachables"],
+                json!([]),
+                "{name}: {facts}"
+            );
+        }
+        let fallible = &safety("fallible_leaf")["coroutine_bodies"][0]["mir_safety"];
+        assert!(
+            fallible["callees"].to_string().contains("unwrap"),
+            "{fallible}"
         );
         let config = &safety("config")["coroutine_bodies"][0]["mir_safety"];
         assert_eq!(config["non_exhaustive_unreachables"], json!([]), "{config}");
