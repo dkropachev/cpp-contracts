@@ -471,6 +471,13 @@ The verifier checks the receipts on read and requires kernel evidence for
 each theorem listed by a passing MIR verdict. Automatic termination from
 an acyclic call-free graph remains a separate compiler check.
 
+The Rust builder check follows copies, moves and struct construction along
+a straight-line MIR path. Each return equality binds the local and field
+indices on both sides. Overlapping writes invalidate earlier transfers.
+The kernel checks each requested equality against the final assignments.
+A whole-value move of `self` refers to the receiver after the updates.
+It does not imply that other fields kept their entry values.
+
 For each profile, `rust_nested_bodies` records closures and compiler-generated
 coroutine bodies checked inside an annotated owner. Each entry carries the
 compiler definition and parent hashes, source location, MIR stage, summary

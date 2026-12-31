@@ -76,6 +76,12 @@ pub async fn delayed(f: impl std::future::Future<Output = usize>) -> usize { f.a
 pub struct Config { pub flag: bool, pub name: String }
 impl Config {
     #[contract(ensures(result.flag == flag))]
+    pub fn stale(mut self, flag: bool) -> Self {
+        self.flag = flag;
+        self.flag = !flag;
+        self
+    }
+    #[contract(ensures(result == self && result.flag == flag))]
     pub fn update(mut self, flag: bool) -> Self {
         self.flag = flag;
         self
@@ -122,10 +128,10 @@ impl Config {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 8);
+        assert_eq!(receipt.target_count, 9);
         assert_eq!(
             receipt.violated_count,
-            3,
+            4,
             "{:?}",
             receipt
                 .verdicts
@@ -146,11 +152,34 @@ impl Config {
                 }));
                 continue;
             }
+            if verdict.qualified_name == "nested_test::Config::stale" {
+                assert_eq!(verdict.proof_status, ProofStatus::Violated);
+                assert!(verdict
+                    .diagnostic
+                    .as_deref()
+                    .unwrap()
+                    .contains("no MIR transfer"));
+                continue;
+            }
+            if verdict.qualified_name == "nested_test::Config::update" {
+                assert_eq!(
+                    verdict
+                        .antt_receipt
+                        .as_ref()
+                        .unwrap()
+                        .dual_kernel
+                        .shown_theorems,
+                    [
+                        "obligations.mir_field_transfer_0",
+                        "obligations.mir_field_transfer_1"
+                    ]
+                );
+            }
             let expected = match verdict.qualified_name.as_str() {
                 "nested_test::checked" => Some("stateful_delta_ok_exhausted_ok"),
                 "nested_test::wrapped" => Some("tagged_ctor_ok"),
                 "nested_test::guarded" => Some("guarded_tag"),
-                name if name.ends_with("::update") => Some("opaque_field_frame_slot_1"),
+                name if name.ends_with("::update") => Some("mir_field_transfer_0"),
                 _ => None,
             };
             if let Some(primary) = expected {

@@ -2839,173 +2839,187 @@ impl ExternContractTable {
 /// - Struct constructor `(a, b, ...) -> Self`: `Self { f1: a, f2: b }` => `result.f1 == a`, ...
 /// - Getter `(&self) -> T`: `self.field` => `result == self.field`
 pub(crate) fn extract_builder_field_equalities<'tcx>(
-    _tcx: TyCtxt<'tcx>,
+    tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
 ) -> Json {
-    let mut param_names: HashMap<mir::Local, String> = HashMap::new();
-    for (idx, arg) in body.args_iter().enumerate() {
-        let mut found = None;
-        for dbg in &body.var_debug_info {
-            if let mir::VarDebugInfoContents::Place(p) = dbg.value {
-                if p.projection.is_empty() && p.local == arg {
-                    found = Some(dbg.name.as_str().to_string());
-                    break;
-                }
-            }
-        }
-        param_names.insert(arg, found.unwrap_or_else(|| if idx == 0 { "self".into() } else { format!("arg{idx}") }));
+    // The first component is the MIR local, followed by the ordered
+    // rustc field indices. A partial write kills overlapping facts.
+    type PlaceKey = Vec<usize>;
+    #[derive(Clone)]
+    struct Origin {
+        name: String,
+        key: PlaceKey,
     }
-
-    let field_name_for = |ty: Ty<'tcx>, fidx: usize| -> Option<String> {
-        let inner = match ty.kind() {
-            TyKind::Ref(_, i, _) => *i,
-            _ => ty,
-        };
-        if let TyKind::Adt(adt_def, _) = inner.kind() {
-            if adt_def.is_struct() {
-                return adt_def
-                    .non_enum_variant()
-                    .fields
-                    .get(rustc_abi::FieldIdx::from_usize(fidx))
-                    .map(|f| f.name.as_str().to_string());
+    let project = |p: mir::Place<'tcx>| -> Option<(PlaceKey, String)> {
+        let mut ty = body.local_decls[p.local].ty;
+        let mut key = vec![p.local.as_usize()];
+        let mut path = String::new();
+        for elem in p.projection.iter() {
+            match elem {
+                mir::ProjectionElem::Deref if key.len() == 1 => {
+                    let TyKind::Ref(_, inner, _) = ty.kind() else {
+                        return None;
+                    };
+                    ty = *inner;
+                }
+                mir::ProjectionElem::Field(f, next) => {
+                    let TyKind::Adt(adt, _) = ty.kind() else {
+                        return None;
+                    };
+                    if !adt.is_struct() {
+                        return None;
+                    }
+                    let field = adt.non_enum_variant().fields.get(f)?;
+                    path.push('.');
+                    path.push_str(field.name.as_str());
+                    ty = next;
+                    key.push(f.index());
+                }
+                _ => return None,
             }
         }
-        None
+        Some((key, path))
     };
-
-    // Only extract on simple acyclic single-return bodies with no branches modifying fields
-    // ambiguously (sound over-approximation: straight-line path from START_BLOCK to Return).
-    if body.basic_blocks.is_empty() || !cfg_is_acyclic(body) {
+    let mut args = HashMap::new();
+    for arg in body.args_iter() {
+        let mut names = body.var_debug_info.iter().filter_map(|d| match d.value {
+            mir::VarDebugInfoContents::Place(p) if p.as_local() == Some(arg) => {
+                Some(d.name.to_string())
+            }
+            _ => None,
+        });
+        if let Some(name) = names.next() {
+            if names.all(|other| other == name) && name != "result" {
+                args.insert(arg.as_usize(), name);
+            }
+        }
+    }
+    if args.values().collect::<HashSet<_>>().len() != args.len() {
         return Json::Arr(Vec::new());
     }
-
-    let mut local_source: HashMap<mir::Local, String> = HashMap::new();
-    for (&arg, name) in &param_names {
-        local_source.insert(arg, name.clone());
-    }
-    let mut field_writes: HashMap<(mir::Local, String), String> = HashMap::new();
-    let mut return_equalities: Vec<Json> = Vec::new();
-
-    // Follow unambiguous single-path blocks from START_BLOCK
+    let mut known = BTreeMap::<PlaceKey, (String, Origin)>::new();
     let mut bb = mir::START_BLOCK;
     let mut visited = HashSet::new();
+    let empty = || Json::Arr(Vec::new());
     while visited.insert(bb) {
         let data = &body.basic_blocks[bb];
         if data.is_cleanup {
-            break;
+            return empty();
         }
         for stmt in &data.statements {
             let StatementKind::Assign(assign) = &stmt.kind else {
+                match stmt.kind {
+                    StatementKind::StorageDead(l) | StatementKind::StorageLive(l) => {
+                        known.retain(|k, _| k[0] != l.as_usize());
+                    }
+                    StatementKind::Nop
+                    | StatementKind::FakeRead(..)
+                    | StatementKind::AscribeUserType(..) => {}
+                    _ => return empty(),
+                }
                 continue;
             };
             let (dest, rval) = assign.as_ref();
-            match rval {
-                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _) => {
-                    let rhs_expr = match src.projection.as_slice() {
-                        [] => local_source.get(&src.local).cloned(),
-                        [mir::ProjectionElem::Field(f, _)]
-                        | [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] => {
-                            let base_ty = body.local_decls[src.local].ty;
-                            field_name_for(base_ty, f.index()).and_then(|fname| {
-                                field_writes
-                                    .get(&(src.local, fname.clone()))
-                                    .cloned()
-                                    .or_else(|| {
-                                        local_source
-                                            .get(&src.local)
-                                            .map(|b| format!("{b}.{fname}"))
-                                    })
-                            })
+            if dest
+                .projection
+                .iter()
+                .any(|e| matches!(e, mir::ProjectionElem::Deref))
+            {
+                return empty();
+            }
+            let Some((dst, path)) = project(*dest) else {
+                return empty();
+            };
+            let mut writes = Vec::new();
+            let mut transfer = |src: mir::Place<'tcx>, to: &PlaceKey, name: &str| {
+                let Some((key, suffix)) = project(src) else {
+                    return;
+                };
+                // A whole-argument move refers to the argument's final
+                // value. A later overlapping write invalidates that alias.
+                if let Some(base) = args.get(&key[0]) {
+                    writes.push((
+                        to.clone(),
+                        name.to_owned(),
+                        Origin {
+                            name: format!("{base}{suffix}"),
+                            key: key.clone(),
+                        },
+                    ));
+                }
+                for (field, (full, origin)) in &known {
+                    if let Some(tail) = field.strip_prefix(key.as_slice()) {
+                        if tail.is_empty() && args.contains_key(&key[0]) {
+                            continue;
                         }
-                        _ => None,
-                    };
-                    if let Some(expr) = rhs_expr {
-                        match dest.projection.as_slice() {
-                            [] => {
-                                // Carry over any field writes when `self` is moved into `_0` (RETURN_PLACE)
-                                if src.projection.is_empty() {
-                                    let copied: Vec<(String, String)> = field_writes
-                                        .iter()
-                                        .filter(|((l, _), _)| *l == src.local)
-                                        .map(|((_, f), v)| (f.clone(), v.clone()))
-                                        .collect();
-                                    for (f, v) in copied {
-                                        field_writes.insert((dest.local, f), v);
-                                    }
-                                }
-                                local_source.insert(dest.local, expr);
-                            }
-                            [mir::ProjectionElem::Field(f, _)]
-                            | [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] => {
-                                let base_ty = body.local_decls[dest.local].ty;
-                                if let Some(fname) = field_name_for(base_ty, f.index()) {
-                                    field_writes.insert((dest.local, fname), expr);
-                                }
-                            }
-                            _ => {}
+                        if let Some(extra) = full.strip_prefix(&suffix) {
+                            let mut target = to.clone();
+                            target.extend_from_slice(tail);
+                            writes.push((target, format!("{name}{extra}"), origin.clone()));
                         }
                     }
                 }
+            };
+            match rval {
+                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _) => {
+                    transfer(*src, &dst, &path)
+                }
                 Rvalue::Aggregate(kind, ops) => {
-                    if let mir::AggregateKind::Adt(adt_did, _, _, _, _) = **kind {
-                        if dest.projection.is_empty() {
-                            let adt_def = _tcx.adt_def(adt_did);
-                            if adt_def.is_struct() {
-                                for (fidx, op) in ops.iter_enumerated() {
-                                    if let Some(fname) = adt_def
-                                        .non_enum_variant()
-                                        .fields
-                                        .get(fidx)
-                                        .map(|f| f.name.as_str().to_string())
-                                    {
-                                        if let mir::Operand::Copy(sp) | mir::Operand::Move(sp) = op {
-                                            if sp.projection.is_empty() {
-                                                if let Some(src_expr) = local_source.get(&sp.local) {
-                                                    field_writes.insert(
-                                                        (dest.local, fname),
-                                                        src_expr.clone(),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
+                    if let mir::AggregateKind::Adt(id, _, _, _, _) = **kind {
+                        let adt = tcx.adt_def(id);
+                        if adt.is_struct() {
+                            for (index, op) in ops.iter_enumerated() {
+                                if let mir::Operand::Copy(src) | mir::Operand::Move(src) = op {
+                                    let Some(field) = adt.non_enum_variant().fields.get(index)
+                                    else {
+                                        return empty();
+                                    };
+                                    let mut target = dst.clone();
+                                    target.push(index.index());
+                                    transfer(*src, &target, &format!("{path}.{}", field.name));
                                 }
                             }
                         }
                     }
+                }
+                Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, _) | Rvalue::RawPtr(..) => {
+                    return empty()
                 }
                 _ => {}
             }
-        }
-        match &data.terminator().kind {
-            TerminatorKind::Goto { target } => bb = *target,
-            TerminatorKind::Return => {
-                // Collect `result.<field> == <expr>` and `result == <expr>` facts for `_0`
-                if let Some(ret_expr) = local_source.get(&mir::RETURN_PLACE) {
-                    return_equalities.push(Json::obj(vec![
-                        ("lhs", Json::Str("result".to_string())),
-                        ("rhs", Json::Str(ret_expr.clone())),
-                    ]));
+            let overlaps = |key: &[usize]| key.starts_with(&dst) || dst.starts_with(key);
+            known.retain(|key, (_, origin)| !overlaps(key) && !overlaps(&origin.key));
+            for (key, name, origin) in writes {
+                if !overlaps(&origin.key) {
+                    known.insert(key, (name, origin));
                 }
-                let mut ret_fields: Vec<(&String, &String)> = field_writes
-                    .iter()
-                    .filter(|((l, _), _)| *l == mir::RETURN_PLACE)
-                    .map(|((_, f), v)| (f, v))
-                    .collect();
-                ret_fields.sort();
-                for (fname, rhs) in ret_fields {
-                    return_equalities.push(Json::obj(vec![
-                        ("lhs", Json::Str(format!("result.{fname}"))),
-                        ("rhs", Json::Str(rhs.clone())),
-                    ]));
-                }
-                break;
             }
-            _ => break,
+        }
+        match data.terminator().kind {
+            TerminatorKind::Goto { target } => bb = target,
+            TerminatorKind::Return => {
+                let encode = |key: PlaceKey| {
+                    Json::Arr(key.into_iter().map(|i| Json::Uint(i as u128)).collect())
+                };
+                return Json::Arr(
+                    known
+                        .into_iter()
+                        .filter(|(key, _)| key[0] == mir::RETURN_PLACE.as_usize())
+                        .map(|(key, (suffix, source))| {
+                            Json::obj(vec![
+                                ("lhs", Json::Str(format!("result{suffix}"))),
+                                ("rhs", Json::Str(source.name)),
+                                ("destination", encode(key)),
+                                ("origin", encode(source.key)),
+                            ])
+                        })
+                        .collect(),
+                );
+            }
+            _ => return empty(),
         }
     }
-
-    Json::Arr(return_equalities)
+    empty()
 }
 
 /// Extract generic source-linked MIR facts for all 7 `#499`/`#528` functional

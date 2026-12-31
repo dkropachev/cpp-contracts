@@ -1,7 +1,6 @@
 //! Unified language-neutral stateful verifier (`contracts_verify::stateful`):
-//! - Language-neutral opaque-sibling struct/builder field-frame verification shared
-//!   across C++ (`members::Equation`), `SharedExpr::StructUpdate`/`FieldProject`,
-//!   and Rust MIR `builder_field_equalities` via constructive `verification/Loans.antt::frame`
+//! - Opaque-sibling field-frame verification for C++ member equations
+//! - Field transfers for Rust MIR return values via `verification/Loans.antt::store`
 //! - Exclusive `&mut` scalar parameters and `&mut self` field projections (`state` maps on `return`)
 //! - Rustc-identified slice/buffer prefix splits (`cursor_split` -> `lower_cursor_split`)
 //! - Atomic scalar RMW events (`atomic_event`) with strict `AtomicOrdering::satisfies` enforcement
@@ -10,6 +9,8 @@
 //! Discharges every supported function through constructive `Loans.antt` / `Scalar.antt`
 //! and real dual-kernel AnTT (`antt` + `antt-core`, zero axioms, zero holes),
 //! enforcing `#219` boundaries and `progress.discharged_by_safety == false`.
+
+mod rust_fields;
 
 use contracts_antt::{AnTTError, AnTTProjectInput, DualKernelVerdict};
 use contracts_frontend_rust::{
@@ -897,7 +898,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
 
 /// Language-neutral specification of a struct/builder field read or update with
 /// arbitrary untouched opaque sibling fields, shared between C++ (`members::Equation`),
-/// `SharedExpr::StructUpdate`/`FieldProject`, and Rust MIR `builder_field_equalities`.
+/// and `SharedExpr::StructUpdate`/`FieldProject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueSiblingFieldSpec {
     pub target_id: String,
@@ -927,7 +928,7 @@ pub struct OpaqueFieldFrameResult {
 /// Discharges field-projection and fluent builder updates preserving arbitrary
 /// opaque sibling fields via constructive `verification/Loans.antt::frame` under
 /// both AnTT kernels (zero axioms, zero holes). Works uniformly for C++
-/// (`members::Equation`), `SharedExpr::StructUpdate`/`FieldProject`, and Rust MIR.
+/// (`members::Equation`) and `SharedExpr::StructUpdate`/`FieldProject`.
 pub fn verify_opaque_sibling_field_frame<E: AnTTExecutor>(
     spec: &OpaqueSiblingFieldSpec,
     engine: &VerificationEngine<E>,
@@ -1112,7 +1113,7 @@ fn collect_and_conjuncts<'a>(expr: &'a str, out: &mut Vec<&'a str>) {
 /// B-1 (#499): Verify functional builder/getter field-equality postconditions
 /// (e.g. `ensures(result.field == value)` or `ensures(result == self.field)`) on
 /// general Rust structs with arbitrary opaque fields via `mir_safety.builder_field_equalities`
-/// and the unified `verify_opaque_sibling_field_frame` (`Loans.antt::frame`) engine.
+/// and the extracted return assignments checked with `Loans.antt::store`.
 pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
@@ -1151,23 +1152,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         return Ok(None);
     }
 
-    let extracted_equalities: Vec<(String, String)> = eqs
-        .iter()
-        .filter_map(|e| {
-            let l = e.get("lhs").and_then(Value::as_str)?;
-            let r = e.get("rhs").and_then(Value::as_str)?;
-            Some((l.to_string(), r.to_string()))
-        })
-        .collect();
-
-    let spec = OpaqueSiblingFieldSpec {
-        target_id: target_id.to_string(),
-        qualified_name: raw.qualified_name.clone(),
-        expected_equalities,
-        extracted_equalities,
-        opaque_sibling_fields: vec!["opaque_sibling".to_string()],
-    };
-    let frame_res = verify_opaque_sibling_field_frame(&spec, engine)?;
+    let frame_res = rust_fields::verify(eqs, &expected_equalities, engine)?;
 
     let active_boundaries = match engine.boundaries() {
         Some((registry, repo_root)) => {
@@ -1195,7 +1180,11 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
     // The independent exit check owns progress analysis. A field
     // equality by itself says nothing about termination of the body.
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
-    let theorem_names = frame_res.theorem_name.into_iter().collect();
+    let theorem_names = frame_res
+        .antt_receipt
+        .as_ref()
+        .map(|r| r.dual_kernel.shown_theorems.clone())
+        .unwrap_or_default();
 
     Ok(Some(TargetVerdict {
         target_id: target_id.to_string(),
