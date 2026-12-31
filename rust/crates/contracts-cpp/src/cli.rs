@@ -34,6 +34,8 @@ pub struct Args {
 /// Subcommands under `contracts cpp`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run the paired generic C++ VC benchmark and emit the sealed JSON report.
+    VcBenchmark,
     /// Run, verify, or inspect anchors for configured C++ executable pilots.
     Pilot(PilotArgs),
 
@@ -320,6 +322,24 @@ pub fn execute_with_contracts_dir(
                     .map_err(|e| e.to_string())?;
             }
             Ok(true)
+        }
+        Command::VcBenchmark => {
+            use contracts_verify::vc::{discover_clang_driver, VcBenchmarkSuite};
+
+            let runner = contracts_antt::AnTTRunner::discover().map_err(|e| e.to_string())?;
+            let clang = discover_clang_driver().map_err(|e| e.to_string())?;
+            let report = VcBenchmarkSuite::standard_systems_cpp_suite()
+                .run(&clang, Some(&runner))
+                .map_err(|e| e.to_string())?;
+            let text = to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+            writeln!(out, "{text}").map_err(|e| e.to_string())?;
+            Ok(report.total > 0
+                && report.buggy_refuted == report.total
+                && report.fixed_verified == report.total
+                && report.dual_kernel_verified_cases == report.total
+                && !report.progress_discharged_by_safety
+                && !report.allow_axioms_used
+                && !report.allow_holes_used)
         }
         Command::Decisions { profile } => {
             let report =

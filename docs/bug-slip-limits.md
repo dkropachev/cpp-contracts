@@ -114,7 +114,7 @@ bug-scan / RFC / incident report
 
 1. **Red first (refutation before fix)**: Never merge a new `//@ provenance bug-regression` or `//@ provenance rfc` contract without observing it **refute** the unfixed implementation with a concrete counterexample. A contract that passes on both the buggy and fixed code is too weak to guard the bug.
 2. **Green second (constructive discharge)**: Apply the fix and verify that the exact same contract discharges with `TheoremStrength::SemanticVcProved` and a sealed `0/0` dual-kernel AnTT receipt (`antt` + `antt-core`).
-3. **Continuous Axis 5 gating**: Run the paired `(buggy, fixed)` refutation benchmark (`VcBenchmarkSuite`) and feed its sealed `vc-refutation-benchmark-report` JSON into `contracts scorecard --vc-benchmark <path> --baseline <prev.json> --fail-on-regression`. Any drop in `vc_bug_refutation_rate` or `fixed_pass_rate` fails the scorecard gate immediately.
+3. **Continuous Axis 5 gating**: Run `contracts --container never cpp vc-benchmark > benchmark.json` with the pinned tools and feed its sealed `vc-refutation-benchmark-report` JSON into `contracts scorecard --vc-benchmark <path> --baseline <prev.json> --fail-on-regression`. Any drop in `vc_bug_refutation_rate` or `fixed_pass_rate` fails the scorecard gate immediately.
 
 ---
 

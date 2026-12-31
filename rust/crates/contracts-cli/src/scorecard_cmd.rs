@@ -542,47 +542,24 @@ fn f4(n: usize) -> usize { n }
         )
         .unwrap();
 
-        fs::write(
-            &bench_ok_path,
-            serde_json::to_string_pretty(&json!({
-                "schema_version": 1,
-                "kind": "vc-refutation-benchmark-report",
-                "suite_name": "systems-cpp-paired-vc-refutation",
-                "total": 16,
-                "buggy_refuted": 16,
-                "fixed_verified": 16,
-                "vc_bug_refutation_rate": 1.0,
-                "fixed_pass_rate": 1.0,
-                "dual_kernel_verified_cases": 16,
-                "allow_axioms_used": false,
-                "allow_holes_used": false,
-                "progress_discharged_by_safety": false,
-                "fingerprint": "b".repeat(64)
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        fs::write(
-            &bench_drop_path,
-            serde_json::to_string_pretty(&json!({
-                "schema_version": 1,
-                "kind": "vc-refutation-benchmark-report",
-                "suite_name": "systems-cpp-paired-vc-refutation",
-                "total": 16,
-                "buggy_refuted": 14,
-                "fixed_verified": 16,
-                "vc_bug_refutation_rate": 0.875,
-                "fixed_pass_rate": 1.0,
-                "dual_kernel_verified_cases": 16,
-                "allow_axioms_used": false,
-                "allow_holes_used": false,
-                "progress_discharged_by_safety": false,
-                "fingerprint": "c".repeat(64)
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        use contracts_verify::vc::{discover_clang_driver, VcBenchmarkSuite};
+        let Ok(runner) = contracts_antt::AnTTRunner::discover() else {
+            assert!(std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none());
+            return;
+        };
+        let report = VcBenchmarkSuite::standard_systems_cpp_suite()
+            .run(&discover_clang_driver().unwrap(), Some(&runner))
+            .unwrap();
+        fs::write(&bench_ok_path, serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut drop = report;
+        for case in &mut drop.cases[..2] {
+            case.buggy_refuted = false;
+        }
+        drop.buggy_refuted -= 2;
+        drop.vc_bug_refutation_rate = drop.buggy_refuted as f64 / drop.total as f64;
+        drop.fingerprint.clear();
+        drop.fingerprint = contracts_schema::canonical_json_sha256(&drop).unwrap();
+        fs::write(&bench_drop_path, serde_json::to_vec(&drop).unwrap()).unwrap();
 
         let cli_base = Cli::parse_from([
             "contracts",
