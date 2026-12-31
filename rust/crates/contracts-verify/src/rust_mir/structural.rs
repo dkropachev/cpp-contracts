@@ -1400,6 +1400,34 @@ fn verify_effects_exits<E: AnTTExecutor>(
         }
     }
 
+    // WS-3: A publicly exported function with a non-trivial `requires(...)` precondition
+    // relies on external callers upholding that precondition and cannot be unconditionally `Proved`.
+    let is_public_api = raw
+        .mir_safety
+        .get("is_public_api")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let non_trivial_requires: Vec<&str> = meta
+        .requires
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.trim().is_empty() && r.trim() != "true")
+        .collect();
+    if is_public_api && !non_trivial_requires.is_empty() {
+        verdict.active_boundaries.push(crate::model::ActiveBoundary {
+            boundary_id: "public-api-caller-precondition".to_string(),
+            category: "caller_precondition".to_string(),
+            reason: "unverified-external-callers".to_string(),
+            assumption_text: format!(
+                "public API function requires external callers to uphold: {}",
+                non_trivial_requires.join(" && ")
+            ),
+        });
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+
     if !extern_matched_boundaries.is_empty() {
         for (id, safety) in &extern_matched_boundaries {
             verdict.active_boundaries.push(crate::model::ActiveBoundary {
@@ -2454,5 +2482,42 @@ mod tests {
                 .unwrap()
                 .expect("exits(unwind) permits extern may_panic as Conditional");
         assert_eq!(v_ext_unwind.proof_status, ProofStatus::Conditional);
+    }
+
+    #[test]
+    fn public_api_non_trivial_requires_caps_verdict_at_conditional() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut pub_fn = dummy_fn();
+        pub_fn.mir_safety = json!({
+            "has_unsafe_block": false,
+            "is_public_api": true,
+            "block_count": 2,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": []
+        });
+        let mut meta = structural_meta();
+        meta.requires = vec!["self.msb_ignore < 64".into()];
+        let v_pub = try_verify_structural_rust_function(&pub_fn, "pub_req", &meta, &engine)
+            .unwrap()
+            .expect("should evaluate public API with requires");
+        assert_eq!(v_pub.proof_status, ProofStatus::Conditional);
+        assert!(v_pub
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "public-api-caller-precondition"));
+
+        let mut priv_fn = pub_fn;
+        priv_fn.mir_safety["is_public_api"] = json!(false);
+        let v_priv = try_verify_structural_rust_function(&priv_fn, "priv_req", &meta, &engine)
+            .unwrap()
+            .expect("private fn with requires remains Proved");
+        assert_eq!(v_priv.proof_status, ProofStatus::Proved);
     }
 }

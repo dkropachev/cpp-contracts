@@ -4628,6 +4628,136 @@ impl BodyFacts {
     }
 }
 
+fn interval_satisfies_cmp(iv: Interval, op: BinOp, val: i128) -> bool {
+    match op {
+        BinOp::Lt => iv.hi < val,
+        BinOp::Le => iv.hi <= val,
+        BinOp::Gt => iv.lo > val,
+        BinOp::Ge => iv.lo >= val,
+        BinOp::Eq => iv.lo == val && iv.hi == val,
+        BinOp::Ne => iv.hi < val || iv.lo > val,
+        _ => false,
+    }
+}
+
+fn check_struct_invariants_on_exit<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+    reachable: &HashSet<BasicBlock>,
+    exit_states: &HashMap<BasicBlock, IntervalState<'tcx>>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut checked_adts: HashSet<rustc_span::def_id::DefId> = HashSet::new();
+
+    // 1. Check `pub`-field soundness on receiver ADT and return ADT (if struct with #[contract_invariant])
+    let mut candidate_targets: Vec<(ty::AdtDef<'tcx>, mir::Local, bool, bool)> = Vec::new(); // (adt, local, is_deref, is_ctor_return)
+
+    // Receiver ADT (for `&mut self` mutators or `&self` methods)
+    if body.arg_count >= 1 {
+        let arg1 = Local::from_usize(1);
+        let arg1_ty = body.local_decls[arg1].ty;
+        match arg1_ty.kind() {
+            TyKind::Ref(_, inner, mutbl) => {
+                if let TyKind::Adt(adt_def, _) = inner.kind() {
+                    if adt_def.is_struct() {
+                        let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, *adt_def);
+                        if !exprs.is_empty() && checked_adts.insert(adt_def.did()) {
+                            violations.extend(safety_analysis::check_adt_invariant_pub_fields(
+                                tcx, *adt_def, &exprs,
+                            ));
+                        }
+                        if mutbl.is_mut() && !exprs.is_empty() {
+                            candidate_targets.push((*adt_def, arg1, true, false));
+                        }
+                    }
+                }
+            }
+            TyKind::Adt(adt_def, _) if adt_def.is_struct() => {
+                let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, *adt_def);
+                if !exprs.is_empty() && checked_adts.insert(adt_def.did()) {
+                    violations.extend(safety_analysis::check_adt_invariant_pub_fields(
+                        tcx, *adt_def, &exprs,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Return ADT (for constructors returning `Self` directly)
+    let ret_ty = body.local_decls[mir::RETURN_PLACE].ty;
+    if let TyKind::Adt(adt_def, _) = ret_ty.kind() {
+        if adt_def.is_struct() {
+            let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, *adt_def);
+            if !exprs.is_empty() {
+                if checked_adts.insert(adt_def.did()) {
+                    violations.extend(safety_analysis::check_adt_invariant_pub_fields(
+                        tcx, *adt_def, &exprs,
+                    ));
+                }
+                candidate_targets.push((*adt_def, mir::RETURN_PLACE, false, true));
+            }
+        }
+    }
+
+    // 2. Verify each invariant conjunct holds at every reachable Return block
+    if candidate_targets.is_empty() {
+        return violations;
+    }
+    let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
+    let _ = typing_env;
+
+    for bb in body.basic_blocks.indices() {
+        if !reachable.contains(&bb) {
+            continue;
+        }
+        if !matches!(body.basic_blocks[bb].terminator().kind, TerminatorKind::Return) {
+            continue;
+        }
+        let Some(st) = exit_states.get(&bb) else {
+            continue;
+        };
+        for &(adt_def, local, is_deref, _is_ctor) in &candidate_targets {
+            let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, adt_def);
+            let variant = adt_def.non_enum_variant();
+            for expr in exprs {
+                for hint in safety_analysis::parse_bound_conjuncts_public(&expr) {
+                    if let safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } = hint {
+                        let Some(fname) = name.strip_prefix("self.") else {
+                            continue;
+                        };
+                        let Some((fidx, field)) = variant
+                            .fields
+                            .iter_enumerated()
+                            .find(|(_, f)| f.name.as_str() == fname)
+                        else {
+                            continue;
+                        };
+                        let field_ty = tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
+                        let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                        let iv_opt = st
+                            .get_bound(place)
+                            .or_else(|| int_type_bounds(tcx, field_ty));
+                        let ok = iv_opt.is_some_and(|iv| interval_satisfies_cmp(iv, op, val));
+                        if !ok {
+                            let iv_desc = iv_opt
+                                .map(|iv| format!("[{}, {}]", iv.lo, iv.hi))
+                                .unwrap_or_else(|| "unknown".into());
+                            violations.push(format!(
+                                "struct invariant `{expr}` not established on exit at bb{}: `{name}` has interval {iv_desc}",
+                                bb.index()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    violations
+}
+
 fn extract_mir_safety<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
@@ -4687,6 +4817,7 @@ fn extract_mir_safety<'tcx>(
     let mut closures: Vec<LocalDefId> = Vec::new();
     let mut coroutine_bodies: Vec<LocalDefId> = Vec::new();
     let mut coroutine_resume_guards: usize = 0;
+    let mut call_sites: Vec<Json> = Vec::new();
 
     for bb in body.basic_blocks.indices() {
         if !reachable.contains(&bb) {
@@ -4817,6 +4948,144 @@ fn extract_mir_safety<'tcx>(
                             *callee_id,
                             callee_args_ref,
                         );
+                        // WS-3: Capture call-site argument intervals, struct-field intervals,
+                        // and pairwise relational bounds for non-sysroot callees so the
+                        // inter-procedural verifier can check callee `requires(...)`.
+                        let callee_krate = tcx.crate_name(callee_id.krate);
+                        if !matches!(
+                            callee_krate.as_str(),
+                            "core" | "alloc" | "std" | "proc_macro"
+                        ) {
+                            let st_opt = exit_states.get(&bb);
+                            let mut arg_entries = Vec::with_capacity(args.len());
+                            let mut arg_places: Vec<Option<IntervalPlace>> =
+                                Vec::with_capacity(args.len());
+                            for arg in args.iter() {
+                                let arg_ty = arg.node.ty(body, tcx);
+                                let pk = match &arg.node {
+                                    Operand::Copy(p) | Operand::Move(p) => place_key(*p),
+                                    _ => None,
+                                };
+                                arg_places.push(pk);
+                                let iv_json = st_opt
+                                    .and_then(|st| eval_operand_interval(tcx, body, st, &arg.node))
+                                    .or_else(|| int_type_bounds(tcx, arg_ty))
+                                    .map(|iv| {
+                                        Json::Arr(vec![
+                                            Json::Str(iv.lo.to_string()),
+                                            Json::Str(iv.hi.to_string()),
+                                        ])
+                                    })
+                                    .unwrap_or(Json::Null);
+
+                                // Extract scalar field intervals if arg is a struct or &/&mut struct
+                                let mut field_entries: Vec<(String, Json)> = Vec::new();
+                                let (inner_ty, via_ref) = match arg_ty.kind() {
+                                    TyKind::Ref(_, inner, _) => (*inner, true),
+                                    _ => (arg_ty, false),
+                                };
+                                if let TyKind::Adt(adt_def, _) = inner_ty.kind() {
+                                    if adt_def.is_struct() {
+                                        let root_local = match &arg.node {
+                                            Operand::Copy(p) | Operand::Move(p) => {
+                                                let base = p.local;
+                                                st_opt
+                                                    .and_then(|st| {
+                                                        st.get_ref_origin(IntervalPlace::Local(
+                                                            base,
+                                                        ))
+                                                    })
+                                                    .unwrap_or(base)
+                                            }
+                                            _ => mir::RETURN_PLACE,
+                                        };
+                                        let orig_local = match &arg.node {
+                                            Operand::Copy(p) | Operand::Move(p) => Some(p.local),
+                                            _ => None,
+                                        };
+                                        for (fidx, field) in
+                                            adt_def.non_enum_variant().fields.iter_enumerated()
+                                        {
+                                            let fty = tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
+                                            let Some(type_iv) = int_type_bounds(tcx, fty) else {
+                                                continue;
+                                            };
+                                            let f_iv = st_opt
+                                                .and_then(|st| {
+                                                    let p1 = IntervalPlace::Field(
+                                                        root_local,
+                                                        false,
+                                                        fidx.as_u32(),
+                                                    );
+                                                    let p2 = IntervalPlace::Field(
+                                                        root_local,
+                                                        true,
+                                                        fidx.as_u32(),
+                                                    );
+                                                    st.get_bound(p1)
+                                                        .or_else(|| st.get_bound(p2))
+                                                        .or_else(|| {
+                                                            orig_local.and_then(|ol| {
+                                                                st.get_bound(IntervalPlace::Field(
+                                                                    ol,
+                                                                    via_ref,
+                                                                    fidx.as_u32(),
+                                                                ))
+                                                            })
+                                                        })
+                                                })
+                                                .unwrap_or(type_iv);
+                                            field_entries.push((
+                                                field.name.as_str().to_string(),
+                                                Json::Arr(vec![
+                                                    Json::Str(f_iv.lo.to_string()),
+                                                    Json::Str(f_iv.hi.to_string()),
+                                                ]),
+                                            ));
+                                        }
+                                    }
+                                }
+                                let mut a_obj = vec![("interval", iv_json)];
+                                if !field_entries.is_empty() {
+                                    a_obj.push((
+                                        "fields",
+                                        Json::Obj(field_entries.into_iter().collect()),
+                                    ));
+                                }
+                                arg_entries.push(Json::obj(a_obj));
+                            }
+                            let mut arg_rels = Vec::new();
+                            if let Some(st) = st_opt {
+                                for i in 0..arg_places.len() {
+                                    let Some(pi) = arg_places[i] else { continue };
+                                    for j in 0..arg_places.len() {
+                                        if i == j {
+                                            continue;
+                                        }
+                                        let Some(pj) = arg_places[j] else { continue };
+                                        if rel_proves_le(st, pi, pj, 1) {
+                                            arg_rels.push(Json::Arr(vec![
+                                                Json::Uint(i as u128),
+                                                Json::Uint(j as u128),
+                                                Json::Int(1),
+                                            ]));
+                                        } else if rel_proves_le(st, pi, pj, 0) {
+                                            arg_rels.push(Json::Arr(vec![
+                                                Json::Uint(i as u128),
+                                                Json::Uint(j as u128),
+                                                Json::Int(0),
+                                            ]));
+                                        }
+                                    }
+                                }
+                            }
+                            call_sites.push(Json::obj(vec![
+                                ("block", Json::Uint(bb.index() as u128)),
+                                ("callee", Json::Str(qname.clone())),
+                                ("args", Json::Arr(arg_entries)),
+                                ("arg_rels", Json::Arr(arg_rels)),
+                            ]));
+                        }
                         // B-3 (#501) + WS-2: Relational/interval precondition discharge for
                         // `split_at`/`split_at_mut` (`mid <= slice.len`) and non-zero chunk/window
                         // slice iterators (`windows`, `chunks*`, `rchunks*` with `size >= 1`).
@@ -5002,8 +5271,45 @@ fn extract_mir_safety<'tcx>(
         &discharged_assert_blocks,
     );
 
+    let invariant_exit_violations = if !is_coroutine_body {
+        check_struct_invariants_on_exit(tcx, local_def_id, body, &reachable, &exit_states)
+    } else {
+        Vec::new()
+    };
+
+    let param_names: Vec<Json> = if matches!(
+        tcx.def_kind(local_def_id),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) {
+        tcx.fn_arg_idents(local_def_id)
+            .iter()
+            .enumerate()
+            .map(|(idx, id_opt)| {
+                let s = id_opt
+                    .map(|id| id.name.to_string())
+                    .unwrap_or_else(|| format!("arg{idx}"));
+                Json::Str(s)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_public_api = !is_coroutine_body
+        && matches!(
+            tcx.def_kind(local_def_id),
+            rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+        )
+        && tcx.effective_visibilities(()).is_exported(local_def_id);
+
     Json::obj(vec![
         ("has_unsafe_block", Json::Bool(has_unsafe_block)),
+        ("is_public_api", Json::Bool(is_public_api)),
+        ("param_names", Json::Arr(param_names)),
+        ("call_sites", Json::Arr(call_sites)),
+        (
+            "invariant_exit_violations",
+            Json::Arr(invariant_exit_violations.into_iter().map(Json::Str).collect()),
+        ),
         ("mir_sha256", Json::Str(mir_sha256)),
         ("covariant_lifetime_erasure", covariant_lifetime_erasure),
         ("mem_forget_paths", Json::Arr(mem_forget_paths)),

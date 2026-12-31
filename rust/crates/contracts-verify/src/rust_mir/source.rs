@@ -528,6 +528,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
             std::collections::BTreeSet::new()
         };
         crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_names);
+        crate::rust_mir::closure::verify_call_site_preconditions(&mut verdicts, &[report]);
         // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
         // (promotes pure acyclic caller chains from Conditional to Proved).
         crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);

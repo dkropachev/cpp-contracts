@@ -2042,6 +2042,99 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
     }
 }
 
+pub(crate) fn parse_bound_conjuncts_public(expr: &str) -> Vec<ParsedBoundHint> {
+    let mut out = Vec::new();
+    parse_bound_conjuncts(expr, &mut out);
+    out
+}
+
+/// Extract all `#[contract_invariant(...)]` expressions attached to a local ADT.
+#[allow(deprecated)]
+pub(crate) fn extract_adt_invariant_exprs(
+    tcx: TyCtxt<'_>,
+    adt_def: ty::AdtDef<'_>,
+) -> Vec<String> {
+    let mut exprs = Vec::new();
+    let Some(adt_local) = adt_def.did().as_local() else {
+        return exprs;
+    };
+    for attr in tcx.get_all_attrs(adt_local) {
+        let Some(doc_sym) = attr.doc_str() else {
+            continue;
+        };
+        let Some(encoded) = doc_sym
+            .as_str()
+            .strip_prefix("cpp-contracts-invariant:v1:")
+        else {
+            continue;
+        };
+        let Some(bytes) = decode_base64(encoded) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Some(val) = parse_mini_json(&text) else {
+            continue;
+        };
+        if let Some(expr) = val
+            .as_obj()
+            .and_then(|o| o.get("invariant"))
+            .and_then(MiniJson::as_str)
+        {
+            exprs.push(expr.to_string());
+        }
+    }
+    exprs
+}
+
+/// Reject `#[contract_invariant(...)]` clauses that reference `pub` struct fields
+/// (which external code can mutate directly without invoking constructors or methods).
+pub(crate) fn check_adt_invariant_pub_fields(
+    tcx: TyCtxt<'_>,
+    adt_def: ty::AdtDef<'_>,
+    exprs: &[String],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if !adt_def.is_struct() || exprs.is_empty() {
+        return violations;
+    }
+    let variant = adt_def.non_enum_variant();
+    let adt_name = tcx.def_path_str(adt_def.did());
+    for expr in exprs {
+        let mut hints = Vec::new();
+        parse_bound_conjuncts(expr, &mut hints);
+        let mut referenced_fields: Vec<String> = Vec::new();
+        for h in hints {
+            match h {
+                ParsedBoundHint::ConstCmp { name, .. } => {
+                    if let Some(f) = name.strip_prefix("self.") {
+                        referenced_fields.push(f.to_string());
+                    }
+                }
+                ParsedBoundHint::PlaceCmp { lhs, rhs, .. } => {
+                    if let Some(f) = lhs.strip_prefix("self.") {
+                        referenced_fields.push(f.to_string());
+                    }
+                    if let Some(f) = rhs.strip_prefix("self.") {
+                        referenced_fields.push(f.to_string());
+                    }
+                }
+            }
+        }
+        for fname in referenced_fields {
+            if let Some(field) = variant.fields.iter().find(|f| f.name.as_str() == fname) {
+                if field.vis.is_public() {
+                    violations.push(format!(
+                        "`{adt_name}` #[contract_invariant({expr})] references `pub` field `{fname}` which cannot be enforced against external mutation"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
 /// Extract scalar/relational bound hints from `requires(...)` clauses in `contract_docs`
 /// and from `#[contract_invariant(...)]` on the receiver ADT (if this is a method).
 #[allow(deprecated)]
@@ -2082,27 +2175,8 @@ pub(crate) fn extract_entry_bound_hints(
                 self_ty = *inner;
             }
             if let TyKind::Adt(adt_def, _) = self_ty.kind() {
-                if let Some(adt_local) = adt_def.did().as_local() {
-                    for attr in tcx.get_all_attrs(adt_local) {
-                        let Some(doc_sym) = attr.doc_str() else {
-                            continue;
-                        };
-                        let Some(encoded) = doc_sym.as_str().strip_prefix("cpp-contracts-invariant:v1:") else {
-                            continue;
-                        };
-                        let Some(bytes) = decode_base64(encoded) else {
-                            continue;
-                        };
-                        let Ok(text) = String::from_utf8(bytes) else {
-                            continue;
-                        };
-                        let Some(val) = parse_mini_json(&text) else {
-                            continue;
-                        };
-                        if let Some(expr) = val.as_obj().and_then(|o| o.get("invariant")).and_then(MiniJson::as_str) {
-                            parse_bound_conjuncts(expr, &mut hints);
-                        }
-                    }
+                for expr in extract_adt_invariant_exprs(tcx, *adt_def) {
+                    parse_bound_conjuncts(&expr, &mut hints);
                 }
             }
         }
