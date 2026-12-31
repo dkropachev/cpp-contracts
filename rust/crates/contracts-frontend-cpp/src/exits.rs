@@ -3814,21 +3814,19 @@ fn inspect_chunk(
 fn scan_chunk_last_loc(part: &str, cur_file: &mut String, cur_line: &mut Option<u64>) {
     // Fast linear scan over raw JSON lines to keep Clang's delta-encoded
     // file/line cursor accurate across skipped top-level declarations.
-    // Clang's includedFrom object describes the includer. Its file is not
-    // the current spelling or expansion location. Use the same indentation
-    // convention as the top-level stream splitter to skip the entire object.
-    let mut includer_indent = None;
+    let mut include_indent = None;
     for l in part.lines() {
         let t = l.trim_start();
-        let indent = l.len() - t.len();
-        if let Some(start) = includer_indent {
-            if indent == start && t.starts_with('}') {
-                includer_indent = None;
+        // The include stack names the includer, not the source location
+        // inherited by the next declaration when Clang omits its file.
+        if let Some(indent) = include_indent {
+            if t.starts_with('}') && l.len() - t.len() <= indent {
+                include_indent = None;
             }
             continue;
         }
         if t == "\"includedFrom\": {" {
-            includer_indent = Some(indent);
+            include_indent = Some(l.len() - t.len());
             continue;
         }
         if let Some(rest) = t.strip_prefix("\"file\": \"") {
@@ -4459,34 +4457,44 @@ mod tests {
     }
 
     #[test]
-    fn streamed_declarations_keep_the_included_file_across_skipped_chunks() {
-        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none()
-            && std::process::Command::new("clang++")
-                .arg("--version")
-                .output()
-                .is_err()
-        {
-            return;
-        }
+    fn generated_and_ordinary_lowering_follow_the_same_live_body() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let header = "extern int first;\nvoid second() noexcept {}\n";
-        let probe = root.join("probe.cc");
-        std::fs::write(root.join("api.hh"), header).unwrap();
-        std::fs::write(&probe, "#include \"api.hh\"\n").unwrap();
-        let output = std::process::Command::new("clang++")
-            .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json"])
-            .arg(&probe)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let offset = header.find("second").unwrap();
-        let method = target_block("second()", "clang:second", "api.hh", 2, 6, offset);
-        let wrong = target_block("second()", "clang:wrong", "probe.cc", 2, 6, offset);
-        let found =
-            extract_from_reader(&root, output.stdout.as_slice(), &[&method, &wrong]).unwrap();
-        assert!(found.get("clang:second").is_some_and(|s| s.has_body));
-        assert!(!found.contains_key("clang:wrong"));
+        let file = "output.cc";
+        let path = root.join(file);
+        let mut target = target_block("answer()", "clang:answer", file, 1, 5, 4);
+        target.bind.canonical_signature = "int () noexcept".into();
+        let lower = |statement: &str| {
+            let text = format!("int answer() noexcept {{ {statement} }}\n");
+            std::fs::write(&path, &text).unwrap();
+            let digest = contracts_schema::sha256_bytes(text.as_bytes());
+            let output = std::process::Command::new("clang++")
+                .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let ast = std::str::from_utf8(&output.stdout).unwrap();
+            let generated = extract_generated(&path, file, ast, &[&target]).unwrap();
+            let ordinary = extract(&root, ast, &[&target]).unwrap();
+            let summary = &generated.summaries["clang:answer"];
+            assert!(summary.has_body);
+            let mut stale = target.clone();
+            stale.bind.canonical_signature = "bool () noexcept".into();
+            assert!(summary.matched_definition(&stale).is_err());
+            let a = summary.lower_definition(&target, "dev", &digest).unwrap();
+            let b = ordinary["clang:answer"]
+                .lower_definition(&target, "dev", &digest)
+                .unwrap();
+            assert_eq!(a.compute_fingerprint().unwrap(), b.compute_fingerprint().unwrap());
+            a
+        };
+        let first = lower("return 1;");
+        let second = lower("return 2;");
+        assert!(!first.has_unsupported_constructs());
+        assert_ne!(first.compute_fingerprint().unwrap(), second.compute_fingerprint().unwrap());
+        assert_ne!(first.blocks, second.blocks);
+        assert!(lower("asm volatile(\"\"); return 1;").has_unsupported_constructs());
     }
 
     #[test]
@@ -4700,6 +4708,38 @@ mod tests {
         let dump = format!("{}\n", serde_json::to_string_pretty(&ast).unwrap());
         let out = extract(root, &dump, &[&t]).unwrap();
         assert!(!out.contains_key("clang:id1"));
+    }
+
+    #[test]
+    fn sibling_declarations_in_an_include_keep_their_actual_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let header = "void first() noexcept {}\nvoid second() noexcept {}\n";
+        std::fs::write(root.join("ops.hh"), header).unwrap();
+        let unit = root.join("probe.cc");
+        std::fs::write(&unit, "#include \"ops.hh\"\n").unwrap();
+        let output = std::process::Command::new("clang++")
+            .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(&unit)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let target = target_block(
+            "second()",
+            "clang:second",
+            "ops.hh",
+            2,
+            6,
+            header.find("second").unwrap(),
+        );
+        let ast = std::str::from_utf8(&output.stdout).unwrap();
+        let found = extract(&root, ast, &[&target]).unwrap();
+        assert!(found
+            .get("clang:second")
+            .is_some_and(|summary| summary.has_body));
+        let mut wrong_file = target;
+        wrong_file.bind.owner.file = "probe.cc".into();
+        assert!(extract(&root, ast, &[&wrong_file]).unwrap().is_empty());
     }
 
     #[test]

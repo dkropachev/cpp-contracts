@@ -161,6 +161,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-pub".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::api".into(),
                     kind: "Fn".into(),
@@ -186,6 +187,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-trait".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::Trait::op".into(),
                     kind: "AssocFn".into(),
@@ -204,6 +206,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-impl".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::Impl::op".into(),
                     kind: "AssocFn".into(),
@@ -671,6 +674,8 @@ version = "0.1.0"
 edition = "2021"
 [lib]
 path = "lib.rs"
+[lints.rust]
+unexpected_cfgs = {{ level = "deny", check-cfg = ["cfg(coverage_dev_only)", "cfg(coverage_release_only)"] }}
 [dependencies]
 cpp-contracts-macros = {{ path = {macros:?} }}
 "#
@@ -680,6 +685,10 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     fs::write(
         dir.join("lib.rs"),
         r#"
+#[cfg(coverage_dev_only)]
+pub fn dev_only() {}
+#[cfg(coverage_release_only)]
+pub fn release_only() {}
 pub trait Identity { fn identity(x: u32) -> u32; }
 impl Identity for u8 { fn identity(x: u32) -> u32 { x } }
 pub fn identity(x: u32) -> u32 { x }
@@ -739,11 +748,36 @@ cpp_contracts_macros::extern_contract! {
         vec!["coverage-tables".into()],
     );
     config.driver_binary = Some(driver.path.clone());
+    config
+        .set_profile_flags("dev", &["coverage_dev_only".into()], &[])
+        .unwrap();
+    config
+        .set_profile_flags("release", &[], &["--cfg=coverage_release_only".into()])
+        .unwrap();
+    assert!(config.set_profile_flags("release", &[], &[]).is_err());
     let report = inventory_workspace_coverage(&config).unwrap();
     for profile in &report.profiles {
+        let names: Vec<_> = profile
+            .definitions
+            .values()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            names.contains(&"coverage_tables::dev_only"),
+            profile.id == "dev"
+        );
+        assert_eq!(
+            names.contains(&"coverage_tables::release_only"),
+            profile.id == "release"
+        );
         let mut annotated = 0;
-        for row in profile.definitions.values() {
+        for (hash, row) in &profile.definitions {
+            let unit = &profile.invocations[&row.unit];
+            let id = contracts_frontend_rust::rust_definition_id(&unit.crate_name, hash, &row.name)
+                .unwrap();
+            assert!(id.starts_with("rustc:"));
             if row.implements.is_some() {
+                assert_eq!(row.source_file, "lib.rs");
                 assert_eq!(row.annotation.as_ref().unwrap().len(), 64);
                 annotated += 1;
             } else {

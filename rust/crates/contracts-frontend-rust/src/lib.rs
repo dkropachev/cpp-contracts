@@ -37,7 +37,7 @@ pub use coverage::{
 };
 pub use driver::{
     build_driver_plan, encode_cargo_rustflags, ensure_driver_built, execute_coverage_plan,
-    execute_driver_plan, generate_random_nonce, native_frontend_identity, parse_driver_output,
+    execute_driver_plan, generate_random_nonce, native_frontend_identity, parse_driver_output, rust_definition_id,
     read_coverage_directory, verify_driver_toolchain_match, verify_toolchain, ContractMetadata,
     CoveragePlanExecution, CoverageReceiptFile, Dependency, DriverConfig, DriverInvocationPlan, DriverMode,
     ExcludedDeriveSpec, FrontendIdentity, Parameter, PinnedDriver, ProgressClauseSpec,

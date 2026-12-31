@@ -479,6 +479,8 @@ pub struct CoverageExpansion {
 /// One definition entry in a profile's coverage inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageDefinition {
+    /// Same compiler span as the proof extractor, including macro expansion sites.
+    pub source_file: String,
     pub unit: String,
     pub name: String,
     pub kind: String,
@@ -1047,6 +1049,8 @@ pub struct WorkspaceCoverageConfig {
     pub toolchain: String,
     pub driver_binary: Option<PathBuf>,
     pub verify_unit_graph: bool,
+    /// Cargo profile to its validated CARGO_ENCODED_RUSTFLAGS value.
+    profile_flags: BTreeMap<String, Option<String>>,
 }
 
 impl WorkspaceCoverageConfig {
@@ -1064,7 +1068,34 @@ impl WorkspaceCoverageConfig {
             toolchain: PINNED_NIGHTLY.to_string(),
             driver_binary: None,
             verify_unit_graph: true,
+            profile_flags: BTreeMap::new(),
         }
+    }
+
+    /// A single inventory build cannot attest two different flag sets.
+    pub fn set_profile_flags(
+        &mut self,
+        profile: &str,
+        cfgs: &[String],
+        rustflags: &[String],
+    ) -> Result<(), RustFrontendError> {
+        let flags = crate::driver::encode_cargo_rustflags(cfgs, rustflags)?;
+        if !matches!(profile, "dev" | "release") {
+            return Err(RustFrontendError::Coverage(format!(
+                "unsupported coverage profile {profile}"
+            )));
+        }
+        if self
+            .profile_flags
+            .get(profile)
+            .is_some_and(|previous| previous != &flags)
+        {
+            return Err(RustFrontendError::Coverage(format!(
+                "conflicting compiler flags for Cargo profile {profile}"
+            )));
+        }
+        self.profile_flags.insert(profile.to_owned(), flags);
+        Ok(())
     }
 }
 
@@ -1358,6 +1389,10 @@ pub fn inventory_workspace_coverage(
             path: work_base.clone(),
             source,
         })?;
+        let mut profile_env = base_env.clone();
+        if let Some(Some(flags)) = config.profile_flags.get(profile_name) {
+            profile_env.insert("CARGO_ENCODED_RUSTFLAGS".into(), flags.clone());
+        }
         let profile_res = run_single_coverage_profile(
             &root,
             &manifest,
@@ -1370,7 +1405,7 @@ pub fn inventory_workspace_coverage(
             &features,
             !config.no_default_features,
             &config.toolchain,
-            &base_env,
+            &profile_env,
             &tc_info.sysroot,
             config.verify_unit_graph,
         );
@@ -1421,6 +1456,20 @@ pub fn inventory_workspace_coverage(
     validate_coverage_header(&report)?;
     report.fingerprint = report.compute_fingerprint()?;
     Ok(report)
+}
+
+/// Prefer the full body span for functions. The graph also inventories
+/// declarations and compiler-generated nodes with only a definition span.
+pub fn coverage_source_file(definition: &Value) -> Result<String, RustFrontendError> {
+    let source = match definition.get("scalar").filter(|s| !s.is_null()) {
+        Some(scalar) => &scalar["source"],
+        None => &definition["source"],
+    };
+    source["begin"]["file"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| RustFrontendError::Coverage("missing definition source file".into()))
 }
 
 fn coverage_annotation(definition: &Value) -> Result<Option<String>, RustFrontendError> {
@@ -1904,6 +1953,7 @@ fn run_single_coverage_profile(
                 definitions.insert(
                     id,
                     CoverageDefinition {
+                        source_file: coverage_source_file(d)?,
                         unit: unit.clone(),
                         name: d
                             .get("name")

@@ -2932,6 +2932,7 @@ demo-client = { version = "1.0", default-features = false, features = ["rustls",
         // 2. Call-graph & unpinned feature shrinking on a synthetic ProfileCoverage + FIM
         let mk_def = |unit: &str, name: &str, vis: Option<&str>, uses: Vec<CoverageUseEdge>| {
             CoverageDefinition {
+                source_file: "src/lib.rs".into(),
                 unit: unit.to_string(),
                 name: name.to_string(),
                 kind: "Fn".to_string(),

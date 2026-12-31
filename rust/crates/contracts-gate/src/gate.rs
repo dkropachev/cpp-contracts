@@ -749,7 +749,6 @@ struct LiveTargetInfo {
     qualified_name: String,
     source_file: String,
     status: AnnotationStatus,
-    require_exact_source_file: bool,
 }
 
 type LiveTargetsByProfile = BTreeMap<String, BTreeMap<String, LiveTargetInfo>>;
@@ -882,11 +881,13 @@ fn match_rust_coverage_profile<'a>(
     None
 }
 
+type RustExpansion = (LiveTargetsByProfile, usize, usize, usize, Vec<GateBlocker>);
+
 fn expand_live_rust_targets_by_profile(
     cov: &WorkspaceCoverageReport,
     declared_profiles: &[String],
     declared_map: &BTreeMap<String, ProfileConfig>,
-) -> (LiveTargetsByProfile, usize, usize, usize, Vec<GateBlocker>) {
+) -> Result<RustExpansion, GateError> {
     let mut per_profile: LiveTargetsByProfile = BTreeMap::new();
     let mut total_expanded = 0usize;
     let mut unique_defs: BTreeMap<String, AnnotationStatus> = BTreeMap::new();
@@ -907,7 +908,16 @@ fn expand_live_rust_targets_by_profile(
                 );
             }
             Some(prof) => {
-                for (def_id, def) in &prof.definitions {
+                for (hash, def) in &prof.definitions {
+                    let unit = prof.invocations.get(&def.unit).ok_or_else(|| {
+                        GateError::Integrity(format!("missing compiler unit for {hash}"))
+                    })?;
+                    let def_id = contracts_frontend_rust::rust_definition_id(
+                        &unit.crate_name,
+                        hash,
+                        &def.name,
+                    )
+                    .map_err(|e| GateError::Integrity(e.to_string()))?;
                     let status = if def
                         .annotation
                         .as_deref()
@@ -927,9 +937,8 @@ fn expand_live_rust_targets_by_profile(
                         def_id.clone(),
                         LiveTargetInfo {
                             qualified_name: def.name.clone(),
-                            source_file: def.unit.clone(),
+                            source_file: def.source_file.clone(),
                             status,
-                            require_exact_source_file: false,
                         },
                     );
                     total_expanded += 1;
@@ -944,7 +953,7 @@ fn expand_live_rust_targets_by_profile(
         .filter(|&&s| s == AnnotationStatus::Ready)
         .count();
     let pending = unique_defs.len() - ready;
-    (per_profile, total_expanded, ready, pending, blockers)
+    Ok((per_profile, total_expanded, ready, pending, blockers))
 }
 
 fn has_live_rust_sources(
@@ -1034,7 +1043,6 @@ fn expand_live_targets_by_profile(
                         qualified_name: tgt.qualified_name.clone(),
                         source_file: sc.source_relpath.clone(),
                         status: tgt.status,
-                        require_exact_source_file: true,
                     },
                 );
                 total_expanded += 1;
@@ -1167,7 +1175,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         if let Some(ref cov) = rust_coverage {
             using_rust_inventory = true;
             let (rust_by_profile, rust_expanded, rust_ready, rust_pending, rust_blockers) =
-                expand_live_rust_targets_by_profile(cov, &declared_profiles, declared_map);
+                expand_live_rust_targets_by_profile(cov, &declared_profiles, declared_map)?;
             live_by_profile = rust_by_profile;
             expanded_entries = rust_expanded;
             annotation_readiness.total_targets = rust_ready + rust_pending;
@@ -1964,7 +1972,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 None => {
                     missing_live += 1;
                     if missing_live <= 20 {
-                        let source_kind = if live_t.require_exact_source_file {
+                        let source_kind = if !using_rust_inventory {
                             "live sidecar target"
                         } else {
                             "live Rust definition"
@@ -1986,10 +1994,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     if using_rust_inventory {
                         matched_reported_ids.insert(rep.target_id);
                     }
-                    // Enforce exact qualified_name (and source_file for sidecars) to prevent spoofing!
                     if rep.qualified_name != live_t.qualified_name
-                        || (live_t.require_exact_source_file
-                            && rep.source_file != &live_t.source_file)
+                        || rep.source_file != &live_t.source_file
                     {
                         return Err(GateError::Integrity(format!(
                             "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live inventory has (`{}`, `{}`)",
@@ -2028,11 +2034,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     *verdict_counts.entry(outcome.to_string()).or_insert(0) += 1;
                     all_verdicts.insert(outcome);
 
-                    let boundary_file = if live_t.require_exact_source_file {
-                        live_t.source_file.as_str()
-                    } else {
-                        rep.source_file
-                    };
+                    let boundary_file = live_t.source_file.as_str();
                     let needs_boundary_match = req.boundary_report.is_none()
                         || matches!(outcome, ProofStatus::Proved | ProofStatus::AssumedBoundary);
                     let matched = if needs_boundary_match {
