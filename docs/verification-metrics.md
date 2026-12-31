@@ -69,6 +69,13 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 
 ## Axis 6 — Specification adequacy
 
+The scorecard reconciles candidates, approvals and mutation totals with
+the individual receipts. `expectation_coverage` includes the number of
+expectation and profile pairs, missing campaigns, skipped sites, outcome
+counts and gate gaps. A zero denominator is unmeasured. A smaller mutation
+inventory or more unresolved outcomes require baseline review. These
+consistency checks do not replace fresh replay of the report.
+
 The C++ scorecard reads `expectations.adequacy` from the gate report. Compare the following counts separately. Zero counts in a report without expectation evidence convey no assurance.
 
 | Counts | Interpretation |

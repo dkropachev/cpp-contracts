@@ -7,6 +7,8 @@
 //! - `allow_axioms_used == true` or `allow_holes_used == true`,
 //! - `unconditional_proved == true` under active `#219` boundaries.
 
+mod adequacy;
+pub use adequacy::ExpectationCoverage;
 use crate::GateError;
 use contracts_schema::{canonical_json_sha256, to_pretty_canonical_json_string};
 use contracts_sidecar::{SpecProvenanceSummary, SpecRichnessSummary};
@@ -166,6 +168,7 @@ pub struct IntegrityMetrics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationScorecard {
+    pub expectation_coverage: ExpectationCoverage,
     pub adequacy: contracts_schema::expectations::Adequacy,
     pub schema_version: u32,
     pub kind: String,
@@ -1038,13 +1041,10 @@ pub fn build_scorecard_from_reports(
     let implemented_definitions = total_targets.saturating_sub(l0_declaration_only);
     let checked_definitions = checked_targets.saturating_sub(l0_declaration_only);
 
+    let (adequacy, expectation_coverage) = adequacy::reconcile(gate)?;
     let mut card = VerificationScorecard {
-        adequacy: gate
-            .pointer("/expectations/adequacy")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default(),
+        adequacy,
+        expectation_coverage,
         schema_version: SCORECARD_SCHEMA_VERSION,
         kind: SCORECARD_KIND.to_string(),
         project_name: inferred_name,
@@ -1870,6 +1870,7 @@ fn build_rust_verification_scorecard(
 
     let mut card = VerificationScorecard {
         adequacy: Default::default(),
+        expectation_coverage: Default::default(),
         schema_version: SCORECARD_SCHEMA_VERSION,
         kind: SCORECARD_KIND.to_string(),
         project_name: inferred_name,
@@ -2149,7 +2150,9 @@ pub fn compare_scorecards(
     }
 
     let (now, prior) = (&current.adequacy, &baseline.adequacy);
-    if now.candidates < prior.candidates
+    if current.expectation_coverage.regressed(&baseline.expectation_coverage)
+        || now.required_mutations < prior.required_mutations
+        || now.candidates < prior.candidates
         || now.candidates.saturating_sub(now.approvals)
             > prior.candidates.saturating_sub(prior.approvals)
         || now
@@ -2570,9 +2573,13 @@ pub fn render_scorecard_markdown(
         ));
     }
     out.push_str(&format!(
-        "\n### Axis 6 — Specification adequacy\n\n{}\n",
+        "\n### Axis 6 — Specification adequacy\n\n{}\n\n{}\n",
+        card.expectation_coverage.summary(&card.adequacy),
         json!(card.adequacy)
     ));
+    for gap in &card.expectation_coverage.gaps {
+        out.push_str(&format!("- {}\n", gap.replace('\n', " ")));
+    }
     out
 }
 
@@ -2768,7 +2775,11 @@ pub fn render_scorecard_table(
             lines.push(format!("    REGRESSION: {r}"));
         }
     }
-    lines.push(format!("  6. Adequacy     {}", json!(card.adequacy)));
+    lines.push(format!("  6. Adequacy     {}", card.expectation_coverage.summary(&card.adequacy)));
+    lines.push(format!("                  {}", json!(card.adequacy)));
+    for gap in &card.expectation_coverage.gaps {
+        lines.push(format!("    Gap    {gap}"));
+    }
     lines.join("\n") + "\n"
 }
 
