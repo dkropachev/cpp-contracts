@@ -1342,7 +1342,7 @@ pub enum ExecCommand {
         #[arg(long)]
         antt_root: Option<PathBuf>,
     },
-    /// Run generic Rust M2 executable assurance across dev and release (#505 C-4)
+    /// Check Rust M2 artifact accounting across dev and release (#505 C-4)
     Rust {
         /// Cargo manifest path (`Cargo.toml`)
         #[arg(long)]
