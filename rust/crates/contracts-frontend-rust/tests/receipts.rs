@@ -517,6 +517,46 @@ fn real_cargo_wrapper() {
             out.push(x?);
             Ok(())
         }
+        pub fn rollback(out: &mut Vec<u8>, add: usize) -> Result<(), ()> {
+            let old = out.len();
+            out.try_reserve_exact(add).map_err(|_| ())?;
+            let Some(end) = old.checked_add(add) else { return Err(()) };
+            out.resize(end, 0);
+            if add > 0 {
+                out.truncate(old);
+                return Err(());
+            }
+            Ok(())
+        }
+        pub fn packed(out: &mut Vec<u8>) -> Result<(), ()> {
+            let holder = (out,);
+            holder.0.push(1);
+            Err(())
+        }
+        pub fn changed_len(out: &mut Vec<u8>) -> Result<(), ()> {
+            let mut old = out.len();
+            out.push(1);
+            old += 1;
+            out.truncate(old);
+            Err(())
+        }
+        pub fn wrong_truncate(out: &mut Vec<u8>, n: usize) -> Result<(), ()> {
+            out.push(1);
+            out.truncate(n);
+            Err(())
+        }
+        pub fn shrank(out: &mut Vec<u8>) -> Result<(), ()> {
+            let old = out.len();
+            out.clear();
+            out.truncate(old);
+            Err(())
+        }
+        pub fn late_snapshot(out: &mut Vec<u8>) -> Result<(), ()> {
+            out.push(1);
+            let old = out.len();
+            out.truncate(old);
+            Err(())
+        }
         pub fn dirty(out: &mut Vec<u8>, x: Result<(), ()>) -> Result<(), ()> {
             out.push(1);
             x?;
@@ -566,7 +606,16 @@ fn real_cargo_wrapper() {
             safety("maybe_write")["iterator_progress"]["any_err_preserves_receiver"],
             true
         );
-        for (name, expected) in [("commit", true), ("dirty", false)] {
+        for (name, expected) in [
+            ("commit", true),
+            ("dirty", false),
+            ("rollback", true),
+            ("packed", false),
+            ("changed_len", false),
+            ("shrank", false),
+            ("wrong_truncate", false),
+            ("late_snapshot", false),
+        ] {
             let facts = &safety(name)["functional_facts"]["state_delta"];
             assert_eq!(facts["err_rolls_back_mut_buffers"]["out"], expected, "{facts}");
         }

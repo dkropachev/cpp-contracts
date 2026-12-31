@@ -3106,6 +3106,196 @@ impl RetTagSet {
     }
 }
 
+/// Length relative to the vector's value at function entry. Once the buffer
+/// may have shrunk, truncation cannot prove that the original length is back.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum BufferLength {
+    #[default]
+    Original,
+    AtLeastOriginal,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct BufferState {
+    length: BufferLength,
+    saved: Option<mir::Local>,
+    checked_sum: Option<mir::Local>,
+    lower_bound: Option<mir::Local>,
+}
+
+impl BufferState {
+    fn forget(&mut self, local: mir::Local) {
+        for slot in [
+            &mut self.saved,
+            &mut self.checked_sum,
+            &mut self.lower_bound,
+        ] {
+            if *slot == Some(local) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Recognize a length snapshot and subsequent exact rollback, including
+/// resizing to a checked sum of the snapshot and a nonnegative size.
+/// Unknown mutable calls still invalidate the fact. All positive receiver
+/// matches must be direct reborrows of this specific argument.
+fn buffer_rollback_on_error<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir::Local) -> bool {
+    use BufferLength::*;
+    let aliases = collect_mut_aliases_of(body, arg);
+    let vec = matches!(body.local_decls[arg].ty.peel_refs().kind(),
+        TyKind::Adt(adt, _) if tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()));
+    let carries_buffer = |op: &mir::Operand<'tcx>| {
+        matches!(op,
+        mir::Operand::Copy(p) | mir::Operand::Move(p) if aliases.contains_key(&p.local)
+            && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
+    };
+    let paths = classify_return_paths(tcx, body, BufferState::default(), |mut state, bb| {
+        let data = &body.basic_blocks[bb];
+        let mut receivers = HashSet::from([arg]);
+        let mut snapshots = HashSet::<mir::Local>::from_iter(state.saved);
+        let mut bounds = HashSet::<mir::Local>::from_iter(state.lower_bound);
+        let plain = |op: &mir::Operand<'tcx>| match op {
+            mir::Operand::Move(p) | mir::Operand::Copy(p) if p.projection.is_empty() => {
+                Some(p.local)
+            }
+            _ => None,
+        };
+        for stmt in &data.statements {
+            let StatementKind::Assign(a) = &stmt.kind else {
+                continue;
+            };
+            let (dest, value) = a.as_ref();
+            if dest.local == arg
+                || (!dest.projection.is_empty() && aliases.contains_key(&dest.local))
+            {
+                state.length = Unknown;
+            }
+            state.forget(dest.local);
+            receivers.remove(&dest.local);
+            snapshots.remove(&dest.local);
+            bounds.remove(&dest.local);
+            if !dest.projection.is_empty() {
+                continue;
+            }
+            match value {
+                Rvalue::Ref(_, _, place)
+                    if place.local == arg
+                        && matches!(place.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
+                {
+                    receivers.insert(dest.local);
+                }
+                Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                | Rvalue::RawPtr(mir::RawPtrKind::Mut, place) => {
+                    state.forget(place.local);
+                    snapshots.remove(&place.local);
+                    bounds.remove(&place.local);
+                }
+                // A buffer stored in another object can be modified later
+                // through a projection that is no longer a plain reborrow.
+                Rvalue::Aggregate(_, fields) if fields.iter().any(carries_buffer) => {
+                    state.length = Unknown;
+                }
+                Rvalue::Cast(_, op, _) if carries_buffer(op) => {
+                    state.length = Unknown;
+                }
+                Rvalue::Use(op, _) => {
+                    if let Some(source) = plain(op) {
+                        if snapshots.contains(&source) {
+                            snapshots.insert(dest.local);
+                        }
+                        if bounds.contains(&source) {
+                            bounds.insert(dest.local);
+                        }
+                    } else if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op {
+                        if Some(p.local) == state.checked_sum
+                            && matches!(p.projection.as_slice(),
+                                [mir::ProjectionElem::Downcast(_, idx), mir::ProjectionElem::Field(field, _)]
+                                if field.index() == 0 && matches!(body.local_decls[p.local].ty.kind(),
+                                    TyKind::Adt(adt, _) if Some(adt.variant(*idx).def_id) == tcx.lang_items().option_some_variant()))
+                        {
+                            state.lower_bound = Some(dest.local);
+                            bounds.insert(dest.local);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &data.terminator().kind
+        else {
+            return state;
+        };
+        state.forget(destination.local);
+        if destination.local == arg
+            || (!destination.projection.is_empty() && aliases.contains_key(&destination.local))
+        {
+            state.length = Unknown;
+        }
+        let mutable_borrow = args.iter().any(|a| carries_buffer(&a.node));
+        let previous = state.length;
+        if mutable_borrow {
+            state.length = Unknown;
+        }
+        if !vec || previous == Unknown || !destination.projection.is_empty() {
+            return state;
+        }
+        let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+            return state;
+        };
+        if did.is_local() || !matches!(tcx.def_kind(*did), rustc_hir::def::DefKind::AssocFn) {
+            return state;
+        }
+        let Some(receiver) = args.first().and_then(|a| plain(&a.node)) else {
+            return state;
+        };
+        let method = tcx.item_name(*did);
+        let owner = tcx.crate_name(did.krate);
+        if owner.as_str() == "core"
+            && method.as_str() == "checked_add"
+            && tcx.trait_of_assoc(*did).is_none()
+            && snapshots.contains(&receiver)
+            && body.local_decls[receiver].ty == tcx.types.usize
+        {
+            state.checked_sum = Some(destination.local);
+        }
+        if !receivers.contains(&receiver) {
+            return state;
+        }
+        if method.as_str() == "deref_mut"
+            && matches!(owner.as_str(), "core" | "alloc")
+            && matches!(destination.ty(body, tcx).ty.kind(), TyKind::Ref(_, ty, _) if matches!(ty.kind(), TyKind::Slice(_)))
+        {
+            state.length = previous;
+            return state;
+        }
+        if owner.as_str() != "alloc" || tcx.trait_of_assoc(*did).is_some() {
+            return state;
+        }
+        let size = args.get(1).and_then(|a| plain(&a.node));
+        match method.as_str() {
+            "len" if previous == Original => state.saved = Some(destination.local),
+            "try_reserve" | "try_reserve_exact" => state.length = previous,
+            "push" | "extend_from_slice" => state.length = AtLeastOriginal,
+            "resize" if size.is_some_and(|l| bounds.contains(&l)) => state.length = AtLeastOriginal,
+            "truncate" if size.is_some_and(|l| snapshots.contains(&l)) => state.length = Original,
+            _ => {}
+        }
+        state
+    });
+    !paths.is_empty()
+        && paths.iter().all(|((_, state), tags)| {
+            state.length == Original || tags.is_only(RetTagSet::RESULT_OK)
+        })
+}
+
 fn classify_return_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -3399,24 +3589,7 @@ fn extract_state_delta_facts<'tcx>(
         if !is_mut_buf {
             continue;
         }
-        let aliases = collect_mut_aliases_of(body, arg);
-        // Split successful writes from failed writes at merged returns. Clearing
-        // or truncating to an arbitrary length does not establish the old length.
-        let paths = classify_return_paths(tcx, body, false, |dirty, bb| {
-            let data = &body.basic_blocks[bb];
-            dirty || data.statements.iter().any(|stmt| {
-                matches!(&stmt.kind, StatementKind::Assign(a) if aliases.contains_key(&a.0.local)
-                    && a.0.projection.iter().any(|p| matches!(p, mir::ProjectionElem::Deref)))
-            })
-                || matches!(&data.terminator().kind, TerminatorKind::Call { args, .. }
-                if args.iter().any(|arg| matches!(&arg.node,
-                    mir::Operand::Copy(p) | mir::Operand::Move(p) if aliases.contains_key(&p.local)
-                    && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))))
-        });
-        let rolled_back = !paths.is_empty()
-            && paths
-                .iter()
-                .all(|((_, dirty), tags)| !dirty || tags.is_only(RetTagSet::RESULT_OK));
+        let rolled_back = buffer_rollback_on_error(tcx, body, arg);
         if let Some(name) = param_names.get(&arg) {
             mut_buf_entries.push((name.clone(), Json::Bool(rolled_back)));
         }
