@@ -642,6 +642,10 @@ fn real_cargo_wrapper() {
             }
             Ok(())
         }
+        pub fn boxed_bytes(v: Vec<u8>) -> Box<[u8]> { v.into_boxed_slice() }
+        pub fn boxed_zst(v: Vec<()>) -> Box<[()]> { v.into_boxed_slice() }
+        pub fn boxed_generic<T>(v: Vec<T>) -> Box<[T]> { v.into_boxed_slice() }
+        pub fn insert_vec(v: &mut Vec<u8>, n: usize) { v.insert(n, 7); }
         pub fn packed(out: &mut Vec<u8>) -> Result<(), ()> {
             let holder = (out,);
             holder.0.push(1);
@@ -901,6 +905,18 @@ fn real_cargo_wrapper() {
                 .mir_safety
         };
         for name in ["valid_fence", "shared_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert_ne!(facts["callees"], json!([]));
+        }
+        assert!(safety("insert_vec")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
+        for name in ["boxed_bytes", "boxed_zst", "boxed_generic"] {
             let facts = safety(name);
             assert_eq!(
                 facts["known_panicking_sysroot_callees"],

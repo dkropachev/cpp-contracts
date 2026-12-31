@@ -2143,6 +2143,10 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                 // the sysroot allocator's diverging Layout handler. Ordinary
                 // range/length failures are still panic obligations.
                 if let TyKind::FnDef(id, _) = func.ty(body, tcx).kind() {
+                    if crate::shrink::allocation_failure(tcx, body, bb, *id).is_some() {
+                        saw_opaque = true;
+                        continue;
+                    }
                     if tcx.crate_name(id.krate).as_str() == "alloc"
                         && tcx
                             .opt_item_name(*id)
