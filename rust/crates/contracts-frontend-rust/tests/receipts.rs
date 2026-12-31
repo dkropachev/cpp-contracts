@@ -486,6 +486,9 @@ fn real_cargo_wrapper() {
         check_live_receipt(&report);
     }
 
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let invariant = STANDARD
+        .encode(r#"{"invariant":"self.value.as_nanos() > 0 && self.limit.as_nanos() > 0"}"#);
     // Exercise real, merged return blocks in both extraction modes.
     fs::write(
         root.join("src/lib.rs"),
@@ -534,7 +537,42 @@ fn real_cargo_wrapper() {
         pub fn scale(delay: std::time::Duration, factor: f64) -> std::time::Duration {
             delay.mul_f64(factor)
         }
-    "#,
+        use std::time::Duration;
+        #[doc = "cpp-contracts-invariant:v1:INVARIANT"]
+        pub struct Timer { value: Duration, limit: Duration, other: Duration }
+        impl Timer {
+            pub fn grow_valid(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+            pub fn grow_one(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(1));
+            }
+            pub fn grow_zero(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(0));
+            }
+            pub fn grow_unrelated(&mut self) {
+                self.value = std::cmp::min(self.limit, self.other.saturating_mul(2));
+            }
+            pub fn grow_other_cap(&mut self) {
+                self.value = std::cmp::min(self.other, self.value.saturating_mul(2));
+            }
+            pub fn grow_overwritten(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+                self.value = self.other;
+            }
+            pub fn grow_bypassed(&mut self, skip: bool) {
+                if skip { return; }
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+        }
+        pub struct Counter { value: Duration, limit: Duration }
+        impl Counter {
+            pub fn grow_unbounded(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+        }
+    "#
+        .replace("INVARIANT", &invariant),
     )
     .unwrap();
     for mode in [DriverMode::Build, DriverMode::Check] {
@@ -558,6 +596,36 @@ fn real_cargo_wrapper() {
             safety("Stalled")["iterator_progress"]["stalls_on_err"],
             true
         );
+        for (name, expected) in [
+            ("grow_valid", Some("limit")),
+            ("grow_other_cap", Some("other")),
+            ("grow_one", None),
+            ("grow_zero", None),
+            ("grow_unrelated", None),
+            ("grow_overwritten", None),
+            ("grow_bypassed", None),
+            ("grow_unbounded", None),
+        ] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(
+                facts["backoff_strictly_grows"]["value"].as_str(),
+                expected,
+                "{name}: {}",
+                safety(name)
+            );
+        }
+        for (name, valid) in [
+            ("grow_valid", true),
+            ("grow_zero", false),
+            ("grow_other_cap", false),
+        ] {
+            let violations = &safety(name)["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                valid,
+                "{name}: {violations}"
+            );
+        }
         assert_eq!(
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false

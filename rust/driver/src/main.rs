@@ -3430,6 +3430,37 @@ fn int_type_bounds<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Interval> {
     }
 }
 
+enum DurationOperation {
+    SaturatingMul,
+    Min,
+}
+
+fn duration_operation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: rustc_span::def_id::DefId,
+    ty: Ty<'tcx>,
+) -> Option<DurationOperation> {
+    let TyKind::Adt(adt, _) = ty.kind() else {
+        return None;
+    };
+    if tcx.crate_name(did.krate).as_str() != "core"
+        || tcx.crate_name(adt.did().krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(adt.did()).as_str(),
+            "std::time::Duration" | "core::time::Duration"
+        )
+    {
+        return None;
+    }
+    match tcx.def_path_str(did).as_str() {
+        "std::time::Duration::saturating_mul" | "core::time::Duration::saturating_mul" => {
+            Some(DurationOperation::SaturatingMul)
+        }
+        "std::cmp::min" | "core::cmp::min" => Some(DurationOperation::Min),
+        _ => None,
+    }
+}
+
 fn place_key(p: Place<'_>) -> Option<IntervalPlace> {
     match p.projection.as_slice() {
         [] => Some(IntervalPlace::Local(p.local)),
@@ -4743,6 +4774,32 @@ fn analyze_mir_intervals<'tcx>(
                             if let Some(iv) = state.get_bound(lp) {
                                 state.insert_bound(IntervalPlace::Local(destination.local), iv);
                             }
+                        }
+                    } else if let Some(operation) = duration_operation(tcx, *callee_id, dest_ty) {
+                        if args.len() == 2 && destination.projection.is_empty() {
+                            let duration_flags = |op: &Operand<'tcx>| match op {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    place_key(*p)
+                                        .map(|key| state.get_domain_flags(key))
+                                        .unwrap_or_default()
+                                        & (DOM_DUR_NONZERO | DOM_DUR_SECS_GE1)
+                                }
+                                _ => 0,
+                            };
+                            let lhs = duration_flags(&args[0].node);
+                            let flags = match operation {
+                                DurationOperation::Min => lhs & duration_flags(&args[1].node),
+                                DurationOperation::SaturatingMul => {
+                                    if eval_operand_interval(tcx, body, &state, &args[1].node)
+                                        .is_some_and(|iv| iv.lo >= 1)
+                                    {
+                                        lhs
+                                    } else {
+                                        0
+                                    }
+                                }
+                            };
+                            state.add_domain_flags(IntervalPlace::Local(destination.local), flags);
                         }
                     } else if matches!(krate.as_str(), "core" | "std") && path.contains("Duration::") {
                         // WS-5: Track Duration constructor and predicate domain facts.

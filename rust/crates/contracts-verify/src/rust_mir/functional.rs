@@ -1063,7 +1063,7 @@ pub enum StatefulDeltaKind {
     /// `ensures(result.is_err() ==> self.<field> == old(self.<field>))`
     ErrPreservesSelfField { field: String },
     /// `ensures(self.<field> > old(self.<field>) || self.<field> == <cap>)`
-    BackoffStrictlyGrows { field: String },
+    BackoffStrictlyGrows { field: String, cap: String },
 }
 
 /// Specification for Family 8 stateful delta verification backed by constructive
@@ -1091,8 +1091,8 @@ pub fn verify_stateful_delta_spec<E: AnTTExecutor>(
             StatefulDeltaKind::ErrPreservesSelfField { field } => format!(
                 "stateful delta violation: `self.{field}` is mutated along an Err return path instead of remaining preserved"
             ),
-            StatefulDeltaKind::BackoffStrictlyGrows { field } => format!(
-                "stateful delta violation: `self.{field}` multiplicative backoff update lacks a positive lower bound or zero-floor guard (0 stays 0 forever)"
+            StatefulDeltaKind::BackoffStrictlyGrows { field, cap } => format!(
+                "stateful delta violation: `self.{field}` is not proven to grow or reach `self.{cap}`"
             ),
         };
         return violated_functional(FunctionalFamily::StatefulDelta, &spec.target_id, reason);
@@ -1117,10 +1117,10 @@ pub fn verify_stateful_delta_spec<E: AnTTExecutor>(
                 "verified error-path receiver field preservation for `self.{field}` via Loans.antt::frame + MIR state_delta"
             ),
         ),
-        StatefulDeltaKind::BackoffStrictlyGrows { field } => (
+        StatefulDeltaKind::BackoffStrictlyGrows { field, cap } => (
             "stateful_delta_backoff_growth_ok",
             format!(
-                "verified positive lower-bounded backoff growth for `self.{field}` via Loans.antt + MIR state_delta"
+                "verified growth of `self.{field}` or equality with `self.{cap}` via Loans.antt + MIR state_delta"
             ),
         ),
     };
@@ -1246,24 +1246,23 @@ fn parse_stateful_delta_clause(compact: &str) -> Option<StatefulDeltaKind> {
             }
         }
     }
-    // `self.<f> > old(self.<f>) || self.<f> == <cap>`
-    if let Some((disj_l_raw, disj_r_raw)) = s.split_once("||") {
-        let disj_l = strip_outer_parens(disj_l_raw);
-        let disj_r = strip_outer_parens(disj_r_raw);
-        if let Some((gt_l_raw, gt_r_raw)) = disj_l.split_once('>') {
-            let gt_l = strip_outer_parens(gt_l_raw);
-            let gt_r = strip_outer_parens(gt_r_raw);
-            if let Some(field) = gt_l.strip_prefix("self.") {
-                if !field.contains('.') && !field.contains('(') {
-                    if let Some(old_inner) = gt_r.strip_prefix("old(").and_then(|r| r.strip_suffix(')')) {
-                        if old_inner == gt_l && disj_r.starts_with(&format!("self.{field}==")) {
-                            return Some(StatefulDeltaKind::BackoffStrictlyGrows {
-                                field: field.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+    // `self.<f> > old(self.<f>) || self.<f> == self.<cap>`
+    if let Some((growth, limit)) = s.split_once("||") {
+        let (left, right) = strip_outer_parens(growth).split_once('>')?;
+        let left = strip_outer_parens(left);
+        let field = left.strip_prefix("self.")?;
+        let previous = strip_outer_parens(right)
+            .strip_prefix("old(")?
+            .strip_suffix(')')?;
+        let (updated, bound) = strip_outer_parens(limit).split_once("==")?;
+        let cap = strip_outer_parens(bound).strip_prefix("self.")?;
+        let simple =
+            |name: &str| !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric());
+        if previous == left && strip_outer_parens(updated) == left && simple(field) && simple(cap) {
+            return Some(StatefulDeltaKind::BackoffStrictlyGrows {
+                field: field.to_string(),
+                cap: cap.to_string(),
+            });
         }
     }
     None
@@ -1439,6 +1438,10 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     // error-path receiver preservation, monotonic backoff growth).
     for ens in &compact_ensures {
         if let Some(delta_kind) = parse_stateful_delta_clause(ens) {
+            // A single delta proof cannot discharge additional postconditions.
+            if compact_ensures.len() != 1 {
+                return Ok(None);
+            }
             let sd = facts.get("state_delta").and_then(Value::as_object);
             let mir_satisfied = match &delta_kind {
                 StatefulDeltaKind::ErrRollbackBuffer { param } => sd
@@ -1456,11 +1459,10 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     .and_then(|m| m.get(field))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                StatefulDeltaKind::BackoffStrictlyGrows { field } => sd
+                StatefulDeltaKind::BackoffStrictlyGrows { field, cap } => sd
                     .and_then(|o| o.get("backoff_strictly_grows"))
                     .and_then(|m| m.get(field))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                    .and_then(Value::as_str) == Some(cap.as_str()),
             };
             let fv = verify_stateful_delta_spec(
                 &StatefulDeltaSpec {
@@ -2520,7 +2522,7 @@ mod tests {
                     "err_rolls_back_mut_buffers": { "out": true },
                     "ok_checks_input_exhausted": { "buf": true },
                     "err_preserves_self_fields": { "remaining": true },
-                    "backoff_strictly_grows": { "current_delay": true }
+                    "backoff_strictly_grows": { "current_delay": "max_fill_backoff" }
                 }
             }
         }));
@@ -2580,6 +2582,27 @@ mod tests {
             try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_bo_ok", &mk_meta(&[], &[backoff_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
             ProofStatus::Proved
+        );
+        assert!(try_verify_functional_mir_rust_function(
+            &raw_f8_ok,
+            "extra_clause",
+            &mk_meta(&[], &[backoff_clause, "false"], None),
+            &engine
+        )
+        .unwrap()
+        .is_none());
+        let wrong_limit = backoff_clause.replace("max_fill_backoff", "other");
+        assert_eq!(
+            try_verify_functional_mir_rust_function(
+                &raw_f8_ok,
+                "wrong_limit",
+                &mk_meta(&[], &[&wrong_limit], None),
+                &engine
+            )
+            .unwrap()
+            .unwrap()
+            .proof_status,
+            ProofStatus::Violated
         );
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_bo_bad", &mk_meta(&[], &[backoff_clause], None), &engine)
