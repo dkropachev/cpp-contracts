@@ -425,6 +425,15 @@ the fresh compiler units, MIR body identities and contract digests to the
 inventory. It runs the source proofs and call graph checks on the newly
 extracted bodies. Any missing unit or function body fails the command.
 
+Joint extraction also records the compiler stage, span and definition hash
+for constant evaluation, safe immutable static initialization and constructors.
+The frontend checks the actual evaluation result or trivial constant value.
+For tuple constructors it compares the declared variant with the MIR aggregate
+and checks each input moves to its corresponding field. Unit constructors
+carry the compiler identity of the declaration that owns them. A failed
+evaluation or an unrecognized transfer remains unresolved. These records
+describe the selected compilation only.
+
 Keep the separate `verify --all-targets` run for binaries, examples and
 benchmarks. The library report covers functions and methods with MIR bodies.
 It grants no proof credit to other graph entries such as declarations,

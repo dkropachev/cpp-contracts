@@ -1,6 +1,8 @@
 //! The pinned driver emits one primary crate, with typed observations even for
 //! definitions it cannot lower. Retain those records regardless of translation.
 
+mod compiler_item;
+pub use compiler_item::CompilerItem;
 use super::lowering;
 use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceLocation, SourceSpan};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -37,6 +39,8 @@ pub struct RawDriverExtraction {
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_error_sources: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiler_items: Vec<CompilerItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -682,6 +686,22 @@ pub fn parse_driver_output(
     check_envelope(&extraction, expected_nonce, profile)?;
     let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
     let mut seen_hashes = BTreeSet::new();
+    for item in &extraction.compiler_items {
+        rust_definition_id(&extraction.crate_name, &item.def_hash, &item.qualified_name)?;
+        span(&item.source)?;
+        let first = extraction
+            .functions
+            .first()
+            .map_or(&extraction.compiler_items[0].def_hash, |f| &f.def_hash);
+        if first.split('-').next() != item.def_hash.split('-').next()
+            || !seen_hashes.insert(item.def_hash.as_str())
+        {
+            return Err(Error::Driver(format!(
+                "invalid or duplicate compiler item {}",
+                item.def_hash
+            )));
+        }
+    }
     let mut staged: Vec<(usize, String, Option<String>, Option<ContractMetadata>)> =
         Vec::with_capacity(extraction.functions.len());
     for (function_index, f) in extraction.functions.iter().enumerate() {
