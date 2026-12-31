@@ -1,8 +1,7 @@
 //! Exercise live nested proof accounting with the pinned compiler and both kernels.
 use contracts_antt::{AnTTRunner, AnTTToolchain};
 use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, DriverMode,
-    PinnedDriver, RustTargetKind, PINNED_NIGHTLY,
+    generate_random_nonce, library_command, parse_driver_output, PinnedDriver, PINNED_NIGHTLY,
 };
 use contracts_schema::ProofStatus;
 use contracts_verify::{rust_mir::source::LibraryReplay, VerificationEngine};
@@ -39,6 +38,11 @@ cpp-contracts-macros = {{ path = {:?} }}
         root.join("src/lib.rs"),
         r#"
 use cpp_contracts_macros::contract;
+pub struct Pair<T>(T, T);
+impl<T> Pair<T> {
+    pub const WIDTH: usize = core::mem::size_of::<T>();
+}
+pub const COUNT: usize = 1 + 2;
 #[contract(ensures(true))]
 pub fn safe(x: Option<u32>) -> Option<u32> { x.map(|n| n.wrapping_add(1)) }
 #[contract(ensures(true))]
@@ -52,30 +56,54 @@ pub fn unsafe_exit(x: Option<u32>) -> Option<u32> { x.map(|_| panic!("nested pan
         .status()
         .unwrap()
         .success());
-    let cfg = DriverConfig {
-        manifest_path: root.join("Cargo.toml"),
-        packages: vec!["nested-test".into()],
-        profile: "dev".into(),
-        features: vec![],
-        no_default_features: false,
-        toolchain: Some(PINNED_NIGHTLY.into()),
-        target_dir: root.join("target"),
-        mode: DriverMode::Build,
-        target_kind: RustTargetKind::Lib,
-        extra_cfgs: Vec::new(),
-        rustflags: Vec::new(),
-    };
-    let plan = build_driver_plan(
-        &cfg,
-        pinned,
-        root.join("result.json"),
-        generate_random_nonce().unwrap(),
+    let out = root.join("receipts");
+    fs::create_dir(&out).unwrap();
+    let nonce = generate_random_nonce().unwrap();
+    let args = library_command(
+        &root.join("Cargo.toml"),
+        &root.join("target"),
+        &["nested-test".into()],
+        "dev",
+        &[],
+        true,
+        Some(PINNED_NIGHTLY),
     )
     .unwrap();
-    let report = execute_driver_plan(&plan, "dev").unwrap();
+    assert!(Command::new(&args[0])
+        .args(&args[1..])
+        .current_dir(root)
+        .env("RUSTC_WRAPPER", &pinned.path)
+        .env("CPP_CONTRACTS_RUST_TARGET_CRATE", "nested_test")
+        .env("CPP_CONTRACTS_RUST_LIBRARY_UNITS", "1")
+        .env("CPP_CONTRACTS_RUST_EXTRACT_OUT", &out)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_NONCE", &nonce)
+        .status()
+        .unwrap()
+        .success());
+    let path = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+    let report = parse_driver_output(&fs::read_to_string(path).unwrap(), &nonce, "dev").unwrap();
+    let generic = report
+        .extraction
+        .compiler_items
+        .iter()
+        .find(|item| item.qualified_name.ends_with("::WIDTH"))
+        .unwrap();
+    assert_eq!(generic.details["evaluated"], false);
+    let unresolved = generic.def_hash.clone();
     let engine = VerificationEngine::new(AnTTRunner::new(AnTTToolchain::discover().unwrap()));
     let proof = LibraryReplay::run(&[report], &engine, "rust-dev").unwrap();
+    assert!(proof
+        .observations()
+        .values()
+        .all(|item| item.def_hash != unresolved));
+    for kind in ["constructor", "constant"] {
+        assert!(proof
+            .observations()
+            .values()
+            .any(|item| item.observation == kind));
+    }
     let receipt = proof.receipt();
+    assert_eq!(receipt.target_count, 2);
     assert_eq!(receipt.violated_count, 1);
     let safe = receipt
         .verdicts

@@ -4,7 +4,7 @@
 use super::*;
 use contracts_schema::is_valid_sha256_hex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompilerItem {
     pub def_hash: String,

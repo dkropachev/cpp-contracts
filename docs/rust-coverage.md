@@ -471,3 +471,10 @@ the owner once among annotated functions. It accounts for nested bodies
 separately and never copies the owner's progress result to them. A missing
 summary, a failed owner, or an unwind-only check leaves the nested body
 without this coverage.
+
+The gate records successful observations in `rust_compiler_items` by profile
+and compiler identity. These entries retain their source span, stage and
+evaluation or transfer evidence. They contribute no annotated functions,
+AnTT theorems or progress claims. For example, evaluating a generic associated
+constant may require a concrete instantiation. In that case the unexamined
+definition remains in the gate's pending set.
