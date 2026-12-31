@@ -1496,6 +1496,15 @@ fn solve_atomic_conjunction(
         };
     }
 
+    // Sound interval-arithmetic & div/mul monotonicity refutation for nonlinear atoms
+    // (handles checked allocation multiplies `count <= MAX / elem_size`, bounded products,
+    // and loop-progress rounding `(n + k - 1) / k >= 1`).
+    if !nonlinear.is_empty() {
+        if let Some(unsat) = check_nonlinear_sound_unsat(&nonlinear, &ineqs, &bounds, options) {
+            return unsat;
+        }
+    }
+
     // Check difference-logic fragment.
     let dl_model = match check_difference_logic(&ineqs, &bounds) {
         Ok(m) => Some(m),
@@ -1554,6 +1563,309 @@ fn solve_atomic_conjunction(
                 .to_string(),
         )
     }
+}
+
+/// Sound interval evaluator `[lo, hi]` over `i128` for nonlinear arithmetic terms.
+fn eval_expr_interval(
+    expr: &VcExpr,
+    bounds: &BTreeMap<String, (Option<i128>, Option<i128>)>,
+) -> (Option<i128>, Option<i128>) {
+    match expr {
+        VcExpr::IntLit { value, .. } => (Some(*value), Some(*value)),
+        VcExpr::NullLit => (Some(0), Some(0)),
+        VcExpr::Var { name, .. } => bounds.get(name).copied().unwrap_or((None, None)),
+        VcExpr::Neg {
+            expr: inner,
+            overflow,
+            ..
+        } if *overflow != OverflowMode::Modulo2Bits => {
+            let (lo, hi) = eval_expr_interval(inner, bounds);
+            (hi.and_then(i128::checked_neg), lo.and_then(i128::checked_neg))
+        }
+        VcExpr::Arith {
+            op,
+            lhs,
+            rhs,
+            overflow,
+            ..
+        } if *overflow != OverflowMode::Modulo2Bits => {
+            let (l_lo, l_hi) = eval_expr_interval(lhs, bounds);
+            let (r_lo, r_hi) = eval_expr_interval(rhs, bounds);
+            match op {
+                ArithOp::Add => (
+                    l_lo.zip(r_lo).and_then(|(a, b)| a.checked_add(b)),
+                    l_hi.zip(r_hi).and_then(|(a, b)| a.checked_add(b)),
+                ),
+                ArithOp::Sub => (
+                    l_lo.zip(r_hi).and_then(|(a, b)| a.checked_sub(b)),
+                    l_hi.zip(r_lo).and_then(|(a, b)| a.checked_sub(b)),
+                ),
+                ArithOp::Mul => {
+                    if let (Some(a1), Some(a2), Some(b1), Some(b2)) = (l_lo, l_hi, r_lo, r_hi) {
+                        let corners = [
+                            a1.checked_mul(b1),
+                            a1.checked_mul(b2),
+                            a2.checked_mul(b1),
+                            a2.checked_mul(b2),
+                        ];
+                        if corners.iter().all(Option::is_some) {
+                            let vals: Vec<i128> = corners.into_iter().flatten().collect();
+                            return (vals.iter().copied().min(), vals.iter().copied().max());
+                        }
+                    }
+                    if l_lo.is_some_and(|l| l >= 0) && r_lo.is_some_and(|r| r >= 0) {
+                        let lo = l_lo.zip(r_lo).and_then(|(a, b)| a.checked_mul(b));
+                        let hi = l_hi.zip(r_hi).and_then(|(a, b)| a.checked_mul(b));
+                        (lo, hi)
+                    } else {
+                        (None, None)
+                    }
+                }
+                ArithOp::Div => {
+                    if r_lo.is_some_and(|d| d >= 1) && l_lo.is_some_and(|n| n >= 0) {
+                        let lo = l_lo
+                            .zip(r_hi)
+                            .and_then(|(n, d)| if d > 0 { n.checked_div(d) } else { None });
+                        let hi = l_hi
+                            .zip(r_lo)
+                            .and_then(|(n, d)| if d > 0 { n.checked_div(d) } else { None });
+                        return (lo.or(Some(0)), hi);
+                    }
+                    (None, None)
+                }
+                ArithOp::Mod => {
+                    if l_lo.is_some_and(|n| n >= 0) && r_lo.is_some_and(|d| d >= 1) {
+                        let hi = r_hi.and_then(|d| d.checked_sub(1));
+                        return (Some(0), hi);
+                    }
+                    (None, None)
+                }
+                _ => (None, None),
+            }
+        }
+        _ => (None, None),
+    }
+}
+
+/// Soundly prove UNSAT for nonlinear comparisons via interval arithmetic,
+/// checked-multiply/division duality (`a <= M / b && b > 0 ==> a * b <= M`),
+/// and non-negative division progress (`num >= den && den > 0 ==> num / den >= 1`).
+fn check_nonlinear_sound_unsat(
+    nonlinear: &[VcExpr],
+    base_ineqs: &[LinIneq],
+    bounds: &BTreeMap<String, (Option<i128>, Option<i128>)>,
+    options: &SolverOptions,
+) -> Option<BranchResult> {
+    // 1. Direct sound interval refutation for each nonlinear comparison.
+    for atom in nonlinear {
+        if let VcExpr::Cmp { op, lhs, rhs } = atom {
+            let (l_lo, l_hi) = eval_expr_interval(lhs, bounds);
+            let (r_lo, r_hi) = eval_expr_interval(rhs, bounds);
+            let impossible = match op {
+                CmpOp::Gt => l_hi.zip(r_lo).is_some_and(|(lh, rl)| lh <= rl),
+                CmpOp::Ge => l_hi.zip(r_lo).is_some_and(|(lh, rl)| lh < rl),
+                CmpOp::Lt => l_lo.zip(r_hi).is_some_and(|(ll, rh)| ll >= rh),
+                CmpOp::Le => l_lo.zip(r_hi).is_some_and(|(ll, rh)| ll > rh),
+                CmpOp::Eq => {
+                    l_hi.zip(r_lo).is_some_and(|(lh, rl)| lh < rl)
+                        || r_hi.zip(l_lo).is_some_and(|(rh, ll)| rh < ll)
+                }
+                CmpOp::Ne => {
+                    l_lo.zip(l_hi)
+                        .zip(r_lo.zip(r_hi))
+                        .is_some_and(|((ll, lh), (rl, rh))| ll == lh && rl == rh && ll == rl)
+                }
+            };
+            if impossible {
+                return Some(BranchResult::Unsat {
+                    strategy: ProofStrategy::BitvectorIntervalUnsat,
+                    witness: format!("interval arithmetic refuted `{atom}`"),
+                });
+            }
+        }
+    }
+
+    // 2. Checked-multiply duality: collect `a <= floor(M / b)` / `a < floor(M / b)` bounds
+    //    (with `a >= 0, b >= 1, M >= 0`) and check against `a * b > M` / `a * b >= M`.
+    fn extract_div_ub<'a>(
+        a: &'a VcExpr,
+        div_side: &'a VcExpr,
+        strict: bool,
+        bounds: &BTreeMap<String, (Option<i128>, Option<i128>)>,
+    ) -> Option<(&'a VcExpr, &'a VcExpr, &'a VcExpr, bool)> {
+        if let VcExpr::Arith {
+            op: ArithOp::Div,
+            lhs: m_expr,
+            rhs: b_expr,
+            ..
+        } = div_side
+        {
+            let a_nonneg = eval_expr_interval(a, bounds).0.is_some_and(|v| v >= 0);
+            let b_pos = eval_expr_interval(b_expr, bounds).0.is_some_and(|v| v >= 1);
+            let m_nonneg = eval_expr_interval(m_expr, bounds).0.is_some_and(|v| v >= 0);
+            if a_nonneg && b_pos && m_nonneg {
+                return Some((a, b_expr.as_ref(), m_expr.as_ref(), strict));
+            }
+        }
+        None
+    }
+
+    let mut div_upper_bounds: Vec<(&VcExpr, &VcExpr, &VcExpr, bool)> = Vec::new();
+    for atom in nonlinear {
+        let VcExpr::Cmp { op, lhs, rhs } = atom else {
+            continue;
+        };
+        match op {
+            CmpOp::Le => {
+                if let Some(t) = extract_div_ub(lhs, rhs, false, bounds) {
+                    div_upper_bounds.push(t);
+                }
+            }
+            CmpOp::Lt => {
+                if let Some(t) = extract_div_ub(lhs, rhs, true, bounds) {
+                    div_upper_bounds.push(t);
+                }
+            }
+            CmpOp::Ge => {
+                if let Some(t) = extract_div_ub(rhs, lhs, false, bounds) {
+                    div_upper_bounds.push(t);
+                }
+            }
+            CmpOp::Gt => {
+                if let Some(t) = extract_div_ub(rhs, lhs, true, bounds) {
+                    div_upper_bounds.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !div_upper_bounds.is_empty() {
+        for atom in nonlinear {
+            let VcExpr::Cmp { op, lhs, rhs } = atom else {
+                continue;
+            };
+            let check_mul_vs_bound = |mul_expr: &VcExpr, bound_expr: &VcExpr, is_gt: bool| {
+                let VcExpr::Arith {
+                    op: ArithOp::Mul,
+                    lhs: f1,
+                    rhs: f2,
+                    ..
+                } = mul_expr
+                else {
+                    return false;
+                };
+                for &(a, b, m, strict) in &div_upper_bounds {
+                    let same_factors = (f1.as_ref() == a && f2.as_ref() == b)
+                        || (f1.as_ref() == b && f2.as_ref() == a);
+                    if !same_factors {
+                        continue;
+                    }
+                    if bound_expr == m && (is_gt || strict) {
+                        return true;
+                    }
+                    if let (Some(m_val), Some(b_val)) = (m.as_int_lit(), bound_expr.as_int_lit()) {
+                        if (is_gt && b_val >= m_val)
+                            || (!is_gt && b_val > m_val)
+                            || (strict && !is_gt && b_val >= m_val)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            let hit = match op {
+                CmpOp::Gt => check_mul_vs_bound(lhs, rhs, true),
+                CmpOp::Ge => check_mul_vs_bound(lhs, rhs, false),
+                CmpOp::Lt => check_mul_vs_bound(rhs, lhs, true),
+                CmpOp::Le => check_mul_vs_bound(rhs, lhs, false),
+                _ => false,
+            };
+            if hit {
+                return Some(BranchResult::Unsat {
+                    strategy: ProofStrategy::BitvectorIntervalUnsat,
+                    witness: format!("checked-multiply bound `a <= M / b` refuted `{atom}`"),
+                });
+            }
+        }
+    }
+
+    // 3. Exact non-negative integer division progress equivalence:
+    //    For `num >= 0, den >= 1`:
+    //      `num / den <= 0` / `num / den < 1` / `num / den == 0`  <==>  `num < den`
+    //      `num / den >= 1` / `num / den > 0`                     <==>  `num >= den`
+    let mut derived_ineqs = Vec::new();
+    for atom in nonlinear {
+        let VcExpr::Cmp { op, lhs, rhs } = atom else {
+            continue;
+        };
+        let mut try_div_zero_equiv = |div_expr: &VcExpr, cmp_op: CmpOp, c_expr: &VcExpr| {
+            let VcExpr::Arith {
+                op: ArithOp::Div,
+                lhs: num,
+                rhs: den,
+                ..
+            } = div_expr
+            else {
+                return;
+            };
+            let Some(c_val) = c_expr.as_int_lit() else {
+                return;
+            };
+            let num_nonneg = eval_expr_interval(num, bounds).0.is_some_and(|v| v >= 0);
+            let den_pos = eval_expr_interval(den, bounds).0.is_some_and(|v| v >= 1);
+            if !num_nonneg || !den_pos {
+                return;
+            }
+            let equiv_cmp = match (cmp_op, c_val) {
+                (CmpOp::Le, 0) | (CmpOp::Eq, 0) | (CmpOp::Lt, 1) => {
+                    Some(VcExpr::cmp(CmpOp::Lt, (**num).clone(), (**den).clone()))
+                }
+                (CmpOp::Ge, 1) | (CmpOp::Gt, 0) => {
+                    Some(VcExpr::cmp(CmpOp::Ge, (**num).clone(), (**den).clone()))
+                }
+                _ => None,
+            };
+            if let Some(ec) = equiv_cmp {
+                if let Ok(list) = extract_atom_ineqs(&ec) {
+                    derived_ineqs.extend(list);
+                }
+            }
+        };
+        try_div_zero_equiv(lhs, *op, rhs);
+        let flipped = match op {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq => CmpOp::Eq,
+            CmpOp::Ne => CmpOp::Ne,
+        };
+        try_div_zero_equiv(rhs, flipped, lhs);
+    }
+
+    if !derived_ineqs.is_empty() {
+        let mut combined = base_ineqs.to_vec();
+        combined.extend(derived_ineqs);
+        let mut local_bounds = bounds.clone();
+        if !propagate_intervals(&combined, &mut local_bounds) {
+            return Some(BranchResult::Unsat {
+                strategy: ProofStrategy::LinearArithmeticUnsat,
+                witness: "division progress equivalence derived empty interval".to_string(),
+            });
+        }
+        if let FmOutcome::Unsat(msg) =
+            fourier_motzkin(&combined, &local_bounds, options.max_fm_inequalities)
+        {
+            return Some(BranchResult::Unsat {
+                strategy: ProofStrategy::LinearArithmeticUnsat,
+                witness: format!("division progress equivalence: {msg}"),
+            });
+        }
+    }
+
+    None
 }
 
 fn initial_var_bounds(

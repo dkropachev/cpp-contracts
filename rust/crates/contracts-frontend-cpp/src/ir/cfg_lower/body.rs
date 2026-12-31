@@ -20,13 +20,15 @@ use crate::ir::cfg_lower::ssa::{CfgBuilder, SsaState};
 use crate::ir::cfg_lower::types::{
     binary_expr_domain_and_outcomes, convert_rule_for_types, extract_const_int_from_expr,
     is_floating_type, is_narrowing_conversion, is_noexcept_signature, node_desugared_type,
-    node_written_type, normalize_rel_path, parse_cpp_type_to_shared,
+    node_written_type, normalize_rel_path, parse_cpp_type_to_shared, parse_fixed_array_len,
     parse_return_type_from_signature, strip_type_qualifiers_and_elaboration, to_shared_span,
     TuTypeIndex,
 };
 use crate::ir::cfg_lower::{
-    AtomicOpRecord, CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction, CoawaitSiteRecord,
-    LambdaCaptureEntry, LambdaCaptureRecord, LoopAnnotation, UnsupportedConstructDiagnostic,
+    AliasingCastRecord, AtomicOpRecord, CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction,
+    CoawaitSiteRecord, ContainerMutationRecord, LambdaCaptureEntry, LambdaCaptureRecord,
+    LoopAnnotation, RefBindingRecord, SwitchEnumRecord, UninitLocalRecord,
+    UnsupportedConstructDiagnostic,
 };
 use crate::ir::lower::ExpandedAstLocations;
 use crate::ir::schema::IrSourceSpan;
@@ -96,6 +98,8 @@ pub(super) struct CollectedCfgFn<'a> {
     pub owner_record: Option<String>,
     pub is_static_method: bool,
     pub is_const_method: bool,
+    pub is_extern_c: bool,
+    pub function_kind: String,
     pub is_uninstantiated_template: bool,
     pub node: &'a Value,
 }
@@ -182,6 +186,18 @@ pub(super) fn lower_collected_function(
 
     // Lower explicit parameters.
     let mut param_idx = 0usize;
+    let mut known_array_lens: BTreeMap<String, u64> = BTreeMap::new();
+    let mut record_fields_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref owner) = cf.owner_record {
+        if let Some(rmeta) = type_index.lookup_record(owner) {
+            record_fields_map = rmeta.fields.clone();
+            for (fname, fty_str) in &rmeta.fields {
+                if let Some(n) = parse_fixed_array_len(fty_str, fty_str) {
+                    known_array_lens.insert(format!("self.{fname}"), n);
+                }
+            }
+        }
+    }
     for child in inner {
         if child.get("kind").and_then(Value::as_str) != Some("ParmVarDecl") {
             continue;
@@ -198,6 +214,9 @@ pub(super) fn lower_collected_function(
         }
         let written = node_written_type(child);
         let desug = node_desugared_type(child);
+        if let Some(n) = parse_fixed_array_len(written, desug) {
+            known_array_lens.insert(pname.clone(), n);
+        }
         let ty = parse_cpp_type_to_shared(written, desug, type_index);
         let source_type = if !written.is_empty() {
             written.to_string()
@@ -253,6 +272,15 @@ pub(super) fn lower_collected_function(
         atomic_ops: Vec::new(),
         lambda_captures: Vec::new(),
         coawait_sites: Vec::new(),
+        uninit_locals: Vec::new(),
+        known_array_lens,
+        enum_switches: Vec::new(),
+        ref_bindings: Vec::new(),
+        container_mutations: Vec::new(),
+        aliasing_casts: Vec::new(),
+        raii_var_names: BTreeSet::new(),
+        lambda_ssa_to_idx: BTreeMap::new(),
+        lambda_var_to_idx: BTreeMap::new(),
     };
 
     // Lower `CXXCtorInitializer` member initializers before constructor body.
@@ -325,6 +353,16 @@ pub(super) fn lower_collected_function(
 
     let mut attributes = BTreeMap::new();
     attributes.insert("cpp.noexcept".to_string(), is_noexcept.to_string());
+    if cf.is_extern_c {
+        attributes.insert("cpp.extern_c".to_string(), "true".to_string());
+    }
+    attributes.insert("cpp.function_kind".to_string(), cf.function_kind.clone());
+    if !record_fields_map.is_empty() {
+        attributes.insert(
+            "cpp.record_fields".to_string(),
+            serde_json::to_string(&record_fields_map)?,
+        );
+    }
     if !cf.mangled_name.is_empty() {
         attributes.insert("cpp.mangled_name".to_string(), cf.mangled_name.clone());
     }
@@ -348,6 +386,46 @@ pub(super) fn lower_collected_function(
             "cpp.coawait_sites".to_string(),
             serde_json::to_string(&lowerer.coawait_sites)?,
         );
+    }
+    if !lowerer.uninit_locals.is_empty() {
+        attributes.insert(
+            "cpp.uninit_locals".to_string(),
+            serde_json::to_string(&lowerer.uninit_locals)?,
+        );
+    }
+    if !lowerer.known_array_lens.is_empty() {
+        attributes.insert(
+            "cpp.known_array_lens".to_string(),
+            serde_json::to_string(&lowerer.known_array_lens)?,
+        );
+    }
+    if !lowerer.enum_switches.is_empty() {
+        attributes.insert(
+            "cpp.enum_switches".to_string(),
+            serde_json::to_string(&lowerer.enum_switches)?,
+        );
+    }
+    if !lowerer.ref_bindings.is_empty() {
+        attributes.insert(
+            "cpp.ref_bindings".to_string(),
+            serde_json::to_string(&lowerer.ref_bindings)?,
+        );
+    }
+    if !lowerer.container_mutations.is_empty() {
+        attributes.insert(
+            "cpp.container_mutations".to_string(),
+            serde_json::to_string(&lowerer.container_mutations)?,
+        );
+    }
+    if !lowerer.aliasing_casts.is_empty() {
+        attributes.insert(
+            "cpp.aliasing_casts".to_string(),
+            serde_json::to_string(&lowerer.aliasing_casts)?,
+        );
+    }
+    if !lowerer.raii_var_names.is_empty() {
+        let names: Vec<&String> = lowerer.raii_var_names.iter().collect();
+        attributes.insert("cpp.raii_locals".to_string(), serde_json::to_string(&names)?);
     }
 
     let metadata = CfgMetadata {
@@ -407,6 +485,15 @@ struct CfgFnLowerer<'a> {
     atomic_ops: Vec<AtomicOpRecord>,
     lambda_captures: Vec<LambdaCaptureRecord>,
     coawait_sites: Vec<CoawaitSiteRecord>,
+    uninit_locals: Vec<UninitLocalRecord>,
+    known_array_lens: BTreeMap<String, u64>,
+    enum_switches: Vec<SwitchEnumRecord>,
+    ref_bindings: Vec<RefBindingRecord>,
+    container_mutations: Vec<ContainerMutationRecord>,
+    aliasing_casts: Vec<AliasingCastRecord>,
+    raii_var_names: BTreeSet<String>,
+    lambda_ssa_to_idx: BTreeMap<String, usize>,
+    lambda_var_to_idx: BTreeMap<String, usize>,
 }
 
 impl<'a> CfgFnLowerer<'a> {
@@ -781,6 +868,7 @@ impl<'a> CfgFnLowerer<'a> {
                 let sp = self.span_of(node);
                 let val = if let Some(expr_node) = inner.first() {
                     let v = self.lower_expr(expr_node);
+                    self.mark_lambda_escaped(&v, "return");
                     let rt = self.return_type.clone();
                     if matches!(rt, SharedType::Void { .. }) {
                         None
@@ -801,6 +889,7 @@ impl<'a> CfgFnLowerer<'a> {
                 let val = if let Some(expr_node) = inner.first() {
                     if expr_node.get("kind").is_some() {
                         let v = self.lower_expr(expr_node);
+                        self.mark_lambda_escaped(&v, "co_return");
                         if matches!(v.ty(), SharedType::Void { .. }) {
                             None
                         } else {
@@ -940,8 +1029,15 @@ impl<'a> CfgFnLowerer<'a> {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        // Register static fixed-size array length (`T[N]` / `std::array<T, N>`) when known.
+        let written_ty = node_written_type(decl);
+        let desug_ty = node_desugared_type(decl);
+        if let Some(arr_len) = parse_fixed_array_len(written_ty, desug_ty) {
+            self.known_array_lens.insert(var_name.clone(), arr_len);
+        }
+
         // Register RAII destructor cleanup if the variable's type is a record with a destructor.
-        let type_key = strip_type_qualifiers_and_elaboration(node_desugared_type(decl));
+        let type_key = strip_type_qualifiers_and_elaboration(desug_ty);
         let dtor_meta = self
             .type_index
             .lookup_record(type_key)
@@ -952,6 +1048,25 @@ impl<'a> CfgFnLowerer<'a> {
             !ck.ends_with("Attr")
         });
 
+        // Track local reference/iterator bound to a container element (`auto& r = v[i]`, `v.front()`, `v.begin()`).
+        let is_ref_or_iter = matches!(ty, SharedType::Reference { .. })
+            || written_ty.contains("iterator")
+            || desug_ty.contains("iterator");
+        let bound_container = if is_ref_or_iter {
+            init_node.and_then(|n| self.extract_container_ref_source(n))
+        } else {
+            None
+        };
+
+        let is_uninitialized = init_node.is_none()
+            && match &ty {
+                SharedType::Integer { .. }
+                | SharedType::Bool { .. }
+                | SharedType::Pointer { .. } => true,
+                SharedType::Collection { kind_tag, .. } => kind_tag == "array",
+                _ => false,
+            };
+
         let init_val = if let Some(init) = init_node {
             let v = self.lower_expr(init);
             self.convert_expr(v, &ty, false, Some(sp.clone()))
@@ -959,10 +1074,42 @@ impl<'a> CfgFnLowerer<'a> {
             default_value_for_type(&ty)
         };
 
+        if let SharedExpr::Parameter { name: ref rhs_name, .. } = init_val {
+            if let Some(&lidx) = self
+                .lambda_ssa_to_idx
+                .get(rhs_name)
+                .or_else(|| self.lambda_var_to_idx.get(rhs_name))
+            {
+                self.lambda_var_to_idx.insert(var_name.clone(), lidx);
+            }
+        }
+
         if !self.builder.is_terminated() {
-            self.builder
+            let assign_block = self.builder.current;
+            let stmt_idx_before = self.builder.blocks[assign_block.0 as usize].statements.len();
+            let ssa_var = self
+                .builder
                 .assign_var(&var_name, init_val, ty, Some(sp.clone()));
+            if is_uninitialized {
+                self.uninit_locals.push(UninitLocalRecord {
+                    var_name: var_name.clone(),
+                    ssa_name: ssa_var.ssa_name(),
+                    block: assign_block,
+                    stmt_index: stmt_idx_before,
+                    span: Some(sp.clone()),
+                });
+            }
+            if let Some(container) = bound_container {
+                self.ref_bindings.push(RefBindingRecord {
+                    ref_var: var_name.clone(),
+                    container,
+                    block: assign_block,
+                    stmt_index: stmt_idx_before,
+                    span: Some(sp.clone()),
+                });
+            }
             if let Some(dtor) = dtor_meta {
+                self.raii_var_names.insert(var_name.clone());
                 self.raii_locals.push(RaiiLocal {
                     var_name,
                     dtor_symbol: dtor.symbol,
@@ -1098,7 +1245,9 @@ impl<'a> CfgFnLowerer<'a> {
             self.emit_unsupported("switch_stmt", "malformed SwitchStmt", Some(sp));
             return;
         }
-        let scrutinee = self.lower_expr(&inner[idx]);
+        let scrutinee_node = &inner[idx];
+        let scrut_enum_info = self.find_enum_type_of_expr(scrutinee_node);
+        let scrutinee = self.lower_expr(scrutinee_node);
         let body_node = &inner[idx + 1];
         if self.builder.is_terminated() {
             return;
@@ -1222,6 +1371,7 @@ impl<'a> CfgFnLowerer<'a> {
         let mut seen_vals = BTreeSet::new();
         let mut default_block = exit_bb;
         let mut has_default = false;
+        let mut default_is_fail_closed = false;
         for g in &groups {
             for &v in &g.values {
                 if seen_vals.insert(v) {
@@ -1234,7 +1384,27 @@ impl<'a> CfgFnLowerer<'a> {
             if g.is_default {
                 default_block = g.block;
                 has_default = true;
+                // A default branch is fail-closed if it contains at least one substantive
+                // statement beyond a bare `break;` / empty `NullStmt`.
+                default_is_fail_closed = g.stmts.iter().any(|s| {
+                    let k = s.get("kind").and_then(Value::as_str).unwrap_or("");
+                    !matches!(k, "BreakStmt" | "NullStmt")
+                });
             }
+        }
+
+        if let Some((enum_name, members)) = scrut_enum_info {
+            let all_values: Vec<i128> = members.iter().map(|(_, v)| *v).collect();
+            let handled_values: Vec<i128> = seen_vals.iter().copied().collect();
+            self.enum_switches.push(SwitchEnumRecord {
+                block: switch_entry_bb,
+                enum_name,
+                all_values,
+                handled_values,
+                has_default,
+                default_is_fail_closed,
+                span: Some(sp.clone()),
+            });
         }
 
         self.builder.terminate(CfgTerminator::Switch {
@@ -2284,6 +2454,7 @@ impl<'a> CfgFnLowerer<'a> {
                 self.builder.assign_var(&name, converted, ty, span);
             }
             LValuePlace::Field { base, field, ty } => {
+                self.mark_lambda_escaped(&value, &format!("field_store:{field}"));
                 let converted = self.convert_expr(value, &ty, false, span.clone());
                 self.builder.push_stmt(CfgStmt::FieldStore {
                     base,
@@ -2522,6 +2693,21 @@ impl<'a> CfgFnLowerer<'a> {
                 let Some(child) = inner.first() else {
                     return default_value_for_type(&ty);
                 };
+                if is_explicit && matches!(ck, "BitCast" | "LValueBitCast") {
+                    let src_raw = node_desugared_type(child);
+                    let dst_raw = node_desugared_type(node);
+                    if is_strict_aliasing_ptr_cast(src_raw, dst_raw) {
+                        let block = self.builder.current;
+                        let stmt_index = self.builder.blocks[block.0 as usize].statements.len();
+                        self.aliasing_casts.push(AliasingCastRecord {
+                            src_type: src_raw.to_string(),
+                            dst_type: dst_raw.to_string(),
+                            block,
+                            stmt_index,
+                            span: Some(sp.clone()),
+                        });
+                    }
+                }
                 if matches!(
                     ck,
                     "LValueToRValue"
@@ -2994,8 +3180,13 @@ impl<'a> CfgFnLowerer<'a> {
 
         // 3. Standard modular function call with contract lookup and unwind edge.
         let mut args = Vec::with_capacity(arg_nodes.len());
+        let is_sync_algo = is_known_sync_higher_order_call(&callee_short);
         for a in arg_nodes {
-            args.push(self.lower_expr(a));
+            let lowered = self.lower_expr(a);
+            if !is_sync_algo {
+                self.mark_lambda_escaped(&lowered, &callee_symbol);
+            }
+            args.push(lowered);
         }
 
         let spec = self.lookup_callee_spec(&callee_symbol, &callee_short, &callee_mangled);
@@ -3042,10 +3233,12 @@ impl<'a> CfgFnLowerer<'a> {
         // Resolve receiver & qualified method name.
         let mut args = Vec::with_capacity(arg_nodes.len() + 1);
         let mut owner_name = String::new();
+        let mut receiver_canon: Option<String> = None;
         if let Some(recv) = receiver_node {
             let recv_ty = self.node_type(recv);
             owner_name = extract_record_name_from_type(&recv_ty)
                 .unwrap_or_else(|| strip_type_qualifiers_and_elaboration(node_written_type(recv)).to_string());
+            receiver_canon = self.extract_expr_container_name(recv);
             let recv_expr = self.lower_expr(recv);
 
             // Recognize `.size()` / `.length()` on collections without side effects or contracts -> `SliceLen`.
@@ -3063,8 +3256,29 @@ impl<'a> CfgFnLowerer<'a> {
             }
             args.push(recv_expr);
         }
+        let is_sync_member = method_name == "operator()"
+            || is_known_sync_higher_order_call(method_name);
         for a in arg_nodes {
-            args.push(self.lower_expr(a));
+            let lowered = self.lower_expr(a);
+            if !is_sync_member {
+                self.mark_lambda_escaped(&lowered, method_name);
+            }
+            args.push(lowered);
+        }
+
+        // Record potentially-reallocating container mutations for VC-5 invalidation checks.
+        if is_reallocating_container_method(method_name) {
+            if let Some(container) = receiver_canon {
+                let block = self.builder.current;
+                let stmt_index = self.builder.blocks[block.0 as usize].statements.len();
+                self.container_mutations.push(ContainerMutationRecord {
+                    container,
+                    method: method_name.to_string(),
+                    block,
+                    stmt_index,
+                    span: Some(sp.clone()),
+                });
+            }
         }
 
         let (callee_symbol, callee_mangled, sig_noexcept) =
@@ -3407,18 +3621,147 @@ impl<'a> CfgFnLowerer<'a> {
             span: Some(sp.clone()),
         });
 
+        let has_ownership_guard = captures.iter().any(|c| {
+            c.mode == "by-value" && {
+                let lower_name = c.name.to_ascii_lowercase();
+                let lower_ty = c.captured_type.to_ascii_lowercase();
+                lower_name.contains("guard")
+                    || lower_name.contains("keep")
+                    || lower_name.contains("hold")
+                    || lower_name.contains("alive")
+                    || lower_name.contains("owner")
+                    || lower_name.contains("shared")
+                    || lower_name.contains("pin")
+                    || lower_ty.contains("shared_ptr")
+                    || lower_ty.contains("unique_ptr")
+                    || lower_ty.contains("holder")
+                    || lower_ty.contains("guard")
+                    || lower_ty.contains("keep_alive")
+            }
+        });
+
+        let lambda_idx = self.lambda_captures.len();
         self.lambda_captures.push(LambdaCaptureRecord {
             block,
             stmt_index,
             captures_this,
             captures_by_ref,
             captures,
+            escapes_scope: false,
+            target_call: None,
+            has_ownership_guard,
             span: Some(sp),
         });
+        self.lambda_ssa_to_idx
+            .insert(target.ssa_name(), lambda_idx);
 
         SharedExpr::Parameter {
             name: target.ssa_name(),
             ty,
+        }
+    }
+
+    fn mark_lambda_escaped(&mut self, expr: &SharedExpr, target: &str) {
+        if let SharedExpr::Parameter { name, .. } = expr {
+            let idx = self
+                .lambda_ssa_to_idx
+                .get(name)
+                .or_else(|| self.lambda_var_to_idx.get(name))
+                .copied();
+            if let Some(i) = idx {
+                if let Some(rec) = self.lambda_captures.get_mut(i) {
+                    rec.escapes_scope = true;
+                    if rec.target_call.is_none() {
+                        rec.target_call = Some(target.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_enum_type_of_expr(&self, node: &Value) -> Option<(String, Vec<(String, i128)>)> {
+        let mut cur = node;
+        loop {
+            let w = node_written_type(cur);
+            let d = node_desugared_type(cur);
+            if let Some((ename, members)) = self.type_index.lookup_enum_members(w, d) {
+                return Some((ename, members.to_vec()));
+            }
+            let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                kind,
+                "ImplicitCastExpr" | "ParenExpr" | "ExprWithCleanups" | "MaterializeTemporaryExpr"
+            ) {
+                if let Some(first) = cur
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                {
+                    cur = first;
+                    continue;
+                }
+            }
+            return None;
+        }
+    }
+
+    fn extract_container_ref_source(&self, node: &Value) -> Option<String> {
+        let cur = unwrap_transparent_wrappers(node);
+        let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
+        let inner = cur
+            .get("inner")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match kind {
+            "ArraySubscriptExpr" if !inner.is_empty() => self.extract_expr_container_name(&inner[0]),
+            "CXXOperatorCallExpr" if inner.len() >= 2 => {
+                if extract_operator_call_name(inner).as_deref() == Some("operator[]") {
+                    self.extract_expr_container_name(&inner[1])
+                } else {
+                    None
+                }
+            }
+            "CXXMemberCallExpr" if !inner.is_empty() => {
+                let mname = inner[0].get("name").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    mname,
+                    "front" | "back" | "at" | "begin" | "cbegin" | "end" | "cend" | "data"
+                ) {
+                    let recv = inner[0]
+                        .get("inner")
+                        .and_then(Value::as_array)
+                        .and_then(|a| a.first())?;
+                    self.extract_expr_container_name(recv)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_expr_container_name(&self, node: &Value) -> Option<String> {
+        let cur = unwrap_transparent_wrappers(node);
+        let kind = cur.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "DeclRefExpr" => self.resolve_decl_ref_name(cur),
+            "MemberExpr" => {
+                let field = cur.get("name").and_then(Value::as_str)?;
+                let base = cur
+                    .get("inner")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())?;
+                let base_unw = unwrap_transparent_wrappers(base);
+                if base_unw.get("kind").and_then(Value::as_str) == Some("CXXThisExpr") {
+                    Some(format!("self.{field}"))
+                } else if let Some(bname) = self.extract_expr_container_name(base_unw) {
+                    Some(format!("{bname}.{field}"))
+                } else {
+                    Some(field.to_string())
+                }
+            }
+            _ => None,
         }
     }
 
@@ -3667,7 +4010,7 @@ pub(super) fn collect_cfg_functions<'a>(
 ) -> Result<Vec<CollectedCfgFn<'a>>, CppFrontendError> {
     let mut out = Vec::new();
     let mut ns = Vec::new();
-    collect_walk(ast, source_file, locations, &mut ns, None, &mut out)?;
+    collect_walk(ast, source_file, locations, &mut ns, None, false, &mut out)?;
     Ok(out)
 }
 
@@ -3677,11 +4020,12 @@ fn collect_walk<'a>(
     locations: &ExpandedAstLocations,
     ns: &mut Vec<String>,
     owner_record: Option<&str>,
+    in_extern_c: bool,
     out: &mut Vec<CollectedCfgFn<'a>>,
 ) -> Result<(), CppFrontendError> {
     if let Some(arr) = node.as_array() {
         for item in arr {
-            collect_walk(item, source_file, locations, ns, owner_record, out)?;
+            collect_walk(item, source_file, locations, ns, owner_record, in_extern_c, out)?;
         }
         return Ok(());
     }
@@ -3696,6 +4040,22 @@ fn collect_walk<'a>(
         .unwrap_or(&[]);
 
     match kind {
+        "LinkageSpecDecl" => {
+            let lang = obj.get("language").and_then(Value::as_str).unwrap_or("");
+            let next_extern_c = in_extern_c || lang == "C";
+            for child in inner {
+                collect_walk(
+                    child,
+                    source_file,
+                    locations,
+                    ns,
+                    owner_record,
+                    next_extern_c,
+                    out,
+                )?;
+            }
+            return Ok(());
+        }
         "NamespaceDecl" => {
             let pushed = match obj.get("name").and_then(Value::as_str) {
                 Some(n) if !n.is_empty() => {
@@ -3705,7 +4065,7 @@ fn collect_walk<'a>(
                 _ => false,
             };
             for child in inner {
-                collect_walk(child, source_file, locations, ns, owner_record, out)?;
+                collect_walk(child, source_file, locations, ns, owner_record, in_extern_c, out)?;
             }
             if pushed {
                 ns.pop();
@@ -3727,7 +4087,15 @@ fn collect_walk<'a>(
             };
             ns.push(rname.to_string());
             for child in inner {
-                collect_walk(child, source_file, locations, ns, Some(&qualified), out)?;
+                collect_walk(
+                    child,
+                    source_file,
+                    locations,
+                    ns,
+                    Some(&qualified),
+                    in_extern_c,
+                    out,
+                )?;
             }
             ns.pop();
             return Ok(());
@@ -3775,6 +4143,29 @@ fn collect_walk<'a>(
             let is_static_method =
                 obj.get("storageClass").and_then(Value::as_str) == Some("static");
             let is_const_method = written_sig.contains(") const") || desugared_sig.contains(") const");
+            let is_rvalue_param = inner.iter().any(|c| {
+                c.get("kind").and_then(Value::as_str) == Some("ParmVarDecl")
+                    && node_desugared_type(c).trim().ends_with("&&")
+            });
+            let function_kind = match kind {
+                "CXXDestructorDecl" => "dtor",
+                "CXXConstructorDecl" => {
+                    if is_rvalue_param {
+                        "move_ctor"
+                    } else {
+                        "ctor"
+                    }
+                }
+                "CXXMethodDecl" => {
+                    if short_name == "operator=" && is_rvalue_param {
+                        "move_assign"
+                    } else {
+                        "method"
+                    }
+                }
+                _ => "function",
+            }
+            .to_string();
 
             out.push(CollectedCfgFn {
                 json_id: jid.to_string(),
@@ -3788,6 +4179,8 @@ fn collect_walk<'a>(
                 owner_record: owner_record.map(ToString::to_string),
                 is_static_method,
                 is_const_method,
+                is_extern_c: in_extern_c,
+                function_kind,
                 is_uninstantiated_template: false,
                 node,
             });
@@ -3809,11 +4202,27 @@ fn collect_walk<'a>(
             }
             if !specs.is_empty() {
                 for spec in specs {
-                    collect_walk(spec, source_file, locations, ns, owner_record, out)?;
+                    collect_walk(
+                        spec,
+                        source_file,
+                        locations,
+                        ns,
+                        owner_record,
+                        in_extern_c,
+                        out,
+                    )?;
                 }
             } else if let Some(prim) = primary {
                 let before = out.len();
-                collect_walk(prim, source_file, locations, ns, owner_record, out)?;
+                collect_walk(
+                    prim,
+                    source_file,
+                    locations,
+                    ns,
+                    owner_record,
+                    in_extern_c,
+                    out,
+                )?;
                 for added in &mut out[before..] {
                     added.is_uninstantiated_template = true;
                 }
@@ -3824,7 +4233,7 @@ fn collect_walk<'a>(
     }
 
     for child in inner {
-        collect_walk(child, source_file, locations, ns, owner_record, out)?;
+        collect_walk(child, source_file, locations, ns, owner_record, in_extern_c, out)?;
     }
     Ok(())
 }
@@ -4008,8 +4417,82 @@ fn classify_free_atomic_call(name: &str) -> Option<&'static str> {
         "atomic_compare_exchange_strong" | "atomic_compare_exchange_strong_explicit" => {
             Some("compare_exchange_strong")
         }
+        "atomic_thread_fence" | "__atomic_thread_fence" => Some("fence"),
         _ => None,
     }
+}
+
+fn is_known_sync_higher_order_call(short: &str) -> bool {
+    matches!(
+        short,
+        "sort"
+            | "stable_sort"
+            | "for_each"
+            | "find_if"
+            | "all_of"
+            | "any_of"
+            | "none_of"
+            | "count_if"
+            | "transform"
+            | "remove_if"
+            | "partition"
+            | "lower_bound"
+            | "upper_bound"
+            | "accumulate"
+            | "operator()"
+    )
+}
+
+fn is_reallocating_container_method(method: &str) -> bool {
+    matches!(
+        method,
+        "push_back"
+            | "emplace_back"
+            | "resize"
+            | "reserve"
+            | "insert"
+            | "emplace"
+            | "clear"
+            | "shrink_to_fit"
+            | "assign"
+            | "erase"
+            | "pop_back"
+    )
+}
+
+fn strip_pointer_pointee(s: &str) -> Option<&str> {
+    let t = s
+        .trim()
+        .trim_end_matches("const")
+        .trim_end_matches("volatile")
+        .trim_end_matches("__restrict")
+        .trim_end_matches("restrict")
+        .trim();
+    t.strip_suffix('*').map(strip_type_qualifiers_and_elaboration)
+}
+
+fn is_strict_aliasing_ptr_cast(src_raw: &str, dst_raw: &str) -> bool {
+    let (Some(src_p), Some(dst_p)) = (strip_pointer_pointee(src_raw), strip_pointer_pointee(dst_raw))
+    else {
+        return false;
+    };
+    let is_byte_or_void = |t: &str| {
+        matches!(
+            t,
+            "void"
+                | "char"
+                | "signed char"
+                | "unsigned char"
+                | "std::byte"
+                | "byte"
+                | "uint8_t"
+                | "int8_t"
+        )
+    };
+    if is_byte_or_void(src_p) || is_byte_or_void(dst_p) {
+        return false;
+    }
+    src_p != dst_p
 }
 
 fn extract_memory_ordering(node: &Value) -> Option<String> {

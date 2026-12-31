@@ -456,6 +456,10 @@ pub struct TargetBlock {
     pub is_pure: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pure_line: Option<usize>,
+    #[serde(default)]
+    pub allows_wrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_wrap_line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<SpecProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1867,9 +1871,9 @@ pub fn parse_sidecar_str(
             }
             match key {
                 "type" | "target" | "profiles" | "bind" | "status" | "provenance" | "domain"
-                | "pure" | "modifies" | "throws" | "requires" | "ensures" | "ensures_on_throw"
-                | "ghost" | "antt" | "invariant" | "model" | "loop-invariant" | "decreases"
-                | "progress" | "proof" => {
+                | "pure" | "allows_wrap" | "modifies" | "throws" | "requires" | "ensures"
+                | "ensures_on_throw" | "ghost" | "antt" | "invariant" | "model"
+                | "loop-invariant" | "decreases" | "progress" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1905,6 +1909,7 @@ pub fn parse_sidecar_str(
                 "throws",
                 "modifies",
                 "pure",
+                "allows_wrap",
                 "loop-invariant",
                 "decreases",
                 "progress",
@@ -2425,6 +2430,28 @@ pub fn parse_sidecar_str(
             }
         };
 
+        // Check //@ allows_wrap
+        let (allows_wrap, allows_wrap_line) = match grouped.get("allows_wrap") {
+            None => (false, None),
+            Some(entries) if entries.len() == 1 => {
+                if !entries[0].0.is_empty() {
+                    return Err(parse_err(
+                        relpath,
+                        entries[0].1,
+                        "//@ allows_wrap takes no arguments",
+                    ));
+                }
+                (true, Some(entries[0].1))
+            }
+            Some(entries) => {
+                return Err(parse_err(
+                    relpath,
+                    entries[1].1,
+                    "duplicate //@ allows_wrap directive",
+                ));
+            }
+        };
+
         // Check //@ proof uniqueness
         if let Some(entries) = grouped.get("proof") {
             if entries.len() > 1 {
@@ -2443,7 +2470,8 @@ pub fn parse_sidecar_str(
         for ann in &rb.annotations {
             let (key, val) = split_directive(&ann.text);
             match key {
-                "target" | "bind" | "status" | "provenance" | "profiles" | "pure" => {}
+                "target" | "bind" | "status" | "provenance" | "profiles" | "pure"
+                | "allows_wrap" => {}
                 "domain" => parse_domain_directive(
                     val,
                     relpath,
@@ -2552,6 +2580,8 @@ pub fn parse_sidecar_str(
             effective_profiles,
             is_pure,
             pure_line,
+            allows_wrap,
+            allows_wrap_line,
             provenance,
             provenance_line,
             domains,

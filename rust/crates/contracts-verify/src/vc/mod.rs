@@ -5,6 +5,7 @@
 pub mod antt_discharge;
 pub mod concurrency_vcs;
 pub mod expr;
+pub mod safety_vcs;
 pub mod solver;
 pub mod vcgen;
 
@@ -33,6 +34,7 @@ pub use expr::{
     vc_to_smt2, wrap_bits, ArithOp, CmpOp, ConcreteModel, ConcreteValue, ModelEvalOutcome, VcExpr,
     VcType,
 };
+pub use safety_vcs::{classify_safety_vc, ImplicitSafetyCategory, ImplicitSafetyOptions};
 pub use solver::{
     solve_vc, ConcreteCounterexample, ProofCertificate, ProofStrategy, SolverOptions, VcOutcome,
 };

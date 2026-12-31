@@ -24,6 +24,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::VerifyError;
 use crate::vc::expr::{int_bounds, ArithOp, CmpOp, VcExpr, VcType};
+use crate::vc::safety_vcs::{
+    build_slice_copy_bounds_vc, check_aliasing_cast_site, check_call_safety,
+    check_enum_switch_safety, check_field_load_safety, check_field_store_safety,
+    check_known_index_bounds, check_loop_safety, check_normal_exit_safety,
+    check_pointer_field_access, check_unwind_exit_safety, collect_expr_safety_vcs,
+    ImplicitSafetyCategory, ImplicitSafetyOptions, PendingSafetyVc, SafetyCfgMeta, SafetyPathState,
+};
 
 /// Classification of a generated verification condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -94,6 +101,9 @@ pub struct VcGenOptions {
     pub max_loop_unroll: usize,
     /// Whether to emit explicit `ModifiesFrame` VCs when `cfg.contract.modifies` is non-empty.
     pub check_modifies_frame: bool,
+    /// Automatic VC-5 implicit C++ language-safety & async-lifecycle VC configuration
+    /// (enabled by default).
+    pub implicit_safety: ImplicitSafetyOptions,
 }
 
 impl Default for VcGenOptions {
@@ -102,6 +112,7 @@ impl Default for VcGenOptions {
             max_paths: 256,
             max_loop_unroll: 32,
             check_modifies_frame: true,
+            implicit_safety: ImplicitSafetyOptions::default(),
         }
     }
 }
@@ -147,6 +158,8 @@ struct SymState {
     loop_iters: BTreeMap<BlockId, usize>,
     /// Active loop headers currently being verified inductively (back-edge stops here).
     active_inductive_loops: BTreeMap<BlockId, ActiveLoopInfo>,
+    /// Path-sensitive VC-5 implicit safety tracking state.
+    safety: SafetyPathState,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +174,7 @@ struct VcGenContext<'a> {
     cfg: &'a CfgFunction,
     block_map: BTreeMap<BlockId, &'a BasicBlock>,
     options: &'a VcGenOptions,
+    safety_meta: SafetyCfgMeta,
     free_vars: BTreeMap<String, VcType>,
     /// Initial pre-state bindings (`old(...)` evaluates against this).
     entry_ssa: BTreeMap<String, VcExpr>,
@@ -179,10 +193,12 @@ struct VcGenContext<'a> {
 impl<'a> VcGenContext<'a> {
     fn new(cfg: &'a CfgFunction, options: &'a VcGenOptions) -> Self {
         let block_map = cfg.blocks.iter().map(|bb| (bb.id, bb)).collect();
+        let safety_meta = SafetyCfgMeta::from_cfg(cfg);
         Self {
             cfg,
             block_map,
             options,
+            safety_meta,
             free_vars: BTreeMap::new(),
             entry_ssa: BTreeMap::new(),
             entry_fields: BTreeMap::new(),
@@ -380,6 +396,55 @@ impl<'a> VcGenContext<'a> {
             goal: simplified_goal,
             observed_exprs,
         });
+    }
+
+    fn emit_pending_safety_vcs(
+        &mut self,
+        state: &SymState,
+        pending: Vec<PendingSafetyVc>,
+        result_expr: Option<&VcExpr>,
+    ) {
+        for p in pending {
+            self.emit_vc(
+                p.kind,
+                p.description,
+                p.clause_text,
+                p.source_span,
+                state,
+                &p.extra_premises,
+                p.goal,
+                result_expr,
+            );
+        }
+    }
+
+    fn check_expr_safety(
+        &mut self,
+        expr: &SharedExpr,
+        span: Option<&SourceSpan>,
+        block_id: BlockId,
+        state: &mut SymState,
+    ) {
+        if !self.options.implicit_safety.enabled {
+            return;
+        }
+        let safety_opts = self.options.implicit_safety.clone();
+        let meta = self.safety_meta.clone();
+        let safety_snap = state.safety.clone();
+        let existing_premises = state.premises.clone();
+        let mut pending = Vec::new();
+        collect_expr_safety_vcs(
+            expr,
+            span,
+            block_id,
+            &safety_opts,
+            &meta,
+            &safety_snap,
+            &existing_premises,
+            &mut |e| self.lower_expr(e, state, false, false, None),
+            &mut pending,
+        );
+        self.emit_pending_safety_vcs(state, pending, None);
     }
 
     /// Lower a `SharedExpr` from a function body (SSA-first lookup) or a contract clause
@@ -847,13 +912,41 @@ impl<'a> VcGenContext<'a> {
         let mut updates = Vec::new();
         for phi in &bb.phis {
             if let Some(inc) = phi.incoming.iter().find(|i| i.predecessor == pred) {
+                let incoming_uninit = match &inc.value {
+                    SharedExpr::Parameter { name, .. } => {
+                        state.safety.uninit_ssa_names.contains(name)
+                            || state.safety.uninit_vars.contains(name)
+                    }
+                    _ => false,
+                };
+                let incoming_invalid_ref = match &inc.value {
+                    SharedExpr::Parameter { name, .. } => {
+                        state.safety.invalidated_refs.get(name).cloned()
+                    }
+                    _ => None,
+                };
                 let val = self.lower_expr(&inc.value, state, false, false, None);
-                updates.push((phi.target.ssa_name(), phi.target.name.clone(), val));
+                updates.push((
+                    phi.target.ssa_name(),
+                    phi.target.name.clone(),
+                    val,
+                    incoming_uninit,
+                    incoming_invalid_ref,
+                ));
             }
         }
-        for (ssa_name, base_name, val) in updates {
-            state.ssa_env.insert(ssa_name, val.clone());
-            state.latest_var.insert(base_name, val);
+        for (ssa_name, base_name, val, is_uninit, invalid_ref) in updates {
+            state.ssa_env.insert(ssa_name.clone(), val.clone());
+            state.latest_var.insert(base_name.clone(), val);
+            if is_uninit {
+                state.safety.uninit_ssa_names.insert(ssa_name.clone());
+                state.safety.uninit_vars.insert(base_name);
+            } else {
+                state.safety.uninit_vars.remove(&base_name);
+            }
+            if let Some(reason) = invalid_ref {
+                state.safety.invalidated_refs.insert(ssa_name, reason);
+            }
         }
     }
 
@@ -1058,6 +1151,7 @@ impl<'a> VcGenContext<'a> {
                                     None,
                                 );
                             }
+                            self.emit_loop_safety_vcs(bb, lh, &mut then_st);
                         } else {
                             then_st.active_inductive_loops.remove(&bb.id);
                         }
@@ -1083,6 +1177,7 @@ impl<'a> VcGenContext<'a> {
                                     None,
                                 );
                             }
+                            self.emit_loop_safety_vcs(bb, lh, &mut else_st);
                         } else {
                             else_st.active_inductive_loops.remove(&bb.id);
                         }
@@ -1214,6 +1309,31 @@ impl<'a> VcGenContext<'a> {
         (fields, arrays)
     }
 
+    fn emit_loop_safety_vcs(
+        &mut self,
+        header_bb: &BasicBlock,
+        lh: &LoopHeader,
+        state: &mut SymState,
+    ) {
+        if !self.options.implicit_safety.enabled {
+            return;
+        }
+        let safety_opts = self.options.implicit_safety.clone();
+        let meta = self.safety_meta.clone();
+        let block_map = self.block_map.clone();
+        let mut pending = Vec::new();
+        check_loop_safety(
+            header_bb,
+            lh,
+            &block_map,
+            &safety_opts,
+            &meta,
+            &mut |e| self.lower_expr(e, state, false, false, None),
+            &mut pending,
+        );
+        self.emit_pending_safety_vcs(state, pending, None);
+    }
+
     fn execute_block_body_and_terminator(&mut self, bb: &BasicBlock, mut state: SymState) {
         if !self.execute_statements(bb, &mut state) {
             return;
@@ -1223,47 +1343,201 @@ impl<'a> VcGenContext<'a> {
 
     /// Execute all statements in `bb`. Returns `false` if execution aborted (e.g. unsupported construct).
     fn execute_statements(&mut self, bb: &BasicBlock, state: &mut SymState) -> bool {
-        for stmt in &bb.statements {
+        let safety_opts = self.options.implicit_safety.clone();
+        let meta = self.safety_meta.clone();
+        for (stmt_idx, stmt) in bb.statements.iter().enumerate() {
+            if safety_opts.enabled {
+                let mut alias_pending = Vec::new();
+                check_aliasing_cast_site(
+                    bb.id,
+                    stmt_idx,
+                    &safety_opts,
+                    &meta,
+                    &mut state.safety,
+                    &mut alias_pending,
+                );
+                self.emit_pending_safety_vcs(state, alias_pending, None);
+            }
             match stmt {
-                CfgStmt::Assign { target, value, .. } => {
+                CfgStmt::Assign {
+                    target,
+                    value,
+                    span,
+                } => {
+                    let ssa_name = target.ssa_name();
+                    if let Some(uninit_var) = meta.uninit_ssa_to_var.get(&ssa_name) {
+                        let v = self.lower_expr(value, state, false, false, None).simplify();
+                        state.ssa_env.insert(ssa_name.clone(), v.clone());
+                        state.latest_var.insert(target.name.clone(), v);
+                        state.safety.uninit_vars.insert(uninit_var.clone());
+                        state.safety.uninit_ssa_names.insert(ssa_name);
+                        continue;
+                    }
+                    self.check_expr_safety(value, span.as_ref(), bb.id, state);
                     let v = self.lower_expr(value, state, false, false, None).simplify();
-                    state.ssa_env.insert(target.ssa_name(), v.clone());
+                    state.ssa_env.insert(ssa_name.clone(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
+                    state.safety.uninit_vars.remove(&target.name);
+                    state
+                        .safety
+                        .uninit_ssa_names
+                        .retain(|s| strip_ssa_suffix_vcgen(s) != target.name);
+                    if let Some(rb) = meta.ref_bindings_by_site.get(&(bb.id, stmt_idx)) {
+                        state
+                            .safety
+                            .active_container_refs
+                            .insert(rb.ref_var.clone(), rb.container.clone());
+                        state
+                            .safety
+                            .active_container_refs
+                            .insert(ssa_name, rb.container.clone());
+                        state.safety.invalidated_refs.remove(&rb.ref_var);
+                    }
+                    if matches!(
+                        value.as_ref(),
+                        SharedExpr::Literal {
+                            value: serde_json::Value::String(_),
+                            ..
+                        }
+                    ) {
+                        state.safety.nul_terminated_bufs.insert(target.name.clone());
+                    }
                 }
                 CfgStmt::FieldLoad {
                     target,
                     base,
                     field,
-                    ..
+                    span,
                 } => {
+                    self.check_expr_safety(base, span.as_ref(), bb.id, state);
                     let canon = canonical_base_name(base);
+                    if safety_opts.enabled {
+                        let base_val = self.lower_expr(base, state, false, false, None).simplify();
+                        let mut pending = Vec::new();
+                        check_pointer_field_access(
+                            base,
+                            &canon,
+                            field,
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            base_val,
+                            &state.premises,
+                            &mut pending,
+                        );
+                        check_field_load_safety(
+                            &canon,
+                            field,
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            &mut state.safety,
+                            &mut pending,
+                        );
+                        self.emit_pending_safety_vcs(state, pending, None);
+                    }
                     let ty = VcType::from_shared(&target.ty);
                     let v = self.read_field(state, &canon, field, ty);
                     state.ssa_env.insert(target.ssa_name(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
+                    state.safety.uninit_vars.remove(&target.name);
+                    state
+                        .safety
+                        .uninit_ssa_names
+                        .retain(|s| strip_ssa_suffix_vcgen(s) != target.name);
                 }
                 CfgStmt::FieldStore {
-                    base, field, value, ..
+                    base,
+                    field,
+                    value,
+                    span,
                 } => {
+                    self.check_expr_safety(base, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(value, span.as_ref(), bb.id, state);
                     let canon = canonical_base_name(base);
                     let v = self.lower_expr(value, state, false, false, None).simplify();
-                    // Ensure initial field var is registered for `old(...)` and `modifies` checks.
-                    let _ = self.initial_field_var(&canon, field, VcType::from_shared(value.ty()));
-                    state
-                        .fields
-                        .insert((canon.clone(), field.clone()), v);
+                    let val_ty = VcType::from_shared(value.ty());
+                    // Ensure initial field var is registered for `old(...)`, `modifies`, and exclusivity checks.
+                    let cur_val = self.read_field(state, &canon, field, val_ty);
+                    if safety_opts.enabled {
+                        let base_val = self.lower_expr(base, state, false, false, None).simplify();
+                        let mut pending = Vec::new();
+                        check_pointer_field_access(
+                            base,
+                            &canon,
+                            field,
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            base_val,
+                            &state.premises,
+                            &mut pending,
+                        );
+                        check_field_store_safety(
+                            &canon,
+                            field,
+                            &v,
+                            Some(cur_val),
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            &mut state.safety,
+                            &mut pending,
+                        );
+                        self.emit_pending_safety_vcs(state, pending, None);
+                    }
+                    state.fields.insert((canon.clone(), field.clone()), v);
                     state.written_fields.insert((canon, field.clone()));
                 }
                 CfgStmt::IndexLoad {
                     target,
                     base,
                     index,
-                    ..
+                    span,
                 } => {
+                    self.check_expr_safety(base, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(index, span.as_ref(), bb.id, state);
                     let canon = canonical_base_name(base);
                     let elem_ty = VcType::from_shared(&target.ty);
                     let arr = self.read_array(state, &canon, elem_ty.clone());
                     let idx = self.lower_expr(index, state, false, false, None).simplify();
+                    if safety_opts.enabled {
+                        let len_opt = meta
+                            .has_known_array_len(&canon)
+                            .then(|| self.read_array_len(state, &canon));
+                        let mut pending = Vec::new();
+                        check_known_index_bounds(
+                            &canon,
+                            &idx,
+                            len_opt,
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            &mut pending,
+                        );
+                        if safety_opts.assert_enum_atomic_active() {
+                            if let Some((ord, load_span)) = state.safety.pending_relaxed_load.take()
+                            {
+                                pending.push(PendingSafetyVc::new(
+                                    VcKind::Assertion,
+                                    ImplicitSafetyCategory::AtomicOrdering,
+                                    format!(
+                                        "non-atomic read `{canon}[{idx}]` follows `{ord}` atomic load without acquire ordering/fence in {}",
+                                        bb.id
+                                    ),
+                                    format!("atomic_consume_ordering({ord}) >= acquire"),
+                                    span.clone().or(load_span),
+                                    VcExpr::BoolLit(false),
+                                ));
+                            }
+                        }
+                        self.emit_pending_safety_vcs(state, pending, None);
+                    }
                     let sel = VcExpr::Select {
                         array: Box::new(arr),
                         index: Box::new(idx),
@@ -1272,18 +1546,52 @@ impl<'a> VcGenContext<'a> {
                     .simplify();
                     state.ssa_env.insert(target.ssa_name(), sel.clone());
                     state.latest_var.insert(target.name.clone(), sel);
+                    state.safety.uninit_vars.remove(&target.name);
+                    state
+                        .safety
+                        .uninit_ssa_names
+                        .retain(|s| strip_ssa_suffix_vcgen(s) != target.name);
                 }
                 CfgStmt::IndexStore {
                     base,
                     index,
                     value,
-                    ..
+                    span,
                 } => {
+                    self.check_expr_safety(index, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(value, span.as_ref(), bb.id, state);
                     let canon = canonical_base_name(base);
                     let elem_ty = VcType::from_shared(value.ty());
                     let arr = self.read_array(state, &canon, elem_ty);
                     let idx = self.lower_expr(index, state, false, false, None).simplify();
                     let val = self.lower_expr(value, state, false, false, None).simplify();
+                    if safety_opts.enabled {
+                        let len_opt = meta
+                            .has_known_array_len(&canon)
+                            .then(|| self.read_array_len(state, &canon));
+                        let mut pending = Vec::new();
+                        check_known_index_bounds(
+                            &canon,
+                            &idx,
+                            len_opt,
+                            bb.id,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            &mut pending,
+                        );
+                        self.emit_pending_safety_vcs(state, pending, None);
+                        state.safety.nonatomic_write_since_fence = true;
+                        if val.as_int_lit() == Some(0) && meta.known_array_lens.contains_key(&canon)
+                        {
+                            state.safety.nul_terminated_bufs.insert(canon.clone());
+                            state.safety.uninit_vars.remove(&canon);
+                            state
+                                .safety
+                                .uninit_ssa_names
+                                .retain(|s| strip_ssa_suffix_vcgen(s) != canon);
+                        }
+                    }
                     let updated = VcExpr::Store {
                         array: Box::new(arr),
                         index: Box::new(idx),
@@ -1300,6 +1608,11 @@ impl<'a> VcGenContext<'a> {
                     len,
                     span,
                 } => {
+                    self.check_expr_safety(dst_offset, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(src, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(src_offset, span.as_ref(), bb.id, state);
+                    self.check_expr_safety(len, span.as_ref(), bb.id, state);
+
                     let dst_name = canonical_base_name(dst);
                     let src_name = canonical_base_name(src);
                     let d_off = self
@@ -1310,35 +1623,60 @@ impl<'a> VcGenContext<'a> {
                         .simplify();
                     let n = self.lower_expr(len, state, false, false, None).simplify();
 
+                    // If `dst` is `&local_scalar` (e.g. `memcpy(&out, p, sizeof(out))`),
+                    // its destination byte capacity is exactly `sizeof(typeof(local_scalar))`!
+                    let dst_addr_sizeof = match dst.as_ref() {
+                        SharedExpr::Call {
+                            target_id, args, ..
+                        } if target_id == "cpp::addr_of" && !args.is_empty() => {
+                            let sz = sizeof_shared_type(args[0].ty());
+                            (sz > 0).then_some(sz)
+                        }
+                        _ => None,
+                    };
+                    let mut effective_meta = meta.clone();
+                    if let Some(sz) = dst_addr_sizeof {
+                        effective_meta
+                            .known_array_lens
+                            .entry(dst_name.clone())
+                            .or_insert(sz);
+                        state
+                            .array_lens
+                            .entry(dst_name.clone())
+                            .or_insert_with(|| VcExpr::machine_lit(i128::from(sz), 64, false));
+                    }
+
                     let dst_len = self.read_array_len(state, &dst_name);
                     let src_len = self.read_array_len(state, &src_name);
 
-                    // Emit bounds safety assertion for SliceCopy.
-                    let bounds_ok = VcExpr::and(vec![
-                        VcExpr::cmp(CmpOp::Ge, n.clone(), VcExpr::int_lit(0)),
-                        VcExpr::cmp(CmpOp::Ge, d_off.clone(), VcExpr::int_lit(0)),
-                        VcExpr::cmp(CmpOp::Ge, s_off.clone(), VcExpr::int_lit(0)),
-                        VcExpr::cmp(
-                            CmpOp::Le,
-                            VcExpr::add_math(d_off.clone(), n.clone()),
-                            dst_len,
-                        ),
-                        VcExpr::cmp(
-                            CmpOp::Le,
-                            VcExpr::add_math(s_off.clone(), n.clone()),
-                            src_len,
-                        ),
-                    ]);
-                    self.emit_vc(
-                        VcKind::Assertion,
-                        format!("slice copy `{dst_name}` <- `{src_name}` stays within bounds"),
-                        format!("{bounds_ok}"),
-                        span.clone(),
-                        state,
-                        &[],
-                        bounds_ok,
-                        None,
+                    // Emit VC-5 / VC-4 bounds safety assertion for SliceCopy
+                    // (checks `dst_size`, and `src_size` when known).
+                    let bounds_vc = build_slice_copy_bounds_vc(
+                        &dst_name,
+                        &src_name,
+                        &d_off,
+                        &s_off,
+                        &n,
+                        dst_len,
+                        src_len,
+                        bb.id,
+                        span.as_ref(),
+                        &effective_meta,
                     );
+                    self.emit_pending_safety_vcs(state, vec![bounds_vc], None);
+
+                    state.safety.uninit_vars.remove(&dst_name);
+                    state
+                        .safety
+                        .uninit_ssa_names
+                        .retain(|s| strip_ssa_suffix_vcgen(s) != dst_name);
+                    state.safety.nonatomic_write_since_fence = true;
+                    if self.entry_ssa.contains_key(&dst_name) {
+                        state
+                            .safety
+                            .written_slice_lens
+                            .insert(dst_name.clone(), n.clone());
+                    }
 
                     let elem_ty = VcType::machine_int(8, false);
                     let src_arr = self.read_array(state, &src_name, elem_ty.clone());
@@ -1407,6 +1745,7 @@ impl<'a> VcGenContext<'a> {
                     message,
                     span,
                 } => {
+                    self.check_expr_safety(condition, span.as_ref(), bb.id, state);
                     let cond = coerce_to_bool(
                         self.lower_expr(condition, state, false, false, None),
                     )
@@ -1451,6 +1790,47 @@ impl<'a> VcGenContext<'a> {
                     span,
                     ..
                 } => {
+                    let is_memset = matches!(
+                        callee_symbol.rsplit("::").next().unwrap_or(callee_symbol),
+                        "memset" | "__builtin_memset"
+                    );
+                    for (ai, a) in args.iter().enumerate() {
+                        if let SharedExpr::Call {
+                            target_id,
+                            args: addr_args,
+                            ..
+                        } = a
+                        {
+                            if target_id == "cpp::addr_of" {
+                                // Taking `&local` to pass as an out-param may initialize `local`.
+                                if let Some(SharedExpr::Parameter { name, .. }) = addr_args.first()
+                                {
+                                    state.safety.uninit_vars.remove(name);
+                                }
+                                continue;
+                            }
+                        }
+                        if is_memset && ai == 0 {
+                            continue;
+                        }
+                        self.check_expr_safety(a, span.as_ref(), bb.id, state);
+                    }
+                    if safety_opts.enabled {
+                        let mut pending = Vec::new();
+                        check_call_safety(
+                            callee_symbol,
+                            args,
+                            result_binding.as_ref().map(|rb| rb.name.as_str()),
+                            bb.id,
+                            stmt_idx,
+                            span.as_ref(),
+                            &safety_opts,
+                            &meta,
+                            &mut state.safety,
+                            &mut pending,
+                        );
+                        self.emit_pending_safety_vcs(state, pending, None);
+                    }
                     let lowered_args: Vec<VcExpr> = args
                         .iter()
                         .map(|a| self.lower_expr(a, state, false, false, None).simplify())
@@ -1511,6 +1891,7 @@ impl<'a> VcGenContext<'a> {
                         let fresh = self.fresh_var(&format!("call_{}", rb.ssa_name()), ty);
                         state.ssa_env.insert(rb.ssa_name(), fresh.clone());
                         state.latest_var.insert(rb.name.clone(), fresh.clone());
+                        state.safety.uninit_vars.remove(&rb.name);
                         fresh
                     });
 
@@ -1730,9 +2111,30 @@ impl<'a> VcGenContext<'a> {
     fn execute_terminator(&mut self, bb: &BasicBlock, mut state: SymState) {
         match &bb.terminator {
             CfgTerminator::Return { value, span } => {
+                if let Some(v) = value.as_ref() {
+                    self.check_expr_safety(v, span.as_ref(), bb.id, &mut state);
+                }
                 let ret_val = value
                     .as_ref()
                     .map(|v| self.lower_expr(v, &mut state, false, false, None).simplify());
+
+                if self.options.implicit_safety.enabled {
+                    let safety_opts = self.options.implicit_safety.clone();
+                    let meta = self.safety_meta.clone();
+                    let safety_snap = state.safety.clone();
+                    let mut pending = Vec::new();
+                    check_normal_exit_safety(
+                        bb.id,
+                        span.as_ref(),
+                        ret_val.as_ref(),
+                        &safety_opts,
+                        &meta,
+                        &safety_snap,
+                        |fname, ty| self.read_field(&mut state, "self", fname, ty),
+                        &mut pending,
+                    );
+                    self.emit_pending_safety_vcs(&state, pending, ret_val.as_ref());
+                }
 
                 for (ei, ens) in self.cfg.contract.ensures.iter().enumerate() {
                     let ens_expr =
@@ -1785,8 +2187,9 @@ impl<'a> VcGenContext<'a> {
                 condition,
                 then_block,
                 else_block,
-                ..
+                span,
             } => {
+                self.check_expr_safety(condition, span.as_ref(), bb.id, &mut state);
                 let cond =
                     coerce_to_bool(self.lower_expr(condition, &mut state, false, false, None))
                         .simplify();
@@ -1812,11 +2215,20 @@ impl<'a> VcGenContext<'a> {
                 scrutinee,
                 cases,
                 default_block,
-                ..
+                span,
             } => {
+                self.check_expr_safety(scrutinee, span.as_ref(), bb.id, &mut state);
                 let scrut = self
                     .lower_expr(scrutinee, &mut state, false, false, None)
                     .simplify();
+
+                if self.options.implicit_safety.enabled {
+                    let safety_opts = self.options.implicit_safety.clone();
+                    let meta = self.safety_meta.clone();
+                    let mut pending = Vec::new();
+                    check_enum_switch_safety(bb.id, &scrut, &safety_opts, &meta, &mut pending);
+                    self.emit_pending_safety_vcs(&state, pending, None);
+                }
 
                 // Group cases sharing a target block into a single disjunction.
                 let mut target_values: BTreeMap<BlockId, Vec<i128>> = BTreeMap::new();
@@ -1894,6 +2306,42 @@ impl<'a> VcGenContext<'a> {
                 eot_bool,
                 None,
             );
+        }
+
+        // VC-5: Check class/object invariants on BOTH normal AND exception-throw exits!
+        if self.options.implicit_safety.exception_and_invariants_active() {
+            for (ii, inv) in self.cfg.contract.invariants.iter().enumerate() {
+                let inv_expr = self.lower_expr(inv, state, true, false, None);
+                let inv_bool = coerce_to_bool(inv_expr).simplify();
+                let tag = ImplicitSafetyCategory::ClassInvariantOnThrow.tag();
+                self.emit_vc(
+                    VcKind::ExceptionalPostcondition,
+                    format!(
+                        "{tag} class/object invariant #{ii} preserved at unwind exit in {block_id}"
+                    ),
+                    format!("{tag} {inv_bool}"),
+                    span.clone(),
+                    state,
+                    &[],
+                    inv_bool,
+                    None,
+                );
+            }
+        }
+
+        if self.options.implicit_safety.enabled {
+            let safety_opts = self.options.implicit_safety.clone();
+            let meta = self.safety_meta.clone();
+            let mut pending = Vec::new();
+            check_unwind_exit_safety(
+                block_id,
+                span.as_ref(),
+                &safety_opts,
+                &meta,
+                &mut state.safety,
+                &mut pending,
+            );
+            self.emit_pending_safety_vcs(state, pending, None);
         }
 
         if self.options.check_modifies_frame && !self.cfg.contract.modifies.is_empty() {
@@ -1995,7 +2443,18 @@ pub fn generate_vcs(
         cfg_path: Vec::new(),
         loop_iters: BTreeMap::new(),
         active_inductive_loops: BTreeMap::new(),
+        safety: SafetyPathState {
+            has_this_lifetime_guard: ctx.safety_meta.has_lifetime_guard_param,
+            ..Default::default()
+        },
     };
+
+    // Seed exact static fixed-size array lengths (`T[N]` / `std::array<T, N>`) from VC-3 metadata.
+    for (arr_name, &arr_len) in &ctx.safety_meta.known_array_lens {
+        let len_lit = VcExpr::machine_lit(i128::from(arr_len), 64, false);
+        entry_state.array_lens.insert(arr_name.clone(), len_lit.clone());
+        ctx.entry_array_lens.insert(arr_name.clone(), len_lit);
+    }
 
     for param in &cfg.params {
         let vc_ty = VcType::from_shared(&param.ty);
@@ -2162,6 +2621,8 @@ pub fn parse_sidecar_contract_for_cfg(
         }
     }
 
+    contract.allows_wrap = target.allows_wrap;
+
     if errors.is_empty() {
         Ok(contract)
     } else {
@@ -2198,13 +2659,22 @@ fn is_likely_constructor(cfg: &CfgFunction) -> bool {
     false
 }
 
+fn strip_ssa_suffix_vcgen(name: &str) -> String {
+    if let Some((base, suffix)) = name.rsplit_once('_') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return base.to_string();
+        }
+    }
+    name.to_string()
+}
+
 fn canonical_base_name(expr: &SharedExpr) -> String {
     match expr {
         SharedExpr::Parameter { name, .. } => {
             if name == "this" || name == "self" {
                 "self".to_string()
             } else {
-                name.clone()
+                strip_ssa_suffix_vcgen(name)
             }
         }
         SharedExpr::Deref { pointer, .. } => canonical_base_name(pointer),
@@ -2213,6 +2683,9 @@ fn canonical_base_name(expr: &SharedExpr) -> String {
         } => format!("{}.{field}", canonical_base_name(receiver)),
         SharedExpr::Convert { operand, .. } => canonical_base_name(operand),
         SharedExpr::Old { expr, .. } => canonical_base_name(expr),
+        SharedExpr::Call {
+            target_id, args, ..
+        } if target_id == "cpp::addr_of" && !args.is_empty() => canonical_base_name(&args[0]),
         _ => "obj".to_string(),
     }
 }

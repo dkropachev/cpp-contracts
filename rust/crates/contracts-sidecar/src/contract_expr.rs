@@ -2706,6 +2706,7 @@ pub fn parse_target_contract(
             &clause_env(first.line),
         )?);
     }
+    out.allows_wrap = target.allows_wrap;
     Ok(out)
 }
 

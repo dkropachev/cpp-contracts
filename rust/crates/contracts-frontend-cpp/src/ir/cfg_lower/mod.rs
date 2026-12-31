@@ -220,6 +220,74 @@ pub struct LambdaCaptureRecord {
     pub captures_this: bool,
     pub captures_by_ref: bool,
     pub captures: Vec<LambdaCaptureEntry>,
+    #[serde(default)]
+    pub escapes_scope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_call: Option<String>,
+    #[serde(default)]
+    pub has_ownership_guard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Recorded uninitialized local variable declaration for definite-initialization VCs (VC-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UninitLocalRecord {
+    pub var_name: String,
+    pub ssa_name: String,
+    pub block: BlockId,
+    pub stmt_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Recorded enum switch site for exhaustive fail-closed enum handling VCs (VC-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchEnumRecord {
+    pub block: BlockId,
+    pub enum_name: String,
+    pub all_values: Vec<i128>,
+    pub handled_values: Vec<i128>,
+    pub has_default: bool,
+    pub default_is_fail_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Recorded local reference/iterator bound to a container element for invalidation VCs (VC-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefBindingRecord {
+    pub ref_var: String,
+    pub container: String,
+    pub block: BlockId,
+    pub stmt_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Recorded potentially-reallocating container mutation for invalidation VCs (VC-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerMutationRecord {
+    pub container: String,
+    pub method: String,
+    pub block: BlockId,
+    pub stmt_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+}
+
+/// Recorded pointer type-punning cast for strict-aliasing VCs (VC-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasingCastRecord {
+    pub src_type: String,
+    pub dst_type: String,
+    pub block: BlockId,
+    pub stmt_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<SourceSpan>,
 }
