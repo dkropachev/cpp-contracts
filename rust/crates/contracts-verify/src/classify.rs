@@ -320,6 +320,15 @@ pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), 
         });
     }
 
+    // 2b. Fail-closed clause lowering: a target with ANY unlowered contract clause
+    //     MUST NOT claim a discharged verdict (`proved` / `conditional`).
+    if verdict.unlowered_clause_count > 0 && verdict.proof_status.is_discharged() {
+        return Err(VerifyError::IntegrityViolation(format!(
+            "target `{}` has {} unlowered contract clause(s) and cannot claim `{}` verdict",
+            verdict.target_id, verdict.unlowered_clause_count, verdict.proof_status
+        )));
+    }
+
     // 3. #219 boundary promotion forbidden; assumed-boundary requires active #219 boundary.
     if verdict.proof_status == ProofStatus::Proved && !verdict.active_boundaries.is_empty() {
         return Err(VerifyError::BoundaryPromotionForbidden {

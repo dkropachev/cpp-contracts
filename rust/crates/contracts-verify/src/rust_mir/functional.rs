@@ -1114,6 +1114,8 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
         progress: fv.progress,
         async_progress: None,
         antt_receipt: fv.antt_receipt,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: Some(fv.diagnostic),
     }
 }

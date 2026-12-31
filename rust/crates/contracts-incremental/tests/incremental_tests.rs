@@ -1942,6 +1942,8 @@ fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
         },
         async_progress: None,
         antt_receipt: None,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: None,
     })
     .collect();

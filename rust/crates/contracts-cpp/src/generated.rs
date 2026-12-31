@@ -39,8 +39,8 @@ use contracts_verify::{
     },
     cpp_fsm::{audit_cpp_fsm, build_cpp_fsm_project, CppFsmObligation},
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalObligation,
-        CppFunctionalViolation,
+        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, CppProgressObligation,
@@ -450,6 +450,7 @@ struct GeneratedTargetItem<'a> {
     fsm_obligation: Option<CppFsmObligation>,
     progress_obligation: Option<CppProgressObligation>,
     functional_obligation: Option<CppFunctionalObligation>,
+    functional_unverified: Option<CppFunctionalUnverified>,
     unit_key: String,
     deps_sha256: String,
     cache_key: PreparedCacheKey,
@@ -789,9 +790,11 @@ pub fn verify_profile(
                 .map(|p| p.premises.iter().cloned().collect())
                 .unwrap_or_default();
 
-            let functional_obligation =
+            let (functional_obligation, functional_unverified) =
                 match audit_cpp_functional(t, &summary, true, &matched_set) {
-                    Ok(opt) => opt,
+                    Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
+                    Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
+                    Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
                     Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
                         target_id,
                         qualified_name,
@@ -952,6 +955,7 @@ pub fn verify_profile(
                 fsm_obligation,
                 progress_obligation,
                 functional_obligation,
+                functional_unverified,
                 unit_key: unit_key.clone(),
                 deps_sha256: deps_sha256.clone(),
                 cache_key,
@@ -1102,6 +1106,8 @@ pub fn verify_profile(
                         "dual_binding_sha256": it.resolved.dual_binding_sha256,
                         "ast_body_sha256": o.ast_body_sha256,
                         "family": o.family,
+                        "theorem_strength": o.theorem_strength.as_str(),
+                        "unlowered_clause_count": o.unlowered_clause_count,
                     })
                 }).collect::<Vec<_>>(),
             });
@@ -1261,7 +1267,11 @@ pub fn verify_profile(
     let mut target_records = Vec::with_capacity(verified_items.len() + decl_items.len());
     for (idx, item) in verified_items.iter().enumerate() {
         let was_cached = cached_target_entries.contains_key(&item.target.bind.id);
-        let outcome = if was_cached {
+        let outcome = if item.functional_unverified.is_some() {
+            // Fail closed: any target with unlowered functional clauses MUST NOT claim
+            // Conditional/Proved discharge or be cached as discharged.
+            ProofStatus::Unsupported
+        } else if was_cached {
             cached_target_entries[&item.target.bind.id].outcome
         } else if m2_receipt_by_idx.contains_key(&idx) {
             ProofStatus::Conditional
@@ -1408,6 +1418,10 @@ pub fn verify_profile(
             "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
             "progress_discharged_by_safety": false,
             "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
+            "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
+            "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
+            "unlowered_clauses": item.functional_unverified.as_ref().map(|u| &u.lowering_report.unlowered),
+            "functional_diagnostic": item.functional_unverified.as_ref().map(|u| u.diagnostic.as_str()),
             "fsm": item.summary.fsm,
             "ast_body_sha256": item.summary.ast_body_sha256,
             "deps_sha256": item.deps_sha256,
@@ -1452,6 +1466,23 @@ pub fn verify_profile(
         .map(ResolvedGeneratedSource::digest_record)
         .collect();
 
+    let unverified_functional_targets: Vec<&CppFunctionalUnverified> = verified_items
+        .iter()
+        .filter_map(|i| i.functional_unverified.as_ref())
+        .collect();
+    let total_unlowered_clauses: usize = unverified_functional_targets
+        .iter()
+        .map(|u| u.unlowered_clause_count)
+        .sum();
+    let functional_structural_ast_audit_count = func_items
+        .iter()
+        .filter(|(_, o)| o.theorem_strength == contracts_schema::TheoremStrength::StructuralAstAudit)
+        .count();
+    let functional_semantic_vc_proved_count = func_items
+        .iter()
+        .filter(|(_, o)| o.theorem_strength == contracts_schema::TheoremStrength::SemanticVcProved)
+        .count();
+
     let report = json!({
         "schema_version": 1,
         "kind": "cpp-generated-verification-profile-report",
@@ -1475,6 +1506,11 @@ pub fn verify_profile(
             "declaration_target_count": decl_items.len(),
             "fsm_verified_count": fsm_obligations.len(),
             "functional_verified_count": func_items.len(),
+            "functional_structural_ast_audit_count": functional_structural_ast_audit_count,
+            "functional_semantic_vc_proved_count": functional_semantic_vc_proved_count,
+            "functional_unverified_count": unverified_functional_targets.len(),
+            "unlowered_clause_count": total_unlowered_clauses,
+            "unverified_functional_targets": unverified_functional_targets,
             "m2_verified_count": m2_obligations_by_idx.len(),
             "m2_summary": {
                 "compiled_units": m2_tu_artifacts.len(),

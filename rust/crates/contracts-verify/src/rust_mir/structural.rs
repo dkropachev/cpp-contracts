@@ -259,6 +259,8 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: receipt_opt,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic,
     })
 }
@@ -285,6 +287,8 @@ fn violated_verdict<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: None,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: Some(violations.join("; ")),
     })
 }
@@ -1046,6 +1050,8 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: receipt_opt,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic,
     })
 }

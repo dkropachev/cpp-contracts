@@ -35,7 +35,7 @@ use contracts_incremental::obligations::{
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
-    AnnotationStatus,
+    AnnotationStatus, TheoremStrength,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
@@ -46,8 +46,8 @@ use contracts_verify::{
         CppExitViolation,
     },
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalObligation,
-        CppFunctionalViolation,
+        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
@@ -2011,6 +2011,7 @@ pub(crate) fn verify(
         .map(|e| e.target_id.clone())
         .collect();
     let mut func_items: Vec<(usize, CppFunctionalObligation)> = Vec::new();
+    let mut func_unverified: Vec<CppFunctionalUnverified> = Vec::new();
     let mut func_violations: Vec<String> = Vec::new();
     let mut func_family_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, item) in verified_items.iter().enumerate() {
@@ -2024,13 +2025,16 @@ pub(crate) fn verify(
             is_closed,
             &item.obligation.matched_boundaries,
         ) {
-            Ok(Some(obl)) => {
+            Ok(CppFunctionalAuditOutcome::Audited(obl)) => {
                 *func_family_counts
                     .entry(obl.family.as_str().to_string())
                     .or_default() += 1;
                 func_items.push((idx, obl));
             }
-            Ok(None) => {}
+            Ok(CppFunctionalAuditOutcome::Unverified(unv)) => {
+                func_unverified.push(unv);
+            }
+            Ok(CppFunctionalAuditOutcome::NotApplicable) => {}
             Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
                 target_id,
                 qualified_name,
@@ -2173,8 +2177,10 @@ pub(crate) fn verify(
                             "contract_sha256": o.block_sha256,
                             "ast_body_sha256": o.ast_body_sha256,
                             "family": o.family,
+                            "theorem_strength": o.theorem_strength.as_str(),
                             "shared_ir_sha256": o.shared_ir_sha256,
                             "shared_ir_clause_count": o.shared_ir_clauses.len(),
+                            "unlowered_clause_count": o.unlowered_clause_count,
                         })
                     }).collect::<Vec<_>>(),
                 });
@@ -2226,9 +2232,26 @@ pub(crate) fn verify(
     for ((item_idx, obl), thm) in func_items.into_iter().zip(func_theorems) {
         func_by_item_idx.insert(item_idx, (obl, thm));
     }
+    let structural_ast_audit_count = func_by_item_idx
+        .values()
+        .filter(|(o, _)| o.theorem_strength == TheoremStrength::StructuralAstAudit)
+        .count();
+    let semantic_vc_proved_count = func_by_item_idx
+        .values()
+        .filter(|(o, _)| o.theorem_strength == TheoremStrength::SemanticVcProved)
+        .count();
+    let unlowered_clause_count: usize = func_unverified
+        .iter()
+        .map(|u| u.unlowered_clause_count)
+        .sum();
     let functional_summary = json!({
         "verified_count": func_by_item_idx.len(),
+        "structural_ast_audit_count": structural_ast_audit_count,
+        "semantic_vc_proved_count": semantic_vc_proved_count,
+        "unverified_target_count": func_unverified.len(),
+        "unlowered_clause_count": unlowered_clause_count,
         "family_counts": func_family_counts,
+        "unverified_targets": func_unverified,
     });
 
     // 3e. General L4 M2 executable preservation (`#542`):
@@ -2803,6 +2826,7 @@ pub(crate) fn verify(
             let mut f_claims = BTreeSet::from([
                 f_thm,
                 format!("functional-family:{}", f_obl.family.as_str()),
+                format!("theorem-strength:{}", f_obl.theorem_strength.as_str()),
                 format!("ast-sha256:{}", f_obl.ast_body_sha256),
             ]);
             if let Some(link) = &item.cross_tu_def {

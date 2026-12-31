@@ -86,6 +86,8 @@ fn verify_one_definition<E: AnTTExecutor>(
             progress,
             async_progress: None,
             antt_receipt: None,
+            theorem_strength: None,
+            unlowered_clause_count: 0,
             diagnostic: Some(
                 "function lacks inline `#[contract(...)]` annotation; readiness is distinct from proof outcomes"
                     .to_string(),
@@ -138,6 +140,8 @@ fn verify_one_definition<E: AnTTExecutor>(
                 progress,
                 async_progress: None,
                 antt_receipt: None,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
                 diagnostic: Some(reason.clone()),
             };
             validate_target_verdict(&verdict)?;
@@ -159,6 +163,8 @@ fn verify_one_definition<E: AnTTExecutor>(
                 progress: shared.progress,
                 async_progress: None,
                 antt_receipt: shared.antt_receipt,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
                 diagnostic: shared.diagnostic,
             };
             validate_target_verdict(&verdict)?;
@@ -335,6 +341,8 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
             progress,
             async_progress: None,
             antt_receipt: None,
+            theorem_strength: None,
+            unlowered_clause_count: 0,
             diagnostic: Some(
                 "--verify-dep: unsafe or non-MIR dependency function remains an unverified #340 boundary"
                     .to_string(),
@@ -386,6 +394,8 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: None,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: Some(
             "--verify-dep: dependency function outside safe-Rust structural MIR subset".to_string(),
         ),

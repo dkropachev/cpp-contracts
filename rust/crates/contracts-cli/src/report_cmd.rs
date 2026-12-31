@@ -217,6 +217,9 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                 "unproved_count": unproved,
                 "violated_count": violated,
                 "tool_error_count": tool_error,
+                "unlowered_clause_count": val.get("unlowered_clause_count").cloned().unwrap_or(json!(0)),
+                "structural_ast_audit_count": val.get("structural_ast_audit_count").cloned().unwrap_or(json!(0)),
+                "semantic_vc_proved_count": val.get("semantic_vc_proved_count").cloned().unwrap_or(json!(0)),
             });
             let env = ReportEnvelope::new(
                 ReportKind::RustProofSuite,
@@ -319,6 +322,36 @@ fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding<'_>> {
                     verdict: "violated",
                     message: Cow::Borrowed(message),
                 });
+            }
+        }
+        if let Some(exit_reports) = val.get("exit_reports").and_then(Value::as_object) {
+            for prof_report in exit_reports.values() {
+                if let Some(unverified) = prof_report
+                    .get("evidence")
+                    .and_then(|e| e.get("functional_summary"))
+                    .and_then(|fs| fs.get("unverified_targets"))
+                    .and_then(Value::as_array)
+                {
+                    for u in unverified {
+                        let target = u
+                            .get("qualified_name")
+                            .or_else(|| u.get("target_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let diag = u
+                            .get("diagnostic")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unlowered contract clause(s)");
+                        findings.push(ReportFinding {
+                            artifact: artifact_name,
+                            rule_id: Cow::Borrowed("contracts.verify.unlowered-clause"),
+                            level: "warning",
+                            target,
+                            verdict: "unsupported",
+                            message: Cow::Borrowed(diag),
+                        });
+                    }
+                }
             }
         }
         if let Some(targets) = val.get("targets").and_then(Value::as_array) {

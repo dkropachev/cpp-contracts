@@ -1013,9 +1013,7 @@ fn lint_sidecar_with_matcher(
                 ClauseKind::Requires
                 | ClauseKind::Ensures
                 | ClauseKind::EnsuresOnThrow
-                | ClauseKind::Invariant => {
-                    clause.text.as_str()
-                }
+                | ClauseKind::Invariant => clause.text.as_str(),
                 ClauseKind::Throws => strip_throws_prefix(&clause.text),
                 _ => continue,
             };
@@ -1056,7 +1054,7 @@ fn lint_sidecar_with_matcher(
             }
         }
 
-        // 10. `result` referenced in //@ requires or in void-returning functions.
+        // 10. `result` referenced in //@ requires, //@ ensures_on_throw, or in void-returning functions.
         let has_param_named_result = tgt.stub.params.iter().any(|p| p.name == "result");
         if !has_param_named_result {
             for req in &requires {
@@ -1071,6 +1069,23 @@ fn lint_sidecar_with_matcher(
                         message: format!(
                             "`result` cannot be referenced in //@ requires of `{}`: `{}`",
                             tgt.selector, req.text
+                        ),
+                    });
+                }
+            }
+
+            for eot in tgt.ensures_on_throw() {
+                if contains_bare_identifier(&eot.text, "result") {
+                    diags.push(LintDiagnostic {
+                        severity: LintSeverity::Error,
+                        rule_id: "hygiene/result-in-ensures-on-throw".to_string(),
+                        file: file.clone(),
+                        line: eot.line,
+                        target_id: tid.clone(),
+                        target_selector: sel.clone(),
+                        message: format!(
+                            "`result` cannot be referenced in //@ ensures_on_throw of `{}`: `{}`",
+                            tgt.selector, eot.text
                         ),
                     });
                 }
@@ -1441,6 +1456,10 @@ pub fn render_lint_sarif(report: &LintReport) -> Result<String, SidecarError> {
         (
             "hygiene/result-in-requires",
             "`result` referenced inside `@requires` precondition",
+        ),
+        (
+            "hygiene/result-in-ensures-on-throw",
+            "`result` referenced inside `@ensures_on_throw` exceptional postcondition",
         ),
         (
             "hygiene/void-result-ref",

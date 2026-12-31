@@ -46,4 +46,6 @@ pub use runs::{
     RunArtifactBytes, RunManager, RunManifest, RunState, ValidatedRun, RUN_KIND,
     RUN_MANIFEST_FILENAME, RUN_SCHEMA_VERSION,
 };
-pub use status::{AnnotationStatus, BoundaryVerdict, ProgressRecord, ProofStatus};
+pub use status::{
+    AnnotationStatus, BoundaryVerdict, ProgressRecord, ProofStatus, TheoremStrength,
+};

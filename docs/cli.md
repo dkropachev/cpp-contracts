@@ -190,7 +190,7 @@ Creates missing `*.contracts.hpp` sidecars and appends new `//@ status pending` 
 contracts infer-specs [--write] [--exclude <PATH>]... [PATHS...] [--format <human|table|json>]
 ```
 
-Synthesizes source-linked concrete functional clauses for opaque sidecar blocks. Runs as a dry-run preview by default; pass `--write` to persist upgraded sidecars atomically to disk.
+Synthesizes source-linked concrete functional clauses for opaque sidecar blocks and tags every synthesized block with `//@ provenance inferred` so mechanically inferred specs never masquerade as independent specifications (`independent`, `rfc`, `bug-regression`). Runs as a dry-run preview by default; pass `--write` to persist upgraded sidecars atomically to disk.
 
 ---
 
@@ -210,7 +210,7 @@ Reports `ready` vs `pending` annotation readiness counts (always reporting `prov
 contracts lint [PATHS...] [--strict-hygiene] [--fail-on-pending] [--boundaries <PATH>] [--format <human|table|json|markdown|sarif>]
 ```
 
-Validates sidecar syntax, `//@ status` allowlist (`ready`/`pending` only; `//@ status proved` fails closed), `//@ bind` JSON integrity, `owner.file` / `owner.line` normalization, cross-file `#229` profile disjointness, anti-boilerplate rules, and boundary marker hygiene.
+Validates sidecar syntax, `//@ status` allowlist (`ready`/`pending` only; `//@ status proved` fails closed), `//@ provenance` allowlist (`inferred`, `independent`, `rfc`, `bug-regression`), `//@ ensures_on_throw` hygiene (forbidding `result`), `//@ bind` JSON integrity, `owner.file` / `owner.line` normalization, cross-file `#229` profile disjointness, anti-boilerplate rules, and boundary marker hygiene.
 
 When you select files, `lint`, `check` and `ci` also read type predicates
 from sidecars under the configured source roots. A method defined in an
@@ -398,7 +398,7 @@ contracts scorecard --verify <PATH> [--matrix <PATH>]... \
   [--format <markdown|json|table|human>]
 ```
 
-Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 5 axes (Breadth, Depth L0–L4, Liveness/Progress, Trust/Closure, and Integrity/Budgets) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, progress, closure, replay, or budget regression is detected.
+Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 5 axes (Breadth, Depth L0–L4 including `independent_spec_ratio`, `l2_provenance`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, and `unlowered_clause_count`, Liveness/Progress, Trust/Closure, and Integrity/Budgets) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, discharged targets with `unlowered_clause_count > 0`, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, unlowered-clause, progress, closure, replay, or budget regression is detected.
 
 ---
 

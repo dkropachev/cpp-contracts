@@ -8,7 +8,7 @@
 
 use contracts_antt::AnTTReceipt;
 use contracts_frontend_rust::SharedVerificationUnit;
-use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
+use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus, TheoremStrength};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -607,6 +607,10 @@ pub struct TargetVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antt_receipt: Option<AnTTReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theorem_strength: Option<TheoremStrength>,
+    #[serde(default)]
+    pub unlowered_clause_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
 
@@ -627,6 +631,10 @@ struct TargetVerdictWire {
     async_progress: Option<AsyncProgressReport>,
     #[serde(default)]
     antt_receipt: Option<AnTTReceipt>,
+    #[serde(default)]
+    theorem_strength: Option<TheoremStrength>,
+    #[serde(default)]
+    unlowered_clause_count: usize,
     #[serde(default)]
     diagnostic: Option<String>,
 }
@@ -650,6 +658,8 @@ impl<'de> Deserialize<'de> for TargetVerdict {
             progress: raw.progress,
             async_progress: raw.async_progress,
             antt_receipt: raw.antt_receipt,
+            theorem_strength: raw.theorem_strength,
+            unlowered_clause_count: raw.unlowered_clause_count,
             diagnostic: raw.diagnostic,
         };
         crate::classify::validate_target_verdict(&verdict).map_err(serde::de::Error::custom)?;

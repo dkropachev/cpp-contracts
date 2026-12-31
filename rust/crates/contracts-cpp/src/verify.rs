@@ -120,6 +120,12 @@ pub struct CppFullVerificationReport {
     pub conditional_tcb_targets: usize,
     pub unverified_tcb_boundaries: usize,
     pub specification_premises: usize,
+    #[serde(default)]
+    pub unlowered_clause_count: usize,
+    #[serde(default)]
+    pub structural_ast_audit_count: usize,
+    #[serde(default)]
+    pub semantic_vc_proved_count: usize,
     pub progress: ProgressRecord,
     pub fingerprint: String,
 }
@@ -829,6 +835,25 @@ pub fn run_cpp_full_verification(
     let unverified_tcb_boundaries = gate_report.boundary_audit.unverified_tcb_boundaries;
     let specification_premises = gate_report.boundary_audit.specification_premises;
 
+    let mut unlowered_clause_count = 0usize;
+    let mut structural_ast_audit_count = 0usize;
+    let mut semantic_vc_proved_count = 0usize;
+    for r in scoped.exit_reports.values() {
+        let fs = &r["evidence"]["functional_summary"];
+        unlowered_clause_count += fs["unlowered_clause_count"].as_u64().unwrap_or(0) as usize;
+        structural_ast_audit_count +=
+            fs["structural_ast_audit_count"].as_u64().unwrap_or(0) as usize;
+        semantic_vc_proved_count += fs["semantic_vc_proved_count"].as_u64().unwrap_or(0) as usize;
+    }
+    for r in scoped.generated_reports.values() {
+        let ev = &r["evidence"];
+        unlowered_clause_count += ev["unlowered_clause_count"].as_u64().unwrap_or(0) as usize;
+        structural_ast_audit_count +=
+            ev["functional_structural_ast_audit_count"].as_u64().unwrap_or(0) as usize;
+        semantic_vc_proved_count +=
+            ev["functional_semantic_vc_proved_count"].as_u64().unwrap_or(0) as usize;
+    }
+
     let mut report = CppFullVerificationReport {
         schema_version: 10,
         kind: "cpp-full-verification-report".to_string(),
@@ -888,6 +913,9 @@ pub fn run_cpp_full_verification(
         conditional_tcb_targets,
         unverified_tcb_boundaries,
         specification_premises,
+        unlowered_clause_count,
+        structural_ast_audit_count,
+        semantic_vc_proved_count,
         progress,
         fingerprint: String::new(),
     };
