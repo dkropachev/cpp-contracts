@@ -567,6 +567,12 @@ fn real_cargo_wrapper() {
         pub fn initialize_panic(x: &mut Option<u8>) -> u8 {
             *x.get_or_insert_with(|| panic!("initialization failed"))
         }
+        pub fn new_map() -> std::collections::HashMap<u8,u8> { std::collections::HashMap::new() }
+        pub fn new_set() -> std::collections::HashSet<u8> { std::collections::HashSet::new() }
+        pub fn arbitrary_tls(key: &'static std::thread::LocalKey<u8>) -> u8 { key.with(|v| *v) }
+        pub fn bad_tls_callback(key: &'static std::thread::LocalKey<u8>) -> u8 {
+            key.with(|_| panic!("bad callback"))
+        }
         pub fn insert_unique(x: &mut std::collections::BTreeSet<u8>) -> bool { x.insert(1) }
         pub fn keep_positive(x: &mut Vec<u8>) { x.retain(|v| *v > 0); }
         pub fn keep_panics(x: &mut Vec<u8>) { x.retain(|_| panic!("bad predicate")); }
@@ -1157,6 +1163,24 @@ fn real_cargo_wrapper() {
                 "{facts}"
             );
         }
+        for name in ["new_map", "new_set"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert!(facts["callees"].to_string().contains("::new"), "{facts}");
+            assert!(!facts["verified_sysroot_callees"]
+                .to_string()
+                .contains("::new"));
+        }
+        assert!(safety("arbitrary_tls")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("::with"));
+        assert!(safety("bad_tls_callback")["closures"]
+            .to_string()
+            .contains("panic_fmt"));
         let rotated = safety("guarded_rotation");
         assert!(
             rotated["verified_sysroot_callees"]
