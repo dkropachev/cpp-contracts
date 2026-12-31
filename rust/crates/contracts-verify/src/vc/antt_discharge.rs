@@ -305,29 +305,59 @@ fn emit_integer_theorem(
 /// Expand `BinaryFits`, `Fits`, `Modulo2Bits` unsigned `+`/`-`, and widening/same-width casts
 /// into pure mathematical linear/boolean/ite expressions suitable for `native.Int` `omega linear`.
 fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
+    let mut remaining = 16_384;
+    expand_bounded(expr, 1, &mut remaining)
+}
+
+// Count projected copies of source nodes before cloning any expanded operand.
+// A wrapping sum uses each operand three times (guard and both branches).
+// The later case-split limit only bounds work on an already expanded tree.
+fn expand_bounded(expr: &VcExpr, copies: usize, remaining: &mut usize) -> Option<VcExpr> {
+    *remaining = remaining.checked_sub(copies)?;
     let s = expr.simplify();
+    let child_copies = match &s {
+        VcExpr::Arith {
+            op: ArithOp::Add | ArithOp::Sub,
+            signed: false,
+            overflow: OverflowMode::Modulo2Bits,
+            ..
+        } => copies * 3,
+        VcExpr::Cast {
+            expr,
+            target_bits,
+            target_signed,
+            ..
+        } if matches!(expr.ty(), VcType::Int { bits: Some(bits), signed }
+                if bits == *target_bits && signed != *target_signed) =>
+        {
+            copies * 3
+        }
+        VcExpr::Fits { .. } | VcExpr::BinaryFits { .. } => copies * 2,
+        _ => copies,
+    };
+    let mut expand = |child: &VcExpr| expand_bounded(child, child_copies, remaining);
     match s {
         VcExpr::BoolLit(_) | VcExpr::IntLit { .. } | VcExpr::NullLit | VcExpr::Var { .. } => {
             Some(s)
         }
-        VcExpr::Not(e) => Some(VcExpr::not(expand_for_omega(&e)?).simplify()),
+        VcExpr::Not(e) => Some(VcExpr::not(expand(&e)?).simplify()),
         VcExpr::And(items) => {
             let mut out = Vec::with_capacity(items.len());
             for i in items {
-                out.push(expand_for_omega(&i)?);
+                out.push(expand(&i)?);
             }
             Some(VcExpr::and(out).simplify())
         }
         VcExpr::Or(items) => {
             let mut out = Vec::with_capacity(items.len());
             for i in items {
-                out.push(expand_for_omega(&i)?);
+                out.push(expand(&i)?);
             }
             Some(VcExpr::or(out).simplify())
         }
         VcExpr::Implies(a, b) => {
-            let la = expand_for_omega(&a)?;
-            let lb = expand_for_omega(&b)?;
+            let la = expand(&a)?;
+            let lb = expand(&b)?;
             Some(VcExpr::Implies(Box::new(la), Box::new(lb)))
         }
         VcExpr::Ite {
@@ -337,22 +367,22 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
             ty,
         } => Some(
             VcExpr::Ite {
-                cond: Box::new(expand_for_omega(&cond)?),
-                then_e: Box::new(expand_for_omega(&then_e)?),
-                else_e: Box::new(expand_for_omega(&else_e)?),
+                cond: Box::new(expand(&cond)?),
+                then_e: Box::new(expand(&then_e)?),
+                else_e: Box::new(expand(&else_e)?),
                 ty,
             }
             .simplify(),
         ),
-        VcExpr::Cmp { op, lhs, rhs } => Some(
-            VcExpr::cmp(op, expand_for_omega(&lhs)?, expand_for_omega(&rhs)?).simplify(),
-        ),
+        VcExpr::Cmp { op, lhs, rhs } => {
+            Some(VcExpr::cmp(op, expand(&lhs)?, expand(&rhs)?).simplify())
+        }
         VcExpr::Fits {
             expr,
             target_bits,
             target_signed,
         } => {
-            let e = expand_for_omega(&expr)?;
+            let e = expand(&expr)?;
             let (lo, hi) = int_bounds(target_bits, target_signed);
             Some(
                 VcExpr::and(vec![
@@ -369,8 +399,8 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
             bits,
             signed,
         } => {
-            let l = expand_for_omega(&lhs)?;
-            let r = expand_for_omega(&rhs)?;
+            let l = expand(&lhs)?;
+            let r = expand(&rhs)?;
             let (lo, hi) = int_bounds(bits, signed);
             match op {
                 ArithOp::Add | ArithOp::Sub => {
@@ -433,8 +463,8 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
             signed,
             overflow,
         } => {
-            let l = expand_for_omega(&lhs)?;
-            let r = expand_for_omega(&rhs)?;
+            let l = expand(&lhs)?;
+            let r = expand(&rhs)?;
             // On unsigned values, a contiguous low mask is Euclidean remainder.
             // Native Int.division derives the quotient and remainder laws in both kernels.
             if !signed && matches!(op, ArithOp::BitAnd | ArithOp::Div | ArithOp::Mod) {
@@ -550,7 +580,7 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
                 return None;
             }
             Some(VcExpr::Neg {
-                expr: Box::new(expand_for_omega(&expr)?),
+                expr: Box::new(expand(&expr)?),
                 bits: None,
                 signed: true,
                 overflow: OverflowMode::NotApplicable,
@@ -562,7 +592,7 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
             target_signed,
             rule,
         } => {
-            let sub = expand_for_omega(&expr)?;
+            let sub = expand(&expr)?;
             if rule == "nonzero" {
                 return Some(VcExpr::cmp(CmpOp::Ne, sub, VcExpr::int_lit(0)).simplify());
             }
@@ -954,4 +984,26 @@ fn sanitize_antt_var(name: &str, idx: usize) -> String {
 
 fn sanitize_comment(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
+}
+
+
+#[test]
+fn reject_excessive_wrap_expansion_before_case_splitting() {
+    for op in [ArithOp::Add, ArithOp::Sub] {
+        let mut chain = VcExpr::var("x", VcType::machine_int(32, false));
+        for i in 0..18 {
+            chain = VcExpr::Arith {
+                op,
+                lhs: Box::new(chain),
+                rhs: Box::new(VcExpr::int_lit(1)),
+                bits: Some(32),
+                signed: false,
+                overflow: OverflowMode::Modulo2Bits,
+            };
+            if i == 0 {
+                assert!(matches!(expand_for_omega(&chain), Some(VcExpr::Ite { .. })));
+            }
+        }
+        assert!(expand_for_omega(&chain).is_none());
+    }
 }

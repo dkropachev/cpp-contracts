@@ -6,6 +6,7 @@
 //! dynamically from the target repository's `contracts/` directory rather than
 //! hardcoded inside `contracts-cpp`.
 
+use contracts_frontend_cpp::compile_commands::ProfileSpec;
 use contracts_schema::{
     read_regular_to_string, reject_symlink_ancestors, strict_contained_path, ContractsConfig,
     VerifiedDependencySpec,
@@ -580,6 +581,26 @@ pub fn is_c_profile(profile: &str) -> bool {
     contracts_frontend_cpp::is_c_dialect(clean)
 }
 
+/// Prefer the declared dialect, mode and target over profile naming conventions.
+pub(crate) fn profile_spec(root: &Path, profile: &str) -> Result<ProfileSpec, CppError> {
+    let path = root.join("contracts.toml");
+    let config = if path.try_exists().map_err(|source| CppError::Io {
+        path: path.clone(),
+        source,
+    })? {
+        contracts_schema::load_config(&path)?.profiles.remove(profile)
+    } else {
+        None
+    };
+    let (raw_std, fallback_mode) = profile.rsplit_once('-').unwrap_or((profile, "dev"));
+    let dialect = config.as_ref().and_then(|c| c.std.as_deref())
+        .unwrap_or_else(|| raw_std.strip_prefix("c-").unwrap_or(raw_std));
+    let mode = config.as_ref().and_then(|c| c.mode.as_deref()).unwrap_or(fallback_mode);
+    let mut spec = ProfileSpec::new(profile, dialect, mode, ProfileSpec::default_mode_flags(mode));
+    spec.target_triple = config.and_then(|c| c.target_triple).unwrap_or_default();
+    Ok(spec)
+}
+
 impl CppProjectConfig {
     /// Resolve scalar probes through the same configuration as ordinary source probes.
     /// Minimal repositories without a C++ manifest use contracts.toml alone.
@@ -686,10 +707,9 @@ impl CppProjectConfig {
                 "unknown declared profile `{profile}`"
             )));
         }
-        let (raw_std_part, mode) = profile
-            .rsplit_once('-')
-            .ok_or_else(|| CppError::Project(format!("invalid profile `{profile}`")))?;
-        let std_part = raw_std_part.strip_prefix("c-").unwrap_or(raw_std_part);
+        let spec = profile_spec(contracts_root, profile)?;
+        let mode = spec.mode.as_str();
+        let std_part = spec.dialect.as_str();
 
         let mut args = Vec::new();
         if let Some(common_file) = &self.profile_flags.common_file {
@@ -729,6 +749,12 @@ impl CppProjectConfig {
             }
         }
 
+        if !spec.target_triple.is_empty() {
+            let target = format!("--target={}", spec.target_triple);
+            if args.iter().rev().find(|arg| arg.starts_with("--target=")) != Some(&target) {
+                args.push(target);
+            }
+        }
         if let Some(ver) = std_part.strip_prefix("c++") {
             args.push(format!("{}{ver}", self.profile_flags.std_flag_prefix));
         } else {

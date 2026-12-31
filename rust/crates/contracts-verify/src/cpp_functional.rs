@@ -1561,6 +1561,27 @@ pub fn audit_cpp_functional(
     ))
 }
 
+/// Match the explicit declaration order. The implicit C++ receiver is exposed
+/// by some sidecars as a leading `self` argument and omitted by others.
+pub(crate) fn live_parameters_match(cfg: &CfgFunction, target: &TargetBlock) -> bool {
+    let mut live = cfg.params.as_slice();
+    let mut stub = target.stub.params.as_slice();
+    if live.first().is_some_and(|p| p.name == "this") {
+        live = &live[1..];
+        if live.iter().any(|p| p.name == "self") {
+            return false;
+        }
+        if stub.first().is_some_and(|p| p.name == "self") {
+            stub = &stub[1..];
+        }
+    }
+    !live.iter().any(|p| p.name == "result")
+        && live
+            .iter()
+            .map(|p| &p.name)
+            .eq(stub.iter().map(|p| &p.name))
+}
+
 /// Prefer a checked semantic counterexample or a complete semantic obligation.
 /// A structural check can only retain its original, weaker classification.
 pub fn verify_live_cpp_functional(
@@ -1579,6 +1600,16 @@ pub fn verify_live_cpp_functional(
         return structural;
     }
     let semantic = match summary.lower_definition(target, profile, source_digest) {
+        Ok(cfg) if !live_parameters_match(&cfg, target) => {
+            return Ok(CppFunctionalAuditOutcome::Unverified(CppFunctionalUnverified {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                proof_status: ProofStatus::Unsupported,
+                lowering_report: ClauseLoweringReport::default(),
+                unlowered_clause_count: 0,
+                diagnostic: "live parameter identity differs from sidecar".into(),
+            }));
+        }
         Ok(cfg) => verify_cpp_functional_with_cfg(
             target,
             &cfg,
@@ -2364,25 +2395,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parameter_equality_can_justify_returning_a_different_parameter() {
+    fn extract_pick(source: &str, requires: &str) -> (TargetBlock, CppExitSummary) {
         let root = tempfile::tempdir().unwrap();
-        let source = "int pick(int x, int y) { return y; }\n";
         let path = root.path().join("pick.cc");
         std::fs::write(&path, source).unwrap();
         let sidecar = r#"//@ target pick(int, int)
 //@ bind {"canonical_signature":"int (int, int)","id":"clang:pick","owner":{"column":5,"file":"pick.cc","line":1,"offset":4},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
 //@ status ready
-//@ requires x == y
+//@ requires PRECONDITION
 //@ ensures result == x
 //@ throws false
 int c_pick(int x, int y);
-"#;
-        let target =
-            contracts_sidecar::parse_sidecar_str("pick.cc.contracts.hpp", sidecar, Some("pick.cc"))
-                .unwrap()
-                .target_blocks
-                .remove(0);
+"#.replace("PRECONDITION", requires);
+        let target = contracts_sidecar::parse_sidecar_str(
+            "pick.cc.contracts.hpp",
+            &sidecar,
+            Some("pick.cc"),
+        )
+        .unwrap()
+        .target_blocks
+        .remove(0);
         let ast = std::process::Command::new("clang++")
             .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
             .arg(path)
@@ -2397,6 +2429,33 @@ int c_pick(int x, int y);
         .unwrap()
         .remove(&target.bind.id)
         .unwrap();
+        (target, summary)
+    }
+
+    #[test]
+    fn live_parameter_order_must_match_the_sidecar() {
+        let source = "int pick(int y, int x) { return x; }\n";
+        let (target, summary) = extract_pick(source, "true");
+        let outcome = verify_live_cpp_functional(
+            &target,
+            &summary,
+            true,
+            &BTreeSet::new(),
+            "dev",
+            &contracts_schema::sha256_bytes(source.as_bytes()),
+        )
+        .unwrap();
+        let CppFunctionalAuditOutcome::Unverified(reason) = outcome else {
+            panic!("reordered parameters received proof credit");
+        };
+        assert_eq!(reason.proof_status, ProofStatus::Unsupported);
+        assert!(reason.diagnostic.contains("parameter identity"));
+    }
+
+    #[test]
+    fn parameter_equality_can_justify_returning_a_different_parameter() {
+        let source = "int pick(int x, int y) { return y; }\n";
+        let (target, summary) = extract_pick(source, "x == y");
         assert!(matches!(
             audit_cpp_functional(&target, &summary, true, &BTreeSet::new()),
             Err(CppFunctionalViolation::ReturnParamMismatch { .. })

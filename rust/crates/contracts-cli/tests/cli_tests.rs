@@ -2124,15 +2124,14 @@ fn scalar_validation_uses_project_flags_with_a_relative_root() {
     let config = root.join("contracts.toml");
     let text = fs::read_to_string(&config).unwrap();
     let config_text = text
-        .replace("profiles.cpp23-dev", r#"profiles."c++23-dev""#)
-        .replace(r#"compile_commands = "build/dev/compile_commands.json""#, "");
+        .replace(r#"compile_commands = "build/dev/compile_commands.json""#, r#"target_triple = "aarch64-unknown-linux-gnu""#);
     fs::write(config, config_text).unwrap();
     fs::write(
         root.join("contracts/cpp-project.toml"),
         "[profile_flags]\ncommon = ['-DFEATURE']\n[profile_flags.mode_flags]\ndev = ['-DDEV']\n",
     ).unwrap();
     fs::write(root.join("sample.cc"), r#"int sample(int x) {
-#if !defined(FEATURE) || !defined(DEV)
+#if !defined(FEATURE) || !defined(DEV) || !defined(__aarch64__) || __cplusplus < 202302L
 #error Missing project flags
 #endif
     return x;
@@ -2140,7 +2139,7 @@ fn scalar_validation_uses_project_flags_with_a_relative_root() {
 "#).unwrap();
     fs::write(root.join("sample.cc.contracts.hpp"), r#"
 //@ target sample(int)
-//@ bind {"canonical_signature":"int (int)","id":"clang:sample","owner":{"column":5,"file":"sample.cc","line":1,"offset":4},"ownership":"definition","profiles":{"c++23-dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ bind {"canonical_signature":"int (int)","id":"clang:sample","owner":{"column":5,"file":"sample.cc","line":1,"offset":4},"ownership":"definition","profiles":{"cpp23-dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
 //@ status ready
 //@ requires x >= 0
 //@ ensures result == x
@@ -2149,7 +2148,7 @@ int c_sample(int x);
 "#).unwrap();
     fs::write(root.join("spec.md"), "Positive inputs yield positive outputs.").unwrap();
     let inventory = json!({"repository":"demo/project","expectations":[{
-        "id":"positive","behavior":"Preserve positivity","profiles":["c++23-dev"],
+        "id":"positive","behavior":"Preserve positivity","profiles":["cpp23-dev"],
         "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
         "property":"result > 0","required_mutations":[],"require_executable":false,
         "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",

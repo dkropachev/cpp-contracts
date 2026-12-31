@@ -772,4 +772,47 @@ fn generated_replay_binds_flags_and_reports_checked_counterexamples() {
         evidence["unverified_functional_targets"][0]["proof_status"],
         "violated"
     );
+    let replay = |saved| replay_profile_report(&repo, &project, profile, Some(&build), Some(saved));
+    replay(report).unwrap();
+
+    let id = target["target_id"].as_str().unwrap();
+    let mut rewritten = report.clone();
+    rewritten["evidence"]["counterexamples"][id]["violated_clause"] = "result == 0".into();
+    assert!(replay(&rewritten).is_err());
+
+    // Keep every recorded total internally consistent while downgrading a
+    // real violation to unsupported. Only fresh source evaluation can tell.
+    let mut omitted = report.clone();
+    omitted["status"] = "conditional".into();
+    let saved = &mut omitted["evidence"];
+    saved["counterexamples"] = serde_json::json!({});
+    saved["functional_refuted_count"] = 0.into();
+    saved["targets"][0]["outcome"] = "unsupported".into();
+    saved["targets"][0]["functional_diagnostic"] = "unsupported".into();
+    saved["unverified_functional_targets"][0]["proof_status"] = "unsupported".into();
+    saved["unverified_functional_targets"][0]["diagnostic"] = "unsupported".into();
+    assert!(replay(&omitted).is_err());
+
+    let mut omitted = report.clone();
+    omitted["status"] = "conditional".into();
+    let saved = &mut omitted["evidence"];
+    saved["counterexamples"] = serde_json::json!({});
+    saved["functional_refuted_count"] = 0.into();
+    saved["unverified_functional_targets"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    saved["functional_unverified_count"] = 1.into();
+    saved["targets"][0]["outcome"] = "unproved".into();
+    saved["targets"][0]["functional_diagnostic"] = serde_json::Value::Null;
+    assert!(replay(&omitted).is_err());
+
+    let mut altered_proof = report.clone();
+    altered_proof["antt_functional_receipts"][0]["obligations"][0]["other_proof"] =
+        "unbound".into();
+    assert!(replay(&altered_proof).is_err());
+
+    let mut wrong_contract = report.clone();
+    wrong_contract["evidence"]["targets"][0]["contract_sha256"] = "b".repeat(64).into();
+    assert!(replay(&wrong_contract).is_err());
 }

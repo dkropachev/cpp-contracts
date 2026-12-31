@@ -54,65 +54,154 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
     Ok(inv)
 }
 
-pub fn digest(root: &Path, repo: &str, e: &Expectation) -> Result<String, String> {
-    let mut graph = BTreeMap::new();
-    for file in review_files(e) {
-        if file == MANIFEST
-            || matches!(&e.binding, Binding::Function{source,sidecar,..} if file==source || file==sidecar)
-        {
-            return Err(format!("{} requires independent evidence", e.id));
-        }
-        let p = strict_contained_path(root, file).map_err(|err| err.to_string())?;
-        graph.insert(file, sha256_file(&p).map_err(|err| err.to_string())?);
-    }
-    let identity = if let Binding::Function { sidecar, .. } = &e.binding {
-        let path = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
-        let text = read_regular_to_string(&path).map_err(|err| err.to_string())?;
-        Some(function_identity(e, &text)?)
-    } else {
-        None
-    };
-    canonical_json_sha256(&(repo, e, graph, identity)).map_err(|err| err.to_string())
+/// One index per Git revision, or per live checkout for one assessment.
+/// Keep only the API fields used in the digest, without the proof bodies.
+#[derive(Default)]
+pub struct ReviewBindings {
+    sidecars: BTreeMap<String, SidecarBindings>,
+    evidence: BTreeMap<String, String>,
 }
 
-/// The reviewed API stays stable when a body moves within the same file.
-/// A target ID alone does not identify the function or name its arguments.
-pub fn function_identity(e: &Expectation, text: &str) -> Result<String, String> {
-    let Binding::Function {
-        source,
-        sidecar,
-        target_id,
-    } = &e.binding
-    else {
-        return Err("expected a function binding".into());
-    };
-    let sc =
-        crate::parse_sidecar_str(sidecar, text, Some(source)).map_err(|err| err.to_string())?;
-    let mut bindings = BTreeMap::new();
-    for profile in &e.profiles {
-        let (target, _) = sc
-            .target_review(target_id, profile)
+struct SidecarBindings {
+    source: String,
+    sha256: String,
+    targets: Vec<(String, serde_json::Value)>,
+    by_profile: BTreeMap<(String, String), Option<usize>>,
+}
+
+impl SidecarBindings {
+    fn parse(sidecar: &str, source: &str, text: &str) -> Result<Self, String> {
+        let sc =
+            crate::parse_sidecar_str(sidecar, text, Some(source)).map_err(|err| err.to_string())?;
+        let mut targets = Vec::with_capacity(sc.target_blocks.len());
+        let mut by_profile = BTreeMap::new();
+        for target in sc.target_blocks {
+            let bind = target.bind;
+            let index = targets.len();
+            for profile in target.effective_profiles {
+                // Ambiguous targets cannot be selected. Leave unrelated
+                // targets usable when only another profile is ambiguous.
+                by_profile
+                    .entry((bind.id.clone(), profile))
+                    .and_modify(|prior| *prior = None)
+                    .or_insert(Some(index));
+            }
+            // A body can move within the source. Its qualified identity,
+            // signature and argument names must retain the reviewed meaning.
+            let fields = serde_json::to_value((
+                target.qualified_name,
+                target.selector,
+                bind.canonical_signature,
+                bind.qualifiers,
+                bind.ownership,
+                bind.template_context,
+                bind.template_parameters,
+                target.stub.return_type,
+                target.stub.params,
+            ))
             .map_err(|err| err.to_string())?;
-        let bind = &target.bind;
-        if &bind.owner.file != source {
-            return Err(format!("wrong source for {target_id}"));
+            targets.push((bind.owner.file, fields));
         }
-        bindings.insert(
-            profile,
-            (
-                &target.qualified_name,
-                &target.selector,
-                &bind.canonical_signature,
-                &bind.qualifiers,
-                &bind.ownership,
-                &bind.template_context,
-                &bind.template_parameters,
-                &target.stub.return_type,
-                &target.stub.params,
-            ),
-        );
+        Ok(Self {
+            source: source.to_owned(),
+            sha256: sc.sha256,
+            targets,
+            by_profile,
+        })
     }
-    canonical_json_sha256(&bindings).map_err(|err| err.to_string())
+}
+
+impl ReviewBindings {
+    pub fn function_identity(
+        &mut self,
+        e: &Expectation,
+        read: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        use std::collections::btree_map::Entry;
+        let Binding::Function {
+            source,
+            sidecar,
+            target_id,
+        } = &e.binding
+        else {
+            return Err("expected a function binding".into());
+        };
+        let sc = match self.sidecars.entry(sidecar.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(SidecarBindings::parse(sidecar, source, &read(sidecar)?)?)
+            }
+        };
+        let mut bindings = BTreeMap::new();
+        for profile in &e.profiles {
+            let Some(Some(index)) = sc.by_profile.get(&(target_id.clone(), profile.clone())) else {
+                return Err(format!("expected one target {target_id} in {profile}"));
+            };
+            let (file, identity) = &sc.targets[*index];
+            if &sc.source != source || file != source {
+                return Err(format!("wrong source for {target_id}"));
+            }
+            bindings.insert(profile, identity);
+        }
+        canonical_json_sha256(&bindings).map_err(|err| err.to_string())
+    }
+
+    pub fn digest(
+        &mut self,
+        root: &Path,
+        repo: &str,
+        e: &Expectation,
+    ) -> Result<(String, Option<String>), String> {
+        let mut graph = BTreeMap::new();
+        for file in review_files(e) {
+            if file == MANIFEST
+                || matches!(&e.binding, Binding::Function{source,sidecar,..} if file==source || file==sidecar)
+            {
+                return Err(format!("{} requires independent evidence", e.id));
+            }
+            use std::collections::btree_map::Entry;
+            let hash = match self.evidence.entry(file.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
+                    entry.insert(sha256_file(&path).map_err(|err| err.to_string())?)
+                }
+            };
+            graph.insert(file, hash.clone());
+        }
+        let identity = if matches!(e.binding, Binding::Function { .. }) {
+            Some(self.function_identity(e, |sidecar| {
+                let path = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
+                read_regular_to_string(&path).map_err(|err| err.to_string())
+            })?)
+        } else {
+            None
+        };
+        let digest =
+            canonical_json_sha256(&(repo, e, graph, &identity)).map_err(|err| err.to_string())?;
+        Ok((digest, identity))
+    }
+
+    /// Recheck every live file after extraction and review, before reporting.
+    pub fn verify_live(&self, root: &Path) -> Result<(), String> {
+        let bindings = self
+            .sidecars
+            .iter()
+            .map(|(file, parsed)| (file, &parsed.sha256));
+        for (file, hash) in bindings.chain(&self.evidence) {
+            let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
+            if sha256_file(&path).map_err(|err| err.to_string())? != *hash {
+                return Err(format!("{file} changed during assessment"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn digest(root: &Path, repo: &str, e: &Expectation) -> Result<String, String> {
+    ReviewBindings::default()
+        .digest(root, repo, e)
+        .map(|(digest, _)| digest)
 }
 
 pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
@@ -232,4 +321,63 @@ pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<String>, String> {
         seen.push((e, property));
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_sidecar_index_is_scoped_to_one_revision_and_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sidecar = "sum.cc.contracts.hpp";
+        let text = r#"
+//@ target first(int)
+//@ bind {"canonical_signature":"int (int)","id":"clang:first","owner":{"column":5,"file":"sum.cc","line":1,"offset":4},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ ensures result == x
+//@ throws false
+int c_first(int x);
+"#;
+        let contents = format!(
+            "{text}{}",
+            text.replace("first", "second")
+                .replace("\"line\":1", "\"line\":2")
+                .replace("\"offset\":4", "\"offset\":35")
+        );
+        std::fs::write(root.join(sidecar), &contents).unwrap();
+        let entry = |id: &str| Expectation {
+            id: id.into(),
+            behavior: "preserve input".into(),
+            profiles: vec!["dev".into()],
+            evidence: vec![],
+            assumptions: vec![],
+            exclusions: vec![],
+            trigger: "true".into(),
+            property: "result == x".into(),
+            binding: Binding::Function {
+                source: "sum.cc".into(),
+                sidecar: sidecar.into(),
+                target_id: format!("clang:{id}"),
+            },
+            required_mutations: vec![],
+            require_executable: false,
+        };
+        let mut index = ReviewBindings::default();
+        let first = entry("first");
+        let (hash, identity) = index.digest(root, "org/project", &first).unwrap();
+        let second = index
+            .function_identity(&entry("second"), |_| panic!("parsed sidecar twice"))
+            .unwrap();
+        assert_ne!(identity.unwrap(), second);
+        index.verify_live(root).unwrap();
+        std::fs::write(
+            root.join(sidecar),
+            contents.replace("target first(", "target other("),
+        )
+        .unwrap();
+        assert!(index.verify_live(root).is_err());
+        assert_ne!(digest(root, "org/project", &first).unwrap(), hash);
+    }
 }

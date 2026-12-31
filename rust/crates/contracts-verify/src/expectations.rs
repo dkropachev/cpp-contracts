@@ -300,12 +300,7 @@ impl TranslationUnit {
         let mut cfg = summary
             .lower_definition(target, profile, &self.source_digest)
             .map_err(|err| ScalarError::Unsupported(err.to_string()))?;
-        if cfg
-            .params
-            .iter()
-            .map(|p| &p.name)
-            .ne(target.stub.params.iter().map(|p| &p.name))
-        {
+        if !crate::cpp_functional::live_parameters_match(&cfg, target) {
             return Err(ScalarError::Unsupported(
                 "live parameter identity differs from sidecar".into(),
             ));

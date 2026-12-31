@@ -35,35 +35,125 @@ struct Requirement {
 
 pub(super) type Effects = BTreeMap<usize, (Rule, Vec<Action>)>;
 
+fn inner(n: &Value) -> &[Value] {
+    n["inner"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 fn peel(mut n: &Value) -> &Value {
-    while matches!(
-        n["kind"].as_str(),
-        Some(
-            "ImplicitCastExpr"
-                | "ExprWithCleanups"
+    while let [child] = inner(n) {
+        match n["kind"].as_str() {
+            Some("ImplicitCastExpr" | "CXXFunctionalCastExpr")
+                if matches!(
+                    n["castKind"].as_str(),
+                    Some(
+                        "LValueToRValue"
+                            | "NoOp"
+                            | "NullToPointer"
+                            | "FunctionToPointerDecay"
+                            | "BuiltinFnToFnPtr"
+                            | "ConstructorConversion"
+                            | "UncheckedDerivedToBase"
+                    )
+                ) => {}
+            Some(
+                "ExprWithCleanups"
                 | "MaterializeTemporaryExpr"
                 | "CXXBindTemporaryExpr"
-                | "CXXFunctionalCastExpr"
-                | "ParenExpr"
-        )
-    ) {
-        n = &n["inner"][0];
+                | "ParenExpr",
+            ) => (),
+            _ => break,
+        }
+        n = child;
     }
     n
 }
 
-fn member_call(n: &Value) -> Option<&str> {
-    let call = peel(n);
-    (call["kind"] == "CXXMemberCallExpr")
-        .then(|| call["inner"][0]["name"].as_str())
-        .flatten()
+fn is_this(n: &Value) -> bool {
+    peel(n)["kind"] == "CXXThisExpr"
 }
 
-fn callee(n: &Value) -> Option<&str> {
-    let call = peel(n);
-    (call["kind"] == "CallExpr")
-        .then(|| peel(&call["inner"][0])["referencedDecl"]["name"].as_str())
-        .flatten()
+fn unary(n: &Value, op: &str) -> bool {
+    n["kind"] == "UnaryOperator" && n["opcode"] == op && inner(n).len() == 1
+}
+
+fn deref_this(n: &Value) -> bool {
+    unary(n, "*") && is_this(&n["inner"][0])
+}
+
+fn refers_to(n: &Value, var: &Value) -> bool {
+    let n = peel(n);
+    n["kind"] == "DeclRefExpr" && var["id"].is_string() && n["referencedDecl"]["id"] == var["id"]
+}
+
+fn member(n: &Value, name: &str) -> bool {
+    let n = peel(n);
+    n["kind"] == "MemberExpr" && n["name"] == name && inner(n).len() == 1
+}
+
+fn receiver(n: &Value) -> &Value {
+    peel(&n["inner"][0]["inner"][0])
+}
+
+fn call(n: &Value, name: &str) -> bool {
+    n["kind"] == "CXXMemberCallExpr" && inner(n).len() == 1 && member(&n["inner"][0], name)
+}
+
+fn this_call(n: &Value, name: &str) -> bool {
+    call(n, name) && is_this(receiver(n))
+}
+
+// lower::check_standard_calls checks each template ID against the resolved
+// global std declarations before any ownership effects are translated.
+fn standard_call(n: &Value, name: &str, arity: usize) -> bool {
+    let function = peel(&n["inner"][0]);
+    n["kind"] == "CallExpr"
+        && inner(n).len() == arity + 1
+        && function["kind"] == "DeclRefExpr"
+        && function["referencedDecl"]["name"] == name
+}
+
+fn local(n: &Value) -> Result<&Value> {
+    let var = &n["inner"][0];
+    if n["kind"] != "DeclStmt"
+        || inner(n).len() != 1
+        || var["kind"] != "VarDecl"
+        || var["init"] != "c"
+        || var.get("storageClass").is_some()
+        || inner(var).len() != 1
+    {
+        return Err(fail("unsupported ownership local"));
+    }
+    Ok(var)
+}
+
+fn branch(n: &Value, declaration: bool) -> Result<(&Value, &[Value])> {
+    let count = if declaration { 3 } else { 2 };
+    let items = inner(n);
+    if n["kind"] != "IfStmt"
+        || n["hasElse"] == true
+        || n["hasInit"] == true
+        || (n["hasVar"] == true) != declaration
+        || items.len() != count
+        || items[count - 1]["kind"] != "CompoundStmt"
+    {
+        return Err(fail("unsupported ownership branch"));
+    }
+    Ok((&items[count - 2], inner(&items[count - 1])))
+}
+
+fn pointer_guard(n: &Value) -> Result<&Value> {
+    if n["kind"] != "ImplicitCastExpr" || n["castKind"] != "PointerToBoolean" || inner(n).len() != 1
+    {
+        return Err(fail("unsupported ownership pointer guard"));
+    }
+    Ok(peel(&n["inner"][0]))
+}
+
+fn returned(n: &Value) -> Result<&Value> {
+    if n["kind"] != "ReturnStmt" || inner(n).len() != 1 {
+        return Err(fail("unsupported ownership return"));
+    }
+    Ok(peel(&n["inner"][0]))
 }
 
 impl Policy {
@@ -145,128 +235,277 @@ impl Policy {
         Ok(())
     }
 
-    fn field(&self, n: &Value, field: &str) -> bool {
-        let n = peel(n);
-        n["kind"] == "MemberExpr" && n["name"] == field && n["referencedMemberDecl"].is_string()
+    fn own_pointer(&self, n: &Value) -> bool {
+        member(n, &self.pointer) && is_this(&peel(n)["inner"][0])
     }
 
-    fn assignment(&self, rhs: &Value, actions: &mut Vec<Action>) -> Result<()> {
-        use Action::*;
-        let rhs = peel(rhs);
-        if rhs["kind"] == "CXXNullPtrLiteralExpr" {
-            actions.push(Clear);
-        } else if self.field(rhs, &self.pointer) && peel(&rhs["inner"][0])["kind"] == "DeclRefExpr"
-        {
-            actions.push(CopyPeer);
-        } else if member_call(rhs) == Some(&self.detach)
-            && callee(&rhs["inner"][0]["inner"][0]) == Some("move")
-        {
-            actions.extend([CopyPeer, ClearPeer]);
-        } else if rhs["opcode"] != "&" || rhs["inner"][0]["kind"] != "DeclRefExpr" {
-            return Err(fail("unsupported ownership assignment"));
+    fn debug_call(&self, n: &Value) -> bool {
+        self.debug_hooks.iter().any(|name| this_call(n, name))
+    }
+
+    // The only operations abstracted by the debug-list premise are an empty
+    // hook, a call on the debug field, or inserting *this via the live pointer.
+    fn debug_body(&self, body: &[Value]) -> Result<()> {
+        let valid = match body {
+            [] => true,
+            [n] if n["kind"] == "CXXMemberCallExpr" => {
+                inner(n).len() == 1
+                    && member(receiver(n), &self.debug_field)
+                    && is_this(&receiver(n)["inner"][0])
+            }
+            [n] => {
+                let (test, statements) = branch(n, false)?;
+                let [insert] = statements else {
+                    return Err(fail("unsupported debug hook body"));
+                };
+                let list = receiver(insert);
+                self.own_pointer(pointer_guard(test)?)
+                    && insert["kind"] == "CXXMemberCallExpr"
+                    && inner(insert).len() == 2
+                    && deref_this(&insert["inner"][1])
+                    && list["kind"] == "MemberExpr"
+                    && list["name"] != self.counter
+                    && self.own_pointer(&list["inner"][0])
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(fail("unsupported debug hook body"));
         }
         Ok(())
     }
 
-    // Interpret the restricted AST after exact structural validation. Helper calls
-    // compose with separately verified detach, release and acquisition obligations.
+    fn transfer(&self, expr: &Value, peer: &Value, actions: &mut Vec<Action>) -> Result<bool> {
+        let rhs = peel(expr);
+        if member(rhs, &self.pointer) && refers_to(&rhs["inner"][0], peer) {
+            actions.push(Action::CopyPeer);
+            Ok(false)
+        } else if call(rhs, &self.detach)
+            && standard_call(receiver(rhs), "move", 1)
+            && refers_to(&receiver(rhs)["inner"][1], peer)
+        {
+            actions.extend([Action::CopyPeer, Action::ClearPeer]);
+            Ok(true)
+        } else {
+            Err(fail("unsupported ownership transfer"))
+        }
+    }
+
+    fn finish_transfer(&self, stmt: &Value, moved: bool, actions: &mut Vec<Action>) -> Result<()> {
+        if moved {
+            if !self.debug_call(stmt) {
+                return Err(fail("unsupported move hook"));
+            }
+        } else {
+            let (test, body) = branch(stmt, false)?;
+            let [inc, hook] = body else {
+                return Err(fail("unsupported retain body"));
+            };
+            let counter = &inc["inner"][0];
+            if !self.own_pointer(pointer_guard(test)?)
+                || !unary(inc, "++")
+                || !member(counter, &self.counter)
+                || !self.own_pointer(&peel(counter)["inner"][0])
+                || !self.debug_call(hook)
+            {
+                return Err(fail("unsupported retain operands"));
+            }
+            actions.push(Action::Retain);
+        }
+        Ok(())
+    }
+
+    fn assignment(&self, param: &Value, body: &[Value], actions: &mut Vec<Action>) -> Result<()> {
+        let [guard, ret] = body else {
+            return Err(fail("unsupported assignment body"));
+        };
+        let (test, statements) = branch(guard, false)?;
+        if test["kind"] != "BinaryOperator"
+            || test["opcode"] != "!="
+            || inner(test).len() != 2
+            || !deref_this(returned(ret)?)
+        {
+            return Err(fail("unsupported assignment guard or return"));
+        }
+        let lhs = peel(&test["inner"][0]);
+        let rhs = peel(&test["inner"][1]);
+        let move_guard = unary(lhs, "&") && refers_to(&lhs["inner"][0], param) && is_this(rhs);
+        if move_guard {
+            actions.push(Action::UnlessSelf);
+        } else if member(lhs, &self.pointer)
+            && refers_to(&lhs["inner"][0], param)
+            && self.own_pointer(rhs)
+        {
+            actions.push(Action::IfDifferent);
+        } else {
+            return Err(fail("unsupported assignment operands"));
+        }
+        let [release, assign, hook] = statements else {
+            return Err(fail("unsupported guarded assignment"));
+        };
+        if !this_call(release, &self.release)
+            || assign["kind"] != "BinaryOperator"
+            || assign["opcode"] != "="
+            || inner(assign).len() != 2
+            || !self.own_pointer(&assign["inner"][0])
+        {
+            return Err(fail("unsupported assignment destination"));
+        }
+        actions.extend([Action::Save, Action::Clear, Action::LeaveSaved]);
+        let moved = self.transfer(&assign["inner"][1], param, actions)?;
+        if moved != move_guard {
+            return Err(fail("assignment guard does not match transfer"));
+        }
+        self.finish_transfer(hook, moved, actions)
+    }
+
+    // Accept only whole method bodies. A projection of a guard is sound only
+    // when every statement under it and both of its continuations are known.
     fn visit(&self, node: &Value, actions: &mut Vec<Action>) -> Result<()> {
         use Action::*;
-        let n = peel(node);
-        let first = &n["inner"][0];
-        let second = &n["inner"][1];
-        match n["kind"].as_str().unwrap_or_default() {
-            "CompoundStmt" | "CXXConstructorDecl" | "CXXDestructorDecl" | "CXXMethodDecl" => {
-                for child in children(n) {
-                    self.visit(child, actions)?;
-                }
-            }
-            "ParmVarDecl" => (),
-            "CXXCtorInitializer" if n["anyInit"]["name"] == self.debug_field => (),
-            "CXXCtorInitializer" if n["anyInit"]["name"] == self.pointer => {
-                self.assignment(first, actions)?
-            }
-            "BinaryOperator" if n["opcode"] == "=" && self.field(first, &self.pointer) => {
-                self.assignment(second, actions)?
-            }
-            "UnaryOperator"
-                if n["opcode"] == "++"
-                    && self.field(first, &self.counter)
-                    && self.field(&peel(first)["inner"][0], &self.pointer) =>
+        let mut parts = children(node).collect::<Vec<_>>();
+        let block = parts
+            .pop()
+            .filter(|n| n["kind"] == "CompoundStmt")
+            .ok_or_else(|| fail("missing ownership method body"))?;
+        let body = inner(block);
+        let name = node["name"]
+            .as_str()
+            .ok_or_else(|| fail("missing operation name"))?;
+        let param = if parts
+            .first()
+            .is_some_and(|n| n["kind"] == "ParmVarDecl" && inner(n).is_empty())
+        {
+            Some(parts.remove(0))
+        } else {
+            None
+        };
+        if node["kind"] == "CXXConstructorDecl" {
+            let init = parts
+                .first()
+                .ok_or_else(|| fail("missing pointer initializer"))?;
+            if init["kind"] != "CXXCtorInitializer"
+                || init["anyInit"]["name"] != self.pointer
+                || inner(init).len() != 1
+                || parts.len() > 2
             {
-                actions.push(Retain)
+                return Err(fail("unsupported pointer initializer"));
             }
-            "IfStmt" => {
-                let test = peel(first);
-                if test["opcode"] == "!"
-                    && member_call(&test["inner"][0]) == Some(&self.attempt)
-                    && member_call(&second["inner"][0]) == Some(&self.throw_closed)
+            if let Some(debug) = parts.get(1) {
+                let expr = &debug["inner"][0];
+                if debug["kind"] != "CXXCtorInitializer"
+                    || debug["anyInit"]["name"] != self.debug_field
+                    || inner(debug).len() != 1
+                    || expr["kind"] != "CXXConstructExpr"
+                    || !inner(expr).is_empty()
                 {
-                    actions.extend([ThrowIfClosed, Enter]);
-                    return Ok(());
+                    return Err(fail("unsupported debug initializer"));
                 }
-                if test["opcode"] == "!=" {
-                    let lhs = peel(&test["inner"][0]);
-                    let rhs = peel(&test["inner"][1]);
-                    if lhs["opcode"] == "&" && rhs["kind"] == "CXXThisExpr" {
-                        actions.push(UnlessSelf);
-                    } else if self.field(lhs, &self.pointer) && self.field(rhs, &self.pointer) {
-                        actions.push(IfDifferent);
-                    } else {
-                        return Err(fail("unsupported assignment guard"));
-                    }
-                } else if test["kind"] == "DeclStmt"
-                    && member_call(&test["inner"][0]["inner"][0]) == Some(&self.detach)
-                {
-                    actions.extend([Save, Clear]);
-                } else if !self.field(test, &self.pointer) && test["kind"] != "DeclRefExpr" {
-                    return Err(fail("unsupported ownership guard"));
-                }
-                let body = children(n)
-                    .last()
-                    .ok_or_else(|| fail("missing guarded body"))?;
-                self.visit(body, actions)?;
             }
-            "DeclStmt" => {
-                let init = peel(&first["inner"][0]);
-                if callee(init) != Some("exchange")
-                    || !self.field(&init["inner"][1], &self.pointer)
-                    || peel(&init["inner"][2])["kind"] != "CXXNullPtrLiteralExpr"
+            let rhs = peel(&init["inner"][0]);
+            match (param, body) {
+                (None, []) if rhs["kind"] == "CXXNullPtrLiteralExpr" => actions.push(Clear),
+                (Some(p), [acquire, hook])
+                    if unary(rhs, "&")
+                        && refers_to(&rhs["inner"][0], p)
+                        && call(acquire, &self.acquire)
+                        && self.own_pointer(receiver(acquire))
+                        && self.debug_call(hook) =>
                 {
-                    return Err(fail("unsupported exchange"));
+                    actions.extend([ThrowIfClosed, Enter])
+                }
+                (Some(p), [stmt]) => {
+                    let moved = self.transfer(rhs, p, actions)?;
+                    self.finish_transfer(stmt, moved, actions)?;
+                }
+                _ => return Err(fail("unsupported ownership constructor")),
+            }
+            return Ok(());
+        }
+        if !parts.is_empty() {
+            return Err(fail("unsupported ownership declaration"));
+        }
+        if let Some(p) = param {
+            if name != "operator=" {
+                return Err(fail("unsupported ownership parameter"));
+            }
+            return self.assignment(p, body, actions);
+        }
+        if self.debug_hooks.iter().any(|h| h == name) {
+            return self.debug_body(body);
+        }
+        match body {
+            [stmt] if name == self.acquire => {
+                let (test, then) = branch(stmt, false)?;
+                if !unary(test, "!")
+                    || !this_call(&test["inner"][0], &self.attempt)
+                    || !matches!(then, [throw] if this_call(throw, &self.throw_closed))
+                {
+                    return Err(fail("unsupported acquisition guard"));
+                }
+                actions.extend([ThrowIfClosed, Enter]);
+            }
+            [stmt] if name == self.release => {
+                let (test, then) = branch(stmt, true)?;
+                let var = local(&stmt["inner"][0])?;
+                if !this_call(&var["inner"][0], &self.detach)
+                    || !refers_to(pointer_guard(test)?, var)
+                    || !matches!(then, [leave] if call(leave, &self.leave) && refers_to(receiver(leave), var))
+                {
+                    return Err(fail("unsupported release guard"));
+                }
+                actions.extend([Save, Clear, LeaveSaved]);
+            }
+            [decl, guard, ret] if name == self.detach => {
+                let var = local(decl)?;
+                let exchange = peel(&var["inner"][0]);
+                let (test, then) = branch(guard, false)?;
+                if !standard_call(exchange, "exchange", 2)
+                    || !self.own_pointer(&exchange["inner"][1])
+                    || peel(&exchange["inner"][2])["kind"] != "CXXNullPtrLiteralExpr"
+                    || !refers_to(pointer_guard(test)?, var)
+                    || !matches!(then, [hook] if self.debug_call(hook))
+                    || !refers_to(returned(ret)?, var)
+                {
+                    return Err(fail("unsupported detach operation"));
                 }
                 actions.extend([Save, Clear]);
             }
-            "CXXMemberCallExpr" => {
-                let name = member_call(n).ok_or_else(|| fail("unresolved member call"))?;
-                if name == self.acquire {
+            [release]
+                if node["kind"] == "CXXDestructorDecl" && this_call(release, &self.release) =>
+            {
+                actions.extend([Save, Clear, LeaveSaved])
+            }
+            [ret] if node["kind"] == "CXXMethodDecl" => {
+                let value = returned(ret)?;
+                let first = &value["inner"][0];
+                let empty = peel(&value["inner"][1]);
+                let create = peel(&value["inner"][2]);
+                if value["kind"] == "CXXConstructExpr"
+                    && value["type"]["qualType"] == self.record
+                    && inner(value).len() == 1
+                    && deref_this(first)
+                {
                     actions.extend([ThrowIfClosed, Enter]);
-                } else if name == self.release {
-                    actions.extend([Save, Clear, LeaveSaved]);
-                } else if name == self.leave {
-                    actions.push(LeaveSaved);
-                } else if !self.debug_hooks.iter().any(|h| h == name) {
-                    return Err(fail(format!("unsupported ownership call {name}")));
+                } else if value["kind"] == "ConditionalOperator"
+                    && inner(value).len() == 3
+                    && this_call(first, &self.closed)
+                    && empty["kind"] == "CXXConstructExpr"
+                    && empty["ctorType"]["qualType"] == "void (nullopt_t) noexcept"
+                    && inner(empty).len() == 1
+                    && empty["inner"][0]["kind"] == "CXXConstructExpr"
+                    && inner(&empty["inner"][0]).len() == 1
+                    && empty["inner"][0]["inner"][0]["kind"] == "DeclRefExpr"
+                    && empty["inner"][0]["inner"][0]["referencedDecl"]["name"] == "nullopt"
+                    && standard_call(create, "make_optional", 1)
+                    && deref_this(&create["inner"][1])
+                {
+                    actions.extend([IfOpen, Enter]);
+                } else {
+                    return Err(fail("unsupported ownership factory"));
                 }
             }
-            "ReturnStmt" => {
-                let val = peel(first);
-                match val["kind"].as_str() {
-                    Some("DeclRefExpr") => (),
-                    Some("UnaryOperator") if val["opcode"] == "*" => (),
-                    Some("CXXConstructExpr") if val["inner"][0]["opcode"] == "*" => {
-                        actions.extend([ThrowIfClosed, Enter])
-                    }
-                    Some("ConditionalOperator")
-                        if member_call(&val["inner"][0]) == Some(&self.closed)
-                            && callee(&val["inner"][2]) == Some("make_optional") =>
-                    {
-                        actions.extend([IfOpen, Enter])
-                    }
-                    _ => return Err(fail("unsupported ownership return")),
-                }
-            }
-            _ => return Err(fail(format!("unsupported ownership AST {}", shape(n)?))),
+            _ => return Err(fail("unsupported ownership operation")),
         }
         Ok(())
     }
@@ -388,9 +627,7 @@ pub(super) fn lower(
     for (line, (node, rule)) in selected {
         if let Some(rule) = rule {
             let mut actions = vec![];
-            if !policy.debug_hooks.iter().any(|name| node["name"] == *name) {
-                policy.visit(node, &mut actions)?;
-            }
+            policy.visit(node, &mut actions)?;
             terms.insert(format!("owner_{line}"), ownership::lower(&actions));
             effects.insert(line, (rule, actions));
         }

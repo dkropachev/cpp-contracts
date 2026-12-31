@@ -13,11 +13,12 @@ namespace contracts_gate_providers {
     using ::std::exchange;
     using ::std::make_optional;
     using ::std::move;
+    using ::std::nullopt;
 }
 "#;
 
 fn check_standard_calls(gate: &Value, providers: &Value) -> Result<()> {
-    let mut templates = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
     let mut using = None;
     for decl in children(providers) {
         match decl["kind"].as_str() {
@@ -27,37 +28,49 @@ fn check_standard_calls(gate: &Value, providers: &Value) -> Result<()> {
                 let Some((name, id)) = target["name"].as_str().zip(target["id"].as_str()) else {
                     return Err(fail("unresolved standard using declaration"));
                 };
-                if target["kind"] != "FunctionTemplateDecl"
+                let kind = if name == "nullopt" {
+                    "VarDecl"
+                } else {
+                    "FunctionTemplateDecl"
+                };
+                if target["kind"] != kind
                     || using.and_then(|n| n.strip_prefix("::std::")) != Some(name)
                 {
                     return Err(fail("unexpected standard provider declaration"));
                 }
-                templates.insert((name, id));
+                bindings.insert((name, id));
             }
             _ => return Err(fail("unexpected standard provider namespace member")),
         }
     }
-    fn check(node: &Value, templates: &BTreeSet<(&str, &str)>) -> Result<()> {
+    fn check(node: &Value, bindings: &BTreeSet<(&str, &str)>) -> Result<()> {
         if node["kind"] == "DeclRefExpr" {
             let decl = &node["referencedDecl"];
+            if decl["name"] == "nullopt"
+                && !decl["id"]
+                    .as_str()
+                    .is_some_and(|id| bindings.contains(&("nullopt", id)))
+            {
+                return Err(fail("unverified std::nullopt declaration"));
+            }
             if let Some(name @ ("exchange" | "make_optional" | "move")) = decl["name"].as_str() {
                 let found = &node["foundReferencedDecl"];
                 if decl["kind"] != "FunctionDecl"
                     || found["kind"] != "FunctionTemplateDecl"
                     || !found["id"]
                         .as_str()
-                        .is_some_and(|id| templates.contains(&(name, id)))
+                        .is_some_and(|id| bindings.contains(&(name, id)))
                 {
                     return Err(fail(format!("unverified std::{name} declaration")));
                 }
             }
         }
         for child in children(node) {
-            check(child, templates)?;
+            check(child, bindings)?;
         }
         Ok(())
     }
-    check(gate, &templates)
+    check(gate, &bindings)
 }
 
 fn children(n: &Value) -> &[Value] {

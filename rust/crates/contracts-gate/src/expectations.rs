@@ -1,6 +1,6 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
-use contracts_sidecar::expectations::{digest, function_identity, inventory};
+use contracts_sidecar::expectations::{inventory, ReviewBindings};
 use contracts_verify::expectations::{check_group, mutate, CompilationInputs, ScalarError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -113,7 +113,7 @@ struct ReviewedRevision {
     inventory: Inventory,
     profiles: BTreeMap<String, ProfileConfig>,
     files: BTreeMap<String, String>,
-    sidecars: BTreeMap<String, String>,
+    sidecars: ReviewBindings,
     project: Option<toml::Table>,
 }
 
@@ -190,6 +190,7 @@ impl ReviewCache {
         repo: &str,
         e: &Expectation,
         approval: &Approval,
+        live_binding: Option<&str>,
     ) -> Result<bool, String> {
         use std::collections::btree_map::Entry;
         let pull = match self.pulls.entry(approval.pull_request) {
@@ -230,13 +231,8 @@ impl ReviewCache {
         }
         let current = self.current.as_ref().expect("current config loaded");
         let mut extra_files = Vec::new();
-        let mut live_binding = None;
         let mut flags = None;
-        if let Binding::Function { sidecar, .. } = &e.binding {
-            let path = contracts_schema::strict_contained_path(root, sidecar)
-                .map_err(|err| err.to_string())?;
-            let live = read_regular_to_string(&path).map_err(|err| err.to_string())?;
-            live_binding = Some((sidecar, function_identity(e, &live)?));
+        if matches!(e.binding, Binding::Function { .. }) {
             flags = current_flags(root)?;
             if let Some(project) = &flags {
                 if let Some(file) = project.get("common_file").and_then(toml::Value::as_str) {
@@ -270,7 +266,7 @@ impl ReviewCache {
                         inventory,
                         profiles,
                         files: BTreeMap::new(),
-                        sidecars: BTreeMap::new(),
+                        sidecars: ReviewBindings::default(),
                         project: reviewed_flags(root, revision)?,
                     })
                 }
@@ -289,15 +285,11 @@ impl ReviewCache {
             {
                 return Ok(false);
             }
-            if let Some((sidecar, identity)) = &live_binding {
-                let text = match reviewed.sidecars.entry((*sidecar).clone()) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(
-                        String::from_utf8(show(root, revision, sidecar)?)
-                            .map_err(|e| e.to_string())?,
-                    ),
-                };
-                if &function_identity(e, text)? != identity || reviewed.project != flags {
+            if matches!(e.binding, Binding::Function { .. }) {
+                let identity = reviewed.sidecars.function_identity(e, |sidecar| {
+                    String::from_utf8(show(root, revision, sidecar)?).map_err(|err| err.to_string())
+                })?;
+                if Some(identity.as_str()) != live_binding || reviewed.project != flags {
                     return Ok(false);
                 }
             }
@@ -430,6 +422,12 @@ pub fn assess_with_databases(
             }
         }
     }
+    let mut live = ReviewBindings::default();
+    let hashes = inv
+        .expectations
+        .iter()
+        .map(|e| live.digest(root, &inv.repository, e))
+        .collect::<Result<Vec<_>, _>>()?;
     let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut checks = BTreeMap::new();
@@ -477,15 +475,19 @@ pub fn assess_with_databases(
             }
         }
     }
-    for e in &inv.expectations {
-        let hash = digest(root, &inv.repository, e)?;
-
+    for (e, (hash, identity)) in inv.expectations.iter().zip(hashes) {
         m.required_mutations += e.required_mutations.len();
         out.conditional |= !e.assumptions.is_empty() || !e.exclusions.is_empty();
         let mut approved = false;
         if let Some(p) = &policy {
             if p.approves(&inv.repository, &e.id, &hash) {
-                approved = reviews.matches(root, &inv.repository, e, &p.accepted[&e.id])?;
+                approved = reviews.matches(
+                    root,
+                    &inv.repository,
+                    e,
+                    &p.accepted[&e.id],
+                    identity.as_deref(),
+                )?;
             }
             if approved {
                 m.independent_evidence += 1;
@@ -616,5 +618,6 @@ pub fn assess_with_databases(
             .collect::<BTreeMap<_, _>>();
         out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,"approved":approved,"profiles":receipts}));
     }
+    live.verify_live(root)?;
     Ok(out)
 }

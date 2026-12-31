@@ -803,14 +803,10 @@ pub(crate) fn verify(
         None => None,
     };
     let compile_db_sha256 = loaded_compile_db.as_ref().map(|db| db.sha256.clone());
-    let (raw_std, mode_str) = profile.rsplit_once('-').unwrap_or((profile, "dev"));
-    let dialect_str = raw_std.strip_prefix("c-").unwrap_or(raw_std);
-    let profile_spec = ProfileSpec::new(
-        profile,
-        dialect_str,
-        mode_str,
-        ProfileSpec::default_mode_flags(mode_str),
-    );
+    let mut profile_spec = crate::project::profile_spec(contracts_root, profile)?;
+    if profile_spec.target_triple.is_empty() {
+        profile_spec.target_triple = "x86_64-unknown-linux-gnu".to_string();
+    }
     let cdb_entries_by_rel: BTreeMap<String, &CompileCommandEntry> = loaded_compile_db
         .as_ref()
         .map(|db| {
@@ -2730,7 +2726,7 @@ pub(crate) fn verify(
     });
     let report = json!({
         "status": if counterexamples.is_empty() { "conditional" } else { "violated" },
-        "executable_outcome": if counterexamples.is_empty() { "conditional" } else { "unproved" },
+        "executable_outcome": "unproved",
         "whole_project_complete": false,
         "evidence": evidence,
         "antt_chunk_receipts": chunk_receipts,
@@ -3318,6 +3314,11 @@ pub(crate) fn replay(
         return Err(fail("exits replay requires pinned Clang"));
     }
     let ev = &report["evidence"];
+    if report["executable_outcome"] != "unproved" || report["whole_project_complete"] != false {
+        return Err(fail(
+            "source exit evidence cannot establish executable completeness",
+        ));
+    }
     let summary = &ev["functional_summary"];
     replay_refutations(
         &report["status"],
@@ -3633,7 +3634,7 @@ pub(crate) fn replay_functional_batches(
         {
             return Err(fail("functional batch identity mismatch"));
         }
-        for (record, o) in records.iter().zip(&obligations) {
+        for (index, (record, o)) in records.iter().zip(&obligations).enumerate() {
             let target = remaining.remove(o.target_id.as_str()).ok_or_else(|| {
                 fail(format!(
                     "unexpected or repeated functional proof for {}",
@@ -3669,7 +3670,8 @@ pub(crate) fn replay_functional_batches(
                     &target["cross_tu_def_sha256"]
                 }
             };
-            if record["target_id"] != o.target_id
+            if batch["obligations"][index] != json!(o)
+                || record["target_id"] != o.target_id
                 || record["qualified_name"] != o.qualified_name
                 || record["contract_sha256"] != o.block_sha256
                 || record["theorem_strength"] != o.theorem_strength.as_str()
@@ -4129,6 +4131,10 @@ mod tests {
         }));
         let batch = crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &project, &batch, &report, None).unwrap();
+        assert_eq!(report["executable_outcome"], "unproved");
+        let mut promoted = report.clone();
+        promoted["executable_outcome"] = json!("conditional");
+        assert!(replay(&root, &project, &batch, &promoted, None).is_err());
         let mut changed_flags = report.clone();
         let mut other_batch =
             crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();

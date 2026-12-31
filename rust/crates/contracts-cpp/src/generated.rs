@@ -16,7 +16,9 @@ use contracts_exec::{
         build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuSummary,
         CppM2PreservationObligation, SymbolBindingKind,
     },
-    llvm_ir::extract::{compiler_command, discover_compiler, probe_compiler_identity},
+    llvm_ir::extract::{
+        compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
+    },
 };
 use contracts_frontend_cpp::{
     exits::{extract_generated_from_reader, CppExitSummary},
@@ -411,39 +413,76 @@ struct GeneratedDeclItem<'a> {
     cache_key: PreparedCacheKey,
 }
 
-/// Verify all declared `[[generated_sources]]` for one `profile`, performing:
-/// - dual-SHA resolution & fail-closed validation,
-/// - real Clang AST JSON extraction & FSM pointer-bounds/termination audit,
-/// - dual-kernel AnTT verification at L1 (`Cleanup`/`External`), FSM (`Bounds`/`Temporal`),
-///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (`Structured`/`Bounds`),
-///   and L4 M2 (`compile_and_inspect_tu` -> LLVM IR + ELF64 -> `Preservation.antt`),
-/// - optional `CacheStore` lookup/publication keyed on BOTH `generator_input_sha256`
-///   and `generated_output_sha256`,
-/// - and TOCTOU post-verification of every input and generated file SHA-256.
+fn source_record(item: &GeneratedTargetItem<'_>, outcome: ProofStatus) -> Value {
+    json!({
+        "target_id": item.target.bind.id,
+        "qualified_name": item.target.qualified_name,
+        "generator": item.resolved.generator,
+        "generator_input": item.resolved.generator_input,
+        "generator_input_sha256": item.resolved.generator_input_sha256,
+        "generated_path": item.resolved.generated_path,
+        "generated_output_sha256": item.resolved.generated_output_sha256,
+        "sidecar_path": item.sidecar.relpath,
+        "dual_binding_sha256": item.resolved.dual_binding_sha256,
+        "proof_input_key": item.cache_key.key(),
+        "outcome": outcome,
+        "exit_class": item.exit_obligation.exit_class,
+        "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
+        "progress_discharged_by_safety": false,
+        "contract_sha256": item.target.block_sha256,
+        "functional_sha256": item.functional_sha256,
+        "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
+        "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
+        "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
+        "unlowered_clauses": item.functional_unverified.as_ref().map(|u| &u.lowering_report.unlowered),
+        "functional_diagnostic": item.functional_unverified.as_ref().map(|u| u.diagnostic.as_str()),
+        "fsm": item.summary.fsm,
+        "ast_body_sha256": item.summary.ast_body_sha256,
+        "deps_sha256": item.deps_sha256,
+        "matched_boundaries": item.matched_boundaries,
+        "assumptions": item.assumptions,
+    })
+}
+
+fn declaration_record(d: &GeneratedDeclItem<'_>) -> Value {
+    json!({
+        "target_id": d.target.bind.id,
+        "qualified_name": d.target.qualified_name,
+        "generator": d.resolved.generator,
+        "generator_input": d.resolved.generator_input,
+        "generator_input_sha256": d.resolved.generator_input_sha256,
+        "generated_path": d.resolved.generated_path,
+        "generated_output_sha256": d.resolved.generated_output_sha256,
+        "dual_binding_sha256": d.resolved.dual_binding_sha256,
+        "proof_input_key": d.cache_key.key(),
+        "decl_kind": d.decl_kind,
+        "ast_body_sha256": d.summary.ast_body_sha256,
+    })
+}
+
+struct LiveProfile<'a> {
+    compiler: CompilerIdentity,
+    dep_path_table: Vec<String>,
+    source_probes_meta: BTreeMap<String, Value>,
+    verified_items: Vec<GeneratedTargetItem<'a>>,
+    decl_items: Vec<GeneratedDeclItem<'a>>,
+    m2_compile_units: BTreeMap<String, (String, Vec<PathBuf>)>,
+    counterexamples: BTreeMap<String, Box<contracts_verify::vc::ConcreteCounterexample>>,
+}
+
+/// Run source extraction and VC evaluation independently of cached outcomes.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_profile(
+fn extract_live_profile<'a>(
     root: &Path,
-    project: &CppProjectConfig,
+    batch: &crate::probes::Batch<'_>,
     registry: &BoundaryRegistry,
-    runner: &AnTTRunner,
-    profile: &str,
-    builds: Option<&Path>,
-    cache_store: Option<&CacheStore>,
+    resolved_list: &'a [ResolvedGeneratedSource],
+    sidecars_by_gen: &'a BTreeMap<String, SidecarFile>,
     profile_config_fp: Option<&str>,
     boundary_registry_sha256: Option<&str>,
     toolchain_digest: Option<&str>,
-) -> Result<Option<Value>, CppError> {
-    if project.generated_sources.is_empty() {
-        return Ok(None);
-    }
-    let Some(build_dir) = builds else {
-        return Ok(None);
-    };
-
-    let resolved_list = resolve_generated_sources(root, project, profile, build_dir)?;
-    let sidecars_by_gen = load_and_lint_generated_sidecars(root, project, registry)?;
-    let batch = crate::probes::Batch::new(root, project, profile, Some(build_dir))?;
-
+) -> Result<LiveProfile<'a>, CppError> {
+    let profile = batch.profile;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("generated source verification requires pinned Clang"));
@@ -495,7 +534,7 @@ pub fn verify_profile(
     let mut violations: Vec<String> = Vec::new();
     let mut counterexamples = BTreeMap::new();
 
-    for resolved in &resolved_list {
+    for resolved in resolved_list {
         let sc = sidecars_by_gen.get(&resolved.generated_path).ok_or_else(|| {
             fail(format!(
                 "missing parsed sidecar for generated source `{}`",
@@ -934,6 +973,69 @@ pub fn verify_profile(
             "no generated C++ targets verified in {profile}"
         )));
     }
+
+    Ok(LiveProfile {
+        compiler,
+        dep_path_table,
+        source_probes_meta,
+        verified_items,
+        decl_items,
+        m2_compile_units,
+        counterexamples,
+    })
+}
+
+/// Verify all declared `[[generated_sources]]` for one `profile`, performing:
+/// - dual-SHA resolution & fail-closed validation,
+/// - real Clang AST JSON extraction & FSM pointer-bounds/termination audit,
+/// - dual-kernel AnTT verification at L1 (`Cleanup`/`External`), FSM (`Bounds`/`Temporal`),
+///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (`Structured`/`Bounds`),
+///   and L4 M2 (`compile_and_inspect_tu` -> LLVM IR + ELF64 -> `Preservation.antt`),
+/// - optional `CacheStore` lookup/publication keyed on BOTH `generator_input_sha256`
+///   and `generated_output_sha256`,
+/// - and TOCTOU post-verification of every input and generated file SHA-256.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_profile(
+    root: &Path,
+    project: &CppProjectConfig,
+    registry: &BoundaryRegistry,
+    runner: &AnTTRunner,
+    profile: &str,
+    builds: Option<&Path>,
+    cache_store: Option<&CacheStore>,
+    profile_config_fp: Option<&str>,
+    boundary_registry_sha256: Option<&str>,
+    toolchain_digest: Option<&str>,
+) -> Result<Option<Value>, CppError> {
+    if project.generated_sources.is_empty() {
+        return Ok(None);
+    }
+    let Some(build_dir) = builds else {
+        return Ok(None);
+    };
+
+    let resolved_list = resolve_generated_sources(root, project, profile, build_dir)?;
+    let sidecars_by_gen = load_and_lint_generated_sidecars(root, project, registry)?;
+    let batch = crate::probes::Batch::new(root, project, profile, Some(build_dir))?;
+
+    let LiveProfile {
+        compiler,
+        dep_path_table,
+        source_probes_meta,
+        verified_items,
+        decl_items,
+        m2_compile_units,
+        counterexamples,
+    } = extract_live_profile(
+        root,
+        &batch,
+        registry,
+        &resolved_list,
+        &sidecars_by_gen,
+        profile_config_fp,
+        boundary_registry_sha256,
+        toolchain_digest,
+    )?;
 
     // Check CacheStore for hits/misses before running dual-kernel AnTT & M2 compilation.
     let mut cached_target_entries: BTreeMap<String, CacheEntry> = BTreeMap::new();
@@ -1416,52 +1518,14 @@ pub fn verify_profile(
             }
         }
 
-        target_records.push(json!({
-            "target_id": item.target.bind.id,
-            "qualified_name": item.target.qualified_name,
-            "generator": item.resolved.generator,
-            "generator_input": item.resolved.generator_input,
-            "generator_input_sha256": item.resolved.generator_input_sha256,
-            "generated_path": item.resolved.generated_path,
-            "generated_output_sha256": item.resolved.generated_output_sha256,
-            "sidecar_path": item.sidecar.relpath,
-            "dual_binding_sha256": item.resolved.dual_binding_sha256,
-            "proof_input_key": item.cache_key.key(),
-            "cache_hit": was_cached,
-            "outcome": outcome,
-            "exit_class": item.exit_obligation.exit_class,
-            "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
-            "progress_discharged_by_safety": false,
-            "contract_sha256": item.target.block_sha256,
-            "functional_sha256": item.functional_sha256,
-            "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
-            "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
-            "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
-            "unlowered_clauses": item.functional_unverified.as_ref().map(|u| &u.lowering_report.unlowered),
-            "functional_diagnostic": item.functional_unverified.as_ref().map(|u| u.diagnostic.as_str()),
-            "fsm": item.summary.fsm,
-            "ast_body_sha256": item.summary.ast_body_sha256,
-            "deps_sha256": item.deps_sha256,
-            "matched_boundaries": item.matched_boundaries,
-            "assumptions": item.assumptions,
-            "m2_symbol_binding": m2_receipt_by_idx.get(&idx).and_then(|(_, _, o)| o.symbol_binding_kind),
-        }));
+        let mut record = source_record(item, outcome);
+        record["cache_hit"] = json!(was_cached);
+        record["m2_symbol_binding"] = json!(m2_receipt_by_idx
+            .get(&idx)
+            .and_then(|(_, _, o)| o.symbol_binding_kind));
+        target_records.push(record);
     }
-    for d in &decl_items {
-        target_records.push(json!({
-            "target_id": d.target.bind.id,
-            "qualified_name": d.target.qualified_name,
-            "generator": d.resolved.generator,
-            "generator_input": d.resolved.generator_input,
-            "generator_input_sha256": d.resolved.generator_input_sha256,
-            "generated_path": d.resolved.generated_path,
-            "generated_output_sha256": d.resolved.generated_output_sha256,
-            "dual_binding_sha256": d.resolved.dual_binding_sha256,
-            "proof_input_key": d.cache_key.key(),
-            "decl_kind": d.decl_kind,
-            "ast_body_sha256": d.summary.ast_body_sha256,
-        }));
-    }
+    target_records.extend(decl_items.iter().map(declaration_record));
 
     let direct_elf_symbols = m2_obligations_by_idx
         .iter()
@@ -1551,8 +1615,10 @@ pub fn verify_profile(
     Ok(Some(report))
 }
 
-/// Public convenience wrapper for fail-closed replay of a recorded generated-source
-/// profile report against live disk state.
+/// A public report has no trusted snapshot digest. Re-extract every target and
+/// compare its actual VC outcome, including unsupported and refuted targets
+/// which do not carry kernel receipts. Scoped replay authenticates the entire
+/// snapshot separately, so it need not repeat this source pass.
 pub fn replay_profile_report(
     root: &Path,
     project: &CppProjectConfig,
@@ -1561,7 +1627,91 @@ pub fn replay_profile_report(
     report: Option<&Value>,
 ) -> Result<(), CppError> {
     let batch = crate::probes::Batch::new(root, project, profile, builds)?;
-    replay(root, project, &batch, builds, report)
+    replay(root, project, &batch, builds, report)?;
+    let (Some(builds), Some(report)) = (builds, report) else {
+        return Ok(());
+    };
+    let cfg = load_config(&strict_contained_path(root, "contracts.toml")?)?;
+    if *project != CppProjectConfig::load(root)?
+        || !project.declared_profiles(&cfg).iter().any(|p| p == profile)
+    {
+        return Err(fail("generated profile configuration changed"));
+    }
+    let (registry, _) = contracts_boundaries::load_registry(
+        &strict_contained_path(root, &cfg.boundaries.registry)?,
+        root,
+        true,
+    )?;
+    let resolved = resolve_generated_sources(root, project, profile, builds)?;
+    let sidecars = load_and_lint_generated_sidecars(root, project, &registry)?;
+    let live = extract_live_profile(
+        root, &batch, &registry, &resolved, &sidecars, None, None, None,
+    )?;
+    let evidence = &report["evidence"];
+    let mut records = evidence["targets"]
+        .as_array()
+        .expect("checked during replay")
+        .iter();
+    let mut unverified = Vec::new();
+    let mut hits = 0usize;
+    for item in &live.verified_items {
+        let outcome = if let Some(reason) = &item.functional_unverified {
+            unverified.push(reason);
+            reason.proof_status
+        } else if item.functional_obligation.is_some() {
+            ProofStatus::Conditional
+        } else {
+            ProofStatus::Unproved
+        };
+        let saved = records
+            .next()
+            .ok_or_else(|| fail("missing generated source result"))?;
+        // Cache reuse and symbol binding are properties of the build run.
+        // Neither can change which source obligations or outcomes are valid.
+        let cached = saved["cache_hit"]
+            .as_bool()
+            .ok_or_else(|| fail("missing generated cache status"))?;
+        hits += usize::from(cached);
+        let symbol: Option<SymbolBindingKind> =
+            serde_json::from_value(saved["m2_symbol_binding"].clone())?;
+        let mut expected = source_record(item, outcome);
+        expected["cache_hit"] = json!(cached);
+        expected["m2_symbol_binding"] = json!(symbol);
+        if (cached && !outcome.is_discharged())
+            || symbol.is_some() != (outcome.is_discharged() && report["cache"]["misses"] != 0)
+            || saved != &expected
+        {
+            return Err(fail(format!(
+                "live generated outcome mismatch for {}",
+                item.target.bind.id
+            )));
+        }
+    }
+    if !records
+        .cloned()
+        .eq(live.decl_items.iter().map(declaration_record))
+        || evidence["counterexamples"] != json!(live.counterexamples)
+        || evidence["unverified_functional_targets"] != json!(unverified)
+        || report["cache"]["hits"] != hits
+        || report["cache"]["misses"] != live.verified_items.len() - hits
+        || evidence["functional_unverified_count"] != unverified.len()
+        || evidence["unlowered_clause_count"]
+            != unverified
+                .iter()
+                .map(|u| u.unlowered_clause_count)
+                .sum::<usize>()
+        || evidence["verified_target_count"] != live.verified_items.len()
+        || evidence["declaration_target_count"] != live.decl_items.len()
+        || evidence["compiler"] != json!(live.compiler)
+        || evidence["source_probes"] != json!(live.source_probes_meta)
+        || evidence["dep_path_table"] != json!(live.dep_path_table)
+        || resolve_generated_sources(root, project, profile, builds)? != resolved
+    {
+        return Err(fail(
+            "generated evidence differs from live source extraction",
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed replay verification for `generated_reports[profile]`.
