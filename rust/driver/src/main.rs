@@ -5880,17 +5880,7 @@ fn extract_mir_safety<'tcx>(
                                     | "rchunks_mut"
                                     | "rchunks_exact_mut"
                             );
-                        // Const-sized windows have no runtime width argument.
-                        // Require the actual inherent core slice method and read
-                        // the instantiated width from this MIR call.
-                        let const_window = args.len() == 1
-                            && callee_krate.as_str() == "core"
-                            && method == "array_windows"
-                            && tcx.trait_of_assoc(*callee_id).is_none()
-                            && matches!(
-                                args[0].node.ty(body, tcx).peel_refs().kind(),
-                                TyKind::Slice(_)
-                            );
+                        let const_width = safety_analysis::const_slice_width(tcx, body, bb);
                         let scales_duration = core_binary
                             && method == "mul_f64"
                             && matches!(args[0].node.ty(body, tcx).kind(), TyKind::Adt(adt, _)
@@ -5924,13 +5914,8 @@ fn extract_mir_safety<'tcx>(
                                     }
                                 }
                             }
-                            if const_window {
-                                let mut widths = callee_args_ref.consts();
-                                return widths
-                                    .next()
-                                    .and_then(|n| n.try_to_target_usize(tcx))
-                                    .is_some_and(|n| n > 0)
-                                    && widths.next().is_none();
+                            if let Some(positive) = const_width {
+                                return positive;
                             }
                             if needs_positive_size {
                                 return eval_operand_interval(tcx, body, st, &args[1].node)
@@ -5957,7 +5942,10 @@ fn extract_mir_safety<'tcx>(
                         } else {
                             callees.insert(display_path.clone());
                             callee_qualified_names.insert(qname.clone());
-                            let class = if needs_positive_size || const_window || scales_duration {
+                            let class = if needs_positive_size
+                                || const_width.is_some()
+                                || scales_duration
+                            {
                                 safety_analysis::SysrootCalleeClass::KnownMayPanic
                             } else {
                                 safety_analysis::classify_sysroot_callee_mir(
