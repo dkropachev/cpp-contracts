@@ -2226,12 +2226,12 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
 
 /// Resolve a callee `DefId` + generic args to its concrete implementation qualified name
 /// (`crate_name::def_path`) whenever monomorphic or sealed/crate-internal impl resolution succeeds.
-pub(crate) fn resolve_callee_qualified_name<'tcx>(
+pub(crate) fn resolve_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     callee_id: DefId,
     callee_args: ty::GenericArgsRef<'tcx>,
-) -> String {
+) -> (DefId, String) {
     let resolved_id = ty::Instance::try_resolve(tcx, typing_env, callee_id, callee_args)
         .ok()
         .flatten()
@@ -2239,11 +2239,12 @@ pub(crate) fn resolve_callee_qualified_name<'tcx>(
         .unwrap_or(callee_id);
     let krate = tcx.crate_name(resolved_id.krate);
     let path = tcx.def_path_str(resolved_id);
-    if path.starts_with(&format!("{krate}::")) {
+    let qualified = if path.starts_with(&format!("{krate}::")) {
         path
     } else {
         format!("{krate}::{path}")
-    }
+    };
+    (resolved_id, qualified)
 }
 
 /// Collect workspace-local `Drop::drop` callees and detect external/allocator drops
@@ -4064,12 +4065,8 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
                 if let TerminatorKind::Call { func, .. } = &body.basic_blocks[bb].terminator().kind
                 {
                     if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
-                        err_path_mut_callees.insert(resolve_callee_qualified_name(
-                            tcx,
-                            typing_env,
-                            *did,
-                            gargs.skip_binder(),
-                        ));
+                        let (_, name) = resolve_callee(tcx, typing_env, *did, gargs.skip_binder());
+                        err_path_mut_callees.insert(name);
                     }
                 }
             }
