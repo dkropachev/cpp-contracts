@@ -47,6 +47,13 @@ fn real_driver_extracts_evidence_without_proof_credit() {
 }
 
 #[test]
+fn generic_receipts_cannot_relabel_an_input_read_as_type_independent() {
+    let mut forged = fixture();
+    forged["functions"][0]["is_generic"] = json!(true);
+    assert!(parse_driver_output(&forged.to_string(), NONCE, "dev").is_err());
+}
+
+#[test]
 fn inventory_publishes_the_complete_report_and_canonical_fingerprint() {
     use contracts_schema::to_pretty_canonical_json_string;
 
@@ -490,6 +497,12 @@ fn real_cargo_wrapper() {
     fs::write(
         root.join("src/lib.rs"),
         r#"
+        pub struct Marker<T>(pub T);
+        impl<T> Marker<T> {
+            pub fn fixed(&self) -> bool { false }
+            pub fn depends(&self) -> usize { std::mem::size_of::<T>() }
+        }
+        pub fn const_param<const B: bool>() -> bool { B }
         pub struct Stalled(pub u8);
         impl Iterator for Stalled {
             type Item = Result<u8, ()>;
@@ -545,6 +558,23 @@ fn real_cargo_wrapper() {
         let plan =
             build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
         let report = execute_driver_plan(&plan, "dev").unwrap();
+        for (part, expected) in [
+            ("::fixed", "extracted"),
+            ("::depends", "unsupported"),
+            ("const_param", "unsupported"),
+        ] {
+            let f = report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(part))
+                .unwrap();
+            assert!(f.is_generic);
+            assert_eq!(f.extraction_status, expected, "{f:?}");
+            if expected == "extracted" {
+                assert_eq!(f.body["statements"][0]["value"]["value"], false);
+            }
+        }
         let safety = |part: &str| {
             &report
                 .extraction
