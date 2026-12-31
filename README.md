@@ -9,8 +9,7 @@ All core contract inventory, sidecar authoring/linting, boundary registry auditi
 - **`xtask`** (`rust/xtask`) — native CI orchestration, Linux proof-resource preflight, accepted-toolchain verification/publication (`publish-worker`, `publish-guard`, `publish-selftest`), and downstream CI telemetry (`cargo run --manifest-path rust/Cargo.toml -p xtask -- ...`).
 - **`cpp-contracts-macros`** (`rust/contracts-macros`) — zero-dependency stable Rust annotation macro crate emitting inert `#[doc = "cpp-contracts:v1:..."]` metadata only.
 - **`cpp-contracts-rustc-driver`** (`rust/driver`) — pinned nightly `rustc_driver` MIR extractor (`nightly-2026-08-20`).
-- **Legacy in-tree pilot crate (to be migrated out to its target repository):**
-  - **`contracts-cpp`** (`rust/crates/contracts-cpp`, `contracts cpp`) — generic, repository-agnostic C++ full verification, executable matrix, pilots, core-suite alignment, Tier 2 protocol progress (`contracts/protocols.toml`), and multi-profile coverage orchestration driven by `contracts.toml` and `contracts/cpp-project.toml`.
+- **`contracts-cpp`** (`rust/crates/contracts-cpp`, `contracts cpp`) — generic, repository-agnostic C++ full verification, generated-source & FSM verification, whole-binary ELF64 deployment verification, executable matrix, pilots, core-suite alignment, Tier 2 protocol progress (`contracts/protocols.toml`), and multi-profile coverage orchestration driven by `contracts.toml` and `contracts/cpp-project.toml`.
 
 ```text
 Actual C++ AST (libclang) / Rust MIR (rustc_driver)
@@ -26,6 +25,8 @@ The entire repository is 100% native Rust with zero Python code or runtime depen
 
 | Document | Scope |
 | --- | --- |
+| [Quickstarts (`v0.1.0`)](docs/quickstart.md) | Copy-pasteable end-to-end quickstarts for C++, unmodified 3rd-party C / Linux kernel overlays, Rust workspaces, and AWS AMI / ELF64 production deployment gates. |
+| [Frozen `v0.1.0` Schema Inventory](docs/schemas-v0.1.md) | Canonical `v0.1.0` `schema_version`, `kind`, required fields, and fail-closed invariants for all TOML manifests and sealed JSON receipts. |
 | [End-to-End User Flows](docs/user-flows.md) | Day-0 bootstrap, author loop, bounded PR CI, release complete-coverage gate, and M2 executable assurance walkthroughs. |
 | [CLI Reference](docs/cli.md) | Complete command, flag, output format (`human`/`table`/`json`/`markdown`/`sarif`), container delegation, and exit-code reference for `contracts`, `cargo contracts`, and `xtask`. |
 | [`contracts.toml` & `boundaries.toml` Reference](docs/contracts-toml.md) | Strict `deny_unknown_fields` manifest schemas, profile declarations, budget enforcement, and fail-closed boundary registry rules. |
@@ -33,6 +34,8 @@ The entire repository is 100% native Rust with zero Python code or runtime depen
 | [Packaging & Compatibility](docs/packaging.md) | Installing `contracts`, `cargo-contracts`, `cpp-contracts-macros`, and `cpp-contracts-rustc-driver`. |
 | [Downstream CI Adoption](docs/downstream-ci.md) | Copyable C++ and Rust downstream CI lanes, measured cold/warm budgets, and warm-cache vs. immutable evidence separation. |
 | [Pinned Development Environment](environment/README.md) | Digest-pinned proof toolchain container (`environment/toolchain.lock.json`) containing Clang 22.1.8, Rattle, AnTT, `antt-core`, and Bazel. |
+| [`v0.1.0` Release Checklist](docs/release-checklist.md) | Step-by-step release procedure for tagging the toolchain image, freezing versions, running full CI/replay gates, cutting `v0.1.0`, and transitioning `AGENTS.md`. |
+| [Changelog](CHANGELOG.md) | Summary of capabilities and changes shipped for `v0.1.0`. |
 
 ## Quick Start
 
