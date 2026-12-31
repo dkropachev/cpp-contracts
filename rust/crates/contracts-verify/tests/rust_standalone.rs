@@ -73,6 +73,13 @@ pub fn guarded(n: usize) -> Option<usize> {
 }
 #[contract(ensures(true))]
 pub async fn delayed(f: impl std::future::Future<Output = usize>) -> usize { f.await }
+pub struct Toggle { pub enabled: bool, pub pinned: bool }
+impl Toggle {
+    #[contract(modifies(self), ensures(self.enabled == enabled && self.pinned == old(self.pinned)))]
+    pub fn set(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+}
 pub struct Config { pub flag: bool, pub name: String }
 pub struct Borrowed<'a> { owner: &'a mut Config, pub flag: bool }
 impl Config {
@@ -133,7 +140,7 @@ impl Config {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 10);
+        assert_eq!(receipt.target_count, 11);
         assert_eq!(
             receipt.violated_count,
             4,
@@ -145,6 +152,14 @@ impl Config {
                 .collect::<Vec<_>>()
         );
         for verdict in &receipt.verdicts {
+            if verdict.qualified_name == "nested_test::Toggle::set" {
+                assert_eq!(verdict.proof_status, ProofStatus::Proved, "{verdict:?}");
+                assert_eq!(verdict.theorem_names, ["obligations.source_contract"]);
+                assert_eq!(verdict.progress.outcome, ProofStatus::Proved);
+                assert!(verdict.progress.premises.is_empty());
+                assert!(!verdict.progress.discharged_by_safety);
+                continue;
+            }
             if verdict.qualified_name == "nested_test::delayed" {
                 assert_eq!(verdict.progress.outcome, ProofStatus::Conditional);
                 assert!(!verdict.progress.discharged_by_safety);

@@ -86,6 +86,8 @@ fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
         && mir["block_count"].as_u64().is_some_and(|count| count > 0)
         && [
             "callees",
+            "call_sites",
+            "delegated_def_hashes",
             "callee_qualified_names",
             "verified_sysroot_callees",
             "verified_uninhabited_unwraps",
@@ -203,19 +205,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             Ok(verdict)
         }
         Translation::Shared { unit } => {
-            let mut shared = batch.engine.verify_shared_unit(unit, None)?;
-            if shared.progress.outcome == ProofStatus::Unproved
-                && shared.progress.premises.is_empty()
-                && shared.proof_status == ProofStatus::Proved
-                && shared.active_boundaries.is_empty()
-                && def
-                    .annotation
-                    .as_ref()
-                    .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
-                && terminating_scalar_leaf(raw)
-            {
-                shared.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
-            }
+            let shared = batch.engine.verify_shared_unit(unit, None)?;
             let theorem_names = shared.theorem_name.into_iter().collect();
             let verdict = TargetVerdict {
                 target_id: shared.target_id,
@@ -606,6 +596,22 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                         VerificationDomain::Exits,
                         &failures,
                     );
+                }
+                // Shared and stateful scalar lowering use the same live MIR.
+                // Recheck the graph after cache lookup and explicit exit checks.
+                if verdict.domain == VerificationDomain::Scalar
+                    && verdict.progress.outcome == ProofStatus::Unproved
+                    && verdict.progress.premises.is_empty()
+                    && verdict.proof_status == ProofStatus::Proved
+                    && verdict.active_boundaries.is_empty()
+                    && !unwind
+                    && def
+                        .annotation
+                        .as_ref()
+                        .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
+                    && terminating_scalar_leaf(raw)
+                {
+                    verdict.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
                 }
             }
             Ok(verdict)
@@ -1847,13 +1853,16 @@ mod tests {
         raw.mir_safety = json!({
             "block_count": 2, "has_normal_return": true, "has_unsafe_block": false,
             "is_acyclic": true, "normal_drops": [], "inline_asm_blocks": [],
-            "callees": [], "callee_qualified_names": [], "verified_sysroot_callees": [],
+            "callees": [], "call_sites": [], "delegated_def_hashes": [],
+            "callee_qualified_names": [], "verified_sysroot_callees": [],
             "verified_uninhabited_unwraps": [], "other_terminators": [],
             "closures": [], "coroutine_bodies": []
         });
         assert!(terminating_scalar_leaf(raw));
         for key in [
             "callees",
+            "call_sites",
+            "delegated_def_hashes",
             "verified_sysroot_callees",
             "normal_drops",
             "closures",
