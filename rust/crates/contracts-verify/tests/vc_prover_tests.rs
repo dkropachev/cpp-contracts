@@ -1094,3 +1094,65 @@ int32_t narrow_i64(int64_t x) {
         Some(TheoremStrength::SemanticVcProved)
     );
 }
+
+#[test]
+fn kernel_discharge_cannot_reuse_a_solver_certificate_for_another_goal() {
+    use contracts_verify::vc::{
+        build_batched_vc_antt_project, build_vc_antt_project, CmpOp, VcExpr, VcType,
+    };
+    let lowered = lower_cpp_snippet(
+        "unsigned low_bits(unsigned x) { return x & 15u; }",
+        CfgLowerOptions::new(),
+    );
+    let mut cfg = find_cfg(&lowered, "low_bits");
+    attach_clauses(&mut cfg, &[], &["result <= 15"], &[], &[], &[]);
+    let mut results = verify_cfg_function(&cfg, &VcVerifyOptions::default())
+        .unwrap()
+        .vc_results;
+    let original = build_vc_antt_project("mask", &cfg, &results).unwrap();
+    assert!(original
+        .theorem_tiers
+        .values()
+        .any(|t| *t == AnTTDischargeTier::KernelLinearProjection));
+    let batch =
+        build_batched_vc_antt_project("masks", &original.vc_bundle_sha256, &[(&cfg, &results)])
+            .unwrap();
+    for p in [&original.project, &batch] {
+        let lib = &p.files["src/Lib.antt"];
+        assert_eq!(lib.matches("= omega linear").count(), results.len());
+        assert!(!lib.contains("check_vc_cert"));
+    }
+
+    // Keep every piece of solver metadata and the original clause text.
+    // Both emitters must still inspect the changed expression.
+    let i = results
+        .iter()
+        .position(|r| matches!(r.vc.goal, VcExpr::Cmp { op: CmpOp::Le, .. }))
+        .unwrap();
+    let VcExpr::Cmp { rhs, .. } = &mut results[i].vc.goal else {
+        unreachable!()
+    };
+    **rhs = VcExpr::int_lit(14);
+    let false_claim = build_vc_antt_project("mask", &cfg, &results).unwrap();
+    assert_ne!(original.vc_bundle_sha256, false_claim.vc_bundle_sha256);
+    if let Ok(runner) = AnTTRunner::discover() {
+        runner.verify_project(&original.project).unwrap();
+        runner.verify_project(&batch).unwrap();
+        assert!(matches!(
+            runner.verify_project(&false_claim.project),
+            Err(contracts_antt::AnTTError::ElaborationFailed { .. })
+        ));
+    }
+    results[i].vc.goal = VcExpr::UninterpretedCall {
+        name: "unsupported".to_owned(),
+        args: vec![],
+        ty: VcType::Bool,
+    };
+    assert!(build_vc_antt_project("mask", &cfg, &results).is_err());
+    assert!(build_batched_vc_antt_project(
+        "masks",
+        &original.vc_bundle_sha256,
+        &[(&cfg, &results)]
+    )
+    .is_err());
+}
