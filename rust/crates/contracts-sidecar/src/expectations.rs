@@ -204,6 +204,56 @@ impl ReviewBindings {
         Ok((digest, identity))
     }
 
+    /// Export the files behind this inventory node, including function
+    /// sources whose contents can change without invalidating API approval.
+    /// Keep every edge in the live recheck set until the inventory is emitted.
+    pub fn evidence_graph(
+        &mut self,
+        root: &Path,
+        e: &Expectation,
+    ) -> Result<serde_json::Value, String> {
+        let mut files = BTreeMap::new();
+        let mut add = |file: &str, role: &str| -> Result<(), String> {
+            if file == MANIFEST || files.contains_key(file) {
+                return Err(format!(
+                    "{} has a circular or ambiguous evidence link to {file}",
+                    e.id
+                ));
+            }
+            let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
+            let hash = sha256_file(&path).map_err(|err| err.to_string())?;
+            self.record(file, hash.clone())?;
+            files.insert(
+                file.to_owned(),
+                serde_json::json!({"role":role,"sha256":hash}),
+            );
+            Ok(())
+        };
+        for file in &e.evidence {
+            add(file, "evidence")?;
+        }
+        match &e.binding {
+            Binding::Function {
+                source, sidecar, ..
+            } => {
+                add(source, "source")?;
+                add(sidecar, "sidecar")?;
+            }
+            Binding::Transition {
+                implementation: Some(i),
+                ..
+            } => {
+                add(&i.source, "source")?;
+                add(&i.sidecar, "sidecar")?;
+            }
+            Binding::Transition {
+                implementation: None,
+                ..
+            } => {}
+        }
+        Ok(serde_json::json!({"manifest":MANIFEST,"expectation":e.id,"files":files}))
+    }
+
     /// Recheck every live file after extraction and review, before reporting.
     pub fn verify_live(&self, root: &Path) -> Result<(), String> {
         let bindings = self
@@ -447,6 +497,20 @@ int c_first(int x);
         let mut index = ReviewBindings::default();
         let first = entry("first");
         let (hash, identity) = index.digest(root, "org/project", &first).unwrap();
+        let mut node = first.clone();
+        node.evidence.push("spec.md".into());
+        std::fs::write(root.join("spec.md"), "retain input").unwrap();
+        assert!(index.evidence_graph(root, &node).is_err());
+        std::fs::write(root.join("sum.cc"), "int first(int x) { return x; }").unwrap();
+        let graph = index.evidence_graph(root, &node).unwrap();
+        assert_eq!(graph["files"]["sum.cc"]["role"], "source");
+        assert_eq!(graph["files"][sidecar]["role"], "sidecar");
+        assert_eq!(
+            graph["files"]["spec.md"]["sha256"],
+            sha256_file(&root.join("spec.md")).unwrap()
+        );
+        node.evidence.push(MANIFEST.into());
+        assert!(index.evidence_graph(root, &node).is_err());
         let second = index
             .function_identity(&entry("second"), |_| panic!("parsed sidecar twice"))
             .unwrap();

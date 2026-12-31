@@ -844,9 +844,13 @@ pub fn assess_with_databases(
             .iter()
             .map(|p| (p, profiles.get(p)))
             .collect::<BTreeMap<_, _>>();
-        let approval = policy.as_ref().and_then(|p|p.accepted.get(&e.id)).filter(|_|approved);
-        out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,
-            "approved":approved,"approval":approval,"profiles":receipts}));
+        let approval = policy.as_ref().and_then(|p| p.accepted.get(&e.id)).filter(|_| approved);
+        let mut result = json!({"expectation":e,"configuration":declared,"review_digest":hash,
+            "approved":approved,"approval":approval,"profiles":receipts});
+        if stage == Stage::Inventory {
+            result["provenance"] = live.evidence_graph(root, e)?;
+        }
+        out.results.push(result);
     }
     inputs.verify_live()?;
     live.verify_live(root)?;
