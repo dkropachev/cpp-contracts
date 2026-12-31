@@ -58,6 +58,7 @@ Every `contracts`, `cargo contracts`, and `xtask` command adheres strictly to th
 | --- | --- | --- |
 | `--config <PATH>` | upward discovery | Explicit path to `contracts.toml` (otherwise discovered upward from `--root`/CWD, rejecting symlinks). |
 | `--root <DIR>` | current directory | Repository root directory. |
+| `--contracts-dir <DIR>` | none | External contract overlay directory (`contracts.toml`, `cpp-project.toml`, `boundaries.toml`, and `*.contracts.hpp` sidecars) for verifying an unmodified, read-only upstream repository at `--root`. |
 | `--output <DIR>` | command-specific | Output directory for run artifacts or generated files. |
 | `--format <FMT>` | `human` | Output format: `human`, `table`, `json`, `markdown`, or `sarif`. |
 | `--container <MODE>` | `auto` | Toolchain container delegation policy: `auto`, `always`, or `never`. |
@@ -111,19 +112,22 @@ Validates `contracts.toml`, probes host binaries (`clang++`, `clang-query`, `rus
 
 ---
 
-### `boundaries` — Trust & Impossibility Boundary Registry (`#211`–`#219`)
+### `boundaries` — Trust & Impossibility Boundary Registry & Runtime TCB Audit (`#211`–`#219`, `#600`)
 
 ```bash
-contracts boundaries validate [--registry <PATH>] [--no-path-check]
-contracts boundaries audit    [--registry <PATH>] --report <PATH> [--no-path-check]
-contracts boundaries diff     --base <PATH> --head <PATH> [--no-path-check]
+contracts boundaries validate  [--registry <PATH>] [--no-path-check]
+contracts boundaries audit     [--registry <PATH>] --report <PATH> [--no-path-check]
+contracts boundaries diff      --base <PATH> --head <PATH> [--no-path-check]
+contracts boundaries audit-tcb --manifest <PATH> [--attestation <PATH>]... [--dependency-receipt <PATH>]... \
+                               [--verify-live-files] [--output <PATH>] [--json]
 ```
 
 | Subcommand | Purpose & Fail-Closed Guarantees |
 | --- | --- |
-| `validate` | Strictly parses canonical `boundaries.toml` with `deny_unknown_fields`, checks category/assumption/verdict vocabularies, rejects `proved` on cataloged boundaries, requires `progress_policy.discharged_by_safety == false`, and verifies every source path exists as a regular non-symlink file (unless `--no-path-check`). |
+| `validate` | Strictly parses canonical `boundaries.toml` with `deny_unknown_fields`, checks category/assumption/verdict/`boundary_class` (`unverified-tcb` vs `specification-premise`) vocabularies and inline `[[external_attestations]]`, rejects `proved` on cataloged boundaries, requires `progress_policy.discharged_by_safety == false`, and verifies every source path exists as a regular non-symlink file (unless `--no-path-check`). |
 | `audit` | Audits a verification report JSON against `boundaries.toml`; fails closed (`exit 1`) if any boundary entry claims `proved`, lacks required explicit assumptions, or violates `progress_policy`. Supports `human`, `json`, `markdown`, and `sarif`. |
-| `diff` | Compares base and head `boundaries.toml` registries; fails closed (`exit 1`) on any dropped entry, hollowed source/pattern/assumption, loosened allowed/forbidden verdict, or weakened `progress_policy`. |
+| `diff` | Compares base and head `boundaries.toml` registries; fails closed (`exit 1`) on any dropped entry, downgraded `boundary_class` (`unverified-tcb` -> `specification-premise`), hollowed source/pattern/assumption, loosened allowed/forbidden verdict, or weakened `progress_policy`. |
+| `audit-tcb` | Generates and seals an `AuditedTcbManifest` JSON from `deployment-manifest.toml`, partitioning every linked `.so` and `.a` into `composed-verified`, `external-attested`, or `pinned-tcb`, optionally verifying live on-disk ELF/archive SHA-256 digests (`--verify-live-files`). |
 
 ---
 
@@ -180,6 +184,16 @@ Creates missing `*.contracts.hpp` sidecars and appends new `//@ status pending` 
 
 ---
 
+### `infer-specs` — Source-Linked Functional Spec Synthesis (`#540`)
+
+```bash
+contracts infer-specs [--write] [--exclude <PATH>]... [PATHS...] [--format <human|table|json>]
+```
+
+Synthesizes source-linked concrete functional clauses for opaque sidecar blocks. Runs as a dry-run preview by default; pass `--write` to persist upgraded sidecars atomically to disk.
+
+---
+
 ### `backlog` — Annotation Readiness Reporting
 
 ```bash
@@ -227,8 +241,12 @@ Combines `contracts-sidecar` linting, transitive `#include` closure resolution, 
 ```bash
 contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
   [--profile <ID>] [--target <FILTER>] \
-  [--manifest-path <PATH>] [--cargo-check] [--package <NAME>] [--driver-bin <PATH>] [--json] \
-  [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+  [--manifest-path <PATH>] [--cargo-check] [--package <NAME>] [--driver-bin <PATH>] \
+  [--include-proc-macros] [--bins] [--examples] [--benches] [--all-targets] \
+  [--cfg <LIST>] [--features <LIST>] [--no-default-features] \
+  [--feature-plan] [--shard <K/N>] [--verify-dep <LIST>] \
+  [--target-dir <DIR>] [--cache-dir <DIR>] [--no-cache] [--budget-report <PATH>] \
+  [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 ```
 
 Runs source-linked verification through BOTH `antt` and `antt-core` (dual-kernel agreement required, zero axioms, zero holes), enforces `#219` boundary non-promotion, and seals receipts with `progress.discharged_by_safety = false`.
@@ -281,6 +299,14 @@ forms of reuse.
 | `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
 | `--cargo-check` | `false` | Use Cargo check for source MIR extraction. Requires `--manifest-path` and conflicts with `--spec`. |
 | `--driver-bin <PATH>` | env/PATH | Explicit path to pinned `cpp-contracts-rustc-driver` binary (overrides `CPP_CONTRACTS_DRIVER_BIN` / `PATH`). |
+| `--include-proc-macros` | `false` | Include `proc-macro` crates when verifying all library packages in a Cargo workspace. |
+| `--bins`, `--examples`, `--benches`, `--all-targets` | `false` | Include `[[bin]]`, `[[example]]`, `[[bench]]`, or all Cargo target kinds during Rust verification. |
+| `--cfg <LIST>` | none | Comma-separated custom `--cfg` flags forwarded to `rustc` during extraction. |
+| `--features <LIST>` / `--no-default-features` | none / `false` | Comma-separated Cargo features to enable / disable default Cargo features during Rust verification. |
+| `--feature-plan` / `--shard <K/N>` | `false` / none | Execute across the minimal FIM feature cover from `contracts.toml`, optionally sharded deterministically as 1-indexed `K/N`. |
+| `--verify-dep <LIST>` | none | Comma-separated pure-Rust dependency crates to extract & verify from the offline Cargo graph. |
+| `--target-dir <DIR>` / `--cache-dir <DIR>` / `--no-cache` | none / `false` | Shared Cargo target directory, content-addressed Rust MIR proof cache, or disable caching & in-run AnTT deduplication. |
+| `--budget-report <PATH>` | none | Write sealed incremental cache & `contracts.toml` budget telemetry JSON. |
 | `--json` | `false` | Shorthand for `--format json`. |
 | `--antt-bin`, `--antt-core-bin`, `--antt-root` | env/PATH | Explicit binary/stdlib overrides (`ANTT_BIN`, `ANTT_CORE_BIN`, `ANTT_ROOT`). |
 
@@ -360,61 +386,109 @@ Validates `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-
 
 ---
 
-### `exec` — M2 Executable Assurance Pipelines (`#18`, `#201`–`#210`)
+### `scorecard` — 5-Axis Verification Coverage Scorecard
+
+```bash
+contracts scorecard --verify <PATH> [--matrix <PATH>]... \
+  [--baseline <PATH>] [--fail-on-regression] [--no-sidecar-scan] \
+  [--project <NAME>] [--lang <cpp|rust>] [--output <PATH>] \
+  [--format <markdown|json|table|human>]
+```
+
+Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 5 axes (Breadth, Depth L0–L4, Liveness/Progress, Trust/Closure, and Integrity/Budgets) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, progress, closure, replay, or budget regression is detected.
+
+---
+
+### `kernel-abi` — Linux Kernel ABI Contract, Seccomp Export & Live Conformance (`#595`, `#602`)
+
+```bash
+contracts kernel-abi validate       --contract <PATH> [--format <human|json|markdown>]
+contracts kernel-abi export-seccomp --contract <PATH> [--output <PATH>] [--default-action <errno|kill-process>] [--format <human|json>]
+contracts kernel-abi check          --contract <PATH> [--output <PATH>] [--allow-sandbox-skip] [--format <human|json|markdown>]
+contracts kernel-abi audit          --contract <PATH> [--boundaries <PATH>] [--evidence <PATH>] [--no-path-check] [--output <PATH>] [--format <human|json>]
+contracts kernel-abi validate-slice --contract <PATH> --static-report <PATH> --live-receipt <PATH> \
+                                    [--source-root <DIR>] [--expected-revision <40-HEX>] \
+                                    [--expected-kernel-release <REL>] [--output <PATH>] [--format <human|json|markdown>]
+```
+
+| Subcommand | Purpose & Fail-Closed Guarantees |
+| --- | --- |
+| `validate` | Strictly validates `contracts/kernel-abi.toml` (`schema_version = 1`, `kind = "kernel-abi-contract"`), canonical Linux syscall numbers, fail-closed `seccomp_default_action`, and async-ring (`io_uring`/`linux_aio`) invariants. |
+| `export-seccomp` | Emits a canonical Docker/OCI fail-closed seccomp JSON allowlist cryptographically bound to `kernel-abi.toml`. |
+| `check` | Runs zero-dependency live Linux/AWS host kernel conformance probes directly via raw syscalls (`contracts --container never kernel-abi check ...`) and writes a SHA-256-sealed `KernelConformanceReceipt`. `--allow-sandbox-skip` records `EPERM`/`ENOSYS` probes honestly as `unavailable-in-sandbox` without forging `passed`. |
+| `audit` | Audits caller-side async-ring buffer pinning, O_DIRECT alignment, error handling, and boundary coverage into a sealed `AsyncBufferLifetimeAuditReport`. |
+| `validate-slice` | Binds Mode A static verification (`cpp-full-verification-report.json` or replay bundle) + Mode B live `KernelConformanceReceipt` + consumer `kernel-abi.toml` into a sealed `ThirdPartyKernelSliceReceipt`. |
+
+---
+
+### `exec` — M2 Executable Assurance Pipelines (`#18`, `#201`–`#210`, `#597`, `#598`, `#600`)
 
 ```bash
 contracts exec ir     [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--source <PATH>] [--function <NAME>] [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
-contracts exec x86    [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--object <PATH>] [--function <NAME>] [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
-contracts exec conc   [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+contracts exec x86    [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--object <PATH>] [--function <NAME>] [--asm-abi <context-switch|barrier|atomic|bitop>] [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+contracts exec conc   [--pilot <NAME>] [--lang <cpp|rust>] [--profile <ID>] [--source <PATH>] [--function <NAME>] [--include-dir <DIR>]... [--flag <FLAG>]... [--json] [--compiler-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 contracts exec pilot  --name <NAME> [--profile <ID>] [--json] [--clang-bin <PATH>] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
 contracts exec verify --receipt <PATH> [--pilot <NAME>] [--expected-profile <ID>] [--json]
-contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <generic|seastar|rust>] [--profile <ID>] [--eval-only] [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
-contracts exec rust   --manifest-path <PATH> --package <NAME> [--profiles <LIST>] [--features <LIST>] [--no-default-features] [--driver-bin <PATH>] [--json]
+contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <generic|cpp|rust>] [--profile <ID>] [--eval-only] [--json] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>]
+contracts exec rust   --manifest-path <PATH> --package <NAME> [--profiles <LIST>] [--features <LIST>] [--no-default-features] [--driver-bin <PATH>] [--eval-only] [--antt-bin <PATH>] [--antt-core-bin <PATH>] [--antt-root <PATH>] [--json]
+contracts exec ebpf   --object <PATH> [--program <SECTION>] [--allowed-helper <ID>]... [--output <PATH>] [--json]
 ```
 
 | Subcommand | Pipeline Stage |
 | --- | --- |
 | `exec ir` | LLVM IR extraction, `DataLayout` & symbolic correspondence, and dual-kernel `LlvmCorrespondence.antt` replay. |
-| `exec x86` | x86-64 ELF64 `ET_REL` object decoding, System V ABI symbolic refinement, and dual-kernel `TargetX86_64.antt` replay. |
-| `exec conc` | TSO memory-ordering, coroutine/RAII drop, HALO escape analysis, and dual-kernel `ConcurrencyLowering.antt` replay. |
+| `exec x86` | x86-64 ELF64 `ET_REL` object decoding, System V ABI symbolic refinement, optional `--asm-abi` inline assembly / context-switch ABI verification (`context-switch`, `barrier`, `atomic`, `bitop`), and dual-kernel `TargetX86_64.antt` replay. |
+| `exec conc` | TSO memory-ordering, coroutine/RAII drop, HALO escape analysis, real Clang `-O2`/`-O3` pre-split vs. post-split coroutine lowering (`--source`), and dual-kernel `ConcurrencyLowering.antt` replay. |
 | `exec pilot` | Declarative 4-stage axiom-clean pilot execution from `[exec.pilots.<name>]` in `contracts.toml`, emitting a sealed `PilotEvidenceReceipt`. |
 | `exec verify` | Re-verifies a sealed `PilotEvidenceReceipt` against live on-disk inputs across all **10 invalidation axes** (header, sidecar, harness, models, profile, compiler/flags, LLVM IR, ELF64 object, kernel digests, receipt seal). |
 | `exec matrix` | Evaluates the 5-stage executable coverage matrix (with optional clean-vs-incremental equivalence) and replays `ExecutableMatrix.antt` across both kernels (or schema-only with `--eval-only`). |
+| `exec rust` | Generic Rust M2 executable assurance across `rust-dev` and `rust-release` (LLVM IR, ELF64, x86-64, `#341` accounting, and optional dual-kernel AnTT certificate replay). |
+| `exec ebpf` | Standalone fail-closed eBPF ELF64 (`EM_BPF = 247`) verifier checking bounded packet/context/stack accesses, bounded forward CFG / loop termination, deny-by-default BPF helper allowlists (`--allowed-helper`), and safe `EXIT` reachability, emitting a sealed `EbpfVerificationWitness`. |
 
 ---
 
-### `seastar` — Seastar C++ Pilot, Core Suite, Coverage & Embedded Asset Checks
+### `cpp` — Generic C++ Full Verification, Binary Deployment Gate, Generated Sources, Pilots & Matrix
 
 ```bash
-contracts --root /path/to/seastar seastar pilot anchors --name <align|gate> [--json]
-contracts --root /path/to/seastar seastar pilot run     --name <align|gate> [--profile <ID>] --output <DIR> [--clang <PATH>] [--include-dir <DIR>...] [--no-link-pie] [--json]
-contracts --root /path/to/seastar seastar pilot verify  --receipt <PATH> --workspace <DIR> --name <align|gate> --profile <ID> [--include-dir <DIR>...] [--no-link-pie] [--json]
-contracts --root /path/to/seastar seastar align-values --profile <ID> --output <DIR> [--json]
-contracts --root /path/to/seastar seastar gate-methods --profile <ID> [--replay <JSON>] [--json]
-contracts --root /path/to/seastar seastar suite         [--area <NAME>] [--json]
-contracts --root /path/to/seastar seastar coverage      [--headers-file <PATH>] [--json]
-contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--json]
+contracts --root /path/to/repo cpp verify        --output <DIR> [--workers <N>] [--cmake-build-dir <DIR> | --compile-commands <PATH>] [--projection-plan <PATH>] [--reuse-projections-sha256 <HEX>] [--reuse-scoped-sha256 <HEX>] [--source-revision <40-HEX>] [--allow-dirty] [--json]
+contracts --root /path/to/repo cpp verify-binary --binary <PATH> --manifest <PATH> [--scoped-evidence <PATH>] [--kernel-receipt <PATH>] [--output <PATH>] [--json]
+contracts --root /path/to/repo cpp generated     --cmake-build-dir <DIR> [--profile <ID>] [--cache-dir <DIR>] [--json]
+contracts --root /path/to/repo cpp matrix        --output <DIR> [--clang <PATH>] [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/repo cpp pilot anchors --name <NAME> [--json]
+contracts --root /path/to/repo cpp pilot run     --name <NAME> [--profile <ID>] --output <DIR> [--clang <PATH>] [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/repo cpp pilot verify  --receipt <PATH> --workspace <DIR> --name <NAME> --profile <ID> [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/repo cpp align-values  --profile <ID> --output <DIR> [--json]
+contracts --root /path/to/repo cpp gate-methods  --profile <ID> [--replay <JSON>] [--json]
+contracts --root /path/to/repo cpp decisions     --profile <ID>
+contracts --root /path/to/repo cpp getter-backend --profile <ID> --target <ID> --output <DIR> --bazel-root <DIR>
+contracts --root /path/to/repo cpp suite         [--area <NAME>] [--json]
+contracts --root /path/to/repo cpp coverage      [--headers-file <PATH>] [--json]
+contracts --root /path/to/repo cpp verify-assets [--stage-dir <DIR>] [--json]
 ```
 
 | Subcommand | Purpose |
 | --- | --- |
+| `cpp verify` | Runs complete multi-profile C++/C source verification, incremental replay equivalence, and coverage gate (supports `--cmake-build-dir`, direct `--compile-commands`, and out-of-tree `--contracts-dir`). |
+| `cpp verify-binary` | Verifies a linked ELF64 executable (`ET_EXEC` or `ET_DYN` PIE) against `deployment-manifest.toml`, pinned `.so`/`.a` digests, WS-2 `KernelConformanceReceipt`, and `uninstantiated-template-unit == 0`, emitting a sealed `BinaryDeploymentCertificate`. |
+| `cpp generated` | Directly verifies declared `[[generated_sources]]` (e.g. Ragel/protoc C++ outputs) with dual-SHA binding and FSM bounds/termination audits. |
+| `cpp matrix` | Runs configured C++ pilot matrix builds across declared profiles and reports preservation proofs and gaps. |
 | `cpp pilot` | Inspects header/sidecar anchors, runs 4-stage axiom-clean C++ executable pilots using models and harnesses declared in `<repo>/contracts/cpp-project.toml`, and re-verifies sealed receipts across all 10 invalidation axes. |
-| `seastar align-values` | Checks the return bits of two unsigned alignment specializations in six pilot builds. |
-| `seastar gate-methods` | Checks 31 accounting, ownership, finalization and finite drain theorems in both AnTT kernels. |
-| `seastar suite` | Validates Seastar's 7-area core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
-| `seastar coverage` | Audits Seastar's 6 declared profiles and 5 known unlisted headers natively. |
-| `seastar verify-assets` | Verifies embedded `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
+| `cpp align-values` | Checks the return bits of configured unsigned alignment specializations across pilot builds. |
+| `cpp gate-methods` | Checks reviewed gate accounting, ownership, finalization and finite drain theorems in both AnTT kernels. |
+| `cpp suite` | Validates configured core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
+| `cpp coverage` | Audits declared C++ profiles and known unlisted headers natively. |
+| `cpp verify-assets` | Verifies repository `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
 
 #### Whole-library reports
 
-`seastar verify --output <DIR>` runs the domain controls separately and
-includes the six gate method reports. The second pass repeats unchanged
+`cpp verify --output <DIR>` runs the domain controls separately and
+includes the configured gate method reports. The second pass repeats unchanged
 inputs against the populated cache. The gate applies the configured
 `min_warm_cache_hit_rate` and records the result under `budget.summary.warm_cache_hit_rate`.
 Measuring reuse after an edit requires a separate run.
 Unproved full-scope targets remain
-outside the proof cache. `seastar matrix --output <DIR>` reports the 12
-pilot builds and their missing preservation proofs. Both commands return
+outside the proof cache. `cpp matrix --output <DIR>` reports the
+configured pilot builds and their missing preservation proofs. Both commands return
 exit 1 when coverage is incomplete. Matrix schema 5 includes an
 `align_return_bits` report on each alignment cell. Its profile and pilot
 receipt digest identify the exact IR and object checked in that cell.
@@ -445,7 +519,7 @@ both bundles pass replay and reconciliation. Retain the report's
 can use the same directory and the digest from that trusted run.
 
 ```sh
-contracts --root /source --container never seastar verify --output /out/verify \
+contracts --root /source --container never cpp verify --output /out/verify \
   --reuse-scoped-sha256 "$TRUSTED_DIGEST" --json
 ```
 
@@ -497,7 +571,7 @@ in `callback_reports` and rechecks the rule and header inputs on reuse.
 #### Using generated parser headers
 
 For a checkout with six configured CMake builds, pass
-`--cmake-build-dir /build` to `seastar verify`. Each
+`--cmake-build-dir /build` to `cpp verify`. Each
 `/build/<profile>` must contain `compile_commands.json` and the generated
 HTTP parser and metrics Protobuf headers. Generate them without compiling the full library.
 
@@ -1510,7 +1584,7 @@ Each request identifies one profile and one linked image.
 ```
 
 ```sh
-contracts --root /source --container never seastar verify --workers 4 \
+contracts --root /source --container never cpp verify --workers 4 \
   --output /out/verify --projection-plan /out/plan.json --json
 ```
 
@@ -1565,7 +1639,7 @@ after reviewing the run. Keep the same checkout, plan, verifier, builds
 and generated projects. Pass the trusted digest on the next invocation.
 
 ```sh
-contracts --root /source --container never seastar verify --workers 4 \
+contracts --root /source --container never cpp verify --workers 4 \
   --output /out/verify --projection-plan /out/plan.json \
   --reuse-projections-sha256 "$TRUSTED_PROJECTION_DIGEST" \
   --reuse-scoped-sha256 "$TRUSTED_SCOPED_DIGEST" --json
@@ -1592,14 +1666,14 @@ and the main pilot matrix. Use the pinned image, a fresh output directory and
 a writable Bazel output root. Prime the Bazel repository downloads
 before an offline run. The lockfile ships with the verifier. This
 separate experiment can use several GiB of build storage. Use the report
-from `seastar verify --output /out/verify` on the same checkout.
+from `cpp verify --output /out/verify` on the same checkout.
 
 ```sh
 target=$(jq -er '[.member_reports["c++23-dev"].evidence.targets[]
   | select(.name == "seastar::experimental::websocket::frame_header::get_fin")
   | .target_id] | if length == 1 then .[0] else error("expected one getter") end' \
   /out/verify/cpp-full-verification-report.json)
-contracts --root /source --container never seastar getter-backend \
+contracts --root /source --container never cpp getter-backend \
   --profile c++23-dev \
   --target "$target" \
   --output /out/getter --bazel-root /out/bazel
@@ -1711,7 +1785,7 @@ The following additional check runs in the accepted toolchain image.
 set -eu
 export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
 for profile in c++{23,26}-{dev,debug,release}; do
-  contracts --root /source --container never seastar align-values \
+  contracts --root /source --container never cpp align-values \
     --profile "$profile" --output "/out/$profile" --json > "/out/align-$profile.json"
 done
 ```
@@ -1738,9 +1812,9 @@ Run inside the accepted toolchain image with the Seastar checkout at `/source` a
 set -eu
 export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
 for profile in c++{23,26}-{dev,debug,release}; do
-  contracts --root /source --container never seastar gate-methods \
+  contracts --root /source --container never cpp gate-methods \
     --profile "$profile" --json > "/out/$profile.json"
-  contracts --root /source --container never seastar gate-methods \
+  contracts --root /source --container never cpp gate-methods \
     --profile "$profile" --replay "/out/$profile.json"
 done
 ```
@@ -1851,7 +1925,10 @@ Measures cold and warm downstream C++ or Rust build/test wall-clock latency, per
 
 ## Related Documents
 
+- [Quickstarts (`v0.1.0`)](quickstart.md)
+- [Frozen `v0.1.0` Schema Inventory](schemas-v0.1.md)
 - [`contracts.toml` & `boundaries.toml` Manifest Reference](contracts-toml.md)
+- [Verification Coverage Metrics](verification-metrics.md)
 - [End-to-End User Flows](user-flows.md)
 
 ### Checking finite decision tables

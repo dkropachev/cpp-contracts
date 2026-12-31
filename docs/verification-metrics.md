@@ -123,3 +123,17 @@ Every repository milestone, wave PR, or release status update should report the 
 3. **Never count safety as progress** (`progress.discharged_by_safety == false` must hold in every report).
 4. **Never promote `unverified-tcb` boundaries to `Proved` or `specification-premise`** (`unconditional_proved == false` whenever `unverified_tcb_boundaries > 0`, any `assumed-boundary` target, or any external assumption exists; `boundaries diff` rejects downgrading `unverified-tcb` to `specification-premise`).
 5. **Keep target-repository scorecards in the target repository** (for example, in `<target-repo>/contracts/ci/coverage-gate.md`), not in `cpp-contracts`.
+
+---
+
+## Generating & Comparing Scorecards
+
+Generate and compare sealed 5-axis scorecards natively via [`contracts scorecard`](cli.md#scorecard--5-axis-verification-coverage-scorecard):
+
+```bash
+contracts scorecard --verify verify-summary.json [--matrix exec-rust.json] \
+  [--baseline prev-scorecard.json --fail-on-regression] \
+  --format markdown --output scorecard.md
+```
+
+See [`docs/schemas-v0.1.md`](schemas-v0.1.md#61-verificationscorecard-contracts-scorecard) for the frozen JSON schema and [`docs/quickstart.md`](quickstart.md) for full end-to-end C++ and Rust workflows.

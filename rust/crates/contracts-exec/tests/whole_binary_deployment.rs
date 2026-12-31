@@ -253,3 +253,63 @@ trust_status = "composed-verified"
         .iter()
         .any(|v| v.code == "fabricated_elf_symbol_for_inlined_target"));
 }
+
+#[test]
+fn shared_library_inspection_includes_stb_gnu_unique_exports() {
+    use contracts_exec::linked::inspect_shared_library_elf64;
+
+    // Minimal little-endian ELF64 ET_DYN with `.shstrtab`, `.dynstr`, and `.dynsym`
+    // exporting a single `STB_GNU_UNIQUE` (bind=10) object symbol (e.g. libstdc++ locale::id).
+    let shstrtab: &[u8] = b"\0.shstrtab\0.dynstr\0.dynsym\0";
+    let dynstr: &[u8] = b"\0_ZNSt7__cxx118numpunctIcE2idE\0";
+    let mut dynsym = vec![0u8; 48]; // entry 0 (null) + entry 1 (STB_GNU_UNIQUE)
+    // Entry 1 at offset 24: st_name=1, st_info=(STB_GNU_UNIQUE=10 << 4) | STT_OBJECT=1, st_shndx=1
+    dynsym[24..28].copy_from_slice(&1u32.to_le_bytes());
+    dynsym[28] = (10u8 << 4) | 1u8;
+    dynsym[30..32].copy_from_slice(&1u16.to_le_bytes());
+
+    let ehdr_len = 64usize;
+    let shstrtab_off = ehdr_len;
+    let dynstr_off = shstrtab_off + shstrtab.len();
+    let dynsym_off = (dynstr_off + dynstr.len()).next_multiple_of(8);
+    let shoff = (dynsym_off + dynsym.len()).next_multiple_of(8);
+
+    let mut elf = vec![0u8; shoff + 4 * 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    elf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+    elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+
+    elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+    elf[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(dynstr);
+    elf[dynsym_off..dynsym_off + dynsym.len()].copy_from_slice(&dynsym);
+
+    let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, off: usize, sz: usize, link: u32, entsize: u64| {
+        let base = shoff + idx * 64;
+        buf[base..base + 4].copy_from_slice(&name.to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&ty.to_le_bytes());
+        buf[base + 24..base + 32].copy_from_slice(&(off as u64).to_le_bytes());
+        buf[base + 32..base + 40].copy_from_slice(&(sz as u64).to_le_bytes());
+        buf[base + 40..base + 44].copy_from_slice(&link.to_le_bytes());
+        buf[base + 56..base + 64].copy_from_slice(&entsize.to_le_bytes());
+    };
+    write_shdr(&mut elf, 1, 1, 3, shstrtab_off, shstrtab.len(), 0, 0); // .shstrtab (SHT_STRTAB=3)
+    write_shdr(&mut elf, 2, 11, 3, dynstr_off, dynstr.len(), 0, 0); // .dynstr
+    write_shdr(&mut elf, 3, 19, 11, dynsym_off, dynsym.len(), 2, 24); // .dynsym (SHT_DYNSYM=11)
+
+    let info = inspect_shared_library_elf64(&elf).unwrap();
+    assert!(
+        info.exported_dynsyms
+            .contains("_ZNSt7__cxx118numpunctIcE2idE"),
+        "expected STB_GNU_UNIQUE symbol to be exported, got {:?}",
+        info.exported_dynsyms
+    );
+}
