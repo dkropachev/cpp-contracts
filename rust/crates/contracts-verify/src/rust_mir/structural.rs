@@ -266,24 +266,144 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
     })
 }
 
+struct ExternalObligations {
+    matched: Vec<(String, String)>,
+    violations: Vec<String>,
+    may_panic: Vec<String>,
+}
+
+fn external_obligations<E: AnTTExecutor>(
+    batch: &MirBatch<'_, E>,
+    raw: &RawRustFunction,
+    allow_unwind_panics: bool,
+) -> ExternalObligations {
+    // Collect extern_boundaries from top-level AND nested closures/coroutine bodies.
+    let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
+    let mut extern_violations: Vec<String> = Vec::new();
+    let mut extern_may_panic_calls: Vec<String> = Vec::new();
+    fn collect_extern_boundaries(
+        summary: &Value,
+        reg_entries: Option<&[contracts_boundaries::BoundaryEntry]>,
+        matched_out: &mut Vec<(String, String)>,
+        violations_out: &mut Vec<String>,
+        may_panic_out: &mut Vec<String>,
+    ) {
+        if let Some(eb) = summary.get("extern_boundaries").and_then(Value::as_object) {
+            let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(matched) = eb.get("matched").and_then(Value::as_array) {
+                for m in matched {
+                    let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                    let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
+                    if !id.is_empty() {
+                        if let Some(entries) = reg_entries {
+                            if !entries.iter().any(|e| e.id == id) {
+                                violations_out.push(format!(
+                                    "C-2 extern_contract! boundary id `{id}` is not registered in boundaries.toml"
+                                ));
+                                continue;
+                            }
+                        }
+                        if !matched_out.iter().any(|(existing, _)| existing == id) {
+                            matched_out.push((id.to_string(), safety.to_string()));
+                        }
+                    }
+                }
+            }
+            if enforced {
+                if let Some(undeclared) = eb.get("undeclared").and_then(Value::as_array) {
+                    if !undeclared.is_empty() {
+                        let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
+                        violations_out.push(format!(
+                            "C-2 extern_contract! fail-closed: undeclared external crate call(s): {}",
+                            list.join(", ")
+                        ));
+                    }
+                }
+            }
+            for mp in external_panic_calls(summary) {
+                if !may_panic_out.iter().any(|e| e == mp) {
+                    may_panic_out.push(mp.to_string());
+                }
+            }
+        }
+    }
+    let reg_entries = batch
+        .engine
+        .boundaries()
+        .map(|(reg, _)| reg.entries.as_slice());
+    visit_mir_summaries(&raw.mir_safety, &mut |body| {
+        collect_extern_boundaries(
+            body,
+            reg_entries,
+            &mut extern_matched_boundaries,
+            &mut extern_violations,
+            &mut extern_may_panic_calls,
+        );
+    });
+    if !allow_unwind_panics && !extern_may_panic_calls.is_empty() {
+        extern_violations.push(format!(
+            "extern_contract! fail-closed: panic-free contract calls may_panic external API(s): {}",
+            extern_may_panic_calls.join(", ")
+        ));
+    }
+    ExternalObligations {
+        matched: extern_matched_boundaries,
+        violations: extern_violations,
+        may_panic: extern_may_panic_calls,
+    }
+}
+
+fn apply_external_boundaries(
+    verdict: &mut TargetVerdict,
+    extern_matched_boundaries: &[(String, String)],
+) {
+    if !extern_matched_boundaries.is_empty() {
+        for (id, safety) in extern_matched_boundaries {
+            if verdict
+                .active_boundaries
+                .iter()
+                .any(|b| b.boundary_id == *id)
+            {
+                continue;
+            }
+            verdict
+                .active_boundaries
+                .push(crate::model::ActiveBoundary {
+                    boundary_id: id.clone(),
+                    category: "ffi".to_string(),
+                    reason: "extern-contract-boundary".to_string(),
+                    assumption_text: format!("C-2 extern_contract! boundary `{id}`: {safety}"),
+                });
+        }
+        if verdict.proof_status == ProofStatus::Proved {
+            verdict.proof_status = ProofStatus::Conditional;
+        }
+    }
+}
+
 /// These obligations apply even if a specialized proof or a cache hit
 /// bypasses the structural verifier. Inspect only fresh driver evidence.
-pub(super) fn explicit_mir_failures(summary: &Value, allow_unwind: bool) -> Vec<String> {
-    let mut failures = Vec::new();
-    visit_mir_summaries(summary, &mut |body| {
+pub(super) fn explicit_mir_failures<E: AnTTExecutor>(
+    batch: &MirBatch<'_, E>,
+    raw: &RawRustFunction,
+    allow_unwind: bool,
+    verdict: &mut TargetVerdict,
+) -> Vec<String> {
+    let ExternalObligations {
+        matched,
+        violations: mut failures,
+        ..
+    } = external_obligations(batch, raw, allow_unwind);
+    visit_mir_summaries(&raw.mir_safety, &mut |body| {
         if let Some(issues) = body["invariant_exit_violations"].as_array() {
             for issue in issues.iter().filter_map(Value::as_str) {
                 failures.push(format!("struct invariant violated on exit: {issue}"));
             }
         }
-        if !allow_unwind {
-            for callee in external_panic_calls(body) {
-                failures.push(format!(
-                    "extern_contract! panic-free contract calls may_panic API `{callee}`"
-                ));
-            }
-        }
     });
+    if failures.is_empty() {
+        apply_external_boundaries(verdict, &matched);
+    }
     failures
 }
 
@@ -1246,72 +1366,11 @@ fn verify_effects_exits<E: AnTTExecutor>(
         )?));
     }
 
-    // Collect extern_boundaries from top-level AND nested closures/coroutine bodies.
-    let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
-    let mut extern_violations: Vec<String> = Vec::new();
-    let mut extern_may_panic_calls: Vec<String> = Vec::new();
-    fn collect_extern_boundaries(
-        summary: &Value,
-        reg_entries: Option<&[contracts_boundaries::BoundaryEntry]>,
-        matched_out: &mut Vec<(String, String)>,
-        violations_out: &mut Vec<String>,
-        may_panic_out: &mut Vec<String>,
-    ) {
-        if let Some(eb) = summary.get("extern_boundaries").and_then(Value::as_object) {
-            let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
-            if let Some(matched) = eb.get("matched").and_then(Value::as_array) {
-                for m in matched {
-                    let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-                    let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
-                    if !id.is_empty() {
-                        if let Some(entries) = reg_entries {
-                            if !entries.iter().any(|e| e.id == id) {
-                                violations_out.push(format!(
-                                    "C-2 extern_contract! boundary id `{id}` is not registered in boundaries.toml"
-                                ));
-                                continue;
-                            }
-                        }
-                        if !matched_out.iter().any(|(existing, _)| existing == id) {
-                            matched_out.push((id.to_string(), safety.to_string()));
-                        }
-                    }
-                }
-            }
-            if enforced {
-                if let Some(undeclared) = eb.get("undeclared").and_then(Value::as_array) {
-                    if !undeclared.is_empty() {
-                        let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
-                        violations_out.push(format!(
-                            "C-2 extern_contract! fail-closed: undeclared external crate call(s): {}",
-                            list.join(", ")
-                        ));
-                    }
-                }
-            }
-            for mp in external_panic_calls(summary) {
-                if !may_panic_out.iter().any(|e| e == mp) {
-                    may_panic_out.push(mp.to_string());
-                }
-            }
-        }
-    }
-    let reg_entries = batch.engine.boundaries().map(|(reg, _)| reg.entries.as_slice());
-    visit_mir_summaries(&raw.mir_safety, &mut |body| {
-        collect_extern_boundaries(
-            body,
-            reg_entries,
-            &mut extern_matched_boundaries,
-            &mut extern_violations,
-            &mut extern_may_panic_calls,
-        );
-    });
-    if !allow_unwind_panics && !extern_may_panic_calls.is_empty() {
-        extern_violations.push(format!(
-            "extern_contract! fail-closed: panic-free contract calls may_panic external API(s): {}",
-            extern_may_panic_calls.join(", ")
-        ));
-    }
+    let ExternalObligations {
+        matched: extern_matched_boundaries,
+        violations: extern_violations,
+        may_panic: extern_may_panic_calls,
+    } = external_obligations(batch, raw, allow_unwind_panics);
     if !extern_violations.is_empty() {
         return Ok(Some(violated_verdict(
             batch,
@@ -1499,19 +1558,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
         }
     }
 
-    if !extern_matched_boundaries.is_empty() {
-        for (id, safety) in &extern_matched_boundaries {
-            verdict.active_boundaries.push(crate::model::ActiveBoundary {
-                boundary_id: id.clone(),
-                category: "ffi".to_string(),
-                reason: "extern-contract-boundary".to_string(),
-                assumption_text: format!("C-2 extern_contract! boundary `{id}`: {safety}"),
-            });
-        }
-        if verdict.proof_status == ProofStatus::Proved {
-            verdict.proof_status = ProofStatus::Conditional;
-        }
-    }
+    apply_external_boundaries(&mut verdict, &extern_matched_boundaries);
 
     if let Some(ub) = u3_spec {
         let mir_sha = raw
