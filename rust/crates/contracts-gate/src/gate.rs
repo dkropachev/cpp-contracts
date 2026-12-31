@@ -284,6 +284,12 @@ pub struct CoverageGateRequest {
     pub verified_dependencies: Vec<VerifiedDependencySpec>,
     /// Optional pre-validated `DependencyImportReceipt`s (re-verified fail-closed).
     pub imported_dependency_receipts: Vec<DependencyImportReceipt>,
+    /// WS-6: Fail closed if any public API target relies on `exits(unwind)`.
+    pub deny_unwind_in_public_api: bool,
+    /// WS-6: Fail closed if total `exits(unwind)` target count exceeds this cap.
+    pub max_unwind: Option<usize>,
+    /// WS-6: Fail closed if any target carries anti-masking warnings.
+    pub deny_anti_masking: bool,
 }
 
 impl CoverageGateRequest {
@@ -322,6 +328,9 @@ impl CoverageGateRequest {
             rust_coverage_path: None,
             verified_dependencies: Vec::new(),
             imported_dependency_receipts: Vec::new(),
+            deny_unwind_in_public_api: false,
+            max_unwind: None,
+            deny_anti_masking: false,
         }
     }
 }
@@ -409,6 +418,12 @@ pub struct CoverageGateReport {
     pub whole_project_complete: bool,
     pub proved_pure_targets: usize,
     pub conditional_tcb_targets: usize,
+    #[serde(default)]
+    pub unwind_allowed_count: usize,
+    #[serde(default)]
+    pub public_api_unwind_count: usize,
+    #[serde(default)]
+    pub anti_masking_warning_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
     pub progress: ProgressRecord,
@@ -1653,6 +1668,9 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let mut all_boundary_audit_targets: Vec<Value> = Vec::new();
     let mut all_verdicts: HashSet<ProofStatus> = HashSet::new();
     let mut any_assumptions = false;
+    let mut unwind_allowed_count = 0usize;
+    let mut public_api_unwind_count = 0usize;
+    let mut anti_masking_warning_count = 0usize;
 
     for pid in &declared_profiles {
         let live_targets = &live_by_profile[pid];
@@ -1805,8 +1823,25 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     .with_target(f.target_id),
                 );
             }
-            if !f.assumptions.is_empty() {
+                    if !f.assumptions.is_empty() {
                 any_assumptions = true;
+            }
+            if f.assumptions.iter().any(|a| {
+                a == "mir-exits-unwind-cleanup-only" || a == "exits(unwind)"
+            }) {
+                unwind_allowed_count += 1;
+            }
+            if f.assumptions
+                .iter()
+                .any(|a| a == "public-api-unwind-cleanup-only")
+            {
+                public_api_unwind_count += 1;
+            }
+            if f.assumptions
+                .iter()
+                .any(|a| a == "anti-masking-warning" || a.starts_with("anti-masking-warning:"))
+            {
+                anti_masking_warning_count += 1;
             }
         }
 
@@ -2239,6 +2274,33 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         }
     }
 
+    if req.deny_unwind_in_public_api && public_api_unwind_count > 0 {
+        blockers.push(GateBlocker::policy(
+            "unwind-in-public-api",
+            format!(
+                "--deny-unwind-in-public-api rejected {public_api_unwind_count} public API target(s) relying on exits(unwind)"
+            ),
+        ));
+    }
+    if let Some(max_u) = req.max_unwind {
+        if unwind_allowed_count > max_u {
+            blockers.push(GateBlocker::policy(
+                "max-unwind-exceeded",
+                format!(
+                    "--max-unwind {max_u} exceeded: observed {unwind_allowed_count} exits(unwind) target(s)"
+                ),
+            ));
+        }
+    }
+    if req.deny_anti_masking && anti_masking_warning_count > 0 {
+        blockers.push(GateBlocker::policy(
+            "anti-masking-warnings",
+            format!(
+                "--deny-anti-masking rejected {anti_masking_warning_count} target(s) with anti-masking warnings"
+            ),
+        ));
+    }
+
     // 11. Compute final verdict, completeness, status, and deterministic exit code.
     let overall_verdict = compute_gate_overall_verdict(
         &all_verdicts,
@@ -2312,6 +2374,9 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         whole_project_complete,
         proved_pure_targets,
         conditional_tcb_targets,
+        unwind_allowed_count,
+        public_api_unwind_count,
+        anti_masking_warning_count,
         source_revision: seen_revisions.into_iter().next(),
         progress,
         annotation_readiness,

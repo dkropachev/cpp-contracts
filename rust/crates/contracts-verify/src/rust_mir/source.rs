@@ -535,6 +535,50 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);
     }
 
+    // WS-6: When `check_error_sources` is enabled, fail closed on defaulted local
+    // `impl std::error::Error for T {}` items that omit `fn source` despite holding Error fields.
+    if engine.check_error_sources() && !is_dep_crate && target_filter.is_none() {
+        for item in &report.extraction.missing_error_sources {
+            let type_path = item
+                .get("type_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<unknown>");
+            let source_file = item
+                .get("source_file")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("src/lib.rs");
+            let fields: Vec<&str> = item
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+            let verdict = TargetVerdict {
+                target_id: format!("rustc-error-source::{type_path}"),
+                qualified_name: format!("{type_path}::source"),
+                source_file: source_file.to_string(),
+                domain: VerificationDomain::Exits,
+                family: DomainFamily::Verification,
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Violated,
+                theorem_names: Vec::new(),
+                active_boundaries: Vec::new(),
+                progress,
+                async_progress: None,
+                antt_receipt: None,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
+                diagnostic: Some(format!(
+                    "[missing-error-source: `{type_path}` implements std::error::Error without overriding `source()`, hiding Error field(s): {}]",
+                    fields.join(", ")
+                )),
+            };
+            validate_target_verdict(&verdict)?;
+            verdicts.push(verdict);
+        }
+    }
+
     Ok(verdicts)
 }
 
@@ -855,6 +899,7 @@ mod tests {
             ],
             events: Value::Null,
             proc_macros: Vec::new(),
+            missing_error_sources: Vec::new(),
         };
 
         let raw_json = serde_json::to_string(&raw).unwrap();
@@ -1196,6 +1241,7 @@ mod tests {
                 )],
                 events: Value::Null,
                 proc_macros: Vec::new(),
+            missing_error_sources: Vec::new(),
             };
             let raw_json = serde_json::to_string(&raw).unwrap();
             parse_driver_output(&raw_json, nonce, profile).unwrap()
@@ -1367,6 +1413,7 @@ mod tests {
             functions: vec![safe_raw, unsafe_raw],
             events: Value::Null,
             proc_macros: Vec::new(),
+            missing_error_sources: Vec::new(),
         };
         let raw_json = serde_json::to_string(&raw).unwrap();
         let report = parse_driver_output(&raw_json, nonce, "dev").unwrap();
@@ -1382,5 +1429,82 @@ mod tests {
         assert_eq!(dep[0].proof_status, ProofStatus::Proved);
         assert!(dep[0].antt_receipt.is_some());
         assert_eq!(dep[1].proof_status, ProofStatus::Unsupported);
+    }
+
+    #[test]
+    fn defaulted_missing_error_sources_fail_closed_only_when_enabled() {
+        let nonce = "ws6-err-source-nonce";
+        let mut safe_raw = make_raw_fn(
+            "ok_fn",
+            "1111-0009",
+            1,
+            Vec::new(),
+            false,
+            "unsupported",
+            Some("unit"),
+        );
+        safe_raw.source = span_for_text("src/errors.rs", 10, "pub fn ok_fn() {}");
+        safe_raw.source_text = Some("pub fn ok_fn() {}".into());
+        safe_raw.parameters.clear();
+        safe_raw.body = Value::Null;
+        safe_raw.crate_name = "err_demo".into();
+        safe_raw.qualified_name = "err_demo::ok_fn".into();
+        safe_raw.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 1,
+            "has_normal_return": true
+        });
+        let mut cfg = vec![
+            ("panic".into(), Some("unwind".into())),
+            ("target_pointer_width".into(), Some("64".into())),
+            ("debug_assertions".into(), None),
+            ("overflow_checks".into(), None),
+        ];
+        cfg.sort();
+        let raw = RawDriverExtraction {
+            schema_version: 1,
+            kind: "rust-mir-extraction".into(),
+            driver_version: "0.1.0".into(),
+            mir_stage: "mir_drops_elaborated_and_const_checked".into(),
+            nonce: nonce.into(),
+            crate_name: "err_demo".into(),
+            target_triple: "x86_64-unknown-linux-gnu".into(),
+            opt_level: "No".into(),
+            panic: "unwind".into(),
+            cfg,
+            overflow_checks: true,
+            debug_assertions: true,
+            features: Vec::new(),
+            source_files: vec!["src/errors.rs".into()],
+            pointer_width: 64,
+            rustc_args: vec!["--crate-name".into(), "err_demo".into()],
+            functions: vec![safe_raw],
+            events: Value::Null,
+            proc_macros: Vec::new(),
+            missing_error_sources: vec![json!({
+                "type_path": "err_demo::WrapperError",
+                "source_file": "src/errors.rs",
+                "line": 25,
+                "fields": ["WrapperError::Inner::0 (std::io::Error)"]
+            })],
+        };
+        let report =
+            parse_driver_output(&serde_json::to_string(&raw).unwrap(), nonce, "dev").unwrap();
+
+        let default_engine = VerificationEngine::new(StubPassingExecutor);
+        let default_verdicts =
+            verify_rust_extraction_verdicts(&report, &default_engine, None, None).unwrap();
+        assert_eq!(default_verdicts.len(), 1);
+
+        let strict_engine =
+            VerificationEngine::new(StubPassingExecutor).with_check_error_sources(true);
+        let strict_verdicts =
+            verify_rust_extraction_verdicts(&report, &strict_engine, None, None).unwrap();
+        assert_eq!(strict_verdicts.len(), 2);
+        assert_eq!(strict_verdicts[1].proof_status, ProofStatus::Violated);
+        assert_eq!(
+            strict_verdicts[1].target_id,
+            "rustc-error-source::err_demo::WrapperError"
+        );
     }
 }

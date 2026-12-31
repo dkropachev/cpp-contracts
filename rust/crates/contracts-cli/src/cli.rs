@@ -797,6 +797,14 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub budget_report: Option<PathBuf>,
 
+    /// Fail closed when local `impl std::error::Error` leaves `Error::source()` returning `None` despite holding Error fields (WS-6)
+    #[arg(long)]
+    pub check_error_sources: bool,
+
+    /// Fail closed on MIR anti-masking warnings in `Result`-returning functions (WS-6)
+    #[arg(long)]
+    pub deny_anti_masking: bool,
+
     /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
     pub json: bool,
@@ -1020,6 +1028,18 @@ pub struct GateArgs {
     /// Enforce budget checks when incremental telemetry is present
     #[arg(long)]
     pub budget_check: bool,
+
+    /// Fail closed if any public API target relies on `exits(unwind)` (WS-6)
+    #[arg(long)]
+    pub deny_unwind_in_public_api: bool,
+
+    /// Fail closed if total `exits(unwind)` target count exceeds this cap (WS-6)
+    #[arg(long)]
+    pub max_unwind: Option<usize>,
+
+    /// Fail closed if any target carries anti-masking warnings (WS-6)
+    #[arg(long)]
+    pub deny_anti_masking: bool,
 
     /// Output format override (human, table, markdown, json, sarif)
     #[arg(long, value_enum)]

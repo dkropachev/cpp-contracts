@@ -40,6 +40,8 @@ impl AnTTExecutor for AnTTRunner {
 pub struct VerificationEngine<E: AnTTExecutor> {
     executor: E,
     boundaries: Option<(BoundaryRegistry, PathBuf)>,
+    check_error_sources: bool,
+    deny_anti_masking: bool,
 }
 
 impl<E: AnTTExecutor> VerificationEngine<E> {
@@ -47,12 +49,32 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         Self {
             executor,
             boundaries: None,
+            check_error_sources: false,
+            deny_anti_masking: false,
         }
     }
 
     pub fn with_boundaries(mut self, registry: BoundaryRegistry, repo_root: PathBuf) -> Self {
         self.boundaries = Some((registry, repo_root));
         self
+    }
+
+    pub fn with_check_error_sources(mut self, enabled: bool) -> Self {
+        self.check_error_sources = enabled;
+        self
+    }
+
+    pub fn with_deny_anti_masking(mut self, enabled: bool) -> Self {
+        self.deny_anti_masking = enabled;
+        self
+    }
+
+    pub fn check_error_sources(&self) -> bool {
+        self.check_error_sources
+    }
+
+    pub fn deny_anti_masking(&self) -> bool {
+        self.deny_anti_masking
     }
 
     pub fn executor(&self) -> &E {

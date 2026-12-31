@@ -4209,5 +4209,463 @@ pub(crate) fn extract_loop_progress_facts<'tcx>(
     ])
 }
 
+/// WS-6: Generic anti-masking audit over MIR.
+///
+/// Detects two panic-to-silent-corruption patterns inside `Result`-returning functions:
+/// 1. Discarding `None` from `.get()` / `.get_mut()` inside a natural loop without
+///    returning `Err` (e.g. `if let Some(slot) = arr.get_mut(i) { ... }` silently dropping writes).
+/// 2. Using `saturating_sub` directly in index/slice arithmetic inside a `Result`-returning
+///    function (silently clamping underflow to `0` instead of returning `Err`).
+pub(crate) fn extract_anti_masking_warnings<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if body.basic_blocks.is_empty() || !is_result_ty(tcx, body.return_ty()) {
+        return warnings;
+    }
+
+    let ret_tags = classify_return_blocks(tcx, body);
+
+    // 1. Discover natural-loop blocks via DFS backedges.
+    let mut color: HashMap<BasicBlock, u8> = HashMap::new();
+    let mut backedges: Vec<(BasicBlock, BasicBlock)> = Vec::new();
+    let mut stack: Vec<(BasicBlock, Vec<BasicBlock>)> = Vec::new();
+    let non_cleanup_succs = |bb: BasicBlock| -> Vec<BasicBlock> {
+        body.basic_blocks[bb]
+            .terminator()
+            .successors()
+            .filter(|s| !body.basic_blocks[*s].is_cleanup)
+            .collect()
+    };
+    if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        color.insert(mir::START_BLOCK, 1);
+        stack.push((mir::START_BLOCK, non_cleanup_succs(mir::START_BLOCK)));
+        while let Some((cur, mut rem)) = stack.pop() {
+            if let Some(next) = rem.pop() {
+                stack.push((cur, rem));
+                match color.get(&next).copied().unwrap_or(0) {
+                    0 => {
+                        color.insert(next, 1);
+                        stack.push((next, non_cleanup_succs(next)));
+                    }
+                    1 => backedges.push((cur, next)),
+                    _ => {}
+                }
+            } else {
+                color.insert(cur, 2);
+            }
+        }
+    }
+    let mut preds: HashMap<BasicBlock, Vec<BasicBlock>> = HashMap::new();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        for succ in data.terminator().successors() {
+            if !body.basic_blocks[succ].is_cleanup {
+                preds.entry(succ).or_default().push(bb);
+            }
+        }
+    }
+    let mut loop_blocks: HashSet<BasicBlock> = HashSet::new();
+    for &(latch, header) in &backedges {
+        loop_blocks.insert(header);
+        if loop_blocks.insert(latch) {
+            let mut work = vec![latch];
+            while let Some(n) = work.pop() {
+                if n == header {
+                    continue;
+                }
+                if let Some(ps) = preds.get(&n) {
+                    for &p in ps {
+                        if loop_blocks.insert(p) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper: check if `start_bb` reaches a `Result::Err` return block within a few hops
+    // without re-entering a loop header.
+    let reaches_err_return = |start_bb: BasicBlock| -> bool {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(start_bb);
+        q.push_back(start_bb);
+        let mut steps = 0usize;
+        while let Some(cur) = q.pop_front() {
+            steps += 1;
+            if steps > 32 {
+                break;
+            }
+            if matches!(ret_tags.get(&cur), Some(RetTag::ResultErr)) {
+                return true;
+            }
+            for succ in body.basic_blocks[cur].terminator().successors() {
+                if !body.basic_blocks[succ].is_cleanup && seen.insert(succ) {
+                    q.push_back(succ);
+                }
+            }
+        }
+        false
+    };
+
+    // 2. Pattern A: `.get()` / `.get_mut()` returning `Option` inside a loop whose `None` branch
+    //    stays inside the loop without reaching an `Err` return.
+    for &bb in &loop_blocks {
+        let data = &body.basic_blocks[bb];
+        let TerminatorKind::Call {
+            func,
+            destination,
+            target: Some(next_bb),
+            ..
+        } = &data.terminator().kind
+        else {
+            continue;
+        };
+        let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+            continue;
+        };
+        let path = tcx.def_path_str(*did);
+        if !(path.ends_with("::get") || path.ends_with("::get_mut")) {
+            continue;
+        }
+        let dest_ty = destination.ty(body, tcx).ty;
+        let is_opt = matches!(dest_ty.kind(), TyKind::Adt(adt, _) if {
+            let p = tcx.def_path_str(adt.did());
+            p.ends_with("::Option") || p == "Option"
+        });
+        if !is_opt {
+            continue;
+        }
+        // Inspect the continuation block for `Discriminant(destination)` + `SwitchInt`.
+        let next_data = &body.basic_blocks[*next_bb];
+        let mut discr_local = None;
+        for stmt in &next_data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                if let Rvalue::Discriminant(place) = &assign.1 {
+                    if place.local == destination.local && place.projection.is_empty() {
+                        discr_local = Some(assign.0.local);
+                    }
+                }
+            }
+        }
+        if let Some(dl) = discr_local {
+            if let TerminatorKind::SwitchInt { discr, targets } = &next_data.terminator().kind {
+                let matches_dl = matches!(
+                    discr,
+                    mir::Operand::Copy(p) | mir::Operand::Move(p) if p.local == dl
+                );
+                if matches_dl {
+                    let none_target = targets.target_for_value(0);
+                    if loop_blocks.contains(&none_target) && !reaches_err_return(none_target) {
+                        warnings.push(format!(
+                            "bb{}: Result-returning function discards None from `{path}` inside a loop instead of returning Err",
+                            bb.index()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pattern B: `saturating_sub` whose result feeds directly into an index projection or
+    //    slice indexing/slicing call inside a `Result`-returning function.
+    let mut sat_sub_locals: HashMap<mir::Local, BasicBlock> = HashMap::new();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if data.is_cleanup {
+            continue;
+        }
+        if let TerminatorKind::Call {
+            func, destination, ..
+        } = &data.terminator().kind
+        {
+            if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                let path = tcx.def_path_str(*did);
+                if path.ends_with("::saturating_sub") {
+                    sat_sub_locals.insert(destination.local, bb);
+                }
+            }
+        }
+    }
+    if !sat_sub_locals.is_empty() {
+        // Propagate simple copies/moves of `sat_sub_locals`
+        for _ in 0..2 {
+            let snapshot: Vec<(mir::Local, BasicBlock)> =
+                sat_sub_locals.iter().map(|(&l, &b)| (l, b)).collect();
+            for data in body.basic_blocks.iter() {
+                if data.is_cleanup {
+                    continue;
+                }
+                for stmt in &data.statements {
+                    if let StatementKind::Assign(assign) = &stmt.kind {
+                        if assign.0.projection.is_empty() {
+                            if let Rvalue::Use(
+                                mir::Operand::Copy(p) | mir::Operand::Move(p),
+                                _,
+                            ) = &assign.1
+                            {
+                                if p.projection.is_empty() {
+                                    if let Some(&(_, origin_bb)) =
+                                        snapshot.iter().find(|&&(l, _)| l == p.local)
+                                    {
+                                        sat_sub_locals.entry(assign.0.local).or_insert(origin_bb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reported_blocks: HashSet<BasicBlock> = HashSet::new();
+        for data in body.basic_blocks.iter() {
+            if data.is_cleanup {
+                continue;
+            }
+            for stmt in &data.statements {
+                if let StatementKind::Assign(assign) = &stmt.kind {
+                    let check_place = |p: &mir::Place<'_>,
+                                       reported: &mut HashSet<BasicBlock>,
+                                       out: &mut Vec<String>| {
+                        for proj in p.projection.iter() {
+                            if let mir::ProjectionElem::Index(idx_local) = proj {
+                                if let Some(&origin_bb) = sat_sub_locals.get(&idx_local) {
+                                    if reported.insert(origin_bb) {
+                                        out.push(format!(
+                                            "bb{}: Result-returning function uses `saturating_sub` in index arithmetic (may silently mask underflow instead of returning Err)",
+                                            origin_bb.index()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    check_place(&assign.0, &mut reported_blocks, &mut warnings);
+                    if let Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
+                    | Rvalue::Ref(_, _, p) = &assign.1
+                    {
+                        check_place(p, &mut reported_blocks, &mut warnings);
+                    }
+                }
+            }
+            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
+                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                    let path = tcx.def_path_str(*did);
+                    if path.ends_with("::get")
+                        || path.ends_with("::get_mut")
+                        || path.ends_with("::split_at")
+                        || path.ends_with("::split_at_mut")
+                        || path.ends_with("::Index::index")
+                        || path.ends_with("::IndexMut::index_mut")
+                    {
+                        for a in args.iter().skip(1) {
+                            if let mir::Operand::Copy(p) | mir::Operand::Move(p) = &a.node {
+                                if let Some(&origin_bb) = sat_sub_locals.get(&p.local) {
+                                    if reported_blocks.insert(origin_bb) {
+                                        warnings.push(format!(
+                                            "bb{}: Result-returning function passes `saturating_sub` result to `{path}` (may silently mask underflow instead of returning Err)",
+                                            origin_bb.index()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    warnings.sort();
+    warnings.dedup();
+    warnings
+}
+
+/// WS-6: Check whether a field type (after peeling references and standard transparent
+/// wrappers `Box`, `Arc`, `Rc`, `Option`) implements `core::error::Error` via compiler
+/// trait impl resolution (`tcx.for_each_relevant_impl`).
+fn ty_implements_std_error<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    error_trait_did: DefId,
+    mut ty: Ty<'tcx>,
+) -> bool {
+    for _ in 0..4 {
+        match ty.kind() {
+            TyKind::Ref(_, inner, _) => ty = *inner,
+            TyKind::Adt(adt, args) => {
+                let p = tcx.def_path_str(adt.did());
+                if p.ends_with("::Box")
+                    || p.ends_with("::Arc")
+                    || p.ends_with("::Rc")
+                    || p.ends_with("::Option")
+                    || p == "Option"
+                {
+                    if let Some(inner) = args.types().next() {
+                        ty = inner;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    match ty.kind() {
+        TyKind::Dynamic(preds, ..) => preds
+            .principal_def_id()
+            .is_some_and(|did| did == error_trait_did),
+        TyKind::Adt(field_adt, _) => {
+            let mut found = false;
+            tcx.for_each_relevant_impl(error_trait_did, ty, |impl_did| {
+                let self_ty = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+                if matches!(self_ty.kind(), TyKind::Adt(a, _) if a.did() == field_adt.did()) {
+                    found = true;
+                }
+            });
+            found
+        }
+        _ => false,
+    }
+}
+
+fn collect_adt_error_fields<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    error_trait_did: DefId,
+    adt_def: ty::AdtDef<'tcx>,
+    adt_args: ty::GenericArgsRef<'tcx>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let adt_name = tcx.def_path_str(adt_def.did());
+    for variant in adt_def.variants() {
+        for field in &variant.fields {
+            let fty = field.ty(tcx, adt_args).skip_norm_wip();
+            if ty_implements_std_error(tcx, error_trait_did, fty) {
+                let label = if adt_def.is_enum() {
+                    format!("{adt_name}::{}::{} ({fty})", variant.name, field.name)
+                } else {
+                    format!("{adt_name}::{} ({fty})", field.name)
+                };
+                out.push(label);
+            }
+        }
+    }
+    out
+}
+
+/// WS-6: Generic `Error::source()` completeness check for explicit `fn source(&self)` impls.
+///
+/// If a local `impl std::error::Error for T` explicitly implements `fn source(&self)` to
+/// unconditionally return `None`, while `T` contains one or more fields implementing
+/// `std::error::Error`, report those unchained error fields.
+pub(crate) fn extract_missing_error_source_fields<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+) -> Vec<String> {
+    let def_id = local_def_id.to_def_id();
+    if tcx.item_name(def_id).as_str() != "source" {
+        return Vec::new();
+    }
+    let Some(parent) = tcx.opt_parent(def_id) else {
+        return Vec::new();
+    };
+    let Some(trait_ref) = tcx.impl_opt_trait_ref(parent) else {
+        return Vec::new();
+    };
+    let trait_did = trait_ref.instantiate_identity().skip_norm_wip().def_id;
+    let error_trait_did = tcx
+        .get_diagnostic_item(rustc_span::Symbol::intern("Error"))
+        .unwrap_or(trait_did);
+    let trait_path = tcx.def_path_str(trait_did);
+    if trait_did != error_trait_did && !trait_path.ends_with("::error::Error") {
+        return Vec::new();
+    }
+
+    // Check whether `source(&self)` unconditionally returns `Option::None`.
+    let ret_tags = classify_return_blocks(tcx, body);
+    let return_blocks: Vec<BasicBlock> = body
+        .basic_blocks
+        .iter_enumerated()
+        .filter(|(_, d)| !d.is_cleanup && matches!(d.terminator().kind, TerminatorKind::Return))
+        .map(|(bb, _)| bb)
+        .collect();
+    if return_blocks.is_empty()
+        || !return_blocks
+            .iter()
+            .all(|bb| matches!(ret_tags.get(bb), Some(RetTag::OptionNone)))
+    {
+        return Vec::new();
+    }
+
+    let self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
+    if let TyKind::Adt(adt_def, args) = self_ty.kind() {
+        return collect_adt_error_fields(tcx, error_trait_did, *adt_def, args);
+    }
+    Vec::new()
+}
+
+/// WS-6: Scan local `impl std::error::Error for T {}` items that omit `fn source`
+/// (inheriting the default `None` return) while `T` contains field(s) implementing
+/// `std::error::Error`.
+pub(crate) fn collect_defaulted_error_source_omissions<'tcx>(tcx: TyCtxt<'tcx>) -> Vec<Json> {
+    let Some(error_trait_did) = tcx.get_diagnostic_item(rustc_span::Symbol::intern("Error")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item_id in tcx.hir_free_items() {
+        let item = tcx.hir_item(item_id);
+        let ItemKind::Impl(imp) = item.kind else {
+            continue;
+        };
+        if imp.of_trait.is_none() {
+            continue;
+        }
+        let impl_did = item.owner_id.def_id.to_def_id();
+        let Some(trait_ref) = tcx.impl_opt_trait_ref(impl_did) else {
+            continue;
+        };
+        let trait_did = trait_ref.instantiate_identity().skip_norm_wip().def_id;
+        if trait_did != error_trait_did {
+            continue;
+        }
+        // Skip impls that explicitly define `fn source` (already checked per-function above).
+        let defines_source = imp
+            .items
+            .iter()
+            .any(|it| tcx.item_name(it.owner_id.def_id.to_def_id()).as_str() == "source");
+        if defines_source {
+            continue;
+        }
+        let self_ty = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+        let TyKind::Adt(adt_def, args) = self_ty.kind() else {
+            continue;
+        };
+        let fields = collect_adt_error_fields(tcx, error_trait_did, *adt_def, args);
+        if fields.is_empty() {
+            continue;
+        }
+        let type_path = format!(
+            "{}::{}",
+            tcx.crate_name(adt_def.did().krate),
+            tcx.def_path_str(adt_def.did())
+        );
+        let loc = tcx.sess.source_map().lookup_char_pos(item.span.lo());
+        let file = loc.file.name.prefer_remapped_unconditionally().to_string();
+        out.push(Json::obj(vec![
+            ("type_path", Json::Str(type_path)),
+            ("source_file", Json::Str(file)),
+            ("line", Json::Uint(loc.line as u128)),
+            ("fields", Json::Arr(fields.into_iter().map(Json::Str).collect())),
+        ]));
+    }
+    out
+}
+
 
 

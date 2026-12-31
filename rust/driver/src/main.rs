@@ -5781,12 +5781,36 @@ fn extract_mir_safety<'tcx>(
         Json::Null
     };
 
+    let anti_masking_warnings = if !is_coroutine_body {
+        safety_analysis::extract_anti_masking_warnings(tcx, body)
+    } else {
+        Vec::new()
+    };
+    let missing_error_source_fields = if !is_coroutine_body {
+        safety_analysis::extract_missing_error_source_fields(tcx, local_def_id, body)
+    } else {
+        Vec::new()
+    };
+
     Json::obj(vec![
         ("has_unsafe_block", Json::Bool(has_unsafe_block)),
         ("is_public_api", Json::Bool(is_public_api)),
         ("param_names", Json::Arr(param_names)),
         ("call_sites", Json::Arr(call_sites)),
         ("proc_macro_audit", proc_macro_audit),
+        (
+            "anti_masking_warnings",
+            Json::Arr(anti_masking_warnings.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "missing_error_source_fields",
+            Json::Arr(
+                missing_error_source_fields
+                    .into_iter()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ),
         (
             "invariant_exit_violations",
             Json::Arr(invariant_exit_violations.into_iter().map(Json::Str).collect()),
@@ -6774,7 +6798,13 @@ impl Callbacks for ExtractCallbacks {
             Vec::new()
         };
 
-        let payload = Json::obj(vec![
+        let missing_error_sources = if !self.coverage {
+            safety_analysis::collect_defaulted_error_source_omissions(tcx)
+        } else {
+            Vec::new()
+        };
+
+        let mut payload_fields = vec![
             ("schema_version", Json::Int(1)),
             ("kind", Json::Str("rust-mir-extraction".into())),
             ("driver_version", Json::Str(DRIVER_VERSION.into())),
@@ -6796,7 +6826,11 @@ impl Callbacks for ExtractCallbacks {
             ("rustc_args", Json::Arr(self.rustc_args.iter().cloned().map(Json::Str).collect())),
             (field, records),
             ("events", events::capture(tcx)),
-        ]);
+        ];
+        if !missing_error_sources.is_empty() {
+            payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));
+        }
+        let payload = Json::obj(payload_fields);
 
         if let Some(parent) = self.out_path.parent() {
             let _ = fs::create_dir_all(parent);

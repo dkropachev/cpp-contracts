@@ -1227,7 +1227,19 @@ pub fn run<W1: Write, W2: Write>(
     if args.manifest_path.is_some() && args.spec.is_none() && !args.no_cache {
         runner = runner.with_project_cache();
     }
-    let mut engine = VerificationEngine::new(runner);
+    let check_error_sources = args.check_error_sources
+        || loaded_cfg
+            .as_ref()
+            .and_then(|c| c.lints.as_ref())
+            .is_some_and(|l| l.check_error_sources);
+    let deny_anti_masking = args.deny_anti_masking
+        || loaded_cfg
+            .as_ref()
+            .and_then(|c| c.lints.as_ref())
+            .is_some_and(|l| l.deny_anti_masking);
+    let mut engine = VerificationEngine::new(runner)
+        .with_check_error_sources(check_error_sources)
+        .with_deny_anti_masking(deny_anti_masking);
 
     // Load explicit or config-declared `#219` boundary registry, failing closed on symlinks!
     let boundary_path = if let Some(ref explicit) = args.boundaries {
