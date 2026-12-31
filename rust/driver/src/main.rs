@@ -5854,7 +5854,7 @@ fn extract_mir_safety<'tcx>(
                     if safety_analysis::is_uninhabited_err_unwrap(tcx, *callee_id, callee_args_ref) {
                         verified_uninhabited_unwraps.insert(display_path);
                     } else {
-                        let qname = safety_analysis::resolve_callee_qualified_name(
+                        let (resolved, qname) = safety_analysis::resolve_callee(
                             tcx,
                             typing_env,
                             *callee_id,
@@ -6129,6 +6129,30 @@ fn extract_mir_safety<'tcx>(
                                     sysroot_cache,
                                     0,
                                 )
+                            };
+                            // A trait declaration may have no MIR, or its default
+                            // method may be overridden. A panic in a concrete
+                            // implementation is an obligation at this call site.
+                            // Do not mark the shared trait path safe on this basis.
+                            use safety_analysis::SysrootCalleeClass::{KnownMayPanic, Opaque};
+                            let class = if class != KnownMayPanic
+                                && resolved != *callee_id
+                                && tcx.trait_of_assoc(*callee_id).is_some()
+                                && matches!(
+                                    tcx.crate_name(resolved.krate).as_str(),
+                                    "core" | "alloc" | "std"
+                                ) {
+                                match safety_analysis::classify_sysroot_callee_mir(
+                                    tcx,
+                                    resolved,
+                                    sysroot_cache,
+                                    0,
+                                ) {
+                                    KnownMayPanic => KnownMayPanic,
+                                    _ => Opaque,
+                                }
+                            } else {
+                                class
                             };
                             match class {
                                 // Keep the sysroot safety assumption visible to call-graph closure.

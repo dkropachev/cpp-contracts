@@ -614,6 +614,8 @@ fn real_cargo_wrapper() {
         pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
             x.split_at_checked(n).unwrap()
         }
+        pub fn add_durations(x: Duration, y: Duration) -> Duration { x + y }
+        pub fn add_floats(x: f64, y: f64) -> f64 { x + y }
         pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
         use std::sync::atomic::{fence, Ordering};
         pub fn valid_fence() { fence(Ordering::SeqCst); }
@@ -888,6 +890,13 @@ fn real_cargo_wrapper() {
                 .unwrap_or_else(|| panic!("no extracted function matching {part}"))
                 .mir_safety
         };
+        assert!(safety("add_durations")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("Add::add"));
+        assert_eq!(
+            safety("add_floats")["known_panicking_sysroot_callees"],
+            json!([])
+        );
         for name in ["valid_fence", "shared_arc"] {
             let facts = safety(name);
             assert_eq!(
