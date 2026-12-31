@@ -9,7 +9,7 @@
 
 use crate::GateError;
 use contracts_schema::{canonical_json_sha256, to_pretty_canonical_json_string};
-use contracts_sidecar::SpecRichnessSummary;
+use contracts_sidecar::{SpecProvenanceSummary, SpecRichnessSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +44,17 @@ pub struct DepthMetrics {
     pub l2_spec_richness: Option<SpecRichnessSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_concrete_implementable_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_provenance: Option<SpecProvenanceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_spec_ratio: Option<f64>,
     pub l3_source_contracts: usize,
+    #[serde(default)]
+    pub l3_structural_ast_audits: usize,
+    #[serde(default)]
+    pub l3_semantic_vc_proved: usize,
+    #[serde(default)]
+    pub unlowered_clause_count: usize,
     pub l3_member_equations: usize,
     pub l3_finite_decisions: usize,
     pub l4_source_and_preservation: usize,
@@ -148,6 +158,8 @@ pub struct ScorecardComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_concrete_functional_delta: Option<isize>,
     pub l3_source_contracts_delta: isize,
+    #[serde(default)]
+    pub unlowered_clause_count_delta: isize,
     pub l4_source_and_preservation_delta: isize,
     pub l4_production_projections_delta: isize,
     pub progress_facts_delta: isize,
@@ -345,6 +357,88 @@ pub fn build_scorecard_from_reports(
     let l1_source_safety = by_kind
         .and_then(|k| usize_at(k, &["source-safety"]))
         .unwrap_or(0);
+    let mut subreport_unlowered = 0usize;
+    let mut subreport_structural_ast_audits = 0usize;
+    let mut subreport_semantic_vc_proved = 0usize;
+    if let Some(exit_reports) = verify.get("exit_reports").and_then(Value::as_object) {
+        for report in exit_reports.values() {
+            subreport_unlowered +=
+                usize_at(report, &["evidence", "functional_summary", "unlowered_clause_count"])
+                    .unwrap_or(0);
+            subreport_structural_ast_audits += usize_at(
+                report,
+                &[
+                    "evidence",
+                    "functional_summary",
+                    "structural_ast_audit_count",
+                ],
+            )
+            .unwrap_or(0);
+            subreport_semantic_vc_proved += usize_at(
+                report,
+                &[
+                    "evidence",
+                    "functional_summary",
+                    "semantic_vc_proved_count",
+                ],
+            )
+            .unwrap_or(0);
+        }
+    }
+    if let Some(gen_reports) = verify.get("generated_reports").and_then(Value::as_object) {
+        for report in gen_reports.values() {
+            subreport_unlowered +=
+                usize_at(report, &["evidence", "unlowered_clause_count"]).unwrap_or(0);
+            subreport_structural_ast_audits += usize_at(
+                report,
+                &["evidence", "functional_structural_ast_audit_count"],
+            )
+            .unwrap_or(0);
+            subreport_semantic_vc_proved += usize_at(
+                report,
+                &["evidence", "functional_semantic_vc_proved_count"],
+            )
+            .unwrap_or(0);
+        }
+    }
+    if let Some(arr) = verify.get("targets").and_then(Value::as_array) {
+        for t in arr {
+            let unl = usize_at(t, &["unlowered_clause_count"]).unwrap_or(0);
+            subreport_unlowered += unl;
+            let outcome = t
+                .get("outcome")
+                .or_else(|| t.get("verdict"))
+                .and_then(Value::as_str);
+            if unl > 0 && matches!(outcome, Some("proved" | "conditional")) {
+                return Err(GateError::Integrity(
+                    "scorecard rejected: target with unlowered_clause_count > 0 cannot claim discharged verdict"
+                        .into(),
+                ));
+            }
+            match t.get("theorem_strength").and_then(Value::as_str) {
+                Some("structural-ast-audit") => subreport_structural_ast_audits += 1,
+                Some("semantic-vc-proved") => subreport_semantic_vc_proved += 1,
+                _ => {}
+            }
+        }
+    }
+    let explicit_unlowered = usize_at(verify, &["unlowered_clause_count"])
+        .or_else(|| usize_at(gate, &["unlowered_clause_count"]));
+    if let Some(top) = explicit_unlowered {
+        if top < subreport_unlowered {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: top-level unlowered_clause_count ({top}) is less than subreport total ({subreport_unlowered})"
+            )));
+        }
+    }
+    let unlowered_clause_count = explicit_unlowered.unwrap_or(subreport_unlowered);
+    let l3_structural_ast_audits = usize_at(verify, &["structural_ast_audit_count"])
+        .or_else(|| usize_at(gate, &["structural_ast_audit_count"]))
+        .unwrap_or(subreport_structural_ast_audits);
+    let l3_semantic_vc_proved = usize_at(verify, &["semantic_vc_proved_count"])
+        .or_else(|| usize_at(gate, &["semantic_vc_proved_count"]))
+        .unwrap_or(subreport_semantic_vc_proved);
+
     let l3_source_contracts = by_kind
         .and_then(|k| usize_at(k, &["source-contract"]))
         .or_else(|| {
@@ -784,8 +878,15 @@ pub fn build_scorecard_from_reports(
             l2_concrete_implementable_pct: spec_richness
                 .as_ref()
                 .map(SpecRichnessSummary::concrete_implementable_pct),
+            l2_provenance: spec_richness.as_ref().map(|sr| sr.provenance.clone()),
+            independent_spec_ratio: spec_richness
+                .as_ref()
+                .map(SpecRichnessSummary::independent_spec_ratio),
             l2_spec_richness: spec_richness,
             l3_source_contracts,
+            l3_structural_ast_audits,
+            l3_semantic_vc_proved,
+            unlowered_clause_count,
             l3_member_equations,
             l3_finite_decisions,
             l4_source_and_preservation,
@@ -959,6 +1060,9 @@ struct SingleRustReportStats {
     l1_ownership: usize,
     l1_source_safety: usize,
     l3_source_contracts: usize,
+    l3_structural_ast_audits: usize,
+    l3_semantic_vc_proved: usize,
+    unlowered_clause_count: usize,
     tier0_proved: usize,
     tier1_conditional: usize,
     tier2_explicit: usize,
@@ -1011,6 +1115,9 @@ fn inspect_single_rust_report(
     let mut l1_ownership = 0usize;
     let mut l1_source_safety = 0usize;
     let mut l3_source_contracts = 0usize;
+    let mut l3_structural_ast_audits = 0usize;
+    let mut l3_semantic_vc_proved = 0usize;
+    let mut unlowered_clause_count = 0usize;
     let mut tier0_proved = 0usize;
     let mut tier1_conditional = 0usize;
     let mut tier2_explicit = 0usize;
@@ -1031,6 +1138,22 @@ fn inspect_single_rust_report(
                 "scorecard rejected: Rust target claiming `proved` cannot carry active_boundaries"
                     .into(),
             ));
+        }
+
+        let target_unlowered = usize_at(v, &["unlowered_clause_count"]).unwrap_or(0);
+        unlowered_clause_count += target_unlowered;
+        if target_unlowered > 0 && matches!(status, "proved" | "conditional") {
+            return Err(GateError::Integrity(
+                "scorecard rejected: target with unlowered_clause_count > 0 cannot claim `proved` or `conditional`"
+                    .into(),
+            ));
+        }
+        if matches!(status, "proved" | "conditional") {
+            match v.get("theorem_strength").and_then(Value::as_str) {
+                Some("structural-ast-audit") => l3_structural_ast_audits += 1,
+                Some("semantic-vc-proved") => l3_semantic_vc_proved += 1,
+                _ => {}
+            }
         }
 
         for b in active_bounds {
@@ -1120,6 +1243,14 @@ fn inspect_single_rust_report(
         }
     }
 
+    if let Some(top_unlowered) = usize_at(report, &["unlowered_clause_count"]) {
+        if top_unlowered != unlowered_clause_count {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: unlowered_clause_count ({top_unlowered}) disagrees with verdicts sum ({unlowered_clause_count})"
+            )));
+        }
+    }
+
     let profile = report
         .get("profile")
         .and_then(Value::as_str)
@@ -1148,6 +1279,9 @@ fn inspect_single_rust_report(
         l1_ownership,
         l1_source_safety,
         l3_source_contracts,
+        l3_structural_ast_audits,
+        l3_semantic_vc_proved,
+        unlowered_clause_count,
         tier0_proved,
         tier1_conditional,
         tier2_explicit,
@@ -1384,6 +1518,21 @@ fn build_rust_verification_scorecard(
         .map(|s| s.l3_source_contracts)
         .min()
         .unwrap_or(0);
+    let l3_structural_ast_audits = stats_list
+        .iter()
+        .map(|s| s.l3_structural_ast_audits)
+        .min()
+        .unwrap_or(0);
+    let l3_semantic_vc_proved = stats_list
+        .iter()
+        .map(|s| s.l3_semantic_vc_proved)
+        .min()
+        .unwrap_or(0);
+    let unlowered_clause_count = stats_list
+        .iter()
+        .map(|s| s.unlowered_clause_count)
+        .max()
+        .unwrap_or(0);
     let tier0_proved = stats_list.iter().map(|s| s.tier0_proved).min().unwrap_or(0);
     let tier1_conditional = stats_list
         .iter()
@@ -1488,8 +1637,15 @@ fn build_rust_verification_scorecard(
             l2_concrete_implementable_pct: spec_richness
                 .as_ref()
                 .map(SpecRichnessSummary::concrete_implementable_pct),
+            l2_provenance: spec_richness.as_ref().map(|sr| sr.provenance.clone()),
+            independent_spec_ratio: spec_richness
+                .as_ref()
+                .map(SpecRichnessSummary::independent_spec_ratio),
             l2_spec_richness: spec_richness,
             l3_source_contracts,
+            l3_structural_ast_audits,
+            l3_semantic_vc_proved,
+            unlowered_clause_count,
             l3_member_equations: 0,
             l3_finite_decisions: 0,
             l4_source_and_preservation,
@@ -1552,6 +1708,10 @@ pub fn compare_scorecards(
     let l3_source_contracts_delta = diff(
         current.depth.l3_source_contracts,
         baseline.depth.l3_source_contracts,
+    );
+    let unlowered_clause_count_delta = diff(
+        current.depth.unlowered_clause_count,
+        baseline.depth.unlowered_clause_count,
     );
     let l4_source_and_preservation_delta = diff(
         current.depth.l4_source_and_preservation,
@@ -1616,6 +1776,11 @@ pub fn compare_scorecards(
     if l3_source_contracts_delta < 0 {
         regressions.push(format!(
             "depth.l3_source_contracts regressed by {l3_source_contracts_delta}"
+        ));
+    }
+    if unlowered_clause_count_delta > 0 {
+        regressions.push(format!(
+            "depth.unlowered_clause_count regressed by +{unlowered_clause_count_delta}"
         ));
     }
     if l4_source_and_preservation_delta < 0 {
@@ -1692,6 +1857,7 @@ pub fn compare_scorecards(
         l1_exits_delta,
         l2_concrete_functional_delta,
         l3_source_contracts_delta,
+        unlowered_clause_count_delta,
         l4_source_and_preservation_delta,
         l4_production_projections_delta,
         progress_facts_delta,
@@ -1775,6 +1941,26 @@ pub fn render_scorecard_markdown(
         }
         None => "not scanned (pass `--root` with sidecars)".to_string(),
     };
+    let l2_prov_val = match &card.depth.l2_provenance {
+        Some(p) => format!(
+            "**{:.1}%** (`{} / {}` independent: `{}` independent, `{}` rfc, `{}` bug-regression; `{}` inferred, `{}` unspecified)",
+            p.independent_pct(),
+            p.independent_count(),
+            p.total(),
+            p.independent,
+            p.rfc,
+            p.bug_regression,
+            p.inferred,
+            p.unspecified,
+        ),
+        None => "not scanned".to_string(),
+    };
+    let l3_strength_val = format!(
+        "`structural-ast-audit={}`, `semantic-vc-proved={}`, `unlowered_clause_count={}`",
+        card.depth.l3_structural_ast_audits,
+        card.depth.l3_semantic_vc_proved,
+        card.depth.unlowered_clause_count,
+    );
     let l4_val = format!(
         "`{} / {}` (`{:.1}%` defs, `{:.1}%` total) source+preservation | `{}` projections | `{}` M2 pilots (`{}` replayed)",
         card.depth.l4_source_and_preservation,
@@ -1873,7 +2059,10 @@ pub fn render_scorecard_markdown(
                 .unwrap_or_else(|| "n/a".into()),
         ));
         out.push_str(&format!(
-            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions) | `{}` |\n",
+            "| **2. Depth (L2)** | Spec Provenance (`independent_spec_ratio`) | {l2_prov_val} | — |\n",
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions; {l3_strength_val}) | `{}` (`{}` unlowered) |\n",
             pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
             defs,
@@ -1881,6 +2070,7 @@ pub fn render_scorecard_markdown(
             card.depth.l3_member_equations,
             card.depth.l3_finite_decisions,
             fmt_delta(cmp.l3_source_contracts_delta),
+            fmt_delta(cmp.unlowered_clause_count_delta),
         ));
         out.push_str(&format!(
             "| **2. Depth (L4)** | Executable Preservation (M2) | {l4_val} | `{}` (`{}` proj) |\n",
@@ -1956,7 +2146,10 @@ pub fn render_scorecard_markdown(
             "| **2. Depth (L2)** | Concrete Spec Ratio *(anti-vanity)* | {l2_val} |\n",
         ));
         out.push_str(&format!(
-            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions) |\n",
+            "| **2. Depth (L2)** | Spec Provenance (`independent_spec_ratio`) | {l2_prov_val} |\n",
+        ));
+        out.push_str(&format!(
+            "| **2. Depth (L3)** | Functional Source Contract (`Kind::SourceContract`) | **{:.1}%** defs (`{} / {}`, `{:.1}%` total; `{}` member-eq, `{}` decisions; {l3_strength_val}) |\n",
             pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
             defs,
@@ -2070,14 +2263,31 @@ pub fn render_scorecard_table(
             }
             None => "  2. Depth L2    : n/a (pass --root to scan sidecar spec richness)".into(),
         },
+        match &card.depth.l2_provenance {
+            Some(p) => format!(
+                "  2. Provenance  : {:5.1}% independent ({}/{}; independent={}, rfc={}, bug-regression={}, inferred={}, unspecified={})",
+                p.independent_pct(),
+                p.independent_count(),
+                p.total(),
+                p.independent,
+                p.rfc,
+                p.bug_regression,
+                p.inferred,
+                p.unspecified,
+            ),
+            None => "  2. Provenance  : n/a".into(),
+        },
         format!(
-            "  2. Depth L3    : {:5.1}% defs ({}/{}, {:.1}% total) source-contracts ({} member-eq, {} decisions)",
+            "  2. Depth L3    : {:5.1}% defs ({}/{}, {:.1}% total) source-contracts ({} member-eq, {} decisions; structural-ast-audit={}, semantic-vc-proved={}, unlowered_clauses={})",
             pct(card.depth.l3_source_contracts, defs),
             card.depth.l3_source_contracts,
             defs,
             pct(card.depth.l3_source_contracts, total),
             card.depth.l3_member_equations,
             card.depth.l3_finite_decisions,
+            card.depth.l3_structural_ast_audits,
+            card.depth.l3_semantic_vc_proved,
+            card.depth.unlowered_clause_count,
         ),
         format!(
             "  2. Depth L4    : {:5.1}% defs ({}/{}, {:.1}% total) source+preservation ({} projections, {} M2 pilots)",
@@ -2277,6 +2487,7 @@ mod tests {
             deleted_compile_time: 100,
             throws_or_decl_only: 32,
             pending: 0,
+            provenance: SpecProvenanceSummary::default(),
         };
         let card = build_scorecard_from_reports(&verify, Some(&matrix), Some(richness), None, None)
             .unwrap();
@@ -2550,6 +2761,7 @@ mod tests {
             deleted_compile_time: 0,
             throws_or_decl_only: 1,
             pending: 0,
+            provenance: SpecProvenanceSummary::default(),
         };
 
         let card = build_scorecard_from_reports(
@@ -2709,5 +2921,80 @@ mod tests {
         assert_eq!(card.integrity.warm_elapsed_ms, Some(12000.0));
         assert_eq!(card.integrity.warm_peak_memory_kib, Some(524288));
         assert_eq!(card.integrity.all_timing_and_memory_budgets_passed, Some(true));
+    }
+
+    #[test]
+    fn scorecard_tracks_unlowered_clauses_theorem_strength_and_independent_spec_ratio() {
+        let mut verify = sample_verify_json();
+        verify["exit_reports"]["c++23-dev"]["evidence"]["functional_summary"] = json!({
+            "verified_count": 100,
+            "structural_ast_audit_count": 95,
+            "semantic_vc_proved_count": 5,
+            "unverified_target_count": 2,
+            "unlowered_clause_count": 4,
+            "family_counts": {},
+            "unverified_targets": []
+        });
+        let richness = SpecRichnessSummary {
+            total_targets: 4,
+            concrete_functional: 4,
+            opaque_placeholder: 0,
+            deleted_compile_time: 0,
+            throws_or_decl_only: 0,
+            pending: 0,
+            provenance: SpecProvenanceSummary {
+                inferred: 1,
+                independent: 1,
+                rfc: 1,
+                bug_regression: 1,
+                unspecified: 0,
+            },
+        };
+        let card =
+            build_scorecard_from_reports(&verify, None, Some(richness), None, None).unwrap();
+        assert_eq!(card.depth.unlowered_clause_count, 4);
+        assert_eq!(card.depth.l3_structural_ast_audits, 95);
+        assert_eq!(card.depth.l3_semantic_vc_proved, 5);
+        assert_eq!(card.depth.independent_spec_ratio, Some(0.75));
+        assert_eq!(card.depth.l2_provenance.as_ref().unwrap().rfc, 1);
+        assert_eq!(card.depth.l2_provenance.as_ref().unwrap().bug_regression, 1);
+
+        let md = render_scorecard_markdown(&card, None);
+        assert!(md.contains("independent_spec_ratio"));
+        assert!(md.contains("**75.0%** (`3 / 4` independent"));
+        assert!(md.contains("`structural-ast-audit=95`, `semantic-vc-proved=5`, `unlowered_clause_count=4`"));
+
+        let tbl = render_scorecard_table(&card, None);
+        assert!(tbl.contains("75.0% independent (3/4"));
+        assert!(tbl.contains("structural-ast-audit=95, semantic-vc-proved=5, unlowered_clauses=4"));
+
+        // Increasing unlowered_clause_count relative to baseline MUST trigger regression!
+        let mut regressed = card.clone();
+        regressed.depth.unlowered_clause_count = 6;
+        let cmp = compare_scorecards(&regressed, &card);
+        assert!(!cmp.passed);
+        assert_eq!(cmp.unlowered_clause_count_delta, 2);
+        assert!(cmp
+            .regressions
+            .iter()
+            .any(|r| r.contains("unlowered_clause_count regressed by +2")));
+
+        // Negative control 1: top-level unlowered_clause_count underreporting subreports fails closed!
+        let mut forged_low = verify.clone();
+        forged_low["unlowered_clause_count"] = json!(1);
+        assert!(build_scorecard_from_reports(&forged_low, None, None, None, None).is_err());
+
+        // Negative control 2: target claiming discharged verdict with unlowered_clause_count > 0 fails closed!
+        let forged_target = json!({
+            "overall_verdict": "conditional",
+            "unconditional_proved": false,
+            "whole_project_complete": false,
+            "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": [] },
+            "profiles": { "c++23-dev": {} },
+            "targets": [
+                { "outcome": "conditional", "unlowered_clause_count": 2 }
+            ]
+        });
+        assert!(build_scorecard_from_reports(&forged_target, None, None, None, None).is_err());
     }
 }

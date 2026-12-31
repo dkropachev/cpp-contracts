@@ -151,6 +151,45 @@ impl fmt::Display for BoundaryVerdict {
     }
 }
 
+/// Honest theorem-strength classification for functional contract verification.
+///
+/// Explicitly separates structural AST audits (metadata-bound `refl` certificates
+/// without full symbolic `requires && Body => ensures` VC discharge) from true
+/// semantic verification condition proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TheoremStrength {
+    /// Structural AST audit + metadata-bound certificate (NOT full symbolic
+    /// `requires && Body => ensures` VC proof).
+    StructuralAstAudit,
+    /// Full semantic verification condition proof (`requires && Body => ensures`)
+    /// discharged over symbolic program semantics.
+    SemanticVcProved,
+}
+
+impl TheoremStrength {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StructuralAstAudit => "structural-ast-audit",
+            Self::SemanticVcProved => "semantic-vc-proved",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "structural-ast-audit" => Some(Self::StructuralAstAudit),
+            "semantic-vc-proved" => Some(Self::SemanticVcProved),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TheoremStrength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Conditional progress record enforcing safety/progress separation.
 ///
 /// Safety proofs NEVER discharge progress/liveness (`discharged_by_safety`

@@ -59,6 +59,100 @@ impl ClauseKind {
     }
 }
 
+/// Origin / provenance of a target specification (`//@ provenance <kind>`).
+///
+/// Prevents mechanically synthesized specs (`inferred`) from masquerading as
+/// independently authored specifications (`independent`, `rfc`, `bug-regression`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpecProvenance {
+    /// Automatically synthesized from the implementation source (`contracts infer-specs`).
+    Inferred,
+    /// Independently authored specification (not mechanically derived from the implementation).
+    Independent,
+    /// Derived from an external standard / RFC / protocol specification.
+    Rfc,
+    /// Derived from a real bug report / regression postmortem.
+    BugRegression,
+}
+
+impl SpecProvenance {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "inferred",
+        "independent",
+        "rfc",
+        "bug-regression",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inferred => "inferred",
+            Self::Independent => "independent",
+            Self::Rfc => "rfc",
+            Self::BugRegression => "bug-regression",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "inferred" => Some(Self::Inferred),
+            "independent" => Some(Self::Independent),
+            "rfc" => Some(Self::Rfc),
+            "bug-regression" => Some(Self::BugRegression),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this provenance denotes an independent specification
+    /// (`independent`, `rfc`, or `bug-regression`), as opposed to `inferred`.
+    pub const fn is_independent(self) -> bool {
+        matches!(self, Self::Independent | Self::Rfc | Self::BugRegression)
+    }
+}
+
+impl std::fmt::Display for SpecProvenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Aggregated specification provenance counts across parsed sidecar targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecProvenanceSummary {
+    pub inferred: usize,
+    pub independent: usize,
+    pub rfc: usize,
+    pub bug_regression: usize,
+    pub unspecified: usize,
+}
+
+impl SpecProvenanceSummary {
+    pub fn total(&self) -> usize {
+        self.inferred + self.independent + self.rfc + self.bug_regression + self.unspecified
+    }
+
+    pub fn independent_count(&self) -> usize {
+        self.independent + self.rfc + self.bug_regression
+    }
+
+    /// Ratio of explicitly independent specs (`independent` + `rfc` + `bug-regression`)
+    /// to total targets in `[0.0, 1.0]`. Unspecified specs are conservatively excluded
+    /// from the numerator (fail-closed anti-vanity).
+    pub fn independent_ratio(&self) -> f64 {
+        let denom = self.total();
+        if denom == 0 {
+            0.0
+        } else {
+            self.independent_count() as f64 / denom as f64
+        }
+    }
+
+    pub fn independent_pct(&self) -> f64 {
+        (self.independent_ratio() * 1000.0).round() / 10.0
+    }
+}
+
 /// Parsed `//@ progress assumes(<p1>, <p2>, ...) eventually(<state>)` clause (#504 C-3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressClauseSpec {
@@ -359,6 +453,10 @@ pub struct TargetBlock {
     pub is_pure: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pure_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SpecProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_line: Option<usize>,
     pub antt_decls: Vec<AnTTDecl>,
     pub clauses: Vec<ContractClause>,
     pub stub: CppStub,
@@ -381,6 +479,10 @@ impl TargetBlock {
 
     pub fn ensures_on_throw(&self) -> Vec<&ContractClause> {
         self.clauses_of(ClauseKind::EnsuresOnThrow).collect()
+    }
+
+    pub fn invariants(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::Invariant).collect()
     }
 
     pub fn throws(&self) -> Vec<&ContractClause> {
@@ -510,6 +612,8 @@ pub struct SpecRichnessSummary {
     pub deleted_compile_time: usize,
     pub throws_or_decl_only: usize,
     pub pending: usize,
+    #[serde(default)]
+    pub provenance: SpecProvenanceSummary,
 }
 
 impl SpecRichnessSummary {
@@ -537,6 +641,14 @@ impl SpecRichnessSummary {
     pub fn concrete_implementable_pct(&self) -> f64 {
         (self.concrete_implementable_ratio() * 1000.0).round() / 10.0
     }
+
+    pub fn independent_spec_ratio(&self) -> f64 {
+        self.provenance.independent_ratio()
+    }
+
+    pub fn independent_spec_pct(&self) -> f64 {
+        self.provenance.independent_pct()
+    }
 }
 
 /// Aggregate L2 specification richness across all parsed sidecar files.
@@ -551,6 +663,13 @@ pub fn summarize_spec_richness(sidecars: &[SidecarFile]) -> SpecRichnessSummary 
                 TargetSpecRichness::DeletedCompileTime => out.deleted_compile_time += 1,
                 TargetSpecRichness::ThrowsOrDeclOnly => out.throws_or_decl_only += 1,
                 TargetSpecRichness::Pending => out.pending += 1,
+            }
+            match target.provenance {
+                Some(SpecProvenance::Inferred) => out.provenance.inferred += 1,
+                Some(SpecProvenance::Independent) => out.provenance.independent += 1,
+                Some(SpecProvenance::Rfc) => out.provenance.rfc += 1,
+                Some(SpecProvenance::BugRegression) => out.provenance.bug_regression += 1,
+                None => out.provenance.unspecified += 1,
             }
         }
     }
@@ -1634,9 +1753,10 @@ pub fn parse_sidecar_str(
                 ));
             }
             match key {
-                "type" | "target" | "profiles" | "bind" | "status" | "pure" | "modifies"
-                | "throws" | "requires" | "ensures" | "ensures_on_throw" | "ghost" | "antt"
-                | "invariant" | "model" | "loop-invariant" | "decreases" | "progress" | "proof" => {
+                "type" | "target" | "profiles" | "bind" | "status" | "provenance" | "pure"
+                | "modifies" | "throws" | "requires" | "ensures" | "ensures_on_throw"
+                | "ghost" | "antt" | "invariant" | "model" | "loop-invariant" | "decreases"
+                | "progress" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1664,6 +1784,7 @@ pub fn parse_sidecar_str(
             // Strictly reject orphan target directives on //@ type blocks!
             for forbidden in [
                 "status",
+                "provenance",
                 "bind",
                 "requires",
                 "ensures",
@@ -2132,6 +2253,32 @@ pub fn parse_sidecar_str(
             "target",
         )?;
 
+        // Optional //@ provenance: strictly `inferred`, `independent`, `rfc`, or `bug-regression`.
+        let (provenance, provenance_line) = match grouped.get("provenance") {
+            None => (None, None),
+            Some(entries) if entries.len() == 1 => {
+                let (prov_str, prov_line) = entries[0];
+                let parsed = SpecProvenance::parse(prov_str).ok_or_else(|| {
+                    parse_err(
+                        relpath,
+                        prov_line,
+                        format!(
+                            "invalid //@ provenance `{prov_str}` for target `{selector}` (expected one of: {})",
+                            SpecProvenance::ALL_NAMES.join(", ")
+                        ),
+                    )
+                })?;
+                (Some(parsed), Some(prov_line))
+            }
+            Some(entries) => {
+                return Err(parse_err(
+                    relpath,
+                    entries[1].1,
+                    format!("target `{selector}` must declare at most one //@ provenance directive"),
+                ));
+            }
+        };
+
         // Check //@ pure
         let (is_pure, pure_line) = match grouped.get("pure") {
             None => (false, None),
@@ -2170,7 +2317,7 @@ pub fn parse_sidecar_str(
         for ann in &rb.annotations {
             let (key, val) = split_directive(&ann.text);
             match key {
-                "target" | "bind" | "status" | "profiles" | "pure" => {}
+                "target" | "bind" | "status" | "provenance" | "profiles" | "pure" => {}
                 "antt" => antt_decls.push(parse_antt_decl(val, relpath, ann.line)?),
                 "model" => {
                     parse_model_syntax(val, relpath, ann.line)?;
@@ -2271,6 +2418,8 @@ pub fn parse_sidecar_str(
             effective_profiles,
             is_pure,
             pure_line,
+            provenance,
+            provenance_line,
             antt_decls,
             clauses,
             stub,

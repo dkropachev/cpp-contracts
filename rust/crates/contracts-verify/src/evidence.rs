@@ -4,6 +4,7 @@
 use contracts_antt::embedded_manifest_sha256;
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, to_pretty_canonical_json_string, ProofStatus,
+    TheoremStrength,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +36,12 @@ pub struct VerificationReceipt {
     pub unproved_count: usize,
     pub unsupported_count: usize,
     pub tool_error_count: usize,
+    #[serde(default)]
+    pub unlowered_clause_count: usize,
+    #[serde(default)]
+    pub structural_ast_audit_count: usize,
+    #[serde(default)]
+    pub semantic_vc_proved_count: usize,
     pub verdicts: Vec<TargetVerdict>,
     pub receipt_sha256: String,
 }
@@ -48,9 +55,12 @@ struct ReceiptPayload<'a> {
     profile: &'a str,
     proved_count: usize,
     schema_version: u32,
+    semantic_vc_proved_count: usize,
+    structural_ast_audit_count: usize,
     suite: &'a str,
     target_count: usize,
     tool_error_count: usize,
+    unlowered_clause_count: usize,
     unproved_count: usize,
     unsupported_count: usize,
     verdicts: &'a [TargetVerdict],
@@ -92,6 +102,21 @@ impl VerificationReceipt {
             .iter()
             .filter(|v| v.proof_status == ProofStatus::ToolError)
             .count();
+        let unlowered_clause_count: usize = verdicts.iter().map(|v| v.unlowered_clause_count).sum();
+        let structural_ast_audit_count = verdicts
+            .iter()
+            .filter(|v| {
+                v.proof_status.is_discharged()
+                    && v.theorem_strength == Some(TheoremStrength::StructuralAstAudit)
+            })
+            .count();
+        let semantic_vc_proved_count = verdicts
+            .iter()
+            .filter(|v| {
+                v.proof_status.is_discharged()
+                    && v.theorem_strength == Some(TheoremStrength::SemanticVcProved)
+            })
+            .count();
 
         let mut receipt = Self {
             schema_version: VERIFICATION_RECEIPT_SCHEMA_VERSION,
@@ -107,6 +132,9 @@ impl VerificationReceipt {
             unproved_count,
             unsupported_count,
             tool_error_count,
+            unlowered_clause_count,
+            structural_ast_audit_count,
+            semantic_vc_proved_count,
             verdicts,
             receipt_sha256: String::new(),
         };
@@ -126,9 +154,12 @@ impl VerificationReceipt {
             profile: &self.profile,
             proved_count: self.proved_count,
             schema_version: self.schema_version,
+            semantic_vc_proved_count: self.semantic_vc_proved_count,
+            structural_ast_audit_count: self.structural_ast_audit_count,
             suite: &self.suite,
             target_count: self.target_count,
             tool_error_count: self.tool_error_count,
+            unlowered_clause_count: self.unlowered_clause_count,
             unproved_count: self.unproved_count,
             unsupported_count: self.unsupported_count,
             verdicts: &self.verdicts,
@@ -194,6 +225,27 @@ impl VerificationReceipt {
             .iter()
             .filter(|v| v.proof_status == ProofStatus::ToolError)
             .count();
+        let actual_unlowered: usize = self
+            .verdicts
+            .iter()
+            .map(|v| v.unlowered_clause_count)
+            .sum();
+        let actual_structural_ast_audit = self
+            .verdicts
+            .iter()
+            .filter(|v| {
+                v.proof_status.is_discharged()
+                    && v.theorem_strength == Some(TheoremStrength::StructuralAstAudit)
+            })
+            .count();
+        let actual_semantic_vc_proved = self
+            .verdicts
+            .iter()
+            .filter(|v| {
+                v.proof_status.is_discharged()
+                    && v.theorem_strength == Some(TheoremStrength::SemanticVcProved)
+            })
+            .count();
         if self.target_count != self.verdicts.len()
             || self.proved_count != actual_proved
             || self.conditional_count != actual_conditional
@@ -201,6 +253,9 @@ impl VerificationReceipt {
             || self.unproved_count != actual_unproved
             || self.unsupported_count != actual_unsupported
             || self.tool_error_count != actual_tool_error
+            || self.unlowered_clause_count != actual_unlowered
+            || self.structural_ast_audit_count != actual_structural_ast_audit
+            || self.semantic_vc_proved_count != actual_semantic_vc_proved
         {
             return Err(VerifyError::IntegrityViolation(
                 "VerificationReceipt status counters disagree with verdicts".to_string(),
@@ -246,14 +301,17 @@ impl VerificationReceipt {
             self.overall_status.to_string().to_uppercase()
         ));
         s.push_str(&format!(
-            "  Targets: {} (proved={}, conditional={}, violated={}, unproved={}, unsupported={}, tool-error={})\n",
+            "  Targets: {} (proved={}, conditional={}, violated={}, unproved={}, unsupported={}, tool-error={}, unlowered-clauses={}, structural-ast-audit={}, semantic-vc-proved={})\n",
             self.target_count,
             self.proved_count,
             self.conditional_count,
             self.violated_count,
             self.unproved_count,
             self.unsupported_count,
-            self.tool_error_count
+            self.tool_error_count,
+            self.unlowered_clause_count,
+            self.structural_ast_audit_count,
+            self.semantic_vc_proved_count
         ));
         s.push_str(&format!("  Receipt SHA-256: {}\n\n", self.receipt_sha256));
         s.push_str(&format!(
@@ -281,8 +339,14 @@ impl VerificationReceipt {
         let mut s = String::new();
         s.push_str("# Contracts Verification Report\n\n");
         s.push_str(&format!(
-            "- **Suite:** `{}`\n- **Profile:** `{}`\n- **Overall Proof Status:** `{}`\n- **Receipt SHA-256:** `{}`\n\n",
-            self.suite, self.profile, self.overall_status, self.receipt_sha256
+            "- **Suite:** `{}`\n- **Profile:** `{}`\n- **Overall Proof Status:** `{}`\n- **Unlowered Clauses:** `{}`\n- **Theorem Strength:** `structural-ast-audit={}`, `semantic-vc-proved={}`\n- **Receipt SHA-256:** `{}`\n\n",
+            self.suite,
+            self.profile,
+            self.overall_status,
+            self.unlowered_clause_count,
+            self.structural_ast_audit_count,
+            self.semantic_vc_proved_count,
+            self.receipt_sha256
         ));
         s.push_str("| Target | Domain | Annotation | Proof Status | Progress | Discharged by Safety |\n");
         s.push_str("| --- | --- | --- | --- | --- | --- |\n");
@@ -315,17 +379,28 @@ impl VerificationReceipt {
                     | ProofStatus::InterfaceContract
                     | ProofStatus::AssumedBoundary => "note",
                 };
+                let rule_id = if v.unlowered_clause_count > 0 {
+                    "contracts.verify.unlowered-clause".to_string()
+                } else {
+                    format!("contracts.verify.{}", v.domain.as_str())
+                };
                 json!({
-                    "ruleId": format!("contracts.verify.{}", v.domain.as_str()),
+                    "ruleId": rule_id,
                     "level": level,
                     "message": {
                         "text": format!(
-                            "{}: proof_status={}, annotation_status={}, progress={} (discharged_by_safety={}){}",
+                            "{}: proof_status={}, annotation_status={}, progress={} (discharged_by_safety={}){}{}{}",
                             v.target_id,
                             v.proof_status,
                             v.annotation_status,
                             v.progress.outcome,
                             v.progress.discharged_by_safety,
+                            v.theorem_strength.map(|s| format!(", theorem_strength={}", s.as_str())).unwrap_or_default(),
+                            if v.unlowered_clause_count > 0 {
+                                format!(", unlowered_clause_count={}", v.unlowered_clause_count)
+                            } else {
+                                String::new()
+                            },
                             v.diagnostic.as_deref().map(|d| format!(" — {d}")).unwrap_or_default()
                         )
                     },
@@ -333,7 +408,11 @@ impl VerificationReceipt {
                         "physicalLocation": {
                             "artifactLocation": { "uri": v.source_file }
                         }
-                    }]
+                    }],
+                    "properties": {
+                        "unlowered_clause_count": v.unlowered_clause_count,
+                        "theorem_strength": v.theorem_strength.map(TheoremStrength::as_str),
+                    }
                 })
             })
             .collect();
@@ -347,6 +426,12 @@ impl VerificationReceipt {
                         "informationUri": "https://github.com/dkropachev/cpp-contracts",
                         "version": env!("CARGO_PKG_VERSION")
                     }
+                },
+                "properties": {
+                    "overall_status": self.overall_status.to_string(),
+                    "unlowered_clause_count": self.unlowered_clause_count,
+                    "structural_ast_audit_count": self.structural_ast_audit_count,
+                    "semantic_vc_proved_count": self.semantic_vc_proved_count,
                 },
                 "results": results
             }]

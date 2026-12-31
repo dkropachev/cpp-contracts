@@ -173,7 +173,8 @@ namespace cpp_contract_sidecars {{
 //@ target post_completion
 //@ bind {{"id":"clang:1111111111111111111111111111111111111111111111111111111111111111","canonical_signature":"void (struct ring_state *, struct ring_req *, int32_t)","owner":{{"file":"src/ring_ops.c","line":{l_post},"column":{c_post},"offset":{o_post}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires r != nullptr && req != nullptr
+//@ provenance independent
+//@ requires true
 //@ ensures bounded_by_mask(cq_mask) && release_store(cq_tail)
 //@ throws false
 //@ modifies r->cqes, r->cq_tail
@@ -182,7 +183,8 @@ void post_completion(struct ring_state *r, struct ring_req *req, int32_t res);
 //@ target ring_slot_index
 //@ bind {{"id":"clang:2222222222222222222222222222222222222222222222222222222222222222","canonical_signature":"uint32_t (uint32_t, uint32_t)","owner":{{"file":"src/ring_ops.c","line":{l_idx},"column":{c_idx},"offset":{o_idx}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires mask > 0
+//@ provenance independent
+//@ requires true
 //@ ensures bounded_by_mask(mask)
 //@ throws false
 //@ modifies nothing
@@ -191,7 +193,8 @@ uint32_t ring_slot_index(uint32_t tail, uint32_t mask);
 //@ target ring_acquire_head
 //@ bind {{"id":"clang:3333333333333333333333333333333333333333333333333333333333333333","canonical_signature":"uint32_t (const struct ring_state *)","owner":{{"file":"src/ring_ops.c","line":{l_acq},"column":{c_acq},"offset":{o_acq}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires r != nullptr
+//@ provenance independent
+//@ requires true
 //@ ensures acquire_load(head)
 //@ throws false
 //@ modifies nothing
@@ -200,7 +203,8 @@ uint32_t ring_acquire_head(const struct ring_state *r);
 //@ target ring_publish_tail
 //@ bind {{"id":"clang:4444444444444444444444444444444444444444444444444444444444444444","canonical_signature":"void (struct ring_state *, uint32_t)","owner":{{"file":"src/ring_ops.c","line":{l_pub},"column":{c_pub},"offset":{o_pub}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires r != nullptr
+//@ provenance independent
+//@ requires true
 //@ ensures release_store(tail)
 //@ throws false
 //@ modifies r->tail
@@ -209,7 +213,8 @@ void ring_publish_tail(struct ring_state *r, uint32_t next);
 //@ target ring_cancel_req
 //@ bind {{"id":"clang:5555555555555555555555555555555555555555555555555555555555555555","canonical_signature":"int32_t (struct ring_state *, struct ring_node *)","owner":{{"file":"src/ring_ops.c","line":{l_can},"column":{c_can},"offset":{o_can}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires node != nullptr
+//@ provenance independent
+//@ requires true
 //@ ensures emits_value(post_completion, -125) && calls_at_least_once(post_completion) && calls_at_most_once(post_completion) && no_access_after(post_completion, buf)
 //@ throws false
 //@ modifies r->cqes, r->cq_tail
@@ -218,7 +223,8 @@ int32_t ring_cancel_req(struct ring_state *r, struct ring_node *node);
 //@ target ring_submit_req
 //@ bind {{"id":"clang:6666666666666666666666666666666666666666666666666666666666666666","canonical_signature":"int32_t (struct ring_state *, struct ring_req *)","owner":{{"file":"src/ring_ops.c","line":{l_sub},"column":{c_sub},"offset":{o_sub}}},"profiles":{{"gnu11-dev":{{}}}}}}
 //@ status ready
-//@ requires r != nullptr && req != nullptr
+//@ provenance independent
+//@ requires true
 //@ ensures calls_at_least_once(post_completion) && calls_at_most_once(post_completion) && no_access_after(post_completion, buf)
 //@ throws false
 //@ modifies r->cqes, r->cq_tail, req->buf
@@ -574,6 +580,9 @@ fn end_to_end_readonly_gnu11_c_overlay_verify_validate_slice_and_all_five_negati
     assert!(report["source_file_sha256s"]["src/ring_ops.c"].as_str().is_some());
     assert!(report["sidecar_sha256s"]["src/ring_ops.c.contracts.hpp"].as_str().is_some());
     assert_eq!(report["progress"]["discharged_by_safety"], json!(false));
+    assert_eq!(report["unlowered_clause_count"], json!(0));
+    assert_eq!(report["structural_ast_audit_count"], json!(6));
+    assert_eq!(report["semantic_vc_proved_count"], json!(0));
 
     // Independent replay against unmodified upstream + overlay must pass.
     out.clear();

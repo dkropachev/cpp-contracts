@@ -366,6 +366,8 @@ mod tests {
             },
             async_progress: None,
             antt_receipt: None,
+            theorem_strength: None,
+            unlowered_clause_count: 0,
             diagnostic: Some("ok".into()),
         }
     }

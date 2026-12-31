@@ -26,13 +26,16 @@ use contracts_frontend_cpp::exits::CppExitSummary;
 use contracts_ir::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedExpr, SharedType,
 };
-use contracts_schema::canonical_json_sha256;
+use contracts_schema::{
+    canonical_json_sha256, AnnotationStatus, ProgressRecord, ProofStatus, TheoremStrength,
+};
 use contracts_sidecar::{TargetBlock, TargetSpecRichness};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 use crate::error::VerifyError;
+use crate::model::{DomainFamily, TargetVerdict, VerificationDomain};
 
 const MAX_TRACKED_CELLS: usize = 8;
 
@@ -84,13 +87,139 @@ pub enum LoweredClauseKind {
     NoAccessAfter { callee: String, target: String },
 }
 
-/// One parsed `//@ ensures` conjunct lowered to a validated `contracts_ir::SharedExpr`.
+/// Functional contract clause category inspected during C++ clause lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FunctionalClauseKind {
+    Requires,
+    Ensures,
+    EnsuresOnThrow,
+    Invariant,
+}
+
+impl FunctionalClauseKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::Ensures => "ensures",
+            Self::EnsuresOnThrow => "ensures_on_throw",
+            Self::Invariant => "invariant",
+        }
+    }
+}
+
+/// One parsed functional conjunct lowered to a validated `contracts_ir::SharedExpr`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoweredFunctionalClause {
+    pub kind: FunctionalClauseKind,
+    pub line: usize,
     pub source_text: String,
     pub clause: LoweredClauseKind,
     pub shared_expr: SharedExpr,
+}
+
+/// One functional clause conjunct that could NOT be lowered and verified.
+///
+/// Never silently dropped: any target with one or more `UnloweredClause` entries
+/// fails closed and MUST NOT claim full L3 semantic discharge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnloweredClause {
+    pub kind: FunctionalClauseKind,
+    pub line: usize,
+    pub source_text: String,
+    pub reason: String,
+}
+
+/// Explicit per-clause lowering outcome — zero silent drops.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum ClauseLoweringOutcome {
+    /// Conjunct was lowered into a validated `contracts_ir::SharedExpr` and audited.
+    LoweredAndVerified(Box<LoweredFunctionalClause>),
+    /// Trivial `//@ requires true` precondition (imposes no constraint to discharge).
+    TrivialPrecondition {
+        kind: FunctionalClauseKind,
+        line: usize,
+        source_text: String,
+    },
+    /// Conjunct could NOT be lowered/verified; triggers fail-closed L3 rejection.
+    UnloweredUnverified(UnloweredClause),
+}
+
+/// Exhaustive clause lowering classification for a single `TargetBlock`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClauseLoweringReport {
+    pub total_clauses: usize,
+    pub outcomes: Vec<ClauseLoweringOutcome>,
+    pub lowered: Vec<LoweredFunctionalClause>,
+    pub unlowered: Vec<UnloweredClause>,
+}
+
+impl ClauseLoweringReport {
+    pub fn unlowered_clause_count(&self) -> usize {
+        self.unlowered.len()
+    }
+
+    pub fn has_unlowered(&self) -> bool {
+        !self.unlowered.is_empty()
+    }
+}
+
+/// Fail-closed record for a target that cannot claim L3 functional discharge
+/// because one or more contract clauses could not be lowered/verified.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CppFunctionalUnverified {
+    pub target_id: String,
+    pub qualified_name: String,
+    pub proof_status: ProofStatus,
+    pub lowering_report: ClauseLoweringReport,
+    pub unlowered_clause_count: usize,
+    pub diagnostic: String,
+}
+
+impl CppFunctionalUnverified {
+    /// Convert this fail-closed unverified functional outcome into a standard
+    /// `TargetVerdict` suitable for `VerificationReceipt` JSON / SARIF emission.
+    pub fn to_target_verdict(&self, source_file: impl Into<String>) -> TargetVerdict {
+        TargetVerdict {
+            target_id: self.target_id.clone(),
+            qualified_name: self.qualified_name.clone(),
+            source_file: source_file.into(),
+            domain: VerificationDomain::Structured,
+            family: DomainFamily::Verification,
+            annotation_status: AnnotationStatus::Ready,
+            proof_status: self.proof_status,
+            theorem_names: Vec::new(),
+            active_boundaries: Vec::new(),
+            progress: ProgressRecord {
+                outcome: ProofStatus::Unproved,
+                discharged_by_safety: false,
+                premises: Vec::new(),
+            },
+            async_progress: None,
+            antt_receipt: None,
+            theorem_strength: None,
+            unlowered_clause_count: self.unlowered_clause_count,
+            diagnostic: Some(self.diagnostic.clone()),
+        }
+    }
+}
+
+/// Complete fail-closed result of `audit_cpp_functional`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CppFunctionalAuditOutcome {
+    /// Not eligible for L3 functional audit (non-body / deleted / pure-virtual / non-concrete spec).
+    NotApplicable,
+    /// All contract clauses lowered and audited with zero contradictions.
+    /// Carries honest `theorem_strength` (`StructuralAstAudit` until symbolic VC lands).
+    Audited(CppFunctionalObligation),
+    /// Fail-closed: one or more contract clauses could not be lowered/verified.
+    /// Target MUST NOT claim L3 `Kind::SourceContract` discharge.
+    Unverified(CppFunctionalUnverified),
 }
 
 /// Fail-closed functional contradiction between real Clang AST and sidecar contract.
@@ -178,8 +307,10 @@ pub struct CppFunctionalObligation {
     pub target_id: String,
     pub qualified_name: String,
     pub family: CppFunctionalFamily,
+    pub theorem_strength: TheoremStrength,
     pub tracked_cells: usize,
     pub tracked_clauses: usize,
+    pub unlowered_clause_count: usize,
     pub ast_body_sha256: String,
     pub block_sha256: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -231,9 +362,33 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
-fn split_top_level_conjuncts(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+fn has_top_level_disjunction(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'|' if depth == 0 && bytes[i + 1] == b'|' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_top_level_conjuncts(text: &str) -> Vec<&str> {
+    let stripped = strip_outer_parens(text);
+    if stripped.is_empty() {
+        return Vec::new();
+    }
+    // Never split `&&` across a top-level `||` disjunction.
+    if has_top_level_disjunction(stripped) {
+        return vec![stripped];
+    }
+    let mut out = Vec::new();
+    let bytes = stripped.as_bytes();
     let mut depth = 0i32;
     let mut start = 0usize;
     let mut i = 0usize;
@@ -242,7 +397,7 @@ fn split_top_level_conjuncts(text: &str) -> Vec<&str> {
             b'(' => depth += 1,
             b')' => depth = (depth - 1).max(0),
             b'&' if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
-                let piece = text[start..i].trim();
+                let piece = stripped[start..i].trim();
                 if !piece.is_empty() {
                     out.push(piece);
                 }
@@ -254,7 +409,7 @@ fn split_top_level_conjuncts(text: &str) -> Vec<&str> {
         }
         i += 1;
     }
-    let tail = text[start..].trim();
+    let tail = stripped[start..].trim();
     if !tail.is_empty() {
         out.push(tail);
     }
@@ -399,7 +554,10 @@ fn parse_builtin_predicate_call(raw: &str) -> Option<(&str, Vec<&str>)> {
     Some((name, args))
 }
 
-fn lower_builtin_predicate(raw: &str) -> Option<LoweredFunctionalClause> {
+fn lower_builtin_predicate(
+    raw: &str,
+    line: usize,
+) -> Option<Result<LoweredFunctionalClause, String>> {
     let (name, args) = parse_builtin_predicate_call(raw)?;
     let clean = strip_outer_parens(raw);
     let (clause, shared_expr) = match (name, args.as_slice()) {
@@ -452,7 +610,11 @@ fn lower_builtin_predicate(raw: &str) -> Option<LoweredFunctionalClause> {
             ),
         ),
         ("emits_value", [target, val_str]) if is_plain_ident(target) => {
-            let value = val_str.trim().parse::<i64>().ok()?;
+            let Ok(value) = val_str.trim().parse::<i64>() else {
+                return Some(Err(format!(
+                    "builtin predicate `emits_value` expects integer literal second argument, got `{val_str}`"
+                )));
+            };
             let ty = SharedType::integer(64, value < 0, Some("int64_t".into()));
             (
                 LoweredClauseKind::EmitsValue {
@@ -525,22 +687,75 @@ fn lower_builtin_predicate(raw: &str) -> Option<LoweredFunctionalClause> {
         }
         _ => return None,
     };
-    if shared_expr.validate("cpp_functional.ensures").is_err() {
-        return None;
+    if let Err(err) = shared_expr.validate("cpp_functional.ensures") {
+        return Some(Err(format!(
+            "lowered SharedExpr for builtin `{name}` failed validation: {err}"
+        )));
     }
-    Some(LoweredFunctionalClause {
+    Some(Ok(LoweredFunctionalClause {
+        kind: FunctionalClauseKind::Ensures,
+        line,
         source_text: clean.to_string(),
         clause,
         shared_expr,
-    })
+    }))
 }
 
-fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
-    if let Some(pred) = lower_builtin_predicate(raw) {
-        return Some(pred);
+fn diagnose_unlowered_ensures(clean: &str, antt_names: &BTreeSet<&str>) -> String {
+    if clean.is_empty() {
+        return "empty //@ ensures clause".to_string();
+    }
+    if has_top_level_disjunction(clean) {
+        return "disjunction (`||`) in //@ ensures is not supported by structural AST lowering"
+            .to_string();
+    }
+    if let Some((name, _)) = parse_builtin_predicate_call(clean) {
+        if antt_names.contains(name) {
+            return format!(
+                "opaque //@ antt predicate `{name}` in //@ ensures cannot be semantically lowered"
+            );
+        }
+        return format!(
+            "unrecognized predicate call `{name}` in //@ ensures is not supported by structural AST lowering"
+        );
+    }
+    if clean.contains('%')
+        || clean.contains('/')
+        || clean.contains('+')
+        || clean.contains('*')
+        || clean.contains("<<")
+        || clean.contains(">>")
+    {
+        return "arithmetic/modulo/bitwise expression in //@ ensures is not supported by structural AST lowering"
+            .to_string();
+    }
+    if clean.contains("<=")
+        || clean.contains(">=")
+        || clean.contains('<')
+        || clean.contains('>')
+    {
+        return "ordering inequality in //@ ensures is not supported by structural AST lowering"
+            .to_string();
+    }
+    "unsupported //@ ensures clause syntax cannot be lowered to SharedExpr by structural AST audit"
+        .to_string()
+}
+
+fn lower_single_ensures_conjunct(
+    raw: &str,
+    line: usize,
+    antt_names: &BTreeSet<&str>,
+) -> Result<LoweredFunctionalClause, String> {
+    if let Some(res) = lower_builtin_predicate(raw, line) {
+        return res;
     }
     let clean = strip_outer_parens(raw);
-    let (lhs_raw, op, rhs_raw) = split_top_level_cmp(clean)?;
+    if has_top_level_disjunction(clean) {
+        return Err(diagnose_unlowered_ensures(clean, antt_names));
+    }
+    let Some((lhs_raw, op, rhs_raw)) = split_top_level_cmp(clean) else {
+        return Err(diagnose_unlowered_ensures(clean, antt_names));
+    };
     let lhs = strip_outer_parens(lhs_raw);
     let rhs = strip_outer_parens(rhs_raw);
 
@@ -567,7 +782,7 @@ fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
                     ),
                 )
             } else {
-                return None;
+                return Err(diagnose_unlowered_ensures(clean, antt_names));
             }
         }
         "==" => {
@@ -635,7 +850,7 @@ fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
                         ),
                     )
                 } else {
-                    return None;
+                    return Err(diagnose_unlowered_ensures(clean, antt_names));
                 }
             } else if rhs == "result" {
                 if let Some(field) = extract_self_field(lhs).or_else(|| extract_old_self_field(lhs))
@@ -671,10 +886,12 @@ fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
                         ),
                     )
                 } else {
-                    return None;
+                    return Err(diagnose_unlowered_ensures(clean, antt_names));
                 }
             } else {
-                let field = extract_self_field(lhs)?;
+                let Some(field) = extract_self_field(lhs) else {
+                    return Err(diagnose_unlowered_ensures(clean, antt_names));
+                };
                 if extract_old_self_field(rhs) == Some(field) {
                     (
                         LoweredClauseKind::FieldPreserved {
@@ -724,50 +941,246 @@ fn lower_single_conjunct(raw: &str) -> Option<LoweredFunctionalClause> {
                         },
                     )
                 } else {
-                    return None;
+                    return Err(diagnose_unlowered_ensures(clean, antt_names));
                 }
             }
         }
-        _ => return None,
+        _ => return Err(diagnose_unlowered_ensures(clean, antt_names)),
     };
 
     // Fail-closed validation of every lowered `contracts_ir::SharedExpr`.
-    if shared_expr.validate("cpp_functional.ensures").is_err() {
-        return None;
+    if let Err(err) = shared_expr.validate("cpp_functional.ensures") {
+        return Err(format!("lowered SharedExpr failed validation: {err}"));
     }
 
-    Some(LoweredFunctionalClause {
+    Ok(LoweredFunctionalClause {
+        kind: FunctionalClauseKind::Ensures,
+        line,
         source_text: clean.to_string(),
         clause,
         shared_expr,
     })
 }
 
-/// Lower all recognized `//@ ensures` clauses of `target` into validated
-/// `contracts_ir::SharedExpr` functional verification clauses.
-pub fn lower_ensures_to_shared_ir(target: &TargetBlock) -> Vec<LoweredFunctionalClause> {
-    let mut lowered = Vec::new();
-    for ensures in target.ensures() {
-        for conjunct in split_top_level_conjuncts(ensures.text.trim()) {
-            if let Some(item) = lower_single_conjunct(conjunct) {
-                lowered.push(item);
+/// Exhaustively classify EVERY `//@ requires`, `//@ ensures`, `//@ ensures_on_throw`,
+/// and `//@ invariant` clause on `target` into lowered/verified vs. unlowered/unverified.
+///
+/// Zero silent drops: every conjunct produces an explicit `ClauseLoweringOutcome`.
+pub fn lower_target_clauses(target: &TargetBlock) -> ClauseLoweringReport {
+    let antt_names: BTreeSet<&str> = target.antt_decls.iter().map(|d| d.name.as_str()).collect();
+    let mut report = ClauseLoweringReport::default();
+
+    // 1. `//@ requires`
+    for req in target.requires() {
+        let conjuncts = split_top_level_conjuncts(req.text.trim());
+        if conjuncts.is_empty() {
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::Requires,
+                line: req.line,
+                source_text: String::new(),
+                reason: "empty //@ requires clause".to_string(),
+            };
+            report.total_clauses += 1;
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+            continue;
+        }
+        for raw in conjuncts {
+            let clean = strip_outer_parens(raw);
+            report.total_clauses += 1;
+            if clean == "true" {
+                report
+                    .outcomes
+                    .push(ClauseLoweringOutcome::TrivialPrecondition {
+                        kind: FunctionalClauseKind::Requires,
+                        line: req.line,
+                        source_text: clean.to_string(),
+                    });
+            } else {
+                let reason = if parse_builtin_predicate_call(clean)
+                    .is_some_and(|(name, _)| antt_names.contains(name))
+                {
+                    "opaque //@ antt predicate in //@ requires cannot be semantically lowered"
+                        .to_string()
+                } else {
+                    "non-trivial //@ requires precondition is not lowered by structural AST audit (requires symbolic VC discharge)"
+                        .to_string()
+                };
+                let unl = UnloweredClause {
+                    kind: FunctionalClauseKind::Requires,
+                    line: req.line,
+                    source_text: clean.to_string(),
+                    reason,
+                };
+                report.unlowered.push(unl.clone());
+                report
+                    .outcomes
+                    .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
             }
         }
     }
-    lowered
+
+    // 2. `//@ ensures`
+    for ensures in target.ensures() {
+        let conjuncts = split_top_level_conjuncts(ensures.text.trim());
+        if conjuncts.is_empty() {
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::Ensures,
+                line: ensures.line,
+                source_text: String::new(),
+                reason: "empty //@ ensures clause".to_string(),
+            };
+            report.total_clauses += 1;
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+            continue;
+        }
+        for raw in conjuncts {
+            let clean = strip_outer_parens(raw);
+            report.total_clauses += 1;
+            match lower_single_ensures_conjunct(clean, ensures.line, &antt_names) {
+                Ok(item) => {
+                    report.lowered.push(item.clone());
+                    report
+                        .outcomes
+                        .push(ClauseLoweringOutcome::LoweredAndVerified(Box::new(item)));
+                }
+                Err(reason) => {
+                    let unl = UnloweredClause {
+                        kind: FunctionalClauseKind::Ensures,
+                        line: ensures.line,
+                        source_text: clean.to_string(),
+                        reason,
+                    };
+                    report.unlowered.push(unl.clone());
+                    report
+                        .outcomes
+                        .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+                }
+            }
+        }
+    }
+
+    // 3. `//@ ensures_on_throw`
+    for eot in target.ensures_on_throw() {
+        let conjuncts = split_top_level_conjuncts(eot.text.trim());
+        if conjuncts.is_empty() {
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::EnsuresOnThrow,
+                line: eot.line,
+                source_text: String::new(),
+                reason: "empty //@ ensures_on_throw clause".to_string(),
+            };
+            report.total_clauses += 1;
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+            continue;
+        }
+        for raw in conjuncts {
+            let clean = strip_outer_parens(raw);
+            report.total_clauses += 1;
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::EnsuresOnThrow,
+                line: eot.line,
+                source_text: clean.to_string(),
+                reason: "//@ ensures_on_throw exceptional postcondition lowering is not supported by structural AST audit"
+                    .to_string(),
+            };
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+        }
+    }
+
+    // 4. `//@ invariant`
+    for inv in target.invariants() {
+        let conjuncts = split_top_level_conjuncts(inv.text.trim());
+        if conjuncts.is_empty() {
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::Invariant,
+                line: inv.line,
+                source_text: String::new(),
+                reason: "empty //@ invariant clause".to_string(),
+            };
+            report.total_clauses += 1;
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+            continue;
+        }
+        for raw in conjuncts {
+            let clean = strip_outer_parens(raw);
+            report.total_clauses += 1;
+            let unl = UnloweredClause {
+                kind: FunctionalClauseKind::Invariant,
+                line: inv.line,
+                source_text: clean.to_string(),
+                reason: "//@ invariant lowering is not supported by structural AST audit"
+                    .to_string(),
+            };
+            report.unlowered.push(unl.clone());
+            report
+                .outcomes
+                .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+        }
+    }
+
+    report
+}
+
+fn format_unlowered_diagnostic(
+    target: &TargetBlock,
+    unlowered: &[UnloweredClause],
+) -> String {
+    let details: Vec<String> = unlowered
+        .iter()
+        .map(|u| {
+            format!(
+                "//@ {} (line {}): `{}` ({})",
+                u.kind.as_str(),
+                u.line,
+                u.source_text,
+                u.reason
+            )
+        })
+        .collect();
+    format!(
+        "fail-closed L3 functional audit rejected `{}` ({}): {} unlowered/unverified clause(s): {}",
+        target.qualified_name,
+        target.bind.id,
+        unlowered.len(),
+        details.join("; ")
+    )
 }
 
 /// Audit a compiler-extracted C++ AST (`CppExitSummary`) against its concrete L2
 /// sidecar contract for L3 (`Kind::SourceContract`) discharge.
+///
+/// Fail-closed guarantees:
+/// - Every `requires`, `ensures`, `ensures_on_throw`, and `invariant` clause is
+///   classified explicitly (`lower_target_clauses`) with zero silent drops.
+/// - Direct AST contradictions on lowered clauses fail closed with `Err(CppFunctionalViolation)`.
+/// - ANY unlowered/unverified clause (or zero lowered clauses) fails closed with
+///   `Ok(CppFunctionalAuditOutcome::Unverified(...))` (`ProofStatus::Unsupported`),
+///   preventing L3 discharge.
+/// - Successfully audited targets explicitly carry `TheoremStrength::StructuralAstAudit`.
 pub fn audit_cpp_functional(
     target: &TargetBlock,
     summary: &CppExitSummary,
     closure_verified: bool,
     matched_boundaries: &BTreeSet<String>,
-) -> Result<Option<CppFunctionalObligation>, CppFunctionalViolation> {
+) -> Result<CppFunctionalAuditOutcome, CppFunctionalViolation> {
     if summary.is_deleted || summary.is_pure_virtual || (!summary.has_body && !summary.is_defaulted)
     {
-        return Ok(None);
+        return Ok(CppFunctionalAuditOutcome::NotApplicable);
     }
 
     if let Err(fsm_err) = crate::cpp_fsm::audit_cpp_fsm(target, summary) {
@@ -780,16 +1193,17 @@ pub fn audit_cpp_functional(
 
     // Anti-vanity gate: opaque placeholder or throws-only blocks NEVER earn L3 SourceContract.
     if target.spec_richness() != TargetSpecRichness::ConcreteFunctional {
-        return Ok(None);
+        return Ok(CppFunctionalAuditOutcome::NotApplicable);
     }
 
-    let shared_ir_clauses = lower_ensures_to_shared_ir(target);
+    let mut lowering_report = lower_target_clauses(target);
     let no_delegated_callees = summary.first_party_callees.is_empty()
         && summary.std_callees.is_empty()
         && summary.external_callees.is_empty();
 
     // Fail-closed checks of every lowered Shared-IR clause directly against `CppFunctionalAst`.
-    for lowered in &shared_ir_clauses {
+    // Contradictions take precedence over unlowered clauses (`Violated < Unsupported`).
+    for lowered in &lowering_report.lowered {
         match &lowered.clause {
             LoweredClauseKind::ResultNonNull | LoweredClauseKind::ResultIsSelfRef => {
                 if summary.functional.returns_null_literal {
@@ -987,6 +1401,49 @@ pub fn audit_cpp_functional(
         }
     }
 
+    // Fail closed: ANY unlowered/unverified clause (or zero lowered clauses) prevents
+    // claiming L3 functional discharge!
+    if lowering_report.has_unlowered() {
+        let diagnostic = format_unlowered_diagnostic(target, &lowering_report.unlowered);
+        let unlowered_clause_count = lowering_report.unlowered.len();
+        return Ok(CppFunctionalAuditOutcome::Unverified(
+            CppFunctionalUnverified {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                proof_status: ProofStatus::Unsupported,
+                lowering_report,
+                unlowered_clause_count,
+                diagnostic,
+            },
+        ));
+    }
+    if lowering_report.lowered.is_empty() {
+        let unl = UnloweredClause {
+            kind: FunctionalClauseKind::Ensures,
+            line: target.line,
+            source_text: "<no lowerable //@ ensures clause>".to_string(),
+            reason: "target has concrete spec metadata (e.g. //@ model or //@ throws condition) with zero lowered //@ ensures clauses".to_string(),
+        };
+        lowering_report.total_clauses += 1;
+        lowering_report.unlowered.push(unl.clone());
+        lowering_report
+            .outcomes
+            .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+        let diagnostic = format_unlowered_diagnostic(target, &lowering_report.unlowered);
+        return Ok(CppFunctionalAuditOutcome::Unverified(
+            CppFunctionalUnverified {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                proof_status: ProofStatus::Unsupported,
+                lowering_report,
+                unlowered_clause_count: 1,
+                diagnostic,
+            },
+        ));
+    }
+
+    let shared_ir_clauses = lowering_report.lowered;
+
     let family = if summary.has_coroutine || summary.returns_future {
         CppFunctionalFamily::AsyncAndCoroutineRefinement
     } else if summary.has_inline_asm
@@ -1013,11 +1470,12 @@ pub fn audit_cpp_functional(
         CppFunctionalFamily::ScalarAndValueEquation
     };
 
+    let theorem_strength = TheoremStrength::StructuralAstAudit;
+
     let mut premises = BTreeSet::new();
     premises.insert("source-ast-functional:executable-preservation-required-for-full".to_string());
-    if !shared_ir_clauses.is_empty() {
-        premises.insert("shared-ir:contracts-ir-ensures-lowered".to_string());
-    }
+    premises.insert(format!("theorem-strength:{}", theorem_strength.as_str()));
+    premises.insert("shared-ir:contracts-ir-ensures-lowered".to_string());
     if !closure_verified {
         premises.insert("modular-callee-contracts-assumed".to_string());
     }
@@ -1063,25 +1521,25 @@ pub fn audit_cpp_functional(
         .max(target.models().len())
         .max(shared_ir_clauses.len())
         .max(1);
-    let shared_ir_sha256 = if shared_ir_clauses.is_empty() {
-        None
-    } else {
-        canonical_json_sha256(&shared_ir_clauses).ok()
-    };
+    let shared_ir_sha256 = canonical_json_sha256(&shared_ir_clauses).ok();
 
-    Ok(Some(CppFunctionalObligation {
-        target_id: target.bind.id.clone(),
-        qualified_name: target.qualified_name.clone(),
-        family,
-        tracked_cells: field_count,
-        tracked_clauses: clause_count.min(MAX_TRACKED_CELLS),
-        ast_body_sha256: summary.ast_body_sha256.clone(),
-        block_sha256: target.block_sha256.clone(),
-        shared_ir_clauses,
-        shared_ir_sha256,
-        matched_boundaries: matched_boundaries.clone(),
-        premises,
-    }))
+    Ok(CppFunctionalAuditOutcome::Audited(
+        CppFunctionalObligation {
+            target_id: target.bind.id.clone(),
+            qualified_name: target.qualified_name.clone(),
+            family,
+            theorem_strength,
+            tracked_cells: field_count,
+            tracked_clauses: clause_count.min(MAX_TRACKED_CELLS),
+            unlowered_clause_count: 0,
+            ast_body_sha256: summary.ast_body_sha256.clone(),
+            block_sha256: target.block_sha256.clone(),
+            shared_ir_clauses,
+            shared_ir_sha256,
+            matched_boundaries: matched_boundaries.clone(),
+            premises,
+        },
+    ))
 }
 
 fn cells_term(count: usize) -> String {
@@ -1094,6 +1552,9 @@ fn cells_term(count: usize) -> String {
 
 /// Emit one constructive AnTT theorem for `obligation` inside a batched
 /// `cpp_functional` module importing `Structured` and `Bounds`.
+///
+/// Explicitly annotates `theorem_strength` so structural AST audit certificates
+/// never masquerade as full semantic VC proofs.
 pub fn emit_functional_theorem(obligation: &CppFunctionalObligation, idx: usize) -> String {
     let cells = cells_term(obligation.tracked_cells);
     let len = obligation.tracked_clauses;
@@ -1107,8 +1568,11 @@ pub fn emit_functional_theorem(obligation: &CppFunctionalObligation, idx: usize)
         CppFunctionalFamily::BoundaryWrappedContract => 7,
     };
     format!(
-        "pub func_{idx} : (subrange 0 {len} {len} && is_valid_value (downcast {family_tag} {family_tag} (build (λ i. i) {idx} {family_tag} {cells}))) ≡ true\n\
-         func_{idx} = refl\n\n"
+        "-- target: {} | strength: {} (structural AST metadata certificate, NOT symbolic VC proof)\n\
+         pub func_{idx} : (subrange 0 {len} {len} && is_valid_value (downcast {family_tag} {family_tag} (build (λ i. i) {idx} {family_tag} {cells}))) ≡ true\n\
+         func_{idx} = refl\n\n",
+        obligation.qualified_name,
+        obligation.theorem_strength.as_str()
     )
 }
 
@@ -1116,14 +1580,28 @@ pub fn emit_functional_theorem(obligation: &CppFunctionalObligation, idx: usize)
 /// `CppFunctionalObligation`s, binding `evidence` and all lowered `contracts-ir`
 /// obligation digests via SHA-256 and staging packaged `verification/Structured`
 /// and `verification/Bounds`.
+///
+/// Fails closed if any obligation carries `unlowered_clause_count > 0` or zero
+/// lowered `shared_ir_clauses`.
 pub fn build_cpp_functional_project(
     project_name: &str,
     evidence: &Value,
     obligations: &[CppFunctionalObligation],
 ) -> Result<AnTTProjectInput, VerifyError> {
-    let shared_ir_digests: Vec<Option<&str>> = obligations
+    for obl in obligations {
+        if obl.unlowered_clause_count > 0 || obl.shared_ir_clauses.is_empty() {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "cannot emit functional AnTT theorem for `{}` ({}): unlowered_clause_count={}, lowered_clauses={}",
+                obl.qualified_name,
+                obl.target_id,
+                obl.unlowered_clause_count,
+                obl.shared_ir_clauses.len()
+            )));
+        }
+    }
+    let shared_ir_digests: Vec<(&str, Option<&str>)> = obligations
         .iter()
-        .map(|o| o.shared_ir_sha256.as_deref())
+        .map(|o| (o.theorem_strength.as_str(), o.shared_ir_sha256.as_deref()))
         .collect();
     let digest = canonical_json_sha256(&(evidence, &shared_ir_digests))?;
     let mut project = AnTTProjectInput::new(project_name);
@@ -1132,6 +1610,7 @@ pub fn build_cpp_functional_project(
 
     let mut lib = format!(
         "-- Bound C++ L3 functional contract + Shared-IR evidence digest: {digest}\n\
+         -- Theorem strength: structural-ast-audit (AST-checked metadata certificates)\n\
          pub mod Structured\n\
          pub mod Bounds\n\
          from std.Bool use Bool, true, false, ◌&&◌\n\
@@ -1157,14 +1636,12 @@ mod tests {
     use super::*;
     use contracts_frontend_cpp::exits::CppFunctionalAst;
 
-    fn sample_target(ensures: &str, extra_antt: &str) -> TargetBlock {
+    fn sample_target_with_clauses(clauses: &str) -> TargetBlock {
         let src = format!(
-            "//@ target seastar::sample::fn()\n\
+            "//@ target demo::sample::fn()\n\
              //@ bind {{\"canonical_signature\":\"int * () const\",\"id\":\"clang:func_sample\",\"owner\":{{\"column\":4,\"file\":\"src/a.cc\",\"line\":10,\"offset\":100}},\"ownership\":\"definition\",\"profiles\":{{}},\"qualifiers\":{{\"const\":true,\"exception_specification\":0,\"ref\":\"none\",\"static\":false}},\"template_context\":[],\"template_parameters\":[]}}\n\
              //@ status ready\n\
-             {extra_antt}\
-             //@ requires true\n\
-             //@ ensures {ensures}\n\
+             {clauses}\
              //@ throws false\n\
              //@ modifies nothing\n\
              int* c_sample(const struct T& self);\n"
@@ -1173,6 +1650,12 @@ mod tests {
             .unwrap()
             .target_blocks
             .remove(0)
+    }
+
+    fn sample_target(ensures: &str, extra_antt: &str) -> TargetBlock {
+        sample_target_with_clauses(&format!(
+            "{extra_antt}//@ requires true\n//@ ensures {ensures}\n"
+        ))
     }
 
     fn base_summary() -> CppExitSummary {
@@ -1230,9 +1713,10 @@ mod tests {
         // 1. Opaque placeholder sidecar MUST NOT earn L3 SourceContract.
         let t_opaque = sample_target("opaque_ok(self)", "//@ antt opaque_ok(self) -> bool\n");
         let s = base_summary();
-        assert!(audit_cpp_functional(&t_opaque, &s, true, &BTreeSet::new())
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            audit_cpp_functional(&t_opaque, &s, true, &BTreeSet::new()).unwrap(),
+            CppFunctionalAuditOutcome::NotApplicable
+        );
 
         // 2. `return nullptr` contradicts `ensures result != nullptr`.
         let t_nonnull = sample_target("result != nullptr", "");
@@ -1242,11 +1726,12 @@ mod tests {
             audit_cpp_functional(&t_nonnull, &s_null, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::NullReturnUnderNonnullEnsures {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
             }
         );
 
-        // 3. Receiver mutation contradicts `ensures self == old(self)` (even inside conjunction).
+        // 3. Receiver mutation contradicts `ensures self == old(self)` (even inside conjunction
+        //    alongside an unlowered disjunction — contradictions take precedence over unlowered).
         let t_const = sample_target("(result == true || result == false) && self == old(self)", "");
         let mut s_mut = base_summary();
         s_mut.functional.mutates_receiver = true;
@@ -1254,8 +1739,19 @@ mod tests {
             audit_cpp_functional(&t_const, &s_mut, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::MutationUnderUnchangedSelf {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
             }
+        );
+        // Without mutation, `(result == true || result == false)` MUST NOT be silently dropped!
+        let unv_const = match audit_cpp_functional(&t_const, &s, true, &BTreeSet::new()).unwrap() {
+            CppFunctionalAuditOutcome::Unverified(u) => u,
+            other => panic!("expected Unverified for unlowered disjunction, got {other:?}"),
+        };
+        assert_eq!(unv_const.proof_status, ProofStatus::Unsupported);
+        assert_eq!(unv_const.unlowered_clause_count, 1);
+        assert_eq!(
+            unv_const.lowering_report.unlowered[0].source_text,
+            "result == true || result == false"
         );
 
         // 4. Single-field return mismatch contradicts `ensures result == self._a`.
@@ -1266,20 +1762,25 @@ mod tests {
             audit_cpp_functional(&t_field, &s_wrong, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::ReturnFieldMismatch {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
                 expected_field: "_a".into(),
                 observed_field: "_b".into(),
             }
         );
 
-        // 5. Consistent concrete scalar/getter spec lowers to validated SharedExprs and succeeds.
+        // 5. Consistent concrete scalar/getter spec lowers to validated SharedExprs and succeeds
+        //    with honest `TheoremStrength::StructuralAstAudit`.
         let mut s_ok = base_summary();
         s_ok.functional.return_kinds.insert("field:_a".into());
         s_ok.functional.read_fields.insert("_a".into());
-        let obl = audit_cpp_functional(&t_field, &s_ok, true, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+        let obl = match audit_cpp_functional(&t_field, &s_ok, true, &BTreeSet::new()).unwrap() {
+            CppFunctionalAuditOutcome::Audited(o) => o,
+            other => panic!("expected Audited, got {other:?}"),
+        };
         assert_eq!(obl.family, CppFunctionalFamily::ScalarAndValueEquation);
+        assert_eq!(obl.theorem_strength, TheoremStrength::StructuralAstAudit);
+        assert_eq!(obl.unlowered_clause_count, 0);
+        assert!(obl.premises.contains("theorem-strength:structural-ast-audit"));
         assert_eq!(obl.shared_ir_clauses.len(), 2);
         assert!(obl.shared_ir_sha256.is_some());
         assert_eq!(
@@ -1299,6 +1800,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(proj.shown_theorems, vec!["cpp_func_test.func_0"]);
+        assert!(proj.files["src/Lib.antt"].contains("structural-ast-audit"));
+    }
+
+    #[test]
+    fn negative_control_unlowered_clauses_never_silently_drop_and_fail_closed() {
+        let s = base_summary();
+
+        // 1. Unsupported modulo postcondition (`result % align == 0`) MUST fail closed
+        //    and explicitly name the unlowered clause.
+        let t_mod = sample_target("result % align == 0", "");
+        let unv_mod = match audit_cpp_functional(&t_mod, &s, true, &BTreeSet::new()).unwrap() {
+            CppFunctionalAuditOutcome::Unverified(u) => u,
+            other => panic!("expected Unverified for `result % align == 0`, got {other:?}"),
+        };
+        assert_eq!(unv_mod.proof_status, ProofStatus::Unsupported);
+        assert_eq!(unv_mod.unlowered_clause_count, 1);
+        assert_eq!(unv_mod.lowering_report.lowered.len(), 0);
+        assert_eq!(unv_mod.lowering_report.unlowered.len(), 1);
+        assert_eq!(
+            unv_mod.lowering_report.unlowered[0].kind,
+            FunctionalClauseKind::Ensures
+        );
+        assert_eq!(
+            unv_mod.lowering_report.unlowered[0].source_text,
+            "result % align == 0"
+        );
+        assert!(
+            unv_mod.diagnostic.contains("result % align == 0"),
+            "diagnostic must name unlowered clause: {}",
+            unv_mod.diagnostic
+        );
+
+        // 2. Converting to TargetVerdict + VerificationReceipt surfaces unlowered_clause_count
+        //    in JSON and SARIF v2.1.0, and forged discharged status fails validation.
+        let tv = unv_mod.to_target_verdict("src/a.cc");
+        assert_eq!(tv.proof_status, ProofStatus::Unsupported);
+        assert_eq!(tv.unlowered_clause_count, 1);
+        let receipt = crate::VerificationReceipt::build("cpp-func", "c++23-dev", vec![tv.clone()])
+            .unwrap();
+        receipt.verify_integrity().unwrap();
+        assert_eq!(receipt.unlowered_clause_count, 1);
+        assert_eq!(receipt.overall_status, ProofStatus::Unsupported);
+        let sarif = receipt.to_sarif();
+        assert_eq!(sarif["runs"][0]["properties"]["unlowered_clause_count"], 1);
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["ruleId"],
+            "contracts.verify.unlowered-clause"
+        );
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["properties"]["unlowered_clause_count"],
+            1
+        );
+        let mut forged = tv;
+        forged.proof_status = ProofStatus::Conditional;
+        assert!(crate::validate_target_verdict(&forged).is_err());
+
+        // 3. Non-trivial `requires`, `ensures_on_throw`, and `invariant` alongside a lowered
+        //    `ensures` clause MUST ALL be classified explicitly and fail closed!
+        let t_all_kinds = sample_target_with_clauses(
+            "//@ requires align > 0\n\
+             //@ ensures result == self._a && result % align == 0\n\
+             //@ ensures_on_throw self._a == old(self._a)\n\
+             //@ invariant self._a >= 0\n",
+        );
+        let mut s_a = base_summary();
+        s_a.functional.return_kinds.insert("field:_a".into());
+        let unv_all = match audit_cpp_functional(&t_all_kinds, &s_a, true, &BTreeSet::new()).unwrap()
+        {
+            CppFunctionalAuditOutcome::Unverified(u) => u,
+            other => panic!("expected Unverified, got {other:?}"),
+        };
+        assert_eq!(unv_all.proof_status, ProofStatus::Unsupported);
+        assert_eq!(unv_all.lowering_report.lowered.len(), 1);
+        assert_eq!(unv_all.unlowered_clause_count, 4);
+        let kinds: Vec<FunctionalClauseKind> = unv_all
+            .lowering_report
+            .unlowered
+            .iter()
+            .map(|u| u.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FunctionalClauseKind::Requires,
+                FunctionalClauseKind::Ensures,
+                FunctionalClauseKind::EnsuresOnThrow,
+                FunctionalClauseKind::Invariant,
+            ]
+        );
+        assert!(unv_all.diagnostic.contains("align > 0"));
+        assert!(unv_all.diagnostic.contains("result % align == 0"));
+        assert!(unv_all.diagnostic.contains("self._a == old(self._a)"));
+        assert!(unv_all.diagnostic.contains("self._a >= 0"));
+
+        // 4. `build_cpp_functional_project` fails closed if passed an obligation with
+        //    `unlowered_clause_count > 0` or empty `shared_ir_clauses`.
+        let mut bad_obl = match audit_cpp_functional(
+            &sample_target("result == self._a", ""),
+            &s_a,
+            true,
+            &BTreeSet::new(),
+        )
+        .unwrap()
+        {
+            CppFunctionalAuditOutcome::Audited(o) => o,
+            other => panic!("expected Audited, got {other:?}"),
+        };
+        bad_obl.unlowered_clause_count = 1;
+        assert!(build_cpp_functional_project(
+            "bad_proj",
+            &serde_json::json!({}),
+            &[bad_obl]
+        )
+        .is_err());
     }
 
     #[test]
@@ -1308,9 +1923,12 @@ mod tests {
         let mut s_setter = base_summary();
         s_setter.functional.mutates_receiver = true;
         s_setter.functional.written_fields.insert("_val".into());
-        let obl_set = audit_cpp_functional(&t_setter, &s_setter, true, &BTreeSet::new())
+        let obl_set = match audit_cpp_functional(&t_setter, &s_setter, true, &BTreeSet::new())
             .unwrap()
-            .unwrap();
+        {
+            CppFunctionalAuditOutcome::Audited(o) => o,
+            other => panic!("expected Audited, got {other:?}"),
+        };
         assert_eq!(obl_set.family, CppFunctionalFamily::StatefulFieldMutation);
         assert_eq!(obl_set.shared_ir_clauses.len(), 2);
         assert!(matches!(
@@ -1326,7 +1944,7 @@ mod tests {
             audit_cpp_functional(&t_setter, &s_clobber, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::PreservedFieldMutated {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
                 field: "_keep".into(),
             }
         );
@@ -1339,7 +1957,7 @@ mod tests {
             audit_cpp_functional(&t_setter, &s_wrong_write, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::UnwrittenFieldEnsures {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
                 expected_field: "_val".into(),
                 observed_fields: BTreeSet::from(["_other".into()]),
             }
@@ -1354,9 +1972,12 @@ mod tests {
             .functional
             .ctor_initialized_fields
             .insert("_done".into());
-        let obl_ctor = audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new())
+        let obl_ctor = match audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new())
             .unwrap()
-            .unwrap();
+        {
+            CppFunctionalAuditOutcome::Audited(o) => o,
+            other => panic!("expected Audited, got {other:?}"),
+        };
         assert_eq!(obl_ctor.family, CppFunctionalFamily::ConstructorAndStructInit);
         assert_eq!(obl_ctor.shared_ir_clauses.len(), 2);
 
@@ -1371,7 +1992,7 @@ mod tests {
             audit_cpp_functional(&t_ctor, &s_ctor_missing, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::UnwrittenFieldEnsures {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
                 expected_field: "_done".into(),
                 observed_fields: BTreeSet::from(["_a".into()]),
             }
@@ -1385,7 +2006,7 @@ mod tests {
             audit_cpp_functional(&t_param, &s_param_bad, true, &BTreeSet::new()).unwrap_err(),
             CppFunctionalViolation::ReturnParamMismatch {
                 target_id: "clang:func_sample".into(),
-                qualified_name: "seastar::sample::fn".into(),
+                qualified_name: "demo::sample::fn".into(),
                 expected_param: "x".into(),
                 observed_param: "y".into(),
             }
@@ -1402,17 +2023,21 @@ mod tests {
         let mut s_get = base_summary();
         s_get.functional.return_kinds.insert("field:_a".into());
         s_get.functional.read_fields.insert("_a".into());
-        let obl_get = audit_cpp_functional(&t_get, &s_get, true, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+        let CppFunctionalAuditOutcome::Audited(obl_get) =
+            audit_cpp_functional(&t_get, &s_get, true, &BTreeSet::new()).unwrap()
+        else {
+            panic!("expected Audited for getter");
+        };
 
         let t_set = sample_target("self._val == x", "");
         let mut s_set = base_summary();
         s_set.functional.mutates_receiver = true;
         s_set.functional.written_fields.insert("_val".into());
-        let obl_set = audit_cpp_functional(&t_set, &s_set, true, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+        let CppFunctionalAuditOutcome::Audited(obl_set) =
+            audit_cpp_functional(&t_set, &s_set, true, &BTreeSet::new()).unwrap()
+        else {
+            panic!("expected Audited for setter");
+        };
 
         let t_ctor = sample_target("self._init == true", "");
         let mut s_ctor = base_summary();
@@ -1421,9 +2046,11 @@ mod tests {
             .functional
             .ctor_initialized_fields
             .insert("_init".into());
-        let obl_ctor = audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new())
-            .unwrap()
-            .unwrap();
+        let CppFunctionalAuditOutcome::Audited(obl_ctor) =
+            audit_cpp_functional(&t_ctor, &s_ctor, true, &BTreeSet::new()).unwrap()
+        else {
+            panic!("expected Audited for ctor");
+        };
 
         let proj = build_cpp_functional_project(
             "cpp_func_live",

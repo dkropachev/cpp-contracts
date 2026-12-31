@@ -341,3 +341,109 @@ fn scorecard_reports_invalid_wrapped_baselines_and_sidecar_syntax() {
     .unwrap();
     check("failed to scan sidecars for L2 spec richness");
 }
+
+#[test]
+fn scorecard_cli_surfaces_unlowered_clause_count_theorem_strength_and_independent_spec_ratio() {
+    let dir = TempDir::new().unwrap();
+    let (verify_path, _matrix_path) = write_sample_repo_and_reports(&dir);
+    let root = dir.path();
+
+    // Rewrite sidecar with explicit provenance directives: 1 independent, 1 inferred -> 50.0% ratio.
+    let bind1 = json!({
+        "id": "clang:1111111111111111111111111111111111111111111111111111111111111111",
+        "canonical_signature": "int Foo::get() const noexcept",
+        "owner": { "file": "include/demo/foo.hh", "line": 1 },
+        "qualifiers": { "is_const": true, "is_static": false, "exception_specification": 1, "ref_qualifier": "" },
+        "template_context": [],
+        "template_parameters": [],
+        "profiles": { "c++23-dev": {} }
+    });
+    let bind2 = json!({
+        "id": "clang:2222222222222222222222222222222222222222222222222222222222222222",
+        "canonical_signature": "void Foo::work()",
+        "owner": { "file": "include/demo/foo.hh", "line": 1 },
+        "qualifiers": { "is_const": false, "is_static": false, "exception_specification": 0, "ref_qualifier": "" },
+        "template_context": [],
+        "template_parameters": [],
+        "profiles": { "c++23-dev": {} }
+    });
+    let sidecar = format!(
+        "#pragma once\n\n\
+         //@ target Foo::get\n\
+         //@ status ready\n\
+         //@ provenance independent\n\
+         //@ bind {bind1}\n\
+         //@ ensures result == self.x\n\
+         //@ throws false\n\
+         int get() const noexcept;\n\n\
+         //@ target Foo::work\n\
+         //@ status ready\n\
+         //@ provenance inferred\n\
+         //@ bind {bind2}\n\
+         //@ ensures self == old(self)\n\
+         //@ throws false\n\
+         void work();\n"
+    );
+    fs::write(root.join("include/demo/foo.hh.contracts.hpp"), sidecar).unwrap();
+
+    // Populate functional_summary with honest theorem-strength and unlowered_clause_count.
+    let mut verify: Value = serde_json::from_str(&fs::read_to_string(&verify_path).unwrap()).unwrap();
+    verify["exit_reports"]["c++23-dev"]["evidence"]["functional_summary"] = json!({
+        "verified_count": 38,
+        "structural_ast_audit_count": 38,
+        "semantic_vc_proved_count": 0,
+        "unverified_target_count": 2,
+        "unlowered_clause_count": 3,
+        "family_counts": {},
+        "unverified_targets": []
+    });
+    fs::write(&verify_path, serde_json::to_string_pretty(&verify).unwrap()).unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_io(
+        [
+            "contracts",
+            "--root",
+            root.to_str().unwrap(),
+            "scorecard",
+            "--verify",
+            verify_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, ExitCode::Pass, "stderr: {}", String::from_utf8_lossy(&err));
+    let card: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(card["depth"]["unlowered_clause_count"], 3);
+    assert_eq!(card["depth"]["l3_structural_ast_audits"], 38);
+    assert_eq!(card["depth"]["l3_semantic_vc_proved"], 0);
+    assert_eq!(card["depth"]["independent_spec_ratio"], 0.5);
+    assert_eq!(card["depth"]["l2_provenance"]["independent"], 1);
+    assert_eq!(card["depth"]["l2_provenance"]["inferred"], 1);
+
+    // Markdown output must display both independent_spec_ratio and unlowered_clause_count.
+    out.clear();
+    err.clear();
+    let code_md = run_with_io(
+        [
+            "contracts",
+            "--root",
+            root.to_str().unwrap(),
+            "scorecard",
+            "--verify",
+            verify_path.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code_md, ExitCode::Pass);
+    let md = String::from_utf8(out).unwrap();
+    assert!(md.contains("independent_spec_ratio"), "{md}");
+    assert!(md.contains("unlowered_clause_count=3"), "{md}");
+    assert!(md.contains("structural-ast-audit=38"), "{md}");
+}

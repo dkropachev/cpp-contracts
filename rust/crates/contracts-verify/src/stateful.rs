@@ -521,6 +521,8 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                 progress,
                 async_progress: None,
                 antt_receipt: None,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
                 diagnostic: Some(format!(
                     "function mutates `{}` without declaring `{root_name}` in `modifies(...)`",
                     p.name
@@ -556,6 +558,8 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                     progress,
                     async_progress: None,
                     antt_receipt: None,
+                    theorem_strength: None,
+                    unlowered_clause_count: 0,
                     diagnostic: Some(format!(
                         "atomic ordering violation: required `{req_ord:?}`, observed `{other:?}`"
                     )),
@@ -878,6 +882,8 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: receipt_opt,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic,
     };
     Ok(Some(verdict))
@@ -1208,6 +1214,8 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         progress,
         async_progress: None,
         antt_receipt: frame_res.antt_receipt,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: Some(frame_res.diagnostic),
     }))
 }

@@ -18,7 +18,8 @@
 
 use crate::{
     hygiene::classify_ctor_dtor, lint_sidecars, parse_sidecar_str, summarize_spec_richness,
-    LintOptions, SidecarError, SidecarFile, SpecRichnessSummary, TargetBlock, TargetSpecRichness,
+    LintOptions, SidecarError, SidecarFile, SpecProvenance, SpecRichnessSummary, TargetBlock,
+    TargetSpecRichness,
 };
 use contracts_boundaries::BoundaryRegistry;
 use contracts_schema::{
@@ -839,6 +840,34 @@ enum TargetEdit {
     },
 }
 
+fn attach_inferred_provenance(
+    target: &TargetBlock,
+    mut remove_lines: BTreeSet<usize>,
+    mut lines: Vec<String>,
+) -> TargetEdit {
+    // Always tag synthesized specs with `//@ provenance inferred` so they can never
+    // masquerade as independent specifications. If a prior non-inferred provenance
+    // line existed on the opaque block, replace it rather than duplicating it.
+    match (target.provenance, target.provenance_line) {
+        (Some(SpecProvenance::Inferred), _) => {}
+        (Some(_), Some(old_line)) => {
+            remove_lines.insert(old_line);
+            lines.insert(0, "//@ provenance inferred".to_string());
+        }
+        _ => {
+            lines.insert(0, "//@ provenance inferred".to_string());
+        }
+    }
+    if remove_lines.is_empty() {
+        TargetEdit::InsertBeforeStub(lines)
+    } else {
+        TargetEdit::RewriteClauses {
+            remove_lines,
+            insert_before_stub: lines,
+        }
+    }
+}
+
 fn plan_target_edit(target: &TargetBlock, source_text: &str) -> Option<TargetEdit> {
     if target.status != AnnotationStatus::Ready
         || matches!(
@@ -905,15 +934,13 @@ fn plan_target_edit(target: &TargetBlock, source_text: &str) -> Option<TargetEdi
                 }
             }
             if !remove_lines.is_empty() {
-                return Some(TargetEdit::RewriteClauses {
-                    remove_lines,
-                    insert_before_stub: new_throws,
-                });
+                return Some(attach_inferred_provenance(target, remove_lines, new_throws));
             }
         }
     }
 
-    synthesize_concrete_clause_for_target(target, source_text).map(TargetEdit::InsertBeforeStub)
+    synthesize_concrete_clause_for_target(target, source_text)
+        .map(|lines| attach_inferred_provenance(target, BTreeSet::new(), lines))
 }
 
 /// Synthesize a source-linked, non-tautological concrete functional clause for a
@@ -1426,6 +1453,9 @@ void c_del(type_counter& self);\n\
         assert_eq!(report.after.opaque_placeholder, 0);
         assert_eq!(report.after.implementable_targets(), 3);
         assert_eq!(report.after.concrete_implementable_pct(), 100.0);
+        assert_eq!(report.after.provenance.inferred, 3);
+        assert_eq!(report.after.provenance.independent_count(), 0);
+        assert_eq!(report.after.independent_spec_ratio(), 0.0);
     }
 
     #[test]
@@ -1531,12 +1561,22 @@ type_box c_ctad(int arg0);\n\
         let updated = read_regular_to_string(&root.join("include/iface.hh.contracts.hpp")).unwrap();
         // Pointer-returning pure-virtual `next()` MUST NOT over-claim `result != nullptr`.
         assert!(!updated.contains("ensures result != nullptr"));
+        // Synthesized specs MUST carry `//@ provenance inferred` so they never masquerade as independent.
+        assert_eq!(updated.matches("//@ provenance inferred").count(), 4);
         let reparsed = parse_sidecar_str(
             "include/iface.hh.contracts.hpp",
             &updated,
             Some("include/iface.hh"),
         )
         .unwrap();
+        assert_eq!(reparsed.target_blocks[0].provenance, Some(SpecProvenance::Inferred));
+        assert_eq!(reparsed.target_blocks[1].provenance, Some(SpecProvenance::Inferred));
+        assert_eq!(reparsed.target_blocks[2].provenance, Some(SpecProvenance::Inferred));
+        assert_eq!(reparsed.target_blocks[3].provenance, Some(SpecProvenance::Inferred));
+        assert_eq!(reparsed.target_blocks[4].provenance, None);
+        assert_eq!(report.after.provenance.inferred, 4);
+        assert_eq!(report.after.provenance.unspecified, 1);
+        assert_eq!(report.after.independent_spec_ratio(), 0.0);
         let base_ready = &reparsed.target_blocks[0];
         assert!(validate_pure_virtual_liskov(base_ready, base_ready).is_ok());
 

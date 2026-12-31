@@ -782,6 +782,8 @@ impl MutationSuite {
                 },
                 async_progress: None,
                 antt_receipt: None,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
                 diagnostic: None,
             };
             let (outcome, reason) = match validate_target_verdict(&forged) {
@@ -842,6 +844,8 @@ impl MutationSuite {
                     safety_upgraded_by_progress_assumptions: false,
                 }),
                 antt_receipt: None,
+                theorem_strength: None,
+                unlowered_clause_count: 0,
                 diagnostic: None,
             };
             let (outcome, reason) = match validate_target_verdict(&forged) {

@@ -2090,3 +2090,115 @@ struct record_abcd1234abcd1234abcd;"#,
         .collect();
     assert!(parse_lint_inputs_from_discovered(&discovered, &missing).is_err());
 }
+
+#[test]
+fn parses_valid_provenance_values_rejects_invalid_and_summarizes_independent_ratio() {
+    use contracts_sidecar::{summarize_spec_richness, ClauseKind, SpecProvenance};
+
+    let make_block = |id: &str, name: &str, prov_line: &str, extra_clause: &str| {
+        format!(
+            "//@ target demo::{name}()\n\
+             //@ bind {{\"canonical_signature\": \"int ()\", \"id\": \"{id}\", \"owner\": {{\"column\": 1, \"file\": \"src/demo.cc\", \"line\": 10, \"offset\": 10}}, \"ownership\": \"definition\", \"profiles\": {{}}, \"qualifiers\": {{\"const\": false, \"exception_specification\": 0, \"ref\": \"none\", \"static\": false}}, \"template_context\": [], \"template_parameters\": []}}\n\
+             //@ status ready\n\
+             {prov_line}\
+             //@ requires true\n\
+             //@ ensures result == self._v\n\
+             {extra_clause}\
+             //@ throws false\n\
+             //@ modifies nothing\n\
+             int c_{name}(const struct T& self);\n"
+        )
+    };
+
+    // 1. All 4 valid provenance values parse cleanly and summarize independent_spec_ratio.
+    let body = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        make_block("clang:p1", "f_inferred", "//@ provenance inferred\n", ""),
+        make_block("clang:p2", "f_independent", "//@ provenance independent\n", ""),
+        make_block("clang:p3", "f_rfc", "//@ provenance rfc\n", ""),
+        make_block(
+            "clang:p4",
+            "f_bug",
+            "//@ provenance bug-regression\n",
+            "//@ ensures_on_throw self._v == old(self._v)\n",
+        ),
+        make_block("clang:p5", "f_unspec", "", ""),
+    );
+    let doc = wrap_sidecar("", &body);
+    let parsed =
+        parse_sidecar_str("src/demo.cc.contracts.hpp", &doc, Some("src/demo.cc")).unwrap();
+    assert_eq!(parsed.target_blocks.len(), 5);
+    assert_eq!(parsed.target_blocks[0].provenance, Some(SpecProvenance::Inferred));
+    assert_eq!(parsed.target_blocks[1].provenance, Some(SpecProvenance::Independent));
+    assert_eq!(parsed.target_blocks[2].provenance, Some(SpecProvenance::Rfc));
+    assert_eq!(parsed.target_blocks[3].provenance, Some(SpecProvenance::BugRegression));
+    assert_eq!(parsed.target_blocks[4].provenance, None);
+    assert_eq!(parsed.target_blocks[3].ensures_on_throw().len(), 1);
+    assert_eq!(
+        parsed.target_blocks[3].ensures_on_throw()[0].kind,
+        ClauseKind::EnsuresOnThrow
+    );
+
+    let richness = summarize_spec_richness(std::slice::from_ref(&parsed));
+    assert_eq!(richness.total_targets, 5);
+    assert_eq!(richness.provenance.inferred, 1);
+    assert_eq!(richness.provenance.independent, 1);
+    assert_eq!(richness.provenance.rfc, 1);
+    assert_eq!(richness.provenance.bug_regression, 1);
+    assert_eq!(richness.provenance.unspecified, 1);
+    assert_eq!(richness.provenance.independent_count(), 3);
+    assert!((richness.independent_spec_ratio() - 0.6).abs() < 1e-9);
+
+    // Valid sidecar lints cleanly.
+    let rep = lint_sidecars(&[parsed], Vec::new(), None, &LintOptions::default());
+    assert!(rep.passed(), "unexpected lint diagnostics: {:?}", rep.diagnostics);
+
+    // 2. Invalid, empty, and duplicate //@ provenance fail closed!
+    for bad in [
+        "//@ provenance unknown\n",
+        "//@ provenance ai-generated\n",
+        "//@ provenance\n",
+        "//@ provenance independent\n//@ provenance rfc\n",
+    ] {
+        let bad_doc = wrap_sidecar("", &make_block("clang:bad", "f_bad", bad, ""));
+        assert!(
+            parse_sidecar_str("src/demo.cc.contracts.hpp", &bad_doc, Some("src/demo.cc")).is_err(),
+            "expected fail-closed parser rejection for `{bad}`"
+        );
+    }
+
+    // 3. //@ provenance and //@ ensures_on_throw are forbidden on //@ type blocks!
+    for bad_dir in [
+        "//@ provenance independent",
+        "//@ ensures_on_throw self._v == old(self._v)",
+    ] {
+        let bad_type = wrap_sidecar(
+            "",
+            &format!(
+                "//@ type {{\"cpp\": \"demo::T\", \"id\": \"abcd1234abcd1234abcd1234\", \"location\": {{\"column\": 1, \"file\": \"src/demo.cc\", \"line\": 10, \"offset\": 10}}}}\n\
+                 {bad_dir}\n\
+                 struct record_abcd1234abcd1234abcd;"
+            ),
+        );
+        assert!(parse_sidecar_str("src/demo.cc.contracts.hpp", &bad_type, Some("src/demo.cc")).is_err());
+    }
+
+    // 4. Hygiene linter rejects `result` inside `//@ ensures_on_throw`.
+    let bad_eot_doc = wrap_sidecar(
+        "",
+        &make_block(
+            "clang:eot",
+            "f_eot",
+            "//@ provenance bug-regression\n",
+            "//@ ensures_on_throw result == 0\n",
+        ),
+    );
+    let bad_eot =
+        parse_sidecar_str("src/demo.cc.contracts.hpp", &bad_eot_doc, Some("src/demo.cc")).unwrap();
+    let eot_rep = lint_sidecars(&[bad_eot], Vec::new(), None, &LintOptions::default());
+    assert!(!eot_rep.passed());
+    assert!(eot_rep
+        .diagnostics
+        .iter()
+        .any(|d| d.rule_id == "hygiene/result-in-ensures-on-throw" && d.severity == LintSeverity::Error));
+}

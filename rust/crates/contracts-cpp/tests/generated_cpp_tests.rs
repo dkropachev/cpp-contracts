@@ -431,7 +431,10 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
 
     let runner = contracts_antt::AnTTRunner::discover().unwrap();
 
-    // 1. Cold run: all 3 targets (including Ragel-style FSM `parse`) pass L1 + FSM + Progress + L3 + L4!
+    // 1. Cold run: all 3 targets pass L1 + FSM + Progress; `init()` and `done()` have
+    //    fully lowered functional clauses (L3 structural-ast-audit + L4 M2), while `parse()`
+    //    honestly fails closed on its unlowered `requires p <= pe` and disjunction `ensures`
+    //    clauses (zero silent drops, not cached as discharged).
     let cold = run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
         .unwrap();
     assert_eq!(cold.total_generated_sources, 1);
@@ -442,15 +445,20 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
     assert!(!cold.progress_discharged_by_safety);
     let prof_report = &cold.profiles["c++23-dev"];
     assert_eq!(prof_report["evidence"]["fsm_verified_count"], 1);
-    assert_eq!(prof_report["evidence"]["functional_verified_count"], 3);
-    assert_eq!(prof_report["evidence"]["m2_verified_count"], 3);
+    assert_eq!(prof_report["evidence"]["functional_verified_count"], 2);
+    assert_eq!(prof_report["evidence"]["functional_structural_ast_audit_count"], 2);
+    assert_eq!(prof_report["evidence"]["functional_semantic_vc_proved_count"], 0);
+    assert_eq!(prof_report["evidence"]["functional_unverified_count"], 1);
+    assert_eq!(prof_report["evidence"]["unlowered_clause_count"], 2);
+    assert_eq!(prof_report["evidence"]["m2_verified_count"], 2);
     assert_eq!(prof_report["progress"]["discharged_by_safety"], false);
 
-    // 2. Warm run (untouched inputs): 100% cache hits!
+    // 2. Warm run (untouched inputs): the 2 fully-discharged targets hit cache; the 1
+    //    unverified/unsupported target (`parse`) is NEVER cached as discharged.
     let warm = run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
         .unwrap();
-    assert_eq!(warm.total_cache_hits, 3);
-    assert_eq!(warm.total_cache_misses, 0);
+    assert_eq!(warm.total_cache_hits, 2);
+    assert_eq!(warm.total_cache_misses, 1);
 
     // 3. Tamper test A: mutate generator_input (.rl) -> replay fails closed AND cache invalidates!
     let project = CppProjectConfig::load(&repo).unwrap();

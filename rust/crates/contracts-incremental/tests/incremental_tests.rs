@@ -1942,6 +1942,8 @@ fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
         },
         async_progress: None,
         antt_receipt: None,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: None,
     })
     .collect();
@@ -2562,6 +2564,8 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
         },
         async_progress: None,
         antt_receipt: None,
+        theorem_strength: None,
+        unlowered_clause_count: 0,
         diagnostic: None,
     };
     let mut v2 = v1.clone();
@@ -2584,6 +2588,9 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
         unproved_count: 3,
         unsupported_count: 0,
         tool_error_count: 0,
+        unlowered_clause_count: 0,
+        structural_ast_audit_count: 0,
+        semantic_vc_proved_count: 0,
         verdicts: vec![v1, v2, v3],
         receipt_sha256: "a".repeat(64),
     };

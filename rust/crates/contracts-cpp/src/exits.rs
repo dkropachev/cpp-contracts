@@ -35,7 +35,7 @@ use contracts_incremental::obligations::{
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
-    AnnotationStatus,
+    AnnotationStatus, TheoremStrength,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
@@ -46,8 +46,8 @@ use contracts_verify::{
         CppExitViolation,
     },
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalObligation,
-        CppFunctionalViolation,
+        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
@@ -2011,6 +2011,7 @@ pub(crate) fn verify(
         .map(|e| e.target_id.clone())
         .collect();
     let mut func_items: Vec<(usize, CppFunctionalObligation)> = Vec::new();
+    let mut func_unverified: Vec<CppFunctionalUnverified> = Vec::new();
     let mut func_violations: Vec<String> = Vec::new();
     let mut func_family_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, item) in verified_items.iter().enumerate() {
@@ -2024,13 +2025,16 @@ pub(crate) fn verify(
             is_closed,
             &item.obligation.matched_boundaries,
         ) {
-            Ok(Some(obl)) => {
+            Ok(CppFunctionalAuditOutcome::Audited(obl)) => {
                 *func_family_counts
                     .entry(obl.family.as_str().to_string())
                     .or_default() += 1;
                 func_items.push((idx, obl));
             }
-            Ok(None) => {}
+            Ok(CppFunctionalAuditOutcome::Unverified(unv)) => {
+                func_unverified.push(unv);
+            }
+            Ok(CppFunctionalAuditOutcome::NotApplicable) => {}
             Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
                 target_id,
                 qualified_name,
@@ -2173,8 +2177,10 @@ pub(crate) fn verify(
                             "contract_sha256": o.block_sha256,
                             "ast_body_sha256": o.ast_body_sha256,
                             "family": o.family,
+                            "theorem_strength": o.theorem_strength.as_str(),
                             "shared_ir_sha256": o.shared_ir_sha256,
                             "shared_ir_clause_count": o.shared_ir_clauses.len(),
+                            "unlowered_clause_count": o.unlowered_clause_count,
                         })
                     }).collect::<Vec<_>>(),
                 });
@@ -2226,9 +2232,26 @@ pub(crate) fn verify(
     for ((item_idx, obl), thm) in func_items.into_iter().zip(func_theorems) {
         func_by_item_idx.insert(item_idx, (obl, thm));
     }
+    let structural_ast_audit_count = func_by_item_idx
+        .values()
+        .filter(|(o, _)| o.theorem_strength == TheoremStrength::StructuralAstAudit)
+        .count();
+    let semantic_vc_proved_count = func_by_item_idx
+        .values()
+        .filter(|(o, _)| o.theorem_strength == TheoremStrength::SemanticVcProved)
+        .count();
+    let unlowered_clause_count: usize = func_unverified
+        .iter()
+        .map(|u| u.unlowered_clause_count)
+        .sum();
     let functional_summary = json!({
         "verified_count": func_by_item_idx.len(),
+        "structural_ast_audit_count": structural_ast_audit_count,
+        "semantic_vc_proved_count": semantic_vc_proved_count,
+        "unverified_target_count": func_unverified.len(),
+        "unlowered_clause_count": unlowered_clause_count,
         "family_counts": func_family_counts,
+        "unverified_targets": func_unverified,
     });
 
     // 3e. General L4 M2 executable preservation (`#542`):
@@ -2803,6 +2826,7 @@ pub(crate) fn verify(
             let mut f_claims = BTreeSet::from([
                 f_thm,
                 format!("functional-family:{}", f_obl.family.as_str()),
+                format!("theorem-strength:{}", f_obl.theorem_strength.as_str()),
                 format!("ast-sha256:{}", f_obl.ast_body_sha256),
             ]);
             if let Some(link) = &item.cross_tu_def {
@@ -3636,21 +3660,25 @@ mod tests {
             .iter()
             .filter(|(id, _)| !covered_ids.contains(id.as_str()))
             .collect();
+        let func_summary = &report["evidence"]["functional_summary"];
         eprintln!(
-            "exits c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses, {cross_tu_linked} cross-TU linked), missing={}/{}, classes={}, closure={}, progress={}, functional={}, m2={}",
+            "exits c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses, {cross_tu_linked} cross-TU linked), missing={}/{}, classes={}, closure={}, progress={}, functional={{verified={}, structural_ast_audit={}, semantic_vc_proved={}, unverified_targets={}, unlowered_clauses={}}}, m2={}",
             declaration_witnesses.len(),
             missing.len(),
             expected_ids.len(),
             report["evidence"]["class_counts"],
             report["evidence"]["closure_summary"],
             report["evidence"]["progress_summary"],
-            report["evidence"]["functional_summary"],
+            func_summary["verified_count"],
+            func_summary["structural_ast_audit_count"],
+            func_summary["semantic_vc_proved_count"],
+            func_summary["unverified_target_count"],
+            func_summary["unlowered_clause_count"],
             report["evidence"]["m2_summary"]
         );
         assert_eq!(declaration_witnesses.len() as u64, decl_count);
-        let func_verified = report["evidence"]["functional_summary"]["verified_count"]
-            .as_u64()
-            .unwrap();
+        let func_verified = func_summary["verified_count"].as_u64().unwrap();
+        let func_unlowered = func_summary["unlowered_clause_count"].as_u64().unwrap();
         if !missing.is_empty() {
             for (id, (file, name)) in missing.iter().take(60) {
                 eprintln!("  MISSING: {file} :: {name} ({id})");
@@ -3694,9 +3722,24 @@ mod tests {
                 missing.len()
             );
         }
+        // Under VC-1 fail-closed lowering, only targets whose contract clauses lower
+        // cleanly with zero unlowered clauses earn L3 structural-ast-audit discharge,
+        // while targets with opaque `@antt` / unsupported clauses stay honestly unverified.
         assert!(
-            func_verified >= 4,
-            "expected >=4 verified L3 functional targets in sample slice, got {func_verified}"
+            func_verified >= 1,
+            "expected >=1 verified L3 functional target in sample slice, got {func_verified}"
+        );
+        assert_eq!(
+            func_summary["structural_ast_audit_count"].as_u64().unwrap(),
+            func_verified
+        );
+        assert_eq!(
+            func_summary["semantic_vc_proved_count"].as_u64().unwrap(),
+            0
+        );
+        assert!(
+            func_unlowered > 0,
+            "expected unlowered clauses in Seastar sample slice to be explicitly flagged rather than silently dropped"
         );
         assert_eq!(
             m2_witnesses.len() as u64,

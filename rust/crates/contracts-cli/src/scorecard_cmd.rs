@@ -70,6 +70,19 @@ fn scan_rust_contract_attributes_in_file(text: &str, out: &mut SpecRichnessSumma
                 } else {
                     out.concrete_functional += 1;
                 }
+                if body.contains("provenance(inferred)") {
+                    out.provenance.inferred += 1;
+                } else if body.contains("provenance(independent)") {
+                    out.provenance.independent += 1;
+                } else if body.contains("provenance(rfc)") {
+                    out.provenance.rfc += 1;
+                } else if body.contains("provenance(bug-regression)")
+                    || body.contains("provenance(bug_regression)")
+                {
+                    out.provenance.bug_regression += 1;
+                } else {
+                    out.provenance.unspecified += 1;
+                }
                 i = j;
                 continue;
             }
@@ -130,14 +143,7 @@ fn scan_repo_spec_richness(
         return Ok(None);
     };
     if c.project.language == ProjectLanguage::Rust {
-        let mut summary = SpecRichnessSummary {
-            total_targets: 0,
-            concrete_functional: 0,
-            opaque_placeholder: 0,
-            deleted_compile_time: 0,
-            throws_or_decl_only: 0,
-            pending: 0,
-        };
+        let mut summary = SpecRichnessSummary::default();
         let roots = if c.project.source_roots.is_empty() {
             vec![".".to_string()]
         } else {
@@ -479,14 +485,7 @@ fn f3() { panic!(); }
 )]
 fn f4(n: usize) -> usize { n }
 "#;
-        let mut summary = SpecRichnessSummary {
-            total_targets: 0,
-            concrete_functional: 0,
-            opaque_placeholder: 0,
-            deleted_compile_time: 0,
-            throws_or_decl_only: 0,
-            pending: 0,
-        };
+        let mut summary = SpecRichnessSummary::default();
         scan_rust_contract_attributes_in_file(src, &mut summary);
         assert_eq!(summary.total_targets, 4);
         assert_eq!(summary.concrete_functional, 2);
