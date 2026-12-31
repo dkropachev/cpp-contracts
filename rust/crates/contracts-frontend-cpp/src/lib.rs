@@ -66,16 +66,22 @@ pub use durable::{
 };
 pub use error::CppFrontendError;
 pub use ir::{
-    compute_function_ir_fingerprint, compute_report_ir_fingerprint, dump_clang_ast_json,
-    execute_ir_function, expand_ast_json_locations, extract_builtin_calls_from_ast_json,
-    extract_instantiated_destructors_from_ast_json, extract_scalar_ir_from_file,
-    ir_implementation_identity, lower_clang_ast_json, validate_builtin_call_descriptor,
-    validate_ir_function, validate_ir_report, validate_ir_type, validate_lifecycle_descriptor,
-    ExecOutcomeKind, ExecutionOutcome, ExpandedAstLocations, ExtractionStatus, HeapObject,
-    IrCatchHandler, IrCleanupPolicy, IrDomain, IrExceptionLifetime, IrExpr, IrFunction,
-    IrImplementationIdentity, IrPlace, IrProfile, IrReport, IrSourceLoc, IrSourceSpan, IrStmt,
-    IrType, IrVariable, LifecycleOwnerRecord, Machine, MachineValue, NativeBuiltinCallDescriptor,
-    NativeLifecycleDescriptor, ReferenceTrace, TraceEvent, IR_SCHEMA_VERSION, IR_SEMANTICS,
+    binary_expr_domain_and_outcomes, collect_unsupported_constructs,
+    compute_function_ir_fingerprint, compute_report_ir_fingerprint, convert_rule_for_types,
+    dump_clang_ast_json, execute_ir_function, expand_ast_json_locations,
+    extract_builtin_calls_from_ast_json, extract_instantiated_destructors_from_ast_json,
+    extract_scalar_ir_from_file, ir_implementation_identity, is_narrowing_conversion,
+    is_noexcept_signature, lower_clang_ast_json, lower_clang_ast_json_to_cfg,
+    lower_cpp_file_to_cfg, normalize_rel_path, parse_cpp_type_to_shared,
+    validate_builtin_call_descriptor, validate_ir_function, validate_ir_report, validate_ir_type,
+    validate_lifecycle_descriptor, AtomicOpRecord, CalleeContractSpec, CfgLowerOptions,
+    CfgLoweredFunction, CoawaitSiteRecord, CppTuTypeIndex, ExecOutcomeKind, ExecutionOutcome,
+    ExpandedAstLocations, ExtractionStatus, HeapObject, IrCatchHandler, IrCleanupPolicy, IrDomain,
+    IrExceptionLifetime, IrExpr, IrFunction, IrImplementationIdentity, IrPlace, IrProfile, IrReport,
+    IrSourceLoc, IrSourceSpan, IrStmt, IrType, IrVariable, LambdaCaptureEntry, LambdaCaptureRecord,
+    LifecycleOwnerRecord, LoopAnnotation, Machine, MachineValue, NativeBuiltinCallDescriptor,
+    NativeLifecycleDescriptor, ReferenceTrace, TraceEvent, UnsupportedConstructDiagnostic,
+    IR_SCHEMA_VERSION, IR_SEMANTICS,
 };
 pub use libclang::{
     merge_extracted_function, Constraint, ContextEntry, ExtractedBase, ExtractedDiagnostic, ExtractedField,
