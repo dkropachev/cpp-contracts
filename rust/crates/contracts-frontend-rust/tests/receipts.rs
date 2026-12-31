@@ -606,6 +606,19 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        pub fn checked_split(x: &[u8], n: usize) -> Option<(&[u8], &[u8])> {
+            x.split_at_checked(n)
+        }
+        pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
+            x.split_first_chunk::<4>()
+        }
+        pub fn byte_split(x: &str, n: usize) -> (&str, &str) {
+            if n <= x.len() { x.split_at(n) } else { (x, "") }
+        }
+        pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
+            x.split_at_checked(n).unwrap()
+        }
+        pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
         pub fn bad_window(x: &[u8]) -> usize {
             let _ = x.windows(2);
             x.windows(0).count()
@@ -757,6 +770,31 @@ fn real_cargo_wrapper() {
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
         assert!(child["callees"].to_string().contains("unwrap"), "{child}");
+        for (name, method) in [
+            ("checked_split", "split_at_checked"),
+            ("first_array", "split_first_chunk"),
+            ("literal_vec", "box_assume_init_into_vec_unsafe"),
+        ] {
+            let facts = safety(name);
+            assert!(facts["callees"].to_string().contains(method), "{facts}");
+            for key in [
+                "known_panicking_sysroot_callees",
+                "verified_sysroot_callees",
+            ] {
+                assert!(!facts[key].to_string().contains(method), "{facts}");
+            }
+        }
+        assert!(
+            safety("split_and_unwrap")["known_panicking_sysroot_callees"]
+                .to_string()
+                .contains("unwrap")
+        );
+        assert!(!safety("byte_split")["verified_sysroot_callees"]
+            .to_string()
+            .contains("split_at"));
+        assert!(safety("byte_split")["callees"]
+            .to_string()
+            .contains("split_at"));
         assert!(safety("good_window")["verified_sysroot_callees"]
             .to_string()
             .contains("windows"));

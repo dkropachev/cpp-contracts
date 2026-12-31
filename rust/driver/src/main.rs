@@ -5694,9 +5694,13 @@ fn extract_mir_safety<'tcx>(
                             if !matches!(callee_krate.as_str(), "core" | "alloc" | "std") {
                                 return false;
                             }
-                            if (display_path.ends_with("::split_at")
-                                || display_path.ends_with("::split_at_mut"))
-                                && args.len() == 2
+                            // A byte bound alone does not prove a UTF-8 boundary for str.
+                            if core_binary
+                                && matches!(method, "split_at" | "split_at_mut")
+                                && matches!(
+                                    args[0].node.ty(body, tcx).peel_refs().kind(),
+                                    TyKind::Slice(_)
+                                )
                             {
                                 if let (
                                     Operand::Copy(sp) | Operand::Move(sp),

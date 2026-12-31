@@ -1667,6 +1667,46 @@ pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
     true
 }
 
+/// A compiler UB check can abort on an invalid unsafe precondition, but it
+/// cannot unwind. Keep this dependency on the sysroot termination boundary.
+/// Require the actual compiler switch, the exclusive enabled edge, and a
+/// returning nounwind helper. In particular, an ordinary assertion, a call to
+/// abort, or just a similarly named function is insufficient.
+fn sysroot_precondition_check(
+    tcx: TyCtxt<'_>,
+    body: &Body<'_>,
+    bb: BasicBlock,
+    sub_id: DefId,
+) -> bool {
+    let [pred] = &body.basic_blocks.predecessors()[bb][..] else {
+        return false;
+    };
+    let TerminatorKind::SwitchInt {
+        discr: mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks),
+        targets,
+    } = &body.basic_blocks[*pred].terminator().kind
+    else {
+        return false;
+    };
+    targets.target_for_value(1) == bb
+        && targets.target_for_value(0) != bb
+        && matches!(
+            tcx.crate_name(sub_id.krate).as_str(),
+            "core" | "alloc" | "std"
+        )
+        && tcx
+            .opt_item_name(sub_id)
+            .is_some_and(|name| name.as_str() == "precondition_check")
+        && matches!(
+            body.basic_blocks[bb].terminator().kind,
+            TerminatorKind::Call {
+                target: Some(_),
+                unwind: mir::UnwindAction::Unreachable,
+                ..
+            }
+        )
+}
+
 /// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
 /// `tcx.optimized_mir` into `PanicFree`, `KnownMayPanic`, or `Opaque`.
 ///
@@ -1772,6 +1812,10 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     saw_opaque = true;
                     continue;
                 };
+                if sysroot_precondition_check(tcx, body, bb, *sub_id) {
+                    saw_opaque = true;
+                    continue;
+                }
                 match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
                     SysrootCalleeClass::PanicFree => {}
                     SysrootCalleeClass::KnownMayPanic => {
