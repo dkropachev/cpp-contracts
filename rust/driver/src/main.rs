@@ -4126,6 +4126,21 @@ fn transfer_statement<'tcx>(
                         }
                     }
                 }
+                BinOp::Div if matches!(lhs_ty.kind(), TyKind::Uint(_)) => {
+                    if let (Some(a), Some(b)) = (lhs_iv, rhs_iv) {
+                        // Unsigned division increases with the numerator and
+                        // decreases with the positive denominator.
+                        if a.lo >= 0 && b.lo > 0 {
+                            state.insert_bound(
+                                dk,
+                                Interval {
+                                    lo: a.lo / b.hi,
+                                    hi: a.hi / b.lo,
+                                },
+                            );
+                        }
+                    }
+                }
                 BinOp::BitAnd | BinOp::Rem if matches!(lhs_ty.kind(), TyKind::Uint(_)) => {
                     if let (Some(a), Some(b)) = (lhs_iv, rhs_iv) {
                         // Clearing bits cannot increase either unsigned operand.
