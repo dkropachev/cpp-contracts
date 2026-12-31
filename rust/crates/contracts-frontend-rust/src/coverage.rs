@@ -920,16 +920,12 @@ impl WorkspaceCoverageReport {
 
     pub fn seal(mut self) -> Result<Self, RustFrontendError> {
         self.fingerprint = self.compute_fingerprint()?;
-        validate_coverage(&self, None)?;
+        validate_coverage_structure(&self)?;
         Ok(self)
     }
 }
 
-/// Fail-closed validation of a `WorkspaceCoverageReport` (and optional clean rebuild replay).
-pub fn validate_coverage(
-    report: &WorkspaceCoverageReport,
-    replay: Option<&WorkspaceCoverageReport>,
-) -> Result<(), RustFrontendError> {
+fn validate_coverage_header(report: &WorkspaceCoverageReport) -> Result<(), RustFrontendError> {
     if report.kind != COVERAGE_KIND || report.schema_version != COVERAGE_SCHEMA_VERSION {
         return Err(RustFrontendError::Coverage(
             "expected Rust workspace coverage report (schema v1)".into(),
@@ -947,38 +943,56 @@ pub fn validate_coverage(
         )));
     }
 
-    let expected_crates: BTreeSet<&str> = report.packages.keys().map(String::as_str).collect();
+    Ok(())
+}
+
+// Fresh extraction installs this summary. Caller-supplied reports must match it.
+fn checked_profile_summary(
+    profile: &ProfileCoverage,
+    packages: &BTreeMap<String, CoveragePackageTarget>,
+) -> Result<ProfileCoverageSummary, RustFrontendError> {
+    let mut inv_counts: BTreeMap<(&str, Vec<&str>), usize> = BTreeMap::new();
+    let mut inv_crates: BTreeSet<&str> = BTreeSet::new();
+    for inv in profile.invocations.values() {
+        let mut feats: Vec<&str> = inv.features.iter().map(String::as_str).collect();
+        feats.sort();
+        inv_crates.insert(inv.crate_name.as_str());
+        *inv_counts
+            .entry((inv.crate_name.as_str(), feats))
+            .or_insert(0) += 1;
+    }
+
+    let mut art_counts: BTreeMap<(&str, Vec<&str>), usize> = BTreeMap::new();
+    for art in profile.artifacts.iter().filter(|a| a.selected) {
+        let mut feats: Vec<&str> = art.features.iter().map(String::as_str).collect();
+        feats.sort();
+        *art_counts
+            .entry((art.crate_name.as_str(), feats))
+            .or_insert(0) += 1;
+    }
+
+    let expected_crates = packages.keys().map(String::as_str);
+    if inv_counts.is_empty()
+        || inv_counts != art_counts
+        || inv_crates.into_iter().ne(expected_crates)
+    {
+        return Err(RustFrontendError::Coverage(format!(
+            "missing or mismatched compiler invocation in profile `{}`",
+            profile.id
+        )));
+    }
+
+    if let Some(ref graph) = profile.unit_graph {
+        check_artifacts(graph, &profile.artifacts)?;
+    }
+
+    summarize_profile(profile)
+}
+
+fn validate_coverage_structure(report: &WorkspaceCoverageReport) -> Result<(), RustFrontendError> {
+    validate_coverage_header(report)?;
     for profile in &report.profiles {
-        let mut inv_counts: BTreeMap<(&str, Vec<&str>), usize> = BTreeMap::new();
-        let mut inv_crates: BTreeSet<&str> = BTreeSet::new();
-        for inv in profile.invocations.values() {
-            let mut feats: Vec<&str> = inv.features.iter().map(String::as_str).collect();
-            feats.sort();
-            inv_crates.insert(inv.crate_name.as_str());
-            *inv_counts.entry((inv.crate_name.as_str(), feats)).or_insert(0) += 1;
-        }
-
-        let mut art_counts: BTreeMap<(&str, Vec<&str>), usize> = BTreeMap::new();
-        for art in profile.artifacts.iter().filter(|a| a.selected) {
-            let mut feats: Vec<&str> = art.features.iter().map(String::as_str).collect();
-            feats.sort();
-            *art_counts
-                .entry((art.crate_name.as_str(), feats))
-                .or_insert(0) += 1;
-        }
-
-        if inv_counts.is_empty() || inv_counts != art_counts || inv_crates != expected_crates {
-            return Err(RustFrontendError::Coverage(format!(
-                "missing or mismatched compiler invocation in profile `{}`",
-                profile.id
-            )));
-        }
-
-        if let Some(ref graph) = profile.unit_graph {
-            check_artifacts(graph, &profile.artifacts)?;
-        }
-
-        let recomputed = summarize_profile(profile)?;
+        let recomputed = checked_profile_summary(profile, &report.packages)?;
         if profile.counts != recomputed.counts
             || profile.roots != recomputed.roots
             || profile.reachable_nodes != recomputed.reachable_nodes
@@ -991,7 +1005,15 @@ pub fn validate_coverage(
             )));
         }
     }
+    Ok(())
+}
 
+/// Fail-closed validation of a `WorkspaceCoverageReport` (and optional clean rebuild replay).
+pub fn validate_coverage(
+    report: &WorkspaceCoverageReport,
+    replay: Option<&WorkspaceCoverageReport>,
+) -> Result<(), RustFrontendError> {
+    validate_coverage_structure(report)?;
     let expected_fp = report.compute_fingerprint()?;
     if report.fingerprint != expected_fp {
         return Err(RustFrontendError::Coverage(
@@ -1379,7 +1401,7 @@ pub fn inventory_workspace_coverage(
         }
     }
 
-    let report = WorkspaceCoverageReport {
+    let mut report = WorkspaceCoverageReport {
         kind: COVERAGE_KIND.to_string(),
         schema_version: COVERAGE_SCHEMA_VERSION,
         source_revision: revision,
@@ -1392,7 +1414,11 @@ pub fn inventory_workspace_coverage(
         whole_driver: ProofStatus::Unproved,
         fingerprint: String::new(),
     };
-    report.seal()
+    // Each profile was checked and summarized in run_single_coverage_profile
+    // and moved here unchanged. Only the report-level checks and digest remain.
+    validate_coverage_header(&report)?;
+    report.fingerprint = report.compute_fingerprint()?;
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1957,10 +1983,6 @@ fn run_single_coverage_profile(
         ));
     }
 
-    if let Some(ref graph) = unit_graph {
-        check_artifacts(graph, &artifacts)?;
-    }
-
     let manifest_rel = manifest
         .strip_prefix(root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1978,9 +2000,9 @@ fn run_single_coverage_profile(
         })
         .collect();
 
-    artifacts.sort_by_key(|a| canonical_json_sha256(a).unwrap_or_default());
-    unsafe_impls.sort_by_key(|u| canonical_json_sha256(u).unwrap_or_default());
-    reexports.sort_by_key(|r| canonical_json_sha256(r).unwrap_or_default());
+    artifacts.sort_by_cached_key(|a| canonical_json_sha256(a).unwrap_or_default());
+    unsafe_impls.sort_by_cached_key(|u| canonical_json_sha256(u).unwrap_or_default());
+    reexports.sort_by_cached_key(|r| canonical_json_sha256(r).unwrap_or_default());
 
     let mut profile_cov = ProfileCoverage {
         id: profile.to_string(),
@@ -2000,7 +2022,7 @@ fn run_single_coverage_profile(
         reachable_boundaries: 0,
         edges: 0,
     };
-    let summary = summarize_profile(&profile_cov)?;
+    let summary = checked_profile_summary(&profile_cov, targets)?;
     profile_cov.counts = summary.counts;
     profile_cov.roots = summary.roots;
     profile_cov.reachable_nodes = summary.reachable_nodes;
