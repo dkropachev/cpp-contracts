@@ -369,7 +369,7 @@ fn coordinates(b: &LocationRef<'_>, e: &LocationRef<'_>) -> Result<()> {
     Ok(())
 }
 
-fn metadata(docs: &[String]) -> Result<Option<ContractMetadata>> {
+pub(crate) fn metadata(docs: &[String]) -> Result<Option<ContractMetadata>> {
     let doc = match docs {
         [] => return Ok(None),
         [doc] => doc,

@@ -30,6 +30,7 @@ mod clauses;
 mod lowering;
 mod receipt;
 
+pub(crate) use receipt::metadata;
 pub use receipt::{
     parse_driver_output, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
     ProgressClauseSpec, RawDriverExtraction, RawRustFunction, RustDefinition,
