@@ -2464,6 +2464,13 @@ pub(crate) fn extract_entry_bound_hints(
     }
     // 2. From `#[contract_invariant(...)]` on receiver ADT (`Self`)
     let def_id = local_def_id.to_def_id();
+    // The first argument of an associated function is not necessarily
+    // a receiver. Nor do smart pointer receivers expose Self's field layout.
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn)
+        || !tcx.associated_item(def_id).is_method()
+    {
+        return hints;
+    }
     if let Some(parent) = tcx.opt_parent(def_id) {
         if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
             let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
@@ -2471,6 +2478,14 @@ pub(crate) fn extract_entry_bound_hints(
                 self_ty = *inner;
             }
             if let TyKind::Adt(adt_def, _) = self_ty.kind() {
+                let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+                if !sig
+                    .inputs()
+                    .first()
+                    .is_some_and(|ty| ty.peel_refs() == self_ty)
+                {
+                    return hints;
+                }
                 for expr in extract_adt_invariant_exprs(tcx, *adt_def) {
                     parse_bound_conjuncts(&expr, &mut hints);
                 }
