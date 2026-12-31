@@ -610,10 +610,18 @@ pub fn assess_with_databases(
                         m.non_vacuous += usize::from(witnesses.non_vacuity.is_some());
                         if witnesses.satisfying.is_none() || witnesses.non_vacuity.is_none() {
                             unsupported = true;
-                            out.gaps.push(format!(
-                                "{} missing satisfying or non-vacuity witness for transition",
-                                e.id
-                            ));
+                            let reason = if !witnesses.exhaustive {
+                                "transition witness search inconclusive"
+                            } else if witnesses.premises.is_none() {
+                                "inconsistent transition premises"
+                            } else if witnesses.trigger.is_none() {
+                                "unreachable trigger in transition specification"
+                            } else if witnesses.satisfying.is_none() {
+                                "inconsistent transition observation"
+                            } else {
+                                "vacuous transition observation"
+                            };
+                            out.gaps.push(format!("{} {reason}", e.id));
                         }
                         receipts.insert("specification", json!(witnesses));
                     }

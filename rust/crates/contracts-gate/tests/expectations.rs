@@ -133,7 +133,18 @@ fn model_witnesses_are_distinct_from_source_proofs() {
     assert_eq!(verify(Stage::Prove).adequacy.unsupported, 1);
     inv.expectations[0].assumptions.push("!flag".into());
     fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
-    assert!(!verify(Stage::Validate).gaps.is_empty());
+    let unreachable = verify(Stage::Validate);
+    assert!(unreachable.gaps.iter().any(|g|g.contains("unreachable trigger")));
+    let spec = &unreachable.results[0]["profiles"]["specification"];
+    assert!(spec["premises"].is_object() && spec["trigger"].is_null());
+    inv.expectations[0].assumptions.push("flag".into());
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(verify(Stage::Validate).gaps.iter().any(|g|g.contains("inconsistent transition premises")));
+    let Binding::Transition { variables, .. } = &mut inv.expectations[0].binding else {unreachable!()};
+    variables.insert("count".into(),Sort::Integer);
+    inv.expectations[0].assumptions = vec!["count > 1000".into()];
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(verify(Stage::Validate).gaps.iter().any(|g|g.contains("inconclusive")));
 }
 
 #[test]
