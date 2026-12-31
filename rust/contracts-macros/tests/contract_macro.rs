@@ -317,7 +317,7 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
         ),
         (
             "extern_contract_valid",
-            "cpp_contracts_macros::extern_contract! {\n    #[boundary(id = \"ffi/tls-provider\", safety = \"external C TLS library\")]\n    extern crate openssl;\n    #[boundary(id = \"runtime/executor\", safety = \"async runtime spawn\")]\n    fn tokio::spawn;\n}\n",
+            "cpp_contracts_macros::extern_contract! {\n    #[boundary(id = \"ffi/tls-provider\", safety = \"external C TLS library\")]\n    extern crate openssl;\n    #[boundary(id = \"runtime/executor\", safety = \"async runtime spawn\", may_panic = [\"tokio::task::spawn\", \"tokio::time::interval\"])]\n    extern crate tokio;\n    #[boundary(id = \"runtime/executor\", safety = \"async runtime spawn\")]\n    fn tokio::spawn;\n}\n",
         ),
     ];
     for (name, code) in positive_cases {
@@ -329,6 +329,20 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    let bad_may_panic = run_rustc_snippet(
+        "extern_contract_bad_may_panic",
+        "cpp_contracts_macros::extern_contract! {\n    #[boundary(id = \"runtime/executor\", safety = \"tokio\", may_panic = \"not_a_list\")]\n    extern crate tokio;\n}\n",
+    );
+    assert!(
+        !bad_may_panic.status.success(),
+        "expected malformed may_panic to fail compilation"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_may_panic.stderr).contains("expected `[...]` string list"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_may_panic.stderr)
+    );
 }
 
 #[test]
