@@ -630,6 +630,27 @@ fn real_cargo_wrapper() {
             out.truncate(old);
             Err(())
         }
+        fn pair(_x: u16, _y: u16) {}
+        pub fn ordered(x: u16, n: std::num::NonZeroU16) {
+            let y = n.get();
+            if x >= y { return; }
+            pair(x, y)
+        }
+        fn scalar(_value: f64) {}
+        pub fn finite_guard(x: f64) {
+            if !x.is_finite() || x <= 0.0 { return; }
+            scalar(x)
+        }
+        pub fn nan_guard(x: f64) {
+            if x <= 0.0 { return; }
+            scalar(x)
+        }
+        pub fn stale_guard(mut x: f64, y: f64) {
+            if !x.is_finite() { return; }
+            x = y;
+            if x <= 0.0 { return; }
+            scalar(x)
+        }
         pub fn late_snapshot(out: &mut Vec<u8>) -> Result<(), ()> {
             out.push(1);
             let old = out.len();
@@ -834,6 +855,22 @@ fn real_cargo_wrapper() {
                 violations.as_array().unwrap().is_empty(),
                 valid,
                 "{name}: {violations}"
+            );
+        }
+        let ordered = &safety("ordered")["call_sites"];
+        assert_eq!(ordered[0]["arg_rels"], json!([[0, 1, 1]]), "{ordered}");
+        for (name, positive) in [
+            ("finite_guard", true),
+            ("nan_guard", false),
+            ("stale_guard", false),
+        ] {
+            let calls = &safety(name)["call_sites"];
+            assert_eq!(
+                calls[0]["args"][0]["domain_facts"]
+                    .to_string()
+                    .contains("float_pos"),
+                positive,
+                "{name}: {calls}"
             );
         }
         assert_eq!(

@@ -3311,6 +3311,14 @@ impl<'tcx> IntervalState<'tcx> {
             }
         }
         remove_place_pairs(&mut self.active_eqs, k);
+        self.rel_cmps
+            .retain(|_, (lhs, _, rhs)| *lhs != k && *rhs != k);
+        self.rel_le.retain(|_, bucket| {
+            let before = bucket.len();
+            bucket.retain(|&(lhs, rhs, _)| lhs != k && rhs != k);
+            self.rel_le_count -= before - bucket.len();
+            !bucket.is_empty()
+        });
     }
 }
 
@@ -3363,14 +3371,16 @@ fn rel_proves_le(
 ) -> bool {
     let equiv = |p: IntervalPlace| -> Vec<IntervalPlace> {
         let mut out = vec![p];
-        if let Some(bucket) = state.active_eqs.get(&p.root_local()) {
-            for &(a, b) in bucket {
-                if a == p && !out.contains(&b) {
-                    out.push(b);
-                } else if b == p && !out.contains(&a) {
-                    out.push(a);
+        // The comparison and the call may each have their own temporary
+        // copied from the same local. Follow the live copies in both directions.
+        let mut next = 0;
+        while next < out.len() && out.len() < 64 {
+            for partner in state.active_eq_partners(out[next]) {
+                if !out.contains(&partner) {
+                    out.push(partner);
                 }
             }
+            next += 1;
         }
         out
     };
@@ -4229,6 +4239,16 @@ fn transfer_statement<'tcx>(
                             let lhs_f = eval_float_const(tcx, body, &args.0);
                             if let (Some(lk), Some(fv)) = (lp, rhs_f) {
                                 match (op, fv) {
+                                    // A false <= comparison also admits NaN unless
+                                    // this exact operand is already known finite.
+                                    (BinOp::Le, v)
+                                        if v >= 0.0
+                                            && state.get_domain_flags(lk) & DOM_FLT_FINITE != 0 =>
+                                    {
+                                        state
+                                            .domain_bools
+                                            .insert(dl, (lk, DOM_FLT_POS | DOM_FLT_NONNEG, false));
+                                    }
                                     (BinOp::Gt, v) if v >= 0.0 => {
                                         state.domain_bools.insert(
                                             dl,
@@ -4273,6 +4293,10 @@ fn transfer_statement<'tcx>(
                             }
                         }
                         if let (Some(lk), Some(rk)) = (lp, rp) {
+                            if matches!(lhs_ty.kind(), TyKind::Float(_)) {
+                                // Branch inversion assumes a total order.
+                                return;
+                            }
                             state.insert_rel_cmp(dl, (lk, *op, rk));
                             // Also discharge boolean comparison immediately if `rel_le` implies it!
                             let implied = match op {
@@ -5010,13 +5034,16 @@ fn analyze_mir_intervals<'tcx>(
                     } else if matches!(krate.as_str(), "core" | "std")
                         && path.ends_with("::is_finite")
                         && args.len() == 1
+                        && matches!(args[0].node.ty(body, tcx).kind(), TyKind::Float(_))
+                        && destination.projection.is_empty()
                     {
                         if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
-                            let target_place = place_key(*p).unwrap_or(IntervalPlace::Local(p.local));
-                            state.domain_bools.insert(
-                                destination.local,
-                                (target_place, DOM_FLT_FINITE, true),
-                            );
+                            if let Some(target_place) = place_key(*p) {
+                                state.domain_bools.insert(
+                                    destination.local,
+                                    (target_place, DOM_FLT_FINITE, true),
+                                );
+                            }
                         }
                     }
                 }
@@ -7560,8 +7587,14 @@ mod interval_state_tests {
             },
         );
 
+        s1.insert_rel_cmp(loc(5), (f0, BinOp::Lt, f1));
+        add_rel_le(&mut s1, f0, f1, 1);
+        add_rel_le(&mut s1, IntervalPlace::Local(loc(6)), f0, 0);
         let mut s2 = s1.clone();
         s1.havoc_place(f0);
+        assert!(!s1.rel_cmps.contains_key(&loc(5)));
+        assert!(!rel_proves_le(&s1, f0, f1, 1));
+        assert_eq!(s1.rel_le_count, 0);
         assert_eq!(s1.get_bound(f0), None);
         assert_eq!(s1.get_bound(f1), Some(Interval { lo: 10, hi: 20 }));
         assert!(!s1.cmps.contains_key(&loc(3)));
