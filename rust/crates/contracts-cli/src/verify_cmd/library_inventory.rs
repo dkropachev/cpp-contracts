@@ -183,6 +183,19 @@ fn check_inputs(
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = seen.entry(rel) {
             let file = root.join(path);
+            // Match coverage's handling of compiler inputs such as include_str!
+            // documentation links. Manifests and parent directories stay strict.
+            let file = if file.is_symlink() && !inventory.cargo_inputs.contains_key(rel) {
+                reject_symlink_ancestors(file.parent().ok_or("missing input parent")?, None)
+                    .map_err(|e| e.to_string())?;
+                let resolved = fs::canonicalize(&file).map_err(|e| e.to_string())?;
+                if !resolved.starts_with(root) {
+                    return Err(format!("compiler input escapes workspace: {rel}"));
+                }
+                resolved
+            } else {
+                file
+            };
             reject_symlink_ancestors(&file, None).map_err(|e| e.to_string())?;
             entry.insert(sha256_file(&file).map_err(|e| e.to_string())?);
         }
