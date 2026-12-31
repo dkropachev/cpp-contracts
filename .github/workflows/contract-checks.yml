@@ -141,6 +141,7 @@ jobs:
           RUSTC_DRIVER_REQUIRE_LIVE: "1"
         run: |
           set -euo pipefail
+          cargo +nightly-2026-08-20 test --locked --manifest-path rust/driver/Cargo.toml
           cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
           cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-frontend-rust
 
