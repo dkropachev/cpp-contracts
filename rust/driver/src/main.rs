@@ -4589,16 +4589,26 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
         let Some(enum_ty) = enum_ty else {
             return false;
         };
-        let TyKind::Adt(adt_def, args) = enum_ty.kind() else {
-            return false;
-        };
-        if !adt_def.is_enum() {
-            return false;
+        match enum_ty.kind() {
+            TyKind::Adt(adt_def, args) if adt_def.is_enum() => {
+                adt_def.discriminants(tcx).all(|(variant_idx, discr)| {
+                    covered.contains(&discr.val)
+                        || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
+                })
+            }
+            TyKind::Coroutine(..) => {
+                // `rustc`'s coroutine state-machine transform emits an exhaustive
+                // `SwitchInt` on `Rvalue::Discriminant(coro)` covering every state
+                // variant with `otherwise -> Unreachable`.
+                body.coroutine_layout_raw().is_some_and(|layout| {
+                    layout
+                        .variant_fields
+                        .indices()
+                        .all(|variant_idx| covered.contains(&(variant_idx.as_u32() as u128)))
+                })
+            }
+            _ => false,
         }
-        adt_def.discriminants(tcx).all(|(variant_idx, discr)| {
-            covered.contains(&discr.val)
-                || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
-        })
     })
 }
 
@@ -4626,6 +4636,7 @@ fn extract_mir_safety<'tcx>(
     contract_docs: &[String],
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
     extern_contracts: &safety_analysis::ExternContractTable,
+    is_coroutine_body: bool,
 ) -> Json {
     use std::collections::{BTreeSet, VecDeque};
 
@@ -4672,6 +4683,8 @@ fn extract_mir_safety<'tcx>(
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
     let mut closures: Vec<LocalDefId> = Vec::new();
+    let mut coroutine_bodies: Vec<LocalDefId> = Vec::new();
+    let mut coroutine_resume_guards: usize = 0;
 
     for bb in body.basic_blocks.indices() {
         if !reachable.contains(&bb) {
@@ -4680,26 +4693,33 @@ fn extract_mir_safety<'tcx>(
         let data = &body.basic_blocks[bb];
         for stmt in &data.statements {
             if let StatementKind::Assign(assign) = &stmt.kind {
-                let maybe_id = match &assign.1 {
+                let maybe_child = match &assign.1 {
                     Rvalue::Aggregate(kind, _) => match **kind {
-                        mir::AggregateKind::Closure(id, _) => Some(id),
+                        mir::AggregateKind::Closure(id, _) => Some((id, false)),
+                        mir::AggregateKind::Coroutine(id, _) => Some((id, true)),
                         _ => None,
                     },
                     Rvalue::Use(Operand::Constant(c), _) => match c.const_.ty().kind() {
                         TyKind::Ref(_, inner, _) => match inner.kind() {
-                            TyKind::Closure(id, _) => Some(*id),
+                            TyKind::Closure(id, _) => Some((*id, false)),
+                            TyKind::Coroutine(id, _) => Some((*id, true)),
                             _ => None,
                         },
                         _ => None,
                     },
                     _ => None,
                 };
-                if let Some(id) = maybe_id {
+                if let Some((id, is_coro)) = maybe_child {
                     if let Some(local) = id.as_local() {
-                        if tcx.opt_parent(id) == Some(body.source.def_id())
-                            && !closures.contains(&local)
-                        {
-                            closures.push(local);
+                        if tcx.opt_parent(id) == Some(body.source.def_id()) {
+                            let target_list = if is_coro {
+                                &mut coroutine_bodies
+                            } else {
+                                &mut closures
+                            };
+                            if !target_list.contains(&local) {
+                                target_list.push(local);
+                            }
                         }
                     }
                 }
@@ -4741,7 +4761,17 @@ fn extract_mir_safety<'tcx>(
                         }
                         _ => false,
                     });
-                if discharged_interval || discharged_relational {
+                if is_coroutine_body
+                    && matches!(
+                        **msg,
+                        AssertKind::ResumedAfterReturn(_)
+                            | AssertKind::ResumedAfterPanic(_)
+                            | AssertKind::ResumedAfterDrop(_)
+                    )
+                {
+                    coroutine_resume_guards += 1;
+                    discharged_assert_blocks.insert(bb);
+                } else if discharged_interval || discharged_relational {
                     discharged_asserts += 1;
                     discharged_assert_blocks.insert(bb);
                 } else {
@@ -4860,41 +4890,57 @@ fn extract_mir_safety<'tcx>(
             | TerminatorKind::FalseUnwind { .. }
             | TerminatorKind::UnwindResume
             | TerminatorKind::UnwindTerminate(_) => {}
-            TerminatorKind::Yield { .. }
-            | TerminatorKind::CoroutineDrop
-            | TerminatorKind::TailCall { .. } => {
+            TerminatorKind::Yield { .. } | TerminatorKind::CoroutineDrop => {
+                if is_coroutine_body {
+                    // Inside a coroutine body, Yield is a normal Poll::Pending return
+                    // and CoroutineDrop is normal drop elaboration.
+                    has_normal_return = true;
+                } else {
+                    other_terminators.push(Json::Uint(bb.index() as u128));
+                }
+            }
+            TerminatorKind::TailCall { .. } => {
                 other_terminators.push(Json::Uint(bb.index() as u128));
             }
         }
     }
 
-    let closure_entries = closures
+    let extract_child = |local: LocalDefId,
+                         child_is_coro: bool,
+                         sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>| {
+        let def_path = tcx.def_path_str(local.to_def_id());
+        let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+        if mir.is_stolen() {
+            Json::obj(vec![
+                ("def_path", Json::Str(def_path)),
+                ("missing", Json::Bool(true)),
+            ])
+        } else {
+            let child_body = mir.borrow();
+            let child = extract_mir_safety(
+                tcx,
+                local,
+                &child_body,
+                BodyFacts::collect(tcx, local, &child_body),
+                if child_is_coro { contract_docs } else { &[] },
+                sysroot_cache,
+                extern_contracts,
+                child_is_coro,
+            );
+            Json::obj(vec![
+                ("def_path", Json::Str(def_path)),
+                ("mir_safety", child),
+            ])
+        }
+    };
+
+    let closure_entries: Vec<Json> = closures
         .into_iter()
-        .map(|local| {
-            let def_path = tcx.def_path_str(local.to_def_id());
-            let mir = tcx.mir_drops_elaborated_and_const_checked(local);
-            if mir.is_stolen() {
-                Json::obj(vec![
-                    ("def_path", Json::Str(def_path)),
-                    ("missing", Json::Bool(true)),
-                ])
-            } else {
-                let body = mir.borrow();
-                let child = extract_mir_safety(
-                    tcx,
-                    local,
-                    &body,
-                    BodyFacts::collect(tcx, local, &body),
-                    &[],
-                    sysroot_cache,
-                    extern_contracts,
-                );
-                Json::obj(vec![
-                    ("def_path", Json::Str(def_path)),
-                    ("mir_safety", child),
-                ])
-            }
-        })
+        .map(|local| extract_child(local, false, sysroot_cache))
+        .collect();
+    let coroutine_body_entries: Vec<Json> = coroutine_bodies
+        .into_iter()
+        .map(|local| extract_child(local, true, sysroot_cache))
         .collect();
 
     let mir_sha256 = safety_analysis::compute_mir_sha256(tcx, body);
@@ -4931,6 +4977,10 @@ fn extract_mir_safety<'tcx>(
         ("has_normal_return", Json::Bool(has_normal_return)),
         ("asserts", Json::Arr(asserts)),
         ("discharged_asserts", Json::Uint(discharged_asserts as u128)),
+        (
+            "coroutine_resume_guards",
+            Json::Uint(coroutine_resume_guards as u128),
+        ),
         (
             "non_exhaustive_unreachables",
             Json::Arr(non_exhaustive_unreachables),
@@ -5005,6 +5055,7 @@ fn extract_mir_safety<'tcx>(
         ("inline_asm_blocks", Json::Arr(inline_asm_blocks)),
         ("other_terminators", Json::Arr(other_terminators)),
         ("closures", Json::Arr(closure_entries)),
+        ("coroutine_bodies", Json::Arr(coroutine_body_entries)),
     ])
 }
 
@@ -5757,6 +5808,7 @@ fn extract_function<'tcx>(
                 &contracts,
                 sysroot_cache,
                 extern_contracts,
+                false,
             ),
         ),
         ("is_async", Json::Bool(is_async)),
