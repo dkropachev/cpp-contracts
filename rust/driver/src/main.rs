@@ -7629,6 +7629,7 @@ fn main() {
     let nonce = env::var("CPP_CONTRACTS_RUST_EXTRACT_NONCE").unwrap_or_default();
 
     let coverage = env::var_os("CPP_CONTRACTS_RUST_COVERAGE").is_some();
+    let joint = env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some();
     let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
     let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
     let is_verified_dep = !is_primary
@@ -7637,7 +7638,10 @@ fn main() {
             .as_deref()
             .is_some_and(|list| list.split(',').any(|d| d.trim() == crate_name));
 
-    if out_env.is_none() || is_probe_invocation(rustc_args) || (!is_primary && !coverage && !is_verified_dep) {
+    if out_env.is_none()
+        || is_probe_invocation(rustc_args)
+        || (!is_primary && !coverage && !joint && !is_verified_dep)
+    {
         pass_through(actual_rustc, rustc_args);
     }
 
@@ -7670,7 +7674,7 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(out_env.as_deref().unwrap()).parent().unwrap().to_path_buf());
             dir.join(format!("dep-{crate_name}.json"))
-        } else if coverage {
+        } else if coverage || joint {
             // Release can compile a proc macro twice (host dependency and
             // selected library). A single per-crate path would drop one build.
             let unit = rustc_args.iter()
