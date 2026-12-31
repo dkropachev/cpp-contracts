@@ -22,7 +22,7 @@ fn write_test_proc_macro_crate(root: &Path) {
     fs::write(
         pm_dir.join("Cargo.toml"),
         r#"[package]
-name = "demo_macros"
+name = "demo-macros"
 version = "0.1.0"
 edition = "2021"
 
@@ -172,6 +172,10 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_proc_macro_crate(tmp.path());
 
+    let target_dir = tmp.path().join("shared-target");
+    let lock = "version = 4\n\n[[package]]\nname = \"demo-macros\"\nversion = \"0.1.0\"\n";
+    fs::write(tmp.path().join("Cargo.lock"), lock).unwrap();
+
     // 1. Clean derive passes all adversarial probes (hygiene, strict_lints, raw_idents, lifetimes_and_cow, self_and_generics)
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -185,6 +189,8 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
             "demo_macros=demo_macros",
             "--derive",
             "demo_macros::CleanDerive",
+            "--target-dir",
+            target_dir.to_str().unwrap(),
             "--json",
         ],
         &mut out,
@@ -201,6 +207,8 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
     assert!(rep.overall_passed);
     assert_eq!(rep.failed_probes, 0);
     assert!(rep.total_probes >= 5);
+    assert!(target_dir.join("debug/deps").is_dir());
+    assert_eq!(fs::read_to_string(tmp.path().join("Cargo.lock")).unwrap(), lock);
 
     // 2. Buggy derives are each caught by their exact expected probe
     let buggy_cases = [

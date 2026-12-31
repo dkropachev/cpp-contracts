@@ -309,11 +309,13 @@ pub(crate) fn find_raw_ident_hazards(snippet: &str) -> Vec<String> {
 
 /// Audit a single function inside a `proc-macro` crate using its real `rustc` source span.
 pub(crate) fn audit_proc_macro_function(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Json {
-    let span = tcx.def_span(local_def_id);
+    let hir_id = tcx.local_def_id_to_hir_id(local_def_id);
+    let span = tcx.hir_span_with_body(hir_id);
     let snippet = tcx
         .sess
         .source_map()
         .span_to_snippet(span)
+        .or_else(|_| tcx.sess.source_map().span_to_snippet(tcx.def_span(local_def_id)))
         .unwrap_or_default();
     let unhygienic = find_unhygienic_quote_macros(&snippet);
     let raw_ident_hazards = find_raw_ident_hazards(&snippet);
