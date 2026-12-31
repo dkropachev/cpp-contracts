@@ -1863,6 +1863,160 @@ pub(crate) fn const_slice_width<'tcx>(
     )
 }
 
+/// Follow a promoted shared reference to the actual std thread-local accessor.
+/// The key is represented by a function pointer to a closure shim. Neither
+/// the payload type alone nor the spelling of the key identifies its storage.
+fn promoted_tls_accessor<'tcx>(tcx: TyCtxt<'tcx>, receiver: &mir::Operand<'tcx>) -> Option<DefId> {
+    let mir::Operand::Constant(c) = receiver else {
+        return None;
+    };
+    let mir::Const::Unevaluated(reference, _) = c.const_ else {
+        return None;
+    };
+    if !reference.args.is_empty()
+        || tcx.crate_name(reference.def.krate).as_str() != "std"
+        || !tcx.is_mir_available(reference.def)
+    {
+        return None;
+    }
+    let body = tcx.promoted_mir(reference.def).get(reference.promoted?)?;
+    let block = &body.basic_blocks[mir::START_BLOCK];
+    let [load, borrow] = block.statements.as_slice() else {
+        return None;
+    };
+    let (StatementKind::Assign(load), StatementKind::Assign(borrow)) = (&load.kind, &borrow.kind)
+    else {
+        return None;
+    };
+    let Rvalue::Ref(_, mir::BorrowKind::Shared, source) = borrow.1 else {
+        return None;
+    };
+    let Rvalue::Use(mir::Operand::Constant(key), _) = &load.1 else {
+        return None;
+    };
+    let mir::Const::Unevaluated(key, _) = key.const_ else {
+        return None;
+    };
+    if !matches!(block.terminator().kind, TerminatorKind::Return)
+        || borrow.0.as_local() != Some(mir::RETURN_PLACE)
+        || source != load.0
+        || key.promoted.is_some()
+        || !key.args.is_empty()
+        || key.def.krate != reference.def.krate
+        || !matches!(
+            tcx.def_kind(key.def),
+            rustc_hir::def::DefKind::Const {
+                is_type_const: false
+            }
+        )
+    {
+        return None;
+    }
+    let mir::ConstValue::Scalar(mir::interpret::Scalar::Ptr(ptr, _)) =
+        tcx.const_eval_poly(key.def).ok()?
+    else {
+        return None;
+    };
+    let mir::interpret::GlobalAlloc::Function { instance, .. } =
+        tcx.global_alloc(ptr.provenance.alloc_id())
+    else {
+        return None;
+    };
+    let ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce { closure, .. }) = instance.def else {
+        return None;
+    };
+    (closure.krate == key.def.krate && tcx.is_mir_available(closure)).then_some(closure)
+}
+
+/// A native LazyStorage<T, !> has no destroyed state. Require the accessor
+/// to return that storage's pointer directly. The initializer and callback
+/// are distinct obligations, and OS services remain conditional.
+fn native_tls_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+    id: DefId,
+) -> Option<[DefId; 2]> {
+    if tcx.crate_name(id.krate).as_str() != "std" || tcx.opt_item_name(id)?.as_str() != "with" {
+        return None;
+    }
+    let TerminatorKind::Call { args, .. } = &body.basic_blocks[bb].terminator().kind else {
+        return None;
+    };
+    let [receiver, callback] = args.as_ref() else {
+        return None;
+    };
+    let TyKind::Adt(key, key_args) = *receiver.node.ty(body, tcx).peel_refs().kind() else {
+        return None;
+    };
+    let TyKind::Closure(callback, _) = *callback.node.ty(body, tcx).kind() else {
+        return None;
+    };
+    if tcx.def_path_str(key.did()) != "std::thread::LocalKey"
+        || key_args.len() != 1
+        || callback.krate != id.krate
+        || !tcx.is_mir_available(callback)
+    {
+        return None;
+    }
+    let accessor = tcx.optimized_mir(promoted_tls_accessor(tcx, &receiver.node)?);
+    let entry = &accessor.basic_blocks[mir::START_BLOCK];
+    let [live, load] = entry.statements.as_slice() else {
+        return None;
+    };
+    let StatementKind::Assign(load) = &load.kind else {
+        return None;
+    };
+    if !matches!(live.kind, StatementKind::StorageLive(local) if load.0.as_local() == Some(local)) {
+        return None;
+    }
+    let Rvalue::ThreadLocalRef(_) = load.1 else {
+        return None;
+    };
+    let TerminatorKind::Call {
+        func,
+        args,
+        destination,
+        target: Some(next),
+        ..
+    } = &entry.terminator().kind
+    else {
+        return None;
+    };
+    let [storage, _, init] = args.as_ref() else {
+        return None;
+    };
+    let TyKind::FnDef(get, _) = *func.ty(accessor, tcx).kind() else {
+        return None;
+    };
+    let TyKind::FnDef(init, _) = *init.node.ty(accessor, tcx).kind() else {
+        return None;
+    };
+    let TyKind::Adt(adt, params) = *storage.node.ty(accessor, tcx).peel_refs().kind() else {
+        return None;
+    };
+    let exit = &accessor.basic_blocks[*next];
+    if get.krate != id.krate
+        || tcx.opt_item_name(get)?.as_str() != "get_or_init"
+        || tcx.def_path_str(adt.did()) != "std::thread::local_impl::LazyStorage"
+        || params.len() != 2
+        || params.type_at(0) != key_args.type_at(0)
+        || !params.type_at(1).is_never()
+        || storage.node.place()? != load.0
+        || destination.as_local() != Some(mir::RETURN_PLACE)
+        || !exit
+            .statements
+            .iter()
+            .all(|s| matches!(s.kind, StatementKind::StorageDead(_)))
+        || !matches!(exit.terminator().kind, TerminatorKind::Return)
+        || init.krate != id.krate
+        || !tcx.is_mir_available(init)
+    {
+        return None;
+    }
+    Some([init, callback])
+}
+
 /// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
 /// `tcx.optimized_mir` into `PanicFree`, `KnownMayPanic`, or `Opaque`.
 ///
@@ -2015,6 +2169,17 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     saw_opaque = true;
                     continue;
                 };
+                if let Some(calls) = native_tls_calls(tcx, body, bb, *sub_id) {
+                    if calls.into_iter().any(|id| {
+                        classify_sysroot_callee_mir(tcx, id, cache, depth + 1)
+                            == SysrootCalleeClass::KnownMayPanic
+                    }) {
+                        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                        return SysrootCalleeClass::KnownMayPanic;
+                    }
+                    saw_opaque = true;
+                    continue;
+                }
                 if sysroot_precondition_check(tcx, body, bb, *sub_id)
                     || constant_fence(tcx, body, bb, *sub_id)
                 {
