@@ -9,6 +9,9 @@
 //!   constructive `Scalar.antt` + Rattle `.rt` dual-traversal, real dual-kernel AnTT,
 //!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
 
+pub(super) mod nested;
+pub use nested::NestedBody;
+
 use contracts_boundaries::BoundaryMatcher;
 use contracts_frontend_rust::{
     ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport, Translation,
@@ -32,6 +35,7 @@ use crate::model::{ActiveBoundary, DomainFamily, TargetVerdict, VerificationDoma
 pub(super) struct MirBatch<'a, E: AnTTExecutor> {
     pub(super) engine: &'a VerificationEngine<E>,
     matcher: OnceLock<BoundaryMatcher<'a>>,
+    pub(super) nested: Option<&'a Mutex<nested::NestedProofs>>,
 }
 
 impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
@@ -39,6 +43,7 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
         Self {
             engine,
             matcher: OnceLock::new(),
+            nested: None,
         }
     }
 
@@ -278,7 +283,7 @@ pub fn verify_rust_extraction_report_with_cache<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<VerificationReceipt, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false, None)?;
     VerificationReceipt::build(
         format!("rust-source:{}", report.extraction.crate_name),
         profile_label,
@@ -295,7 +300,7 @@ pub fn verify_rust_extraction_verdicts<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, false, None)?;
     // Fresh verdicts and cache hits have checked receipts. Local closure
     // changes classification and boundaries, leaving those receipts intact.
     for verdict in &verdicts {
@@ -316,7 +321,7 @@ pub fn verify_dep_extraction_verdicts<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
-    let verdicts = verify_definitions(report, engine, target_filter, cache, true)?;
+    let verdicts = verify_definitions(report, engine, target_filter, cache, true, None)?;
     // Each dependency verdict has already passed full validation. Closure
     // leaves its receipt intact, so recheck the post-closure fields only.
     for verdict in &verdicts {
@@ -458,6 +463,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     target_filter: Option<&str>,
     cache: Option<&RustMirProofCache>,
     is_dep_crate: bool,
+    nested: Option<&Mutex<nested::NestedProofs>>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
     if report.units.len() != report.extraction.functions.len() {
         return Err(VerifyError::RustMir(format!(
@@ -515,7 +521,8 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     } else {
         Vec::new()
     };
-    let batch = MirBatch::new(engine);
+    let mut batch = MirBatch::new(engine);
+    batch.nested = nested;
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
@@ -525,6 +532,31 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 let raw = &report.extraction.functions[def.function_index];
                 let unwind =
                     def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
+                if let Some(proofs) = batch.nested {
+                    // Specialized functional proofs need a separate structural
+                    // check if their lowering did not already check the children.
+                    if !unwind
+                        && nested::has_children(raw)
+                        && !proofs.lock().unwrap().certificates.contains_key(&def.id)
+                    {
+                        let meta = def.annotation.as_ref().ok_or_else(|| {
+                            VerifyError::RustMir("missing owner annotation".into())
+                        })?;
+                        let exits = super::structural::verify_effects_exits(
+                            raw, &def.id, meta, false, &batch,
+                        )?
+                        .ok_or_else(|| VerifyError::RustMir("missing owner exits".into()))?;
+                        if !matches!(
+                            exits.proof_status,
+                            ProofStatus::Proved | ProofStatus::Conditional
+                        ) {
+                            return Ok(exits);
+                        }
+                        verdict =
+                            super::structural::merge_conjunctive_verdicts(vec![verdict, exits])
+                                .unwrap();
+                    }
+                }
                 let failures =
                     super::structural::explicit_mir_failures(&batch, raw, unwind, &mut verdict);
                 if !failures.is_empty() {
@@ -646,6 +678,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 /// from a serialized report, even one with a valid content digest.
 #[derive(Debug, Clone)]
 pub struct LibraryReplay {
+    nested: nested::NestedProofs,
     receipt: VerificationReceipt,
     registry_sha256: String,
 }
@@ -657,8 +690,13 @@ impl LibraryReplay {
         profile: &str,
     ) -> Result<Self, VerifyError> {
         let mut verdicts = Vec::new();
+        let nested = Mutex::new(nested::NestedProofs::default());
         for unit in units {
-            verdicts.extend(verify_rust_extraction_verdicts(unit, engine, None, None)?);
+            let results = verify_definitions(unit, engine, None, None, false, Some(&nested))?;
+            for result in &results {
+                validate_verdict_structure(result)?;
+            }
+            verdicts.extend(results);
         }
         check_workspace_edges(units, &mut verdicts, &Default::default());
         let receipt = VerificationReceipt::build(
@@ -667,9 +705,20 @@ impl LibraryReplay {
             verdicts,
         )?;
         Ok(Self {
+            nested: nested.into_inner().unwrap(),
             receipt,
             registry_sha256: engine.boundary_registry_sha256()?,
         })
+    }
+
+    pub fn nested_bodies(&self) -> &std::collections::BTreeMap<String, NestedBody> {
+        &self.nested.bodies
+    }
+
+    pub fn nested_certificates(
+        &self,
+    ) -> &std::collections::BTreeMap<String, contracts_antt::AnTTReceipt> {
+        &self.nested.certificates
     }
 
     pub fn receipt(&self) -> &VerificationReceipt {
