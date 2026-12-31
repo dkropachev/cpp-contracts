@@ -597,6 +597,51 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
     Ok(())
 }
 
+/// A nested safety summary belongs to exactly one compiler definition.
+/// Never recover a missing edge by matching display paths.
+fn check_nested_bodies<'a>(f: &'a RawRustFunction, seen: &mut BTreeSet<&'a str>) -> Result<()> {
+    let bad = || {
+        Error::Driver(format!(
+            "invalid nested MIR identity in {}",
+            f.qualified_name
+        ))
+    };
+    let mut pending = vec![(f.def_hash.as_str(), &f.mir_safety)];
+    while let Some((owner, summary)) = pending.pop() {
+        for key in ["closures", "coroutine_bodies"] {
+            let Some(children) = summary.get(key) else {
+                continue;
+            };
+            for child in children.as_array().ok_or_else(bad)? {
+                let hash = child["def_hash"].as_str().ok_or_else(bad)?;
+                if !valid_hash(hash)
+                    || hash.split_once('-').map(|p| p.0) != owner.split_once('-').map(|p| p.0)
+                    || child["parent_hash"].as_str() != Some(owner)
+                    || !child["def_path"].as_str().is_some_and(valid_name)
+                    || !seen.insert(hash)
+                {
+                    return Err(bad());
+                }
+                span(&SourceSpan::deserialize(&child["source"])?)?;
+                if child["missing"] == true && child.get("mir_safety").is_none() {
+                    continue;
+                }
+                if child.get("missing").is_some()
+                    || !child["mir_safety"].is_object()
+                    || !matches!(
+                        child["stage"].as_str(),
+                        Some("mir_drops_elaborated_and_const_checked" | "optimized_mir")
+                    )
+                {
+                    return Err(bad());
+                }
+                pending.push((hash, &child["mir_safety"]));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse one ordinary (non-coverage) pinned compiler receipt. A definition
 /// remains in the inventory even if no shared IR can represent its behavior.
 pub fn parse_driver_output(
@@ -625,7 +670,8 @@ pub fn parse_driver_output(
         // distinct major versions of the same Cargo dependency (e.g. `num-bigint` 0.3
         // and 0.4) legitimately share a pretty-printed `def_path` while carrying
         // distinct `def_hash` identities.
-        if !seen_hashes.insert(&f.def_hash) {
+        check_nested_bodies(f, &mut seen_hashes)?;
+        if !seen_hashes.insert(f.def_hash.as_str()) {
             return Err(Error::Driver(format!(
                 "duplicate rustc definition {}",
                 f.qualified_name

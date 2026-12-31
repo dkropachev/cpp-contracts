@@ -6392,20 +6392,26 @@ fn extract_mir_safety<'tcx>(
         rustc_span::def_id::DefId,
         safety_analysis::SysrootCalleeClass,
     >| {
-        let def_path = tcx.def_path_str(local.to_def_id());
+        let def = local.to_def_id();
+        let mut fields = vec![
+            ("def_path", Json::Str(tcx.def_path_str(def))),
+            ("def_hash", Json::Str(coverage::id(tcx, def))),
+            ("parent_hash", Json::Str(coverage::id(tcx, tcx.parent(def)))),
+            ("source", span_to_json(tcx, tcx.def_span(def))),
+        ];
         let mir = tcx.mir_drops_elaborated_and_const_checked(local);
         // rustc may already have consumed the pre-optimization child body.
         let borrowed;
         let child_body = if !mir.is_stolen() {
+            fields.push(("stage", Json::Str(MIR_STAGE.into())));
             borrowed = mir.borrow();
             &*borrowed
-        } else if tcx.is_mir_available(local.to_def_id()) {
-            tcx.optimized_mir(local.to_def_id())
+        } else if tcx.is_mir_available(def) {
+            fields.push(("stage", Json::Str("optimized_mir".into())));
+            tcx.optimized_mir(def)
         } else {
-            return Json::obj(vec![
-                ("def_path", Json::Str(def_path)),
-                ("missing", Json::Bool(true)),
-            ]);
+            fields.push(("missing", Json::Bool(true)));
+            return Json::obj(fields);
         };
         let child = extract_mir_safety(
             tcx,
@@ -6417,10 +6423,8 @@ fn extract_mir_safety<'tcx>(
             extern_contracts,
             child_is_coro,
         );
-        Json::obj(vec![
-            ("def_path", Json::Str(def_path)),
-            ("mir_safety", child),
-        ])
+        fields.push(("mir_safety", child));
+        Json::obj(fields)
     };
 
     let closure_entries: Vec<Json> = closures
