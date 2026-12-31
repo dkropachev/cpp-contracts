@@ -384,3 +384,37 @@ fn metadata_survives_expansion_attached_to_function() {
     );
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn duration_float_and_stateful_delta_contracts_compile() {
+    #[cpp_contracts_macros::contract_invariant(
+        self.interval.as_nanos() > 0 && self.timeout.as_secs() >= 1 && self.factor.is_finite() && self.factor > 0.0
+    )]
+    struct Policy {
+        interval: std::time::Duration,
+        timeout: std::time::Duration,
+        factor: f64,
+    }
+
+    #[cpp_contracts_macros::contract(
+        requires(timeout.as_nanos() > 0 && factor.is_finite() && factor > 0.0 && !factor.is_nan()),
+        ensures(result.is_err() ==> out.len() == old(out.len()))
+    )]
+    fn checked_encode(
+        timeout: std::time::Duration,
+        factor: f64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
+        let _ = (timeout, factor, out);
+        Ok(())
+    }
+
+    let p = Policy {
+        interval: std::time::Duration::from_millis(10),
+        timeout: std::time::Duration::from_secs(1),
+        factor: 1.5,
+    };
+    let mut buf = Vec::new();
+    assert!(checked_encode(p.interval, p.factor, &mut buf).is_ok());
+    assert_eq!(p.timeout.as_secs(), 1);
+}

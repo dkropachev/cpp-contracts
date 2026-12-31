@@ -3057,6 +3057,48 @@ fn remove_place_pairs(
     }
 }
 
+const DOM_DUR_NONZERO: u8 = 1 << 0;
+const DOM_DUR_SECS_GE1: u8 = 1 << 1;
+const DOM_FLT_FINITE: u8 = 1 << 2;
+const DOM_FLT_POS: u8 = 1 << 3;
+const DOM_FLT_NONNEG: u8 = 1 << 4;
+
+fn domain_flags_to_json(flags: u8) -> Vec<Json> {
+    let mut out = Vec::new();
+    if flags & DOM_DUR_NONZERO != 0 {
+        out.push(Json::Str("duration_nonzero".into()));
+    }
+    if flags & DOM_DUR_SECS_GE1 != 0 {
+        out.push(Json::Str("duration_secs_ge1".into()));
+    }
+    if flags & DOM_FLT_FINITE != 0 {
+        out.push(Json::Str("float_finite".into()));
+    }
+    if flags & DOM_FLT_POS != 0 {
+        out.push(Json::Str("float_pos".into()));
+    }
+    if flags & DOM_FLT_NONNEG != 0 {
+        out.push(Json::Str("float_nonneg".into()));
+    }
+    out
+}
+
+fn eval_float_const<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Option<f64> {
+    let Operand::Constant(c) = op else {
+        return None;
+    };
+    if c.const_.has_non_region_param() || c.const_.has_aliases() {
+        return None;
+    }
+    let ty = c.const_.ty();
+    let bits = c.const_.try_eval_bits(tcx, body.typing_env(tcx))?;
+    match ty.kind() {
+        TyKind::Float(ty::FloatTy::F32) => Some(f32::from_bits(bits as u32) as f64),
+        TyKind::Float(ty::FloatTy::F64) => Some(f64::from_bits(bits as u64)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct IntervalState<'tcx> {
     bounds: HashMap<Local, LocalBounds>,
@@ -3092,6 +3134,13 @@ struct IntervalState<'tcx> {
     /// Records relational comparisons `(lhs, op, rhs)` stored into a boolean local.
     rel_cmps: HashMap<Local, (IntervalPlace, BinOp, IntervalPlace)>,
     rel_cmps_by_root: HashMap<Local, Vec<Local>>,
+    /// WS-5: Domain-level facts (`Duration` non-zero / >= 1s, `f32`/`f64` finite / > 0 / >= 0).
+    domain_facts: HashMap<IntervalPlace, u8>,
+    /// WS-5: Boolean locals recording a domain check `(target_place, flag_bits, when_bool_val)`.
+    domain_bools: HashMap<Local, (IntervalPlace, u8, bool)>,
+    /// WS-5: Scalar locals holding `Duration::as_nanos/as_secs/as_millis/as_micros(&d)`:
+    /// maps result local -> `(duration_place, is_secs_unit)`.
+    duration_accessor_origins: HashMap<Local, (IntervalPlace, bool)>,
 }
 
 impl<'tcx> PartialEq for IntervalState<'tcx> {
@@ -3107,6 +3156,9 @@ impl<'tcx> PartialEq for IntervalState<'tcx> {
             && self.discr_enum_tys == other.discr_enum_tys
             && self.rel_le == other.rel_le
             && self.rel_cmps == other.rel_cmps
+            && self.domain_facts == other.domain_facts
+            && self.domain_bools == other.domain_bools
+            && self.duration_accessor_origins == other.duration_accessor_origins
     }
 }
 
@@ -3206,8 +3258,21 @@ impl<'tcx> IntervalState<'tcx> {
         out
     }
 
+    fn get_domain_flags(&self, place: IntervalPlace) -> u8 {
+        self.domain_facts.get(&place).copied().unwrap_or(0)
+    }
+
+    fn add_domain_flags(&mut self, place: IntervalPlace, flags: u8) {
+        if flags != 0 {
+            *self.domain_facts.entry(place).or_insert(0) |= flags;
+        }
+    }
+
     fn havoc_place(&mut self, k: IntervalPlace) {
         self.remove_bound(k);
+        self.domain_facts.remove(&k);
+        self.domain_bools.retain(|_, (p, _, _)| *p != k);
+        self.duration_accessor_origins.retain(|_, (p, _)| *p != k);
         let root = k.root_local();
         if let Some(locals) = self.cmps_by_root.get(&root) {
             let to_remove: Vec<Local> = locals
@@ -3476,6 +3541,15 @@ fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: 
 
 fn havoc_root(state: &mut IntervalState<'_>, root: Local) {
     state.bounds.remove(&root);
+    state.domain_facts.retain(|p, _| p.root_local() != root);
+    state.domain_bools.remove(&root);
+    state
+        .domain_bools
+        .retain(|_, (p, _, _)| p.root_local() != root);
+    state.duration_accessor_origins.remove(&root);
+    state
+        .duration_accessor_origins
+        .retain(|_, (p, _)| p.root_local() != root);
 
     state.cmps.remove(&root);
     if let Some(deps) = state.cmps_by_root.remove(&root) {
@@ -3630,6 +3704,39 @@ fn transfer_statement<'tcx>(
             }
             return;
         }
+        Rvalue::Aggregate(kind, fields) => {
+            if let mir::AggregateKind::Adt(adt_did, _, _, _, _) = **kind {
+                if let Some(IntervalPlace::Local(dl)) = dest_key {
+                    let adt_def = tcx.adt_def(adt_did);
+                    if adt_def.is_struct() {
+                        for (fidx, op) in fields.iter_enumerated() {
+                            let fk = IntervalPlace::Field(dl, false, fidx.index() as u32);
+                            if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
+                                state.insert_bound(fk, iv);
+                            }
+                            if let Some(fv) = eval_float_const(tcx, body, op) {
+                                let mut flags = 0u8;
+                                if fv.is_finite() {
+                                    flags |= DOM_FLT_FINITE;
+                                }
+                                if fv > 0.0 {
+                                    flags |= DOM_FLT_POS | DOM_FLT_NONNEG;
+                                } else if fv >= 0.0 {
+                                    flags |= DOM_FLT_NONNEG;
+                                }
+                                state.add_domain_flags(fk, flags);
+                            } else if let Operand::Copy(sp) | Operand::Move(sp) = op {
+                                if let Some(sk) = place_key(*sp) {
+                                    let f = state.get_domain_flags(sk);
+                                    state.add_domain_flags(fk, f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         Rvalue::Discriminant(target) => {
             if let Some(IntervalPlace::Local(dl)) = dest_key {
                 let enum_ty = target.ty(body, tcx).ty;
@@ -3727,6 +3834,23 @@ fn transfer_statement<'tcx>(
             if let Some(iv) = eval_operand_interval(tcx, body, state, op) {
                 state.insert_bound(dk, iv);
             }
+            if let Some(fv) = eval_float_const(tcx, body, op) {
+                let mut flags = 0u8;
+                if fv.is_finite() {
+                    flags |= DOM_FLT_FINITE;
+                }
+                if fv > 0.0 {
+                    flags |= DOM_FLT_POS | DOM_FLT_NONNEG;
+                } else if fv >= 0.0 {
+                    flags |= DOM_FLT_NONNEG;
+                }
+                state.add_domain_flags(dk, flags);
+            } else if let Operand::Copy(sp) | Operand::Move(sp) = op {
+                if let Some(sk) = place_key(*sp) {
+                    let f = state.get_domain_flags(sk);
+                    state.add_domain_flags(dk, f);
+                }
+            }
             if let (IntervalPlace::Local(dl), Operand::Copy(sp) | Operand::Move(sp)) = (dk, op) {
                 if let Some(sk) = place_key(*sp) {
                     let orig = state.get_ref_origin(sk).unwrap_or(sp.local);
@@ -3749,6 +3873,12 @@ fn transfer_statement<'tcx>(
                         }
                         if let Some(&ety) = state.discr_enum_tys.get(&sl) {
                             state.discr_enum_tys.insert(dl, ety);
+                        }
+                        if let Some(&db) = state.domain_bools.get(&sl) {
+                            state.domain_bools.insert(dl, db);
+                        }
+                        if let Some(&da) = state.duration_accessor_origins.get(&sl) {
+                            state.duration_accessor_origins.insert(dl, da);
                         }
                     }
                     state.insert_active_eq(dk, sk);
@@ -3788,6 +3918,9 @@ fn transfer_statement<'tcx>(
                         if let Some(inv) = invert_cmp(rop) {
                             state.insert_rel_cmp(dl, (la, inv, lb));
                         }
+                    }
+                    if let Some(&(dp, flags, expected)) = state.domain_bools.get(&sp.local) {
+                        state.domain_bools.insert(dl, (dp, flags, !expected));
                     }
                 }
             }
@@ -3904,6 +4037,33 @@ fn transfer_statement<'tcx>(
                         if let (Some(lk), Some(b)) = (lp, rhs_iv) {
                             if b.lo == b.hi {
                                 state.insert_cmp(dl, CmpFact { key: lk, op: *op, rhs: b.lo });
+                                // WS-5: Track Duration accessor comparisons (`d.as_nanos() > 0`, `d.as_secs() >= 1`).
+                                if let IntervalPlace::Local(ll) = lk {
+                                    if let Some(&(dur_place, is_secs)) =
+                                        state.duration_accessor_origins.get(&ll)
+                                    {
+                                        let pos_flags = if is_secs {
+                                            DOM_DUR_NONZERO | DOM_DUR_SECS_GE1
+                                        } else {
+                                            DOM_DUR_NONZERO
+                                        };
+                                        match (op, b.lo) {
+                                            (BinOp::Gt, v) if v >= 0 => {
+                                                state.domain_bools.insert(dl, (dur_place, pos_flags, true));
+                                            }
+                                            (BinOp::Ge, v) if v >= 1 => {
+                                                state.domain_bools.insert(dl, (dur_place, pos_flags, true));
+                                            }
+                                            (BinOp::Ne, 0) => {
+                                                state.domain_bools.insert(dl, (dur_place, pos_flags, true));
+                                            }
+                                            (BinOp::Eq, 0) | (BinOp::Le, 0) => {
+                                                state.domain_bools.insert(dl, (dur_place, pos_flags, false));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                             }
                         } else if let (Some(a), Some(rk)) = (lhs_iv, rp) {
                             if a.lo == a.hi {
@@ -3916,6 +4076,50 @@ fn transfer_statement<'tcx>(
                                             rhs: a.lo,
                                         },
                                     );
+                                }
+                            }
+                        }
+                        // WS-5: Track float constant comparisons (`x > 0.0`, `x >= 0.0`, `x <= 0.0`, `x < 0.0`).
+                        if matches!(lhs_ty.kind(), TyKind::Float(_)) {
+                            let rhs_f = eval_float_const(tcx, body, &args.1);
+                            let lhs_f = eval_float_const(tcx, body, &args.0);
+                            if let (Some(lk), Some(fv)) = (lp, rhs_f) {
+                                match (op, fv) {
+                                    (BinOp::Gt, v) if v >= 0.0 => {
+                                        state.domain_bools.insert(
+                                            dl,
+                                            (lk, DOM_FLT_POS | DOM_FLT_NONNEG, true),
+                                        );
+                                    }
+                                    (BinOp::Ge, v) if v > 0.0 => {
+                                        state.domain_bools.insert(
+                                            dl,
+                                            (lk, DOM_FLT_POS | DOM_FLT_NONNEG, true),
+                                        );
+                                    }
+                                    (BinOp::Ge, v) if v == 0.0 => {
+                                        state.domain_bools.insert(dl, (lk, DOM_FLT_NONNEG, true));
+                                    }
+                                    _ => {}
+                                }
+                            } else if let (Some(fv), Some(rk)) = (lhs_f, rp) {
+                                match (op, fv) {
+                                    (BinOp::Lt, v) if v >= 0.0 => {
+                                        state.domain_bools.insert(
+                                            dl,
+                                            (rk, DOM_FLT_POS | DOM_FLT_NONNEG, true),
+                                        );
+                                    }
+                                    (BinOp::Le, v) if v > 0.0 => {
+                                        state.domain_bools.insert(
+                                            dl,
+                                            (rk, DOM_FLT_POS | DOM_FLT_NONNEG, true),
+                                        );
+                                    }
+                                    (BinOp::Le, v) if v == 0.0 => {
+                                        state.domain_bools.insert(dl, (rk, DOM_FLT_NONNEG, true));
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -4032,6 +4236,24 @@ fn join_interval_states<'tcx>(
             joined.insert_rel_cmp(l, rc);
         }
     }
+    for (&p, &fa) in &a.domain_facts {
+        if let Some(&fb) = b.domain_facts.get(&p) {
+            let inter = fa & fb;
+            if inter != 0 {
+                joined.domain_facts.insert(p, inter);
+            }
+        }
+    }
+    for (&l, &dba) in &a.domain_bools {
+        if b.domain_bools.get(&l) == Some(&dba) {
+            joined.domain_bools.insert(l, dba);
+        }
+    }
+    for (&l, &daa) in &a.duration_accessor_origins {
+        if b.duration_accessor_origins.get(&l) == Some(&daa) {
+            joined.duration_accessor_origins.insert(l, daa);
+        }
+    }
     joined
 }
 
@@ -4121,7 +4343,28 @@ fn analyze_mir_intervals<'tcx>(
     for hint in safety_analysis::extract_entry_bound_hints(tcx, local_def_id, contract_docs) {
         match hint {
             safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
-                if let Some(pk) = resolve_hint_place(tcx, body, &name) {
+                // WS-5: Duration accessor hints (`d.as_nanos() > 0`, `self.timeout.as_secs() >= 1`).
+                let dur_base = name
+                    .strip_suffix(".as_nanos()")
+                    .map(|b| (b, false))
+                    .or_else(|| name.strip_suffix(".as_micros()").map(|b| (b, false)))
+                    .or_else(|| name.strip_suffix(".as_millis()").map(|b| (b, false)))
+                    .or_else(|| name.strip_suffix(".as_secs()").map(|b| (b, true)));
+                if let Some((base, is_secs)) = dur_base {
+                    if let Some(pk) = resolve_hint_place(tcx, body, base) {
+                        let is_pos = (matches!(op, BinOp::Gt) && val >= 0)
+                            || (matches!(op, BinOp::Ge) && val >= 1)
+                            || (matches!(op, BinOp::Ne) && val == 0);
+                        if is_pos {
+                            let flags = if is_secs {
+                                DOM_DUR_NONZERO | DOM_DUR_SECS_GE1
+                            } else {
+                                DOM_DUR_NONZERO
+                            };
+                            init.add_domain_flags(pk, flags);
+                        }
+                    }
+                } else if let Some(pk) = resolve_hint_place(tcx, body, &name) {
                     if !init.contains_bound(pk) {
                         if let Some(tb) = int_type_bounds(tcx, tcx.types.usize) {
                             init.insert_bound(pk, tb);
@@ -4136,6 +4379,29 @@ fn analyze_mir_intervals<'tcx>(
                     resolve_hint_place(tcx, body, &rhs),
                 ) {
                     apply_rel_cmp(&mut init, lk, op, rk);
+                }
+            }
+            safety_analysis::ParsedBoundHint::DomainPred { name, pred } => {
+                if let Some(pk) = resolve_hint_place(tcx, body, &name) {
+                    if pred == "is_finite" {
+                        init.add_domain_flags(pk, DOM_FLT_FINITE);
+                    }
+                }
+            }
+            safety_analysis::ParsedBoundHint::FloatCmp { name, op, val } => {
+                if let Some(pk) = resolve_hint_place(tcx, body, &name) {
+                    match (op, val) {
+                        (BinOp::Gt, v) if v >= 0.0 => {
+                            init.add_domain_flags(pk, DOM_FLT_POS | DOM_FLT_NONNEG);
+                        }
+                        (BinOp::Ge, v) if v > 0.0 => {
+                            init.add_domain_flags(pk, DOM_FLT_POS | DOM_FLT_NONNEG);
+                        }
+                        (BinOp::Ge, v) if v == 0.0 => {
+                            init.add_domain_flags(pk, DOM_FLT_NONNEG);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -4278,6 +4544,14 @@ fn analyze_mir_intervals<'tcx>(
                                         apply_rel_cmp(&mut edge, la, op, lb);
                                     }
                                 }
+                                if let Some(&(dp, flags, when_true)) = state.domain_bools.get(&dl) {
+                                    if (val != 0) == when_true {
+                                        edge.add_domain_flags(dp, flags);
+                                        for partner in state.active_eq_partners(dp) {
+                                            edge.add_domain_flags(partner, flags);
+                                        }
+                                    }
+                                }
                                 if val != 0 {
                                     if let Some(&ef) = state.eqs.get(&dl) {
                                         edge.insert_active_eq(ef.lhs, ef.rhs);
@@ -4337,6 +4611,14 @@ fn analyze_mir_intervals<'tcx>(
                             let eff_op = if val != 0 { Some(rop) } else { invert_cmp(rop) };
                             if let Some(op) = eff_op {
                                 apply_rel_cmp(&mut otherwise_edge, la, op, lb);
+                            }
+                        }
+                        if let Some(&(dp, flags, when_true)) = state.domain_bools.get(&dl) {
+                            if (val != 0) == when_true {
+                                otherwise_edge.add_domain_flags(dp, flags);
+                                for partner in state.active_eq_partners(dp) {
+                                    otherwise_edge.add_domain_flags(partner, flags);
+                                }
                             }
                         }
                         if val != 0 {
@@ -4461,6 +4743,83 @@ fn analyze_mir_intervals<'tcx>(
                             if let Some(iv) = state.get_bound(lp) {
                                 state.insert_bound(IntervalPlace::Local(destination.local), iv);
                             }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "std") && path.contains("Duration::") {
+                        // WS-5: Track Duration constructor and predicate domain facts.
+                        if (path.ends_with("::from_secs")
+                            || path.ends_with("::from_millis")
+                            || path.ends_with("::from_micros")
+                            || path.ends_with("::from_nanos"))
+                            && args.len() == 1
+                        {
+                            if let Some(iv) = eval_operand_interval(tcx, body, &state, &args[0].node)
+                            {
+                                let mut flags = 0u8;
+                                if iv.lo >= 1 {
+                                    flags |= DOM_DUR_NONZERO;
+                                }
+                                if (path.ends_with("::from_secs") && iv.lo >= 1)
+                                    || (path.ends_with("::from_millis") && iv.lo >= 1_000)
+                                    || (path.ends_with("::from_micros") && iv.lo >= 1_000_000)
+                                    || (path.ends_with("::from_nanos") && iv.lo >= 1_000_000_000)
+                                {
+                                    flags |= DOM_DUR_SECS_GE1;
+                                }
+                                state.add_domain_flags(
+                                    IntervalPlace::Local(destination.local),
+                                    flags,
+                                );
+                            }
+                        } else if path.ends_with("::new") && args.len() == 2 {
+                            let s_iv = eval_operand_interval(tcx, body, &state, &args[0].node);
+                            let n_iv = eval_operand_interval(tcx, body, &state, &args[1].node);
+                            let mut flags = 0u8;
+                            if s_iv.is_some_and(|iv| iv.lo >= 1) {
+                                flags |= DOM_DUR_NONZERO | DOM_DUR_SECS_GE1;
+                            } else if n_iv.is_some_and(|iv| iv.lo >= 1) {
+                                flags |= DOM_DUR_NONZERO;
+                            }
+                            state.add_domain_flags(IntervalPlace::Local(destination.local), flags);
+                        } else if path.ends_with("::is_zero") && args.len() == 1 {
+                            if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                                let target_place = state
+                                    .get_ref_origin(IntervalPlace::Local(p.local))
+                                    .map(IntervalPlace::Local)
+                                    .or_else(|| place_key(*p))
+                                    .unwrap_or(IntervalPlace::Local(p.local));
+                                state.domain_bools.insert(
+                                    destination.local,
+                                    (target_place, DOM_DUR_NONZERO, false),
+                                );
+                            }
+                        } else if (path.ends_with("::as_nanos")
+                            || path.ends_with("::as_micros")
+                            || path.ends_with("::as_millis")
+                            || path.ends_with("::as_secs"))
+                            && args.len() == 1
+                        {
+                            if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                                let target_place = state
+                                    .get_ref_origin(IntervalPlace::Local(p.local))
+                                    .map(IntervalPlace::Local)
+                                    .or_else(|| place_key(*p))
+                                    .unwrap_or(IntervalPlace::Local(p.local));
+                                state.duration_accessor_origins.insert(
+                                    destination.local,
+                                    (target_place, path.ends_with("::as_secs")),
+                                );
+                            }
+                        }
+                    } else if matches!(krate.as_str(), "core" | "std")
+                        && path.ends_with("::is_finite")
+                        && args.len() == 1
+                    {
+                        if let Operand::Copy(p) | Operand::Move(p) = &args[0].node {
+                            let target_place = place_key(*p).unwrap_or(IntervalPlace::Local(p.local));
+                            state.domain_bools.insert(
+                                destination.local,
+                                (target_place, DOM_FLT_FINITE, true),
+                            );
                         }
                     }
                 }
@@ -4724,32 +5083,122 @@ fn check_struct_invariants_on_exit<'tcx>(
             let variant = adt_def.non_enum_variant();
             for expr in exprs {
                 for hint in safety_analysis::parse_bound_conjuncts_public(&expr) {
-                    if let safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } = hint {
-                        let Some(fname) = name.strip_prefix("self.") else {
-                            continue;
-                        };
-                        let Some((fidx, field)) = variant
-                            .fields
-                            .iter_enumerated()
-                            .find(|(_, f)| f.name.as_str() == fname)
-                        else {
-                            continue;
-                        };
-                        let field_ty = tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
-                        let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
-                        let iv_opt = st
-                            .get_bound(place)
-                            .or_else(|| int_type_bounds(tcx, field_ty));
-                        let ok = iv_opt.is_some_and(|iv| interval_satisfies_cmp(iv, op, val));
-                        if !ok {
-                            let iv_desc = iv_opt
-                                .map(|iv| format!("[{}, {}]", iv.lo, iv.hi))
-                                .unwrap_or_else(|| "unknown".into());
-                            violations.push(format!(
-                                "struct invariant `{expr}` not established on exit at bb{}: `{name}` has interval {iv_desc}",
-                                bb.index()
-                            ));
+                    match hint {
+                        safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
+                            let dur_base = name
+                                .strip_suffix(".as_nanos()")
+                                .map(|b| (b, false))
+                                .or_else(|| name.strip_suffix(".as_micros()").map(|b| (b, false)))
+                                .or_else(|| name.strip_suffix(".as_millis()").map(|b| (b, false)))
+                                .or_else(|| name.strip_suffix(".as_secs()").map(|b| (b, true)));
+                            if let Some((base, is_secs)) = dur_base {
+                                let Some(fname) = base.strip_prefix("self.") else {
+                                    continue;
+                                };
+                                let Some((fidx, _)) = variant
+                                    .fields
+                                    .iter_enumerated()
+                                    .find(|(_, f)| f.name.as_str() == fname)
+                                else {
+                                    continue;
+                                };
+                                let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                                let flags = st.get_domain_flags(place);
+                                let needs_pos = (matches!(op, BinOp::Gt) && val >= 0)
+                                    || (matches!(op, BinOp::Ge) && val >= 1)
+                                    || (matches!(op, BinOp::Ne) && val == 0);
+                                if needs_pos {
+                                    let req_flag = if is_secs {
+                                        DOM_DUR_SECS_GE1
+                                    } else {
+                                        DOM_DUR_NONZERO
+                                    };
+                                    if flags & req_flag == 0 {
+                                        violations.push(format!(
+                                            "struct invariant `{expr}` not established on exit at bb{}: Duration field `{base}` is not proven {}",
+                                            bb.index(),
+                                            if is_secs { ">= 1s" } else { "non-zero" }
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                            let Some(fname) = name.strip_prefix("self.") else {
+                                continue;
+                            };
+                            let Some((fidx, field)) = variant
+                                .fields
+                                .iter_enumerated()
+                                .find(|(_, f)| f.name.as_str() == fname)
+                            else {
+                                continue;
+                            };
+                            let field_ty =
+                                tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
+                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                            let iv_opt = st
+                                .get_bound(place)
+                                .or_else(|| int_type_bounds(tcx, field_ty));
+                            let ok = iv_opt.is_some_and(|iv| interval_satisfies_cmp(iv, op, val));
+                            if !ok {
+                                let iv_desc = iv_opt
+                                    .map(|iv| format!("[{}, {}]", iv.lo, iv.hi))
+                                    .unwrap_or_else(|| "unknown".into());
+                                violations.push(format!(
+                                    "struct invariant `{expr}` not established on exit at bb{}: `{name}` has interval {iv_desc}",
+                                    bb.index()
+                                ));
+                            }
                         }
+                        safety_analysis::ParsedBoundHint::DomainPred { name, pred } => {
+                            let Some(fname) = name.strip_prefix("self.") else {
+                                continue;
+                            };
+                            let Some((fidx, _)) = variant
+                                .fields
+                                .iter_enumerated()
+                                .find(|(_, f)| f.name.as_str() == fname)
+                            else {
+                                continue;
+                            };
+                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                            let flags = st.get_domain_flags(place);
+                            if pred == "is_finite" && (flags & DOM_FLT_FINITE == 0) {
+                                violations.push(format!(
+                                    "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven finite",
+                                    bb.index()
+                                ));
+                            }
+                        }
+                        safety_analysis::ParsedBoundHint::FloatCmp { name, op, val } => {
+                            let Some(fname) = name.strip_prefix("self.") else {
+                                continue;
+                            };
+                            let Some((fidx, _)) = variant
+                                .fields
+                                .iter_enumerated()
+                                .find(|(_, f)| f.name.as_str() == fname)
+                            else {
+                                continue;
+                            };
+                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                            let flags = st.get_domain_flags(place);
+                            let req_flag = match (op, val) {
+                                (BinOp::Gt, v) if v >= 0.0 => Some((DOM_FLT_POS, "> 0.0")),
+                                (BinOp::Ge, v) if v > 0.0 => Some((DOM_FLT_POS, "> 0.0")),
+                                (BinOp::Ge, v) if v == 0.0 => Some((DOM_FLT_NONNEG, ">= 0.0")),
+                                _ => None,
+                            };
+                            if let Some((req, label)) = req_flag {
+                                if flags & req == 0 {
+                                    violations.push(format!(
+                                        "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven {label}",
+                                        bb.index()
+                                    ));
+                                }
+                            }
+                        }
+                        safety_analysis::ParsedBoundHint::PlaceCmp { .. } => {}
                     }
                 }
             }
@@ -5047,6 +5496,26 @@ fn extract_mir_safety<'tcx>(
                                     }
                                 }
                                 let mut a_obj = vec![("interval", iv_json)];
+                                let arg_dom_flags = {
+                                    let mut f = pk
+                                        .and_then(|k| st_opt.map(|st| st.get_domain_flags(k)))
+                                        .unwrap_or(0);
+                                    if let Some(fv) = eval_float_const(tcx, body, &arg.node) {
+                                        if fv.is_finite() {
+                                            f |= DOM_FLT_FINITE;
+                                        }
+                                        if fv > 0.0 {
+                                            f |= DOM_FLT_POS | DOM_FLT_NONNEG;
+                                        } else if fv >= 0.0 {
+                                            f |= DOM_FLT_NONNEG;
+                                        }
+                                    }
+                                    f
+                                };
+                                let dom_arr = domain_flags_to_json(arg_dom_flags);
+                                if !dom_arr.is_empty() {
+                                    a_obj.push(("domain_facts", Json::Arr(dom_arr)));
+                                }
                                 if !field_entries.is_empty() {
                                     a_obj.push((
                                         "fields",
@@ -5412,7 +5881,11 @@ fn extract_mir_safety<'tcx>(
         ),
         (
             "functional_facts",
-            safety_analysis::extract_functional_mir_facts(tcx, local_def_id, body),
+            safety_analysis::extract_functional_mir_facts(tcx, local_def_id, body, contract_docs),
+        ),
+        (
+            "iterator_progress",
+            safety_analysis::extract_iterator_progress_facts(tcx, local_def_id, body),
         ),
         (
             "loop_progress",

@@ -414,3 +414,33 @@ fn decodes_and_typechecks_rust_contract_metadata_and_rejects_malformed() {
     let dec_bad_mod = decode_contract_metadata(&[bad_mod]).unwrap().unwrap();
     assert!(typecheck_rust_contract(&dec_bad_mod, &env, &BTreeMap::new(), false).is_err());
 }
+
+#[test]
+fn parses_and_typechecks_duration_and_float_domain_contracts() {
+    let mut env = ContractTypeEnv::new(Some(64));
+    env.insert_symbol("timeout", ContractType::Duration);
+    env.insert_symbol("factor", ContractType::float(64, "f64"));
+    env.insert_symbol("rate32", ContractType::float(32, "f32"));
+    env.insert_symbol("n", ContractType::integer(64, false, "u64"));
+
+    let dur_ok = parse_rust_contract_expr(
+        "timeout.as_nanos() > 0 && timeout.as_secs() >= 1 && timeout.as_millis() > 0 && timeout.as_micros() > 0",
+        &env,
+        ContractPhase::Requires,
+    )
+    .unwrap();
+    assert_eq!(dur_ok.ty(), &ContractType::Bool);
+
+    let flt_ok = parse_rust_contract_expr(
+        "factor.is_finite() && !factor.is_nan() && factor > 0.0 && factor >= 0.0 && rate32 > 0.5f32",
+        &env,
+        ContractPhase::Requires,
+    )
+    .unwrap();
+    assert_eq!(flt_ok.ty(), &ContractType::Bool);
+
+    // Negative: calling float method on u64 or Duration method on f64 fails closed
+    assert!(parse_rust_contract_expr("n.is_finite()", &env, ContractPhase::Requires).is_err());
+    assert!(parse_rust_contract_expr("factor.as_nanos() > 0", &env, ContractPhase::Requires).is_err());
+    assert!(parse_rust_contract_expr("factor > rate32", &env, ContractPhase::Requires).is_err());
+}

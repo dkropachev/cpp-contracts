@@ -851,6 +851,20 @@ fn audit_mir_safety_summary(
             ));
         }
     }
+    if let Some(ip) = summary
+        .get("iterator_progress")
+        .and_then(Value::as_object)
+    {
+        if ip
+            .get("stalls_on_err")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            audit.violations.push(format!(
+                "{label}: non-advancing Iterator::next: Some(Err(_)) path leaves receiver unchanged, causing infinite error loops"
+            ));
+        }
+    }
     if let Some(pma) = summary
         .get("proc_macro_audit")
         .and_then(Value::as_object)
@@ -2594,5 +2608,43 @@ mod tests {
             .unwrap()
             .expect("should fail on raw_ident_hazards under ensures(true)");
         assert_eq!(v_raw.proof_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn non_advancing_iterator_next_fails_closed_even_under_unwind() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut iter_fn = dummy_fn();
+        iter_fn.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 4,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": [],
+            "iterator_progress": {
+                "is_result_iterator_next": true,
+                "stalls_on_err": true,
+                "err_path_mut_callees": [],
+                "any_err_preserves_receiver": false
+            }
+        });
+        let v_pf = try_verify_structural_rust_function(&iter_fn, "iter_stall", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should evaluate stalling Iterator::next");
+        assert_eq!(v_pf.proof_status, ProofStatus::Violated);
+        assert!(v_pf.diagnostic.as_deref().unwrap_or("").contains("non-advancing Iterator::next"));
+
+        let mut unwind_meta = structural_meta();
+        unwind_meta.ensures.clear();
+        unwind_meta.exits = Some("unwind".into());
+        let v_uw = try_verify_structural_rust_function(&iter_fn, "iter_stall_uw", &unwind_meta, &engine)
+            .unwrap()
+            .expect("should reject stalling Iterator::next even under exits(unwind)");
+        assert_eq!(v_uw.proof_status, ProofStatus::Violated);
     }
 }

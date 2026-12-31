@@ -1919,10 +1919,10 @@ pub(crate) fn is_uninhabited_err_unwrap<'tcx>(
     crate::ty_is_trivially_uninhabited(tcx, err_ty)
 }
 
-/// Simple parsed scalar/relational assumption from `requires(...)` or `#[contract_invariant(...)]`.
+/// Simple parsed scalar/relational/domain assumption from `requires(...)` or `#[contract_invariant(...)]`.
 #[derive(Debug, Clone)]
 pub(crate) enum ParsedBoundHint {
-    /// `ident op const_val` (e.g. `n > 0`, `x <= 100`, `x != 0`)
+    /// `ident op const_val` (e.g. `n > 0`, `x <= 100`, `x != 0`, `timeout.as_nanos() > 0`)
     ConstCmp {
         name: String,
         op: BinOp,
@@ -1934,12 +1934,37 @@ pub(crate) enum ParsedBoundHint {
         op: BinOp,
         rhs: String,
     },
+    /// Floating-point constant comparison (e.g. `factor > 0.0`, `self.rate >= 0.0`)
+    FloatCmp {
+        name: String,
+        op: BinOp,
+        val: f64,
+    },
+    /// Unary domain predicate (e.g. `factor.is_finite()`, `!factor.is_nan()`)
+    DomainPred {
+        name: String,
+        pred: &'static str,
+    },
 }
 
-fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
-    let trimmed = expr.trim();
-    // Strip matching outer parentheses
-    let inner = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+fn parse_float_const(raw: &str) -> Option<f64> {
+    let stripped = raw
+        .strip_suffix("f64")
+        .or_else(|| raw.strip_suffix("f32"))
+        .unwrap_or(raw)
+        .replace('_', "");
+    if !(stripped.contains('.') || stripped.contains('e') || stripped.contains('E')) {
+        return None;
+    }
+    stripped.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn strip_matched_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
         let mut depth = 0i32;
         let mut wraps = true;
         for (idx, ch) in trimmed.char_indices() {
@@ -1956,13 +1981,15 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
             }
         }
         if wraps {
-            &trimmed[1..trimmed.len() - 1]
+            s = &trimmed[1..trimmed.len() - 1];
         } else {
-            trimmed
+            return trimmed;
         }
-    } else {
-        trimmed
-    };
+    }
+}
+
+fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
+    let inner = strip_matched_parens(expr);
 
     // Split top-level `&&`
     let mut depth = 0i32;
@@ -1992,6 +2019,32 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
         return;
     }
 
+    // Check unary domain predicates: `x.is_finite()` or `!x.is_nan()`
+    let inner_trim = strip_matched_parens(inner);
+    if let Some(base) = inner_trim.strip_suffix(".is_finite()") {
+        let b = strip_matched_parens(base);
+        if !b.is_empty() {
+            out.push(ParsedBoundHint::DomainPred {
+                name: b.to_string(),
+                pred: "is_finite",
+            });
+            return;
+        }
+    }
+    if let Some(rest) = inner_trim.strip_prefix('!') {
+        let r = strip_matched_parens(rest);
+        if let Some(base) = r.strip_suffix(".is_nan()") {
+            let b = strip_matched_parens(base);
+            if !b.is_empty() {
+                out.push(ParsedBoundHint::DomainPred {
+                    name: b.to_string(),
+                    pred: "not_nan",
+                });
+                return;
+            }
+        }
+    }
+
     // Parse a single atomic comparison: `<lhs> <op> <rhs>`
     for (op_str, op) in [
         ("<=", BinOp::Le),
@@ -2002,8 +2055,8 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
         (">", BinOp::Gt),
     ] {
         if let Some((lhs_raw, rhs_raw)) = inner.split_once(op_str) {
-            let lhs = lhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
-            let rhs = rhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            let lhs = strip_matched_parens(lhs_raw);
+            let rhs = strip_matched_parens(rhs_raw);
             if lhs.is_empty() || rhs.is_empty() {
                 return;
             }
@@ -2012,6 +2065,14 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
                     name: lhs.to_string(),
                     op,
                     val: v,
+                });
+                return;
+            }
+            if let Some(fv) = parse_float_const(rhs) {
+                out.push(ParsedBoundHint::FloatCmp {
+                    name: lhs.to_string(),
+                    op,
+                    val: fv,
                 });
                 return;
             }
@@ -2029,6 +2090,23 @@ fn parse_bound_conjuncts(expr: &str, out: &mut Vec<ParsedBoundHint>) {
                     name: rhs.to_string(),
                     op: flipped,
                     val: v,
+                });
+                return;
+            }
+            if let Some(fv) = parse_float_const(lhs) {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    BinOp::Eq => BinOp::Eq,
+                    BinOp::Ne => BinOp::Ne,
+                    _ => return,
+                };
+                out.push(ParsedBoundHint::FloatCmp {
+                    name: rhs.to_string(),
+                    op: flipped,
+                    val: fv,
                 });
                 return;
             }
@@ -2105,19 +2183,26 @@ pub(crate) fn check_adt_invariant_pub_fields(
         let mut hints = Vec::new();
         parse_bound_conjuncts(expr, &mut hints);
         let mut referenced_fields: Vec<String> = Vec::new();
+        let extract_self_field = |raw: &str| -> Option<String> {
+            let rest = raw.strip_prefix("self.")?;
+            let field = rest.split('.').next().unwrap_or(rest);
+            (!field.is_empty()).then(|| field.to_string())
+        };
         for h in hints {
             match h {
-                ParsedBoundHint::ConstCmp { name, .. } => {
-                    if let Some(f) = name.strip_prefix("self.") {
-                        referenced_fields.push(f.to_string());
+                ParsedBoundHint::ConstCmp { name, .. }
+                | ParsedBoundHint::FloatCmp { name, .. }
+                | ParsedBoundHint::DomainPred { name, .. } => {
+                    if let Some(f) = extract_self_field(&name) {
+                        referenced_fields.push(f);
                     }
                 }
                 ParsedBoundHint::PlaceCmp { lhs, rhs, .. } => {
-                    if let Some(f) = lhs.strip_prefix("self.") {
-                        referenced_fields.push(f.to_string());
+                    if let Some(f) = extract_self_field(&lhs) {
+                        referenced_fields.push(f);
                     }
-                    if let Some(f) = rhs.strip_prefix("self.") {
-                        referenced_fields.push(f.to_string());
+                    if let Some(f) = extract_self_field(&rhs) {
+                        referenced_fields.push(f);
                     }
                 }
             }
@@ -2486,6 +2571,7 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
     body: &Body<'tcx>,
+    contract_docs: &[String],
 ) -> Json {
     // 1. Family 2: Unambiguous Option/Result tagged constructor across ALL returning blocks.
     let mut ctor_writes: HashMap<mir::Local, String> = HashMap::new();
@@ -2869,6 +2955,8 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
         Json::Null
     };
 
+    let state_delta = extract_state_delta_facts(tcx, local_def_id, body, contract_docs);
+
     Json::obj(vec![
         ("collection_buffer", collection_buffer),
         ("tagged_ctor", tagged_ctor),
@@ -2878,6 +2966,1025 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
         ("map_ops", map_ops),
         ("set_ops", set_ops),
         ("async_protocol", async_protocol),
+        ("state_delta", state_delta),
+    ])
+}
+
+fn is_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, _) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        return p.ends_with("::Result") || p == "Result";
+    }
+    false
+}
+
+fn is_option_of_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if let TyKind::Adt(adt, args) = ty.kind() {
+        let p = tcx.def_path_str(adt.did());
+        if p.ends_with("::Option") || p == "Option" {
+            if let Some(inner) = args.types().next() {
+                return is_result_ty(tcx, inner);
+            }
+        }
+    }
+    false
+}
+
+fn is_iterator_next_impl<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
+    let def_id = local_def_id.to_def_id();
+    if tcx.item_name(def_id).as_str() != "next" {
+        return false;
+    }
+    let Some(parent) = tcx.opt_parent(def_id) else {
+        return false;
+    };
+    if let Some(trait_ref) = tcx.impl_opt_trait_ref(parent) {
+        let trait_path = tcx.def_path_str(trait_ref.instantiate_identity().skip_norm_wip().def_id);
+        return trait_path.ends_with("::Iterator") || trait_path == "Iterator";
+    }
+    false
+}
+
+/// Trace locals that originate as `&mut` borrows or reborrows of a target root local.
+fn collect_mut_aliases_of<'tcx>(
+    body: &Body<'tcx>,
+    root: mir::Local,
+) -> HashMap<mir::Local, Option<u32>> {
+    // Maps alias local -> Some(field_idx) if borrowed from `(*root).field_idx`, or None if whole `*root`
+    let mut aliases: HashMap<mir::Local, Option<u32>> = HashMap::new();
+    aliases.insert(root, None);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in body.basic_blocks.iter() {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let StatementKind::Assign(assign) = &stmt.kind else {
+                    continue;
+                };
+                let (dest, rval) = assign.as_ref();
+                if !dest.projection.is_empty() {
+                    continue;
+                }
+                let derived = match rval {
+                    Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                    | Rvalue::RawPtr(mir::RawPtrKind::Mut, place) => {
+                        if let Some(&parent_field) = aliases.get(&place.local) {
+                            let fidx = match place.projection.as_slice() {
+                                [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _), ..]
+                                | [mir::ProjectionElem::Field(f, _), ..] => {
+                                    parent_field.or(Some(f.index() as u32))
+                                }
+                                _ => parent_field,
+                            };
+                            Some(fidx)
+                        } else {
+                            None
+                        }
+                    }
+                    Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
+                    | Rvalue::CopyForDeref(p)
+                        if p.projection.is_empty() =>
+                    {
+                        aliases.get(&p.local).copied()
+                    }
+                    _ => None,
+                };
+                if let Some(fidx) = derived {
+                    if !aliases.contains_key(&dest.local) {
+                        aliases.insert(dest.local, fidx);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    aliases
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetTag {
+    ResultOk,
+    ResultErr,
+    OptionNone,
+    OptionSomeErr,
+    OptionSomeOk,
+    OptionSomeResultUnknown,
+}
+
+/// Classify return tags (`Ok`, `Err`, `Some(Err)`, `Some(Ok)`, `None`, `Some(<unknown Result>)`)
+/// per basic block via a simple forward dataflow over local constructor assignments.
+fn classify_return_blocks<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+) -> HashMap<BasicBlock, RetTag> {
+    let mut block_tags: HashMap<BasicBlock, HashMap<mir::Local, RetTag>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        block_tags.insert(mir::START_BLOCK, HashMap::new());
+        queue.push_back(mir::START_BLOCK);
+    }
+    let mut visits: HashMap<BasicBlock, usize> = HashMap::new();
+    let mut result = HashMap::new();
+
+    while let Some(bb) = queue.pop_front() {
+        let mut env = block_tags[&bb].clone();
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (dest, rval) = assign.as_ref();
+            if !dest.projection.is_empty() {
+                continue;
+            }
+            match rval {
+                Rvalue::Aggregate(kind, ops) => {
+                    if let mir::AggregateKind::Adt(adt_did, vidx, _, _, _) = **kind {
+                        let adt_def = tcx.adt_def(adt_did);
+                        let path = tcx.def_path_str(adt_did);
+                        let vname = adt_def.variant(vidx).name.as_str();
+                        if path.ends_with("::Result") || path == "Result" {
+                            match vname {
+                                "Ok" => {
+                                    env.insert(dest.local, RetTag::ResultOk);
+                                }
+                                "Err" => {
+                                    env.insert(dest.local, RetTag::ResultErr);
+                                }
+                                _ => {
+                                    env.remove(&dest.local);
+                                }
+                            }
+                        } else if path.ends_with("::Option") || path == "Option" {
+                            match vname {
+                                "None" => {
+                                    env.insert(dest.local, RetTag::OptionNone);
+                                }
+                                "Some" => {
+                                    let inner_tag = ops.iter().next().and_then(|op| {
+                                        let op_ty = op.ty(body, tcx);
+                                        if !is_result_ty(tcx, op_ty) {
+                                            return None;
+                                        }
+                                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op {
+                                            if p.projection.is_empty() {
+                                                return match env.get(&p.local).copied() {
+                                                    Some(RetTag::ResultErr) => {
+                                                        Some(RetTag::OptionSomeErr)
+                                                    }
+                                                    Some(RetTag::ResultOk) => {
+                                                        Some(RetTag::OptionSomeOk)
+                                                    }
+                                                    _ => Some(RetTag::OptionSomeResultUnknown),
+                                                };
+                                            }
+                                        }
+                                        Some(RetTag::OptionSomeResultUnknown)
+                                    });
+                                    if let Some(t) = inner_tag {
+                                        env.insert(dest.local, t);
+                                    } else {
+                                        env.remove(&dest.local);
+                                    }
+                                }
+                                _ => {
+                                    env.remove(&dest.local);
+                                }
+                            }
+                        } else {
+                            env.remove(&dest.local);
+                        }
+                    } else {
+                        env.remove(&dest.local);
+                    }
+                }
+                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _)
+                    if src.projection.is_empty() =>
+                {
+                    if let Some(&t) = env.get(&src.local) {
+                        env.insert(dest.local, t);
+                    } else {
+                        env.remove(&dest.local);
+                    }
+                }
+                _ => {
+                    env.remove(&dest.local);
+                }
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Return => {
+                if let Some(&t) = env.get(&mir::RETURN_PLACE) {
+                    result.insert(bb, t);
+                }
+            }
+            TerminatorKind::Call {
+                func,
+                destination,
+                target,
+                ..
+            } => {
+                env.remove(&destination.local);
+                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                    let path = tcx.def_path_str(*did);
+                    if path.contains("FromResidual::from_residual") {
+                        let dty = destination.ty(body, tcx).ty;
+                        if is_result_ty(tcx, dty) {
+                            env.insert(destination.local, RetTag::ResultErr);
+                        } else if is_option_of_result_ty(tcx, dty) {
+                            env.insert(destination.local, RetTag::OptionSomeErr);
+                        }
+                    }
+                }
+                if let Some(t) = target {
+                    if !body.basic_blocks[*t].is_cleanup {
+                        let v = visits.entry(*t).or_insert(0);
+                        if *v < 6 && block_tags.get(t) != Some(&env) {
+                            block_tags.insert(*t, env);
+                            *v += 1;
+                            queue.push_back(*t);
+                        }
+                    }
+                }
+            }
+            term => {
+                for succ in term.successors() {
+                    if body.basic_blocks[succ].is_cleanup {
+                        continue;
+                    }
+                    let v = visits.entry(succ).or_insert(0);
+                    if *v < 6 && block_tags.get(&succ) != Some(&env) {
+                        block_tags.insert(succ, env.clone());
+                        *v += 1;
+                        queue.push_back(succ);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// WS-5: Extract generic `Iterator::next` error-progress facts and receiver
+/// preservation on `Err` paths so non-advancing error loops (e.g., returning
+/// `Some(Err(_))` without advancing the iterator cursor) are caught both
+/// intra-procedurally and inter-procedurally.
+pub(crate) fn extract_iterator_progress_facts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+) -> Json {
+    if body.arg_count < 1 || body.basic_blocks.is_empty() {
+        return Json::Null;
+    }
+    let self_local = mir::Local::from_usize(1);
+    let self_is_mut_ref = matches!(
+        body.local_decls[self_local].ty.kind(),
+        TyKind::Ref(_, _, m) if m.is_mut()
+    );
+    if !self_is_mut_ref {
+        return Json::Null;
+    }
+
+    let ret_ty = body.return_ty();
+    let is_res_iter_next = is_iterator_next_impl(tcx, local_def_id)
+        && is_option_of_result_ty(tcx, ret_ty);
+    let is_res_method = is_result_ty(tcx, ret_ty);
+    if !is_res_iter_next && !is_res_method {
+        return Json::Null;
+    }
+
+    let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
+    let aliases = collect_mut_aliases_of(body, self_local);
+    let ret_tags = classify_return_blocks(tcx, body);
+
+    // Forward dataflow per block:
+    // - `may_mut`: true if ANY path to this block directly mutated `*self` or called a `&mut` method on `*self`.
+    // - `must_direct_mut`: true if ALL paths to this block directly assigned to `(*self).*`.
+    // - `mut_callees`: set of `&mut` callees invoked on `self` along paths reaching this block (union).
+    #[derive(Clone, PartialEq, Eq)]
+    struct MutState {
+        may_mut: bool,
+        must_direct_mut: bool,
+        mut_callees: std::collections::BTreeSet<String>,
+    }
+
+    let mut states: HashMap<BasicBlock, MutState> = HashMap::new();
+    let mut queue = VecDeque::new();
+    if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+        states.insert(
+            mir::START_BLOCK,
+            MutState {
+                may_mut: false,
+                must_direct_mut: false,
+                mut_callees: std::collections::BTreeSet::new(),
+            },
+        );
+        queue.push_back(mir::START_BLOCK);
+    }
+
+    let mut exit_states: HashMap<BasicBlock, MutState> = HashMap::new();
+    while let Some(bb) = queue.pop_front() {
+        let mut st = states[&bb].clone();
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind {
+                let (dest, _) = assign.as_ref();
+                if aliases.contains_key(&dest.local)
+                    && dest
+                        .projection
+                        .iter()
+                        .any(|p| matches!(p, mir::ProjectionElem::Deref))
+                {
+                    st.may_mut = true;
+                    st.must_direct_mut = true;
+                }
+            }
+        }
+        if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
+            let touches_self_mut = args.iter().any(|a| {
+                matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
+                    if aliases.contains_key(&p.local)
+                        && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
+            });
+            if touches_self_mut {
+                st.may_mut = true;
+                if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
+                    let qname = resolve_callee_qualified_name(
+                        tcx,
+                        typing_env,
+                        *did,
+                        gargs.skip_binder(),
+                    );
+                    st.mut_callees.insert(qname);
+                } else {
+                    st.mut_callees.insert("<indirect>".to_string());
+                }
+            }
+        }
+        exit_states.insert(bb, st.clone());
+        for succ in data.terminator().successors() {
+            if body.basic_blocks[succ].is_cleanup {
+                continue;
+            }
+            match states.get_mut(&succ) {
+                None => {
+                    states.insert(succ, st.clone());
+                    queue.push_back(succ);
+                }
+                Some(existing) => {
+                    let new_may = existing.may_mut || st.may_mut;
+                    let new_must = existing.must_direct_mut && st.must_direct_mut;
+                    let mut changed =
+                        new_may != existing.may_mut || new_must != existing.must_direct_mut;
+                    existing.may_mut = new_may;
+                    existing.must_direct_mut = new_must;
+                    for c in &st.mut_callees {
+                        if existing.mut_callees.insert(c.clone()) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        queue.push_back(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stalls_on_err = false;
+    let mut err_path_mut_callees: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut any_err_preserves_receiver = false;
+
+    for (bb, tag) in &ret_tags {
+        let Some(st) = exit_states.get(bb) else {
+            continue;
+        };
+        if is_res_iter_next
+            && matches!(tag, RetTag::OptionSomeErr | RetTag::OptionSomeResultUnknown)
+        {
+            if !st.must_direct_mut {
+                if st.mut_callees.is_empty() {
+                    stalls_on_err = true;
+                } else {
+                    for c in &st.mut_callees {
+                        err_path_mut_callees.insert(c.clone());
+                    }
+                }
+            }
+        }
+        if is_res_method && matches!(tag, RetTag::ResultErr) && !st.may_mut {
+            any_err_preserves_receiver = true;
+        }
+    }
+
+    Json::obj(vec![
+        ("is_result_iterator_next", Json::Bool(is_res_iter_next)),
+        ("stalls_on_err", Json::Bool(stalls_on_err)),
+        (
+            "err_path_mut_callees",
+            Json::Arr(err_path_mut_callees.into_iter().map(Json::Str).collect()),
+        ),
+        (
+            "any_err_preserves_receiver",
+            Json::Bool(any_err_preserves_receiver),
+        ),
+    ])
+}
+
+/// WS-5: Extract generic stateful delta facts (`err_rolls_back_mut_buffers`,
+/// `ok_checks_input_exhausted`, `err_preserves_self_fields`, `backoff_strictly_grows`)
+/// directly from `rustc` MIR for Family 8 (`StatefulDelta`) verification.
+fn extract_state_delta_facts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+    body: &Body<'tcx>,
+    contract_docs: &[String],
+) -> Json {
+    if body.basic_blocks.is_empty() {
+        return Json::Null;
+    }
+
+    // Resolve parameter names from debug info (with fallback).
+    let mut param_names: HashMap<mir::Local, String> = HashMap::new();
+    for (idx, arg) in body.args_iter().enumerate() {
+        let mut found = None;
+        for dbg in &body.var_debug_info {
+            if let mir::VarDebugInfoContents::Place(p) = dbg.value {
+                if p.projection.is_empty() && p.local == arg {
+                    found = Some(dbg.name.as_str().to_string());
+                    break;
+                }
+            }
+        }
+        param_names.insert(
+            arg,
+            found.unwrap_or_else(|| {
+                if idx == 0 {
+                    "self".to_string()
+                } else {
+                    format!("arg{idx}")
+                }
+            }),
+        );
+    }
+
+    let ret_tags = classify_return_blocks(tcx, body);
+
+    // 1. `err_rolls_back_mut_buffers`: `&mut Vec<_>` / `&mut BytesMut` / `&mut String` params.
+    let mut mut_buf_entries: Vec<(String, Json)> = Vec::new();
+    for arg in body.args_iter() {
+        let ty = body.local_decls[arg].ty;
+        let is_mut_buf = match ty.kind() {
+            TyKind::Ref(_, inner, m) if m.is_mut() => match inner.kind() {
+                TyKind::Adt(adt, _) => {
+                    let p = tcx.def_path_str(adt.did());
+                    p.ends_with("::Vec")
+                        || p.ends_with("::BytesMut")
+                        || p.ends_with("::String")
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_mut_buf {
+            continue;
+        }
+        let aliases = collect_mut_aliases_of(body, arg);
+        // Forward dataflow: `dirty: bool` (join `||`).
+        // Length-mutating calls set `dirty = true`; `truncate` / `clear` resets `dirty = false`.
+        let mut dirty_in: HashMap<BasicBlock, bool> = HashMap::new();
+        let mut dirty_out: HashMap<BasicBlock, bool> = HashMap::new();
+        let mut q = VecDeque::new();
+        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+            dirty_in.insert(mir::START_BLOCK, false);
+            q.push_back(mir::START_BLOCK);
+        }
+        while let Some(bb) = q.pop_front() {
+            let mut d = dirty_in[&bb];
+            let data = &body.basic_blocks[bb];
+            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
+                let on_buf = args.first().is_some_and(|a| {
+                    matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
+                        if aliases.contains_key(&p.local))
+                });
+                if on_buf {
+                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                        let p = tcx.def_path_str(*did);
+                        let mname = p.rsplit("::").next().unwrap_or(&p);
+                        if matches!(mname, "truncate" | "clear") {
+                            d = false;
+                        } else if matches!(
+                            mname,
+                            "push"
+                                | "resize"
+                                | "extend"
+                                | "extend_from_slice"
+                                | "append"
+                                | "put"
+                                | "put_u8"
+                                | "put_slice"
+                                | "put_bytes"
+                                | "write"
+                                | "write_all"
+                                | "push_str"
+                                | "insert"
+                                | "splice"
+                                | "resize_with"
+                        ) {
+                            d = true;
+                        }
+                    }
+                }
+            }
+            dirty_out.insert(bb, d);
+            for succ in data.terminator().successors() {
+                if body.basic_blocks[succ].is_cleanup {
+                    continue;
+                }
+                let next_d = dirty_in.get(&succ).copied().unwrap_or(false) || d;
+                if dirty_in.get(&succ).copied() != Some(next_d) {
+                    dirty_in.insert(succ, next_d);
+                    q.push_back(succ);
+                }
+            }
+        }
+        let err_blocks: Vec<BasicBlock> = ret_tags
+            .iter()
+            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
+            .map(|(&bb, _)| bb)
+            .collect();
+        let rolled_back = err_blocks
+            .iter()
+            .all(|bb| !dirty_out.get(bb).copied().unwrap_or(false));
+        if let Some(name) = param_names.get(&arg) {
+            mut_buf_entries.push((name.clone(), Json::Bool(rolled_back)));
+        }
+    }
+
+    // 2. `ok_checks_input_exhausted`: slice / `&mut &[u8]` / `Bytes` / cursor params.
+    let mut exhausted_entries: Vec<(String, Json)> = Vec::new();
+    let ok_blocks: Vec<BasicBlock> = ret_tags
+        .iter()
+        .filter(|(_, t)| matches!(t, RetTag::ResultOk | RetTag::OptionSomeOk))
+        .map(|(&bb, _)| bb)
+        .collect();
+    for arg in body.args_iter() {
+        let ty = body.local_decls[arg].ty;
+        let is_slice_like = match ty.kind() {
+            TyKind::Ref(_, inner, _) => match inner.kind() {
+                TyKind::Slice(_) | TyKind::Str => true,
+                TyKind::Ref(_, inner2, _) => {
+                    matches!(inner2.kind(), TyKind::Slice(_) | TyKind::Str)
+                }
+                TyKind::Adt(adt, _) => {
+                    let p = tcx.def_path_str(adt.did());
+                    p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
+                }
+                _ => false,
+            },
+            TyKind::Adt(adt, _) => {
+                let p = tcx.def_path_str(adt.did());
+                p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
+            }
+            _ => false,
+        };
+        if !is_slice_like {
+            continue;
+        }
+        // Collect locals aliasing `arg` (shared or mutable refs / copies)
+        let mut ref_aliases: HashSet<mir::Local> = HashSet::from([arg]);
+        let mut len_locals: HashSet<mir::Local> = HashSet::new();
+        let mut is_empty_bools: HashMap<mir::Local, bool> = HashMap::new(); // true => var==true means empty; false => var==false means empty
+        for _ in 0..3 {
+            for bb in body.basic_blocks.iter() {
+                if bb.is_cleanup {
+                    continue;
+                }
+                for stmt in &bb.statements {
+                    let StatementKind::Assign(assign) = &stmt.kind else {
+                        continue;
+                    };
+                    let (dest, rval) = assign.as_ref();
+                    if !dest.projection.is_empty() {
+                        continue;
+                    }
+                    match rval {
+                        Rvalue::Ref(_, _, p)
+                        | Rvalue::CopyForDeref(p)
+                        | Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
+                            if ref_aliases.contains(&p.local) =>
+                        {
+                            ref_aliases.insert(dest.local);
+                        }
+                        Rvalue::UnaryOp(mir::UnOp::PtrMetadata, mir::Operand::Copy(p) | mir::Operand::Move(p))
+                            if ref_aliases.contains(&p.local) =>
+                        {
+                            len_locals.insert(dest.local);
+                        }
+                        Rvalue::BinaryOp(op, ops)
+                            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Le | BinOp::Gt) =>
+                        {
+                            let lhs_is_len = matches!(&ops.0, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
+                            let rhs_is_zero = matches!(&ops.1, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
+                            let rhs_is_len = matches!(&ops.1, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
+                            let lhs_is_zero = matches!(&ops.0, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
+                            if (lhs_is_len && rhs_is_zero) || (rhs_is_len && lhs_is_zero) {
+                                match op {
+                                    BinOp::Eq | BinOp::Le => {
+                                        is_empty_bools.insert(dest.local, true);
+                                    }
+                                    BinOp::Ne | BinOp::Gt => {
+                                        is_empty_bools.insert(dest.local, false);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Rvalue::UnaryOp(mir::UnOp::Not, mir::Operand::Copy(p) | mir::Operand::Move(p))
+                            if p.projection.is_empty() =>
+                        {
+                            if let Some(&sense) = is_empty_bools.get(&p.local) {
+                                is_empty_bools.insert(dest.local, !sense);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } = &bb.terminator().kind
+                {
+                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                        let p = tcx.def_path_str(*did);
+                        let on_arg = args.first().is_some_and(|a| {
+                            matches!(&a.node, mir::Operand::Copy(pl) | mir::Operand::Move(pl)
+                                if ref_aliases.contains(&pl.local))
+                        });
+                        if on_arg {
+                            if p.ends_with("::is_empty") {
+                                is_empty_bools.insert(destination.local, true);
+                            } else if p.ends_with("::len") || p.ends_with("::remaining") {
+                                len_locals.insert(destination.local);
+                            } else if p.ends_with("::as_slice") {
+                                ref_aliases.insert(destination.local);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Forward must-analysis (`known_empty: bool`, join `&&`).
+        let mut known_in: HashMap<BasicBlock, bool> = HashMap::new();
+        let mut q = VecDeque::new();
+        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+            known_in.insert(mir::START_BLOCK, false);
+            q.push_back(mir::START_BLOCK);
+        }
+        while let Some(bb) = q.pop_front() {
+            let cur = known_in[&bb];
+            let data = &body.basic_blocks[bb];
+            match &data.terminator().kind {
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    let discr_sense = match discr {
+                        mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
+                            is_empty_bools.get(&p.local).copied()
+                        }
+                        _ => None,
+                    };
+                    let mut seen_zero = false;
+                    let mut seen_one = false;
+                    for (val, target) in targets.iter() {
+                        if val == 0 {
+                            seen_zero = true;
+                        } else if val == 1 {
+                            seen_one = true;
+                        }
+                        if body.basic_blocks[target].is_cleanup {
+                            continue;
+                        }
+                        let edge_val = cur
+                            || discr_sense.is_some_and(|sense| {
+                                (sense && val == 1) || (!sense && val == 0)
+                            });
+                        match known_in.get(&target).copied() {
+                            None => {
+                                known_in.insert(target, edge_val);
+                                q.push_back(target);
+                            }
+                            Some(prev) => {
+                                let joined = prev && edge_val;
+                                if joined != prev {
+                                    known_in.insert(target, joined);
+                                    q.push_back(target);
+                                }
+                            }
+                        }
+                    }
+                    let ow = targets.otherwise();
+                    if !body.basic_blocks[ow].is_cleanup {
+                        let ow_val = cur
+                            || (seen_zero ^ seen_one)
+                                && discr_sense.is_some_and(|sense| {
+                                    let val = if seen_zero { 1u128 } else { 0u128 };
+                                    (sense && val == 1) || (!sense && val == 0)
+                                });
+                        match known_in.get(&ow).copied() {
+                            None => {
+                                known_in.insert(ow, ow_val);
+                                q.push_back(ow);
+                            }
+                            Some(prev) => {
+                                let joined = prev && ow_val;
+                                if joined != prev {
+                                    known_in.insert(ow, joined);
+                                    q.push_back(ow);
+                                }
+                            }
+                        }
+                    }
+                }
+                term => {
+                    for succ in term.successors() {
+                        if body.basic_blocks[succ].is_cleanup {
+                            continue;
+                        }
+                        match known_in.get(&succ).copied() {
+                            None => {
+                                known_in.insert(succ, cur);
+                                q.push_back(succ);
+                            }
+                            Some(prev) => {
+                                let joined = prev && cur;
+                                if joined != prev {
+                                    known_in.insert(succ, joined);
+                                    q.push_back(succ);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let all_ok_exhausted = !ok_blocks.is_empty()
+            && ok_blocks
+                .iter()
+                .all(|bb| known_in.get(bb).copied().unwrap_or(false));
+        if let Some(name) = param_names.get(&arg) {
+            exhausted_entries.push((name.clone(), Json::Bool(all_ok_exhausted)));
+        }
+    }
+
+    // 3. `err_preserves_self_fields` & 4. `backoff_strictly_grows` for `&mut self` methods.
+    let mut err_preserves_fields: Vec<(String, Json)> = Vec::new();
+    let mut backoff_entries: Vec<(String, Json)> = Vec::new();
+    if body.arg_count >= 1 {
+        let self_local = mir::Local::from_usize(1);
+        if let TyKind::Ref(_, inner, m) = body.local_decls[self_local].ty.kind() {
+            if m.is_mut() {
+                if let TyKind::Adt(adt_def, _) = inner.kind() {
+                    if adt_def.is_struct() {
+                        let aliases = collect_mut_aliases_of(body, self_local);
+                        let fields: Vec<(u32, String)> = adt_def
+                            .non_enum_variant()
+                            .fields
+                            .iter_enumerated()
+                            .map(|(idx, f)| (idx.as_u32(), f.name.as_str().to_string()))
+                            .collect();
+
+                        // 3a. Per-field dirty tracking on `Err` paths (join `||`)
+                        let mut dirty_in: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
+                        let mut dirty_out: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
+                        let mut q = VecDeque::new();
+                        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
+                            dirty_in.insert(mir::START_BLOCK, HashSet::new());
+                            q.push_back(mir::START_BLOCK);
+                        }
+                        while let Some(bb) = q.pop_front() {
+                            let mut dirty = dirty_in[&bb].clone();
+                            let data = &body.basic_blocks[bb];
+                            for stmt in &data.statements {
+                                if let StatementKind::Assign(assign) = &stmt.kind {
+                                    let (dest, _) = assign.as_ref();
+                                    if let Some(&alias_field) = aliases.get(&dest.local) {
+                                        if dest
+                                            .projection
+                                            .iter()
+                                            .any(|p| matches!(p, mir::ProjectionElem::Deref))
+                                        {
+                                            let fidx = dest.projection.iter().find_map(|p| {
+                                                if let mir::ProjectionElem::Field(f, _) = p {
+                                                    Some(f.index() as u32)
+                                                } else {
+                                                    None
+                                                }
+                                            }).or(alias_field);
+                                            if let Some(fi) = fidx {
+                                                dirty.insert(fi);
+                                            } else {
+                                                for &(fi, _) in &fields {
+                                                    dirty.insert(fi);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let TerminatorKind::Call { args, .. } = &data.terminator().kind {
+                                for a in args {
+                                    if let mir::Operand::Copy(p) | mir::Operand::Move(p) = &a.node {
+                                        if matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()) {
+                                            if let Some(&alias_field) = aliases.get(&p.local) {
+                                                if let Some(fi) = alias_field {
+                                                    dirty.insert(fi);
+                                                } else {
+                                                    for &(fi, _) in &fields {
+                                                        dirty.insert(fi);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            dirty_out.insert(bb, dirty.clone());
+                            for succ in data.terminator().successors() {
+                                if body.basic_blocks[succ].is_cleanup {
+                                    continue;
+                                }
+                                let entry = dirty_in.entry(succ).or_default();
+                                let before = entry.len();
+                                entry.extend(dirty.iter().copied());
+                                if entry.len() != before || !dirty_out.contains_key(&succ) {
+                                    q.push_back(succ);
+                                }
+                            }
+                        }
+                        let err_blocks: Vec<BasicBlock> = ret_tags
+                            .iter()
+                            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
+                            .map(|(&bb, _)| bb)
+                            .collect();
+                        if !err_blocks.is_empty() {
+                            for &(fi, ref fname) in &fields {
+                                let preserved = err_blocks.iter().all(|bb| {
+                                    !dirty_out.get(bb).is_some_and(|s| s.contains(&fi))
+                                });
+                                err_preserves_fields.push((fname.clone(), Json::Bool(preserved)));
+                            }
+                        }
+
+                        // 4. `backoff_strictly_grows`: check whether multiplicative updates
+                        // to a field `self.<f>` guard against the zero fixed-point (`0 * k == 0`).
+                        let entry_hints = extract_entry_bound_hints(tcx, local_def_id, contract_docs);
+                        let mut written_fields: HashSet<u32> = HashSet::new();
+                        let mut has_mul = false;
+                        let mut has_pos_floor_or_add = false;
+                        for data in body.basic_blocks.iter() {
+                            if data.is_cleanup {
+                                continue;
+                            }
+                            for stmt in &data.statements {
+                                if let StatementKind::Assign(assign) = &stmt.kind {
+                                    let (dest, rval) = assign.as_ref();
+                                    if aliases.contains_key(&dest.local)
+                                        && dest
+                                            .projection
+                                            .iter()
+                                            .any(|p| matches!(p, mir::ProjectionElem::Deref))
+                                    {
+                                        if let Some(fi) = dest.projection.iter().find_map(|p| {
+                                            if let mir::ProjectionElem::Field(f, _) = p {
+                                                Some(f.index() as u32)
+                                            } else {
+                                                None
+                                            }
+                                        }) {
+                                            written_fields.insert(fi);
+                                        }
+                                    }
+                                    if let Rvalue::BinaryOp(op, ops) = rval {
+                                        if matches!(
+                                            op,
+                                            BinOp::Mul
+                                                | BinOp::MulUnchecked
+                                                | BinOp::MulWithOverflow
+                                        ) {
+                                            has_mul = true;
+                                        } else if matches!(
+                                            op,
+                                            BinOp::Add
+                                                | BinOp::AddUnchecked
+                                                | BinOp::AddWithOverflow
+                                        ) {
+                                            if let mir::Operand::Constant(c) = &ops.1 {
+                                                if !c.const_.has_non_region_param()
+                                                    && !c.const_.has_aliases()
+                                                    && c.const_
+                                                        .try_eval_bits(tcx, body.typing_env(tcx))
+                                                        .is_some_and(|v| v > 0)
+                                                {
+                                                    has_pos_floor_or_add = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
+                                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
+                                    let p = tcx.def_path_str(*did);
+                                    if p.ends_with("::saturating_mul")
+                                        || p.ends_with("::checked_mul")
+                                        || p.ends_with("::mul_f64")
+                                        || p.ends_with("::mul_f32")
+                                    {
+                                        has_mul = true;
+                                    }
+                                    if p.ends_with("::max") || p.ends_with("::clamp") {
+                                        // Check if any constant argument is positive (`>= 1`)
+                                        for a in args {
+                                            if let mir::Operand::Constant(c) = &a.node {
+                                                if !c.const_.has_non_region_param()
+                                                    && !c.const_.has_aliases()
+                                                    && c.const_
+                                                        .try_eval_bits(tcx, body.typing_env(tcx))
+                                                        .is_some_and(|v| v > 0)
+                                                {
+                                                    has_pos_floor_or_add = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if p.ends_with("::saturating_add") || p.ends_with("::checked_add")
+                                    {
+                                        has_pos_floor_or_add = true;
+                                    }
+                                }
+                            }
+                        }
+                        for &(fi, ref fname) in &fields {
+                            if !written_fields.contains(&fi) {
+                                continue;
+                            }
+                            let assumed_positive = entry_hints.iter().any(|h| match h {
+                                ParsedBoundHint::ConstCmp { name, op, val } => {
+                                    let target = format!("self.{fname}");
+                                    let matches_field = name == &target
+                                        || name == &format!("{target}.as_nanos()")
+                                        || name == &format!("{target}.as_millis()")
+                                        || name == &format!("{target}.as_secs()");
+                                    matches_field
+                                        && ((matches!(op, BinOp::Gt) && *val >= 0)
+                                            || (matches!(op, BinOp::Ge) && *val >= 1))
+                                }
+                                _ => false,
+                            });
+                            let grows = if has_mul {
+                                assumed_positive || has_pos_floor_or_add
+                            } else {
+                                has_pos_floor_or_add
+                            };
+                            backoff_entries.push((fname.clone(), Json::Bool(grows)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if mut_buf_entries.is_empty()
+        && exhausted_entries.is_empty()
+        && err_preserves_fields.is_empty()
+        && backoff_entries.is_empty()
+    {
+        return Json::Null;
+    }
+
+    Json::obj(vec![
+        (
+            "err_rolls_back_mut_buffers",
+            Json::Obj(mut_buf_entries.into_iter().collect()),
+        ),
+        (
+            "ok_checks_input_exhausted",
+            Json::Obj(exhausted_entries.into_iter().collect()),
+        ),
+        (
+            "err_preserves_self_fields",
+            Json::Obj(err_preserves_fields.into_iter().collect()),
+        ),
+        (
+            "backoff_strictly_grows",
+            Json::Obj(backoff_entries.into_iter().collect()),
+        ),
     ])
 }
 

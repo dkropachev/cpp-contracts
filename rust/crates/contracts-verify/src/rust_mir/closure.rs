@@ -300,14 +300,31 @@ enum RequiresConjunct {
         op: &'static str,
         rhs: String,
     },
+    DomainFact {
+        raw_expr: String,
+        target: String,
+        required_fact: &'static str, // "duration_nonzero" | "duration_secs_ge1" | "float_finite" | "float_pos" | "float_nonneg"
+    },
 }
 
-fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() || trimmed == "true" {
-        return;
+fn parse_float_lit(s: &str) -> Option<f64> {
+    let stripped = s
+        .strip_suffix("f64")
+        .or_else(|| s.strip_suffix("f32"))
+        .unwrap_or(s)
+        .replace('_', "");
+    if !(stripped.contains('.') || stripped.contains('e') || stripped.contains('E')) {
+        return None;
     }
-    let inner = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+    stripped.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn strip_matched_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
         let mut depth = 0i32;
         let mut wraps = true;
         for (idx, ch) in trimmed.char_indices() {
@@ -324,13 +341,18 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
             }
         }
         if wraps {
-            &trimmed[1..trimmed.len() - 1]
+            s = &trimmed[1..trimmed.len() - 1];
         } else {
-            trimmed
+            return trimmed;
         }
-    } else {
-        trimmed
-    };
+    }
+}
+
+fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
+    let inner = strip_matched_parens(expr);
+    if inner.is_empty() || inner == "true" {
+        return;
+    }
 
     let mut depth = 0i32;
     let bytes = inner.as_bytes();
@@ -359,14 +381,51 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
         return;
     }
 
+    let inner_trim = strip_matched_parens(inner);
+    if let Some(base) = inner_trim.strip_suffix(".is_finite()") {
+        let b = strip_matched_parens(base);
+        if !b.is_empty() {
+            out.push(RequiresConjunct::DomainFact {
+                raw_expr: inner_trim.to_string(),
+                target: b.to_string(),
+                required_fact: "float_finite",
+            });
+            return;
+        }
+    }
+
     for op in ["<=", ">=", "==", "!=", "<", ">"] {
         if let Some((lhs_raw, rhs_raw)) = inner.split_once(op) {
-            let lhs = lhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
-            let rhs = rhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            let lhs = strip_matched_parens(lhs_raw);
+            let rhs = strip_matched_parens(rhs_raw);
             if lhs.is_empty() || rhs.is_empty() {
                 return;
             }
             if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
+                // WS-5: Duration accessor preconditions (`d.as_nanos() > 0`, `d.as_secs() >= 1`).
+                let dur_base = lhs
+                    .strip_suffix(".as_nanos()")
+                    .map(|b| (b, false))
+                    .or_else(|| lhs.strip_suffix(".as_micros()").map(|b| (b, false)))
+                    .or_else(|| lhs.strip_suffix(".as_millis()").map(|b| (b, false)))
+                    .or_else(|| lhs.strip_suffix(".as_secs()").map(|b| (b, true)));
+                if let Some((base, is_secs)) = dur_base {
+                    let is_pos = (op == ">" && v >= 0)
+                        || (op == ">=" && v >= 1)
+                        || (op == "!=" && v == 0);
+                    if is_pos {
+                        out.push(RequiresConjunct::DomainFact {
+                            raw_expr: inner.trim().to_string(),
+                            target: base.to_string(),
+                            required_fact: if is_secs {
+                                "duration_secs_ge1"
+                            } else {
+                                "duration_nonzero"
+                            },
+                        });
+                        return;
+                    }
+                }
                 out.push(RequiresConjunct::ConstCmp {
                     raw_expr: inner.trim().to_string(),
                     target: lhs.to_string(),
@@ -374,6 +433,22 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
                     val: v,
                 });
                 return;
+            }
+            if let Some(fv) = parse_float_lit(rhs) {
+                let req = match (op, fv) {
+                    (">", v) if v >= 0.0 => Some("float_pos"),
+                    (">=", v) if v > 0.0 => Some("float_pos"),
+                    (">=", 0.0) => Some("float_nonneg"),
+                    _ => None,
+                };
+                if let Some(required_fact) = req {
+                    out.push(RequiresConjunct::DomainFact {
+                        raw_expr: inner.trim().to_string(),
+                        target: lhs.to_string(),
+                        required_fact,
+                    });
+                    return;
+                }
             }
             if let Ok(v) = lhs.replace('_', "").parse::<i128>() {
                 let flipped = match op {
@@ -392,6 +467,22 @@ fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
                     val: v,
                 });
                 return;
+            }
+            if let Some(fv) = parse_float_lit(lhs) {
+                let req = match (op, fv) {
+                    ("<", v) if v >= 0.0 => Some("float_pos"),
+                    ("<=", v) if v > 0.0 => Some("float_pos"),
+                    ("<=", 0.0) => Some("float_nonneg"),
+                    _ => None,
+                };
+                if let Some(required_fact) = req {
+                    out.push(RequiresConjunct::DomainFact {
+                        raw_expr: inner.trim().to_string(),
+                        target: rhs.to_string(),
+                        required_fact,
+                    });
+                    return;
+                }
             }
             out.push(RequiresConjunct::ParamCmp {
                 raw_expr: inner.trim().to_string(),
@@ -626,6 +717,29 @@ pub fn verify_call_site_preconditions(
                                 ));
                             }
                         }
+                        RequiresConjunct::DomainFact {
+                            raw_expr,
+                            target,
+                            required_fact,
+                        } => {
+                            let Some(arg_idx) = resolve_param_idx(target) else {
+                                continue;
+                            };
+                            let has_fact = args
+                                .get(arg_idx)
+                                .and_then(|a| a.get("domain_facts"))
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .any(|f| f == *required_fact)
+                                });
+                            if !has_fact {
+                                site_errors.push(format!(
+                                    "call-site precondition violation: call to `{callee}` at bb{bb} fails to establish `requires({raw_expr})` (missing domain fact `{required_fact}` on `{target}`)"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -633,6 +747,101 @@ pub fn verify_call_site_preconditions(
             if !site_errors.is_empty() {
                 if let Some(indices) = verdict_indices.get(&raw.qualified_name) {
                     let msg = site_errors.join("; ");
+                    for &idx in indices {
+                        let v = &mut verdicts[idx];
+                        if !matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+                        {
+                            continue;
+                        }
+                        v.proof_status = ProofStatus::Violated;
+                        v.theorem_names.clear();
+                        v.antt_receipt = None;
+                        match v.diagnostic {
+                            Some(ref mut d) if !d.is_empty() => {
+                                d.push_str("; ");
+                                d.push_str(&msg);
+                            }
+                            _ => v.diagnostic = Some(msg.clone()),
+                        }
+                        violated_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    violated_count
+}
+
+/// WS-5: Inter-procedural `Iterator::next` error-loop progress check.
+///
+/// When an `Iterator::next` returning `Option<Result<_, _>>` returns `Some(Err(_))`
+/// (or `Some(res)`) without directly mutating `self` and delegates solely to `&mut`
+/// helper callees whose own extracted MIR reports `any_err_preserves_receiver == true`,
+/// the iterator cannot advance on error and loops forever. Fail closed as `Violated`.
+pub fn verify_iterator_error_progress(
+    verdicts: &mut [TargetVerdict],
+    extractions: &[&RustExtractionReport],
+) -> usize {
+    let mut err_preserving_callees: BTreeSet<String> = BTreeSet::new();
+    for report in extractions {
+        for raw in &report.extraction.functions {
+            if raw
+                .mir_safety
+                .get("iterator_progress")
+                .and_then(|ip| ip.get("any_err_preserves_receiver"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                err_preserving_callees.insert(raw.qualified_name.clone());
+            }
+        }
+    }
+    if err_preserving_callees.is_empty() {
+        return 0;
+    }
+
+    let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, v) in verdicts.iter().enumerate() {
+        verdict_indices
+            .entry(v.qualified_name.clone())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut violated_count = 0usize;
+    for report in extractions {
+        for raw in &report.extraction.functions {
+            let Some(ip) = raw
+                .mir_safety
+                .get("iterator_progress")
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            if !ip
+                .get("is_result_iterator_next")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(callees) = ip.get("err_path_mut_callees").and_then(Value::as_array) else {
+                continue;
+            };
+            let callee_names: Vec<&str> = callees.iter().filter_map(Value::as_str).collect();
+            if callee_names.is_empty() {
+                continue;
+            }
+            if callee_names
+                .iter()
+                .all(|c| err_preserving_callees.contains(*c))
+            {
+                let msg = format!(
+                    "non-advancing Iterator::next: Some(Err(_)) path delegates only to receiver-preserving helper(s) [{}], causing infinite error loops",
+                    callee_names.join(", ")
+                );
+                if let Some(indices) = verdict_indices.get(&raw.qualified_name) {
                     for &idx in indices {
                         let v = &mut verdicts[idx];
                         if !matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
@@ -1326,5 +1535,164 @@ mod tests {
             .unwrap_or("")
             .contains("shard < count"));
         assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
+    }
+
+    #[test]
+    fn interprocedural_iterator_error_progress_catches_receiver_preserving_helper_stall() {
+        let rep = mk_report(
+            "frame",
+            vec![
+                mk_raw_fn(
+                    "frame::FrameSlice::read_cql_bytes",
+                    json!({
+                        "iterator_progress": {
+                            "is_result_iterator_next": false,
+                            "stalls_on_err": false,
+                            "err_path_mut_callees": [],
+                            "any_err_preserves_receiver": true
+                        }
+                    }),
+                ),
+                mk_raw_fn(
+                    "frame::FrameSlice::read_cql_bytes_advancing",
+                    json!({
+                        "iterator_progress": {
+                            "is_result_iterator_next": false,
+                            "stalls_on_err": false,
+                            "err_path_mut_callees": [],
+                            "any_err_preserves_receiver": false
+                        }
+                    }),
+                ),
+                mk_raw_fn(
+                    "frame::BytesSeqIter::next_buggy",
+                    json!({
+                        "iterator_progress": {
+                            "is_result_iterator_next": true,
+                            "stalls_on_err": false,
+                            "err_path_mut_callees": ["frame::FrameSlice::read_cql_bytes"],
+                            "any_err_preserves_receiver": false
+                        }
+                    }),
+                ),
+                mk_raw_fn(
+                    "frame::BytesSeqIter::next_fixed",
+                    json!({
+                        "iterator_progress": {
+                            "is_result_iterator_next": true,
+                            "stalls_on_err": false,
+                            "err_path_mut_callees": ["frame::FrameSlice::read_cql_bytes_advancing"],
+                            "any_err_preserves_receiver": false
+                        }
+                    }),
+                ),
+            ],
+        );
+        let mut verdicts = vec![
+            mk_verdict("frame::FrameSlice::read_cql_bytes", ProofStatus::Proved, None),
+            mk_verdict("frame::FrameSlice::read_cql_bytes_advancing", ProofStatus::Proved, None),
+            mk_verdict("frame::BytesSeqIter::next_buggy", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+            mk_verdict("frame::BytesSeqIter::next_fixed", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+        ];
+
+        let violated = verify_iterator_error_progress(&mut verdicts, &[&rep]);
+        assert_eq!(violated, 1);
+        assert_eq!(verdicts[2].proof_status, ProofStatus::Violated);
+        assert!(verdicts[2]
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("non-advancing Iterator::next"));
+        assert_eq!(verdicts[3].proof_status, ProofStatus::Conditional);
+    }
+
+    #[test]
+    fn call_site_preconditions_enforce_duration_and_float_domain_facts() {
+        let mk_unit = |idx: usize, id: &str, requires: Vec<&str>| {
+            contracts_frontend_rust::RustDefinition {
+                id: id.into(),
+                function_index: idx,
+                source_sha256: Some(format!("sha_{idx}")),
+                annotation: Some(contracts_frontend_rust::ContractMetadata {
+                    schema_version: 1,
+                    macro_version: "0.1.0".into(),
+                    requires: requires.into_iter().map(str::to_string).collect(),
+                    ensures: vec!["true".into()],
+                    modifies: Vec::new(),
+                    ordering: None,
+                    exits: None,
+                    decreases: None,
+                    progress: None,
+                    unsafe_boundary: None,
+                    excluded_derives: Vec::new(),
+                }),
+                translation: contracts_frontend_rust::Translation::Unsupported {
+                    reason: "structural".into(),
+                },
+            }
+        };
+
+        let mut rep = mk_report(
+            "policy",
+            vec![
+                mk_raw_fn(
+                    "policy::configure",
+                    json!({
+                        "param_names": ["timeout", "factor"],
+                        "call_sites": []
+                    }),
+                ),
+                mk_raw_fn(
+                    "policy::bad_caller",
+                    json!({
+                        "param_names": ["t", "f"],
+                        "call_sites": [{
+                            "block": 2,
+                            "callee": "policy::configure",
+                            "args": [
+                                {"interval": null},
+                                {"interval": null}
+                            ],
+                            "arg_rels": []
+                        }]
+                    }),
+                ),
+                mk_raw_fn(
+                    "policy::good_caller",
+                    json!({
+                        "param_names": [],
+                        "call_sites": [{
+                            "block": 2,
+                            "callee": "policy::configure",
+                            "args": [
+                                {"interval": null, "domain_facts": ["duration_nonzero", "duration_secs_ge1"]},
+                                {"interval": null, "domain_facts": ["float_finite", "float_pos", "float_nonneg"]}
+                            ],
+                            "arg_rels": []
+                        }]
+                    }),
+                ),
+            ],
+        );
+        rep.units = vec![
+            mk_unit(0, "rustc:cfg", vec!["timeout.as_secs() >= 1 && factor.is_finite() && factor > 0.0"]),
+            mk_unit(1, "rustc:bad", vec![]),
+            mk_unit(2, "rustc:good", vec![]),
+        ];
+
+        let mut verdicts = vec![
+            mk_verdict("policy::configure", ProofStatus::Conditional, None),
+            mk_verdict("policy::bad_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+            mk_verdict("policy::good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+        ];
+
+        let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
+        assert_eq!(violated, 1);
+        assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        let diag = verdicts[1].diagnostic.as_deref().unwrap_or("");
+        assert!(diag.contains("duration_secs_ge1"), "diag: {diag}");
+        assert!(diag.contains("float_finite"), "diag: {diag}");
+        assert!(diag.contains("float_pos"), "diag: {diag}");
+        assert_eq!(verdicts[2].proof_status, ProofStatus::Conditional);
     }
 }
