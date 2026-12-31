@@ -630,6 +630,18 @@ fn real_cargo_wrapper() {
             out.truncate(old);
             Err(())
         }
+        pub fn safe_pin(x: u8) -> u8 {
+            let v = std::pin::pin!(x);
+            *v
+        }
+        pub fn unsafe_argument(x: *const u8) -> u8 {
+            let v = std::pin::pin!(unsafe { *x });
+            *v
+        }
+        pub fn local_pin(x: u8) -> u8 {
+            let mut y = x;
+            *unsafe { std::pin::Pin::new_unchecked(&mut y) }
+        }
         pub fn dirty(out: &mut Vec<u8>, x: Result<(), ()>) -> Result<(), ()> {
             out.push(1);
             x?;
@@ -959,6 +971,20 @@ fn real_cargo_wrapper() {
         assert!(!safety("bad_window")["verified_sysroot_callees"]
             .to_string()
             .contains("windows"));
+        let pin = safety("safe_pin");
+        assert_eq!(pin["has_unsafe_syntax"], true);
+        assert_eq!(pin["has_unsafe_block"], false, "{pin}");
+        assert_eq!(pin["delegated_pin_calls"].as_array().unwrap().len(), 1);
+        assert!(pin["callees"]
+            .to_string()
+            .contains("pin_new_unchecked_in_helper"));
+        assert!(!pin["verified_sysroot_callees"]
+            .to_string()
+            .contains("pin_new_unchecked_in_helper"));
+        for name in ["unsafe_argument", "local_pin"] {
+            assert_eq!(safety(name)["has_unsafe_block"], true);
+            assert_eq!(safety(name)["delegated_pin_calls"], json!([]));
+        }
         assert!(safety("scale")["known_panicking_sysroot_callees"]
             .to_string()
             .contains("mul_f64"));

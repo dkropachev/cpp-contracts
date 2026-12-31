@@ -22,6 +22,7 @@ mod events;
 mod ownership;
 mod loans;
 mod origins;
+mod pinning;
 mod proc_macro_audit;
 mod safety_analysis;
 
@@ -5561,6 +5562,13 @@ fn extract_mir_safety<'tcx>(
         }
     }
 
+    let pin_calls = if has_unsafe_block {
+        pinning::checked_calls(tcx, local_def_id, body, &reachable)
+    } else {
+        BTreeMap::new()
+    };
+    let mut delegated_pin_names = BTreeSet::new();
+
     let mut has_normal_return = false;
     let mut asserts = Vec::new();
     let mut discharged_asserts: usize = 0;
@@ -5982,6 +5990,12 @@ fn extract_mir_safety<'tcx>(
                                 )
                             };
                             match class {
+                                // Keep the sysroot safety assumption visible to call-graph closure.
+                                safety_analysis::SysrootCalleeClass::PanicFree
+                                    if pin_calls.contains_key(&bb) => {
+                                        delegated_pin_names.insert(display_path);
+                                        delegated_pin_names.insert(qname);
+                                    }
                                 safety_analysis::SysrootCalleeClass::PanicFree => {
                                     verified_sysroot_callees.insert(display_path);
                                     verified_sysroot_callees.insert(qname);
@@ -6054,7 +6068,9 @@ fn extract_mir_safety<'tcx>(
     }
 
     // A discharged call site cannot excuse another call to the same method.
-    verified_sysroot_callees.retain(|name| !known_panicking_sysroot_callees.contains(name));
+    verified_sysroot_callees.retain(|name| {
+        !known_panicking_sysroot_callees.contains(name) && !delegated_pin_names.contains(name)
+    });
 
     let extract_child = |local: LocalDefId,
                          child_is_coro: bool,
@@ -6184,7 +6200,15 @@ fn extract_mir_safety<'tcx>(
     };
 
     Json::obj(vec![
-        ("has_unsafe_block", Json::Bool(has_unsafe_block)),
+        ("has_unsafe_syntax", Json::Bool(has_unsafe_block)),
+        (
+            "has_unsafe_block",
+            Json::Bool(has_unsafe_block && pin_calls.is_empty()),
+        ),
+        (
+            "delegated_pin_calls",
+            Json::Arr(pin_calls.into_values().collect()),
+        ),
         ("is_public_api", Json::Bool(is_public_api)),
         ("param_names", Json::Arr(param_names)),
         ("call_sites", Json::Arr(call_sites)),
