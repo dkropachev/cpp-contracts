@@ -346,6 +346,26 @@ impl AnTTReceipt {
 
     /// Re-validate every fail-closed invariant of a deserialized or produced `AnTTReceipt`.
     pub fn verify_integrity(&self) -> Result<(), AnTTError> {
+        self.validate_header()?;
+        let expected = self.compute_sha256()?;
+        if self.receipt_sha256 != expected {
+            return Err(AnTTError::ReceiptIntegrity(format!(
+                "receipt_sha256 mismatch: expected `{expected}`, got `{}`",
+                self.receipt_sha256
+            )));
+        }
+        self.validate_payload()
+    }
+
+    // Only a freshly produced receipt can use its just-computed seal.
+    fn seal(mut self) -> Result<Self, AnTTError> {
+        self.receipt_sha256 = self.compute_sha256()?;
+        self.validate_header()?;
+        self.validate_payload()?;
+        Ok(self)
+    }
+
+    fn validate_header(&self) -> Result<(), AnTTError> {
         if self.schema_version != ANTT_RECEIPT_SCHEMA_VERSION || self.kind != ANTT_RECEIPT_KIND {
             return Err(AnTTError::ReceiptIntegrity(
                 "invalid AnTTReceipt schema_version or kind".to_string(),
@@ -366,13 +386,10 @@ impl AnTTReceipt {
                 "receipt_sha256 is not a valid lowercase 64-hex SHA-256 digest".to_string(),
             ));
         }
-        let expected = self.compute_sha256()?;
-        if self.receipt_sha256 != expected {
-            return Err(AnTTError::ReceiptIntegrity(format!(
-                "receipt_sha256 mismatch: expected `{expected}`, got `{}`",
-                self.receipt_sha256
-            )));
-        }
+        Ok(())
+    }
+
+    fn validate_payload(&self) -> Result<(), AnTTError> {
         if !is_valid_sha256_hex(&self.tools.antt_sha256)
             || !is_valid_sha256_hex(&self.tools.antt_core_sha256)
         {
@@ -670,9 +687,71 @@ pub(crate) fn run_process_with_timeout(
     run_command_isolated(program, args, cwd, env_overrides, true, timeout)
 }
 
-// The map lock protects lookup only. Workers checking unrelated projects never
-// wait for each other's kernels, even when many targets share one obligation.
-type ProjectCache = Mutex<HashMap<AnTTProjectInput, Arc<Mutex<Option<AnTTReceipt>>>>>;
+// The map lock protects lookup only. No subprocess runs under either shared lock.
+#[derive(Debug, Default)]
+struct ProjectCache {
+    slots: Mutex<HashMap<AnTTProjectInput, Arc<Mutex<Option<AnTTReceipt>>>>>,
+    #[cfg(unix)]
+    tools: Mutex<Option<FixedTools>>,
+}
+
+// The caller fixes both executables for the run. Catch accidental replacement
+// or in-place edits before reusing their digests and before publishing a check.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct ToolStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl ToolStamp {
+    fn read(path: &Path) -> Result<Self, AnTTError> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = contracts_schema::open_regular_no_symlink(path)?
+            .metadata()
+            .map_err(|source| AnTTError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct FixedTools {
+    stamps: [ToolStamp; 2],
+    digests: (String, String),
+}
+
+#[cfg(unix)]
+impl FixedTools {
+    fn stamps(tc: &AnTTToolchain) -> Result<[ToolStamp; 2], AnTTError> {
+        Ok([
+            ToolStamp::read(&tc.antt_bin)?,
+            ToolStamp::read(&tc.antt_core_bin)?,
+        ])
+    }
+
+    fn check(&self, tc: &AnTTToolchain) -> Result<(), AnTTError> {
+        if self.stamps != Self::stamps(tc)? {
+            return Err(AnTTError::Toolchain(
+                "AnTT executable changed during cached verification".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Fail-closed dual-kernel `antt` + `antt-core --kernel both` runner.
 #[derive(Debug, Clone)]
@@ -691,6 +770,8 @@ impl AnTTRunner {
 
     /// Share successful checks of identical projects within one invocation.
     /// The caller must keep the toolchain and its standard libraries fixed.
+    /// On Unix this also shares binary digests for absolute tool paths across
+    /// unmounted projects. Each new check still runs its own version probe.
     pub fn with_project_cache(mut self) -> Self {
         self.projects = Some(Arc::default());
         self
@@ -704,9 +785,35 @@ impl AnTTRunner {
         &self.toolchain
     }
 
-    fn probe_tool_identity(&self) -> Result<AnTTToolIdentity, AnTTError> {
-        let antt_sha256 = sha256_file(&self.toolchain.antt_bin)?;
-        let antt_core_sha256 = sha256_file(&self.toolchain.antt_core_bin)?;
+    fn binary_digests(&self, cache: Option<&ProjectCache>) -> Result<(String, String), AnTTError> {
+        let tc = &self.toolchain;
+        let hash = || -> Result<_, AnTTError> {
+            Ok((sha256_file(&tc.antt_bin)?, sha256_file(&tc.antt_core_bin)?))
+        };
+        #[cfg(unix)]
+        if let Some(cache) = cache {
+            let mut tools = cache.tools.lock().expect("tool cache poisoned");
+            if let Some(fixed) = tools.as_ref() {
+                fixed.check(tc)?;
+                return Ok(fixed.digests.clone());
+            }
+            let fixed = FixedTools {
+                stamps: FixedTools::stamps(tc)?,
+                digests: hash()?,
+            };
+            fixed.check(tc)?;
+            return Ok(tools.insert(fixed).digests.clone());
+        }
+        #[cfg(not(unix))]
+        let _ = cache;
+        hash()
+    }
+
+    fn probe_tool_identity(
+        &self,
+        cache: Option<&ProjectCache>,
+    ) -> Result<AnTTToolIdentity, AnTTError> {
+        let (antt_sha256, antt_core_sha256) = self.binary_digests(cache)?;
 
         let out = Command::new(&self.toolchain.antt_bin)
             .arg("--version")
@@ -743,23 +850,39 @@ impl AnTTRunner {
             .as_ref()
             .filter(|_| input.extra_mounts.is_empty())
         else {
-            return self.check_project(input);
+            return self.check_project(input, None);
         };
         let slot = {
-            let mut projects = projects.lock().expect("project cache poisoned");
-            projects.entry(input.clone()).or_default().clone()
+            let mut slots = projects.slots.lock().expect("project cache poisoned");
+            if let Some(slot) = slots.get(input) {
+                Arc::clone(slot)
+            } else {
+                slots.entry(input.clone()).or_default().clone()
+            }
         };
         let mut cached = slot.lock().expect("project check poisoned");
         if let Some(receipt) = cached.as_ref() {
             return Ok(receipt.clone());
         }
-        // check_project returns only integrity-checked, passing receipts.
-        let receipt = self.check_project(input)?;
+        // Relative paths may resolve differently in a staged working directory.
+        let tc = &self.toolchain;
+        let tool_cache = (tc.antt_bin.is_absolute() && tc.antt_core_bin.is_absolute())
+            .then_some(projects.as_ref());
+        let receipt = self.check_project(input, tool_cache)?;
+        #[cfg(unix)]
+        if let Some(cache) = tool_cache {
+            let tools = cache.tools.lock().expect("tool cache poisoned");
+            tools.as_ref().expect("probed tool digests").check(tc)?;
+        }
         *cached = Some(receipt.clone());
         Ok(receipt)
     }
 
-    fn check_project(&self, input: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+    fn check_project(
+        &self,
+        input: &AnTTProjectInput,
+        tool_cache: Option<&ProjectCache>,
+    ) -> Result<AnTTReceipt, AnTTError> {
         validate_project_name(&input.project_name)?;
         if input.files.is_empty() {
             return Err(AnTTError::Toolchain(
@@ -881,7 +1004,7 @@ impl AnTTRunner {
             input_digests.insert(rel.clone(), digest);
         }
 
-        let tools = self.probe_tool_identity()?;
+        let tools = self.probe_tool_identity(tool_cache)?;
         let timeout = Duration::from_secs(self.toolchain.timeout_secs.max(1));
         let jobs = self.toolchain.jobs.max(1).to_string();
 
@@ -982,7 +1105,7 @@ impl AnTTRunner {
             }
         }
 
-        let mut receipt = AnTTReceipt {
+        AnTTReceipt {
             schema_version: ANTT_RECEIPT_SCHEMA_VERSION,
             kind: ANTT_RECEIPT_KIND.to_string(),
             project_name: input.project_name.clone(),
@@ -997,10 +1120,8 @@ impl AnTTRunner {
             dual_kernel,
             verdict: DualKernelVerdict::Passed,
             receipt_sha256: String::new(),
-        };
-        receipt.receipt_sha256 = receipt.compute_sha256()?;
-        receipt.verify_integrity()?;
-        Ok(receipt)
+        }
+        .seal()
     }
 }
 

@@ -283,7 +283,10 @@ change the extra variants checked for these targets.
 Within one Rust verification run, targets that generate identical AnTT projects
 share a successful dual-kernel check. The comparison includes all source files,
 library IDs, requested theorems, native extensions and the project name. Projects
-with external mounts always run independently. Each target keeps its own MIR
+with external mounts always run independently. Keep the toolchain and standard
+libraries fixed throughout the run. On Unix, projects without external mounts
+also share the SHA-256 digests of both AnTT binaries when both paths are
+absolute. Each new check still probes the version. Each target keeps its own MIR
 evidence, boundary classification and verdict. This in-memory reuse does not
 count as a MIR cache hit in `--budget-report`. Use `--no-cache` to disable both
 forms of reuse.
