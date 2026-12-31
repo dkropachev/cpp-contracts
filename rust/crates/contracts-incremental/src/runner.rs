@@ -942,6 +942,7 @@ where
     let telemetry =
         PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
+    crate::bundle::pin_expectations(&cfg.repo_root, &mut files, &mut file_contents)?;
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: REPLAY_BUNDLE_KIND.to_string(),
@@ -1725,6 +1726,7 @@ where
     let telemetry =
         PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
+    crate::bundle::pin_expectations(&cfg.repo_root, &mut files, &mut file_contents)?;
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: REPLAY_BUNDLE_KIND.to_string(),
@@ -2369,6 +2371,7 @@ where
     let telemetry =
         PhaseTelemetry::from_measured(elapsed_ms, peak_rss_kib(), cache_hits, cache_misses, false)?;
 
+    crate::bundle::pin_expectations(&cfg.repo_root, &mut files, &mut file_contents)?;
     let manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: REPLAY_BUNDLE_KIND.to_string(),

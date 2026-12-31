@@ -245,7 +245,9 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
         .is_file());
 
     let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
-    req.declared_profiles = seastar_declared_profiles();
+    req.declared_profiles = contracts_schema::load_config(&seastar_root.join("contracts.toml"))
+        .unwrap()
+        .profiles;
     let toml_reg = seastar_root.join("contracts/boundaries.toml");
     let json_reg = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
     req.boundary_registry_path = Some(if toml_reg.symlink_metadata().is_ok() {
@@ -269,8 +271,8 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
     );
     assert_eq!(report.annotation_readiness.duplicate_entries, 0);
 
-    // Live 27-entry #219 boundary registry validated!
-    assert_eq!(report.boundary_audit.entry_count, 27);
+    // Live 25-entry #219 boundary registry validated!
+    assert_eq!(report.boundary_audit.entry_count, 25);
     assert!(
         report.boundary_audit.passed,
         "boundary violations: {:?}",
@@ -374,13 +376,34 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     req.clean_reference_bundle = Some(clean_dir.clone());
     req.incremental_bundle = Some(inc_dir.clone());
     let pass_rep = evaluate_coverage_gate(&req).unwrap();
-    assert_eq!(pass_rep.exit_code, 0, "blockers: {:?}", pass_rep.blockers);
-    assert_eq!(pass_rep.status, "passed");
-    assert_eq!(pass_rep.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(pass_rep.exit_code, 1);
+    assert_eq!(pass_rep.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(pass_rep.blockers.len(), 2);
+    assert!(pass_rep.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
+    assert_eq!(pass_rep.status, "incomplete");
+    assert_eq!(pass_rep.source_verdict, ProofStatus::Conditional);
     assert!(!pass_rep.unconditional_proved);
-    assert!(pass_rep.whole_project_complete);
+    assert!(!pass_rep.whole_project_complete);
     assert!(!pass_rep.progress.discharged_by_safety);
     assert!(pass_rep.equivalence.as_ref().unwrap().equivalent);
+
+    // Generated targets have no ordinary function rows. An explicit report
+    // must preserve a recorded violation even without the replay bundles.
+    let mut explicit = req.clone();
+    explicit.clean_reference_bundle = None;
+    explicit.incremental_bundle = None;
+    let first = &mut explicit.profile_reports.as_mut().unwrap()[0];
+    let configuration = first.configuration.as_mut().unwrap();
+    configuration["generated_functional_refutations"] = json!({
+        "generated": {
+            "vc_id":"post-1", "vc_kind":"postcondition", "inputs":{}, "cfg_path":[],
+            "violated_clause":"result > 0", "explanation":"zero was returned"
+        }
+    });
+    first.configuration_fingerprint = Some(canonical_json_sha256(configuration).unwrap());
+    let violated = evaluate_coverage_gate(&explicit).unwrap();
+    assert_eq!(violated.source_verdict, ProofStatus::Violated);
+    assert!(violated.blockers.iter().any(|b| b.code == "generated-functional-refutation"));
 
     let mut promoted = req.clone();
     promoted.profile_reports.as_mut().unwrap()[0].functions[0].proof_status = ProofStatus::Proved;
@@ -465,10 +488,10 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     fs::write(&header, source).unwrap();
 
     // Verify all 4 renderers produce valid output including SARIF v2.1.0!
-    assert!(render_gate_table(&pass_rep).contains("passed"));
+    assert!(render_gate_table(&pass_rep).contains("incomplete"));
     assert!(render_gate_markdown(&pass_rep).contains("# Complete-Coverage CI Gate Report"));
     let json_val: Value = serde_json::from_str(&render_gate_json(&pass_rep).unwrap()).unwrap();
-    assert_eq!(json_val["whole_project_complete"], true);
+    assert_eq!(json_val["whole_project_complete"], false);
     let sarif: Value = serde_json::from_str(&render_gate_sarif(&pass_rep).unwrap()).unwrap();
     assert_eq!(sarif["version"], "2.1.0");
     assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contracts-gate");
@@ -694,8 +717,11 @@ fn review_cycle1_findings_5_6_7_8_10_regressions() {
     req_ok.declared_profiles = seastar_declared_profiles();
     req_ok.profile_reports = Some(make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]));
     let rep_ok = evaluate_coverage_gate(&req_ok).unwrap();
-    assert_eq!(rep_ok.exit_code, 0, "blockers: {:?}", rep_ok.blockers);
-    assert!(rep_ok.whole_project_complete);
+    assert_eq!(rep_ok.exit_code, 1);
+    assert_eq!(rep_ok.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(rep_ok.blockers.len(), 2);
+    assert!(rep_ok.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
+    assert!(!rep_ok.whole_project_complete);
 
     // 6a. Omitting required assumption on boundary-matched target (empty rep.assumptions!) MUST fail closed!
     let mut req_no_assump = req_ok.clone();
@@ -1333,9 +1359,12 @@ note = "Safety never discharges progress"
     req_ok.incremental_bundle = Some(inc_ok.clone());
     req_ok.rust_coverage_report = Some(make_cov(true));
     let rep_ok = evaluate_coverage_gate(&req_ok).unwrap();
-    assert_eq!(rep_ok.exit_code, 0, "blockers: {:?}", rep_ok.blockers);
-    assert!(rep_ok.whole_project_complete);
-    assert_eq!(rep_ok.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(rep_ok.exit_code, 1);
+    assert_eq!(rep_ok.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(rep_ok.blockers.len(), 2);
+    assert!(rep_ok.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
+    assert!(!rep_ok.whole_project_complete);
+    assert_eq!(rep_ok.source_verdict, ProofStatus::Conditional);
     assert_eq!(rep_ok.annotation_readiness.total_targets, 2);
     assert_eq!(rep_ok.annotation_readiness.ready, 2);
     assert_eq!(rep_ok.annotation_readiness.pending, 0);
@@ -1635,8 +1664,8 @@ int ares_init();\n"
         (clean, warm)
     };
 
-    // 1. Positive: NonCallable + InterfaceContract + #219-backed AssumedBoundary pass coverage gate
-    //    with 0 blockers, whole_project_complete=true, overall_verdict=Conditional, unconditional_proved=false.
+    // 1. Positive: NonCallable + InterfaceContract + #219-backed AssumedBoundary pass source checks
+    //    with a conditional source verdict and missing expectation evidence.
     let (clean_ok, warm_ok) = build_pair(
         "ok",
         sha256_bytes(b"-- genuine production declaration hygiene Lib.antt\n"),
@@ -1647,9 +1676,12 @@ int ares_init();\n"
     req.clean_reference_bundle = Some(clean_ok);
     req.incremental_bundle = Some(warm_ok);
     let rep = evaluate_coverage_gate(&req).unwrap();
-    assert_eq!(rep.exit_code, 0, "blockers: {:?}", rep.blockers);
-    assert!(rep.whole_project_complete);
-    assert_eq!(rep.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(rep.exit_code, 1);
+    assert_eq!(rep.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(rep.blockers.len(), 2);
+    assert!(rep.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
+    assert!(!rep.whole_project_complete);
+    assert_eq!(rep.source_verdict, ProofStatus::Conditional);
     assert!(!rep.unconditional_proved);
     assert_eq!(rep.profiles[0].checked_targets, 3);
     assert_eq!(rep.profiles[0].verdict_counts.get("non-callable"), Some(&1));
@@ -1934,7 +1966,10 @@ note = "TLS safety never discharges handshake liveness."
         vec!["openssl_abi".to_string()],
     ))
     .unwrap();
-    assert_eq!(rep.exit_code, 0, "blockers: {:?}", rep.blockers);
+    assert_eq!(rep.exit_code, 1);
+    assert_eq!(rep.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(rep.blockers.len(), 2);
+    assert!(rep.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
     assert_eq!(rep.proved_pure_targets, 1);
     assert_eq!(rep.conditional_tcb_targets, 1);
     assert_eq!(rep.profiles[0].proved_pure_targets, 1);
@@ -1942,9 +1977,9 @@ note = "TLS safety never discharges handshake liveness."
     assert_eq!(rep.boundary_audit.entry_count, 2);
     assert_eq!(rep.boundary_audit.unverified_tcb_boundaries, 1);
     assert_eq!(rep.boundary_audit.specification_premises, 1);
-    assert_eq!(rep.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(rep.source_verdict, ProofStatus::Conditional);
     assert!(!rep.unconditional_proved);
-    assert!(rep.whole_project_complete);
+    assert!(!rep.whole_project_complete);
 
     // 2. Negative control: target matching `unverified-tcb` trying to claim `Proved` fails closed!
     let rep_forged = evaluate_coverage_gate(&make_req(ProofStatus::Proved, Vec::new())).unwrap();
@@ -1969,7 +2004,7 @@ note = "TLS safety never discharges handshake liveness."
         .any(|b| b.code == "unconditional-proved-forbidden"));
 
     // 4. Positive control: repo with ONLY `specification-premise` entries (0 `unverified-tcb`)
-    //    and pure self-contained targets honestly achieves `overall_verdict = Proved` & `unconditional_proved = true`.
+    //    and pure self-contained targets proves source obligations only.
     let pure_repo = tmp.path().join("ws0_pure_only");
     fs::create_dir_all(pure_repo.join("include/demo")).unwrap();
     fs::create_dir_all(pure_repo.join("contracts")).unwrap();
@@ -2056,13 +2091,16 @@ note = "Safety never discharges peer liveness."
         }],
     }]);
     let rep_pure = evaluate_coverage_gate(&req_pure).unwrap();
-    assert_eq!(rep_pure.exit_code, 0, "blockers: {:?}", rep_pure.blockers);
+    assert_eq!(rep_pure.exit_code, 1);
+    assert_eq!(rep_pure.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(rep_pure.blockers.len(), 2);
+    assert!(rep_pure.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
     assert_eq!(rep_pure.boundary_audit.unverified_tcb_boundaries, 0);
     assert_eq!(rep_pure.boundary_audit.specification_premises, 1);
     assert_eq!(rep_pure.proved_pure_targets, 1);
     assert_eq!(rep_pure.conditional_tcb_targets, 0);
-    assert_eq!(rep_pure.overall_verdict, ProofStatus::Proved);
-    assert!(rep_pure.unconditional_proved);
+    assert_eq!(rep_pure.source_verdict, ProofStatus::Proved);
+    assert!(!rep_pure.unconditional_proved);
 
     // 5. Negative control: when a profile-wide `unverified-tcb` compiler boundary matches
     //    `demo::add`, it MUST stay `Conditional` and fails closed if it claims `Proved`!
@@ -2244,7 +2282,10 @@ fn gate_enforces_deny_unwind_in_public_api_max_unwind_and_deny_anti_masking() {
     assert_eq!(ok_rep.unwind_allowed_count, 1);
     assert_eq!(ok_rep.public_api_unwind_count, 1);
     assert_eq!(ok_rep.anti_masking_warning_count, 1);
-    assert_eq!(ok_rep.exit_code, 0, "blockers: {:?}", ok_rep.blockers);
+    assert_eq!(ok_rep.exit_code, 1);
+    assert_eq!(ok_rep.overall_verdict, ProofStatus::Unproved);
+    assert_eq!(ok_rep.blockers.len(), 2);
+    assert!(ok_rep.blockers.iter().all(|b| b.code == "expectation-unsatisfied"));
 
     let mut req_pub = base_req.clone();
     req_pub.deny_unwind_in_public_api = true;

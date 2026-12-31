@@ -403,3 +403,139 @@ pub fn lower_cpp_file_to_cfg(
     let source_str = source_file.to_string_lossy();
     lower_clang_ast_json_to_cfg(&ast, &source_str, options)
 }
+
+/// A declaration dump spells plain char identically under -fsigned-char
+/// and -funsigned-char. It also omits the widths of long and wchar_t.
+/// Check both written and desugared types, including casts and field reads.
+fn abi_dependent_type(ty: &str) -> bool {
+    for part in
+        ty.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && !c.is_ascii_whitespace())
+    {
+        let mut previous = "";
+        for word in part.split_ascii_whitespace() {
+            match word {
+                "char" if !matches!(previous, "signed" | "unsigned") => return true,
+                "long" | "wchar_t" | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t"
+                | "uintptr_t" => return true,
+                _ => previous = word,
+            }
+        }
+    }
+    false
+}
+
+/// A streamed declaration lacks the translation unit's global initializers,
+/// record layouts and callee summaries. Keep those dependencies explicit.
+/// Treating them as free inputs can produce impossible counterexamples.
+pub(crate) fn check_definition_context(node: &Value) -> Result<(), CppFrontendError> {
+    use std::collections::BTreeSet;
+
+    let mut locals = BTreeSet::new();
+    let mut references = BTreeSet::new();
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        match n["kind"].as_str().unwrap_or_default() {
+            "ParmVarDecl" | "VarDecl"
+                if ["qualType", "desugaredQualType"].iter().any(|key| {
+                    n["type"][*key].as_str().is_some_and(|ty| ty.contains('&'))
+                }) =>
+            {
+                return Err(CppFrontendError::Ir("unsupported reference alias".into()));
+            }
+            "UnaryOperator" if n["opcode"] == "&" => {
+                return Err(CppFrontendError::Ir("unsupported address alias".into()));
+            }
+            "ParmVarDecl" | "VarDecl" if n.get("storageClass").is_none() => {
+                if let Some(id) = n["id"].as_str() {
+                    locals.insert(id);
+                }
+            }
+            "DeclRefExpr" => {
+                let id = n["referencedDecl"]["id"].as_str().ok_or_else(|| {
+                    CppFrontendError::Ir("unresolved declaration reference".into())
+                })?;
+                references.insert(id);
+            }
+            kind @ ("StringLiteral"
+            | "UnaryExprOrTypeTraitExpr"
+            | "CXXConstructExpr"
+            | "CallExpr"
+            | "CXXOperatorCallExpr"
+            | "CXXMemberCallExpr") => {
+                return Err(CppFrontendError::Ir(format!(
+                    "missing translation unit context for {kind}"
+                )));
+            }
+            _ => {}
+        }
+        for key in ["qualType", "desugaredQualType"] {
+            if let Some(ty) = n["type"][key].as_str().filter(|t| abi_dependent_type(t)) {
+                return Err(CppFrontendError::Ir(format!(
+                    "missing translation unit context for ABI-dependent type `{ty}`"
+                )));
+            }
+        }
+        if let Some(children) = n["inner"].as_array() {
+            pending.extend(children);
+        }
+    }
+    if !references.is_subset(&locals) {
+        return Err(CppFrontendError::Ir(
+            "missing translation unit context for external declaration".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The streaming matcher checked the definition context and declaration identity.
+/// Clang may elide its file name relative to the preceding streamed declaration.
+pub(crate) fn lower_definition(
+    node: &Value,
+    file: &str,
+    qualified: &str,
+    options: &CfgLowerOptions,
+) -> Result<CfgFunction, CppFrontendError> {
+    let locations = expand_ast_json_locations(node, file);
+    let mut definitions = collect_cfg_functions(node, "", &locations)?;
+    let [definition] = definitions.as_mut_slice() else {
+        return Err(CppFrontendError::Ir(
+            "expected one matched function definition".into(),
+        ));
+    };
+    definition.qualified_name = qualified.to_owned();
+    if definition.kind != "FunctionDecl" {
+        definition.owner_record = Some(
+            qualified
+                .rsplit_once("::")
+                .ok_or_else(|| CppFrontendError::Ir("missing receiver context".into()))?
+                .0
+                .to_owned(),
+        );
+    }
+    let types = TuTypeIndex::from_ast(node);
+    Ok(lower_collected_function(definition, file, &locations, &types, options)?.cfg)
+}
+
+#[test]
+fn streamed_types_distinguish_plain_char_and_size_aliases() {
+    for ty in [
+        "int (unsigned, char)",
+        "unsigned long int",
+        "const wchar_t &",
+        "std::span<char>",
+        "std::size_t () const",
+        "ptrdiff_t",
+        "std::uintptr_t",
+    ] {
+        assert!(abi_dependent_type(ty), "{ty}");
+    }
+    for ty in [
+        "signed char",
+        "unsigned char",
+        "int (int)",
+        "bool () const noexcept",
+        "long_name",
+    ] {
+        assert!(!abi_dependent_type(ty), "{ty}");
+    }
+}

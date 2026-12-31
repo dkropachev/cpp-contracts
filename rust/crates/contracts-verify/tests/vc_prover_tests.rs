@@ -122,6 +122,36 @@ fn attach_clauses(
     *cfg = cfg.clone().seal().expect("cfg seal succeeded");
 }
 
+#[test]
+fn vcgen_limits_inlined_ssa_growth_on_a_single_path() {
+    let source = format!(
+        "unsigned twice(unsigned x) {{ unsigned v = x; {} return v; }}\n",
+        "v = v + v; ".repeat(24)
+    );
+    let lowered = lower_cpp_snippet(&source, CfgLowerOptions::new());
+    let mut cfg = find_cfg(&lowered, "twice");
+    attach_clauses(&mut cfg, &[], &["result == x"], &[], &[], &[]);
+    let options = VcVerifyOptions::default();
+    let generated = contracts_verify::vc::generate_vcs(&cfg, &options.vcgen).unwrap();
+    assert!(generated.vcs.is_empty());
+    assert!(generated
+        .unsupported
+        .iter()
+        .any(|u| u.construct == "symbolic_binding_budget_exceeded"));
+    let report = verify_cfg_function(&cfg, &options).unwrap();
+    assert_eq!(report.overall_status, ProofStatus::Unsupported);
+    assert!(report.antt_project.is_none());
+    assert!(report.counterexamples.is_empty());
+
+    // The same CFG shape with small values still verifies normally.
+    let small = source.replace("v = v + v;", "v = v;");
+    let lowered = lower_cpp_snippet(&small, CfgLowerOptions::new());
+    let mut cfg = find_cfg(&lowered, "twice");
+    attach_clauses(&mut cfg, &[], &["result == x"], &[], &[], &[]);
+    let report = verify_cfg_function(&cfg, &options).unwrap();
+    assert_eq!(report.overall_status, ProofStatus::Proved, "{report:?}");
+}
+
 fn verify_and_optionally_check_antt(
     cfg: &CfgFunction,
     project_name: &str,
@@ -204,14 +234,24 @@ int32_t classify_switch(int32_t mode) {
         &[],
     );
     let rep = verify_and_optionally_check_antt(&clamp_cfg, "vc4_clamp");
-    assert_eq!(rep.overall_status, ProofStatus::Proved, "diag: {:?}", rep.diagnostic);
-    assert_eq!(rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
+    assert_eq!(
+        rep.overall_status,
+        ProofStatus::Proved,
+        "diag: {:?}",
+        rep.diagnostic
+    );
+    assert_eq!(
+        rep.theorem_strength,
+        rep.antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
     assert!(rep.counterexamples.is_empty());
     assert!(
         rep.antt_theorem_tiers
             .values()
-            .all(|t| *t == AnTTDischargeTier::KernelOmegaLinear),
-        "clamp VCs should discharge via kernel-checked `omega linear`: {:?}",
+            .all(|t| *t == AnTTDischargeTier::KernelInteger),
+        "clamp VCs require a kernel-checked integer proof: {:?}",
         rep.antt_theorem_tiers
     );
 
@@ -234,7 +274,10 @@ int32_t classify_switch(int32_t mode) {
     );
     assert_eq!(
         sw_rep.theorem_strength,
-        Some(TheoremStrength::SemanticVcProved)
+        sw_rep
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
     );
 }
 
@@ -271,8 +314,18 @@ struct Counter {
     );
 
     let rep = verify_and_optionally_check_antt(&cfg, "vc4_counter_inc");
-    assert_eq!(rep.overall_status, ProofStatus::Proved, "diag: {:?}", rep.diagnostic);
-    assert_eq!(rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
+    assert_eq!(
+        rep.overall_status,
+        ProofStatus::Proved,
+        "diag: {:?}",
+        rep.diagnostic
+    );
+    assert_eq!(
+        rep.theorem_strength,
+        rep.antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
     // Must discharge both signed-add overflow assertion AND postconditions!
     assert!(rep.vc_results.iter().any(|r| r.vc.kind == VcKind::Assertion));
     assert!(rep.vc_results.iter().any(|r| r.vc.kind == VcKind::Postcondition));
@@ -318,9 +371,22 @@ int32_t count_up(int32_t n) {
     );
 
     let rep = verify_and_optionally_check_antt(&cfg, "vc4_loop_valid");
-    assert_eq!(rep.overall_status, ProofStatus::Proved, "diag: {:?}", rep.diagnostic);
-    assert_eq!(rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
-    assert!(rep.vc_results.iter().any(|r| r.vc.kind == VcKind::LoopInvariantEntry));
+    assert_eq!(
+        rep.overall_status,
+        ProofStatus::Proved,
+        "diag: {:?}",
+        rep.diagnostic
+    );
+    assert_eq!(
+        rep.theorem_strength,
+        rep.antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
+    assert!(rep
+        .vc_results
+        .iter()
+        .any(|r| r.vc.kind == VcKind::LoopInvariantEntry));
     assert!(rep
         .vc_results
         .iter()
@@ -388,9 +454,22 @@ struct Account {
     );
 
     let rep = verify_and_optionally_check_antt(&cfg, "vc4_exn_safe_call");
-    assert_eq!(rep.overall_status, ProofStatus::Proved, "diag: {:?}", rep.diagnostic);
-    assert_eq!(rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
-    assert!(rep.vc_results.iter().any(|r| r.vc.kind == VcKind::CallPrecondition));
+    assert_eq!(
+        rep.overall_status,
+        ProofStatus::Proved,
+        "diag: {:?}",
+        rep.diagnostic
+    );
+    assert_eq!(
+        rep.theorem_strength,
+        rep.antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
+    assert!(rep
+        .vc_results
+        .iter()
+        .any(|r| r.vc.kind == VcKind::CallPrecondition));
     assert!(rep
         .vc_results
         .iter()
@@ -476,7 +555,13 @@ int32_t cap_ten(int32_t x) {
     attach_clauses(&mut cfg_ok, &["x >= 0"], &["result <= 10"], &[], &[], &[]);
     let rep_ok = verify_and_optionally_check_antt(&cfg_ok, "vc4_cap_ok");
     assert_eq!(rep_ok.overall_status, ProofStatus::Proved);
-    assert_eq!(rep_ok.theorem_strength, Some(TheoremStrength::SemanticVcProved));
+    assert_eq!(
+        rep_ok.theorem_strength,
+        rep_ok
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
 
     let lowered_bug = lower_cpp_snippet(cpp_buggy, CfgLowerOptions::new());
     let mut cfg_bug = find_cfg(&lowered_bug, "cap_ten");
@@ -1053,7 +1138,10 @@ int32_t narrow_i64(int64_t x) {
     );
     assert_eq!(
         mask_rep.theorem_strength,
-        Some(TheoremStrength::SemanticVcProved)
+        mask_rep
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
     );
 
     // 2. Unguarded narrowing `int64_t -> int32_t` -> Refuted with concrete out-of-i32-range counterexample!
@@ -1091,6 +1179,54 @@ int32_t narrow_i64(int64_t x) {
     );
     assert_eq!(
         narrow_ok_rep.theorem_strength,
-        Some(TheoremStrength::SemanticVcProved)
+        narrow_ok_rep
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
+}
+
+#[test]
+fn a_kernel_receipt_only_credits_the_original_obligations() {
+    use contracts_verify::vc::{build_vc_antt_project, VcExpr, VcType};
+    let lowered = lower_cpp_snippet("int ident(int x) { return x; }", Default::default());
+    let mut cfg = find_cfg(&lowered, "ident");
+    attach_clauses(&mut cfg, &[], &["result == x"], &[], &[], &[]);
+    let original = verify_and_optionally_check_antt(&cfg, "identity");
+    let mut unsupported = original.vc_results.clone();
+    unsupported[0].vc.goal = VcExpr::UninterpretedCall {
+        name: "unknown".into(),
+        args: vec![],
+        ty: VcType::Bool,
+    };
+    assert!(build_vc_antt_project("identity", &cfg, &unsupported).is_err());
+    if original.antt_receipt.is_none() {
+        assert_eq!(
+            original.to_target_verdict().proof_status,
+            ProofStatus::Unproved
+        );
+        return;
+    }
+    assert_eq!(
+        original.to_target_verdict().proof_status,
+        ProofStatus::Proved
+    );
+    let mut changed = original.clone();
+    changed.vc_results[0].vc.goal = VcExpr::BoolLit(false);
+    assert_eq!(
+        changed.to_target_verdict().proof_status,
+        ProofStatus::Unproved
+    );
+    let mut unrelated = original.clone();
+    unrelated.antt_receipt = verify_and_optionally_check_antt(&cfg, "different").antt_receipt;
+    assert_eq!(
+        unrelated.to_target_verdict().proof_status,
+        ProofStatus::Unproved
+    );
+    let mut stale = original;
+    stale.cfg_fingerprint.push('0');
+    assert_eq!(
+        stale.to_target_verdict().proof_status,
+        ProofStatus::Unproved
     );
 }

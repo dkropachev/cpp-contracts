@@ -220,7 +220,7 @@ This document is the canonical frozen schema specification for `cpp-contracts` `
 
 ---
 
-## 6. 5-Axis Verification Scorecard & eBPF Witness
+## 6. 6-Axis Verification Scorecard & eBPF Witness
 
 ### 6.1 `VerificationScorecard` (`contracts scorecard`)
 
@@ -233,6 +233,7 @@ This document is the canonical frozen schema specification for `cpp-contracts` `
   - `depth` (`DepthMetrics`): `l0_declaration_only`, `l1_exits`, `l1_ownership`, `l1_source_safety`, optional `l2_spec_richness`, `l2_concrete_implementable_pct`, `l2_provenance` (`SpecProvenanceSummary`: `inferred`, `independent`, `rfc`, `bug_regression`, `unspecified`), and `independent_spec_ratio`, `l3_source_contracts`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, `unlowered_clause_count`, `l3_member_equations`, `l3_finite_decisions`, `l4_source_and_preservation`, `l4_preservation_only`, `l4_production_projections`, `l4_matrix_pilots`, `l4_matrix_replayed_receipts`, optional `l4_matrix_extra_checks`.
   - `progress` (`ProgressMetrics`): `discharged_by_safety`, `tier0_and_tier1_progress_facts`, optional `tier0_per_profile_min`/`tier1_per_profile_min`, `tier2_protocols`, `tier2_omission_lassos`, `tier2_antt_theorems`.
   - `trust` (`TrustMetrics`): `allow_axioms_used`, `allow_holes_used`, optional `closure_closed_acyclic_min`/`closure_closed_well_founded_min`/`closure_closed_concurrent_protocol_min`/`closure_ratio_pct`, `boundary_entry_count`, `unverified_tcb_boundaries`, `specification_premises`, `boundary_violation_count`, `imported_verified_dependencies`, optional `residual_dependency_boundaries`, `proved_pure_targets`, `conditional_tcb_targets`, `unconditional_proved`, `overall_verdict`, `whole_project_complete`.
+  - `adequacy` (`Adequacy`) records `candidates`, `accepted`, `approvals`, `stale_approvals`, `independent_evidence`, `satisfiable`, `non_vacuous`, `implication_proved`, `required_mutations`, `detected_mutations`, `source_proved`, `executable_proved`, `conflicts` and `unsupported`. See [verification metrics](verification-metrics.md) for their interpretation.
   - `integrity` (`IntegrityMetrics`): optional `replay_equivalent`, `warm_cache_hit_rate`, `cold_elapsed_ms`, `warm_elapsed_ms`, `cold_peak_memory_kib`, `warm_peak_memory_kib`, `all_timing_and_memory_budgets_passed`, `vc_bug_refutation_rate`, `vc_benchmark_cases_refuted`, `vc_benchmark_cases_total`, and `vc_refutation_summary` (`VcRefutationSummary`: `suite_name`, `total`, `buggy_refuted`, `fixed_verified`, `vc_bug_refutation_rate`, `fixed_pass_rate`, `dual_kernel_verified_cases`, optional `report_fingerprint`).
 - **Fail-closed invariants**:
   - Scans every input verify, matrix, and `--vc-benchmark` JSON tree recursively; rejects the entire scorecard if any `discharged_by_safety == true`, `progress_discharged_by_safety == true`, `allow_axioms_used == true`, or `allow_holes_used == true` appears anywhere.

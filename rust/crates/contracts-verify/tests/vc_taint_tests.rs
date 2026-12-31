@@ -337,14 +337,22 @@ void* c_alloc_frame_fixed(unsigned int wire_len);
         "diag: {:?}",
         fixed_rep.diagnostic
     );
-    assert_eq!(fixed_rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
-    assert!(fixed_rep.proved_kinds().contains(&TaintVcKind::BoundedAllocation));
+    assert_eq!(
+        fixed_rep.theorem_strength,
+        fixed_rep
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
+    assert!(fixed_rep
+        .proved_kinds()
+        .contains(&TaintVcKind::BoundedAllocation));
     assert!(
         fixed_rep
             .antt_theorem_tiers
             .values()
-            .all(|t| *t == AnTTDischargeTier::KernelOmegaLinear),
-        "allocation bound VC should discharge via kernel-checked omega linear: {:?}",
+            .all(|t| *t == AnTTDischargeTier::KernelInteger),
+        "allocation bound VC require a kernel-checked integer proof: {:?}",
         fixed_rep.antt_theorem_tiers
     );
 

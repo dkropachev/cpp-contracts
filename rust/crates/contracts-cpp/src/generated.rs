@@ -16,9 +16,12 @@ use contracts_exec::{
         build_cpp_m2_preservation_project, compile_and_inspect_tu, CompiledTuSummary,
         CppM2PreservationObligation, SymbolBindingKind,
     },
-    llvm_ir::extract::{compiler_command, discover_compiler, probe_compiler_identity},
+    llvm_ir::extract::{
+        compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
+    },
 };
 use contracts_frontend_cpp::{
+    compile_commands::{load_compile_commands, ScopeFilter},
     exits::{extract_generated_from_reader, CppExitSummary},
     probe::dependencies,
 };
@@ -39,7 +42,7 @@ use contracts_verify::{
     },
     cpp_fsm::{audit_cpp_fsm, build_cpp_fsm_project, CppFsmObligation},
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        build_cpp_functional_project, verify_live_cpp_functional, CppFunctionalAuditOutcome,
         CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
@@ -310,62 +313,6 @@ pub fn load_and_lint_generated_sidecars(
     Ok(by_gen_path)
 }
 
-/// Derive minimal targeted Clang `-ast-dump-filter` substrings covering all
-/// targets in one generated source file.
-fn ast_filters_for_generated_targets(
-    project: &CppProjectConfig,
-    targets: &[&TargetBlock],
-) -> BTreeSet<String> {
-    let mut filters = BTreeSet::new();
-    for t in targets {
-        let q = t.qualified_name.trim().trim_start_matches("::");
-        if let Some(extra) = project
-            .probes
-            .extra_namespace_filters
-            .iter()
-            .find(|p| !p.is_empty() && q.starts_with(p.as_str()))
-        {
-            filters.insert(extra.clone());
-            continue;
-        }
-        // Use owner class/namespace prefix when available so Clang dumps all methods cleanly.
-        let (owner, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
-        let owner_clean = owner.split('<').next().unwrap_or(&owner).trim();
-        if !owner_clean.is_empty() {
-            filters.insert(owner_clean.to_string());
-        } else {
-            let fn_clean = tail.split('<').next().unwrap_or(&tail).trim();
-            if !fn_clean.is_empty() {
-                filters.insert(fn_clean.to_string());
-            }
-        }
-    }
-    filters
-}
-
-fn target_matches_generated_filter(
-    project: &CppProjectConfig,
-    t: &TargetBlock,
-    filter: &str,
-) -> bool {
-    let q = t.qualified_name.trim().trim_start_matches("::");
-    if project
-        .probes
-        .extra_namespace_filters
-        .iter()
-        .any(|p| p == filter)
-    {
-        return q.starts_with(filter);
-    }
-    let (owner, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
-    let owner_clean = owner.split('<').next().unwrap_or(&owner).trim();
-    if !owner_clean.is_empty() {
-        owner_clean == filter
-    } else {
-        tail.split('<').next().unwrap_or(&tail).trim() == filter
-    }
-}
-
 /// Build the dual-SHA incremental cache key (`pik:v1:...`) for one generated target,
 /// explicitly binding BOTH `generator_input_sha256` AND `generated_output_sha256`.
 #[allow(clippy::too_many_arguments)]
@@ -450,6 +397,7 @@ struct GeneratedTargetItem<'a> {
     fsm_obligation: Option<CppFsmObligation>,
     progress_obligation: Option<CppProgressObligation>,
     functional_obligation: Option<CppFunctionalObligation>,
+    functional_sha256: String,
     functional_unverified: Option<CppFunctionalUnverified>,
     unit_key: String,
     deps_sha256: String,
@@ -466,39 +414,171 @@ struct GeneratedDeclItem<'a> {
     cache_key: PreparedCacheKey,
 }
 
-/// Verify all declared `[[generated_sources]]` for one `profile`, performing:
-/// - dual-SHA resolution & fail-closed validation,
-/// - real Clang AST JSON extraction & FSM pointer-bounds/termination audit,
-/// - dual-kernel AnTT verification at L1 (`Cleanup`/`External`), FSM (`Bounds`/`Temporal`),
-///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (`Structured`/`Bounds`),
-///   and L4 M2 (`compile_and_inspect_tu` -> LLVM IR + ELF64 -> `Preservation.antt`),
-/// - optional `CacheStore` lookup/publication keyed on BOTH `generator_input_sha256`
-///   and `generated_output_sha256`,
-/// - and TOCTOU post-verification of every input and generated file SHA-256.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_profile(
+fn source_record(item: &GeneratedTargetItem<'_>, outcome: ProofStatus) -> Value {
+    json!({
+        "target_id": item.target.bind.id,
+        "qualified_name": item.target.qualified_name,
+        "generator": item.resolved.generator,
+        "generator_input": item.resolved.generator_input,
+        "generator_input_sha256": item.resolved.generator_input_sha256,
+        "generated_path": item.resolved.generated_path,
+        "generated_output_sha256": item.resolved.generated_output_sha256,
+        "sidecar_path": item.sidecar.relpath,
+        "dual_binding_sha256": item.resolved.dual_binding_sha256,
+        "proof_input_key": item.cache_key.key(),
+        "outcome": outcome,
+        "exit_class": item.exit_obligation.exit_class,
+        "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
+        "progress_discharged_by_safety": false,
+        "contract_sha256": item.target.block_sha256,
+        "functional_sha256": item.functional_sha256,
+        "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
+        "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
+        "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
+        "unlowered_clauses": item.functional_unverified.as_ref().map(|u| &u.lowering_report.unlowered),
+        "functional_diagnostic": item.functional_unverified.as_ref().map(|u| u.diagnostic.as_str()),
+        "fsm": item.summary.fsm,
+        "ast_body_sha256": item.summary.ast_body_sha256,
+        "deps_sha256": item.deps_sha256,
+        "matched_boundaries": item.matched_boundaries,
+        "assumptions": item.assumptions,
+    })
+}
+
+fn declaration_record(d: &GeneratedDeclItem<'_>) -> Value {
+    json!({
+        "target_id": d.target.bind.id,
+        "qualified_name": d.target.qualified_name,
+        "generator": d.resolved.generator,
+        "generator_input": d.resolved.generator_input,
+        "generator_input_sha256": d.resolved.generator_input_sha256,
+        "generated_path": d.resolved.generated_path,
+        "generated_output_sha256": d.resolved.generated_output_sha256,
+        "dual_binding_sha256": d.resolved.dual_binding_sha256,
+        "proof_input_key": d.cache_key.key(),
+        "decl_kind": d.decl_kind,
+        "ast_body_sha256": d.summary.ast_body_sha256,
+    })
+}
+
+/// Effective command for a declared generated implementation or its owning
+/// source TU. Keep the same arguments for Clang extraction and M2 codegen.
+#[derive(Serialize)]
+struct GeneratedCommand {
+    source: PathBuf,
+    directory: PathBuf,
+    flags: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+struct GeneratedCommands {
+    database_sha256: Option<String>,
+    units: BTreeMap<String, GeneratedCommand>,
+}
+
+fn generated_unit(source: &ResolvedGeneratedSource) -> &str {
+    if source.generated_path.ends_with(".cc")
+        || source.generated_path.ends_with(".cpp")
+        || source.generated_path.ends_with(".cxx")
+    {
+        &source.generated_path
+    } else {
+        source
+            .translation_unit_anchor
+            .as_deref()
+            .unwrap_or(&source.generated_path)
+    }
+}
+
+fn generated_database_sha256(builds: &Path, profile: &str) -> Result<Option<String>, CppError> {
+    let path = strict_contained_path(builds, &format!("{profile}/compile_commands.json"))?;
+    if path.try_exists().map_err(fail)? {
+        Ok(Some(sha256_file(&path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn generated_commands(
     root: &Path,
-    project: &CppProjectConfig,
-    registry: &BoundaryRegistry,
-    runner: &AnTTRunner,
+    builds: &Path,
     profile: &str,
-    builds: Option<&Path>,
-    cache_store: Option<&CacheStore>,
+    sources: &[ResolvedGeneratedSource],
+) -> Result<GeneratedCommands, CppError> {
+    let path = strict_contained_path(builds, &format!("{profile}/compile_commands.json"))?;
+    if !path.try_exists().map_err(fail)? {
+        return Ok(GeneratedCommands::default());
+    }
+    let scope = ScopeFilter::new(root, vec![".".to_string()], vec![])?;
+    let db = load_compile_commands(&path, &scope)?;
+    let mut spec = crate::project::profile_spec(root, profile)?;
+    if spec.target_triple.is_empty() {
+        spec.target_triple = "x86_64-unknown-linux-gnu".into();
+    }
+    let mut units = BTreeMap::new();
+    for source in sources {
+        let unit = generated_unit(source);
+        if units.contains_key(unit) {
+            continue;
+        }
+        let file = if unit == source.generated_path {
+            source.generated_abs_path.clone()
+        } else {
+            strict_contained_path(root, unit)?
+                .canonicalize()
+                .map_err(fail)?
+        };
+        // Generated implementations may be outside the source checkout.
+        // Only a file explicitly listed in the manifest can match here.
+        let candidates: Vec<_> = db
+            .entries
+            .iter()
+            .filter(|e| !e.is_header_probe && e.file == file)
+            .collect();
+        let [entry] = candidates.as_slice() else {
+            return Err(fail(format!(
+                "missing or ambiguous generated compilation command for {unit} in {profile}"
+            )));
+        };
+        units.insert(
+            unit.to_owned(),
+            GeneratedCommand {
+                source: file,
+                directory: entry.directory.clone(),
+                flags: entry.arguments_for_profile(&spec, None),
+            },
+        );
+    }
+    Ok(GeneratedCommands {
+        database_sha256: Some(db.sha256),
+        units,
+    })
+}
+
+struct LiveProfile<'a> {
+    compiler: CompilerIdentity,
+    dep_path_table: Vec<String>,
+    source_probes_meta: BTreeMap<String, Value>,
+    verified_items: Vec<GeneratedTargetItem<'a>>,
+    decl_items: Vec<GeneratedDeclItem<'a>>,
+    m2_compile_units: BTreeMap<String, (String, Vec<PathBuf>)>,
+    counterexamples: BTreeMap<String, Box<contracts_verify::vc::ConcreteCounterexample>>,
+}
+
+/// Run source extraction and VC evaluation independently of cached outcomes.
+#[allow(clippy::too_many_arguments)]
+fn extract_live_profile<'a>(
+    root: &Path,
+    batch: &crate::probes::Batch<'_>,
+    commands: &GeneratedCommands,
+    registry: &BoundaryRegistry,
+    resolved_list: &'a [ResolvedGeneratedSource],
+    sidecars_by_gen: &'a BTreeMap<String, SidecarFile>,
     profile_config_fp: Option<&str>,
     boundary_registry_sha256: Option<&str>,
     toolchain_digest: Option<&str>,
-) -> Result<Option<Value>, CppError> {
-    if project.generated_sources.is_empty() {
-        return Ok(None);
-    }
-    let Some(build_dir) = builds else {
-        return Ok(None);
-    };
-
-    let resolved_list = resolve_generated_sources(root, project, profile, build_dir)?;
-    let sidecars_by_gen = load_and_lint_generated_sidecars(root, project, registry)?;
-    let batch = crate::probes::Batch::new(root, project, profile, Some(build_dir))?;
-
+) -> Result<LiveProfile<'a>, CppError> {
+    let profile = batch.profile;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256 {
         return Err(fail("generated source verification requires pinned Clang"));
@@ -510,6 +590,7 @@ pub fn verify_profile(
         None => canonical_json_sha256(&json!({
             "profile_id": profile,
             "flags": &batch.flags,
+            "compile_commands": commands,
             "generated_sources": resolved_list.iter().map(ResolvedGeneratedSource::digest_record).collect::<Vec<_>>(),
         }))?,
     };
@@ -548,10 +629,9 @@ pub fn verify_profile(
     let mut m2_compile_units: BTreeMap<String, (String, Vec<PathBuf>)> = BTreeMap::new();
     let mut source_probes_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut violations: Vec<String> = Vec::new();
-    let mut cache_hits = 0u64;
-    let mut cache_misses = 0u64;
+    let mut counterexamples = BTreeMap::new();
 
-    for resolved in &resolved_list {
+    for resolved in resolved_list {
         let sc = sidecars_by_gen.get(&resolved.generated_path).ok_or_else(|| {
             fail(format!(
                 "missing parsed sidecar for generated source `{}`",
@@ -574,34 +654,28 @@ pub fn verify_profile(
             )));
         }
 
-        // Determine probe source and include directories.
-        let gen_parent = resolved
-            .generated_abs_path
-            .parent()
-            .unwrap_or(root)
-            .to_path_buf();
-        let is_cc_tu = resolved.generated_path.ends_with(".cc")
-            || resolved.generated_path.ends_with(".cpp")
-            || resolved.generated_path.ends_with(".cxx");
-        let (unit_key, probe_src) = if !is_cc_tu {
-            if let Some(ref tu_anchor) = resolved.translation_unit_anchor {
-                (tu_anchor.clone(), format!("#include \"{tu_anchor}\"\n"))
-            } else {
-                (
-                    resolved.generated_path.clone(),
-                    format!("#include \"{}\"\n", resolved.generated_abs_path.display()),
-                )
-            }
+        let unit_key = generated_unit(resolved).to_owned();
+        let command = commands.units.get(&unit_key);
+        let flags = command.map_or(&batch.flags, |entry| &entry.flags);
+        let mut inc_dirs = Vec::new();
+        let probe_src = if let Some(entry) = command {
+            format!("#include \"{}\"\n", entry.source.display())
         } else {
-            (
-                resolved.generated_path.clone(),
-                format!("#include \"{}\"\n", resolved.generated_abs_path.display()),
-            )
+            inc_dirs = vec![root.to_path_buf(), root.join("include"), root.join("src")];
+            let parent = resolved
+                .generated_abs_path
+                .parent()
+                .unwrap_or(root)
+                .to_path_buf();
+            if !inc_dirs.contains(&parent) {
+                inc_dirs.push(parent);
+            }
+            if unit_key == resolved.generated_path {
+                format!("#include \"{}\"\n", resolved.generated_abs_path.display())
+            } else {
+                format!("#include \"{unit_key}\"\n")
+            }
         };
-        let mut inc_dirs = vec![root.to_path_buf(), root.join("include"), root.join("src")];
-        if !inc_dirs.contains(&gen_parent) {
-            inc_dirs.push(gen_parent.clone());
-        }
 
         let tmp = tempfile::tempdir().map_err(fail)?;
         let probe_file = tmp.path().join("gen_probe.cc");
@@ -609,65 +683,58 @@ pub fn verify_profile(
         let stderr_path = tmp.path().join("gen_probe.stderr");
         std::fs::write(&probe_file, &probe_src).map_err(fail)?;
 
-        let filters = ast_filters_for_generated_targets(project, &active_targets);
-        let mut summaries = BTreeMap::new();
-        let mut deps = BTreeMap::new();
-
-        for (pass_idx, filter) in filters.iter().enumerate() {
-            let pass_targets: Vec<&TargetBlock> = active_targets
-                .iter()
-                .copied()
-                .filter(|t| target_matches_generated_filter(project, t, filter))
-                .collect();
-            if pass_targets.is_empty() {
-                continue;
-            }
-            let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
-            let mut cmd = compiler_command(&compiler);
-            cmd.args(&batch.flags);
-            for dir in &inc_dirs {
-                cmd.arg("-I").arg(dir);
-            }
-            cmd.args([
+        // Filtered declarations can omit an enclosing namespace or record,
+        // leaving the sidecar as the only source of owner identity. Stream
+        // the full TU once and match all active declarations in their scopes.
+        let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
+        let mut cmd = compiler_command(&compiler);
+        cmd.args(flags);
+        for dir in &inc_dirs {
+            cmd.arg("-I").arg(dir);
+        }
+        let mut child = cmd
+            .args([
                 "-Xclang",
                 "-ast-dump=json",
-                "-Xclang",
-                &format!("-ast-dump-filter={filter}"),
                 "-fsyntax-only",
-            ]);
-            if pass_idx == 0 {
-                cmd.args(["-MD", "-MT", "gen_probe", "-MF"]).arg(&dep_file);
-            }
-            let mut child = cmd
-                .arg(&probe_file)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::from(stderr_file))
-                .spawn()
-                .map_err(fail)?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| fail("failed to capture generated Clang AST stdout"))?;
-            let pass_out = extract_generated_from_reader(
-                &resolved.generated_abs_path,
-                &resolved.generated_path,
-                BufReader::new(stdout),
-                &pass_targets,
-            )
+                "-MD",
+                "-MT",
+                "gen_probe",
+                "-MF",
+            ])
+            .arg(&dep_file)
+            .arg(command.map_or(&probe_file, |entry| &entry.source))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
             .map_err(fail)?;
-            let status = child.wait().map_err(fail)?;
-            if !status.success() {
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                return Err(fail(format!(
-                    "Clang AST extraction failed for generated source `{}` in {profile} (filter={filter}): {stderr}",
-                    resolved.generated_path
-                )));
-            }
-            if pass_idx == 0 {
-                deps = dependencies(root, &probe_file, &dep_file, "gen_probe:")?;
-            }
-            summaries.extend(pass_out.summaries);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| fail("failed to capture generated Clang AST stdout"))?;
+        let extraction = extract_generated_from_reader(
+            &resolved.generated_abs_path,
+            &resolved.generated_path,
+            BufReader::new(stdout),
+            &active_targets,
+        );
+        let status = child.wait().map_err(fail)?;
+        let mut summaries = extraction
+            .map_err(fail)?
+            .with_streamed_abi(flags)
+            .summaries;
+        if !status.success() {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(fail(format!(
+                "Clang AST extraction failed for generated source `{}` in {profile}: {stderr}",
+                resolved.generated_path
+            )));
         }
+        let deps = if let Some(entry) = command {
+            crate::exits::compile_db_dependencies(root, &entry.directory, &dep_file, "gen_probe:")?
+        } else {
+            dependencies(root, &probe_file, &dep_file, "gen_probe:")?
+        };
 
         // Fail closed if any active target in the sidecar was NOT found in the live Clang AST!
         for t in &active_targets {
@@ -685,6 +752,7 @@ pub fn verify_profile(
             resolved.generated_path.clone(),
             json!({
                 "unit_key": unit_key,
+                "effective_flags_sha256": canonical_json_sha256(flags)?,
                 "probe_sha256": sha256_bytes(probe_src.as_bytes()),
                 "dependencies_sha256": deps_sha256,
                 "dep_indices": dep_indices,
@@ -790,162 +858,178 @@ pub fn verify_profile(
                 .map(|p| p.premises.iter().cloned().collect())
                 .unwrap_or_default();
 
-            let (functional_obligation, functional_unverified) =
-                match audit_cpp_functional(t, &summary, true, &matched_set) {
-                    Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
-                    Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
-                    Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
-                    Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
-                        target_id,
-                        qualified_name,
-                    }) => {
-                        violations.push(format!(
+            let (functional_obligation, functional_unverified) = match verify_live_cpp_functional(
+                t,
+                &summary,
+                true,
+                &matched_set,
+                profile,
+                &resolved.generated_output_sha256,
+            ) {
+                Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
+                Ok(CppFunctionalAuditOutcome::Unverified(unv))
+                    if unv.proof_status == ProofStatus::ToolError =>
+                {
+                    return Err(fail(unv.diagnostic));
+                }
+                Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
+                Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
+                Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
+                    target_id,
+                    qualified_name,
+                }) => {
+                    violations.push(format!(
                             "return nullptr contradicts `ensures result != nullptr`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
-                        target_id,
-                        qualified_name,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
+                    target_id,
+                    qualified_name,
+                }) => {
+                    violations.push(format!(
                             "receiver mutation contradicts `ensures self == old(self)`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ReturnFieldMismatch {
-                        target_id,
-                        qualified_name,
-                        expected_field,
-                        observed_field,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ReturnFieldMismatch {
+                    target_id,
+                    qualified_name,
+                    expected_field,
+                    observed_field,
+                }) => {
+                    violations.push(format!(
                             "getter field mismatch ({observed_field} != {expected_field}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ReturnParamMismatch {
-                        target_id,
-                        qualified_name,
-                        expected_param,
-                        observed_param,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ReturnParamMismatch {
+                    target_id,
+                    qualified_name,
+                    expected_param,
+                    observed_param,
+                }) => {
+                    violations.push(format!(
                             "return param mismatch ({observed_param} != {expected_param}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::PreservedFieldMutated {
-                        target_id,
-                        qualified_name,
-                        field,
-                    }) => {
-                        violations.push(format!(
-                            "preserved field `{field}` mutated: {qualified_name} ({target_id})"
-                        ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::UnwrittenFieldEnsures {
-                        target_id,
-                        qualified_name,
-                        expected_field,
-                        observed_fields,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::PreservedFieldMutated {
+                    target_id,
+                    qualified_name,
+                    field,
+                }) => {
+                    violations.push(format!(
+                        "preserved field `{field}` mutated: {qualified_name} ({target_id})"
+                    ));
+                    continue;
+                }
+                Err(CppFunctionalViolation::UnwrittenFieldEnsures {
+                    target_id,
+                    qualified_name,
+                    expected_field,
+                    observed_fields,
+                }) => {
+                    violations.push(format!(
                             "ensures field `{expected_field}` not written (observed {observed_fields:?}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
-                        violations.push(detail);
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingBitmaskBounds {
-                        target_id,
-                        qualified_name,
-                        expected_mask,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
+                    violations.push(detail);
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingBitmaskBounds {
+                    target_id,
+                    qualified_name,
+                    expected_mask,
+                }) => {
+                    violations.push(format!(
                             "missing bitwise mask bounds on `{expected_mask}` required by `bounded_by_mask({expected_mask})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingAcquireBarrier {
-                        target_id,
-                        qualified_name,
-                        expected_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingAcquireBarrier {
+                    target_id,
+                    qualified_name,
+                    expected_target,
+                }) => {
+                    violations.push(format!(
                             "missing acquire memory barrier on `{expected_target}` required by `acquire_load({expected_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingReleaseBarrier {
-                        target_id,
-                        qualified_name,
-                        expected_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingReleaseBarrier {
+                    target_id,
+                    qualified_name,
+                    expected_target,
+                }) => {
+                    violations.push(format!(
                             "missing release memory barrier on `{expected_target}` required by `release_store({expected_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingEmittedValue {
-                        target_id,
-                        qualified_name,
-                        target,
-                        expected_value,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingEmittedValue {
+                    target_id,
+                    qualified_name,
+                    target,
+                    expected_value,
+                }) => {
+                    violations.push(format!(
                             "missing emitted value `{expected_value}` on `{target}` required by `emits_value({target}, {expected_value})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ExcessiveSequentialCalls {
-                        target_id,
-                        qualified_name,
-                        callee,
-                        observed_max_calls,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ExcessiveSequentialCalls {
+                    target_id,
+                    qualified_name,
+                    callee,
+                    observed_max_calls,
+                }) => {
+                    violations.push(format!(
                             "callee `{callee}` invoked {observed_max_calls} times on a single path, violating `calls_at_most_once({callee})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingRequiredCall {
-                        target_id,
-                        qualified_name,
-                        callee,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingRequiredCall {
+                    target_id,
+                    qualified_name,
+                    callee,
+                }) => {
+                    violations.push(format!(
                             "required callee `{callee}` never invoked, violating `calls_at_least_once({callee})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ForbiddenPostCallAccess {
-                        target_id,
-                        qualified_name,
-                        callee,
-                        accessed_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ForbiddenPostCallAccess {
+                    target_id,
+                    qualified_name,
+                    callee,
+                    accessed_target,
+                }) => {
+                    violations.push(format!(
                             "forbidden post-call access to `{accessed_target}` after `{callee}`, violating `no_access_after({callee}, {accessed_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::VcRefuted {
+                    continue;
+                }
+                Err(CppFunctionalViolation::VcRefuted {
+                    target_id,
+                    qualified_name,
+                    counterexample,
+                }) => (
+                    None,
+                    Some(crate::exits::refuted_target(
                         target_id,
                         qualified_name,
                         counterexample,
-                    }) => {
-                        violations.push(format!(
-                            "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                            counterexample.explanation
-                        ));
-                        continue;
-                    }
-                };
+                        &mut counterexamples,
+                    )),
+                ),
+            };
 
+            let mut proof_assumptions = assumptions.clone();
+            let functional_sha256 = canonical_json_sha256(&functional_obligation)?;
+            proof_assumptions.push(format!("functional-sha256:{functional_sha256}"));
             let cache_key = build_generated_cache_key(
                 resolved,
                 t,
@@ -953,7 +1037,7 @@ pub fn verify_profile(
                 &deps_sha256,
                 &reg_sha,
                 &tk_sha,
-                &assumptions,
+                &proof_assumptions,
                 &progress_premises,
             )?;
 
@@ -966,6 +1050,7 @@ pub fn verify_profile(
                 fsm_obligation,
                 progress_obligation,
                 functional_obligation,
+                functional_sha256,
                 functional_unverified,
                 unit_key: unit_key.clone(),
                 deps_sha256: deps_sha256.clone(),
@@ -988,24 +1073,190 @@ pub fn verify_profile(
         )));
     }
 
+    Ok(LiveProfile {
+        compiler,
+        dep_path_table,
+        source_probes_meta,
+        verified_items,
+        decl_items,
+        m2_compile_units,
+        counterexamples,
+    })
+}
+
+/// Verify all declared `[[generated_sources]]` for one `profile`, performing:
+/// - dual-SHA resolution & fail-closed validation,
+/// - real Clang AST JSON extraction & FSM pointer-bounds/termination audit,
+/// - dual-kernel AnTT verification at L1 (`Cleanup`/`External`), FSM (`Bounds`/`Temporal`),
+///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (semantic
+///   verification conditions or a separately classified structural AST audit),
+///   and L4 M2 (`compile_and_inspect_tu` -> LLVM IR + ELF64 -> `Preservation.antt`),
+/// - optional `CacheStore` lookup/publication keyed on BOTH `generator_input_sha256`
+///   and `generated_output_sha256`,
+/// - and TOCTOU post-verification of every input and generated file SHA-256.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_profile(
+    root: &Path,
+    project: &CppProjectConfig,
+    registry: &BoundaryRegistry,
+    runner: &AnTTRunner,
+    profile: &str,
+    builds: Option<&Path>,
+    cache_store: Option<&CacheStore>,
+    profile_config_fp: Option<&str>,
+    boundary_registry_sha256: Option<&str>,
+    toolchain_digest: Option<&str>,
+) -> Result<Option<Value>, CppError> {
+    if project.generated_sources.is_empty() {
+        return Ok(None);
+    }
+    let Some(build_dir) = builds else {
+        return Ok(None);
+    };
+
+    let resolved_list = resolve_generated_sources(root, project, profile, build_dir)?;
+    let sidecars_by_gen = load_and_lint_generated_sidecars(root, project, registry)?;
+    let batch = crate::probes::Batch::new(root, project, profile, Some(build_dir))?;
+
+    let commands = generated_commands(root, build_dir, profile, &resolved_list)?;
+    let LiveProfile {
+        compiler,
+        dep_path_table,
+        source_probes_meta,
+        verified_items,
+        decl_items,
+        m2_compile_units,
+        counterexamples,
+    } = extract_live_profile(
+        root,
+        &batch,
+        &commands,
+        registry,
+        &resolved_list,
+        &sidecars_by_gen,
+        profile_config_fp,
+        boundary_registry_sha256,
+        toolchain_digest,
+    )?;
+
     // Check CacheStore for hits/misses before running dual-kernel AnTT & M2 compilation.
     let mut cached_target_entries: BTreeMap<String, CacheEntry> = BTreeMap::new();
     if let Some(store) = cache_store {
         for item in &verified_items {
+            if item.functional_obligation.is_none() {
+                continue;
+            }
             if let Some(hit) = store.lookup(&item.cache_key)? {
-                cache_hits += 1;
+                if hit.outcome != ProofStatus::Conditional {
+                    return Err(fail("unexpected generated cache outcome"));
+                }
                 cached_target_entries.insert(item.target.bind.id.clone(), hit);
-            } else {
-                cache_misses += 1;
             }
         }
-    } else {
-        cache_misses = verified_items.len() as u64;
     }
 
-    let need_live_proofs = verified_items
+    // L3 receipts cover entire same-strength batches. A neighbor can change
+    // without invalidating this target's key, so check the complete batch
+    // before crediting any member with a hit (including its L4 evidence).
+    let mut func_items: Vec<(usize, CppFunctionalObligation)> = verified_items
         .iter()
-        .any(|i| !cached_target_entries.contains_key(&i.target.bind.id));
+        .enumerate()
+        .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
+        .collect();
+    func_items.sort_by_key(|(_, o)| o.theorem_strength);
+    let compilation_sha256 =
+        canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags, &commands))?;
+    let mut func_chunk_receipts = Vec::new();
+    let mut func_receipt_sha_by_idx = BTreeMap::new();
+    let mut func_cache_inputs = BTreeMap::new();
+    for (chunk_idx, slice) in func_items
+        .chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength)
+        .flat_map(|group| group.chunks(GENERATED_CHUNK_SIZE))
+        .enumerate()
+    {
+        let obligations: Vec<_> = slice.iter().map(|(_, o)| o.clone()).collect();
+        let ev = json!({
+            "profile": profile,
+            "chunk": chunk_idx,
+            "kind": "generated-cpp-functional",
+            "compilation_sha256": compilation_sha256,
+            "targets": slice.iter().map(|(idx, o)| {
+                let it = &verified_items[*idx];
+                json!({
+                    "target_id": it.target.bind.id,
+                    "qualified_name": it.target.qualified_name,
+                    "contract_sha256": it.target.block_sha256,
+                    "generated_path": it.resolved.generated_path,
+                    "generated_output_sha256": it.resolved.generated_output_sha256,
+                    "dual_binding_sha256": it.resolved.dual_binding_sha256,
+                    "ast_body_sha256": it.summary.ast_body_sha256,
+                    "theorem_strength": o.theorem_strength,
+                    "functional_sha256": it.functional_sha256,
+                    "deps_sha256": it.deps_sha256,
+                    "proof_input_key": it.cache_key.key(),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let proj =
+            build_cpp_functional_project(&format!("cpp_gen_func_c{chunk_idx}"), &ev, &obligations)
+                .map_err(fail)?;
+        let batch_digest = canonical_json_sha256(&ev)?;
+        let warm = slice.iter().all(|(_, o)| {
+            cached_target_entries
+                .get(&o.target_id)
+                .is_some_and(|entry| {
+                    entry
+                        .generated_inputs
+                        .get("functional_batch_sha256")
+                        .and_then(Value::as_str)
+                        == Some(batch_digest.as_str())
+                })
+        });
+        let receipt = if warm {
+            // Store the receipt once per batch and its digest on every member.
+            let first = &cached_target_entries[&slice[0].1.target_id];
+            let saved = first
+                .generated_inputs
+                .get("functional_receipt")
+                .ok_or_else(|| fail("missing cached functional receipt"))?;
+            serde_json::from_value(saved.clone())?
+        } else {
+            runner.verify_project(&proj)?
+        };
+        crate::exits::verify_functional_receipt(&receipt, &proj)?;
+        for (position, (idx, o)) in slice.iter().enumerate() {
+            if warm {
+                let cached = &cached_target_entries[&o.target_id];
+                if cached
+                    .checks
+                    .get("source_contract_kernel")
+                    .and_then(|c| c.log_sha256.as_ref())
+                    != Some(&receipt.receipt_sha256)
+                {
+                    return Err(fail("cached target does not match functional receipt"));
+                }
+            } else {
+                cached_target_entries.remove(&o.target_id);
+                func_cache_inputs.insert(
+                    *idx,
+                    (
+                        batch_digest.clone(),
+                        if position == 0 {
+                            json!(receipt)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                );
+            }
+            func_receipt_sha_by_idx.insert(*idx, receipt.receipt_sha256.clone());
+        }
+        func_chunk_receipts.push(json!({"receipt":receipt,"inputs":ev,"obligations":obligations}));
+    }
+
+    let cache_hits = cached_target_entries.len();
+    let cache_misses = verified_items.len() - cache_hits;
+    let need_live_proofs = cache_misses > 0;
 
     // Dual-kernel AnTT L1 Exit proofs (`Cleanup.antt` + `External.antt`).
     let mut exit_chunk_receipts = Vec::new();
@@ -1093,51 +1344,6 @@ pub fn verify_profile(
         Value::Null
     };
 
-    // Dual-kernel AnTT L3 Functional proofs (`Structured.antt` + `Bounds.antt`).
-    let func_items: Vec<(usize, CppFunctionalObligation)> = verified_items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
-        .collect();
-    let mut func_chunk_receipts = Vec::new();
-    let mut func_receipt_sha_by_idx: BTreeMap<usize, String> = BTreeMap::new();
-    if need_live_proofs && !func_items.is_empty() {
-        for (chunk_idx, slice) in func_items.chunks(GENERATED_CHUNK_SIZE).enumerate() {
-            let obligations: Vec<CppFunctionalObligation> =
-                slice.iter().map(|(_, o)| o.clone()).collect();
-            let ev = json!({
-                "profile": profile,
-                "chunk": chunk_idx,
-                "kind": "generated-cpp-functional",
-                "targets": slice.iter().map(|(item_idx, o)| {
-                    let it = &verified_items[*item_idx];
-                    json!({
-                        "target_id": o.target_id,
-                        "generated_path": it.resolved.generated_path,
-                        "dual_binding_sha256": it.resolved.dual_binding_sha256,
-                        "ast_body_sha256": o.ast_body_sha256,
-                        "family": o.family,
-                        "theorem_strength": o.theorem_strength.as_str(),
-                        "unlowered_clause_count": o.unlowered_clause_count,
-                    })
-                }).collect::<Vec<_>>(),
-            });
-            let proj = build_cpp_functional_project(
-                &format!("cpp_gen_func_c{chunk_idx}"),
-                &ev,
-                &obligations,
-            )
-            .map_err(fail)?;
-            let receipt = runner.verify_project(&proj)?;
-            verify_antt_receipt_strict(&receipt, &proj.shown_theorems, "generated functional")?;
-            let rsha = receipt.receipt_sha256.clone();
-            for (item_idx, _) in slice {
-                func_receipt_sha_by_idx.insert(*item_idx, rsha.clone());
-            }
-            func_chunk_receipts.push(serde_json::to_value(receipt)?);
-        }
-    }
-
     // L4 M2 Executable Preservation: authentic pinned Clang LLVM IR + x86-64 ELF64 + `Preservation.antt::refines`.
     let mut m2_tu_artifacts: BTreeMap<String, CompiledTuSummary> = BTreeMap::new();
     let mut m2_obligations_by_idx: Vec<(usize, CppM2PreservationObligation)> = Vec::new();
@@ -1158,9 +1364,12 @@ pub fn verify_profile(
                 continue;
             };
             let inc_refs: Vec<&Path> = inc_dirs.iter().map(PathBuf::as_path).collect();
-            let tu_arts =
-                compile_and_inspect_tu(&compiler, &batch.flags, &inc_refs, unit_name, probe_src)
-                    .map_err(fail)?;
+            let flags = commands
+                .units
+                .get(unit_name)
+                .map_or(&batch.flags, |entry| &entry.flags);
+            let tu_arts = compile_and_inspect_tu(&compiler, flags, &inc_refs, unit_name, probe_src)
+                .map_err(fail)?;
             for &idx in target_indices {
                 let item = &verified_items[idx];
                 let sc_receipt = func_receipt_sha_by_idx[&idx].clone();
@@ -1268,7 +1477,9 @@ pub fn verify_profile(
     // TOCTOU post-check BEFORE caching or sealing report: re-hash every generator input,
     // generated C++ output, sidecar, and TU anchor!
     let fresh_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
-    if fresh_resolved != resolved_list {
+    if fresh_resolved != resolved_list
+        || generated_database_sha256(build_dir, profile)? != commands.database_sha256
+    {
         return Err(fail(format!(
             "generated source inputs or outputs changed during verification of {profile}"
         )));
@@ -1278,10 +1489,8 @@ pub fn verify_profile(
     let mut target_records = Vec::with_capacity(verified_items.len() + decl_items.len());
     for (idx, item) in verified_items.iter().enumerate() {
         let was_cached = cached_target_entries.contains_key(&item.target.bind.id);
-        let outcome = if item.functional_unverified.is_some() {
-            // Fail closed: any target with unlowered functional clauses MUST NOT claim
-            // Conditional/Proved discharge or be cached as discharged.
-            ProofStatus::Unsupported
+        let outcome = if let Some(unverified) = &item.functional_unverified {
+            unverified.proof_status
         } else if was_cached {
             cached_target_entries[&item.target.bind.id].outcome
         } else if m2_receipt_by_idx.contains_key(&idx) {
@@ -1294,6 +1503,9 @@ pub fn verify_profile(
             if !was_cached && outcome.is_discharged() {
                 let (m2_rsha, m2_thm, m2_obl) = &m2_receipt_by_idx[&idx];
                 let func_rsha = &func_receipt_sha_by_idx[&idx];
+                let (batch_digest, receipt) = func_cache_inputs
+                    .remove(&idx)
+                    .ok_or_else(|| fail("missing functional batch for cached target"))?;
                 let verdict_sha =
                     canonical_json_sha256(&(m2_rsha, m2_thm, &item.resolved.dual_binding_sha256))?;
                 let theorem_sha =
@@ -1394,6 +1606,8 @@ pub fn verify_profile(
                         ("m2_theorem".to_string(), m2_thm.clone()),
                     ]),
                     BTreeMap::from([
+                        ("functional_batch_sha256".to_string(), json!(batch_digest)),
+                        ("functional_receipt".to_string(), receipt),
                         (
                             "generator_input_sha256".to_string(),
                             json!(item.resolved.generator_input_sha256),
@@ -1412,50 +1626,14 @@ pub fn verify_profile(
             }
         }
 
-        target_records.push(json!({
-            "target_id": item.target.bind.id,
-            "qualified_name": item.target.qualified_name,
-            "generator": item.resolved.generator,
-            "generator_input": item.resolved.generator_input,
-            "generator_input_sha256": item.resolved.generator_input_sha256,
-            "generated_path": item.resolved.generated_path,
-            "generated_output_sha256": item.resolved.generated_output_sha256,
-            "sidecar_path": item.sidecar.relpath,
-            "dual_binding_sha256": item.resolved.dual_binding_sha256,
-            "proof_input_key": item.cache_key.key(),
-            "cache_hit": was_cached,
-            "outcome": outcome,
-            "exit_class": item.exit_obligation.exit_class,
-            "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
-            "progress_discharged_by_safety": false,
-            "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
-            "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
-            "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
-            "unlowered_clauses": item.functional_unverified.as_ref().map(|u| &u.lowering_report.unlowered),
-            "functional_diagnostic": item.functional_unverified.as_ref().map(|u| u.diagnostic.as_str()),
-            "fsm": item.summary.fsm,
-            "ast_body_sha256": item.summary.ast_body_sha256,
-            "deps_sha256": item.deps_sha256,
-            "matched_boundaries": item.matched_boundaries,
-            "assumptions": item.assumptions,
-            "m2_symbol_binding": m2_receipt_by_idx.get(&idx).and_then(|(_, _, o)| o.symbol_binding_kind),
-        }));
+        let mut record = source_record(item, outcome);
+        record["cache_hit"] = json!(was_cached);
+        record["m2_symbol_binding"] = json!(m2_receipt_by_idx
+            .get(&idx)
+            .and_then(|(_, _, o)| o.symbol_binding_kind));
+        target_records.push(record);
     }
-    for d in &decl_items {
-        target_records.push(json!({
-            "target_id": d.target.bind.id,
-            "qualified_name": d.target.qualified_name,
-            "generator": d.resolved.generator,
-            "generator_input": d.resolved.generator_input,
-            "generator_input_sha256": d.resolved.generator_input_sha256,
-            "generated_path": d.resolved.generated_path,
-            "generated_output_sha256": d.resolved.generated_output_sha256,
-            "dual_binding_sha256": d.resolved.dual_binding_sha256,
-            "proof_input_key": d.cache_key.key(),
-            "decl_kind": d.decl_kind,
-            "ast_body_sha256": d.summary.ast_body_sha256,
-        }));
-    }
+    target_records.extend(decl_items.iter().map(declaration_record));
 
     let direct_elf_symbols = m2_obligations_by_idx
         .iter()
@@ -1498,7 +1676,7 @@ pub fn verify_profile(
         "schema_version": 1,
         "kind": "cpp-generated-verification-profile-report",
         "profile": profile,
-        "status": "conditional",
+        "status": if counterexamples.is_empty() { "conditional" } else { "violated" },
         "progress": {
             "discharged_by_safety": false,
             "summary": progress_summary,
@@ -1510,6 +1688,7 @@ pub fn verify_profile(
         "evidence": {
             "compiler": compiler,
             "flags": batch.flags,
+            "compile_commands_sha256": commands.database_sha256,
             "generated_sources": resolved_records,
             "source_probes": source_probes_meta,
             "dep_path_table": dep_path_table,
@@ -1520,6 +1699,8 @@ pub fn verify_profile(
             "functional_structural_ast_audit_count": functional_structural_ast_audit_count,
             "functional_semantic_vc_proved_count": functional_semantic_vc_proved_count,
             "functional_unverified_count": unverified_functional_targets.len(),
+            "functional_refuted_count": counterexamples.len(),
+            "counterexamples": counterexamples,
             "unlowered_clause_count": total_unlowered_clauses,
             "unverified_functional_targets": unverified_functional_targets,
             "m2_verified_count": m2_obligations_by_idx.len(),
@@ -1543,8 +1724,10 @@ pub fn verify_profile(
     Ok(Some(report))
 }
 
-/// Public convenience wrapper for fail-closed replay of a recorded generated-source
-/// profile report against live disk state.
+/// A public report has no trusted snapshot digest. Re-extract every target and
+/// compare its actual VC outcome, including unsupported and refuted targets
+/// which do not carry kernel receipts. Scoped replay authenticates the entire
+/// snapshot separately, so it need not repeat this source pass.
 pub fn replay_profile_report(
     root: &Path,
     project: &CppProjectConfig,
@@ -1553,7 +1736,93 @@ pub fn replay_profile_report(
     report: Option<&Value>,
 ) -> Result<(), CppError> {
     let batch = crate::probes::Batch::new(root, project, profile, builds)?;
-    replay(root, project, &batch, builds, report)
+    replay(root, project, &batch, builds, report)?;
+    let (Some(builds), Some(report)) = (builds, report) else {
+        return Ok(());
+    };
+    let cfg = load_config(&strict_contained_path(root, "contracts.toml")?)?;
+    if *project != CppProjectConfig::load(root)?
+        || !project.declared_profiles(&cfg).iter().any(|p| p == profile)
+    {
+        return Err(fail("generated profile configuration changed"));
+    }
+    let (registry, _) = contracts_boundaries::load_registry(
+        &strict_contained_path(root, &cfg.boundaries.registry)?,
+        root,
+        true,
+    )?;
+    let resolved = resolve_generated_sources(root, project, profile, builds)?;
+    let sidecars = load_and_lint_generated_sidecars(root, project, &registry)?;
+    let commands = generated_commands(root, builds, profile, &resolved)?;
+    let live = extract_live_profile(
+        root, &batch, &commands, &registry, &resolved, &sidecars, None, None, None,
+    )?;
+    let evidence = &report["evidence"];
+    let mut records = evidence["targets"]
+        .as_array()
+        .expect("checked during replay")
+        .iter();
+    let mut unverified = Vec::new();
+    let mut hits = 0usize;
+    for item in &live.verified_items {
+        let outcome = if let Some(reason) = &item.functional_unverified {
+            unverified.push(reason);
+            reason.proof_status
+        } else if item.functional_obligation.is_some() {
+            ProofStatus::Conditional
+        } else {
+            ProofStatus::Unproved
+        };
+        let saved = records
+            .next()
+            .ok_or_else(|| fail("missing generated source result"))?;
+        // Cache reuse and symbol binding are properties of the build run.
+        // Neither can change which source obligations or outcomes are valid.
+        let cached = saved["cache_hit"]
+            .as_bool()
+            .ok_or_else(|| fail("missing generated cache status"))?;
+        hits += usize::from(cached);
+        let symbol: Option<SymbolBindingKind> =
+            serde_json::from_value(saved["m2_symbol_binding"].clone())?;
+        let mut expected = source_record(item, outcome);
+        expected["cache_hit"] = json!(cached);
+        expected["m2_symbol_binding"] = json!(symbol);
+        if (cached && !outcome.is_discharged())
+            || symbol.is_some() != (outcome.is_discharged() && report["cache"]["misses"] != 0)
+            || saved != &expected
+        {
+            return Err(fail(format!(
+                "live generated outcome mismatch for {}",
+                item.target.bind.id
+            )));
+        }
+    }
+    if !records
+        .cloned()
+        .eq(live.decl_items.iter().map(declaration_record))
+        || evidence["counterexamples"] != json!(live.counterexamples)
+        || evidence["unverified_functional_targets"] != json!(unverified)
+        || report["cache"]["hits"] != hits
+        || report["cache"]["misses"] != live.verified_items.len() - hits
+        || evidence["functional_unverified_count"] != unverified.len()
+        || evidence["unlowered_clause_count"]
+            != unverified
+                .iter()
+                .map(|u| u.unlowered_clause_count)
+                .sum::<usize>()
+        || evidence["verified_target_count"] != live.verified_items.len()
+        || evidence["declaration_target_count"] != live.decl_items.len()
+        || evidence["compiler"] != json!(live.compiler)
+        || evidence["source_probes"] != json!(live.source_probes_meta)
+        || evidence["dep_path_table"] != json!(live.dep_path_table)
+        || resolve_generated_sources(root, project, profile, builds)? != resolved
+        || generated_database_sha256(builds, profile)? != commands.database_sha256
+    {
+        return Err(fail(
+            "generated evidence differs from live source extraction",
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed replay verification for `generated_reports[profile]`.
@@ -1587,13 +1856,38 @@ pub(crate) fn replay(
     })?;
 
     let ev = &report["evidence"];
-    if ev["flags"] != json!(batch.flags) {
+    crate::exits::replay_refutations(
+        &report["status"],
+        &ev["functional_refuted_count"],
+        &ev["counterexamples"],
+        &ev["unverified_functional_targets"],
+    )?;
+    let live_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
+    let commands = generated_commands(root, build_dir, profile, &live_resolved)?;
+    if ev["compile_commands_sha256"] != json!(commands.database_sha256) {
+        return Err(fail(format!(
+            "generated compilation database changed in {profile}"
+        )));
+    }
+    crate::exits::replay_functional_batches(
+        &report["antt_functional_receipts"],
+        &ev["targets"],
+        [
+            &ev["functional_verified_count"],
+            &ev["functional_structural_ast_audit_count"],
+            &ev["functional_semantic_vc_proved_count"],
+        ],
+        profile,
+        &canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags, &commands))?,
+        true,
+    )?;
+
+    if report["profile"] != profile || ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "generated source flags changed in {profile}, repeat extraction"
         )));
     }
 
-    let live_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
     let recorded_list = ev["generated_sources"]
         .as_array()
         .ok_or_else(|| fail(format!("missing generated_sources evidence in {profile}")))?;
@@ -1615,6 +1909,57 @@ pub(crate) fn replay(
                 live.dual_binding_sha256
             )));
         }
+    }
+
+    // Join the outer target records to live source bindings and active sidecar
+    // blocks. Swapping both the kernel batch and its target records must fail.
+    let mut active = BTreeMap::new();
+    for live in &live_resolved {
+        let raw = read_regular_to_string(&strict_contained_path(root, &live.sidecar_path)?)?;
+        let sc = parse_sidecar_str(&live.sidecar_path, &raw, Some(&live.generated_path))?;
+        for t in sc.target_blocks {
+            if t.status == AnnotationStatus::Ready
+                && (t.effective_profiles.is_empty()
+                    || t.effective_profiles.iter().any(|p| p == profile))
+                && active.insert(t.bind.id.clone(), (live, t)).is_some()
+            {
+                return Err(fail("duplicate active generated target"));
+            }
+        }
+    }
+    for record in ev["targets"]
+        .as_array()
+        .expect("checked during batch replay")
+    {
+        let id = record["target_id"]
+            .as_str()
+            .ok_or_else(|| fail("missing generated target ID"))?;
+        let (live, t) = active
+            .remove(id)
+            .ok_or_else(|| fail(format!("unexpected generated target {id}")))?;
+        let outcome_matches = match record["outcome"].as_str() {
+            Some("conditional") => record["theorem_strength"].is_string(),
+            Some("violated" | "unproved" | "unsupported") => record["theorem_strength"].is_null(),
+            None => record["decl_kind"].is_string() && record["theorem_strength"].is_null(),
+            _ => false,
+        };
+        if !outcome_matches
+            || (record["outcome"] == "violated") != ev["counterexamples"][id].is_object()
+            || record["generated_path"] != live.generated_path
+            || record["dual_binding_sha256"] != live.dual_binding_sha256
+            || record["generated_output_sha256"] != live.generated_output_sha256
+            || record["generator_input_sha256"] != live.generator_input_sha256
+            || record["qualified_name"] != t.qualified_name
+            || (!record["theorem_strength"].is_null()
+                && (record["contract_sha256"] != t.block_sha256
+                    || record["deps_sha256"]
+                        != ev["source_probes"][&live.generated_path]["dependencies_sha256"]))
+        {
+            return Err(fail(format!("generated source binding mismatch for {id}")));
+        }
+    }
+    if !active.is_empty() {
+        return Err(fail("missing generated targets"));
     }
 
     // Also verify Clang transitive dependency closure digests for every generated probe.
@@ -1675,6 +2020,7 @@ pub struct GeneratedVerificationReport {
     pub total_generated_sources: usize,
     pub total_verified_targets: usize,
     pub total_fsm_verified: usize,
+    pub total_functional_refutations: usize,
     pub total_cache_hits: u64,
     pub total_cache_misses: u64,
     pub progress_discharged_by_safety: bool,
@@ -1724,6 +2070,7 @@ pub fn run_generated_verification(
     let mut profiles = BTreeMap::new();
     let mut total_verified_targets = 0usize;
     let mut total_fsm_verified = 0usize;
+    let mut total_functional_refutations = 0usize;
     let mut total_cache_hits = 0u64;
     let mut total_cache_misses = 0u64;
 
@@ -1749,6 +2096,10 @@ pub fn run_generated_verification(
         total_verified_targets += report["evidence"]["verified_target_count"]
             .as_u64()
             .unwrap_or(0) as usize;
+        total_functional_refutations += report["evidence"]["functional_refuted_count"]
+            .as_u64()
+            .ok_or_else(|| fail("missing generated refutation count"))?
+            as usize;
         total_fsm_verified += report["evidence"]["fsm_verified_count"]
             .as_u64()
             .unwrap_or(0) as usize;
@@ -1765,6 +2116,7 @@ pub fn run_generated_verification(
         total_generated_sources: project.generated_sources.len(),
         total_verified_targets,
         total_fsm_verified,
+        total_functional_refutations,
         total_cache_hits,
         total_cache_misses,
         progress_discharged_by_safety: false,

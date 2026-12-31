@@ -177,6 +177,7 @@ pub fn run_gate<W1: Write, W2: Write>(
 
     let contracts_root = resolve_contracts_root(cli, &root);
     let mut req = CoverageGateRequest::for_repo(root.clone());
+    req.expectation_baseline = contracts_gate::expectations::baseline_path();
     req.contracts_dir = cli.contracts_dir.clone();
     let _ = args.all_profiles;
     req.require_all_profiles = true;
@@ -186,21 +187,26 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.validate_boundary_paths = !args.no_path_check;
 
     // Load optional `[[verified_dependencies]]` from `contracts/cpp-project.toml` fail-closed.
-    if contracts_root.join(contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH).exists()
-        || contracts_root.join("cpp-project.toml").exists()
-    {
-        match contracts_cpp::CppProjectConfig::load(&contracts_root) {
-            Ok(proj) => {
-                req.verified_dependencies = proj.verified_dependencies;
+    match contracts_cpp::CppProjectConfig::load(&contracts_root) {
+        Ok(proj) => {
+            if let Some(ref cfg) = cfg {
+                match proj.expectation_flags(&root, &contracts_root, cfg) {
+                    Ok(flags) => req.expectation_flags = flags,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts gate: {e}");
+                        return ExitCode::ToolOrIntegrityError;
+                    }
+                }
             }
-            Err(e) => {
-                let _ = writeln!(
-                    err,
-                    "contracts gate: failed to load {}: {e}",
-                    contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH
-                );
-                return ExitCode::ToolOrIntegrityError;
-            }
+            req.verified_dependencies = proj.verified_dependencies;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "contracts gate: failed to load {}: {e}",
+                contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH
+            );
+            return ExitCode::ToolOrIntegrityError;
         }
     }
 
@@ -208,6 +214,24 @@ pub fn run_gate<W1: Write, W2: Write>(
     if let Some(ref c) = cfg {
         req.require_seastar_registry = c.project.name == "seastar";
         req.declared_profiles = c.profiles.clone();
+        for pid in c.profiles.keys() {
+            let path = if let Some(dir) = &args.cmake_build_dir {
+                contracts_schema::strict_contained_path(dir, &format!("{pid}/compile_commands.json"))
+            } else if let Some(db) = &args.compile_commands {
+                contracts_schema::reject_symlink_ancestors(db, None).map(|_| db.clone())
+            } else {
+                break;
+            };
+            match path.map_err(|e| e.to_string())
+                .and_then(|p| p.canonicalize().map_err(|e| e.to_string()))
+            {
+                Ok(path) => { req.expectation_databases.insert(pid.clone(), path); }
+                Err(e) => {
+                    let _ = writeln!(err, "contracts gate: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
         req.source_roots = c.project.source_roots.clone();
         req.exclude_prefixes = c.project.exclude_prefixes.clone();
         req.boundary_registry_path = Some(contracts_root.join(&c.boundaries.registry));

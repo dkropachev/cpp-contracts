@@ -172,7 +172,15 @@ pub enum Commands {
     /// Run whole-library complete-coverage gate and budget checks
     Gate(GateArgs),
 
-    /// Render the 5-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity)
+    /// Inspect, validate and prove behavioral expectations
+    Expectations {
+        #[arg(value_enum)]
+        stage: ExpectationStage,
+        #[arg(long)]
+        replay: Option<PathBuf>,
+    },
+
+    /// Render the 6-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity, Adequacy)
     Scorecard(ScorecardArgs),
 
     /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
@@ -993,6 +1001,14 @@ pub struct CiArgs {
 
 #[derive(Debug, Args)]
 pub struct GateArgs {
+    /// Compilation database used by the source verification being re-gated
+    #[arg(long, conflicts_with = "cmake_build_dir")]
+    pub compile_commands: Option<PathBuf>,
+
+    /// Build tree containing the original <profile>/compile_commands.json files
+    #[arg(long)]
+    pub cmake_build_dir: Option<PathBuf>,
+
     /// Require all declared profiles (default: true; partial profiles can NEVER pass exit 0)
     #[arg(long)]
     pub all_profiles: bool,
@@ -1407,4 +1423,14 @@ pub struct VerifyMacrosArgs {
     /// Emit JSON output on stdout
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExpectationStage {
+    Inventory,
+    Validate,
+    Approvals,
+    Prove,
+    Verify,
+    Mutate,
 }

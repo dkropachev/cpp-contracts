@@ -432,7 +432,7 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
     let runner = contracts_antt::AnTTRunner::discover().unwrap();
 
     // 1. Cold run: all 3 targets pass L1 + FSM + Progress; `init()` and `done()` have
-    //    fully lowered functional clauses (L3 structural-ast-audit + L4 M2), while `parse()`
+    //    fully lowered functional clauses (L3 semantic VCs + L4 M2), while `parse()`
     //    honestly fails closed on its unlowered `requires p <= pe` and disjunction `ensures`
     //    clauses (zero silent drops, not cached as discharged).
     let cold = run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache))
@@ -446,8 +446,14 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
     let prof_report = &cold.profiles["c++23-dev"];
     assert_eq!(prof_report["evidence"]["fsm_verified_count"], 1);
     assert_eq!(prof_report["evidence"]["functional_verified_count"], 2);
-    assert_eq!(prof_report["evidence"]["functional_structural_ast_audit_count"], 2);
-    assert_eq!(prof_report["evidence"]["functional_semantic_vc_proved_count"], 0);
+    assert_eq!(
+        prof_report["evidence"]["functional_structural_ast_audit_count"],
+        0
+    );
+    assert_eq!(
+        prof_report["evidence"]["functional_semantic_vc_proved_count"],
+        2
+    );
     assert_eq!(prof_report["evidence"]["functional_unverified_count"], 1);
     assert_eq!(prof_report["evidence"]["unlowered_clause_count"], 2);
     assert_eq!(prof_report["evidence"]["m2_verified_count"], 2);
@@ -472,6 +478,32 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
         Some(prof_report),
     )
     .unwrap();
+    let reject = |report| {
+        assert!(replay_profile_report(
+            &canonical_repo,
+            &project,
+            "c++23-dev",
+            Some(&build),
+            Some(&report),
+        )
+        .is_err());
+    };
+    let mut missing = prof_report.clone();
+    missing["antt_functional_receipts"] = serde_json::json!([]);
+    reject(missing);
+    let mut duplicate = prof_report.clone();
+    let first = duplicate["antt_functional_receipts"][0].clone();
+    duplicate["antt_functional_receipts"]
+        .as_array_mut()
+        .unwrap()
+        .push(first);
+    reject(duplicate);
+    let mut wrong_count = prof_report.clone();
+    wrong_count["evidence"]["functional_structural_ast_audit_count"] = 1.into();
+    reject(wrong_count);
+    let mut wrong_strength = prof_report.clone();
+    wrong_strength["evidence"]["targets"][0]["theorem_strength"] = "structural-ast-audit".into();
+    reject(wrong_strength);
     fs::write(
         repo.join("src/parser.rl"),
         format!("{SYNTHETIC_RL_INPUT}// grammar edited\n"),
@@ -496,6 +528,15 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
 
     // 4. Tamper test B: mutate generated C++ output (.hh) benignly -> replay fails closed AND cache invalidates!
     let after_rl_report = &after_rl_edit.profiles["c++23-dev"];
+    // Both receipts are genuine proofs of the same number of targets with
+    // the same strengths. The old one belongs to a different generator input.
+    let mut substituted = after_rl_report.clone();
+    substituted["antt_functional_receipts"] = prof_report["antt_functional_receipts"].clone();
+    reject(substituted);
+    let mut substituted = after_rl_report.clone();
+    substituted["antt_functional_receipts"] = prof_report["antt_functional_receipts"].clone();
+    substituted["evidence"]["targets"] = prof_report["evidence"]["targets"].clone();
+    reject(substituted);
     fs::write(
         build.join("c++23-dev/gen/include/demo/parser.hh"),
         format!("{SYNTHETIC_GOOD_PARSER_HH}\n// benign edit\n"),
@@ -570,4 +611,301 @@ fn real_clang_and_dual_kernel_generated_fsm_verification_and_negative_controls()
         err_stride.contains("unsafe non-unit cursor stride"),
         "expected unsafe stride failure, got: {err_stride}"
     );
+}
+
+#[test]
+fn generated_batch_cache_refreshes_when_one_units_dependencies_change() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+    // Keep one discharged target per TU. Only the second TU depends on extra.hh.
+    let first = SYNTHETIC_SIDECAR
+        .split("//@ target demo::hex_parser::parse")
+        .next()
+        .unwrap();
+    fs::write(
+        repo.join("contracts/generated/parser.hh.contracts.hpp"),
+        format!("{first}}}\n"),
+    )
+    .unwrap();
+    let second = format!("{first}}}\n")
+        .replace("hex_parser", "alt_parser")
+        .replace("c_init()", "c_alt_init()")
+        .replace("demo/parser.hh", "demo/alt.hh")
+        .replace(&"1".repeat(64), &"4".repeat(64));
+    fs::write(
+        repo.join("contracts/generated/alt.hh.contracts.hpp"),
+        second,
+    )
+    .unwrap();
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/alt.hh"),
+        SYNTHETIC_GOOD_PARSER_HH.replace("hex_parser", "alt_parser"),
+    )
+    .unwrap();
+    fs::write(repo.join("src/alt.rl"), SYNTHETIC_RL_INPUT).unwrap();
+    fs::write(
+        repo.join("src/alt.cc"),
+        format!(
+            "#include \"extra.hh\"\n{}",
+            SYNTHETIC_DRIVER_CC
+                .replace("parser.hh", "alt.hh")
+                .replace("hex_parser", "alt_parser")
+        ),
+    )
+    .unwrap();
+    fs::write(repo.join("src/extra.hh"), "// first revision\n").unwrap();
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        format!(
+            r#"{SYNTHETIC_CPP_PROJECT_TOML}
+[[generated_sources]]
+generator = "ragel"
+generator_input = "src/alt.rl"
+generated_path = "gen/include/demo/alt.hh"
+sidecar_path = "contracts/generated/alt.hh.contracts.hpp"
+translation_unit_anchor = "src/alt.cc"
+"#
+        ),
+    )
+    .unwrap();
+
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let run = || {
+        run_generated_verification(&repo, &runner, &build, Some("c++23-dev"), Some(&cache)).unwrap()
+    };
+    let cold = run();
+    assert_eq!(cold.total_cache_misses, 2);
+    let warm = run();
+    assert_eq!(warm.total_cache_hits, 2);
+    let profile = "c++23-dev";
+    assert_eq!(
+        warm.profiles[profile]["antt_functional_receipts"],
+        cold.profiles[profile]["antt_functional_receipts"]
+    );
+    let project = CppProjectConfig::load(&repo).unwrap();
+    replay_profile_report(
+        &repo,
+        &project,
+        profile,
+        Some(&build),
+        Some(&warm.profiles[profile]),
+    )
+    .unwrap();
+    fs::write(repo.join("src/extra.hh"), "// second revision\n").unwrap();
+    let refreshed = run();
+    assert_eq!(refreshed.total_cache_misses, 2);
+    let old = &cold.profiles[profile]["evidence"]["targets"];
+    let new = &refreshed.profiles[profile]["evidence"]["targets"];
+    let keys: Vec<_> = old
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(new.as_array().unwrap())
+        .map(|(a, b)| a["proof_input_key"] == b["proof_input_key"])
+        .collect();
+    assert_eq!(keys.iter().filter(|same| **same).count(), 1);
+    assert_eq!(run().total_cache_hits, 2);
+}
+
+#[test]
+fn generated_replay_binds_flags_and_reports_checked_counterexamples() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let profile = "c++23-dev";
+    let run =
+        || run_generated_verification(&repo, &runner, &build, Some(profile), Some(&cache)).unwrap();
+    let first = run();
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        SYNTHETIC_CPP_PROJECT_TOML.replace(
+            r#"common = ["-O1"]"#,
+            r#"common = ["-O1", "-DNEW_PROFILE=1"]"#,
+        ),
+    )
+    .unwrap();
+    let second = run();
+    let project = CppProjectConfig::load(&repo).unwrap();
+    let mut changed = second.profiles[profile].clone();
+    changed["antt_functional_receipts"] =
+        first.profiles[profile]["antt_functional_receipts"].clone();
+    changed["evidence"]["targets"] = first.profiles[profile]["evidence"]["targets"].clone();
+    let error = replay_profile_report(&repo, &project, profile, Some(&build), Some(&changed))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("functional batch identity mismatch"),
+        "{error}"
+    );
+
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        SYNTHETIC_GOOD_PARSER_HH.replace("_fsm_cs = 1;", "_fsm_cs = 2;"),
+    )
+    .unwrap();
+    let refuted = run();
+    assert_eq!(refuted.total_functional_refutations, 1);
+    let report = &refuted.profiles[profile];
+    assert_eq!(report["status"], "violated");
+    let evidence = &report["evidence"];
+    assert_eq!(evidence["functional_verified_count"], 1);
+    let target = &evidence["targets"][0];
+    assert_eq!(target["outcome"], "violated");
+    assert_eq!(target["cache_hit"], false);
+    assert!(target["theorem_strength"].is_null());
+    let model = &evidence["counterexamples"][target["target_id"].as_str().unwrap()];
+    assert!(model["vc_id"].is_string());
+    assert!(model["violated_clause"].is_string());
+    assert_eq!(
+        evidence["unverified_functional_targets"][0]["proof_status"],
+        "violated"
+    );
+    let replay = |saved| replay_profile_report(&repo, &project, profile, Some(&build), Some(saved));
+    replay(report).unwrap();
+
+    let id = target["target_id"].as_str().unwrap();
+    let mut rewritten = report.clone();
+    rewritten["evidence"]["counterexamples"][id]["violated_clause"] = "result == 0".into();
+    assert!(replay(&rewritten).is_err());
+
+    // Keep every recorded total internally consistent while downgrading a
+    // real violation to unsupported. Only fresh source evaluation can tell.
+    let mut omitted = report.clone();
+    omitted["status"] = "conditional".into();
+    let saved = &mut omitted["evidence"];
+    saved["counterexamples"] = serde_json::json!({});
+    saved["functional_refuted_count"] = 0.into();
+    saved["targets"][0]["outcome"] = "unsupported".into();
+    saved["targets"][0]["functional_diagnostic"] = "unsupported".into();
+    saved["unverified_functional_targets"][0]["proof_status"] = "unsupported".into();
+    saved["unverified_functional_targets"][0]["diagnostic"] = "unsupported".into();
+    assert!(replay(&omitted).is_err());
+
+    let mut omitted = report.clone();
+    omitted["status"] = "conditional".into();
+    let saved = &mut omitted["evidence"];
+    saved["counterexamples"] = serde_json::json!({});
+    saved["functional_refuted_count"] = 0.into();
+    saved["unverified_functional_targets"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    saved["functional_unverified_count"] = 1.into();
+    saved["targets"][0]["outcome"] = "unproved".into();
+    saved["targets"][0]["functional_diagnostic"] = serde_json::Value::Null;
+    assert!(replay(&omitted).is_err());
+
+    let mut altered_proof = report.clone();
+    altered_proof["antt_functional_receipts"][0]["obligations"][0]["other_proof"] =
+        "unbound".into();
+    assert!(replay(&altered_proof).is_err());
+
+    let mut wrong_contract = report.clone();
+    wrong_contract["evidence"]["targets"][0]["contract_sha256"] = "b".repeat(64).into();
+    assert!(replay(&wrong_contract).is_err());
+}
+
+#[test]
+fn streamed_abi_guards_only_block_dependent_declarations() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    stage_synthetic_repo(
+        &repo,
+        &build,
+        &SYNTHETIC_GOOD_PARSER_HH.replace("_fsm_cs = 1;", "_fsm_cs = static_cast<char>(1);"),
+    );
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        SYNTHETIC_CPP_PROJECT_TOML.replace(
+            r#"common = ["-O1"]"#,
+            r#"common = ["-O1", "-funsigned-char"]"#,
+        ),
+    )
+    .unwrap();
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let profile = "c++23-dev";
+    let result = run_generated_verification(&repo, &runner, &build, Some(profile), None).unwrap();
+    let report = &result.profiles[profile];
+    let targets = &report["evidence"]["targets"];
+    assert_ne!(targets[0]["theorem_strength"], "semantic-vc-proved");
+    assert_eq!(targets[2]["theorem_strength"], "semantic-vc-proved");
+    assert!(report.to_string().contains("ABI-dependent type"));
+}
+
+#[test]
+fn generated_anchor_uses_the_profile_command_and_replays_its_digest() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    let profile = "c++23-dev";
+    let dir = build.join(profile);
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+    let driver = repo.join("src/driver.cc");
+    fs::write(
+        &driver,
+        format!(
+            "#ifndef FROM_DATABASE\n#error Missing database define\n#endif\n{SYNTHETIC_DRIVER_CC}"
+        ),
+    )
+    .unwrap();
+    let db = dir.join("compile_commands.json");
+    let command = |value| {
+        serde_json::json!({
+            "directory": dir,
+            "file": driver,
+            "arguments": ["clang++", format!("-DFROM_DATABASE={value}"), "-I", dir.join("gen/include"), "-c", driver],
+        })
+    };
+    let write = |entries| fs::write(&db, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let run = || run_generated_verification(&repo, &runner, &build, Some(profile), Some(&cache));
+    write(vec![command(1)]);
+    let first = run().unwrap();
+    let report = &first.profiles[profile];
+    assert_eq!(report["evidence"]["functional_semantic_vc_proved_count"], 2);
+    assert_eq!(
+        report["evidence"]["compile_commands_sha256"],
+        sha256_bytes(&fs::read(&db).unwrap())
+    );
+    let project = CppProjectConfig::load(&repo).unwrap();
+    let replay = || replay_profile_report(&repo, &project, profile, Some(&build), Some(report));
+    replay().unwrap();
+    write(vec![command(2)]);
+    assert!(replay().is_err());
+    assert_eq!(run().unwrap().total_cache_hits, 0);
+
+    write(vec![command(1), command(2)]);
+    assert!(run()
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous generated compilation command"));
+    let other = repo.join("src/other.cc");
+    fs::write(&other, "int other;\n").unwrap();
+    write(vec![serde_json::json!({
+        "directory": dir, "file": other, "arguments": ["clang++", "-c", other],
+    })]);
+    assert!(run()
+        .unwrap_err()
+        .to_string()
+        .contains("missing or ambiguous generated compilation command"));
 }

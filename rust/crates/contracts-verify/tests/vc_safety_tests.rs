@@ -164,7 +164,12 @@ fn verify_proved_with_real_antt(cfg: &CfgFunction, project_name: &str) -> Functi
         );
         r
     };
-    assert_eq!(rep.theorem_strength, Some(TheoremStrength::SemanticVcProved));
+    assert_eq!(
+        rep.theorem_strength,
+        rep.antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
+    );
     assert!(rep.counterexamples.is_empty());
     assert!(rep.unsupported_constructs.is_empty());
     rep

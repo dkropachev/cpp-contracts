@@ -1491,12 +1491,12 @@ fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
         "--format",
         "json",
     ]);
-    assert_eq!(gc_ok, ExitCode::Pass, "out={gout_ok}\nerr={gerr_ok}");
+    assert_eq!(gc_ok, ExitCode::GateFailed, "out={gout_ok}\nerr={gerr_ok}");
     let g_ok: Value = serde_json::from_str(&gout_ok).unwrap();
-    assert_eq!(g_ok["status"], "passed");
-    assert_eq!(g_ok["overall_verdict"], "conditional");
+    assert_eq!(g_ok["status"], "incomplete");
+    assert_eq!(g_ok["source_verdict"], "conditional");
     assert_eq!(g_ok["unconditional_proved"], false);
-    assert_eq!(g_ok["whole_project_complete"], true);
+    assert_eq!(g_ok["whole_project_complete"], false);
     assert_eq!(g_ok["progress"]["discharged_by_safety"], false);
 
     // 6. Conflicting source_revision in profile_reports -> exit 2 (ToolOrIntegrityError)!
@@ -2109,4 +2109,62 @@ Task cli_coro_raii(int x) {
         "--json",
     ]);
     assert_eq!(bad_code, ExitCode::GateFailed);
+}
+
+#[test]
+fn scalar_validation_uses_project_flags_with_a_relative_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let (code, _, error) = run_args(&[
+        "contracts", "--root", root.to_str().unwrap(), "init", "--lang", "cpp",
+        "--build", "cmake", "--name", "sample",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "{error}");
+    let config = root.join("contracts.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let config_text = text
+        .replace(r#"compile_commands = "build/dev/compile_commands.json""#, r#"target_triple = "aarch64-unknown-linux-gnu""#);
+    fs::write(config, config_text).unwrap();
+    fs::write(
+        root.join("contracts/cpp-project.toml"),
+        "[profile_flags]\ncommon = ['-DFEATURE']\n[profile_flags.mode_flags]\ndev = ['-DDEV']\n",
+    ).unwrap();
+    fs::write(root.join("sample.cc"), r#"int sample(int x) {
+#if !defined(FEATURE) || !defined(DEV) || !defined(__aarch64__) || __cplusplus < 202302L
+#error Missing project flags
+#endif
+    return x;
+}
+"#).unwrap();
+    fs::write(root.join("sample.cc.contracts.hpp"), r#"
+//@ target sample(int)
+//@ bind {"canonical_signature":"int (int)","id":"clang:sample","owner":{"column":5,"file":"sample.cc","line":1,"offset":4},"ownership":"definition","profiles":{"cpp23-dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires x >= 0
+//@ ensures result == x
+//@ throws false
+int c_sample(int x);
+"#).unwrap();
+    fs::write(root.join("spec.md"), "Positive inputs yield positive outputs.").unwrap();
+    let inventory = json!({"repository":"demo/project","expectations":[{
+        "id":"positive","behavior":"Preserve positivity","profiles":["cpp23-dev"],
+        "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
+        "property":"result > 0","required_mutations":[],"require_executable":false,
+        "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",
+                   "target_id":"clang:sample"}
+    }]});
+    fs::write(root.join("contracts/expectations.json"), inventory.to_string()).unwrap();
+    let output = contracts_antt::run_command_isolated(
+        Path::new(env!("CARGO_BIN_EXE_contracts")),
+        &["--root", "project", "--container", "never", "expectations", "validate"].map(String::from),
+        tmp.path(),
+        &[],
+        false,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let report: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(report["assessment"]["adequacy"]["non_vacuous"], 1);
 }

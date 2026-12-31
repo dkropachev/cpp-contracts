@@ -432,7 +432,7 @@ fn run_single_case(
                 && fix_rep.theorem_strength == Some(TheoremStrength::SemanticVcProved)
                 && fix_rep.counterexamples.is_empty()
                 && fix_rep.unsupported_constructs.is_empty()
-                && (antt_runner.is_none() || dual_passed);
+                && dual_passed;
 
             let diag = if !buggy_refuted {
                 Some(format!(
@@ -499,7 +499,7 @@ fn run_single_case(
                 && fix_rep.theorem_strength == Some(TheoremStrength::SemanticVcProved)
                 && fix_rep.counterexamples.is_empty()
                 && fix_rep.unsupported_constructs.is_empty()
-                && (antt_runner.is_none() || dual_passed);
+                && dual_passed;
 
             let diag = if !buggy_refuted {
                 Some(format!(
@@ -570,7 +570,7 @@ fn run_single_case(
                 && fix_rep.theorem_strength == Some(TheoremStrength::SemanticVcProved)
                 && fix_rep.counterexamples.is_empty()
                 && fix_rep.unsupported_constructs.is_empty()
-                && (antt_runner.is_none() || dual_passed);
+                && dual_passed;
 
             let diag = if !buggy_refuted {
                 Some(format!(
@@ -650,7 +650,7 @@ fn run_single_case(
                 && fix_rep.lasso_witness.is_none()
                 && fix_rep.counterexamples.is_empty()
                 && omission_present
-                && (antt_runner.is_none() || dual_passed);
+                && dual_passed;
 
             let fixed_theorem_strength = fixed_verified.then_some(TheoremStrength::SemanticVcProved);
 
@@ -709,6 +709,13 @@ fn extract_antt_summary(
     let dual_ok = r.verdict == DualKernelVerdict::Passed
         && !r.allow_axioms_used
         && !r.allow_holes_used
+        && project.is_some_and(|p| {
+            p.shown_theorems == r.dual_kernel.shown_theorems
+                && p.files.iter().all(|(file, src)| {
+                    r.input_digests.get(file)
+                        == Some(&contracts_schema::sha256_bytes(src.as_bytes()))
+                })
+        })
         && thm_count > 0
         && r.dual_kernel.axioms_none_count == thm_count;
     Ok((

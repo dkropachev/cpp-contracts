@@ -489,27 +489,37 @@ pub fn run_cpp_full_verification(
         .into_iter()
         .collect();
 
+    let builds = opts.cmake_build_dir.as_deref();
+    let compile_db = opts.compile_commands.as_deref();
+    let mut expectation_databases = BTreeMap::new();
     let mut profiles_map: BTreeMap<String, Value> = BTreeMap::new();
     for pid in &declared_profiles {
         let pcfg = cfg.profiles.get(pid).ok_or_else(|| {
             CppError::FullVerify(format!("contracts.toml missing profile `{pid}`"))
         })?;
-        let std_val = pcfg.std.clone().unwrap_or_else(|| "c++23".to_string());
-        let mode_val = pcfg.mode.clone().unwrap_or_else(|| "dev".to_string());
+        let spec = crate::project::profile_spec(contracts_root, pid)?;
         let triple = pcfg
             .target_triple
             .clone()
             .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_string());
         let mut prof_obj = json!({
             "profile_id": pid,
-            "std": std_val,
-            "mode": mode_val,
+            "std": spec.dialect,
+            "mode": spec.mode,
             "target_triple": triple,
         });
-        if let Some(dir) = &opts.cmake_build_dir {
-            let db = strict_contained_path(dir, &format!("{pid}/compile_commands.json"))?;
-            let sha = sha256_file(&db)?;
+        if let Some(db) = crate::project::profile_database(
+            repo_root, contracts_root, pid, builds, compile_db,
+        )? {
+            let absolute = db.canonicalize().map_err(|e| CppError::FullVerify(e.to_string()))?;
+            let sha = match &compile_commands_sha256 {
+                Some(sha) => sha.clone(),
+                None => sha256_file(&absolute)?,
+            };
             prof_obj["compile_commands_sha256"] = json!(sha);
+            expectation_databases.insert(pid.clone(), absolute);
+        }
+        if let Some(dir) = builds {
             if !project.generated_sources.is_empty() {
                 let resolved_gen =
                     crate::generated::resolve_generated_sources(repo_root, &project, pid, dir)?;
@@ -518,8 +528,6 @@ pub fn run_cpp_full_verification(
                     .map(crate::generated::ResolvedGeneratedSource::digest_record)
                     .collect::<Vec<_>>());
             }
-        } else if let Some(ref sha) = compile_commands_sha256 {
-            prof_obj["compile_commands_sha256"] = json!(sha);
         }
         profiles_map.insert(pid.clone(), prof_obj);
     }
@@ -527,8 +535,6 @@ pub fn run_cpp_full_verification(
     let root = repo_root
         .canonicalize()
         .map_err(|e| CppError::FullVerify(e.to_string()))?;
-    let builds = opts.cmake_build_dir.as_deref();
-    let compile_db = opts.compile_commands.as_deref();
     let snapshot_path = opts.work_dir.join("scoped-evidence.json");
     let context = || {
         crate::scoped::context(
@@ -589,7 +595,7 @@ pub fn run_cpp_full_verification(
         .map(|s| (*s).to_string())
         .collect();
 
-    let clean_cfg = IncrementalPassConfig {
+    let mut clean_cfg = IncrementalPassConfig {
         repo_root: repo_root.to_path_buf(),
         contracts_dir: opts.contracts_dir.clone(),
         cache_dir: cache_dir.clone(),
@@ -660,9 +666,30 @@ pub fn run_cpp_full_verification(
         catalog.add_m2_preservation(witness, fact)?;
     }
     catalog.recheck_projections(opts.max_workers)?;
+    // Generated sidecars have no regular source rows. Carry their failures
+    // in both fingerprinted profile configurations so standalone re-gating
+    // cannot lose checked counterexamples.
+    for (profile, report) in &scoped.generated_reports {
+        let failures = &report["evidence"]["counterexamples"];
+        if failures.as_object().is_some_and(|cases| !cases.is_empty()) {
+            let config = clean_cfg.profiles.get_mut(profile).ok_or_else(|| {
+                CppError::FullVerify(format!("unknown generated profile {profile}"))
+            })?;
+            config["generated_functional_refutations"] = failures.clone();
+        }
+    }
     let check_target = |closure: &contracts_incremental::TargetDependencyClosure,
                         inputs: &contracts_incremental::PreparedCacheKey| {
-        catalog.check(closure, inputs)
+        let mut result = catalog.check(closure, inputs)?;
+        let refutations = &scoped.exit_reports[&closure.profile_id]["evidence"]
+            ["functional_summary"]["counterexamples"];
+        if let Some(model) = refutations.get(&closure.target_id) {
+            result.outcome = ProofStatus::Violated;
+            result
+                .generated_inputs
+                .insert("functional_counterexample".into(), model.clone());
+        }
+        Ok(result)
     };
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -758,14 +785,15 @@ pub fn run_cpp_full_verification(
             stats,
         )
     };
+    for (profile, db) in &expectation_databases {
+        if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
+            return Err(CppError::FullVerify(format!(
+                "compile database changed for {profile}"
+            )));
+        }
+    }
     if let Some(dir) = builds {
         for (profile, info) in &profiles_map {
-            let db = strict_contained_path(dir, &format!("{profile}/compile_commands.json"))?;
-            if info["compile_commands_sha256"] != sha256_file(&db)? {
-                return Err(CppError::FullVerify(format!(
-                    "compile database changed for {profile}"
-                )));
-            }
             if !project.generated_sources.is_empty() {
                 let live_gen =
                     crate::generated::resolve_generated_sources(&root, &project, profile, dir)?;
@@ -779,13 +807,6 @@ pub fn run_cpp_full_verification(
                     )));
                 }
             }
-        }
-    }
-    if let (Some(db), Some(ref expected_sha)) = (compile_db, &compile_commands_sha256) {
-        if sha256_file(db)? != *expected_sha {
-            return Err(CppError::FullVerify(
-                "compile_commands.json changed during verification".into(),
-            ));
         }
     }
     catalog.recheck_projections(opts.max_workers)?;
@@ -804,6 +825,9 @@ pub fn run_cpp_full_verification(
 
     // 6. Complete-coverage CI gate evaluation (#189).
     let mut gate_req = CoverageGateRequest::for_repo(repo_root.to_path_buf());
+    gate_req.expectation_databases = expectation_databases;
+    gate_req.expectation_flags = project.expectation_flags(&root, contracts_root, &cfg)?;
+    gate_req.expectation_baseline = contracts_gate::expectations::baseline_path();
     gate_req.contracts_dir = opts.contracts_dir.clone();
     gate_req.declared_profiles = cfg.profiles.clone();
     gate_req.source_roots = cfg.project.source_roots.clone();
@@ -824,6 +848,13 @@ pub fn run_cpp_full_verification(
     }
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
+    for (profile, db) in &gate_req.expectation_databases {
+        if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
+            return Err(CppError::FullVerify(format!(
+                "compile database changed during expectation checks for {profile}"
+            )));
+        }
+    }
     require_same_replays(&equivalence, gate_report.equivalence.as_ref())?;
 
     let progress = gate_report.progress.clone();

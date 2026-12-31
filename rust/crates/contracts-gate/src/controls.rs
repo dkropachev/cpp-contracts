@@ -4,9 +4,9 @@
 //!
 //! Directly callable in-process by `contracts-cli` and
 //! Rust integration test suites. Covers:
-//! - 6-profile C++/Seastar complete conditional + clean/incremental equivalence
-//! - 6-profile C++ unconditional proved (zero boundaries, zero assumptions)
-//! - Rust `rust-dev` + `rust-release` complete proved & conditional fixtures
+//! - Conditional C++ source verdict across six profiles and clean/incremental equivalence
+//! - Proved C++ targets subject to registry boundaries
+//! - Rust source verdicts in dev and release with missing expectations blocking release
 //! - Every non-passing outcome (`violated`, `unproved`, `unsupported`, `tool-error`)
 //! - Missing/unexamined profile blocking (C++ & Rust)
 //! - Non-zero pending annotations & unobserved source files
@@ -676,7 +676,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
     // POSITIVE CONTROLS
     // ------------------------------------------------------------------
     controls.push(run_case(
-        "pos/cpp_6profile_complete_conditional_with_boundaries_and_equivalence",
+        "pos/cpp_6profile_source_conditional_with_boundaries_and_equivalence",
         "positive",
         || {
             let repo = root.join("pos_cpp_cond");
@@ -708,10 +708,15 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req.clean_reference_bundle = Some(clean_dir);
             req.incremental_bundle = Some(inc_dir);
             let rep = evaluate_coverage_gate(&req).map_err(|e| format!("gate error: {e}"))?;
-            if rep.exit_code != 0
-                || rep.overall_verdict != ProofStatus::Conditional
+            if rep.exit_code != 1
+                || rep.blockers.is_empty()
+                || rep
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
+                || rep.source_verdict != ProofStatus::Conditional
                 || rep.unconditional_proved
-                || !rep.whole_project_complete
+                || rep.whole_project_complete
                 || rep.progress.discharged_by_safety
                 || rep.examined_profiles.len() != 6
                 || !rep.unexamined_profiles.is_empty()
@@ -720,7 +725,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             }
             let md = render_gate_markdown(&rep);
             let tbl = render_gate_table(&rep);
-            if !md.contains("Complete-Coverage CI Gate Report") || !tbl.contains("passed") {
+            if !md.contains("Complete-Coverage CI Gate Report") || !tbl.contains("incomplete") {
                 return Err("gate renderers missing expected content".to_string());
             }
             Ok(())
@@ -742,11 +747,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .iter()
                 .map(|p| p.verdict_counts.get("proved").copied().unwrap_or(0))
                 .sum();
-            if rep.exit_code != 0
+            if rep.exit_code != 1
+                || rep.blockers.is_empty()
+                || rep.blockers.iter().any(|b| b.code != "expectation-unsatisfied")
                 || total_proved != 12
-                || rep.overall_verdict != ProofStatus::Conditional
+                || rep.source_verdict != ProofStatus::Conditional
                 || rep.unconditional_proved
-                || !rep.whole_project_complete
+                || rep.whole_project_complete
                 || rep.progress.discharged_by_safety
             {
                 return Err(format!(
@@ -759,7 +766,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
     ));
 
     controls.push(run_case(
-        "pos/rust_dev_and_release_proved_and_conditional",
+        "pos/rust_dev_and_release_source_proved_and_conditional",
         "positive",
         || {
             let repo = root.join("pos_rust");
@@ -776,9 +783,14 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .iter()
                 .map(|p| p.verdict_counts.get("proved").copied().unwrap_or(0))
                 .sum();
-            if rep_p.exit_code != 0
+            if rep_p.exit_code != 1
+                || rep_p.blockers.is_empty()
+                || rep_p
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
                 || rust_proved != 4
-                || rep_p.overall_verdict != ProofStatus::Conditional
+                || rep_p.source_verdict != ProofStatus::Conditional
                 || rep_p.unconditional_proved
                 || rep_p.examined_profiles != vec!["rust-dev", "rust-release"]
             {
@@ -791,8 +803,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_c.source_roots = vec!["src".to_string()];
             req_c.profile_reports = Some(make_rust_profile_reports(&rev, true, false));
             let rep_c = evaluate_coverage_gate(&req_c).map_err(|e| format!("rust cond err: {e}"))?;
-            if rep_c.exit_code != 0
-                || rep_c.overall_verdict != ProofStatus::Conditional
+            if rep_c.exit_code != 1
+                || rep_c.blockers.is_empty()
+                || rep_c
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
+                || rep_c.source_verdict != ProofStatus::Conditional
                 || rep_c.unconditional_proved
                 || rep_c.progress.discharged_by_safety
             {
@@ -1127,8 +1144,14 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .as_array_mut()
                 .unwrap()
                 .retain(|b| b["id"] != "ffi/c-ares");
-            let r1 = evaluate_coverage_gate(&make_req(dropped)).map_err(|e| format!("drop: {e}"))?;
-            if r1.exit_code != 1 {
+            let r1 =
+                evaluate_coverage_gate(&make_req(dropped)).map_err(|e| format!("drop: {e}"))?;
+            if r1.exit_code != 1
+                || !r1
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/dropped_boundary")
+            {
                 return Err("dropped boundary entry was not blocked".to_string());
             }
 
@@ -1140,7 +1163,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 }
             }
             let r2 = evaluate_coverage_gate(&make_req(weak)).map_err(|e| format!("weak: {e}"))?;
-            if r2.exit_code != 1 {
+            if r2.exit_code != 1
+                || !r2
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/missing_required_assumption")
+            {
                 return Err("weakened boundary assumption was not blocked".to_string());
             }
 
@@ -1148,7 +1176,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             let mut promo = base_brep.clone();
             promo["boundaries"][2]["verdict"] = json!("proved");
             let r3 = evaluate_coverage_gate(&make_req(promo)).map_err(|e| format!("promo: {e}"))?;
-            if r3.exit_code != 1 {
+            if r3.exit_code != 1
+                || !r3
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/forbidden_verdict")
+            {
                 return Err("promoted boundary entry was not blocked".to_string());
             }
 
@@ -1162,16 +1195,28 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 false,
             ));
             let r4 = evaluate_coverage_gate(&req_pt).map_err(|e| format!("promo_tgt: {e}"))?;
-            if r4.exit_code != 1 {
-                return Err("promoted boundary target seastar::gate::close was not blocked".to_string());
+            if r4.exit_code != 1
+                || !r4
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary-proved-promotion")
+            {
+                return Err(
+                    "promoted boundary target seastar::gate::close was not blocked".to_string(),
+                );
             }
 
             // 5. Annotation readiness (`ready`) conflated as boundary verdict
             let mut conflated = base_brep;
             conflated["boundaries"][2]["verdict"] = json!("ready");
-            let r5 =
-                evaluate_coverage_gate(&make_req(conflated)).map_err(|e| format!("conflate: {e}"))?;
-            if r5.exit_code != 1 {
+            let r5 = evaluate_coverage_gate(&make_req(conflated))
+                .map_err(|e| format!("conflate: {e}"))?;
+            if r5.exit_code != 1
+                || !r5
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/annotation_status_conflated_with_verdict")
+            {
                 return Err("conflated `ready` boundary verdict was not blocked".to_string());
             }
             Ok(())
@@ -1195,7 +1240,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_b.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req_b.boundary_report = Some(bad_brep);
             let rb = evaluate_coverage_gate(&req_b).map_err(|e| format!("brep prog: {e}"))?;
-            if rb.exit_code != 1 {
+            if rb.exit_code != 1
+                || !rb
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/progress_discharged_by_safety")
+            {
                 return Err("boundary_report progress leakage was not blocked".to_string());
             }
 
@@ -1270,7 +1320,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req2.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req2.boundary_report = Some(bad_brep);
             let rep2 = evaluate_coverage_gate(&req2).map_err(|e| format!("brep proved: {e}"))?;
-            if rep2.exit_code != 1 || rep2.unconditional_proved {
+            if rep2.exit_code != 1 || rep2.unconditional_proved
+                || !rep2.blockers.iter().any(|b| b.code == "boundary/unconditional_overall_proved")
+            {
                 return Err("boundary_report overall_verdict=proved was not blocked".to_string());
             }
             Ok(())
@@ -1298,7 +1350,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_dns.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req_dns.boundary_report = Some(brep_dns);
             let r_dns = evaluate_coverage_gate(&req_dns).map_err(|e| format!("dns: {e}"))?;
-            if r_dns.exit_code != 1 {
+            if r_dns.exit_code != 1
+                || !r_dns.blockers.iter().any(|b| b.code == "boundary/forbidden_verdict")
+            {
                 return Err("whole-file templated ffi/c-ares proved evasion was not blocked".to_string());
             }
 
@@ -1319,7 +1373,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 req_sig.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
                 req_sig.boundary_report = Some(brep_sig);
                 let r_sig = evaluate_coverage_gate(&req_sig).map_err(|e| format!("sig {sig}: {e}"))?;
-                if r_sig.exit_code != 1 {
+                if r_sig.exit_code != 1
+                    || !r_sig.blockers.iter().any(|b| b.code == "boundary/forbidden_verdict")
+                {
                     return Err(format!("signature evasion `{sig}` was not blocked"));
                 }
             }
@@ -1336,12 +1392,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 req_p.declared_profiles = seastar_declared_profiles();
                 req_p.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
                 req_p.boundary_report = Some(brep_p);
-                let res_p = evaluate_coverage_gate(&req_p);
-                let blocked = match res_p {
-                    Ok(r) => r.exit_code != 0,
-                    Err(_) => true,
+                let expected = if path.starts_with("../") {
+                    "boundary/invalid_target_source_path"
+                } else {
+                    "boundary/forbidden_verdict"
                 };
-                if !blocked {
+                let result = evaluate_coverage_gate(&req_p).map_err(|e| format!("alias: {e}"))?;
+                if result.exit_code != 1 || !result.blockers.iter().any(|b| b.code == expected) {
                     return Err(format!("path alias/escape `{path}` was not blocked"));
                 }
             }
@@ -1394,7 +1451,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_inv.declared_profiles = seastar_declared_profiles();
             req_inv.profile_reports = Some(inv_st);
             let r_inv = evaluate_coverage_gate(&req_inv).map_err(|e| format!("inv: {e}"))?;
-            if r_inv.exit_code != 1 {
+            if r_inv.exit_code != 1
+                || !r_inv.blockers.iter().any(|b| b.code == "profile-not-checked")
+            {
                 return Err("inventoried-only profile passed gate".to_string());
             }
             Ok(())

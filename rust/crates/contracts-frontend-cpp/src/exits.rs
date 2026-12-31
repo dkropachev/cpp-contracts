@@ -26,10 +26,89 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
+/// Streamed JSON omits Clang's TargetInfo. Limit the fixed-width model to
+/// LP64 Linux targets with 32-bit int. Do not infer widths from a profile ID.
+pub fn check_streamed_abi(flags: &[String]) -> Result<(), CppFrontendError> {
+    let mut args = flags.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let triple = if matches!(flag, "-target" | "--target") {
+            Some(args.next().unwrap_or_default())
+        } else {
+            flag.strip_prefix("--target=")
+                .or_else(|| flag.strip_prefix("-target="))
+        };
+        if let Some(triple) = triple {
+            let supported = triple.split_once('-').is_some_and(|(arch, platform)| {
+                matches!(arch, "x86_64" | "aarch64")
+                    && matches!(
+                        platform,
+                        "unknown-linux-gnu"
+                            | "pc-linux-gnu"
+                            | "linux-gnu"
+                            | "unknown-linux-musl"
+                            | "linux-musl"
+                    )
+            });
+            if !supported {
+                return Err(CppFrontendError::Ir(format!(
+                    "unsupported streamed target ABI: {triple}"
+                )));
+            }
+        } else if matches!(
+            flag,
+            "-m16" | "-m32" | "-mx32" | "-arch" | "-triple" | "-cc1" | "--config"
+        ) || flag.starts_with("-mabi=")
+            || flag.starts_with("--config=")
+            || flag.starts_with('@')
+            || flag.starts_with("-Xclang=-triple")
+        {
+            return Err(CppFrontendError::Ir(format!(
+                "unmodeled streamed ABI option: {flag}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// The cross-TU index and sidecar matches can refer to the same declaration.
+// Share compact bytes only for bodies which can be lowered without TU context.
+#[derive(Debug, PartialEq, Eq)]
+struct LiveDefinition {
+    qualified_name: String,
+    body: Result<Vec<u8>, String>,
+}
+
+fn live_definition(
+    node: &Value,
+    scope: &[String],
+    contexts: &BTreeMap<String, String>,
+) -> Option<std::sync::Arc<LiveDefinition>> {
+    let parent = match node["parentDeclContextId"].as_str() {
+        Some(id) => contexts.get(id)?.clone(),
+        None => scope.join("::"),
+    };
+    let name = node["name"].as_str()?;
+    let qualified_name = if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}::{name}")
+    };
+    let body = crate::ir::cfg_lower::check_definition_context(node)
+        .map_err(|e| e.to_string())
+        .and_then(|()| serde_json::to_vec(node).map_err(|e| e.to_string()));
+    Some(std::sync::Arc::new(LiveDefinition {
+        qualified_name,
+        body,
+    }))
+}
+
 /// Compiler-extracted functional C++ / GNU-C AST summary for L3 source-contract verification (`#541`, `#602`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CppFunctionalAst {
+    // Only available during live extraction. Cached summaries cannot generate VCs.
+    #[serde(skip)]
+    definition: Option<std::sync::Arc<LiveDefinition>>,
     #[serde(default)]
     pub return_kinds: BTreeSet<String>,
     #[serde(default)]
@@ -74,6 +153,8 @@ pub struct CppFunctionalAst {
 
 impl CppFunctionalAst {
     fn merge(&mut self, other: &Self) {
+        // A single instantiation cannot prove a merged template contract.
+        self.definition = None;
         self.return_kinds.extend(other.return_kinds.iter().cloned());
         self.written_fields
             .extend(other.written_fields.iter().cloned());
@@ -186,6 +267,43 @@ pub struct CppExitSummary {
 }
 
 impl CppExitSummary {
+    /// Lower the very declaration selected by the streaming location matcher.
+    pub fn lower_definition(
+        &self,
+        target: &TargetBlock,
+        profile: &str,
+        source_digest: &str,
+    ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
+        let live = self
+            .functional
+            .definition
+            .as_deref()
+            .ok_or_else(|| CppFrontendError::Ir("no unique live definition".into()))?;
+        if live.qualified_name != target.qualified_name.trim_start_matches("::")
+            || normalize_signature_for_cross_tu(&self.signature)
+                != normalize_signature_for_cross_tu(&target.bind.canonical_signature)
+        {
+            return Err(CppFrontendError::Ir(
+                "live definition identity differs from sidecar".into(),
+            ));
+        }
+        let bytes = live
+            .body
+            .as_ref()
+            .map_err(|e| CppFrontendError::Ir(e.clone()))?;
+        let node =
+            serde_json::from_slice(bytes).map_err(|e| CppFrontendError::Ir(e.to_string()))?;
+        let options = crate::CfgLowerOptions::new()
+            .with_profile(profile)
+            .with_source_sha256(source_digest);
+        crate::ir::cfg_lower::lower_definition(
+            &node,
+            &self.owner_file,
+            &live.qualified_name,
+            &options,
+        )
+    }
+
     /// Merge another instantiation at the exact same source location conservatively.
     fn merge_instantiation(&mut self, other: &Self) -> Result<bool, CppFrontendError> {
         let names_compatible = normalize_decl_name(&self.name) == normalize_decl_name(&other.name)
@@ -3060,6 +3178,16 @@ pub struct CrossTuDefIndex {
 }
 
 impl CrossTuDefIndex {
+    /// Keep the compact live body only for potential semantic cross-TU checks.
+    /// Resolution and ambiguity detection still need every exit summary.
+    pub fn retain_live_bodies(&mut self, names: &BTreeSet<String>) {
+        for def in self.by_mangled.values_mut().chain(self.by_qname_sig.values_mut()).flatten() {
+            if !names.contains(&def.normalized_qualified_name) {
+                def.summary.functional.definition = None;
+            }
+        }
+    }
+
     fn insert_slot<K: Ord>(
         map: &mut BTreeMap<K, Option<CrossTuDefinition>>,
         key: K,
@@ -3190,6 +3318,31 @@ pub struct ExtractionOutput {
     pub cross_tu_defs: CrossTuDefIndex,
 }
 
+impl ExtractionOutput {
+    /// Keep structural exit facts on unsupported ABIs, but never pass their
+    /// bodies to semantic lowering, including through a cross-TU link.
+    pub fn with_streamed_abi(mut self, flags: &[String]) -> Self {
+        if let Err(error) = check_streamed_abi(flags) {
+            let definitions = self
+                .cross_tu_defs
+                .by_mangled
+                .values_mut()
+                .chain(self.cross_tu_defs.by_qname_sig.values_mut())
+                .flatten()
+                .map(|d| &mut d.summary);
+            for summary in self.summaries.values_mut().chain(definitions) {
+                if let Some(live) = &mut summary.functional.definition {
+                    *live = std::sync::Arc::new(LiveDefinition {
+                        qualified_name: live.qualified_name.clone(),
+                        body: Err(error.to_string()),
+                    });
+                }
+            }
+        }
+        self
+    }
+}
+
 fn advance_loc_and_collect_candidates(
     loc: &Value,
     cur_file: &mut String,
@@ -3247,6 +3400,7 @@ fn record_matched_node(
     root: &Path,
     block: &TargetBlock,
     node: &Value,
+    live: impl FnOnce() -> Option<std::sync::Arc<LiveDefinition>>,
     line: u64,
     col: u64,
     offset: u64,
@@ -3271,7 +3425,7 @@ fn record_matched_node(
         }
         return Ok(());
     }
-    let summary = build_summary(
+    let mut summary = build_summary(
         root,
         &block.bind.owner.file,
         node,
@@ -3281,6 +3435,13 @@ fn record_matched_node(
         in_extern_linkage,
         file_cache,
     )?;
+    if summary.has_body
+        && !summary.is_defaulted
+        && !summary.is_deleted
+        && (!block.ensures().is_empty() || !block.ensures_on_throw().is_empty())
+    {
+        summary.functional.definition = live();
+    }
     if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
         target_mangled_names
             .entry(id.clone())
@@ -3341,6 +3502,8 @@ fn walk_decl(
     if let Some(loc) = node.get("loc") {
         advance_loc_and_collect_candidates(loc, cur_file, cur_line, false, &mut loc_candidates);
         if !skip_decls && node["isImplicit"] != true && is_supported_decl_kind(kind) {
+            let live =
+                std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
             for (path, line, col, offset, is_macro) in &loc_candidates {
                 if path.starts_with(root) {
                     if let Some(blocks) = wanted.get(&(path.clone(), *line, *col, *offset)) {
@@ -3349,6 +3512,7 @@ fn walk_decl(
                                 root,
                                 block,
                                 node,
+                                || (*live).clone(),
                                 *line,
                                 *col,
                                 *offset,
@@ -3373,7 +3537,7 @@ fn walk_decl(
                         .iter()
                         .find(|(path, _, _, _, _)| path.as_path() == def_abs_path)
                     {
-                        let summary = build_summary(
+                        let mut summary = build_summary(
                             root,
                             def_relpath,
                             node,
@@ -3384,6 +3548,9 @@ fn walk_decl(
                             file_cache,
                         )?;
                         if summary.has_body {
+                            if !summary.is_defaulted {
+                                summary.functional.definition = (*live).clone();
+                            }
                             let mangled_name = node["mangledName"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
@@ -3451,6 +3618,7 @@ fn walk_decl(
                                         root,
                                         block,
                                         op_node,
+                                        || None,
                                         *line,
                                         *col,
                                         *offset,
@@ -3881,7 +4049,6 @@ fn walk_generated_decl(
     decl_ctx_names: &mut BTreeMap<String, String>,
     wanted_line_col: &BTreeMap<(u64, u64), Vec<&TargetBlock>>,
     wanted_qname_sig: &BTreeMap<(String, String), Vec<&TargetBlock>>,
-    wanted_qname_only: &BTreeMap<String, Vec<&TargetBlock>>,
     found: &mut BTreeMap<String, CppExitSummary>,
     target_mangled_names: &mut BTreeMap<String, String>,
     poisoned: &mut BTreeSet<String>,
@@ -3902,9 +4069,7 @@ fn walk_generated_decl(
                 if let Some(blocks) = wanted_line_col.get(&(*line, *col)) {
                     matched_blocks.extend(blocks.iter().copied());
                 }
-                if matched_blocks.is_empty()
-                    && (!wanted_qname_sig.is_empty() || !wanted_qname_only.is_empty())
-                {
+                if matched_blocks.is_empty() && !wanted_qname_sig.is_empty() {
                     let parent_id = node["parentDeclContextId"].as_str();
                     let parent_scope = match parent_id {
                         Some(pid) => decl_ctx_names
@@ -3925,12 +4090,12 @@ fn walk_generated_decl(
                         .or_else(|| node["type"]["qualType"].as_str())
                         .unwrap_or_default();
                     let norm_sig = normalize_signature_for_cross_tu(raw_sig);
-                    if let Some(blocks) = wanted_qname_sig.get(&(norm_q.clone(), norm_sig)) {
-                        matched_blocks.extend(blocks.iter().copied());
-                    } else if let Some(blocks) = wanted_qname_only.get(&norm_q) {
+                    if let Some(blocks) = wanted_qname_sig.get(&(norm_q, norm_sig)) {
                         matched_blocks.extend(blocks.iter().copied());
                     }
                 }
+                let live =
+                    std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
                 for block in matched_blocks {
                     let id = &block.bind.id;
                     if poisoned.contains(id) {
@@ -3957,6 +4122,13 @@ fn walk_generated_decl(
                         file_cache,
                     )?;
                     summary.owner_file = gen_relpath.to_string();
+                    if summary.has_body
+                        && !summary.is_defaulted
+                        && !summary.is_deleted
+                        && (!block.ensures().is_empty() || !block.ensures_on_throw().is_empty())
+                    {
+                        summary.functional.definition = (*live).clone();
+                    }
                     if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
                         target_mangled_names
                             .entry(id.clone())
@@ -4040,7 +4212,6 @@ fn walk_generated_decl(
                 decl_ctx_names,
                 wanted_line_col,
                 wanted_qname_sig,
-                wanted_qname_only,
                 found,
                 target_mangled_names,
                 poisoned,
@@ -4070,7 +4241,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
 ) -> Result<ExtractionOutput, CppFrontendError> {
     let mut wanted_line_col: BTreeMap<(u64, u64), Vec<&TargetBlock>> = BTreeMap::new();
     let mut wanted_qname_sig: BTreeMap<(String, String), Vec<&TargetBlock>> = BTreeMap::new();
-    let mut wanted_qname_only: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
 
     for &t in targets {
         if t.bind.owner.file != gen_relpath {
@@ -4089,8 +4259,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
                     .entry((norm_q, norm_sig))
                     .or_default()
                     .push(t);
-            } else if !norm_q.is_empty() {
-                wanted_qname_only.entry(norm_q).or_default().push(t);
             }
         }
     }
@@ -4125,7 +4293,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
             &mut decl_ctx_names,
             &wanted_line_col,
             &wanted_qname_sig,
-            &wanted_qname_only,
             &mut found,
             &mut target_mangled_names,
             &mut poisoned,
@@ -4227,6 +4394,25 @@ pub fn extract_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_integer_model_refuses_unknown_target_widths() {
+        for flags in [
+            vec!["--target=msp430-unknown-elf"],
+            vec!["-target", "avr"],
+            vec!["--target=x86_64-unknown-linux-gnu", "-m32"],
+            vec!["-mx32"],
+            vec!["-Xclang", "-triple", "-Xclang", "avr"],
+            vec!["@compiler.rsp"],
+        ] {
+            assert!(
+                check_streamed_abi(&flags.into_iter().map(String::from).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        assert!(check_streamed_abi(&["--target=aarch64-unknown-linux-gnu".into()]).is_ok());
+        assert!(check_streamed_abi(&["-target".into(), "x86_64-linux-gnu".into()]).is_ok());
+    }
 
     fn target_block(
         name: &str,

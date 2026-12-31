@@ -326,10 +326,12 @@ dependencies = [
  "contracts-incremental",
  "contracts-schema",
  "contracts-sidecar",
+ "contracts-verify",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

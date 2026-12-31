@@ -62,3 +62,4 @@ pub use source::{
     CanonicalRecordIdentity, SourceFunctionTypeInfo, SourceTypeInfo, RECORD_DECL_KINDS,
     RESERVED_SPEC_SYMBOLS,
 };
+pub mod expectations;

@@ -1561,6 +1561,107 @@ pub fn audit_cpp_functional(
     ))
 }
 
+/// Match the explicit declaration order. The implicit C++ receiver is exposed
+/// by some sidecars as a leading `self` argument and omitted by others.
+pub(crate) fn live_parameters_match(cfg: &CfgFunction, target: &TargetBlock) -> bool {
+    let mut live = cfg.params.as_slice();
+    let mut stub = target.stub.params.as_slice();
+    if live.first().is_some_and(|p| p.name == "this") {
+        live = &live[1..];
+        if live.iter().any(|p| p.name == "self") {
+            return false;
+        }
+        if stub.first().is_some_and(|p| p.name == "self") {
+            stub = &stub[1..];
+        }
+    }
+    !live.iter().any(|p| p.name == "result")
+        && live
+            .iter()
+            .map(|p| &p.name)
+            .eq(stub.iter().map(|p| &p.name))
+}
+
+/// Prefer a checked semantic counterexample or a complete semantic obligation.
+/// A structural check can only retain its original, weaker classification.
+pub fn verify_live_cpp_functional(
+    target: &TargetBlock,
+    summary: &CppExitSummary,
+    closure_verified: bool,
+    boundaries: &BTreeSet<String>,
+    profile: &str,
+    source_digest: &str,
+) -> Result<CppFunctionalAuditOutcome, CppFunctionalViolation> {
+    let structural = audit_cpp_functional(target, summary, closure_verified, boundaries);
+    if target.spec_richness() != TargetSpecRichness::ConcreteFunctional
+        || !target.models().is_empty()
+        || (target.ensures().is_empty() && target.ensures_on_throw().is_empty())
+    {
+        return structural;
+    }
+    let semantic = match summary.lower_definition(target, profile, source_digest) {
+        Ok(cfg) if !live_parameters_match(&cfg, target) => {
+            return Ok(CppFunctionalAuditOutcome::Unverified(CppFunctionalUnverified {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                proof_status: ProofStatus::Unsupported,
+                lowering_report: ClauseLoweringReport::default(),
+                unlowered_clause_count: 0,
+                diagnostic: "live parameter identity differs from sidecar".into(),
+            }));
+        }
+        Ok(cfg) => verify_cpp_functional_with_cfg(
+            target,
+            &cfg,
+            closure_verified,
+            boundaries,
+            None,
+            &VcVerifyOptions::default(),
+        )?,
+        Err(error) => CppFunctionalAuditOutcome::Unverified(CppFunctionalUnverified {
+            target_id: target.bind.id.clone(),
+            qualified_name: target.qualified_name.clone(),
+            proof_status: ProofStatus::Unsupported,
+            lowering_report: ClauseLoweringReport::default(),
+            unlowered_clause_count: 0,
+            diagnostic: error.to_string(),
+        }),
+    };
+    // A name mismatch cannot refute a semantic equality under a precondition
+    // such as x == y. Keep independent safety and protocol violations binding.
+    if matches!(
+        structural,
+        Err(CppFunctionalViolation::ReturnParamMismatch { .. }
+            | CppFunctionalViolation::ReturnFieldMismatch { .. })
+    ) && matches!(semantic, CppFunctionalAuditOutcome::Audited(_))
+    {
+        return Ok(semantic);
+    }
+    match (structural?, semantic) {
+        (_, proved @ CppFunctionalAuditOutcome::Audited(_)) => Ok(proved),
+        (
+            CppFunctionalAuditOutcome::Audited(mut audit),
+            CppFunctionalAuditOutcome::Unverified(reason),
+        ) if reason.proof_status == ProofStatus::Unsupported => {
+            audit
+                .premises
+                .insert(format!("semantic-unsupported:{}", reason.diagnostic));
+            Ok(CppFunctionalAuditOutcome::Audited(audit))
+        }
+        (
+            CppFunctionalAuditOutcome::Unverified(mut audit),
+            CppFunctionalAuditOutcome::Unverified(reason),
+        ) if reason.proof_status == ProofStatus::Unsupported
+            && reason.lowering_report.unlowered.is_empty()
+            && !audit.lowering_report.unlowered.is_empty() =>
+        {
+            audit.diagnostic.push_str(&format!("; {}", reason.diagnostic));
+            Ok(CppFunctionalAuditOutcome::Unverified(audit))
+        }
+        (_, result) => Ok(result),
+    }
+}
+
 /// Verify a C++ function semantically using VC-2's contract expression parser,
 /// VC-3's lowered [`contracts_ir::CfgFunction`], and VC-4's symbolic VC generator +
 /// decision procedure + concrete counterexample verifier.
@@ -1840,6 +1941,16 @@ pub fn build_cpp_functional_project(
                     obl.qualified_name, obl.target_id
                 )));
             }
+            let fresh = crate::vc::generate_vcs(cfg, &Default::default())?;
+            if fresh.has_unsupported()
+                || fresh.cfg_fingerprint != obl.ast_body_sha256
+                || !fresh.vcs.iter().eq(obl.vc_results.iter().map(|r| &r.vc))
+            {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "semantic conditions do not match CFG for {}",
+                    obl.target_id
+                )));
+            }
             vc_items.push((cfg.as_ref(), obl.vc_results.as_slice()));
         }
         let shared_ir_digests: Vec<(&str, Option<&str>)> = obligations
@@ -2080,6 +2191,15 @@ mod tests {
         assert_eq!(unv_mod.unlowered_clause_count, 1);
         assert_eq!(unv_mod.lowering_report.lowered.len(), 0);
         assert_eq!(unv_mod.lowering_report.unlowered.len(), 1);
+        let live =
+            verify_live_cpp_functional(&t_mod, &s, true, &BTreeSet::new(), "dev", &"a".repeat(64))
+                .unwrap();
+        let CppFunctionalAuditOutcome::Unverified(unproved) = live else {
+            panic!("unsupported live definition must retain its clause diagnostic");
+        };
+        assert_eq!(unproved.unlowered_clause_count, 1);
+        assert_eq!(unproved.lowering_report, unv_mod.lowering_report);
+        assert!(unproved.diagnostic.contains("no unique live definition"));
         assert_eq!(
             unv_mod.lowering_report.unlowered[0].kind,
             FunctionalClauseKind::Ensures
@@ -2273,6 +2393,93 @@ mod tests {
                 observed_param: "y".into(),
             }
         );
+    }
+
+    fn extract_pick(source: &str, requires: &str) -> (TargetBlock, CppExitSummary) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pick.cc");
+        std::fs::write(&path, source).unwrap();
+        let sidecar = r#"//@ target pick(int, int)
+//@ bind {"canonical_signature":"int (int, int)","id":"clang:pick","owner":{"column":5,"file":"pick.cc","line":1,"offset":4},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires PRECONDITION
+//@ ensures result == x
+//@ throws false
+int c_pick(int x, int y);
+"#.replace("PRECONDITION", requires);
+        let target = contracts_sidecar::parse_sidecar_str(
+            "pick.cc.contracts.hpp",
+            &sidecar,
+            Some("pick.cc"),
+        )
+        .unwrap()
+        .target_blocks
+        .remove(0);
+        let ast = contracts_antt::run_command_isolated(
+            std::path::Path::new("clang++"),
+            &["-fsyntax-only".into(), "-Xclang".into(), "-ast-dump=json".into(), path.display().to_string()],
+            root.path(),
+            &[],
+            false,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(ast.exit_code, Some(0), "{ast:?}");
+        let summary = contracts_frontend_cpp::exits::extract_from_reader(
+            root.path(),
+            ast.stdout.as_bytes(),
+            &[&target],
+        )
+        .unwrap()
+        .remove(&target.bind.id)
+        .unwrap();
+        (target, summary)
+    }
+
+    #[test]
+    fn live_parameter_order_must_match_the_sidecar() {
+        let source = "int pick(int y, int x) { return x; }\n";
+        let (target, summary) = extract_pick(source, "true");
+        let outcome = verify_live_cpp_functional(
+            &target,
+            &summary,
+            true,
+            &BTreeSet::new(),
+            "dev",
+            &contracts_schema::sha256_bytes(source.as_bytes()),
+        )
+        .unwrap();
+        let CppFunctionalAuditOutcome::Unverified(reason) = outcome else {
+            panic!("reordered parameters received proof credit");
+        };
+        assert_eq!(reason.proof_status, ProofStatus::Unsupported);
+        assert!(reason.diagnostic.contains("parameter identity"));
+    }
+
+    #[test]
+    fn parameter_equality_can_justify_returning_a_different_parameter() {
+        let source = "int pick(int x, int y) { return y; }\n";
+        let (target, summary) = extract_pick(source, "x == y");
+        assert!(matches!(
+            audit_cpp_functional(&target, &summary, true, &BTreeSet::new()),
+            Err(CppFunctionalViolation::ReturnParamMismatch { .. })
+        ));
+        let proved = verify_live_cpp_functional(
+            &target,
+            &summary,
+            true,
+            &BTreeSet::new(),
+            "dev",
+            &contracts_schema::sha256_bytes(source.as_bytes()),
+        )
+        .unwrap();
+        assert!(matches!(
+            proved,
+            CppFunctionalAuditOutcome::Audited(CppFunctionalObligation {
+                theorem_strength: TheoremStrength::SemanticVcProved,
+                ..
+            })
+        ));
     }
 
     #[test]

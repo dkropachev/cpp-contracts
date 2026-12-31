@@ -248,6 +248,11 @@ pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, Gate
 /// Request parameters for `evaluate_coverage_gate`.
 #[derive(Debug, Clone)]
 pub struct CoverageGateRequest {
+    pub expectation_baseline: Option<PathBuf>,
+    /// Absolute compilation database overrides supplied by the enclosing verifier.
+    pub expectation_databases: BTreeMap<String, PathBuf>,
+    /// The project's effective arguments for profiles with no database.
+    pub expectation_flags: BTreeMap<String, Vec<String>>,
     pub repo_root: PathBuf,
     /// Optional external `--contracts-dir` overlay holding sidecars, `boundaries.toml`,
     /// and `contracts.toml` while `repo_root` remains unmodified and read-only.
@@ -295,6 +300,9 @@ pub struct CoverageGateRequest {
 impl CoverageGateRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
+            expectation_baseline: None,
+            expectation_databases: BTreeMap::new(),
+            expectation_flags: BTreeMap::new(),
             repo_root,
             contracts_dir: None,
             declared_profiles: BTreeMap::new(),
@@ -409,6 +417,9 @@ pub struct ProfileGateSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageGateReport {
+    /// Outcome of the existing checks before specification adequacy enforcement.
+    pub source_verdict: ProofStatus,
+    pub expectations: crate::expectations::Assessment,
     pub schema_version: u32,
     pub kind: String,
     pub status: String,
@@ -1032,6 +1043,69 @@ fn expand_live_targets_by_profile(
     }
 
     Ok((per_profile, total_expanded))
+}
+
+/// A re-gate must not silently fall back to project flags when the source
+/// verification selected a different implementation using a compilation database.
+fn validate_expectation_databases(
+    req: &CoverageGateRequest,
+    configs: &BTreeMap<&str, &Value>,
+) -> Result<(), GateError> {
+    let root = &req.repo_root;
+    let manifest = root.join(contracts_schema::expectations::MANIFEST);
+    if !manifest.try_exists().map_err(|source| GateError::Io { path: manifest, source })? {
+        return Ok(());
+    }
+    let inventory = contracts_sidecar::expectations::inventory(root)
+        .map_err(GateError::InvalidInput)?;
+    let profiles: std::collections::BTreeSet<_> = inventory.expectations.iter()
+        .filter(|e| matches!(e.binding, contracts_schema::expectations::Binding::Function { .. }))
+        .flat_map(|e| &e.profiles)
+        .collect();
+    if profiles.is_empty() {
+        return Ok(());
+    }
+    if let Some(dir) = &req.contracts_dir {
+        let absolute = |path: &Path| path.canonicalize().map_err(|source| GateError::Io {
+            path: path.to_owned(),
+            source,
+        });
+        if absolute(dir)? != absolute(root)? {
+            return Err(GateError::InvalidInput(
+                "scalar expectation approvals require project and sidecar files in the target checkout".into(),
+            ));
+        }
+    }
+    for profile in profiles {
+        let Some(config) = configs.get(profile.as_str()) else { continue };
+        let Some(expected) = config.get("compile_commands_sha256") else {
+            if req.expectation_databases.contains_key(profile)
+                || req.declared_profiles.get(profile).is_some_and(|p| p.compile_commands.is_some())
+            {
+                return Err(GateError::Integrity(format!(
+                    "profile {profile} has no recorded compilation database digest"
+                )));
+            }
+            continue;
+        };
+        let db = match req.expectation_databases.get(profile) {
+            Some(override_path) => override_path.clone(),
+            None => {
+                let file = req.declared_profiles.get(profile)
+                    .and_then(|c| c.compile_commands.as_deref())
+                    .ok_or_else(|| GateError::InvalidInput(format!(
+                        "profile {profile} requires the source compilation database. Supply --compile-commands or --cmake-build-dir"
+                    )))?;
+                strict_contained_path(root, file)?
+            }
+        };
+        if expected != contracts_schema::sha256_file(&db)?.as_str() {
+            return Err(GateError::Integrity(format!(
+                "profile {profile} compilation database differs from the source proof"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate the complete-coverage CI gate fail-closed across live sidecars,
@@ -1667,6 +1741,36 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let mut profile_summaries = Vec::new();
     let mut all_boundary_audit_targets: Vec<Value> = Vec::new();
     let mut all_verdicts: HashSet<ProofStatus> = HashSet::new();
+    // Explicit reports and replay bundles carry the same fingerprinted profile
+    // configuration. A bundle remains authoritative if both forms are present.
+    let mut inputs = BTreeMap::new();
+    for report in req.profile_reports.iter().flatten() {
+        if let Some(config) = &report.configuration {
+            inputs.insert(report.id.as_str(), config);
+        }
+    }
+    if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
+        for (profile, config) in &bundle.profiles {
+            inputs.insert(profile.as_str(), &config.configuration);
+        }
+    }
+    for (&profile, config) in &inputs {
+        if let Some(raw) = config.get("generated_functional_refutations") {
+            let models: BTreeMap<String, contracts_verify::vc::ConcreteCounterexample> =
+                serde_json::from_value(raw.clone())?;
+            for (id, model) in models {
+                all_verdicts.insert(ProofStatus::Violated);
+                blockers.push(
+                    GateBlocker::policy(
+                        "generated-functional-refutation",
+                        format!("{}: {}", model.vc_id, model.explanation),
+                    )
+                    .with_target(id)
+                    .with_profile(profile),
+                );
+            }
+        }
+    }
     let mut any_assumptions = false;
     let mut unwind_allowed_count = 0usize;
     let mut public_api_unwind_count = 0usize;
@@ -2301,8 +2405,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         ));
     }
 
-    // 11. Compute final verdict, completeness, status, and deterministic exit code.
-    let overall_verdict = compute_gate_overall_verdict(
+    let source_verdict = compute_gate_overall_verdict(
         &all_verdicts,
         unverified_tcb_boundaries > 0 || has_residual_dependency_boundaries,
         any_assumptions,
@@ -2310,40 +2413,39 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         annotation_readiness.pending > 0,
         !blockers.is_empty(),
     );
-
-    // Belt-and-suspenders: partial profiles can NEVER produce whole_project_complete=true or exit 0!
-    let whole_project_complete = blockers.is_empty()
-        && unexamined_profiles.is_empty()
+    let check_databases = || validate_expectation_databases(req, &inputs);
+    check_databases()?;
+    let expectations = crate::expectations::assess_with_databases(
+        &req.repo_root,
+        &req.declared_profiles,
+        req.expectation_baseline.as_deref(),
+        crate::expectations::Stage::Verify,
+        &req.expectation_databases,
+        &req.expectation_flags,
+    )
+    .map_err(GateError::InvalidInput)?;
+    check_databases()?;
+    let profiles_complete = unexamined_profiles.is_empty()
         && annotation_readiness.pending == 0
         && profile_summaries
             .iter()
-            .all(|p| p.unobserved_source_files.is_empty() && p.missing_live_targets == 0)
-        && matches!(
-            overall_verdict,
-            ProofStatus::Proved | ProofStatus::Conditional
-        );
-
-    let unconditional_proved = overall_verdict == ProofStatus::Proved
-        && unverified_tcb_boundaries == 0
-        && !has_residual_dependency_boundaries
-        && !any_assumptions
-        && !all_verdicts.contains(&ProofStatus::Conditional)
-        && !all_verdicts.contains(&ProofStatus::AssumedBoundary)
-        && whole_project_complete;
+            .all(|p| p.unobserved_source_files.is_empty() && p.missing_live_targets == 0);
+    let ReleaseDecision {
+        overall_verdict, whole_project_complete, unconditional_proved, status, exit_code,
+    } = release_decision(
+        source_verdict,
+        profiles_complete,
+        req.claimed_verdict,
+        expectations.conditional,
+        &expectations.gaps,
+        &mut blockers,
+    );
 
     let proved_pure_targets: usize = profile_summaries.iter().map(|p| p.proved_pure_targets).sum();
     let conditional_tcb_targets: usize = profile_summaries
         .iter()
         .map(|p| p.conditional_tcb_targets)
         .sum();
-
-    let (status, exit_code) = if whole_project_complete {
-        ("passed".to_string(), ExitCode::Pass.as_i32())
-    } else if blockers.iter().all(|b| b.severity == "incomplete") {
-        ("incomplete".to_string(), ExitCode::GateFailed.as_i32())
-    } else {
-        ("failed".to_string(), ExitCode::GateFailed.as_i32())
-    };
 
     let boundary_audit = GateBoundaryAudit {
         registry_kind: registry.kind.clone(),
@@ -2365,6 +2467,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
 
     let mut report = CoverageGateReport {
+        expectations,
+        source_verdict,
         schema_version: GATE_SCHEMA_VERSION,
         kind: GATE_REPORT_KIND.to_string(),
         status,
@@ -2398,6 +2502,87 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         other => GateError::Schema(other),
     })?;
     Ok(report)
+}
+
+struct ReleaseDecision {
+    overall_verdict: ProofStatus,
+    whole_project_complete: bool,
+    unconditional_proved: bool,
+    status: String,
+    exit_code: i32,
+}
+
+/// Apply expectation policy after computing the independent source verdict.
+/// A gap can block release but must never hide a violation or tool error.
+fn release_decision(
+    source: ProofStatus,
+    profiles_complete: bool,
+    claimed: Option<ProofStatus>,
+    conditional: bool,
+    gaps: &[String],
+    blockers: &mut Vec<GateBlocker>,
+) -> ReleaseDecision {
+    if claimed == Some(ProofStatus::Proved) && conditional {
+        blockers.push(GateBlocker::policy(
+            "unconditional-proved-forbidden",
+            "expectation assumptions or exclusions require a conditional verdict",
+        ));
+    }
+    for gap in gaps {
+        blockers.push(GateBlocker::incomplete("expectation-unsatisfied", gap));
+    }
+    let overall_verdict = match source {
+        ProofStatus::Proved | ProofStatus::Conditional if !blockers.is_empty() || !profiles_complete => {
+            ProofStatus::Unproved
+        }
+        ProofStatus::Proved if conditional => ProofStatus::Conditional,
+        other => other,
+    };
+    let whole_project_complete = matches!(overall_verdict, ProofStatus::Proved | ProofStatus::Conditional);
+    let unconditional_proved = overall_verdict == ProofStatus::Proved;
+    let (status, exit_code) = if whole_project_complete {
+        ("passed".to_string(), ExitCode::Pass.as_i32())
+    } else if blockers.iter().all(|b| b.severity == "incomplete") {
+        ("incomplete".to_string(), ExitCode::GateFailed.as_i32())
+    } else {
+        ("failed".to_string(), ExitCode::GateFailed.as_i32())
+    };
+
+    ReleaseDecision {
+        overall_verdict, whole_project_complete, unconditional_proved, status, exit_code,
+    }
+}
+
+#[test]
+fn release_requires_complete_profiles_and_no_expectation_gaps() {
+    use ProofStatus::{Conditional, Proved, Unproved, Violated};
+    for (source, conditional, expected) in [
+        (Proved, false, Proved),
+        (Conditional, false, Conditional),
+        (Proved, true, Conditional),
+    ] {
+        let decision = release_decision(source, true, None, conditional, &[], &mut vec![]);
+        assert_eq!(decision.overall_verdict, expected);
+        assert!(decision.whole_project_complete);
+        assert_eq!(decision.unconditional_proved, expected == Proved);
+        assert_eq!(decision.exit_code, 0);
+        assert_eq!(decision.status, "passed");
+    }
+    let gap = ["pending review".to_owned()];
+    for (source, complete, gaps, expected) in [
+        (Proved, true, &gap[..], Unproved),
+        (Conditional, false, &[][..], Unproved),
+        (Violated, true, &gap[..], Violated),
+    ] {
+        let decision = release_decision(source, complete, None, false, gaps, &mut vec![]);
+        assert_eq!(decision.overall_verdict, expected);
+        assert!(!decision.whole_project_complete);
+        assert!(!decision.unconditional_proved);
+        assert_eq!(decision.exit_code, 1);
+    }
+    let overclaim = release_decision(Proved, true, Some(Proved), true, &[], &mut vec![]);
+    assert_eq!(overclaim.status, "failed");
+    assert_eq!(overclaim.exit_code, 1);
 }
 
 fn compute_gate_overall_verdict(
@@ -2488,6 +2673,40 @@ fn no_change_budget(
 #[cfg(test)]
 mod rust_source_tests {
     use super::*;
+
+    #[test]
+    fn standalone_gate_requires_the_database_that_produced_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("contracts")).unwrap();
+        let inventory = serde_json::json!({"repository":"demo/project","expectations":[{
+            "id":"check","behavior":"return positive","profiles":["dev"],
+            "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
+            "property":"result > 0","required_mutations":[],"require_executable":false,
+            "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",
+                       "target_id":"clang:sample"}
+        }]});
+        fs::write(root.join(contracts_schema::expectations::MANIFEST), inventory.to_string()).unwrap();
+        let mut req = CoverageGateRequest::for_repo(root.to_owned());
+        let db = root.join("compile_commands.json");
+        let contents = r#"[{"file":"sample.cc","arguments":["clang++","-DFEATURE","sample.cc"]}]"#;
+        fs::write(&db, contents).unwrap();
+        let config = serde_json::json!({"compile_commands_sha256":sha256_bytes(contents.as_bytes())});
+        let profiles = BTreeMap::from([("dev", &config)]);
+        assert!(matches!(validate_expectation_databases(&req, &profiles), Err(GateError::InvalidInput(_))));
+        let configured = serde_json::from_value(serde_json::json!({
+            "compile_commands": "compile_commands.json"
+        })).unwrap();
+        req.declared_profiles.insert("dev".into(), configured);
+        validate_expectation_databases(&req, &profiles).unwrap();
+        let missing = serde_json::json!({});
+        let no_digest = BTreeMap::from([("dev", &missing)]);
+        assert!(matches!(validate_expectation_databases(&req, &no_digest), Err(GateError::Integrity(_))));
+        req.expectation_databases.insert("dev".into(), db.clone());
+        validate_expectation_databases(&req, &profiles).unwrap();
+        fs::write(&db, contents.replace("-DFEATURE", "-UFEATURE")).unwrap();
+        assert!(matches!(validate_expectation_databases(&req, &profiles), Err(GateError::Integrity(_))));
+    }
 
     #[test]
     fn rust_source_detection_keeps_directory_and_exclusion_semantics() {
