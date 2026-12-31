@@ -835,6 +835,17 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             use mir::ProjectionElem::{Deref, Downcast, Field};
             let by_ref = *shared || !exclusive.is_empty();
             let slot = match (by_ref, *record, place.projection.as_ref()) {
+                // A whole-value move of a scalar newtype transfers its one
+                // projected field, including in a direct record assignment.
+                // Do not infer this from the number of tracked fields alone.
+                (false, true, [])
+                    if scalar_newtype_inner(self.tcx, self.body.local_decls[place.local].ty)
+                        .is_some()
+                        && field_slots.as_slice() == [Some(0)]
+                        && values.len() == 1 =>
+                {
+                    Some(0)
+                }
                 (true, false, [Deref]) => Some(0),
                 (true, true, [Deref, Field(field, _)]) | (false, true, [Field(field, _)]) => {
                     field_slots.get(field.index()).copied().flatten()
