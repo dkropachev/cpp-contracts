@@ -8,7 +8,10 @@ use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex, AnnotationSta
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 
 type Result<T> = std::result::Result<T, IncrementalError>;
@@ -787,22 +790,34 @@ pub struct Statistics {
     pub missing_targets: usize,
 }
 
-#[derive(Default)]
-struct Reuse {
-    /// Store only the verified `proof_input_key` per target instead of cloning
-    /// hundreds of MiB of `TargetCheckOutput` JSON across 50k+ targets.
-    by_target: BTreeMap<(String, String), String>,
-    hits: usize,
+struct CatalogEntry {
+    evidence: Evidence,
+    /// Per-target verified `proof_input_key` stored lock-free on first check so
+    /// independent targets across Rayon workers never contend on a shared lock.
+    first_pik: OnceLock<String>,
+    reuse_hits: AtomicUsize,
+    projection: Option<contracts_verify::projection::Checked>,
+    declaration_witness: Option<DeclarationWitness>,
+    m2_witness: Option<M2PreservationWitness>,
+}
+
+impl CatalogEntry {
+    fn new(evidence: Evidence) -> Self {
+        Self {
+            evidence,
+            first_pik: OnceLock::new(),
+            reuse_hits: AtomicUsize::new(0),
+            projection: None,
+            declaration_witness: None,
+            m2_witness: None,
+        }
+    }
 }
 
 /// Construct once per live adapter run. Registry ownership prevents caller
 /// mutation or reuse across different proof sets. No unchecked disk imports.
 pub struct Catalog {
-    profiles: BTreeMap<String, BTreeMap<String, Evidence>>,
-    reuse: Mutex<Reuse>,
-    projections: BTreeMap<(String, String), contracts_verify::projection::Checked>,
-    declaration_witnesses: BTreeMap<(String, String), DeclarationWitness>,
-    m2_witnesses: BTreeMap<(String, String), M2PreservationWitness>,
+    profiles: BTreeMap<String, BTreeMap<String, CatalogEntry>>,
 }
 
 impl Catalog {
@@ -820,19 +835,13 @@ impl Catalog {
             if profiles
                 .entry(e.profile_id.clone())
                 .or_default()
-                .insert(e.target_id.clone(), e)
+                .insert(e.target_id.clone(), CatalogEntry::new(e))
                 .is_some()
             {
                 return Err(invalid("duplicate profile and target obligation set"));
             }
         }
-        Ok(Self {
-            profiles,
-            reuse: Mutex::default(),
-            projections: BTreeMap::new(),
-            declaration_witnesses: BTreeMap::new(),
-            m2_witnesses: BTreeMap::new(),
-        })
+        Ok(Self { profiles })
     }
 
     /// Attach a verified non-body declaration witness (`= delete`, `= 0`, or
@@ -840,14 +849,14 @@ impl Catalog {
     /// to an existing `Kind::Declaration`-only catalog target.
     pub fn add_declaration_witness(&mut self, witness: DeclarationWitness) -> Result<()> {
         witness.validate()?;
-        let key = (witness.profile_id.clone(), witness.target_id.clone());
-        let Some(entry) = self
+        let Some(slot) = self
             .profiles
-            .get(&witness.profile_id)
-            .and_then(|m| m.get(&witness.target_id))
+            .get_mut(&witness.profile_id)
+            .and_then(|m| m.get_mut(&witness.target_id))
         else {
             return Err(invalid("declaration witness target missing from catalog"));
         };
+        let entry = &slot.evidence;
         if !entry.facts.contains_key(&Kind::Declaration)
             || entry.facts.len() != 1
             || entry.block_sha256 != witness.block_sha256
@@ -856,13 +865,13 @@ impl Catalog {
                 "declaration witness requires matching Kind::Declaration-only target",
             ));
         }
-        if let Some(prev) = self.declaration_witnesses.get(&key) {
+        if let Some(prev) = &slot.declaration_witness {
             if prev == &witness {
                 return Ok(());
             }
             return Err(invalid("conflicting declaration witness for target"));
         }
-        self.declaration_witnesses.insert(key, witness);
+        slot.declaration_witness = Some(witness);
         Ok(())
     }
 
@@ -874,14 +883,14 @@ impl Catalog {
         preservation_fact: Fact,
     ) -> Result<()> {
         witness.validate()?;
-        let key = (witness.profile_id.clone(), witness.target_id.clone());
-        let Some(entry) = self
+        let Some(slot) = self
             .profiles
             .get_mut(&witness.profile_id)
             .and_then(|m| m.get_mut(&witness.target_id))
         else {
             return Err(invalid("M2 preservation target missing from catalog"));
         };
+        let entry = &mut slot.evidence;
         if !entry.facts.contains_key(&Kind::SourceContract)
             || entry.facts.contains_key(&Kind::Declaration)
             || entry.block_sha256 != witness.block_sha256
@@ -895,18 +904,19 @@ impl Catalog {
         }
         entry.facts.insert(Kind::Preservation, preservation_fact);
         entry.validate()?;
-        self.m2_witnesses.insert(key, witness);
+        slot.m2_witness = Some(witness);
         Ok(())
     }
     pub fn add_projection(&mut self, proof: contracts_verify::projection::Checked) -> Result<bool> {
         let mut e = crate::projection::evidence(proof.report())?;
         e.validate()?;
-        let key = (e.profile_id.clone(), e.target_id.clone());
+        let profile_id = e.profile_id.clone();
+        let target_id = e.target_id.clone();
         // A scalar projection proves the equation and the entire contract.
         // The source adapter may have established just the equation (plus
         // complementary Exit/Progress facts). Never discard Exit/Progress or
         // admit duplicate preservation.
-        let existing = self.get(&key.0, &key.1).cloned();
+        let existing = self.get(&profile_id, &target_id).cloned();
         if let Some(old) = &existing {
             let mut same = e.clone();
             same.facts.clone_from(&old.facts);
@@ -922,28 +932,42 @@ impl Catalog {
             }
         }
         let replaced = existing.is_some();
-        self.profiles
-            .entry(key.0.clone())
-            .or_default()
-            .insert(key.1.clone(), e);
-        self.projections.insert(key, proof);
+        let profile_map = self.profiles.entry(profile_id).or_default();
+        if let Some(slot) = profile_map.get_mut(&target_id) {
+            slot.evidence = e;
+            slot.projection = Some(proof);
+        } else {
+            let mut slot = CatalogEntry::new(e);
+            slot.projection = Some(proof);
+            profile_map.insert(target_id, slot);
+        }
         Ok(replaced)
     }
 
     pub fn recheck_projections(&self, workers: usize) -> Result<()> {
-        contracts_verify::projection::recheck_all(self.projections.values(), workers)
+        let projections = self
+            .profiles
+            .values()
+            .flat_map(|m| m.values())
+            .filter_map(|slot| slot.projection.as_ref());
+        contracts_verify::projection::recheck_all(projections, workers)
             .map_err(|error| IncrementalError::Integrity(error.to_string()))
     }
 
-    fn get(&self, profile: &str, id: &str) -> Option<&Evidence> {
+    fn get_entry(&self, profile: &str, id: &str) -> Option<&CatalogEntry> {
         self.profiles.get(profile)?.get(id)
     }
+
+    fn get(&self, profile: &str, id: &str) -> Option<&Evidence> {
+        self.get_entry(profile, id).map(|slot| &slot.evidence)
+    }
+
     pub fn check(
         &self,
         closure: &TargetDependencyClosure,
         prepared: &PreparedCacheKey,
     ) -> Result<TargetCheckOutput> {
-        let Some(e) = self.get(&closure.profile_id, &closure.target_id) else {
+        let Some(slot) = self.get_entry(&closure.profile_id, &closure.target_id) else {
             return Ok(TargetCheckOutput {
                 outcome: ProofStatus::Unproved,
                 checks: BTreeMap::new(),
@@ -951,6 +975,7 @@ impl Catalog {
                 generated_inputs: BTreeMap::new(),
             });
         };
+        let e = &slot.evidence;
         let inputs = prepared.inputs();
         if !e.matches(closure)
             || inputs.target_id != closure.target_id
@@ -963,21 +988,14 @@ impl Catalog {
             ));
         }
         let pik = prepared.key();
-        let mut cache = self
-            .reuse
-            .lock()
-            .map_err(|_| invalid("obligation cache poisoned"))?;
-        let target = (closure.profile_id.clone(), closure.target_id.clone());
-        if let Some(key) = cache.by_target.get(&target) {
-            if *key != pik {
+        if let Some(key) = slot.first_pik.get() {
+            if key != pik {
                 return Err(invalid("inputs changed since live checks; rebuild catalog"));
             }
-            cache.hits += 1;
-            drop(cache);
+            slot.reuse_hits.fetch_add(1, Ordering::Relaxed);
             return e.compose(closure, prepared, BTreeMap::new());
         }
-        if let Some(proof) = self.projections.get(&target) {
-            drop(cache);
+        if let Some(proof) = &slot.projection {
             // Only CacheStore can count full reuse. No in-memory shortcut.
             let checks = crate::projection::checks(proof.report(), e.binding_digest(prepared)?)?;
             let mut out = e.compose(closure, prepared, checks)?;
@@ -985,27 +1003,33 @@ impl Catalog {
                 .extend(crate::projection::inputs(proof.report())?);
             return Ok(out);
         }
-        if let Some(witness) = self.declaration_witnesses.get(&target) {
+        if let Some(witness) = &slot.declaration_witness {
             if inputs.proof_scope == ProofScope::Full {
                 let outcome = witness.expected_outcome(!inputs.assumptions.is_empty());
                 if outcome.is_declaration_discharged() {
-                    drop(cache);
                     // Only CacheStore counts full reuse for discharged declaration targets.
                     let checks = witness.checks(e, e.binding_digest(prepared)?, outcome)?;
                     return e.compose_declaration(closure, prepared, checks, witness, outcome);
                 }
             }
         }
-        if let Some(witness) = self.m2_witnesses.get(&target) {
-            drop(cache);
+        if let Some(witness) = &slot.m2_witness {
             // Only CacheStore counts full reuse for promoted M2 targets.
             let checks = witness.checks(e, e.binding_digest(prepared)?)?;
             let mut out = e.compose(closure, prepared, checks)?;
             out.generated_inputs.extend(witness.inputs());
             return Ok(out);
         }
-        cache.by_target.insert(target, pik.to_owned());
-        drop(cache);
+        if slot.first_pik.set(pik.to_owned()).is_err() {
+            let existing = slot
+                .first_pik
+                .get()
+                .ok_or_else(|| invalid("obligation cache state inconsistent"))?;
+            if existing != pik {
+                return Err(invalid("inputs changed since live checks; rebuild catalog"));
+            }
+            slot.reuse_hits.fetch_add(1, Ordering::Relaxed);
+        }
         e.compose(closure, prepared, BTreeMap::new())
     }
 
@@ -1014,26 +1038,21 @@ impl Catalog {
         let mut seen = BTreeSet::new();
         for row in rows {
             let actual = Evidence::from_row(row)?;
-            if actual.as_ref() != self.get(&row.profile_id, &row.target_id) {
+            let slot = self.get_entry(&row.profile_id, &row.target_id);
+            if actual.as_ref() != slot.map(|s| &s.evidence) {
                 return Err(invalid("replayed obligations differ from live checks"));
             }
             if !seen.insert((&row.profile_id, &row.target_id)) {
                 return Err(invalid("duplicate scoped result"));
             }
             stats.evidence_coverage.record(actual.as_ref());
-            if let Some(e) = actual {
-                if let Some(proof) = self
-                    .projections
-                    .get(&(row.profile_id.clone(), row.target_id.clone()))
-                {
+            if let (Some(e), Some(slot)) = (actual, slot) {
+                if let Some(proof) = &slot.projection {
                     if row.generated_inputs.get("production_projection") != Some(proof.report()) {
                         return Err(invalid("projection differs from live proof"));
                     }
                     stats.reused_targets += usize::from(row.cache_hit);
-                } else if let Some(witness) = self
-                    .declaration_witnesses
-                    .get(&(row.profile_id.clone(), row.target_id.clone()))
-                {
+                } else if let Some(witness) = &slot.declaration_witness {
                     if row.outcome.is_declaration_discharged() {
                         if row.generated_inputs.get(DECL_WITNESS_KEY)
                             != Some(&serde_json::to_value(witness)?)
@@ -1042,10 +1061,7 @@ impl Catalog {
                         }
                         stats.reused_targets += usize::from(row.cache_hit);
                     }
-                } else if self
-                    .m2_witnesses
-                    .contains_key(&(row.profile_id.clone(), row.target_id.clone()))
-                {
+                } else if slot.m2_witness.is_some() {
                     stats.reused_targets += usize::from(row.cache_hit);
                 }
                 for kind in e.facts.keys() {
@@ -1059,11 +1075,13 @@ impl Catalog {
         if stats.checked_targets != self.profiles.values().map(BTreeMap::len).sum::<usize>() {
             return Err(invalid("missing scoped results"));
         }
-        stats.reused_targets += self
-            .reuse
-            .lock()
-            .map_err(|_| invalid("obligation cache poisoned"))?
-            .hits;
+        let in_memory_hits: usize = self
+            .profiles
+            .values()
+            .flat_map(|m| m.values())
+            .map(|slot| slot.reuse_hits.load(Ordering::Relaxed))
+            .sum();
+        stats.reused_targets += in_memory_hits;
         Ok(stats)
     }
 }
@@ -1134,4 +1152,146 @@ fn m2_witness_enforces_per_symbol_honesty_invariants() {
     fabricated.elf_symbol_name = None;
     fabricated.elf_symbol_sha256 = None;
     fabricated.validate().unwrap();
+}
+
+#[test]
+fn catalog_check_is_lock_free_across_parallel_workers_and_reconciles_deterministically() {
+    use crate::CacheKeyInputs;
+    use rayon::prelude::*;
+    use std::sync::Arc;
+
+    let mut entries = Vec::new();
+    let mut work = Vec::new();
+    for p_idx in 0..2usize {
+        let pid = format!("c++23-p{p_idx}");
+        for t_idx in 0..16usize {
+            let tid = format!("clang:{:064x}", p_idx * 100 + t_idx + 1);
+            let qname = format!("demo::fn_{p_idx}_{t_idx}");
+            let src_file = "include/demo/ops.hh".to_string();
+            let src_sha = format!("{:064x}", 1000 + t_idx);
+            let sc_sha = format!("{:064x}", 2000 + t_idx);
+            let blk_sha = format!("{:064x}", 3000 + t_idx);
+            let hdr_sha = format!("{:064x}", 4000 + t_idx);
+            let dep_fp = format!("{:064x}", 5000 + t_idx);
+
+            let evidence = Evidence {
+                profile_id: pid.clone(),
+                target_id: tid.clone(),
+                qualified_name: qname.clone(),
+                source_file: src_file.clone(),
+                source_sha256: src_sha.clone(),
+                sidecar_sha256: sc_sha.clone(),
+                block_sha256: blk_sha.clone(),
+                facts: BTreeMap::from([(
+                    Kind::SourceContract,
+                    Fact {
+                        receipt_sha256: format!("{:064x}", 6000 + t_idx),
+                        claims: BTreeSet::from(["clause_0".into()]),
+                        premises: BTreeSet::new(),
+                    },
+                )]),
+            };
+            entries.push(evidence);
+
+            let closure = TargetDependencyClosure {
+                profile_id: pid.clone(),
+                target_id: tid.clone(),
+                qualified_name: qname.clone(),
+                source_relpath: src_file.clone(),
+                sidecar_relpath: format!("{src_file}.contracts.hpp"),
+                source_sha256: src_sha.clone(),
+                sidecar_sha256: sc_sha.clone(),
+                preamble_sha256: blk_sha.clone(),
+                block_sha256: blk_sha,
+                transitive_headers_sha256: hdr_sha.clone(),
+                dependency_fingerprint: dep_fp.clone(),
+                transitive_selected_includes: Arc::default(),
+                transitive_all_headers: Arc::default(),
+                dependencies: Vec::new(),
+                closure_complete: true,
+            };
+            let prepared = CacheKeyInputs {
+                profile_id: pid.clone(),
+                profile_configuration_fingerprint: format!("{:064x}", 7000 + p_idx),
+                target_id: tid,
+                qualified_name: qname,
+                strategy: "modular".into(),
+                proof_scope: ProofScope::Full,
+                source_sha256: src_sha,
+                sidecar_sha256: sc_sha,
+                transitive_headers_sha256: hdr_sha,
+                dependency_fingerprint: dep_fp,
+                boundary_registry_sha256: "a".repeat(64),
+                toolchain_digest: "b".repeat(64),
+                theorem_digest: format!("{:064x}", 8000 + t_idx),
+                assumptions: Vec::new(),
+                progress_premises: Vec::new(),
+                generator_input_sha256: None,
+                generated_output_sha256: None,
+            }
+            .prepare()
+            .unwrap();
+            work.push((closure, prepared));
+        }
+    }
+
+    let catalog = Catalog::new(entries).unwrap();
+    // Pass 1: all 32 targets checked concurrently in parallel.
+    let first_pass: Vec<TargetCheckOutput> = work
+        .par_iter()
+        .map(|(c, p)| catalog.check(c, p).unwrap())
+        .collect();
+    // Pass 2: all 32 targets re-checked concurrently -> every target records 1 reuse hit.
+    let second_pass: Vec<TargetCheckOutput> = work
+        .par_iter()
+        .map(|(c, p)| catalog.check(c, p).unwrap())
+        .collect();
+    assert_eq!(first_pass.len(), 32);
+    for (a, b) in first_pass.iter().zip(&second_pass) {
+        assert_eq!(a.outcome, b.outcome);
+        assert_eq!(a.checks, b.checks);
+        assert_eq!(a.obligations, b.obligations);
+        assert_eq!(a.generated_inputs, b.generated_inputs);
+    }
+
+    let rows: Vec<BundledTargetVerdict> = work
+        .iter()
+        .zip(first_pass)
+        .map(|((c, p), out)| BundledTargetVerdict {
+            profile_id: c.profile_id.clone(),
+            target_id: c.target_id.clone(),
+            qualified_name: c.qualified_name.clone(),
+            source_file: c.source_relpath.clone(),
+            sidecar_file: c.sidecar_relpath.clone(),
+            annotation_status: AnnotationStatus::Ready,
+            outcome: out.outcome,
+            proof_input_key: p.key().to_string(),
+            theorem_digest: p.inputs().theorem_digest.clone(),
+            source_sha256: c.source_sha256.clone(),
+            sidecar_sha256: c.sidecar_sha256.clone(),
+            transitive_headers_sha256: c.transitive_headers_sha256.clone(),
+            dependency_fingerprint: c.dependency_fingerprint.clone(),
+            assumptions: Vec::new(),
+            matched_boundaries: Vec::new(),
+            progress: contracts_schema::ProgressRecord {
+                outcome: ProofStatus::Unproved,
+                discharged_by_safety: false,
+                premises: Vec::new(),
+            },
+            checks: out.checks,
+            generated_inputs: out.generated_inputs,
+            cache_hit: false,
+            target_sha256: String::new(),
+        })
+        .collect();
+    let stats = catalog.reconcile(&rows).unwrap();
+    assert_eq!(stats.checked_targets, 32);
+    assert_eq!(stats.reused_targets, 32);
+
+    // Changing proof_input_key on an already-checked target must fail closed.
+    let (ref c0, ref p0) = work[0];
+    let mut mutated_inputs = p0.inputs().clone();
+    mutated_inputs.theorem_digest = "f".repeat(64);
+    let mutated_prepared = mutated_inputs.prepare().unwrap();
+    assert!(catalog.check(c0, &mutated_prepared).is_err());
 }

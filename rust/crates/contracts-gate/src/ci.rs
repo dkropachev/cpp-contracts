@@ -20,13 +20,13 @@ use contracts_schema::{
     ProofStatus,
 };
 use contracts_sidecar::{
-    discover_lint_inputs, discover_sidecars, lint_sidecars, lint_with_context, LintDiagnostic, LintOptions,
-    LintReport, LintSeverity, ParsedSidecarOutcome, ScanOptions, DEFAULT_EXCLUDE_PREFIXES,
-    DEFAULT_SOURCE_ROOTS,
+    discover_sidecars, lint_sidecars, lint_with_context, parse_lint_inputs_from_discovered,
+    LintDiagnostic, LintOptions, LintReport, LintSeverity, ParsedSidecarOutcome, ScanOptions,
+    DEFAULT_EXCLUDE_PREFIXES, DEFAULT_SOURCE_ROOTS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,6 +70,8 @@ pub struct PrCiRequest {
     pub budget_check: bool,
     pub budget_thresholds: Option<BudgetThresholds>,
     pub cache_dir: Option<PathBuf>,
+    /// Disable persistent CI cache reuse and run with an isolated ephemeral cache.
+    pub no_cache: bool,
     pub profile_ids: Vec<String>,
     pub max_workers: usize,
 }
@@ -95,6 +97,7 @@ impl PrCiRequest {
             budget_check: false,
             budget_thresholds: None,
             cache_dir: None,
+            no_cache: false,
             profile_ids: vec!["c++23-dev".to_string()],
             max_workers: 2,
         }
@@ -301,6 +304,99 @@ fn discover_boundary_registry_relpath(repo_root: &Path, explicit: Option<&str>) 
     None
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".contracts-ci-probe-{}", std::process::id()));
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn default_ci_cache_repo_key(repo_root: &Path, contracts_dir: Option<&Path>) -> Result<String, GateError> {
+    let canon_repo = fs::canonicalize(repo_root).map_err(|source| GateError::Io {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    let canon_contracts = match contracts_dir {
+        Some(dir) => Some(fs::canonicalize(dir).map_err(|source| GateError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?),
+        None => None,
+    };
+    let mut key_material = canon_repo.to_string_lossy().into_owned();
+    key_material.push('\0');
+    if let Some(ref c) = canon_contracts {
+        key_material.push_str(&c.to_string_lossy());
+    }
+    Ok(sha256_bytes(key_material.as_bytes())[..32].to_string())
+}
+
+fn resolve_ci_cache_dir(
+    req: &PrCiRequest,
+) -> Result<(PathBuf, Option<tempfile::TempDir>), GateError> {
+    if req.no_cache {
+        let tmp = tempfile::TempDir::new().map_err(|source| GateError::Io {
+            path: req.repo_root.clone(),
+            source,
+        })?;
+        return Ok((tmp.path().join("cache"), Some(tmp)));
+    }
+    if let Some(ref explicit) = req.cache_dir {
+        return Ok((explicit.clone(), None));
+    }
+
+    let repo_key = default_ci_cache_repo_key(&req.repo_root, req.contracts_dir.as_deref())?;
+
+    if let Ok(env_dir) = std::env::var("CPP_CONTRACTS_CACHE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("ci").join(&repo_key);
+            reject_symlink_ancestors(&candidate, None)?;
+            return Ok((candidate, None));
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("cpp-contracts/ci").join(&repo_key));
+        }
+    } else if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join(".cache/cpp-contracts/ci")
+                    .join(&repo_key),
+            );
+        }
+    }
+    candidates.push(
+        std::env::temp_dir()
+            .join("cpp-contracts-ci-cache")
+            .join(&repo_key),
+    );
+
+    for candidate in candidates {
+        if reject_symlink_ancestors(&candidate, None).is_ok() && dir_is_writable(&candidate) {
+            return Ok((candidate, None));
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().map_err(|source| GateError::Io {
+        path: req.repo_root.clone(),
+        source,
+    })?;
+    Ok((tmp.path().join("cache"), Some(tmp)))
+}
+
 /// Run bounded PR CI lane: git diff -> transitive `#include` widening ->
 /// sidecar hygiene -> `#219` boundary diff -> incremental check -> optional budget check.
 pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
@@ -404,25 +500,21 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
         loaded_registry = Some(head_reg);
     }
 
-    // 5. Run sidecar hygiene linter over all widened sidecars.
-    let lint_paths: Vec<PathBuf> = widened_sources
+    // 5. Run sidecar hygiene linter over all widened sidecars, reusing the
+    //    already-discovered sidecar list instead of repeating the source-root walk.
+    let selected_sidecars: BTreeSet<String> = widened_sources
         .iter()
-        .map(|s| PathBuf::from(format!("{s}.contracts.hpp")))
+        .map(|s| format!("{s}.contracts.hpp"))
         .collect();
     let lint_opts = LintOptions {
         strict_hygiene: req.strict_hygiene,
         fail_on_pending: req.fail_on_pending,
     };
-    let lint_report = if lint_paths.is_empty() {
+    let lint_report = if selected_sidecars.is_empty() {
         lint_sidecars(&[], Vec::new(), loaded_registry.as_ref(), &lint_opts)
     } else {
-        let lint_scan = ScanOptions {
-            source_roots: req.source_roots.clone(),
-            exclude_prefixes: req.exclude_prefixes.clone(),
-            paths: lint_paths,
-            sidecar_root: req.contracts_dir.clone(),
-        };
-        let (outcomes, context) = discover_lint_inputs(&req.repo_root, &lint_scan)?;
+        let (outcomes, context) =
+            parse_lint_inputs_from_discovered(&discovered, &selected_sidecars)?;
         let mut parsed_sidecars = Vec::new();
         let mut parse_diags = Vec::new();
         for outcome in outcomes {
@@ -480,15 +572,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
 
     if !widened_sources.is_empty() && !has_parse_errors {
         if let Some(ref rel) = reg_rel {
-            let tmp_holder = tempfile::TempDir::new().map_err(|source| GateError::Io {
-                path: req.repo_root.clone(),
-                source,
-            })?;
-            let cache_dir = req
-                .cache_dir
-                .clone()
-                .unwrap_or_else(|| tmp_holder.path().join("cache"));
-            let bundle_dir = tmp_holder.path().join("bundle");
+            let (cache_dir, _ephemeral_cache_guard) = resolve_ci_cache_dir(req)?;
 
             let mut profiles_map = BTreeMap::new();
             let pids = if req.profile_ids.is_empty() {
@@ -507,7 +591,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
                 repo_root: req.repo_root.clone(),
                 contracts_dir: req.contracts_dir.clone(),
                 cache_dir,
-                bundle_out_dir: bundle_dir,
+                bundle_out_dir: PathBuf::new(),
                 selected_sources: widened_sources.clone(),
                 include_dirs: req.source_roots.clone(),
                 profiles: profiles_map,

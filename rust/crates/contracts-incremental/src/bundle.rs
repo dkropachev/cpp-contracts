@@ -15,19 +15,20 @@ use contracts_boundaries::{parse_registry_toml, registry_digest, validate_regist
 use contracts_schema::{
     abi_signatures_compatible, atomic_write_bytes, canonical_json_sha256,
     canonicalize_abi_signature, inspect_library_artifact_bytes, is_normalized_relpath,
-    is_valid_sha256_hex, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
-    sha256_bytes, strict_contained_path, validate_run_seal_with_bytes, AnnotationStatus,
-    DependencyImportReceipt, ExportedAbiSymbol, ImportedAbiSymbol, PinnedLibraryArtifact,
-    ProgressRecord, ProofStatus, VerifiedLibraryReceipt, DEPENDENCY_IMPORT_RECEIPT_KIND,
-    DEPENDENCY_IMPORT_RECEIPT_SCHEMA_VERSION,
+    is_valid_sha256_hex, open_regular_no_symlink, read_regular_bytes, read_regular_to_string,
+    reject_symlink_ancestors, sha256_bytes, strict_contained_path, validate_run_seal_with_bytes,
+    AnnotationStatus, DependencyImportReceipt, ExportedAbiSymbol, ImportedAbiSymbol,
+    PinnedLibraryArtifact, ProgressRecord, ProofStatus, VerifiedLibraryReceipt,
+    DEPENDENCY_IMPORT_RECEIPT_KIND, DEPENDENCY_IMPORT_RECEIPT_SCHEMA_VERSION,
 };
 use contracts_sidecar::{parse_sidecar_str, trace_transitive_includes};
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::budgets::PhaseTelemetry;
@@ -891,6 +892,11 @@ pub fn export_replay_bundle_from_run_with_options(
             let profile_fp = profiles[&report_profile].configuration_fingerprint.clone();
             let canonical_root = fs::canonicalize(&source_root).unwrap_or_else(|_| source_root.clone());
 
+            // Cache pinned source & sidecar digests per normalized source path so
+            // multi-verdict files are read and hashed once during bundle export.
+            let mut cached_sources: HashMap<String, Option<(String, String, String)>> =
+                HashMap::new();
+
             for v in &receipt.verdicts {
                 // Normalize source_file relative to source_root.
                 let sf_path = Path::new(&v.source_file);
@@ -906,62 +912,94 @@ pub fn export_replay_bundle_from_run_with_options(
                 if !is_normalized_relpath(&rel_source) {
                     continue;
                 }
-                let Ok(src_full) = strict_contained_path(&source_root, &rel_source) else {
-                    continue;
-                };
-                if !src_full.is_file() {
-                    continue;
-                }
-                let src_bytes = read_regular_bytes(&src_full)?;
-                let src_sha = sha256_bytes(&src_bytes);
-                files.entry(rel_source.clone()).or_insert_with(|| BundledFileRecord {
-                    relpath: rel_source.clone(),
-                    bundle_relpath: format!("files/{rel_source}"),
-                    role: BundledFileRole::Source,
-                    sha256: src_sha.clone(),
-                    size_bytes: src_bytes.len() as u64,
-                });
-                contents.entry(rel_source.clone()).or_insert_with(|| src_bytes.clone());
 
-                let (sidecar_rel, sidecar_sha) = if rel_source.ends_with(".rs") {
-                    let inline_rel = format!("inline/{rel_source}");
-                    files.entry(inline_rel.clone()).or_insert_with(|| BundledFileRecord {
-                        relpath: inline_rel.clone(),
-                        bundle_relpath: format!("files/{inline_rel}"),
-                        role: BundledFileRole::InlineSpec,
-                        sha256: src_sha.clone(),
-                        size_bytes: src_bytes.len() as u64,
-                    });
-                    contents.entry(inline_rel.clone()).or_insert_with(|| src_bytes.clone());
-                    (inline_rel, src_sha.clone())
+                let cached_entry = if let Some(existing) = cached_sources.get(&rel_source) {
+                    existing.clone()
                 } else {
-                    let sc_candidates = [
-                        format!("{rel_source}.contracts.hpp"),
-                        format!("{rel_source}.contracts"),
-                    ];
-                    let mut found_sc = None;
-                    for sc_cand in sc_candidates {
-                        if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
-                            if sc_full.is_file() {
-                                let sc_bytes = read_regular_bytes(&sc_full)?;
-                                let sc_sha = sha256_bytes(&sc_bytes);
-                                files.entry(sc_cand.clone()).or_insert_with(|| BundledFileRecord {
-                                    relpath: sc_cand.clone(),
-                                    bundle_relpath: format!("files/{sc_cand}"),
-                                    role: BundledFileRole::Sidecar,
-                                    sha256: sc_sha.clone(),
-                                    size_bytes: sc_bytes.len() as u64,
-                                });
-                                contents.entry(sc_cand.clone()).or_insert(sc_bytes);
-                                found_sc = Some((sc_cand, sc_sha));
-                                break;
-                            }
+                    let loaded = (|| -> Result<Option<(String, String, String)>, IncrementalError> {
+                        let Ok(src_full) = strict_contained_path(&source_root, &rel_source) else {
+                            return Ok(None);
+                        };
+                        if !src_full.is_file() {
+                            return Ok(None);
                         }
-                    }
-                    let Some(pair) = found_sc else {
-                        continue;
-                    };
-                    pair
+                        let src_bytes = read_regular_bytes(&src_full)?;
+                        let src_sha = sha256_bytes(&src_bytes);
+                        let src_len = src_bytes.len() as u64;
+
+                        let (sidecar_rel, sidecar_sha) = if rel_source.ends_with(".rs") {
+                            let inline_rel = format!("inline/{rel_source}");
+                            files.entry(inline_rel.clone()).or_insert_with(|| BundledFileRecord {
+                                relpath: inline_rel.clone(),
+                                bundle_relpath: format!("files/{inline_rel}"),
+                                role: BundledFileRole::InlineSpec,
+                                sha256: src_sha.clone(),
+                                size_bytes: src_len,
+                            });
+                            contents
+                                .entry(inline_rel.clone())
+                                .or_insert_with(|| src_bytes.clone());
+                            (inline_rel, src_sha.clone())
+                        } else {
+                            let sc_candidates = [
+                                format!("{rel_source}.contracts.hpp"),
+                                format!("{rel_source}.contracts"),
+                            ];
+                            let mut found_sc = None;
+                            for sc_cand in sc_candidates {
+                                if let Ok(sc_full) = strict_contained_path(&source_root, &sc_cand) {
+                                    if sc_full.is_file() {
+                                        let sc_bytes = read_regular_bytes(&sc_full)?;
+                                        let sc_sha = sha256_bytes(&sc_bytes);
+                                        files.entry(sc_cand.clone()).or_insert_with(|| {
+                                            BundledFileRecord {
+                                                relpath: sc_cand.clone(),
+                                                bundle_relpath: format!("files/{sc_cand}"),
+                                                role: BundledFileRole::Sidecar,
+                                                sha256: sc_sha.clone(),
+                                                size_bytes: sc_bytes.len() as u64,
+                                            }
+                                        });
+                                        contents.entry(sc_cand.clone()).or_insert(sc_bytes);
+                                        found_sc = Some((sc_cand, sc_sha));
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some(pair) = found_sc else {
+                                // Mirror previous behavior: pin the source even when no sidecar is found.
+                                files.entry(rel_source.clone()).or_insert_with(|| {
+                                    BundledFileRecord {
+                                        relpath: rel_source.clone(),
+                                        bundle_relpath: format!("files/{rel_source}"),
+                                        role: BundledFileRole::Source,
+                                        sha256: src_sha.clone(),
+                                        size_bytes: src_len,
+                                    }
+                                });
+                                contents.entry(rel_source.clone()).or_insert(src_bytes);
+                                return Ok(None);
+                            };
+                            pair
+                        };
+
+                        files.entry(rel_source.clone()).or_insert_with(|| BundledFileRecord {
+                            relpath: rel_source.clone(),
+                            bundle_relpath: format!("files/{rel_source}"),
+                            role: BundledFileRole::Source,
+                            sha256: src_sha.clone(),
+                            size_bytes: src_len,
+                        });
+                        contents.entry(rel_source.clone()).or_insert(src_bytes);
+
+                        Ok(Some((src_sha, sidecar_rel, sidecar_sha)))
+                    })()?;
+                    cached_sources.insert(rel_source.clone(), loaded.clone());
+                    loaded
+                };
+
+                let Some((src_sha, sidecar_rel, sidecar_sha)) = cached_entry else {
+                    continue;
                 };
 
                 let mut generated_inputs = BTreeMap::new();
@@ -1365,11 +1403,9 @@ fn apply_compositional_export_options(
     Ok(())
 }
 
-/// Resolve a replay bundle path (directory containing `bundle.json` or direct
-/// `bundle.json` file), rejecting symlinks at the target or any ancestor.
-pub fn load_replay_bundle(
+fn resolve_bundle_manifest_path(
     bundle_path: &Path,
-) -> Result<(PathBuf, Option<PathBuf>, BundleManifest), IncrementalError> {
+) -> Result<(PathBuf, Option<PathBuf>), IncrementalError> {
     reject_symlink_ancestors(bundle_path, None)?;
     let meta = fs::symlink_metadata(bundle_path).map_err(|source| IncrementalError::Io {
         path: bundle_path.to_path_buf(),
@@ -1382,17 +1418,25 @@ pub fn load_replay_bundle(
         )));
     }
 
-    let (manifest_path, bundle_dir) = if meta.file_type().is_dir() {
+    if meta.file_type().is_dir() {
         let mp = strict_contained_path(bundle_path, BUNDLE_MANIFEST_FILENAME)?;
-        (mp, Some(bundle_path.to_path_buf()))
+        Ok((mp, Some(bundle_path.to_path_buf())))
     } else if meta.file_type().is_file() {
-        (bundle_path.to_path_buf(), None)
+        Ok((bundle_path.to_path_buf(), None))
     } else {
-        return Err(IncrementalError::Integrity(format!(
+        Err(IncrementalError::Integrity(format!(
             "replay bundle path `{}` is neither a regular file nor a directory",
             bundle_path.display()
-        )));
-    };
+        )))
+    }
+}
+
+/// Resolve a replay bundle path (directory containing `bundle.json` or direct
+/// `bundle.json` file), rejecting symlinks at the target or any ancestor.
+pub fn load_replay_bundle(
+    bundle_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>, BundleManifest), IncrementalError> {
+    let (manifest_path, bundle_dir) = resolve_bundle_manifest_path(bundle_path)?;
 
     let raw = read_regular_to_string(&manifest_path)?;
     let manifest: BundleManifest = serde_json::from_str(&raw).map_err(|e| {
@@ -1418,43 +1462,251 @@ pub fn load_replay_bundle(
     Ok((manifest_path, bundle_dir, manifest))
 }
 
-/// Inspect a replay bundle and summarize its metadata, profiles, targets, and digests.
-pub fn inspect_replay_bundle(bundle_path: &Path) -> Result<BundleInspection, IncrementalError> {
-    let (manifest_path, _, manifest) = load_replay_bundle(bundle_path)?;
-
-    let mut verdict_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut cache_hits = 0usize;
-    let mut cache_misses = 0usize;
-    for t in &manifest.targets {
-        *verdict_counts.entry(t.outcome.to_string()).or_insert(0) += 1;
-        if t.cache_hit {
-            cache_hits += 1;
-        } else {
-            cache_misses += 1;
+fn deserialize_sorted_map_keys<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct KeysVisitor;
+    impl<'de> Visitor<'de> for KeysVisitor {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object mapping profile IDs to profile configs")
         }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut keys = BTreeSet::new();
+            while let Some((k, _)) = map.next_entry::<String, IgnoredAny>()? {
+                keys.insert(k);
+            }
+            Ok(keys.into_iter().collect())
+        }
+    }
+    deserializer.deserialize_map(KeysVisitor)
+}
+
+fn deserialize_map_len<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LenVisitor;
+    impl<'de> Visitor<'de> for LenVisitor {
+        type Value = usize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut count = 0usize;
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    deserializer.deserialize_map(LenVisitor)
+}
+
+fn deserialize_seq_len<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LenVisitor;
+    impl<'de> Visitor<'de> for LenVisitor {
+        type Value = usize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut count = 0usize;
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    deserializer.deserialize_seq(LenVisitor)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetInspectionItem {
+    #[serde(rename = "profile_id")]
+    _profile_id: IgnoredAny,
+    #[serde(rename = "target_id")]
+    _target_id: IgnoredAny,
+    #[serde(rename = "qualified_name")]
+    _qualified_name: IgnoredAny,
+    #[serde(rename = "source_file")]
+    _source_file: IgnoredAny,
+    #[serde(rename = "sidecar_file")]
+    _sidecar_file: IgnoredAny,
+    #[serde(rename = "annotation_status")]
+    _annotation_status: IgnoredAny,
+    outcome: ProofStatus,
+    #[serde(rename = "proof_input_key")]
+    _proof_input_key: IgnoredAny,
+    #[serde(rename = "theorem_digest")]
+    _theorem_digest: IgnoredAny,
+    #[serde(rename = "source_sha256")]
+    _source_sha256: IgnoredAny,
+    #[serde(rename = "sidecar_sha256")]
+    _sidecar_sha256: IgnoredAny,
+    #[serde(rename = "transitive_headers_sha256")]
+    _transitive_headers_sha256: IgnoredAny,
+    #[serde(rename = "dependency_fingerprint")]
+    _dependency_fingerprint: IgnoredAny,
+    #[serde(default, rename = "assumptions")]
+    _assumptions: Option<IgnoredAny>,
+    #[serde(default, rename = "matched_boundaries")]
+    _matched_boundaries: Option<IgnoredAny>,
+    #[serde(rename = "progress")]
+    _progress: IgnoredAny,
+    #[serde(rename = "checks")]
+    _checks: IgnoredAny,
+    #[serde(default, rename = "generated_inputs")]
+    _generated_inputs: Option<IgnoredAny>,
+    cache_hit: bool,
+    #[serde(rename = "target_sha256")]
+    _target_sha256: IgnoredAny,
+}
+
+#[derive(Default)]
+struct TargetInspectionSummary {
+    target_count: usize,
+    cache_hits: usize,
+    cache_misses: usize,
+    verdict_counts: BTreeMap<String, usize>,
+}
+
+fn deserialize_target_summary<'de, D>(
+    deserializer: D,
+) -> Result<TargetInspectionSummary, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TargetsVisitor;
+    impl<'de> Visitor<'de> for TargetsVisitor {
+        type Value = TargetInspectionSummary;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array of target verdict records")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut summary = TargetInspectionSummary::default();
+            while let Some(item) = seq.next_element::<TargetInspectionItem>()? {
+                summary.target_count += 1;
+                *summary
+                    .verdict_counts
+                    .entry(item.outcome.to_string())
+                    .or_insert(0) += 1;
+                if item.cache_hit {
+                    summary.cache_hits += 1;
+                } else {
+                    summary.cache_misses += 1;
+                }
+            }
+            Ok(summary)
+        }
+    }
+    deserializer.deserialize_seq(TargetsVisitor)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleManifestInspectionSummary {
+    schema_version: u32,
+    kind: String,
+    created_at: String,
+    #[serde(default)]
+    source_revision: Option<String>,
+    #[serde(default, rename = "source_dirty")]
+    _source_dirty: Option<IgnoredAny>,
+    #[serde(default, rename = "project_manifest_path")]
+    _project_manifest_path: Option<IgnoredAny>,
+    #[serde(default, rename = "project_manifest_sha256")]
+    _project_manifest_sha256: Option<IgnoredAny>,
+    proof_scope: ProofScope,
+    strategy: String,
+    #[serde(rename = "toolchain")]
+    _toolchain: IgnoredAny,
+    #[serde(rename = "boundary_registry_path")]
+    _boundary_registry_path: IgnoredAny,
+    boundary_registry_sha256: String,
+    boundary_entry_count: usize,
+    #[serde(deserialize_with = "deserialize_sorted_map_keys")]
+    profiles: Vec<String>,
+    #[serde(deserialize_with = "deserialize_map_len")]
+    files: usize,
+    #[serde(deserialize_with = "deserialize_target_summary")]
+    targets: TargetInspectionSummary,
+    overall_verdict: ProofStatus,
+    progress: ProgressRecord,
+    #[serde(default, rename = "telemetry")]
+    _telemetry: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_seq_len")]
+    abi_exports: usize,
+    #[serde(default, deserialize_with = "deserialize_seq_len")]
+    library_artifacts: usize,
+    bundle_sha256: String,
+}
+
+/// Inspect a replay bundle and summarize its metadata, profiles, targets, and digests
+/// by streaming `bundle.json` without retaining per-target check or evidence payloads.
+pub fn inspect_replay_bundle(bundle_path: &Path) -> Result<BundleInspection, IncrementalError> {
+    let (manifest_path, _) = resolve_bundle_manifest_path(bundle_path)?;
+    let file = open_regular_no_symlink(&manifest_path)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let summary: BundleManifestInspectionSummary =
+        serde_json::from_reader(reader).map_err(|e| {
+            IncrementalError::Integrity(format!(
+                "invalid replay bundle JSON at `{}`: {e}",
+                manifest_path.display()
+            ))
+        })?;
+
+    if summary.schema_version != REPLAY_BUNDLE_SCHEMA_VERSION {
+        return Err(IncrementalError::Integrity(format!(
+            "unsupported replay bundle schema_version {} (expected {REPLAY_BUNDLE_SCHEMA_VERSION})",
+            summary.schema_version
+        )));
+    }
+    if summary.kind != REPLAY_BUNDLE_KIND {
+        return Err(IncrementalError::Integrity(format!(
+            "unsupported replay bundle kind {:?} (expected {REPLAY_BUNDLE_KIND:?})",
+            summary.kind
+        )));
     }
 
     Ok(BundleInspection {
-        schema_version: manifest.schema_version,
-        kind: manifest.kind,
+        schema_version: summary.schema_version,
+        kind: summary.kind,
         bundle_path: manifest_path.display().to_string(),
-        created_at: manifest.created_at,
-        source_revision: manifest.source_revision,
-        proof_scope: manifest.proof_scope,
-        strategy: manifest.strategy,
-        overall_verdict: manifest.overall_verdict,
-        progress_discharged_by_safety: manifest.progress.discharged_by_safety,
-        profile_ids: manifest.profiles.keys().cloned().collect(),
-        target_count: manifest.targets.len(),
-        pinned_file_count: manifest.files.len(),
-        boundary_entry_count: manifest.boundary_entry_count,
-        boundary_registry_sha256: manifest.boundary_registry_sha256,
-        bundle_sha256: manifest.bundle_sha256,
-        cache_hits,
-        cache_misses,
-        verdict_counts,
-        abi_export_count: manifest.abi_exports.len(),
-        library_artifact_count: manifest.library_artifacts.len(),
+        created_at: summary.created_at,
+        source_revision: summary.source_revision,
+        proof_scope: summary.proof_scope,
+        strategy: summary.strategy,
+        overall_verdict: summary.overall_verdict,
+        progress_discharged_by_safety: summary.progress.discharged_by_safety,
+        profile_ids: summary.profiles,
+        target_count: summary.targets.target_count,
+        pinned_file_count: summary.files,
+        boundary_entry_count: summary.boundary_entry_count,
+        boundary_registry_sha256: summary.boundary_registry_sha256,
+        bundle_sha256: summary.bundle_sha256,
+        cache_hits: summary.targets.cache_hits,
+        cache_misses: summary.targets.cache_misses,
+        verdict_counts: summary.targets.verdict_counts,
+        abi_export_count: summary.abi_exports,
+        library_artifact_count: summary.library_artifacts,
     })
 }
 

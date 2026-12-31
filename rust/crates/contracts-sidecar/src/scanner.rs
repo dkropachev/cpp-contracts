@@ -530,6 +530,57 @@ pub fn discover_and_parse_parallel(
     parse_discovered(&discovered)
 }
 
+/// Parse lint inputs from an already-discovered full sidecar list, partitioning
+/// into `selected` (matching `selected_relpaths`) and `other` (context-only type
+/// declarations) without repeating the full source-root filesystem walk.
+pub fn parse_lint_inputs_from_discovered(
+    discovered: &[(String, PathBuf)],
+    selected_relpaths: &BTreeSet<String>,
+) -> Result<(Vec<ParsedSidecarOutcome>, Vec<SidecarFile>), SidecarError> {
+    if selected_relpaths.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut selected = Vec::with_capacity(selected_relpaths.len());
+    let mut other = Vec::with_capacity(discovered.len().saturating_sub(selected_relpaths.len()));
+    for entry in discovered {
+        if selected_relpaths.contains(&entry.0) {
+            selected.push(entry.clone());
+        } else {
+            other.push(entry.clone());
+        }
+    }
+
+    if selected.len() != selected_relpaths.len() {
+        let missing = selected_relpaths
+            .iter()
+            .find(|rel| discovered.iter().all(|(drel, _)| drel != *rel))
+            .cloned()
+            .unwrap_or_default();
+        return Err(SidecarError::Integrity {
+            path: missing,
+            message: "selected sidecar not found in discovered sidecar list".to_string(),
+        });
+    }
+
+    let outcomes = parse_discovered(&selected)?;
+    if other.is_empty() {
+        return Ok((outcomes, Vec::new()));
+    }
+
+    let context = map_discovered(&other, |item| match item {
+        ParsedSidecarOutcome::Parsed(mut sc) if !sc.type_blocks.is_empty() => {
+            sc.target_blocks = Vec::new();
+            Some(sc)
+        }
+        _ => None,
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
+    Ok((outcomes, context))
+}
+
 /// Parse selected files and collect type declarations from the other
 /// configured roots. Context files are fully parsed before discarding their
 /// target blocks. Only selected files contribute targets or diagnostics.

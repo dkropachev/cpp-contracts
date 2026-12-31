@@ -68,6 +68,8 @@ pub fn run_ci<W1: Write, W2: Write>(
     req.fail_on_pending = args.fail_on_pending;
     req.budget_check = args.budget_check;
     req.validate_boundary_paths = !args.no_path_check;
+    req.cache_dir = args.cache_dir.clone();
+    req.no_cache = args.no_cache;
 
     if let Some(ref c) = cfg {
         req.source_roots = c.project.source_roots.clone();

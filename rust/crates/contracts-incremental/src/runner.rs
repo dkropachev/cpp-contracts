@@ -471,6 +471,12 @@ where
         ));
     }
 
+    if cfg.bundle_out_dir.as_os_str().is_empty() {
+        return Err(IncrementalError::Validation(
+            "bundle_out_dir must be non-empty when exporting a replay bundle".to_string(),
+        ));
+    }
+
     let store = CacheStore::open(&cfg.cache_dir)?;
 
     // Ensure cache_dir and bundle_out_dir are strictly disjoint (resolving relative paths,
@@ -545,12 +551,12 @@ where
     let mut dep_builder = ProfileDependencyBuilder::new(&pinned_sources)?;
 
     for pid in &profile_ids {
-        let graph = dep_builder.build_profile(pid, &cfg.incomplete_closure_targets)?;
+        let targets = dep_builder.build_profile_targets(pid, &cfg.incomplete_closure_targets)?;
         let pcfg_val = &cfg.profiles[pid];
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut profile_checked_count = 0usize;
 
-        for (tid, closure) in &graph.targets {
+        for (tid, closure) in &targets {
             let unit = &pinned_sources[&closure.source_relpath];
             let tgt_block = unit
                 .sidecar
@@ -1095,8 +1101,11 @@ where
         ) -> Result<TargetCheckOutput, IncrementalError>
         + Sync,
 {
-    let pass = prepare_parallel_pass(cfg, max_workers, preflight, checker)?;
-    let manifest = export_replay_bundle(pass.manifest, &pass.file_contents, &cfg.bundle_out_dir)?;
+    let pass = prepare_parallel_pass(cfg, max_workers, true, preflight, checker)?;
+    let bundle = pass.bundle.ok_or_else(|| {
+        IncrementalError::Integrity("missing prepared replay bundle payload".to_string())
+    })?;
+    let manifest = export_replay_bundle(bundle.manifest, &bundle.file_contents, &cfg.bundle_out_dir)?;
     Ok(IncrementalPassResult {
         manifest,
         cache_hits: pass.telemetry.cache_hits,
@@ -1106,9 +1115,11 @@ where
     })
 }
 
-/// Run source-contract checks for PR CI without publishing a replay bundle.
-/// Keep the same input reads and telemetry boundary as a full pass. The configured
-/// bundle path is checked for cache overlap but no output is created there.
+/// Run source-contract checks for PR CI without assembling or publishing a replay
+/// bundle. Skips bundle-only file re-reads and manifest assembly while preserving
+/// input validation, cache publication, and telemetry semantics. If a non-empty
+/// `bundle_out_dir` is configured, cache overlap is still rejected fail-closed and
+/// no output is created there.
 pub fn run_source_contracts_ci(
     cfg: &IncrementalPassConfig,
     max_workers: usize,
@@ -1118,17 +1129,24 @@ pub fn run_source_contracts_ci(
             "PR CI requires source-contracts scope".to_string(),
         ));
     }
-    let pass = prepare_parallel_pass(cfg, max_workers, || Ok(()), contracts_verify_source_check)?;
-    for (relpath, record) in &pass.manifest.files {
-        record.validate_paths(relpath)?;
-    }
+    let pass = prepare_parallel_pass(
+        cfg,
+        max_workers,
+        false,
+        || Ok(()),
+        contracts_verify_source_check,
+    )?;
     Ok(pass.telemetry)
+}
+
+struct PreparedBundlePayload {
+    manifest: BundleManifest,
+    file_contents: BTreeMap<String, Vec<u8>>,
 }
 
 // Keep the unsealed manifest private until the caller selects an export.
 struct PreparedParallelPass {
-    manifest: BundleManifest,
-    file_contents: BTreeMap<String, Vec<u8>>,
+    bundle: Option<PreparedBundlePayload>,
     telemetry: PhaseTelemetry,
     stored_entries: u64,
 }
@@ -1136,6 +1154,7 @@ struct PreparedParallelPass {
 fn prepare_parallel_pass<F>(
     cfg: &IncrementalPassConfig,
     max_workers: usize,
+    export_bundle: bool,
     preflight: impl FnOnce() -> Result<(), IncrementalError>,
     checker: F,
 ) -> Result<PreparedParallelPass, IncrementalError>
@@ -1163,17 +1182,25 @@ where
         ));
     }
 
+    if export_bundle && cfg.bundle_out_dir.as_os_str().is_empty() {
+        return Err(IncrementalError::Validation(
+            "bundle_out_dir must be non-empty when exporting a replay bundle".to_string(),
+        ));
+    }
+
     let store = CacheStore::open(&cfg.cache_dir)?;
 
-    let norm_cache = fs_norm_prefix(&cfg.cache_dir)?;
-    let norm_bundle = fs_norm_prefix(&cfg.bundle_out_dir)?;
-    if norm_cache == norm_bundle
-        || norm_cache.starts_with(&norm_bundle)
-        || norm_bundle.starts_with(&norm_cache)
-    {
-        return Err(IncrementalError::Integrity(
-            "cache_dir and bundle_out_dir must be strictly disjoint".to_string(),
-        ));
+    if export_bundle || !cfg.bundle_out_dir.as_os_str().is_empty() {
+        let norm_cache = fs_norm_prefix(&cfg.cache_dir)?;
+        let norm_bundle = fs_norm_prefix(&cfg.bundle_out_dir)?;
+        if norm_cache == norm_bundle
+            || norm_cache.starts_with(&norm_bundle)
+            || norm_bundle.starts_with(&norm_cache)
+        {
+            return Err(IncrementalError::Integrity(
+                "cache_dir and bundle_out_dir must be strictly disjoint".to_string(),
+            ));
+        }
     }
 
     // Load & validate #219 boundary registry fail-closed.
@@ -1254,11 +1281,11 @@ where
 
     for pid in &profile_ids {
         checked_by_profile.insert(pid.clone(), 0);
-        let graph = dep_builder.build_profile(pid, &cfg.incomplete_closure_targets)?;
+        let targets = dep_builder.build_profile_targets(pid, &cfg.incomplete_closure_targets)?;
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut miss_items: Vec<MissWorkItem> = Vec::new();
 
-        for (tid, closure) in graph.targets {
+        for (tid, closure) in targets {
             let unit = &pinned_sources[&closure.source_relpath];
             let tgt_block = unit
                 .sidecar
@@ -1514,6 +1541,72 @@ where
 
     drop(dep_builder);
 
+    // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
+    let fresh_sources = parse_and_pin_selected_sources_with_overlay(
+        &cfg.repo_root,
+        cfg.contracts_dir.as_deref(),
+        &cfg.selected_sources,
+        &cfg.include_dirs,
+    )?;
+    let (_, fresh_reg_summary) =
+        load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
+    let fresh_input_digest = canonical_json_sha256(&json!({
+        "boundary_registry_sha256": fresh_reg_summary.registry_sha256,
+        "sources": fresh_sources.iter().map(|(k, u)| (k, (&u.source_sha256, &u.sidecar_sha256, &u.transitive_headers_sha256))).collect::<BTreeMap<_, _>>(),
+    }))?;
+    if fresh_input_digest != initial_input_digest {
+        return Err(IncrementalError::Integrity(
+            "source, sidecar, transitive header, or boundary registry mutated during verification"
+                .to_string(),
+        ));
+    }
+
+    drop(fresh_sources);
+
+    let stored_entries = publish_cache_entries(&store, pending_stores, &mut bundled_targets)?;
+
+    // Validate optional `contracts.toml` fail-closed even on summary-only CI passes
+    // (rejecting symlinks, directories, or unreadable manifests).
+    let mut project_manifest_path = None;
+    let mut project_manifest_sha256 = None;
+    let mut project_manifest_bytes = None;
+    let cfg_candidate = contracts_root.join("contracts.toml");
+    match fs::symlink_metadata(&cfg_candidate) {
+        Ok(_) => {
+            let cfg_path = strict_contained_path(contracts_root, "contracts.toml")?;
+            let bytes = read_regular_bytes(&cfg_path)?;
+            if export_bundle {
+                let sha = sha256_bytes(&bytes);
+                project_manifest_path = Some("contracts.toml".to_string());
+                project_manifest_sha256 = Some(sha);
+                project_manifest_bytes = Some(bytes);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(IncrementalError::Io {
+                path: cfg_candidate,
+                source,
+            });
+        }
+    }
+
+    if !export_bundle {
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let telemetry = PhaseTelemetry::from_measured(
+            elapsed_ms,
+            peak_rss_kib(),
+            cache_hits,
+            cache_misses,
+            false,
+        )?;
+        return Ok(PreparedParallelPass {
+            bundle: None,
+            telemetry,
+            stored_entries,
+        });
+    }
+
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
     for pid in &profile_ids {
         let pcfg_val = &cfg.profiles[pid];
@@ -1538,29 +1631,6 @@ where
         );
     }
 
-    // Freshness re-check BEFORE storing any cache entry (TOCTOU guard).
-    let fresh_sources = parse_and_pin_selected_sources_with_overlay(
-        &cfg.repo_root,
-        cfg.contracts_dir.as_deref(),
-        &cfg.selected_sources,
-        &cfg.include_dirs,
-    )?;
-    let (_, fresh_reg_summary) =
-        load_registry(&reg_path, &cfg.repo_root, cfg.validate_boundary_paths)?;
-    let fresh_input_digest = canonical_json_sha256(&json!({
-        "boundary_registry_sha256": fresh_reg_summary.registry_sha256,
-        "sources": fresh_sources.iter().map(|(k, u)| (k, (&u.source_sha256, &u.sidecar_sha256, &u.transitive_headers_sha256))).collect::<BTreeMap<_, _>>(),
-    }))?;
-    if fresh_input_digest != initial_input_digest {
-        return Err(IncrementalError::Integrity(
-            "source, sidecar, transitive header, or boundary registry mutated during verification"
-                .to_string(),
-        ));
-    }
-
-    drop(fresh_sources);
-
-    let stored_entries = publish_cache_entries(&store, pending_stores, &mut bundled_targets)?;
     bundled_targets.sort_by(|a, b| {
         a.profile_id
             .cmp(&b.profile_id)
@@ -1583,35 +1653,18 @@ where
     );
     file_contents.insert(cfg.boundary_registry_relpath.clone(), reg_bytes);
 
-    let mut project_manifest_path = None;
-    let mut project_manifest_sha256 = None;
-    let cfg_candidate = contracts_root.join("contracts.toml");
-    match fs::symlink_metadata(&cfg_candidate) {
-        Ok(_) => {
-            let cfg_path = strict_contained_path(contracts_root, "contracts.toml")?;
-            let bytes = read_regular_bytes(&cfg_path)?;
-            let sha = sha256_bytes(&bytes);
-            project_manifest_path = Some("contracts.toml".to_string());
-            project_manifest_sha256 = Some(sha.clone());
-            files.insert(
-                "contracts.toml".to_string(),
-                BundledFileRecord {
-                    relpath: "contracts.toml".to_string(),
-                    bundle_relpath: "files/contracts.toml".to_string(),
-                    role: BundledFileRole::ProjectManifest,
-                    sha256: sha,
-                    size_bytes: bytes.len() as u64,
-                },
-            );
-            file_contents.insert("contracts.toml".to_string(), bytes);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(IncrementalError::Io {
-                path: cfg_candidate,
-                source,
-            });
-        }
+    if let (Some(sha), Some(bytes)) = (project_manifest_sha256.as_ref(), project_manifest_bytes) {
+        files.insert(
+            "contracts.toml".to_string(),
+            BundledFileRecord {
+                relpath: "contracts.toml".to_string(),
+                bundle_relpath: "files/contracts.toml".to_string(),
+                role: BundledFileRole::ProjectManifest,
+                sha256: sha.clone(),
+                size_bytes: bytes.len() as u64,
+            },
+        );
+        file_contents.insert("contracts.toml".to_string(), bytes);
     }
 
     for unit in pinned_sources.values() {
@@ -1699,8 +1752,10 @@ where
     };
 
     Ok(PreparedParallelPass {
-        manifest,
-        file_contents,
+        bundle: Some(PreparedBundlePayload {
+            manifest,
+            file_contents,
+        }),
         telemetry,
         stored_entries,
     })

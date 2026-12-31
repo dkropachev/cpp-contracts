@@ -967,6 +967,14 @@ pub struct CiArgs {
     #[arg(long)]
     pub no_path_check: bool,
 
+    /// Persistent incremental cache directory for PR CI passes
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable persistent incremental cache reuse (use an isolated ephemeral cache)
+    #[arg(long)]
+    pub no_cache: bool,
+
     /// Output format override (human, markdown, json, sarif)
     #[arg(long, value_enum)]
     pub format: Option<OutputFormat>,

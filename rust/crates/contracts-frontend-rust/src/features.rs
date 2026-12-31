@@ -8,13 +8,15 @@
 //! fails closed.
 
 use contracts_schema::{
-    canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, sha256_file, ProofStatus,
+    canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, sha256_bytes, sha256_file,
+    ProofStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use crate::driver::{is_safe_cargo_identifier, valid_package, PINNED_NIGHTLY};
 use crate::error::RustFrontendError;
@@ -1320,9 +1322,10 @@ pub fn probe_features(
     feature_probe(manifest_path, packages, profile, toolchain)(features, defaults)
 }
 
-/// Share only pinned workspace discovery within a matrix. Each request still checks
-/// the original manifest and resolves a fresh unit graph, including repeated requests.
-pub(crate) fn feature_probe<'a>(
+/// Share only pinned workspace discovery within a matrix or across repeated probes.
+/// Each request still checks the original manifest and resolves a fresh unit graph,
+/// including repeated requests.
+pub fn feature_probe<'a>(
     manifest_path: &'a Path,
     packages: &'a [String],
     profile: &'a str,
@@ -1353,7 +1356,7 @@ pub(crate) fn feature_probe<'a>(
             ws
         } else {
             workspace.insert(Workspace {
-                root: probe_workspace_root(&manifest, tc)?,
+                root: probe_workspace_root_cached(&manifest, &contents, tc)?,
                 manifest,
                 contents,
             })
@@ -1370,6 +1373,112 @@ pub(crate) fn feature_probe<'a>(
         let env = BTreeMap::from([("CARGO_INCREMENTAL".to_string(), "0".to_string())]);
         resolve_units(&command, &ws.root, &env)
     }
+}
+
+#[derive(Debug, Clone)]
+struct CachedWorkspaceRoot {
+    root: PathBuf,
+    /// Snapshotted SHA-256 of every `Cargo.toml` on the ancestor chain from
+    /// `manifest.parent()` up to `root` (and `None` for directories lacking one),
+    /// ensuring any workspace boundary edit invalidates the cache fail-closed.
+    ancestor_manifests: Vec<(PathBuf, Option<String>)>,
+}
+
+fn workspace_root_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedWorkspaceRoot>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedWorkspaceRoot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn snapshot_ancestor_manifests(
+    manifest: &Path,
+    manifest_contents: &str,
+    workspace_root: &Path,
+) -> Option<Vec<(PathBuf, Option<String>)>> {
+    let mut cur = manifest.parent()?;
+    let mut out = Vec::new();
+    loop {
+        let candidate = cur.join("Cargo.toml");
+        let digest = if candidate == manifest {
+            Some(sha256_bytes(manifest_contents.as_bytes()))
+        } else {
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => Some(sha256_file(&candidate).ok()?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            }
+        };
+        out.push((candidate, digest));
+        if cur == workspace_root {
+            return Some(out);
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn cached_workspace_root_matches(
+    cached: &CachedWorkspaceRoot,
+    manifest: &Path,
+    manifest_contents: &str,
+) -> bool {
+    let manifest_sha = sha256_bytes(manifest_contents.as_bytes());
+    for (path, expected_sha) in &cached.ancestor_manifests {
+        let actual_sha = if path == manifest {
+            Some(manifest_sha.clone())
+        } else {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => match sha256_file(path) {
+                    Ok(sha) => Some(sha),
+                    Err(_) => return false,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return false,
+            }
+        };
+        if &actual_sha != expected_sha {
+            return false;
+        }
+    }
+    cached.root.is_dir()
+}
+
+fn probe_workspace_root_cached(
+    manifest: &Path,
+    manifest_contents: &str,
+    tc: &str,
+) -> Result<PathBuf, RustFrontendError> {
+    if !is_safe_cargo_identifier(tc) {
+        return Err(RustFrontendError::Feature(format!(
+            "invalid Rust toolchain {tc:?}"
+        )));
+    }
+    let key = (manifest.to_path_buf(), tc.to_string());
+    if let Some(cached) = workspace_root_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        if cached_workspace_root_matches(&cached, manifest, manifest_contents) {
+            return Ok(cached.root);
+        }
+    }
+
+    let root = probe_workspace_root(manifest, tc)?;
+    if let Some(ancestor_manifests) = snapshot_ancestor_manifests(manifest, manifest_contents, &root)
+    {
+        workspace_root_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key,
+                CachedWorkspaceRoot {
+                    root: root.clone(),
+                    ancestor_manifests,
+                },
+            );
+    }
+    Ok(root)
 }
 
 fn probe_workspace_root(manifest: &Path, tc: &str) -> Result<PathBuf, RustFrontendError> {
@@ -1649,4 +1758,70 @@ pub fn enumerate_feature_aliases(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod workspace_cache_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn workspace_root_snapshot_matches_until_any_ancestor_manifest_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = fs::canonicalize(tmp.path()).unwrap();
+        let member_dir = ws_root.join("crates/member");
+        fs::create_dir_all(&member_dir).unwrap();
+
+        let root_manifest = ws_root.join("Cargo.toml");
+        let member_manifest = member_dir.join("Cargo.toml");
+        fs::write(
+            &root_manifest,
+            "[workspace]\nmembers = [\"crates/member\"]\n",
+        )
+        .unwrap();
+        let member_text = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n";
+        fs::write(&member_manifest, member_text).unwrap();
+
+        let ancestor_manifests =
+            snapshot_ancestor_manifests(&member_manifest, member_text, &ws_root).unwrap();
+        let cached = CachedWorkspaceRoot {
+            root: ws_root.clone(),
+            ancestor_manifests,
+        };
+        assert!(cached_workspace_root_matches(
+            &cached,
+            &member_manifest,
+            member_text
+        ));
+
+        // Editing member Cargo.toml invalidates the cached root.
+        assert!(!cached_workspace_root_matches(
+            &cached,
+            &member_manifest,
+            "[package]\nname = \"member\"\nversion = \"0.2.0\"\n"
+        ));
+
+        // Adding an intermediate Cargo.toml invalidates the cached root.
+        let mid_manifest = ws_root.join("crates/Cargo.toml");
+        fs::write(&mid_manifest, "[workspace]\n").unwrap();
+        assert!(!cached_workspace_root_matches(
+            &cached,
+            &member_manifest,
+            member_text
+        ));
+        fs::remove_file(&mid_manifest).unwrap();
+        assert!(cached_workspace_root_matches(
+            &cached,
+            &member_manifest,
+            member_text
+        ));
+
+        // Editing workspace root Cargo.toml invalidates the cached root.
+        fs::write(&root_manifest, "[workspace]\nmembers = []\n").unwrap();
+        assert!(!cached_workspace_root_matches(
+            &cached,
+            &member_manifest,
+            member_text
+        ));
+    }
 }

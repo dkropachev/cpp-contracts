@@ -211,7 +211,23 @@ fn parallel_workers_preserve_deterministic_order_and_verify_equivalence() {
         assert_eq!(t.generated_inputs["language"], json!("cpp"));
     }
 
-    // CI publishes cache entries without exporting an otherwise unused bundle.
+    // CI publishes cache entries without exporting an otherwise unused bundle,
+    // including when no bundle output directory is requested at all.
+    let ci_no_bundle_cfg = IncrementalPassConfig {
+        cache_dir: tmp.path().join("cache-ci-nobundle"),
+        bundle_out_dir: std::path::PathBuf::new(),
+        ..sc_cfg.clone()
+    };
+    let ci_nb_cold = run_source_contracts_ci(&ci_no_bundle_cfg, 2).unwrap();
+    let ci_nb_warm = run_source_contracts_ci(&ci_no_bundle_cfg, 2).unwrap();
+    assert_eq!((ci_nb_cold.cache_hits, ci_nb_cold.cache_misses), (0, 8));
+    assert_eq!((ci_nb_warm.cache_hits, ci_nb_warm.cache_misses), (8, 0));
+    // Full bundle-exporting passes MUST reject an empty bundle_out_dir fail-closed.
+    assert!(matches!(
+        run_incremental_pass_parallel(&ci_no_bundle_cfg, 2, contracts_verify_source_check),
+        Err(IncrementalError::Validation(_))
+    ));
+
     let ci_cfg = IncrementalPassConfig {
         cache_dir: tmp.path().join("cache-ci"),
         bundle_out_dir: tmp.path().join("bundle-ci"),
