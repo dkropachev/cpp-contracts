@@ -21,14 +21,11 @@ use contracts_schema::{AnnotationStatus, ProofStatus};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::classify::{
-    attach_registry_boundaries, build_progress_record, classify_with_boundaries,
-};
+use super::source::MirBatch;
+use crate::classify::{build_progress_record, classify_with_boundaries};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
-use crate::model::{
-    ObligationSpec, ScalarExpr, TargetVerdict, VerificationDomain, VerificationTarget,
-};
+use crate::model::{TargetVerdict, VerificationDomain};
 
 const LOCK_GUARD_TYPE_PATTERNS: &[&str] = &[
     "std::sync::MutexGuard",
@@ -58,36 +55,6 @@ fn is_unwind_exits_contract(meta: &ContractMetadata) -> bool {
         && meta.ordering.is_none()
         && meta.ensures.is_empty()
         && meta.exits.as_deref() == Some("unwind")
-}
-
-fn resolve_boundaries<E: AnTTExecutor>(
-    raw: &RawRustFunction,
-    target_id: &str,
-    domain: VerificationDomain,
-    engine: &VerificationEngine<E>,
-) -> Vec<crate::model::ActiveBoundary> {
-    match engine.boundaries() {
-        Some((reg, repo_root)) => {
-            let probe = VerificationTarget {
-                id: target_id.to_string(),
-                qualified_name: raw.qualified_name.clone(),
-                source_file: raw.source.begin.file.clone(),
-                domain,
-                annotation_status: AnnotationStatus::Ready,
-                obligation: ObligationSpec::ScalarEval {
-                    expr: ScalarExpr::Literal { value: 0 },
-                    env_default: 0,
-                    expected: 0,
-                    guard_expr: None,
-                },
-                active_boundaries: Vec::new(),
-                internal_dependencies: Vec::new(),
-                async_progress: None,
-            };
-            attach_registry_boundaries(&probe, reg, repo_root)
-        }
-        None => Vec::new(),
-    }
 }
 
 struct SyncAudit {
@@ -227,7 +194,7 @@ fn audit_sync_cfg(blocks: &[Value]) -> SyncAudit {
 
 #[allow(clippy::too_many_arguments)]
 fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
     raw: &RawRustFunction,
     target_id: &str,
     domain: VerificationDomain,
@@ -236,7 +203,7 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
     helper_defs: &str,
     diagnostic_ok: String,
 ) -> Result<TargetVerdict, VerifyError> {
-    let active_boundaries = resolve_boundaries(raw, target_id, domain, engine);
+    let active_boundaries = batch.active_boundaries(raw, target_id, Vec::new());
     let lib_source = format!(
         "from Prim.Native.Nat use ℕ\n\
          from native.Bool use eqb, leb\n\
@@ -252,7 +219,7 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
     let full_theorem = format!("obligations.{theorem_name}");
     project.show_theorem(full_theorem.clone());
 
-    let (raw_status, receipt_opt, diagnostic) = match engine.executor().execute(&project) {
+    let (raw_status, receipt_opt, diagnostic) = match batch.engine.executor().execute(&project) {
         Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
             receipt.verify_integrity()?;
             (ProofStatus::Proved, Some(receipt), Some(diagnostic_ok))
@@ -297,13 +264,13 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
 }
 
 fn violated_verdict<E: AnTTExecutor>(
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
     raw: &RawRustFunction,
     target_id: &str,
     domain: VerificationDomain,
     violations: &[String],
 ) -> Result<TargetVerdict, VerifyError> {
-    let active_boundaries = resolve_boundaries(raw, target_id, domain, engine);
+    let active_boundaries = batch.active_boundaries(raw, target_id, Vec::new());
     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
     Ok(TargetVerdict {
         target_id: target_id.to_string(),
@@ -325,14 +292,14 @@ fn violated_verdict<E: AnTTExecutor>(
 fn verify_guarded_take<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     let Some(paths) = raw.guarded_take.get("paths").and_then(Value::as_array) else {
         return Ok(None);
     };
     if paths.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Interference,
@@ -387,7 +354,7 @@ fn verify_guarded_take<E: AnTTExecutor>(
 
     if !violations.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Interference,
@@ -400,7 +367,7 @@ fn verify_guarded_take<E: AnTTExecutor>(
         .reduce(|acc, c| format!("({acc} && {c})"))
         .unwrap_or_else(|| "true".to_string());
     let verdict = discharge_constructive_boolean_proof(
-        engine,
+        batch,
         raw,
         target_id,
         VerificationDomain::Interference,
@@ -418,7 +385,7 @@ fn verify_guarded_take<E: AnTTExecutor>(
 fn verify_synchronization<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     let Some(blocks) = raw.synchronization.as_array() else {
         return Ok(None);
@@ -426,7 +393,7 @@ fn verify_synchronization<E: AnTTExecutor>(
     let sa = audit_sync_cfg(blocks);
     if !sa.violations.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Interference,
@@ -447,7 +414,7 @@ fn verify_synchronization<E: AnTTExecutor>(
         .reduce(|acc, c| format!("({acc} && {c})"))
         .unwrap_or_else(|| "true".to_string());
     let verdict = discharge_constructive_boolean_proof(
-        engine,
+        batch,
         raw,
         target_id,
         VerificationDomain::Interference,
@@ -482,7 +449,7 @@ fn verify_synchronization<E: AnTTExecutor>(
             }
             Err(reasons) => {
                 return Ok(Some(violated_verdict(
-                    engine,
+                    batch,
                     raw,
                     target_id,
                     VerificationDomain::Interference,
@@ -497,7 +464,7 @@ fn verify_synchronization<E: AnTTExecutor>(
 fn verify_coroutines<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     if raw.coroutines.is_empty() {
         return Ok(None);
@@ -552,7 +519,7 @@ fn verify_coroutines<E: AnTTExecutor>(
 
     if !violations.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::AsyncFrameLifetime,
@@ -565,7 +532,7 @@ fn verify_coroutines<E: AnTTExecutor>(
         .reduce(|acc, c| format!("({acc} && {c})"))
         .unwrap_or_else(|| "true".to_string());
     let verdict = discharge_constructive_boolean_proof(
-        engine,
+        batch,
         raw,
         target_id,
         VerificationDomain::AsyncFrameLifetime,
@@ -585,14 +552,14 @@ fn verify_coroutines<E: AnTTExecutor>(
 fn verify_reader_paths<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     let Some(paths) = raw.reader_paths.as_array() else {
         return Ok(None);
     };
     if paths.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Memory,
@@ -624,7 +591,7 @@ fn verify_reader_paths<E: AnTTExecutor>(
 
     if !violations.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Memory,
@@ -637,7 +604,7 @@ fn verify_reader_paths<E: AnTTExecutor>(
         .reduce(|acc, c| format!("({acc} && {c})"))
         .unwrap_or_else(|| "true".to_string());
     let verdict = discharge_constructive_boolean_proof(
-        engine,
+        batch,
         raw,
         target_id,
         VerificationDomain::Memory,
@@ -994,14 +961,14 @@ fn audit_mir_safety_summary(
 /// lifetime-erasure `unsafe` block against the packaged `verification/LifetimeTokens` library.
 #[allow(clippy::too_many_arguments)]
 fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
     raw: &RawRustFunction,
     target_id: &str,
     hrtb_mut_reborrow: bool,
     total_blocks: usize,
     diagnostic_ok: String,
 ) -> Result<TargetVerdict, VerifyError> {
-    let active_boundaries = resolve_boundaries(raw, target_id, VerificationDomain::Memory, engine);
+    let active_boundaries = batch.active_boundaries(raw, target_id, Vec::new());
     let theorem_name = if hrtb_mut_reborrow {
         "u2_hrtb_mut_reborrow_ok"
     } else {
@@ -1039,7 +1006,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
     let full_theorem = format!("obligations.{theorem_name}");
     project.show_theorem(full_theorem.clone());
 
-    let (raw_status, receipt_opt, diagnostic) = match engine.executor().execute(&project) {
+    let (raw_status, receipt_opt, diagnostic) = match batch.engine.executor().execute(&project) {
         Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
             receipt.verify_integrity()?;
             (ProofStatus::Proved, Some(receipt), Some(diagnostic_ok))
@@ -1088,7 +1055,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
     target_id: &str,
     meta: &ContractMetadata,
     allow_unwind_panics: bool,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     let use_mir_safety = raw.mir_safety.is_object();
     if !use_mir_safety && (allow_unwind_panics || !raw.effects.is_object()) {
@@ -1134,7 +1101,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
             reason.push_str(&format!(" (U2 covariant lifetime-erasure check rejected: {r})"));
         }
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Exits,
@@ -1156,10 +1123,10 @@ fn verify_effects_exits<E: AnTTExecutor>(
                 let id = m.get("id").and_then(Value::as_str).unwrap_or("");
                 let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
                 if !id.is_empty() {
-                    if let Some((reg, _)) = engine.boundaries() {
+                    if let Some((reg, _)) = batch.engine.boundaries() {
                         if !reg.entries.iter().any(|e| e.id == id) {
                             return Ok(Some(violated_verdict(
-                                engine,
+                                batch,
                                 raw,
                                 target_id,
                                 VerificationDomain::Exits,
@@ -1178,7 +1145,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
                 if !undeclared.is_empty() {
                     let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
                     return Ok(Some(violated_verdict(
-                        engine,
+                        batch,
                         raw,
                         target_id,
                         VerificationDomain::Exits,
@@ -1194,10 +1161,10 @@ fn verify_effects_exits<E: AnTTExecutor>(
 
     // U3: fail closed if a boundary registry is loaded and does not contain `unsafe_boundary.id`.
     if let Some(ub) = u3_spec {
-        if let Some((reg, _)) = engine.boundaries() {
+        if let Some((reg, _)) = batch.engine.boundaries() {
             if !reg.entries.iter().any(|e| e.id == ub.id) {
                 return Ok(Some(violated_verdict(
-                    engine,
+                    batch,
                     raw,
                     target_id,
                     VerificationDomain::Exits,
@@ -1239,7 +1206,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
 
     if !violations.is_empty() {
         return Ok(Some(violated_verdict(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Exits,
@@ -1257,7 +1224,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
             .and_then(Value::as_str)
             .unwrap_or("value_or_shared");
         discharge_u2_covariant_lifetime_proof(
-            engine,
+            batch,
             raw,
             target_id,
             hrtb,
@@ -1311,7 +1278,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
             )
         };
         discharge_constructive_boolean_proof(
-            engine,
+            batch,
             raw,
             target_id,
             VerificationDomain::Exits,
@@ -1447,7 +1414,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
         meta,
         verdict.proof_status,
         has_unproved_callees,
-        engine,
+        batch.engine,
     )?;
 
     Ok(Some(verdict))
@@ -1463,9 +1430,18 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     meta: &ContractMetadata,
     engine: &VerificationEngine<E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
+    try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
+}
+
+pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    meta: &ContractMetadata,
+    batch: &MirBatch<'_, E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
     if is_unwind_exits_contract(meta) {
         if raw.mir_safety.is_object() {
-            return verify_effects_exits(raw, target_id, meta, true, engine);
+            return verify_effects_exits(raw, target_id, meta, true, batch);
         }
         return Ok(None);
     }
@@ -1481,7 +1457,7 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
         && raw.mir_safety.is_object()
     {
         if let Some(verdict) =
-            crate::stateful::try_verify_builder_field_postcondition(raw, target_id, meta, engine)?
+            crate::stateful::try_verify_builder_field_postcondition(raw, target_id, meta, batch.engine)?
         {
             return Ok(Some(verdict));
         }
@@ -1490,15 +1466,15 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
         return Ok(None);
     }
     let verdict_opt = if !raw.guarded_take.is_null() {
-        verify_guarded_take(raw, target_id, engine)?
+        verify_guarded_take(raw, target_id, batch)?
     } else if !raw.coroutines.is_empty() {
-        verify_coroutines(raw, target_id, engine)?
+        verify_coroutines(raw, target_id, batch)?
     } else if !raw.synchronization.is_null() {
-        verify_synchronization(raw, target_id, engine)?
+        verify_synchronization(raw, target_id, batch)?
     } else if !raw.reader_paths.is_null() {
-        verify_reader_paths(raw, target_id, engine)?
+        verify_reader_paths(raw, target_id, batch)?
     } else if raw.mir_safety.is_object() || raw.effects.is_object() {
-        return verify_effects_exits(raw, target_id, meta, false, engine);
+        return verify_effects_exits(raw, target_id, meta, false, batch);
     } else {
         None
     };
@@ -1509,7 +1485,7 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
                 meta,
                 v.proof_status,
                 v.proof_status != ProofStatus::Proved,
-                engine,
+                batch.engine,
             )?;
         }
         return Ok(Some(v));
