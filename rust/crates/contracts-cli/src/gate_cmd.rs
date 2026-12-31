@@ -273,6 +273,9 @@ pub fn run_gate<W1: Write, W2: Write>(
 
     req.budget_check = args.budget_check;
     req.budget_thresholds = Some(budget_thresholds);
+    req.deny_unwind_in_public_api = args.deny_unwind_in_public_api;
+    req.max_unwind = args.max_unwind;
+    req.deny_anti_masking = args.deny_anti_masking;
 
     let report = match evaluate_coverage_gate(&req) {
         Ok(r) => r,

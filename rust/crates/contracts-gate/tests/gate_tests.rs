@@ -2173,3 +2173,103 @@ fn pr_ci_persists_default_cache_across_invocations_and_honors_no_cache() {
     assert_eq!(isolated.cache_hits, 0);
     assert_eq!(isolated.cache_misses, cold.cache_misses);
 }
+
+#[test]
+fn gate_enforces_deny_unwind_in_public_api_max_unwind_and_deny_anti_masking() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_synthetic_repo(&repo, false);
+
+    let mut base_req = CoverageGateRequest::for_repo(repo.clone());
+    base_req.declared_profiles = BTreeMap::from([(
+        "c++23-dev".into(),
+        contracts_schema::ProfileConfig {
+            std: Some("c++23".into()),
+            mode: Some("dev".into()),
+            compile_commands: None,
+            target_triple: Some("x86_64-unknown-linux-gnu".into()),
+            features: Vec::new(),
+            cargo_profile: None,
+            cfgs: Vec::new(),
+            rustflags: Vec::new(),
+        },
+    )]);
+    base_req.require_canonical_boundaries = false;
+    base_req.profile_reports = Some(vec![ProfileReportInput {
+        id: "c++23-dev".into(),
+        status: "checked".into(),
+        std: Some("c++23".into()),
+        mode: Some("dev".into()),
+        configuration: Some(json!({"profile_id": "c++23-dev", "std": "c++23", "mode": "dev"})),
+        configuration_fingerprint: None,
+        source_revision: Some("a".repeat(40)),
+        source_dirty: false,
+        unobserved_source_files: Vec::new(),
+        functions: vec![
+            ProfileReportTarget {
+                target_id: TID_A.into(),
+                qualified_name: "demo::add1".into(),
+                source_file: "include/demo/core.hh".into(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Conditional,
+                assumptions: vec![
+                    "mir-exits-unwind-cleanup-only".into(),
+                    "public-api-unwind-cleanup-only".into(),
+                    "anti-masking-warning".into(),
+                ],
+                progress: Some(ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                }),
+            },
+            ProfileReportTarget {
+                target_id: TID_B.into(),
+                qualified_name: "demo::add2".into(),
+                source_file: "include/demo/consumer.hh".into(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Conditional,
+                assumptions: vec!["ffi_demo_syscall".into()],
+                progress: Some(ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                }),
+            },
+        ],
+    }]);
+
+    let ok_rep = evaluate_coverage_gate(&base_req).unwrap();
+    assert_eq!(ok_rep.unwind_allowed_count, 1);
+    assert_eq!(ok_rep.public_api_unwind_count, 1);
+    assert_eq!(ok_rep.anti_masking_warning_count, 1);
+    assert_eq!(ok_rep.exit_code, 0, "blockers: {:?}", ok_rep.blockers);
+
+    let mut req_pub = base_req.clone();
+    req_pub.deny_unwind_in_public_api = true;
+    let rep_pub = evaluate_coverage_gate(&req_pub).unwrap();
+    assert_eq!(rep_pub.exit_code, 1);
+    assert!(rep_pub
+        .blockers
+        .iter()
+        .any(|b| b.code == "unwind-in-public-api"));
+
+    let mut req_max = base_req.clone();
+    req_max.max_unwind = Some(0);
+    let rep_max = evaluate_coverage_gate(&req_max).unwrap();
+    assert_eq!(rep_max.exit_code, 1);
+    assert!(rep_max
+        .blockers
+        .iter()
+        .any(|b| b.code == "max-unwind-exceeded"));
+
+    let mut req_mask = base_req;
+    req_mask.deny_anti_masking = true;
+    let rep_mask = evaluate_coverage_gate(&req_mask).unwrap();
+    assert_eq!(rep_mask.exit_code, 1);
+    assert!(rep_mask
+        .blockers
+        .iter()
+        .any(|b| b.code == "anti-masking-warnings"));
+}

@@ -105,6 +105,14 @@ pub struct TrustMetrics {
     pub residual_dependency_boundaries: Vec<String>,
     pub proved_pure_targets: usize,
     pub conditional_tcb_targets: usize,
+    #[serde(default)]
+    pub unwind_allowed_targets: usize,
+    #[serde(default)]
+    pub public_api_unwind_targets: usize,
+    #[serde(default)]
+    pub anti_masking_warning_count: usize,
+    #[serde(default)]
+    pub missing_error_source_count: usize,
     pub unconditional_proved: bool,
     pub overall_verdict: String,
     pub whole_project_complete: bool,
@@ -1096,6 +1104,10 @@ pub fn build_scorecard_from_reports(
             residual_dependency_boundaries,
             proved_pure_targets,
             conditional_tcb_targets,
+            unwind_allowed_targets: usize_at(gate, &["unwind_allowed_count"]).unwrap_or(0),
+            public_api_unwind_targets: usize_at(gate, &["public_api_unwind_count"]).unwrap_or(0),
+            anti_masking_warning_count: usize_at(gate, &["anti_masking_warning_count"]).unwrap_or(0),
+            missing_error_source_count: 0,
             unconditional_proved,
             overall_verdict,
             whole_project_complete,
@@ -1253,6 +1265,10 @@ struct SingleRustReportStats {
     tier2_omission_lassos: usize,
     tier2_antt_theorems: usize,
     progress_violated: usize,
+    unwind_allowed_targets: usize,
+    public_api_unwind_targets: usize,
+    anti_masking_warning_count: usize,
+    missing_error_source_count: usize,
 }
 
 fn inspect_single_rust_report(
@@ -1308,6 +1324,10 @@ fn inspect_single_rust_report(
     let mut tier2_omission_lassos = 0usize;
     let mut tier2_antt_theorems = 0usize;
     let mut progress_violated = 0usize;
+    let mut unwind_allowed_targets = 0usize;
+    let mut public_api_unwind_targets = 0usize;
+    let mut anti_masking_warning_count = 0usize;
+    let mut missing_error_source_count = 0usize;
 
     for v in verdicts {
         let status = v.get("proof_status").and_then(Value::as_str).unwrap_or("");
@@ -1342,6 +1362,13 @@ fn inspect_single_rust_report(
 
         for b in active_bounds {
             if let Some(bid) = b.get("boundary_id").and_then(Value::as_str) {
+                if bid == "mir-exits-unwind-cleanup-only" {
+                    unwind_allowed_targets += 1;
+                } else if bid == "public-api-unwind-cleanup-only" {
+                    public_api_unwind_targets += 1;
+                } else if bid == "anti-masking-warning" {
+                    anti_masking_warning_count += 1;
+                }
                 let is_spec = boundary_classes
                     .get(bid)
                     .map(|c| matches!(c.as_str(), "specification_premise" | "specification-premise"))
@@ -1357,6 +1384,14 @@ fn inspect_single_rust_report(
                     .entry(bid.to_string())
                     .and_modify(|v| *v &= is_spec)
                     .or_insert(is_spec);
+            }
+        }
+        if let Some(diag) = v.get("diagnostic").and_then(Value::as_str) {
+            if diag.contains("[anti-masking-warning:") {
+                anti_masking_warning_count += 1;
+            }
+            if diag.contains("[missing-error-source:") || diag.contains("Error::source() returns None") {
+                missing_error_source_count += 1;
             }
         }
 
@@ -1472,6 +1507,10 @@ fn inspect_single_rust_report(
         tier2_omission_lassos,
         tier2_antt_theorems,
         progress_violated,
+        unwind_allowed_targets,
+        public_api_unwind_targets,
+        anti_masking_warning_count,
+        missing_error_source_count,
     })
 }
 
@@ -1744,6 +1783,26 @@ fn build_rust_verification_scorecard(
         .min()
         .unwrap_or(0);
     let progress_violated: usize = stats_list.iter().map(|s| s.progress_violated).sum();
+    let unwind_allowed_targets = stats_list
+        .iter()
+        .map(|s| s.unwind_allowed_targets)
+        .max()
+        .unwrap_or(0);
+    let public_api_unwind_targets = stats_list
+        .iter()
+        .map(|s| s.public_api_unwind_targets)
+        .max()
+        .unwrap_or(0);
+    let anti_masking_warning_count = stats_list
+        .iter()
+        .map(|s| s.anti_masking_warning_count)
+        .max()
+        .unwrap_or(0);
+    let missing_error_source_count = stats_list
+        .iter()
+        .map(|s| s.missing_error_source_count)
+        .max()
+        .unwrap_or(0);
 
     let (l4_source_and_preservation, l4_matrix_replayed_receipts, l4_matrix_extra_checks) =
         if let Some(m) = matrix {
@@ -1869,6 +1928,10 @@ fn build_rust_verification_scorecard(
             residual_dependency_boundaries,
             proved_pure_targets: proved_count,
             conditional_tcb_targets: conditional_count,
+            unwind_allowed_targets,
+            public_api_unwind_targets,
+            anti_masking_warning_count,
+            missing_error_source_count,
             unconditional_proved,
             overall_verdict,
             whole_project_complete,
@@ -2355,6 +2418,20 @@ pub fn render_scorecard_markdown(
             "| **4. Trust** | Per-Target Verdicts | `{}` `proved` (pure) \\| `{}` `conditional` (TCB/assumptions) | — |\n",
             card.trust.proved_pure_targets, card.trust.conditional_tcb_targets,
         ));
+        if card.trust.unwind_allowed_targets > 0 || card.trust.public_api_unwind_targets > 0 {
+            out.push_str(&format!(
+                "| **4. Trust** | Unwind-Allowed Targets | `{}` `exits(unwind)` \\| `{}` public-API unwind | — |\n",
+                card.trust.unwind_allowed_targets,
+                card.trust.public_api_unwind_targets,
+            ));
+        }
+        if card.trust.anti_masking_warning_count > 0 || card.trust.missing_error_source_count > 0 {
+            out.push_str(&format!(
+                "| **4. Trust** | Audit Warnings | `{}` anti-masking \\| `{}` missing `Error::source()` | — |\n",
+                card.trust.anti_masking_warning_count,
+                card.trust.missing_error_source_count,
+            ));
+        }
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} | — |\n",
         ));
@@ -2438,6 +2515,20 @@ pub fn render_scorecard_markdown(
             "| **4. Trust** | Per-Target Verdicts | `{}` `proved` (pure) \\| `{}` `conditional` (TCB/assumptions) |\n",
             card.trust.proved_pure_targets, card.trust.conditional_tcb_targets,
         ));
+        if card.trust.unwind_allowed_targets > 0 || card.trust.public_api_unwind_targets > 0 {
+            out.push_str(&format!(
+                "| **4. Trust** | Unwind-Allowed Targets | `{}` `exits(unwind)` \\| `{}` public-API unwind |\n",
+                card.trust.unwind_allowed_targets,
+                card.trust.public_api_unwind_targets,
+            ));
+        }
+        if card.trust.anti_masking_warning_count > 0 || card.trust.missing_error_source_count > 0 {
+            out.push_str(&format!(
+                "| **4. Trust** | Audit Warnings | `{}` anti-masking \\| `{}` missing `Error::source()` |\n",
+                card.trust.anti_masking_warning_count,
+                card.trust.missing_error_source_count,
+            ));
+        }
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} |\n",
         ));
@@ -3399,5 +3490,88 @@ mod tests {
             build_scorecard_from_reports(&verify, None, Some(&forged_case), None, None, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn scorecard_surfaces_separate_unwind_public_api_anti_masking_and_error_source_metrics() {
+        let rust_report = json!({
+            "schema_version": 1,
+            "kind": "contracts-verification-report",
+            "suite": "rust-source:demo",
+            "profile": "rust-dev",
+            "overall_status": "conditional",
+            "target_count": 3,
+            "proved_count": 1,
+            "conditional_count": 2,
+            "unsupported_count": 0,
+            "unproved_count": 0,
+            "violated_count": 0,
+            "tool_error_count": 0,
+            "verdicts": [
+                {
+                    "target_id": "t1",
+                    "qualified_name": "demo::pure_with_warn",
+                    "source_file": "src/lib.rs",
+                    "domain": "exits",
+                    "family": "verification",
+                    "annotation_status": "ready",
+                    "proof_status": "proved",
+                    "theorem_names": ["obligations.exits_panic_free_ok"],
+                    "active_boundaries": [],
+                    "progress": { "outcome": "proved", "discharged_by_safety": false, "premises": [] },
+                    "diagnostic": "ok [anti-masking-warning: bb2 discards None] [missing-error-source: MyErr::Io]"
+                },
+                {
+                    "target_id": "t2",
+                    "qualified_name": "demo::pub_panicking",
+                    "source_file": "src/lib.rs",
+                    "domain": "exits",
+                    "family": "verification",
+                    "annotation_status": "ready",
+                    "proof_status": "conditional",
+                    "theorem_names": ["obligations.exits_unwind_safe_ok"],
+                    "active_boundaries": [
+                        { "boundary_id": "mir-exits-unwind-cleanup-only", "category": "third_party", "reason": "unwind", "assumption_text": "unwind" },
+                        { "boundary_id": "public-api-unwind-cleanup-only", "category": "third_party", "reason": "pub-unwind", "assumption_text": "pub unwind" }
+                    ],
+                    "progress": { "outcome": "unproved", "discharged_by_safety": false, "premises": [] }
+                },
+                {
+                    "target_id": "t3",
+                    "qualified_name": "demo::priv_panicking",
+                    "source_file": "src/lib.rs",
+                    "domain": "exits",
+                    "family": "verification",
+                    "annotation_status": "ready",
+                    "proof_status": "conditional",
+                    "theorem_names": ["obligations.exits_unwind_safe_ok"],
+                    "active_boundaries": [
+                        { "boundary_id": "mir-exits-unwind-cleanup-only", "category": "third_party", "reason": "unwind", "assumption_text": "unwind" }
+                    ],
+                    "progress": { "outcome": "unproved", "discharged_by_safety": false, "premises": [] }
+                }
+            ]
+        });
+
+        let card = build_scorecard_from_reports(
+            &rust_report,
+            None,
+            None,
+            None,
+            Some("demo".into()),
+            Some("rust".into()),
+        )
+        .unwrap();
+        assert_eq!(card.trust.proved_pure_targets, 1);
+        assert_eq!(card.trust.conditional_tcb_targets, 2);
+        assert_eq!(card.trust.unwind_allowed_targets, 2);
+        assert_eq!(card.trust.public_api_unwind_targets, 1);
+        assert_eq!(card.trust.anti_masking_warning_count, 1);
+        assert_eq!(card.trust.missing_error_source_count, 1);
+
+        let md = render_scorecard_markdown(&card, None);
+        assert!(md.contains("`2` `exits(unwind)`"));
+        assert!(md.contains("`1` public-API unwind"));
+        assert!(md.contains("Audit Warnings"));
     }
 }

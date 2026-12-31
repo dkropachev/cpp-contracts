@@ -25,8 +25,8 @@ pub use compositional::{
 pub use config::{
     discover_config, is_safe_container_image, load_config, parse_config_str, BoundariesConfig,
     BudgetsConfig, ContractsConfig, DeriveProbeConfig, ExecConfig, ExecPilotConfig,
-    FeatureEquivalenceMode, FeatureStrategy, FeaturesConfig, ProcMacrosConfig, ProfileConfig,
-    ProgressConfig, ProgressDefaultsConfig, ProjectConfig, ProjectLanguage, ToolchainConfig,
+    FeatureEquivalenceMode, FeatureStrategy, FeaturesConfig, LintsConfig, ProcMacrosConfig,
+    ProfileConfig, ProgressConfig, ProgressDefaultsConfig, ProjectConfig, ProjectLanguage, ToolchainConfig,
     UsageConfig, ALL_PROGRESS_PREMISES, CONFIG_FILENAME, CONFIG_SCHEMA_VERSION,
     TIER1_ASYNC_DEFAULT_PREMISES,
 };

@@ -73,6 +73,23 @@ pub fn render_gate_table(report: &CoverageGateReport) -> String {
             report.proved_pure_targets, report.conditional_tcb_targets
         )
     );
+    if report.unwind_allowed_count > 0 || report.public_api_unwind_count > 0 {
+        let _ = writeln!(
+            out,
+            "| Unwind-Allowed Targets     | {:<52} |",
+            format!(
+                "{} total ({} public API)",
+                report.unwind_allowed_count, report.public_api_unwind_count
+            )
+        );
+    }
+    if report.anti_masking_warning_count > 0 {
+        let _ = writeln!(
+            out,
+            "| Anti-Masking Warnings      | {:<52} |",
+            report.anti_masking_warning_count
+        );
+    }
     let _ = writeln!(
         out,
         "| #219 Boundary Audit        | {:<52} |",

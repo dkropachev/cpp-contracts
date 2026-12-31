@@ -56,6 +56,22 @@ pub struct ContractsConfig {
     pub progress: Option<ProgressConfig>,
     #[serde(default)]
     pub proc_macros: Option<ProcMacrosConfig>,
+    #[serde(default)]
+    pub lints: Option<LintsConfig>,
+}
+
+/// Optional `[lints]` configuration for generic source-linked checks (WS-6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintsConfig {
+    /// Fail closed when a local `impl std::error::Error for T` leaves `Error::source()`
+    /// returning `None` while `T` contains field(s) implementing `std::error::Error`.
+    #[serde(default)]
+    pub check_error_sources: bool,
+    /// Fail closed on anti-masking warnings (e.g. discarding `None` from `.get()` in a
+    /// `Result`-returning loop or using `saturating_sub` in index/slice arithmetic).
+    #[serde(default)]
+    pub deny_anti_masking: bool,
 }
 
 /// Declarative `[proc_macros]` configuration for generic adversarial macro-expansion
@@ -834,5 +850,38 @@ fn clean_curdir_components(path: &Path) -> PathBuf {
         PathBuf::from(".")
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod lints_config_tests {
+    use super::*;
+
+    #[test]
+    fn parses_lints_section_in_contracts_toml() {
+        let toml = r#"
+schema_version = 1
+[project]
+name = "demo"
+language = "rust"
+source_roots = ["src"]
+[toolchain]
+image = "ghcr.io/example/contracts:v1"
+lock_file = "contracts/toolchain.lock"
+antt_kernel = "both"
+allow_axioms = false
+allow_holes = false
+[boundaries]
+registry = "contracts/boundaries.toml"
+[profiles.rust-dev]
+cargo_profile = "dev"
+[lints]
+check_error_sources = true
+deny_anti_masking = true
+"#;
+        let cfg = parse_config_str(toml).expect("valid config with [lints]");
+        let lints = cfg.lints.expect("lints section present");
+        assert!(lints.check_error_sources);
+        assert!(lints.deny_anti_masking);
     }
 }

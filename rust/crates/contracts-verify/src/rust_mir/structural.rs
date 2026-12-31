@@ -1536,6 +1536,14 @@ fn verify_effects_exits<E: AnTTExecutor>(
                 panic_sites.len()
             ),
         });
+        if is_public_api {
+            verdict.active_boundaries.push(crate::model::ActiveBoundary {
+                boundary_id: "public-api-unwind-cleanup-only".to_string(),
+                category: "third_party".to_string(),
+                reason: "public-api-unwind-not-panic-freedom".to_string(),
+                assumption_text: "public API function relies on exits(unwind); external callers may experience panics".to_string(),
+            });
+        }
         if verdict.proof_status == ProofStatus::Proved {
             verdict.proof_status = ProofStatus::Conditional;
         }
@@ -1576,6 +1584,57 @@ fn verify_effects_exits<E: AnTTExecutor>(
         });
         verdict.proof_status = ProofStatus::Conditional;
     }
+    // WS-6: Opt-in fail-closed Error::source() completeness check and anti-masking audit.
+    let missing_err_sources: Vec<String> = raw
+        .mir_safety
+        .get("missing_error_source_fields")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if !missing_err_sources.is_empty() {
+        let msg = format!(
+            "Error::source() returns None while containing Error field(s): {}",
+            missing_err_sources.join(", ")
+        );
+        if batch.engine.check_error_sources() {
+            return Ok(Some(violated_verdict(
+                batch,
+                raw,
+                target_id,
+                VerificationDomain::Exits,
+                &[msg],
+            )?));
+        }
+        let note = format!(" [missing-error-source: {msg}]");
+        match verdict.diagnostic {
+            Some(ref mut d) => d.push_str(&note),
+            None => verdict.diagnostic = Some(note),
+        }
+    }
+
+    let anti_masking: Vec<String> = raw
+        .mir_safety
+        .get("anti_masking_warnings")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if !anti_masking.is_empty() {
+        if batch.engine.deny_anti_masking() {
+            return Ok(Some(violated_verdict(
+                batch,
+                raw,
+                target_id,
+                VerificationDomain::Exits,
+                &anti_masking,
+            )?));
+        }
+        let note = format!(" [anti-masking-warning: {}]", anti_masking.join("; "));
+        match verdict.diagnostic {
+            Some(ref mut d) => d.push_str(&note),
+            None => verdict.diagnostic = Some(note),
+        }
+    }
+
     // C-3 (#504): Attach three-tier liveness & progress record (strictly discharged_by_safety == false)
     let has_unproved_callees = !callees.is_empty() || !normal_drops.is_empty();
     let (progress, prog_theorems) =
@@ -2646,5 +2705,125 @@ mod tests {
             .unwrap()
             .expect("should reject stalling Iterator::next even under exits(unwind)");
         assert_eq!(v_uw.proof_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn ws6_public_api_unwind_boundary_anti_masking_and_error_source_checks() {
+        let default_engine = VerificationEngine::new(AuditOnlyExecutor);
+        let strict_engine = VerificationEngine::new(AuditOnlyExecutor)
+            .with_check_error_sources(true)
+            .with_deny_anti_masking(true);
+
+        // 1. Public API exits(unwind) emits public-api-unwind-cleanup-only; private does not.
+        let mut uw_fn = dummy_fn();
+        uw_fn.mir_safety = json!({
+            "has_unsafe_block": false,
+            "is_public_api": true,
+            "block_count": 3,
+            "has_normal_return": true,
+            "asserts": [{"block": 1, "kind": "BoundsCheck"}],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": []
+        });
+        let mut unwind_meta = structural_meta();
+        unwind_meta.ensures.clear();
+        unwind_meta.exits = Some("unwind".into());
+        let v_pub = try_verify_structural_rust_function(&uw_fn, "pub_uw", &unwind_meta, &default_engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_pub.proof_status, ProofStatus::Conditional);
+        assert!(v_pub
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "mir-exits-unwind-cleanup-only"));
+        assert!(v_pub
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "public-api-unwind-cleanup-only"));
+
+        uw_fn.mir_safety["is_public_api"] = json!(false);
+        let v_priv = try_verify_structural_rust_function(&uw_fn, "priv_uw", &unwind_meta, &default_engine)
+            .unwrap()
+            .unwrap();
+        assert!(v_priv
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "mir-exits-unwind-cleanup-only"));
+        assert!(!v_priv
+            .active_boundaries
+            .iter()
+            .any(|b| b.boundary_id == "public-api-unwind-cleanup-only"));
+
+        // 2. Anti-masking warnings: informational by default (keeps Proved), fail-closed when enabled.
+        let mut mask_fn = dummy_fn();
+        mask_fn.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 3,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": [],
+            "anti_masking_warnings": ["bb2: Result-returning function discards None from `core::slice::get` inside a loop"]
+        });
+        let v_mask_info = try_verify_structural_rust_function(&mask_fn, "mask_info", &structural_meta(), &default_engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_mask_info.proof_status, ProofStatus::Proved);
+        assert!(v_mask_info
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("[anti-masking-warning:"));
+
+        let v_mask_strict = try_verify_structural_rust_function(&mask_fn, "mask_strict", &structural_meta(), &strict_engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_mask_strict.proof_status, ProofStatus::Violated);
+
+        // 3. Error::source() completeness: informational by default, fail-closed when check_error_sources=true.
+        let mut err_fn = dummy_fn();
+        err_fn.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 2,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": [],
+            "missing_error_source_fields": ["MyError::Io::0 (std::io::Error)"]
+        });
+        let v_err_info = try_verify_structural_rust_function(&err_fn, "err_info", &structural_meta(), &default_engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_err_info.proof_status, ProofStatus::Proved);
+        assert!(v_err_info
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("[missing-error-source:"));
+
+        let v_err_strict = try_verify_structural_rust_function(&err_fn, "err_strict", &structural_meta(), &strict_engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v_err_strict.proof_status, ProofStatus::Violated);
+        assert!(v_err_strict
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("MyError::Io::0"));
     }
 }
