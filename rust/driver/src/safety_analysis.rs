@@ -1808,6 +1808,43 @@ fn sysroot_precondition_check(
         )
 }
 
+/// Check the width at this call site, including calls inside optimized
+/// sysroot MIR. A zero or unresolved width cannot discharge a precondition.
+pub(crate) fn const_slice_width<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+) -> Option<bool> {
+    let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[bb].terminator().kind else {
+        return None;
+    };
+    let TyKind::FnDef(id, generics) = func.ty(body, tcx).kind() else {
+        return None;
+    };
+    if args.len() != 1
+        || tcx.crate_name(id.krate).as_str() != "core"
+        || !matches!(
+            args[0].node.ty(body, tcx).peel_refs().kind(),
+            TyKind::Slice(_)
+        )
+        || !matches!(
+            tcx.opt_item_name(*id)?.as_str(),
+            "array_windows" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
+        )
+        || tcx.trait_of_assoc(*id).is_some()
+    {
+        return None;
+    }
+    let mut widths = generics.skip_binder().consts();
+    Some(
+        widths
+            .next()
+            .and_then(|n| n.try_to_target_usize(tcx))
+            .is_some_and(|n| n > 0)
+            && widths.next().is_none(),
+    )
+}
+
 /// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
 /// `tcx.optimized_mir` into `PanicFree`, `KnownMayPanic`, or `Opaque`.
 ///
@@ -1918,6 +1955,14 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                 {
                     saw_opaque = true;
                     continue;
+                }
+                match const_slice_width(tcx, body, bb) {
+                    Some(true) => continue,
+                    Some(false) => {
+                        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                        return SysrootCalleeClass::KnownMayPanic;
+                    }
+                    None => {}
                 }
                 match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
                     SysrootCalleeClass::PanicFree => {}

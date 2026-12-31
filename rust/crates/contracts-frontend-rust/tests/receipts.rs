@@ -535,6 +535,11 @@ fn real_cargo_wrapper() {
                 Some(Err(()))
             }
         }
+        pub fn grouped(x: &[u8]) -> usize { x.as_chunks::<2>().0.len() }
+        pub fn reverse_groups(x: &mut [u8]) -> usize { x.as_rchunks_mut::<4>().1.len() }
+        pub fn dynamic_groups<const N: usize>(x: &[u8]) -> usize { x.as_chunks::<N>().0.len() }
+        #[allow(unconditional_panic)]
+        pub fn zero_groups(x: &mut [u8]) -> usize { x.as_chunks_mut::<0>().0.len() }
         pub fn pairs(x: &[u8]) -> usize { x.array_windows::<2>().count() }
         pub fn unknown_width<const N: usize>(x: &[u8]) -> usize { x.array_windows::<N>().count() }
         #[allow(unconditional_panic)] // Exercise a failing instantiation alongside a valid one.
@@ -973,6 +978,8 @@ fn real_cargo_wrapper() {
             );
         }
         for (name, method) in [
+            ("grouped", "as_chunks"),
+            ("reverse_groups", "as_rchunks_mut"),
             ("pairs", "array_windows"),
             ("nonzero_chunks", "chunks_exact"),
         ] {
@@ -982,6 +989,15 @@ fn real_cargo_wrapper() {
                     .to_string()
                     .contains(method),
                 "{facts}"
+            );
+        }
+        for name in ["dynamic_groups", "zero_groups"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("as_chunks"),
+                "{name}: {facts}"
             );
         }
         for name in ["unknown_width", "mixed_width"] {
