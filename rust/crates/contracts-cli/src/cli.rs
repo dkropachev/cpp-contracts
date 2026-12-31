@@ -740,6 +740,12 @@ pub struct VerifyArgs {
     #[arg(long, requires = "manifest_path", conflicts_with = "spec")]
     pub cargo_check: bool,
 
+    /// Rebuild the libraries in a workspace coverage inventory together and verify each compiler unit.
+    #[arg(long, requires = "manifest_path", conflicts_with_all = ["cargo_check", "spec", "package", "target",
+        "bins", "examples", "benches", "all_targets", "feature_plan", "verify_dep", "shard", "features",
+        "no_default_features", "target_dir", "cache_dir", "budget_report", "cfg"])]
+    pub library_inventory: Option<PathBuf>,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,

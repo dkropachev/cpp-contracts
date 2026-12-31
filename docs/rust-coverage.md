@@ -401,3 +401,31 @@ on entry. Calls and drops must return or unwind for finite completion.
 Runtime wake delivery, scheduling, library internals, effects of detached
 work and observable panic freedom remain separate. Open records identify
 unsupported frame operations, loops and nonstructural shims.
+
+## Recheck library function bodies against the inventory
+
+With the default Cargo features and every library selected, repeat the
+joint locked build for each profile. Run these commands at the workspace
+root, using the pinned extractor for both jobs.
+
+```sh
+contracts inventory --driver "$CPP_CONTRACTS_DRIVER_BIN" \
+  --workspace-coverage build/coverage.json
+for profile in rust-dev rust-release; do
+  contracts --output "build/library-$profile.json" verify \
+    --manifest-path Cargo.toml --profile "$profile" \
+    --library-inventory build/coverage.json --check-error-sources --json
+done
+```
+
+A single Cargo invocation preserves feature unification across the libraries.
+Separate files retain host and target builds of a proc macro. The verifier
+checks the workspace input digests before and after extraction and matches
+the fresh compiler units, MIR body identities and contract digests to the
+inventory. It runs the source proofs and call graph checks on the newly
+extracted bodies. Any missing unit or function body fails the command.
+
+Keep the separate `verify --all-targets` run for binaries, examples and
+benchmarks. The library report covers functions and methods with MIR bodies.
+It grants no proof credit to other graph entries such as declarations,
+constant evaluation or generated coroutine bodies.
