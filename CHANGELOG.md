@@ -43,3 +43,15 @@ First formal release candidate of `cpp-contracts`: a 100% native-Rust, strictly 
 #### Documentation & Release Readiness
 - Added end-to-end quickstarts ([`docs/quickstart.md`](docs/quickstart.md)), frozen `v0.1.0` schema inventory ([`docs/schemas-v0.1.md`](docs/schemas-v0.1.md)), and `v0.1.0` release procedure ([`docs/release-checklist.md`](docs/release-checklist.md)).
 - Audited and synchronized [`README.md`](README.md), [`docs/cli.md`](docs/cli.md), [`docs/contracts-toml.md`](docs/contracts-toml.md), and [`docs/verification-metrics.md`](docs/verification-metrics.md) against the `v0.1.0` codebase.
+
+### Rust MIR verification
+
+The nightly driver tracks return constructors separately for paths that write
+through a mutable receiver or buffer. A successful write no longer hides a
+preserving error branch at a shared return. Buffer rollback remains conservative
+when a path writes and then restores the original length. An arbitrary truncate
+or clear cannot establish that the entry length was restored.
+
+The driver also checks nonzero slice sizes at each call, reports potentially
+panicking duration scaling, and uses available optimized child MIR if rustc has
+consumed the earlier body. Missing child evidence still fails verification.

@@ -1264,7 +1264,7 @@ fn is_panicking_callee_path(callee: &str) -> bool {
         || callee.ends_with("::expect")
         || callee.ends_with("::expect_err")
         || callee.ends_with("::panic")
-        || callee.ends_with("::abort")
+        || matches!(callee, "std::process::abort" | "core::intrinsics::abort")
         || callee.ends_with("::unreachable_unchecked")
 }
 
@@ -2972,16 +2972,17 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
 
 fn is_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.ends_with("::Result") || p == "Result";
+        return tcx
+            .lang_items()
+            .result_ok_variant()
+            .is_some_and(|id| tcx.parent(id) == adt.did());
     }
     false
 }
 
 fn is_option_of_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if let TyKind::Adt(adt, args) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        if p.ends_with("::Option") || p == "Option" {
+        if Some(adt.did()) == tcx.lang_items().option_type() {
             if let Some(inner) = args.types().next() {
                 return is_result_ty(tcx, inner);
             }
@@ -2992,15 +2993,21 @@ fn is_option_of_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 
 fn is_iterator_next_impl<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
     let def_id = local_def_id.to_def_id();
-    if tcx.item_name(def_id).as_str() != "next" {
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn) {
+        return false;
+    }
+    if !tcx
+        .opt_item_name(def_id)
+        .is_some_and(|s| s.as_str() == "next")
+    {
         return false;
     }
     let Some(parent) = tcx.opt_parent(def_id) else {
         return false;
     };
     if let Some(trait_ref) = tcx.impl_opt_trait_ref(parent) {
-        let trait_path = tcx.def_path_str(trait_ref.instantiate_identity().skip_norm_wip().def_id);
-        return trait_path.ends_with("::Iterator") || trait_path == "Iterator";
+        return Some(trait_ref.instantiate_identity().skip_norm_wip().def_id)
+            == tcx.lang_items().iterator_trait();
     }
     false
 }
@@ -3064,33 +3071,73 @@ fn collect_mut_aliases_of<'tcx>(
     aliases
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RetTag {
-    ResultOk,
-    ResultErr,
-    OptionNone,
-    OptionSomeErr,
-    OptionSomeOk,
-    OptionSomeResultUnknown,
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RetTagSet(u8);
+
+impl RetTagSet {
+    const RESULT_OK: u8 = 1 << 0;
+    const RESULT_ERR: u8 = 1 << 1;
+    const OPTION_NONE: u8 = 1 << 2;
+    const OPTION_SOME_ERR: u8 = 1 << 3;
+    const OPTION_SOME_OK: u8 = 1 << 4;
+    const OPTION_SOME_RESULT_UNKNOWN: u8 = 1 << 5;
+    const UNKNOWN: u8 = 1 << 6;
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    fn is_only(self, bit: u8) -> bool {
+        self.0 == bit
+    }
+
+    fn wrapped(self) -> Self {
+        let mut out = Self::default();
+        if self.has(Self::RESULT_ERR) {
+            out.0 |= Self::OPTION_SOME_ERR;
+        }
+        if self.has(Self::RESULT_OK) {
+            out.0 |= Self::OPTION_SOME_OK;
+        }
+        if self.has(Self::UNKNOWN) || out.0 == 0 {
+            out.0 |= Self::OPTION_SOME_RESULT_UNKNOWN;
+        }
+        out
+    }
 }
 
-/// Classify return tags (`Ok`, `Err`, `Some(Err)`, `Some(Ok)`, `None`, `Some(<unknown Result>)`)
-/// per basic block via a simple forward dataflow over local constructor assignments.
 fn classify_return_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-) -> HashMap<BasicBlock, RetTag> {
-    let mut block_tags: HashMap<BasicBlock, HashMap<mir::Local, RetTag>> = HashMap::new();
-    let mut queue = VecDeque::new();
-    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-        block_tags.insert(mir::START_BLOCK, HashMap::new());
-        queue.push_back(mir::START_BLOCK);
-    }
-    let mut visits: HashMap<BasicBlock, usize> = HashMap::new();
-    let mut result = HashMap::new();
+) -> HashMap<BasicBlock, RetTagSet> {
+    classify_return_paths(tcx, body, (), |(), _| ())
+        .into_iter()
+        .map(|((bb, ()), tags)| (bb, tags))
+        .collect()
+}
 
-    while let Some(bb) = queue.pop_front() {
-        let mut env = block_tags[&bb].clone();
+/// Separate paths by a finite effect (e.g. receiver writes) before joining
+/// constructor tags. Rustc often funnels Ok, Err and None into one Return.
+/// Every bit grows monotonically at a join, including in loops.
+fn classify_return_paths<'tcx, S: Copy + Eq + std::hash::Hash>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    initial: S,
+    transfer: impl Fn(S, BasicBlock) -> S,
+) -> HashMap<(BasicBlock, S), RetTagSet> {
+    use std::collections::hash_map::Entry;
+    let mut result = HashMap::new();
+    if body.basic_blocks.is_empty() {
+        return result;
+    }
+    let start = (mir::START_BLOCK, initial);
+    let unknown = RetTagSet(RetTagSet::UNKNOWN);
+    let mut states = HashMap::from([(start, vec![unknown; body.local_decls.len()])]);
+    let mut queue = VecDeque::from([start]);
+    let items = tcx.lang_items();
+    while let Some((bb, effect)) = queue.pop_front() {
+        let mut env = states[&(bb, effect)].clone();
+        let effect = transfer(effect, bb);
         let data = &body.basic_blocks[bb];
         for stmt in &data.statements {
             let StatementKind::Assign(assign) = &stmt.kind else {
@@ -3100,128 +3147,86 @@ fn classify_return_blocks<'tcx>(
             if !dest.projection.is_empty() {
                 continue;
             }
-            match rval {
+            let read = |op: &mir::Operand<'tcx>| match op {
+                mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
+                    env[p.local.index()]
+                }
+                _ => unknown,
+            };
+            let tag = match rval {
+                Rvalue::Use(op, _) => read(op),
                 Rvalue::Aggregate(kind, ops) => {
-                    if let mir::AggregateKind::Adt(adt_did, vidx, _, _, _) = **kind {
-                        let adt_def = tcx.adt_def(adt_did);
-                        let path = tcx.def_path_str(adt_did);
-                        let vname = adt_def.variant(vidx).name.as_str();
-                        if path.ends_with("::Result") || path == "Result" {
-                            match vname {
-                                "Ok" => {
-                                    env.insert(dest.local, RetTag::ResultOk);
-                                }
-                                "Err" => {
-                                    env.insert(dest.local, RetTag::ResultErr);
-                                }
-                                _ => {
-                                    env.remove(&dest.local);
-                                }
-                            }
-                        } else if path.ends_with("::Option") || path == "Option" {
-                            match vname {
-                                "None" => {
-                                    env.insert(dest.local, RetTag::OptionNone);
-                                }
-                                "Some" => {
-                                    let inner_tag = ops.iter().next().and_then(|op| {
-                                        let op_ty = op.ty(body, tcx);
-                                        if !is_result_ty(tcx, op_ty) {
-                                            return None;
-                                        }
-                                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op {
-                                            if p.projection.is_empty() {
-                                                return match env.get(&p.local).copied() {
-                                                    Some(RetTag::ResultErr) => {
-                                                        Some(RetTag::OptionSomeErr)
-                                                    }
-                                                    Some(RetTag::ResultOk) => {
-                                                        Some(RetTag::OptionSomeOk)
-                                                    }
-                                                    _ => Some(RetTag::OptionSomeResultUnknown),
-                                                };
-                                            }
-                                        }
-                                        Some(RetTag::OptionSomeResultUnknown)
-                                    });
-                                    if let Some(t) = inner_tag {
-                                        env.insert(dest.local, t);
-                                    } else {
-                                        env.remove(&dest.local);
-                                    }
-                                }
-                                _ => {
-                                    env.remove(&dest.local);
-                                }
-                            }
+                    if let mir::AggregateKind::Adt(did, idx, ..) = **kind {
+                        let variant = Some(tcx.adt_def(did).variant(idx).def_id);
+                        if variant == items.result_ok_variant() {
+                            RetTagSet(RetTagSet::RESULT_OK)
+                        } else if variant == items.result_err_variant() {
+                            RetTagSet(RetTagSet::RESULT_ERR)
+                        } else if variant == items.option_none_variant() {
+                            RetTagSet(RetTagSet::OPTION_NONE)
+                        } else if variant == items.option_some_variant() {
+                            ops.iter()
+                                .next()
+                                .filter(|op| is_result_ty(tcx, op.ty(body, tcx)))
+                                .map(|op| read(op).wrapped())
+                                .unwrap_or(unknown)
                         } else {
-                            env.remove(&dest.local);
+                            unknown
                         }
                     } else {
-                        env.remove(&dest.local);
+                        unknown
                     }
                 }
-                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _)
-                    if src.projection.is_empty() =>
-                {
-                    if let Some(&t) = env.get(&src.local) {
-                        env.insert(dest.local, t);
-                    } else {
-                        env.remove(&dest.local);
-                    }
-                }
-                _ => {
-                    env.remove(&dest.local);
-                }
-            }
+                _ => unknown,
+            };
+            env[dest.local.index()] = tag;
         }
         match &data.terminator().kind {
             TerminatorKind::Return => {
-                if let Some(&t) = env.get(&mir::RETURN_PLACE) {
-                    result.insert(bb, t);
-                }
+                result
+                    .entry((bb, effect))
+                    .or_insert_with(RetTagSet::default)
+                    .0 |= env[mir::RETURN_PLACE.index()].0;
+                continue;
             }
             TerminatorKind::Call {
-                func,
-                destination,
-                target,
-                ..
+                func, destination, ..
             } => {
-                env.remove(&destination.local);
-                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                    let path = tcx.def_path_str(*did);
-                    if path.contains("FromResidual::from_residual") {
-                        let dty = destination.ty(body, tcx).ty;
-                        if is_result_ty(tcx, dty) {
-                            env.insert(destination.local, RetTag::ResultErr);
-                        } else if is_option_of_result_ty(tcx, dty) {
-                            env.insert(destination.local, RetTag::OptionSomeErr);
-                        }
-                    }
-                }
-                if let Some(t) = target {
-                    if !body.basic_blocks[*t].is_cleanup {
-                        let v = visits.entry(*t).or_insert(0);
-                        if *v < 6 && block_tags.get(t) != Some(&env) {
-                            block_tags.insert(*t, env);
-                            *v += 1;
-                            queue.push_back(*t);
-                        }
-                    }
-                }
+                let residual = matches!(func.ty(body, tcx).kind(),
+                    TyKind::FnDef(did, _) if Some(*did) == items.from_residual_fn());
+                env[destination.local.index()] = if residual
+                    && destination.projection.is_empty()
+                    && is_result_ty(tcx, destination.ty(body, tcx).ty)
+                {
+                    RetTagSet(RetTagSet::RESULT_ERR)
+                } else {
+                    unknown
+                };
             }
-            term => {
-                for succ in term.successors() {
-                    if body.basic_blocks[succ].is_cleanup {
-                        continue;
-                    }
-                    let v = visits.entry(succ).or_insert(0);
-                    if *v < 6 && block_tags.get(&succ) != Some(&env) {
-                        block_tags.insert(succ, env.clone());
-                        *v += 1;
-                        queue.push_back(succ);
-                    }
+            _ => {}
+        }
+        for succ in data
+            .terminator()
+            .successors()
+            .filter(|&s| !body.basic_blocks[s].is_cleanup)
+        {
+            let key = (succ, effect);
+            let changed = match states.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(env.clone());
+                    true
                 }
+                Entry::Occupied(mut e) => {
+                    let mut changed = false;
+                    for (dst, src) in e.get_mut().iter_mut().zip(&env) {
+                        changed |= src.0 & !dst.0 != 0;
+                        dst.0 |= src.0;
+                    }
+                    changed
+                }
+            };
+            if changed {
+                queue.push_back(key);
             }
         }
     }
@@ -3259,126 +3264,66 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
 
     let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
     let aliases = collect_mut_aliases_of(body, self_local);
-    let ret_tags = classify_return_blocks(tcx, body);
-
-    // Forward dataflow per block:
-    // - `may_mut`: true if ANY path to this block directly mutated `*self` or called a `&mut` method on `*self`.
-    // - `must_direct_mut`: true if ALL paths to this block directly assigned to `(*self).*`.
-    // - `mut_callees`: set of `&mut` callees invoked on `self` along paths reaching this block (union).
-    #[derive(Clone, PartialEq, Eq)]
-    struct MutState {
-        may_mut: bool,
-        must_direct_mut: bool,
-        mut_callees: std::collections::BTreeSet<String>,
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Effect {
+        Untouched,
+        Delegated(BasicBlock),
+        Modified,
     }
-
-    let mut states: HashMap<BasicBlock, MutState> = HashMap::new();
-    let mut queue = VecDeque::new();
-    if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-        states.insert(
-            mir::START_BLOCK,
-            MutState {
-                may_mut: false,
-                must_direct_mut: false,
-                mut_callees: std::collections::BTreeSet::new(),
-            },
-        );
-        queue.push_back(mir::START_BLOCK);
-    }
-
-    let mut exit_states: HashMap<BasicBlock, MutState> = HashMap::new();
-    while let Some(bb) = queue.pop_front() {
-        let mut st = states[&bb].clone();
+    use Effect::*;
+    let paths = classify_return_paths(tcx, body, Untouched, |effect, bb| {
         let data = &body.basic_blocks[bb];
-        for stmt in &data.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (dest, _) = assign.as_ref();
-                if aliases.contains_key(&dest.local)
-                    && dest
-                        .projection
-                        .iter()
-                        .any(|p| matches!(p, mir::ProjectionElem::Deref))
-                {
-                    st.may_mut = true;
-                    st.must_direct_mut = true;
-                }
-            }
+        let writes = data.statements.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign(a) if aliases.contains_key(&a.0.local)
+                && a.0.projection.iter().any(|p| matches!(p, mir::ProjectionElem::Deref)))
+        });
+        if writes || effect == Modified {
+            return Modified;
         }
-        if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-            let touches_self_mut = args.iter().any(|a| {
+        if let TerminatorKind::Call { args, .. } = &data.terminator().kind {
+            if args.iter().any(|a| {
                 matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
-                    if aliases.contains_key(&p.local)
-                        && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
-            });
-            if touches_self_mut {
-                st.may_mut = true;
-                if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
-                    let qname = resolve_callee_qualified_name(
-                        tcx,
-                        typing_env,
-                        *did,
-                        gargs.skip_binder(),
-                    );
-                    st.mut_callees.insert(qname);
+                if aliases.contains_key(&p.local)
+                    && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
+            }) {
+                // Only a single delegated operation can be attributed to a returned error.
+                return if effect == Untouched {
+                    Delegated(bb)
                 } else {
-                    st.mut_callees.insert("<indirect>".to_string());
-                }
+                    Modified
+                };
             }
         }
-        exit_states.insert(bb, st.clone());
-        for succ in data.terminator().successors() {
-            if body.basic_blocks[succ].is_cleanup {
-                continue;
-            }
-            match states.get_mut(&succ) {
-                None => {
-                    states.insert(succ, st.clone());
-                    queue.push_back(succ);
-                }
-                Some(existing) => {
-                    let new_may = existing.may_mut || st.may_mut;
-                    let new_must = existing.must_direct_mut && st.must_direct_mut;
-                    let mut changed =
-                        new_may != existing.may_mut || new_must != existing.must_direct_mut;
-                    existing.may_mut = new_may;
-                    existing.must_direct_mut = new_must;
-                    for c in &st.mut_callees {
-                        if existing.mut_callees.insert(c.clone()) {
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        queue.push_back(succ);
-                    }
-                }
-            }
-        }
-    }
-
+        effect
+    });
     let mut stalls_on_err = false;
-    let mut err_path_mut_callees: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
     let mut any_err_preserves_receiver = false;
-
-    for (bb, tag) in &ret_tags {
-        let Some(st) = exit_states.get(bb) else {
-            continue;
-        };
-        if is_res_iter_next
-            && matches!(tag, RetTag::OptionSomeErr | RetTag::OptionSomeResultUnknown)
+    let mut err_path_mut_callees = std::collections::BTreeSet::new();
+    for ((_, effect), tags) in paths {
+        if is_res_method && effect == Untouched && tags.has(RetTagSet::RESULT_ERR) {
+            any_err_preserves_receiver = true;
+        }
+        if !is_res_iter_next
+            || !tags.has(RetTagSet::OPTION_SOME_ERR | RetTagSet::OPTION_SOME_RESULT_UNKNOWN)
         {
-            if !st.must_direct_mut {
-                if st.mut_callees.is_empty() {
-                    stalls_on_err = true;
-                } else {
-                    for c in &st.mut_callees {
-                        err_path_mut_callees.insert(c.clone());
+            continue;
+        }
+        match effect {
+            Untouched => stalls_on_err = true,
+            Delegated(bb) => {
+                if let TerminatorKind::Call { func, .. } = &body.basic_blocks[bb].terminator().kind
+                {
+                    if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
+                        err_path_mut_callees.insert(resolve_callee_qualified_name(
+                            tcx,
+                            typing_env,
+                            *did,
+                            gargs.skip_binder(),
+                        ));
                     }
                 }
             }
-        }
-        if is_res_method && matches!(tag, RetTag::ResultErr) && !st.may_mut {
-            any_err_preserves_receiver = true;
+            Modified => {}
         }
     }
 
@@ -3455,72 +3400,23 @@ fn extract_state_delta_facts<'tcx>(
             continue;
         }
         let aliases = collect_mut_aliases_of(body, arg);
-        // Forward dataflow: `dirty: bool` (join `||`).
-        // Length-mutating calls set `dirty = true`; `truncate` / `clear` resets `dirty = false`.
-        let mut dirty_in: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut dirty_out: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut q = VecDeque::new();
-        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-            dirty_in.insert(mir::START_BLOCK, false);
-            q.push_back(mir::START_BLOCK);
-        }
-        while let Some(bb) = q.pop_front() {
-            let mut d = dirty_in[&bb];
+        // Split successful writes from failed writes at merged returns. Clearing
+        // or truncating to an arbitrary length does not establish the old length.
+        let paths = classify_return_paths(tcx, body, false, |dirty, bb| {
             let data = &body.basic_blocks[bb];
-            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-                let on_buf = args.first().is_some_and(|a| {
-                    matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
-                        if aliases.contains_key(&p.local))
-                });
-                if on_buf {
-                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                        let p = tcx.def_path_str(*did);
-                        let mname = p.rsplit("::").next().unwrap_or(&p);
-                        if matches!(mname, "truncate" | "clear") {
-                            d = false;
-                        } else if matches!(
-                            mname,
-                            "push"
-                                | "resize"
-                                | "extend"
-                                | "extend_from_slice"
-                                | "append"
-                                | "put"
-                                | "put_u8"
-                                | "put_slice"
-                                | "put_bytes"
-                                | "write"
-                                | "write_all"
-                                | "push_str"
-                                | "insert"
-                                | "splice"
-                                | "resize_with"
-                        ) {
-                            d = true;
-                        }
-                    }
-                }
-            }
-            dirty_out.insert(bb, d);
-            for succ in data.terminator().successors() {
-                if body.basic_blocks[succ].is_cleanup {
-                    continue;
-                }
-                let next_d = dirty_in.get(&succ).copied().unwrap_or(false) || d;
-                if dirty_in.get(&succ).copied() != Some(next_d) {
-                    dirty_in.insert(succ, next_d);
-                    q.push_back(succ);
-                }
-            }
-        }
-        let err_blocks: Vec<BasicBlock> = ret_tags
-            .iter()
-            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
-            .map(|(&bb, _)| bb)
-            .collect();
-        let rolled_back = err_blocks
-            .iter()
-            .all(|bb| !dirty_out.get(bb).copied().unwrap_or(false));
+            dirty || data.statements.iter().any(|stmt| {
+                matches!(&stmt.kind, StatementKind::Assign(a) if aliases.contains_key(&a.0.local)
+                    && a.0.projection.iter().any(|p| matches!(p, mir::ProjectionElem::Deref)))
+            })
+                || matches!(&data.terminator().kind, TerminatorKind::Call { args, .. }
+                if args.iter().any(|arg| matches!(&arg.node,
+                    mir::Operand::Copy(p) | mir::Operand::Move(p) if aliases.contains_key(&p.local)
+                    && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))))
+        });
+        let rolled_back = !paths.is_empty()
+            && paths
+                .iter()
+                .all(|((_, dirty), tags)| !dirty || tags.is_only(RetTagSet::RESULT_OK));
         if let Some(name) = param_names.get(&arg) {
             mut_buf_entries.push((name.clone(), Json::Bool(rolled_back)));
         }
@@ -3530,7 +3426,14 @@ fn extract_state_delta_facts<'tcx>(
     let mut exhausted_entries: Vec<(String, Json)> = Vec::new();
     let ok_blocks: Vec<BasicBlock> = ret_tags
         .iter()
-        .filter(|(_, t)| matches!(t, RetTag::ResultOk | RetTag::OptionSomeOk))
+        .filter(|(_, t)| {
+            t.has(
+                RetTagSet::RESULT_OK
+                    | RetTagSet::OPTION_SOME_OK
+                    | RetTagSet::UNKNOWN
+                    | RetTagSet::OPTION_SOME_RESULT_UNKNOWN,
+            )
+        })
         .map(|(&bb, _)| bb)
         .collect();
     for arg in body.args_iter() {
@@ -3759,17 +3662,11 @@ fn extract_state_delta_facts<'tcx>(
                             .map(|(idx, f)| (idx.as_u32(), f.name.as_str().to_string()))
                             .collect();
 
-                        // 3a. Per-field dirty tracking on `Err` paths (join `||`)
-                        let mut dirty_in: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
-                        let mut dirty_out: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
-                        let mut q = VecDeque::new();
-                        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-                            dirty_in.insert(mir::START_BLOCK, HashSet::new());
-                            q.push_back(mir::START_BLOCK);
-                        }
-                        while let Some(bb) = q.pop_front() {
-                            let mut dirty = dirty_in[&bb].clone();
-                            let data = &body.basic_blocks[bb];
+                        // Group the blocks that may modify each field once, then
+                        // distinguish clean and dirty paths to the same Return.
+                        let mut writes = HashMap::new();
+                        for (bb, data) in body.basic_blocks.iter_enumerated() {
+                            let mut dirty = HashSet::new();
                             for stmt in &data.statements {
                                 if let StatementKind::Assign(assign) = &stmt.kind {
                                     let (dest, _) = assign.as_ref();
@@ -3814,28 +3711,17 @@ fn extract_state_delta_facts<'tcx>(
                                     }
                                 }
                             }
-                            dirty_out.insert(bb, dirty.clone());
-                            for succ in data.terminator().successors() {
-                                if body.basic_blocks[succ].is_cleanup {
-                                    continue;
-                                }
-                                let entry = dirty_in.entry(succ).or_default();
-                                let before = entry.len();
-                                entry.extend(dirty.iter().copied());
-                                if entry.len() != before || !dirty_out.contains_key(&succ) {
-                                    q.push_back(succ);
-                                }
+                            if !dirty.is_empty() {
+                                writes.insert(bb, dirty);
                             }
                         }
-                        let err_blocks: Vec<BasicBlock> = ret_tags
-                            .iter()
-                            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
-                            .map(|(&bb, _)| bb)
-                            .collect();
-                        if !err_blocks.is_empty() {
+                        if is_result_ty(tcx, body.return_ty()) {
                             for &(fi, ref fname) in &fields {
-                                let preserved = err_blocks.iter().all(|bb| {
-                                    !dirty_out.get(bb).is_some_and(|s| s.contains(&fi))
+                                let paths = classify_return_paths(tcx, body, false, |dirty, bb| {
+                                    dirty || writes.get(&bb).is_some_and(|set| set.contains(&fi))
+                                });
+                                let preserved = !paths.is_empty() && paths.iter().all(|((_, dirty), tags)| {
+                                    !dirty || tags.is_only(RetTagSet::RESULT_OK)
                                 });
                                 err_preserves_fields.push((fname.clone(), Json::Bool(preserved)));
                             }
@@ -4301,7 +4187,10 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
             if steps > 32 {
                 break;
             }
-            if matches!(ret_tags.get(&cur), Some(RetTag::ResultErr)) {
+            if ret_tags
+                .get(&cur)
+                .is_some_and(|t| t.has(RetTagSet::RESULT_ERR))
+            {
                 return true;
             }
             for succ in body.basic_blocks[cur].terminator().successors() {
@@ -4319,6 +4208,7 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
         let data = &body.basic_blocks[bb];
         let TerminatorKind::Call {
             func,
+            args,
             destination,
             target: Some(next_bb),
             ..
@@ -4333,12 +4223,28 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
         if !(path.ends_with("::get") || path.ends_with("::get_mut")) {
             continue;
         }
-        let dest_ty = destination.ty(body, tcx).ty;
-        let is_opt = matches!(dest_ty.kind(), TyKind::Adt(adt, _) if {
-            let p = tcx.def_path_str(adt.did());
-            p.ends_with("::Option") || p == "Option"
-        });
-        if !is_opt {
+        // A missing map key is ordinary control flow. Limit this lint to
+        // resolved sequence lookups with an actual Option return type.
+        let Some(receiver) = args.first() else {
+            continue;
+        };
+        let seq_ty = receiver.node.ty(body, tcx).peel_refs();
+        let sequence = match seq_ty.kind() {
+            TyKind::Slice(_) | TyKind::Array(..) => true,
+            TyKind::Adt(adt, _) => matches!(
+                tcx.def_path_str(adt.did()).as_str(),
+                "std::vec::Vec"
+                    | "alloc::vec::Vec"
+                    | "std::collections::VecDeque"
+                    | "alloc::collections::vec_deque::VecDeque"
+            ),
+            _ => false,
+        };
+        if !sequence
+            || !matches!(tcx.crate_name(did.krate).as_str(), "core" | "alloc" | "std")
+            || !matches!(destination.ty(body, tcx).ty.kind(), TyKind::Adt(adt, _)
+                if Some(adt.did()) == tcx.lang_items().option_type())
+        {
             continue;
         }
         // Inspect the continuation block for `Discriminant(destination)` + `SwitchInt`.
@@ -4569,7 +4475,13 @@ pub(crate) fn extract_missing_error_source_fields<'tcx>(
     body: &Body<'tcx>,
 ) -> Vec<String> {
     let def_id = local_def_id.to_def_id();
-    if tcx.item_name(def_id).as_str() != "source" {
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn) {
+        return Vec::new();
+    }
+    if !tcx
+        .opt_item_name(def_id)
+        .is_some_and(|s| s.as_str() == "source")
+    {
         return Vec::new();
     }
     let Some(parent) = tcx.opt_parent(def_id) else {
@@ -4598,7 +4510,7 @@ pub(crate) fn extract_missing_error_source_fields<'tcx>(
     if return_blocks.is_empty()
         || !return_blocks
             .iter()
-            .all(|bb| matches!(ret_tags.get(bb), Some(RetTag::OptionNone)))
+            .all(|bb| ret_tags.get(bb).is_some_and(|t| t.is_only(RetTagSet::OPTION_NONE)))
     {
         return Vec::new();
     }
@@ -4635,10 +4547,10 @@ pub(crate) fn collect_defaulted_error_source_omissions<'tcx>(tcx: TyCtxt<'tcx>) 
             continue;
         }
         // Skip impls that explicitly define `fn source` (already checked per-function above).
-        let defines_source = imp
-            .items
-            .iter()
-            .any(|it| tcx.item_name(it.owner_id.def_id.to_def_id()).as_str() == "source");
+        let defines_source = imp.items.iter().any(|it| {
+            tcx.opt_item_name(it.owner_id.def_id.to_def_id())
+                .is_some_and(|s| s.as_str() == "source")
+        });
         if defines_source {
             continue;
         }

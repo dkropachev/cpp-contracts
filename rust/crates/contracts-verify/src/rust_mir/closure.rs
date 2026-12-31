@@ -773,6 +773,37 @@ pub fn verify_call_site_preconditions(
     violated_count
 }
 
+/// Normalize lifetime tokens inside qualified Rust paths (e.g. `FrameSlice::<'frame>::read`
+/// and `FrameSlice::<'_>::read` both become `FrameSlice::<'_>::read`) so caller-side and
+/// callee-side MIR paths match regardless of local lifetime parameter names.
+fn normalize_path_lifetimes(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\''
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            // Don't rewrite char literals like `'a'`
+            if bytes.get(j) != Some(&b'\'') {
+                out.push_str("'_");
+                i = j;
+                continue;
+            }
+        }
+        let ch = path[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// WS-5: Inter-procedural `Iterator::next` error-loop progress check.
 ///
 /// When an `Iterator::next` returning `Option<Result<_, _>>` returns `Some(Err(_))`
@@ -793,7 +824,7 @@ pub fn verify_iterator_error_progress(
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                err_preserving_callees.insert(raw.qualified_name.clone());
+                err_preserving_callees.insert(normalize_path_lifetimes(&raw.qualified_name));
             }
         }
     }
@@ -835,7 +866,7 @@ pub fn verify_iterator_error_progress(
             }
             if callee_names
                 .iter()
-                .all(|c| err_preserving_callees.contains(*c))
+                .all(|c| err_preserving_callees.contains(&normalize_path_lifetimes(c)))
             {
                 let msg = format!(
                     "non-advancing Iterator::next: Some(Err(_)) path delegates only to receiver-preserving helper(s) [{}], causing infinite error loops",
@@ -1544,7 +1575,7 @@ mod tests {
             "frame",
             vec![
                 mk_raw_fn(
-                    "frame::FrameSlice::read_cql_bytes",
+                    "frame::FrameSlice::<'frame>::read_cql_bytes",
                     json!({
                         "iterator_progress": {
                             "is_result_iterator_next": false,
@@ -1571,7 +1602,7 @@ mod tests {
                         "iterator_progress": {
                             "is_result_iterator_next": true,
                             "stalls_on_err": false,
-                            "err_path_mut_callees": ["frame::FrameSlice::read_cql_bytes"],
+                            "err_path_mut_callees": ["frame::FrameSlice::<'_>::read_cql_bytes"],
                             "any_err_preserves_receiver": false
                         }
                     }),
@@ -1590,7 +1621,7 @@ mod tests {
             ],
         );
         let mut verdicts = vec![
-            mk_verdict("frame::FrameSlice::read_cql_bytes", ProofStatus::Proved, None),
+            mk_verdict("frame::FrameSlice::<'frame>::read_cql_bytes", ProofStatus::Proved, None),
             mk_verdict("frame::FrameSlice::read_cql_bytes_advancing", ProofStatus::Proved, None),
             mk_verdict("frame::BytesSeqIter::next_buggy", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
             mk_verdict("frame::BytesSeqIter::next_fixed", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
