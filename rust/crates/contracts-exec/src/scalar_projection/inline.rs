@@ -166,6 +166,7 @@ fn select(
     tool: &CompilerIdentity,
     annotated: &Path,
     symbol: &ElfFunctionSymbol,
+    frame_name: &str,
     pcs: Vec<u64>,
     read: &Read<'_>,
     site: &Site,
@@ -191,7 +192,7 @@ fn select(
             }
             _ => continue,
         };
-        if caller["FunctionName"] == symbol.name
+        if (caller["FunctionName"] == symbol.name || caller["FunctionName"] == frame_name)
             && caller["FileName"] == json!(read.unit)
             && hex(&caller["StartAddress"]) == Some(symbol.offset_in_section as u64)
             && caller["Line"] == site.line
@@ -326,6 +327,31 @@ fn condition<'a>(
     Ok((trunc, bit, consumer))
 }
 
+// Line-tables-only DWARF can carry the source spelling of a C++ caller.
+// Only use the spelling attached to this exact LLVM definition. The object
+// and linked symbol, code bytes, frame start and call location are still
+// checked independently. Coroutine clones can have distinct linkage names.
+fn caller_frame_name<'a>(
+    header: &str,
+    name: &'a str,
+    meta: &BTreeMap<&str, &'a str>,
+) -> Option<&'a str> {
+    let id = header
+        .split_once("!dbg ")?
+        .1
+        .split_ascii_whitespace()
+        .next()?;
+    let (source, rest) = meta
+        .get(id)?
+        .strip_prefix("distinct !DISubprogram(name: \"")?
+        .split_once("\", ")?;
+    if let Some(linkage) = rest.strip_prefix("linkageName: \"") {
+        return (linkage.split_once("\", ")?.0 == name).then_some(name);
+    }
+    (!source.is_empty() && rest.starts_with("scope: ") && !rest.contains("linkageName:"))
+        .then_some(source)
+}
+
 // Match the optimized SSA read at the same nested source position. The
 // pointer operand must be the result of the matching byte displacement.
 fn llvm(
@@ -335,7 +361,7 @@ fn llvm(
     site: &Site,
     offset: i32,
     predicate: Option<&guard::Predicate<'_>>,
-) -> Result<(String, Option<u8>)> {
+) -> Result<(String, Option<u8>, String)> {
     let meta: BTreeMap<_, _> = ir
         .lines()
         .filter(|l| l.starts_with('!'))
@@ -349,6 +375,8 @@ fn llvm(
     if bodies.next().is_some() {
         return Err("duplicate LLVM caller".into());
     }
+    let frame_name = caller_frame_name(header, name, &meta)
+        .ok_or("missing or inconsistent LLVM caller debug identity")?;
     let body = ir
         .split_once(header)
         .and_then(|(_, s)| s.split_once("\n}"))
@@ -400,7 +428,8 @@ fn llvm(
     if reads.len() != 1 {
         return Err(format!("expected one LLVM byte read at the inline site in {name}").into());
     }
-    Ok(reads.remove(0))
+    let (code, argument) = reads.remove(0);
+    Ok((code, argument, frame_name.to_owned()))
 }
 
 pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> Result<Value> {
@@ -489,7 +518,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
     let mut locations = vec![];
     for name in &site.callers {
         let symbol = object.get_function(name)?;
-        let (ir, argument) = llvm(
+        let (ir, argument, frame_name) = llvm(
             files.ir,
             name,
             read,
@@ -514,7 +543,15 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
                 }
             })
             .collect();
-        let pc = select(&lines, files.annotated, symbol, candidates, read, site)?;
+        let pc = select(
+            &lines,
+            files.annotated,
+            symbol,
+            &frame_name,
+            candidates,
+            read,
+            site,
+        )?;
         let code = &original[&pc];
         let off = usize::try_from(pc)?
             .checked_sub(symbol.offset_in_section)
@@ -534,6 +571,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
                 &lines,
                 files.annotated,
                 symbol,
+                &frame_name,
                 vec![pc + code.len() as u64],
                 read,
                 site,
@@ -581,6 +619,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
                     &lines,
                     files.annotated,
                     symbol,
+                    &frame_name,
                     vec![symbol.offset_in_section as u64 + rel],
                     read,
                     site,
@@ -594,6 +633,7 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
             }
             let machine = guard::Machine {
                 symbol,
+                frame_name: &frame_name,
                 original: &original,
                 image: &linked,
                 bytes,
@@ -636,6 +676,30 @@ pub fn check(f: &Field, read: &Read<'_>, site: &Site, files: Artifacts<'_>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_spelling_must_belong_to_the_selected_definition() {
+        let meta = BTreeMap::from([
+            (
+                "!1",
+                r#"distinct !DISubprogram(name: "run", scope: !6, file: !7)"#,
+            ),
+            (
+                "!2",
+                r#"distinct !DISubprogram(name: "run", linkageName: "_Z3runv.resume", scope: !6)"#,
+            ),
+        ]);
+        assert_eq!(
+            caller_frame_name("!dbg !1 {", "_Z3runv", &meta),
+            Some("run")
+        );
+        assert_eq!(
+            caller_frame_name("!dbg !2 {", "_Z3runv.resume", &meta),
+            Some("_Z3runv.resume")
+        );
+        assert_eq!(caller_frame_name("!dbg !2 {", "_Z3runv", &meta), None);
+        assert_eq!(caller_frame_name("!dbg !3 {", "_Z3runv", &meta), None);
+    }
+
     #[test]
     fn tls_rewrite_preserves_the_register() {
         assert!(tls_relaxed(&[0x4c, 0x8b, 0x35], &[0x49, 0xc7, 0xc6]));
