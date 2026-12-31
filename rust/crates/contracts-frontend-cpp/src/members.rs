@@ -4580,7 +4580,7 @@ fn walk_decl(
 fn inspect_chunk(
     root: &Path,
     part: &str,
-    files: &BTreeMap<&Path, crate::ast_json::OffsetIndex>,
+    files: &BTreeMap<PathBuf, crate::ast_json::OffsetIndex>,
     wanted: &BTreeMap<(PathBuf, u64, u64, u64), Option<&TargetBlock>>,
     state: &mut Extraction,
 ) -> Result<(), serde_json::Error> {
@@ -4670,6 +4670,103 @@ pub struct MemberBatch {
     pub boolean: BTreeMap<String, PrimaryBoolean>,
 }
 
+/// Incremental top-level AST chunk extractor for member projections, constructors,
+/// and pure-virtual dispatch declarations. Allows callers to share a single Clang
+/// `-ast-dump=json` stream across multiple extractors.
+pub struct MemberExtractor<'a> {
+    root: &'a Path,
+    wanted: BTreeMap<(PathBuf, u64, u64, u64), Option<&'a TargetBlock>>,
+    files: BTreeMap<PathBuf, crate::ast_json::OffsetIndex>,
+    state: Extraction,
+}
+
+impl<'a> MemberExtractor<'a> {
+    pub fn new(root: &'a Path, targets: &[&'a TargetBlock]) -> Self {
+        let mut wanted = BTreeMap::new();
+        for t in targets {
+            let loc = &t.bind.owner;
+            if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
+                wanted
+                    .entry((root.join(&loc.file), loc.line as u64, col, offset))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(*t));
+            }
+        }
+        let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
+            |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
+        ))
+        .into_iter()
+        .map(|(path, offsets)| (path.to_path_buf(), offsets))
+        .collect();
+        Self {
+            root,
+            wanted,
+            files,
+            state: Extraction::default(),
+        }
+    }
+
+    pub fn feed_chunk(&mut self, part: &str) -> std::io::Result<()> {
+        inspect_chunk(self.root, part, &self.files, &self.wanted, &mut self.state)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn finish(mut self) -> MemberBatch {
+        let mut primary = BTreeMap::new();
+        let mut canonical_reads = BTreeMap::new();
+        let mut empty = BTreeMap::new();
+        let mut boolean = BTreeMap::new();
+        for (id, op) in self.state.primary {
+            if !self.state.found.contains_key(&id) {
+                continue;
+            }
+            match op {
+                Some(primary::Operation::Canonical(pending)) => {
+                    canonical_reads.insert(id, *pending);
+                }
+                Some(primary::Operation::Read(read)) => {
+                    primary.insert(id, read);
+                }
+                Some(primary::Operation::Boolean(method)) => {
+                    boolean.insert(id, method);
+                }
+                Some(primary::Operation::Empty(method)) => {
+                    empty.insert(id, method);
+                }
+                None => {}
+            }
+        }
+        self.state
+            .constructors
+            .retain(|id, _| self.state.found.contains_key(id));
+        let mut dispatch = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        for (id, candidate) in self.state.dispatch {
+            if let Some(candidate) = candidate {
+                match candidate.split() {
+                    Ok(declaration) => {
+                        dispatch.insert(id, declaration);
+                    }
+                    Err(pending) => {
+                        aliases.insert(id, *pending);
+                    }
+                }
+            }
+        }
+        MemberBatch {
+            constructors: self.state.constructors,
+            dispatch,
+            aliases,
+            canonical_reads,
+            pending_exchange: self.state.pending_exchange,
+            members: self.state.found,
+            primary,
+            empty,
+            boolean,
+        }
+    }
+}
+
 /// Retain template evidence only for declarations that survived the full
 /// stream's ambiguity and specialization checks.
 pub fn extract_with_primary_methods<R: BufRead>(
@@ -4677,20 +4774,7 @@ pub fn extract_with_primary_methods<R: BufRead>(
     mut reader: R,
     targets: &[&TargetBlock],
 ) -> std::io::Result<MemberBatch> {
-    let mut wanted = BTreeMap::new();
-    for t in targets {
-        let loc = &t.bind.owner;
-        if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
-            wanted
-                .entry((root.join(&loc.file), loc.line as u64, col, offset))
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(*t));
-        }
-    }
-    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
-        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
-    ));
-    let mut state = Extraction::default();
+    let mut extractor = MemberExtractor::new(root, targets);
     let mut chunk = String::new();
     loop {
         let start = chunk.len();
@@ -4699,61 +4783,14 @@ pub fn extract_with_primary_methods<R: BufRead>(
         }
         let line = &chunk[start..];
         if line == "}\n" || line == "}" {
-            inspect_chunk(root, &chunk, &files, &wanted, &mut state)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            extractor.feed_chunk(&chunk)?;
             chunk.clear();
         }
     }
     if !chunk.trim().is_empty() {
-        inspect_chunk(root, &chunk, &files, &wanted, &mut state)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        extractor.feed_chunk(&chunk)?;
     }
-    let mut primary = BTreeMap::new();
-    let mut canonical_reads = BTreeMap::new();
-    let mut empty = BTreeMap::new();
-    let mut boolean = BTreeMap::new();
-    for (id, op) in state.primary {
-        if !state.found.contains_key(&id) {
-            continue;
-        }
-        match op {
-            Some(primary::Operation::Canonical(pending)) => {
-                canonical_reads.insert(id, *pending);
-            }
-            Some(primary::Operation::Read(read)) => {
-                primary.insert(id, read);
-            }
-            Some(primary::Operation::Boolean(method)) => {
-                boolean.insert(id, method);
-            }
-            Some(primary::Operation::Empty(method)) => {
-                empty.insert(id, method);
-            }
-            None => {}
-        }
-    }
-    state.constructors.retain(|id, _| state.found.contains_key(id));
-    let mut dispatch = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
-    for (id, candidate) in state.dispatch {
-        if let Some(candidate) = candidate {
-            match candidate.split() {
-                Ok(declaration) => { dispatch.insert(id, declaration); }
-                Err(pending) => { aliases.insert(id, *pending); }
-            }
-        }
-    }
-    Ok(MemberBatch {
-        constructors: state.constructors,
-        dispatch,
-        aliases,
-        canonical_reads,
-        pending_exchange: state.pending_exchange,
-        members: state.found,
-        primary,
-        empty,
-        boolean,
-    })
+    Ok(extractor.finish())
 }
 
 /// The namespace filter produces a stream of separate JSON objects. Decode
@@ -4763,24 +4800,17 @@ pub fn extract(
     ast: &str,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, Member>, serde_json::Error> {
-    let mut wanted = BTreeMap::new();
-    for t in targets {
-        let loc = &t.bind.owner;
-        if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
-            wanted
-                .entry((root.join(&loc.file), loc.line as u64, col, offset))
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(*t));
-        }
-    }
-    let files = crate::ast_json::OffsetIndex::by_file(wanted.iter().filter_map(
-        |((path, _, _, offset), slot)| slot.as_ref().map(|_| (path.as_path(), *offset)),
-    ));
-    let mut state = Extraction::default();
+    let mut extractor = MemberExtractor::new(root, targets);
     for part in ast.split_inclusive("\n}\n") {
-        inspect_chunk(root, part, &files, &wanted, &mut state)?;
+        inspect_chunk(
+            extractor.root,
+            part,
+            &extractor.files,
+            &extractor.wanted,
+            &mut extractor.state,
+        )?;
     }
-    Ok(state.found)
+    Ok(extractor.state.found)
 }
 
 #[cfg(test)]

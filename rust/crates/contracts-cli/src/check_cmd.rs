@@ -705,16 +705,23 @@ pub fn run<W1: Write, W2: Write>(
     // 5. Live libclang parse check:
     // - Explicit `--compilation-database` or `--libclang` MUST succeed fail-closed (exit 2 if missing/invalid).
     // - Otherwise, run automatically when both configured compile_commands and host libclang.so exist.
+    // - When `--changed-since` selected zero files (`skip_sidecar_scan`), never fall back to parsing every TU.
     let mut libclang_checked_tus = 0usize;
     let explicit_cc = args.compilation_database.is_some();
     let explicit_libclang = args.libclang.is_some();
+    let empty_changed_selection = args.changed_since.is_some() && target_paths.is_empty();
 
-    if explicit_libclang {
-        if let Err(e) = LibClang::load(args.libclang.as_deref()) {
-            let _ = writeln!(err, "contracts check: failed to load explicit --libclang: {e}");
-            return ExitCode::ToolOrIntegrityError;
+    let mut loaded_clang = if explicit_libclang {
+        match LibClang::load(args.libclang.as_deref()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let _ = writeln!(err, "contracts check: failed to load explicit --libclang: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let cc_candidate = args.compilation_database.clone().or_else(|| {
         cfg.as_ref().and_then(|c| {
@@ -757,19 +764,13 @@ pub fn run<W1: Write, W2: Write>(
             Err(_) => false,
         };
 
-        let should_run_libclang = db_present
+        let should_validate_db = db_present
             && (explicit_cc
-                || explicit_libclang
-                || LibClang::find_library_path(args.libclang.as_deref()).is_some());
+                || (!empty_changed_selection
+                    && (explicit_libclang
+                        || LibClang::find_library_path(args.libclang.as_deref()).is_some())));
 
-        if should_run_libclang {
-            let clang = match LibClang::load(args.libclang.as_deref()) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = writeln!(err, "contracts check: failed to load libclang: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
+        if should_validate_db {
             let scope = match ScopeFilter::new(
                 &repo_root,
                 source_roots.clone(),
@@ -793,83 +794,96 @@ pub fn run<W1: Write, W2: Write>(
                 }
             };
 
-            let profile_id = args
-                .profile
-                .clone()
-                .or_else(|| {
-                    cfg.as_ref()
-                        .and_then(|c| c.profiles.keys().next().cloned())
-                })
-                .unwrap_or_else(|| "c++23-dev".to_string());
-            let (dialect, mode) = cfg
-                .as_ref()
-                .and_then(|c| c.profiles.get(&profile_id))
-                .map(|p| {
-                    (
-                        p.std.clone().unwrap_or_else(|| "c++23".to_string()),
-                        p.mode.clone().unwrap_or_else(|| "dev".to_string()),
-                    )
-                })
-                .unwrap_or_else(|| ("c++23".to_string(), "dev".to_string()));
-            let spec = ProfileSpec::new(
-                profile_id,
-                dialect,
-                mode.clone(),
-                ProfileSpec::default_mode_flags(&mode),
-            );
+            if !empty_changed_selection {
+                let clang = match loaded_clang.take() {
+                    Some(c) => c,
+                    None => match LibClang::load(args.libclang.as_deref()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = writeln!(err, "contracts check: failed to load libclang: {e}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    },
+                };
 
-            let filter_set: BTreeSet<PathBuf> = target_paths
-                .iter()
-                .map(|p| {
-                    let abs = if p.is_absolute() {
-                        p.clone()
-                    } else {
-                        repo_root.join(p)
-                    };
-                    std::fs::canonicalize(&abs).unwrap_or(abs)
-                })
-                .collect();
+                let profile_id = args
+                    .profile
+                    .clone()
+                    .or_else(|| {
+                        cfg.as_ref()
+                            .and_then(|c| c.profiles.keys().next().cloned())
+                    })
+                    .unwrap_or_else(|| "c++23-dev".to_string());
+                let (dialect, mode) = cfg
+                    .as_ref()
+                    .and_then(|c| c.profiles.get(&profile_id))
+                    .map(|p| {
+                        (
+                            p.std.clone().unwrap_or_else(|| "c++23".to_string()),
+                            p.mode.clone().unwrap_or_else(|| "dev".to_string()),
+                        )
+                    })
+                    .unwrap_or_else(|| ("c++23".to_string(), "dev".to_string()));
+                let spec = ProfileSpec::new(
+                    profile_id,
+                    dialect,
+                    mode.clone(),
+                    ProfileSpec::default_mode_flags(&mode),
+                );
 
-            for entry in db.selected_entries(true) {
-                if !filter_set.is_empty() {
-                    let entry_canon = std::fs::canonicalize(&entry.file)
-                        .unwrap_or_else(|_| entry.file.clone());
-                    if !filter_set.contains(&entry_canon) {
-                        continue;
-                    }
-                }
-                match clang.extract_translation_unit(entry, &spec, &scope) {
-                    Ok(tu) => {
-                        libclang_checked_tus += 1;
-                        for diag in tu.diagnostics {
-                            if diag.severity >= 3 {
-                                let (file, line, col) = diag
-                                    .location
-                                    .map(|l| (l.file, l.line as usize, l.column as usize))
-                                    .unwrap_or_else(|| (tu.file.clone(), 1, 1));
-                                diagnostics.push(CheckDiagnostic {
-                                    severity: "error".to_string(),
-                                    rule_id: "libclang/parse-diagnostic".to_string(),
-                                    file,
-                                    line,
-                                    column: col,
-                                    message: diag.message,
-                                });
-                            }
+                let filter_set: BTreeSet<PathBuf> = target_paths
+                    .iter()
+                    .map(|p| {
+                        let abs = if p.is_absolute() {
+                            p.clone()
+                        } else {
+                            repo_root.join(p)
+                        };
+                        std::fs::canonicalize(&abs).unwrap_or(abs)
+                    })
+                    .collect();
+
+                for entry in db.selected_entries(true) {
+                    if !filter_set.is_empty() {
+                        let entry_canon = std::fs::canonicalize(&entry.file)
+                            .unwrap_or_else(|_| entry.file.clone());
+                        if !filter_set.contains(&entry_canon) {
+                            continue;
                         }
                     }
-                    Err(e) => {
-                        diagnostics.push(CheckDiagnostic {
-                            severity: "error".to_string(),
-                            rule_id: "libclang/parse-error".to_string(),
-                            file: entry
-                                .rel_path
-                                .clone()
-                                .unwrap_or_else(|| entry.file.display().to_string()),
-                            line: 1,
-                            column: 1,
-                            message: e.to_string(),
-                        });
+                    match clang.check_translation_unit_diagnostics(entry, &spec, &scope) {
+                        Ok(tu) => {
+                            libclang_checked_tus += 1;
+                            for diag in tu.diagnostics {
+                                if diag.severity >= 3 {
+                                    let (file, line, col) = diag
+                                        .location
+                                        .map(|l| (l.file, l.line as usize, l.column as usize))
+                                        .unwrap_or_else(|| (tu.file.clone(), 1, 1));
+                                    diagnostics.push(CheckDiagnostic {
+                                        severity: "error".to_string(),
+                                        rule_id: "libclang/parse-diagnostic".to_string(),
+                                        file,
+                                        line,
+                                        column: col,
+                                        message: diag.message,
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            diagnostics.push(CheckDiagnostic {
+                                severity: "error".to_string(),
+                                rule_id: "libclang/parse-error".to_string(),
+                                file: entry
+                                    .rel_path
+                                    .clone()
+                                    .unwrap_or_else(|| entry.file.display().to_string()),
+                                line: 1,
+                                column: 1,
+                                message: e.to_string(),
+                            });
+                        }
                     }
                 }
             }

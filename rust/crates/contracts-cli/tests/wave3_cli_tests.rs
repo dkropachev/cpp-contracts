@@ -694,3 +694,153 @@ fn review_cycle1_cli_rust_all_profiles_and_check_fail_closed_controls() {
         assert_eq!(sym_b, ExitCode::ToolOrIntegrityError);
     }
 }
+
+#[test]
+fn contracts_check_short_circuits_empty_changed_since_and_checks_parse_diagnostics() {
+    if LibClang::find_library_path(None).is_none() {
+        if std::env::var("LIBCLANG_LIBRARY").is_ok() {
+            panic!("LIBCLANG_LIBRARY is set but LibClang::find_library_path returned None");
+        }
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_s = root.to_str().unwrap();
+
+    let (init_code, _, init_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "init",
+        "--lang",
+        "cpp",
+        "--build",
+        "cmake",
+        "--name",
+        "check_empty_sel",
+    ]);
+    assert_eq!(init_code, ExitCode::Pass, "err={init_err}");
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("build/dev")).unwrap();
+    // Deliberately include a broken TU in compile_commands.json: if `--changed-since HEAD`
+    // (empty selection) fell back to checking all TUs, this would fail instead of checking 0 TUs!
+    fs::write(root.join("src/clean.cc"), "int clean_ok() noexcept { return 1; }\n").unwrap();
+    fs::write(root.join("src/broken.cc"), "int broken() { return missing_ident; }\n").unwrap();
+
+    let cc_path = root.join("build/dev/compile_commands.json");
+    fs::write(
+        &cc_path,
+        serde_json::to_string_pretty(&json!([
+            {
+                "directory": root_s,
+                "file": "src/clean.cc",
+                "arguments": ["/usr/local/bin/clang++", "-std=c++23", "-c", "src/clean.cc"]
+            },
+            {
+                "directory": root_s,
+                "file": "src/broken.cc",
+                "arguments": ["/usr/local/bin/clang++", "-std=c++23", "-c", "src/broken.cc"]
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    git_cmd(root, &["init"]);
+    git_cmd(root, &["config", "user.email", "test@example.com"]);
+    git_cmd(root, &["config", "user.name", "Test"]);
+    git_cmd(root, &["add", "."]);
+    git_cmd(root, &["commit", "-m", "initial"]);
+
+    // 1. Empty `--changed-since HEAD` must NOT fall back to extracting every eligible TU!
+    let (empty_code, empty_out, empty_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "check",
+        "--changed-since",
+        "HEAD",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(empty_code, ExitCode::Pass, "out={empty_out}\nerr={empty_err}");
+    let empty_j: Value = serde_json::from_str(&empty_out).unwrap();
+    assert_eq!(empty_j["libclang_checked_tus"], 0);
+    assert_eq!(empty_j["error_count"], 0);
+
+    // 2. Empty `--changed-since HEAD` with explicit valid `--compilation-database` also checks 0 TUs.
+    let (empty_cc_code, empty_cc_out, empty_cc_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "check",
+        "--changed-since",
+        "HEAD",
+        "--compilation-database",
+        cc_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        empty_cc_code,
+        ExitCode::Pass,
+        "out={empty_cc_out}\nerr={empty_cc_err}"
+    );
+    let empty_cc_j: Value = serde_json::from_str(&empty_cc_out).unwrap();
+    assert_eq!(empty_cc_j["libclang_checked_tus"], 0);
+
+    // 3. Explicit invalid `--compilation-database` still fails closed (exit 2) even on empty selection.
+    let bad_cc = root.join("build/bad_cc.json");
+    fs::write(&bad_cc, "not json").unwrap();
+    let (bad_cc_code, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "check",
+        "--changed-since",
+        "HEAD",
+        "--compilation-database",
+        bad_cc.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_cc_code, ExitCode::ToolOrIntegrityError);
+
+    // 4. Targeting only `src/clean.cc` passes via lightweight parse check.
+    let (clean_code, clean_out, clean_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "check",
+        "src/clean.cc",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(clean_code, ExitCode::Pass, "out={clean_out}\nerr={clean_err}");
+    let clean_j: Value = serde_json::from_str(&clean_out).unwrap();
+    assert_eq!(clean_j["libclang_checked_tus"], 1);
+    assert_eq!(clean_j["error_count"], 0);
+
+    // 5. Targeting `src/broken.cc` reports `libclang/parse-diagnostic` and exits 1.
+    let (broken_code, broken_out, broken_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "check",
+        "src/broken.cc",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        broken_code,
+        ExitCode::GateFailed,
+        "out={broken_out}\nerr={broken_err}"
+    );
+    let broken_j: Value = serde_json::from_str(&broken_out).unwrap();
+    assert_eq!(broken_j["libclang_checked_tus"], 1);
+    assert!(broken_j["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["rule_id"] == "libclang/parse-diagnostic"));
+}
