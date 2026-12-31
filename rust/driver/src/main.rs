@@ -4828,12 +4828,58 @@ fn analyze_mir_intervals<'tcx>(
                     if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
                         let krate = tcx.crate_name(callee_id.krate);
                         let path = tcx.def_path_str(*callee_id);
-                        if matches!(krate.as_str(), "core" | "alloc")
-                            && path.contains("NonZero")
-                            && path.ends_with("::get")
-                            && refined.lo == 0
-                        {
-                            refined.lo = 1;
+                        if matches!(krate.as_str(), "core" | "alloc" | "std") {
+                            if path.contains("NonZero")
+                                && path.ends_with("::get")
+                                && refined.lo == 0
+                            {
+                                refined.lo = 1;
+                            } else if (path.ends_with("::leading_zeros")
+                                || path.ends_with("::leading_ones")
+                                || path.ends_with("::trailing_zeros")
+                                || path.ends_with("::trailing_ones")
+                                || path.ends_with("::count_ones")
+                                || path.ends_with("::count_zeros")
+                                || path.ends_with("::intrinsics::ctlz")
+                                || path.ends_with("::intrinsics::ctlz_nonzero")
+                                || path.ends_with("::intrinsics::cttz")
+                                || path.ends_with("::intrinsics::cttz_nonzero")
+                                || path.ends_with("::intrinsics::ctpop"))
+                                && args.len() == 1
+                            {
+                                let arg_ty = args[0].node.ty(body, tcx);
+                                let width = match arg_ty.kind() {
+                                    TyKind::Int(i) => Some(i.bit_width()),
+                                    TyKind::Uint(u) => Some(u.bit_width()),
+                                    _ => None,
+                                };
+                                if let Some(bits) = width {
+                                    let bits =
+                                        bits.unwrap_or(tcx.data_layout.pointer_size().bits());
+                                    refined.lo = refined.lo.max(0);
+                                    refined.hi = refined.hi.min(i128::from(bits));
+                                }
+                            } else if path.ends_with("::saturating_sub") && args.len() == 2 {
+                                if let (Some(a_iv), Some(b_iv)) = (
+                                    eval_operand_interval(tcx, body, &state, &args[0].node),
+                                    eval_operand_interval(tcx, body, &state, &args[1].node),
+                                ) {
+                                    refined.lo =
+                                        a_iv.lo.saturating_sub(b_iv.hi).clamp(tb.lo, tb.hi);
+                                    refined.hi =
+                                        a_iv.hi.saturating_sub(b_iv.lo).clamp(tb.lo, tb.hi);
+                                }
+                            } else if path.ends_with("::saturating_add") && args.len() == 2 {
+                                if let (Some(a_iv), Some(b_iv)) = (
+                                    eval_operand_interval(tcx, body, &state, &args[0].node),
+                                    eval_operand_interval(tcx, body, &state, &args[1].node),
+                                ) {
+                                    refined.lo =
+                                        a_iv.lo.saturating_add(b_iv.lo).clamp(tb.lo, tb.hi);
+                                    refined.hi =
+                                        a_iv.hi.saturating_add(b_iv.hi).clamp(tb.lo, tb.hi);
+                                }
+                            }
                         }
                     }
                     state.insert_bound(IntervalPlace::Local(destination.local), refined);
@@ -5556,10 +5602,41 @@ fn extract_mir_safety<'tcx>(
                                 ("arg_rels", Json::Arr(arg_rels)),
                             ]));
                         }
+                        // The sysroot can compile a panic branch into a helper without
+                        // available MIR. Check the resolved method and receiver type
+                        // here so an opaque helper cannot hide a zero-size call.
+                        let method = tcx.opt_item_name(*callee_id);
+                        let method = method.as_ref().map(|name| name.as_str()).unwrap_or("");
+                        let core_binary = args.len() == 2 && callee_krate.as_str() == "core";
+                        let needs_positive_size = core_binary
+                            && matches!(
+                                args[0].node.ty(body, tcx).peel_refs().kind(),
+                                TyKind::Slice(_)
+                            )
+                            && matches!(
+                                method,
+                                "windows"
+                                    | "chunks"
+                                    | "chunks_exact"
+                                    | "chunks_mut"
+                                    | "chunks_exact_mut"
+                                    | "rchunks"
+                                    | "rchunks_exact"
+                                    | "rchunks_mut"
+                                    | "rchunks_exact_mut"
+                            );
+                        let scales_duration = core_binary
+                            && method == "mul_f64"
+                            && matches!(args[0].node.ty(body, tcx).kind(), TyKind::Adt(adt, _)
+                                if tcx.def_path_str(adt.did()) == "std::time::Duration"
+                                    || tcx.def_path_str(adt.did()) == "core::time::Duration");
                         // B-3 (#501) + WS-2: Relational/interval precondition discharge for
                         // `split_at`/`split_at_mut` (`mid <= slice.len`) and non-zero chunk/window
                         // slice iterators (`windows`, `chunks*`, `rchunks*` with `size >= 1`).
-                        let rel_discharged_slice_op = exit_states.get(&bb).is_some_and(|st| {
+                        let discharged_sysroot_op = exit_states.get(&bb).is_some_and(|st| {
+                            if !matches!(callee_krate.as_str(), "core" | "alloc" | "std") {
+                                return false;
+                            }
                             if (display_path.ends_with("::split_at")
                                 || display_path.ends_with("::split_at_mut"))
                                 && args.len() == 2
@@ -5577,34 +5654,42 @@ fn extract_mir_safety<'tcx>(
                                     }
                                 }
                             }
-                            if (display_path.ends_with("::windows")
-                                || display_path.ends_with("::chunks")
-                                || display_path.ends_with("::chunks_exact")
-                                || display_path.ends_with("::chunks_mut")
-                                || display_path.ends_with("::chunks_exact_mut")
-                                || display_path.ends_with("::rchunks")
-                                || display_path.ends_with("::rchunks_exact")
-                                || display_path.ends_with("::rchunks_mut")
-                                || display_path.ends_with("::rchunks_exact_mut"))
-                                && args.len() == 2
-                            {
+                            if needs_positive_size {
                                 return eval_operand_interval(tcx, body, st, &args[1].node)
                                     .is_some_and(|iv| iv.lo >= 1);
                             }
+                            if (display_path.ends_with("::wrapping_div")
+                                || display_path.ends_with("::wrapping_rem")
+                                || display_path.ends_with("::wrapping_div_euclid")
+                                || display_path.ends_with("::wrapping_rem_euclid"))
+                                && args.len() == 2
+                            {
+                                return eval_operand_interval(tcx, body, st, &args[1].node)
+                                    .is_some_and(|iv| iv.lo > 0 || iv.hi < 0);
+                            }
+                            if display_path.ends_with("::from_str_radix") && args.len() == 2 {
+                                return eval_operand_interval(tcx, body, st, &args[1].node)
+                                    .is_some_and(|iv| iv.lo >= 2 && iv.hi <= 36);
+                            }
                             false
                         });
-                        if rel_discharged_slice_op {
+                        if discharged_sysroot_op {
                             verified_sysroot_callees.insert(display_path.clone());
                             verified_sysroot_callees.insert(qname.clone());
                         } else {
                             callees.insert(display_path.clone());
                             callee_qualified_names.insert(qname.clone());
-                            match safety_analysis::classify_sysroot_callee_mir(
-                                tcx,
-                                *callee_id,
-                                sysroot_cache,
-                                0,
-                            ) {
+                            let class = if needs_positive_size || scales_duration {
+                                safety_analysis::SysrootCalleeClass::KnownMayPanic
+                            } else {
+                                safety_analysis::classify_sysroot_callee_mir(
+                                    tcx,
+                                    *callee_id,
+                                    sysroot_cache,
+                                    0,
+                                )
+                            };
+                            match class {
                                 safety_analysis::SysrootCalleeClass::PanicFree => {
                                     verified_sysroot_callees.insert(display_path);
                                     verified_sysroot_callees.insert(qname);
@@ -5676,6 +5761,9 @@ fn extract_mir_safety<'tcx>(
         }
     }
 
+    // A discharged call site cannot excuse another call to the same method.
+    verified_sysroot_callees.retain(|name| !known_panicking_sysroot_callees.contains(name));
+
     let extract_child = |local: LocalDefId,
                          child_is_coro: bool,
                          sysroot_cache: &mut HashMap<
@@ -5684,28 +5772,33 @@ fn extract_mir_safety<'tcx>(
     >| {
         let def_path = tcx.def_path_str(local.to_def_id());
         let mir = tcx.mir_drops_elaborated_and_const_checked(local);
-        if mir.is_stolen() {
-            Json::obj(vec![
+        // rustc may already have consumed the pre-optimization child body.
+        let borrowed;
+        let child_body = if !mir.is_stolen() {
+            borrowed = mir.borrow();
+            &*borrowed
+        } else if tcx.is_mir_available(local.to_def_id()) {
+            tcx.optimized_mir(local.to_def_id())
+        } else {
+            return Json::obj(vec![
                 ("def_path", Json::Str(def_path)),
                 ("missing", Json::Bool(true)),
-            ])
-        } else {
-            let child_body = mir.borrow();
-            let child = extract_mir_safety(
-                tcx,
-                local,
-                &child_body,
-                BodyFacts::collect(tcx, local, &child_body),
-                if child_is_coro { contract_docs } else { &[] },
-                sysroot_cache,
-                extern_contracts,
-                child_is_coro,
-            );
-            Json::obj(vec![
-                ("def_path", Json::Str(def_path)),
-                ("mir_safety", child),
-            ])
-        }
+            ]);
+        };
+        let child = extract_mir_safety(
+            tcx,
+            local,
+            child_body,
+            BodyFacts::collect(tcx, local, child_body),
+            if child_is_coro { contract_docs } else { &[] },
+            sysroot_cache,
+            extern_contracts,
+            child_is_coro,
+        );
+        Json::obj(vec![
+            ("def_path", Json::Str(def_path)),
+            ("mir_safety", child),
+        ])
     };
 
     let closure_entries: Vec<Json> = closures

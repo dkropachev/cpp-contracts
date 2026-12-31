@@ -485,6 +485,110 @@ fn real_cargo_wrapper() {
         let report = execute_driver_plan(&plan, "dev").unwrap();
         check_live_receipt(&report);
     }
+
+    // Exercise real, merged return blocks in both extraction modes.
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+        pub struct Stalled(pub u8);
+        impl Iterator for Stalled {
+            type Item = Result<u8, ()>;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0 == 0 { return None; }
+                if self.0 == 1 { return Some(Err(())); }
+                self.0 -= 1;
+                Some(Ok(self.0))
+            }
+        }
+        pub struct Advancing(pub u8);
+        impl Iterator for Advancing {
+            type Item = Result<u8, ()>;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0 == 0 { return Some(Ok(0)); }
+                self.0 -= 1;
+                Some(Err(()))
+            }
+        }
+        pub fn maybe_write(value: &mut u8, input: Result<u8, ()>) -> Result<(), ()> {
+            *value = input?;
+            Ok(())
+        }
+        pub fn commit(out: &mut Vec<u8>, x: Result<u8, ()>) -> Result<(), ()> {
+            out.push(x?);
+            Ok(())
+        }
+        pub fn dirty(out: &mut Vec<u8>, x: Result<(), ()>) -> Result<(), ()> {
+            out.push(1);
+            x?;
+            Ok(())
+        }
+        pub async fn nested(x: Option<u8>) -> u8 {
+            std::future::ready(()).await;
+            x.unwrap()
+        }
+        pub fn bad_window(x: &[u8]) -> usize {
+            let _ = x.windows(2);
+            x.windows(0).count()
+        }
+        pub fn good_window(x: &[u8]) -> usize { x.windows(2).count() }
+        pub fn scale(delay: std::time::Duration, factor: f64) -> std::time::Duration {
+            delay.mul_f64(factor)
+        }
+    "#,
+    )
+    .unwrap();
+    for mode in [DriverMode::Build, DriverMode::Check] {
+        let cfg = DriverConfig {
+            mode,
+            ..cfg.clone()
+        };
+        let plan =
+            build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        let safety = |part: &str| {
+            &report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.contains(part))
+                .unwrap_or_else(|| panic!("no extracted function matching {part}"))
+                .mir_safety
+        };
+        assert_eq!(
+            safety("Stalled")["iterator_progress"]["stalls_on_err"],
+            true
+        );
+        assert_eq!(
+            safety("Advancing")["iterator_progress"]["stalls_on_err"],
+            false
+        );
+        assert_eq!(
+            safety("maybe_write")["iterator_progress"]["any_err_preserves_receiver"],
+            true
+        );
+        for (name, expected) in [("commit", true), ("dirty", false)] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(facts["err_rolls_back_mut_buffers"]["out"], expected, "{facts}");
+        }
+        let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
+        assert!(child["callees"].to_string().contains("unwrap"), "{child}");
+        assert!(safety("good_window")["verified_sysroot_callees"]
+            .to_string()
+            .contains("windows"));
+        assert!(!safety("bad_window")["verified_sysroot_callees"]
+            .to_string()
+            .contains("windows"));
+        assert!(safety("scale")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("mul_f64"));
+        assert!(
+            safety("bad_window")["known_panicking_sysroot_callees"]
+                .to_string()
+                .contains("windows"),
+            "{}",
+            safety("bad_window")
+        );
+    }
 }
 
 fn check_live_receipt(report: &RustExtractionReport) {

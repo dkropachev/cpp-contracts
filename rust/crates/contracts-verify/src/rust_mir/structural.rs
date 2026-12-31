@@ -637,7 +637,7 @@ fn is_panicking_callee(callee: &str) -> bool {
         || callee.ends_with("::expect")
         || callee.ends_with("::expect_err")
         || callee.ends_with("::panic")
-        || callee.ends_with("::abort")
+        || matches!(callee, "std::process::abort" | "core::intrinsics::abort")
         || callee.ends_with("::assert_failed")
         || callee.ends_with("::Index::index")
         || callee.ends_with("::IndexMut::index_mut")
@@ -715,7 +715,8 @@ fn audit_effects_graph(
 }
 
 fn is_forbidden_even_under_unwind(callee: &str) -> bool {
-    callee.ends_with("::unreachable_unchecked") || callee.ends_with("::abort")
+    callee.ends_with("::unreachable_unchecked")
+        || matches!(callee, "std::process::abort" | "core::intrinsics::abort")
 }
 
 /// A-2 (#497): Validate every `std::mem::forget` site in `mir_safety.mem_forget_paths`.
