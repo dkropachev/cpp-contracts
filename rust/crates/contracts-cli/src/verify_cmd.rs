@@ -679,23 +679,7 @@ fn select_feature_plan_profiles(
     ))
 }
 
-fn shard_feature_plan_requests<T>(requests: Vec<T>, shard: Option<&str>) -> Result<Vec<T>, String> {
-    let Some(spec) = shard else {
-        return Ok(requests);
-    };
-    let (k, n) = parse_shard_spec(spec)?;
-    let selected: Vec<T> = requests
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, item)| (idx % n == k - 1).then_some(item))
-        .collect();
-    if selected.is_empty() {
-        return Err(format!(
-            "--shard `{spec}` selected 0 feature-plan cells; reduce shard count N"
-        ));
-    }
-    Ok(selected)
-}
+mod feature_plan;
 
 fn verify_rust_manifest(
     cli: &Cli,
@@ -779,7 +763,6 @@ fn verify_rust_manifest(
         // With Cargo unification probes disabled, only fingerprints and labels
         // depend on the profile. Share just the projected requests for this run.
         let planned = crate::features_cmd::compute_feature_plan_cells(cli, root, &profiles[0].0)?;
-        let planned = shard_feature_plan_requests(planned, args.shard.as_deref())?;
         (profiles, planned)
     } else {
         if args.shard.is_some() {
@@ -795,13 +778,14 @@ fn verify_rust_manifest(
             vec![(args.features.clone(), args.no_default_features)],
         )
     };
-    let cell_count = profiles
-        .len()
-        .checked_mul(requests.len())
-        .ok_or("Rust feature plan cell count overflow")?;
-    let run_cells = profiles
-        .iter()
-        .flat_map(|profile| requests.iter().map(move |request| (profile, request)));
+    let run_cells = feature_plan::plan(
+        &profiles,
+        &requests,
+        &targets,
+        loaded_cfg,
+        args.shard.as_deref(),
+    )?;
+    let cell_count = run_cells.len();
 
     let work_dir =
         tempfile::tempdir().map_err(|e| format!("failed to create extraction tempdir: {e}"))?;
@@ -829,21 +813,10 @@ fn verify_rust_manifest(
     let mut cell_summaries: Vec<String> = Vec::new();
     let mut verified_dep_crates = BTreeSet::new();
     let mut built_in_shared: BTreeSet<(String, String)> = BTreeSet::new();
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    struct TargetBuildKey {
-        cargo_profile: String,
-        pkg: String,
-        target_label: String,
-        pkg_features: Vec<String>,
-        no_default: bool,
-        cfgs: Vec<String>,
-        rustflags: Vec<String>,
-    }
-    let mut verified_target_builds: BTreeSet<TargetBuildKey> = BTreeSet::new();
 
-    for (cell_idx, ((prof_label, cargo_profile), (cell_features, cell_no_default))) in
-        run_cells.enumerate()
-    {
+    for (cell_idx, cell) in run_cells.into_iter().enumerate() {
+        let (prof_label, cargo_profile) = &profiles[cell.profile];
+        let (cell_features, cell_no_default) = &requests[cell.request];
         let profile_target_dir = shared_target_root.join(cargo_profile);
         fs::create_dir_all(&shared_target_root).map_err(|e| {
             format!(
@@ -868,44 +841,8 @@ fn verify_rust_manifest(
             .map(|p| p.rustflags.clone())
             .unwrap_or_default();
 
-        for (target_idx, (pkg, target_kind, req_feats)) in targets.iter().enumerate() {
-            let mut pkg_features: Vec<String> = cell_features
-                .iter()
-                .filter_map(|f| match f.split_once('/') {
-                    Some((p, feat)) if p == pkg => Some(feat.to_string()),
-                    Some(_) => None,
-                    None => Some(f.clone()),
-                })
-                .collect();
-            if !req_feats.is_empty() {
-                let all_satisfied = req_feats.iter().all(|rf| pkg_features.contains(rf));
-                if !all_satisfied {
-                    if args.feature_plan && cell_idx + 1 < cell_count {
-                        continue;
-                    }
-                    for rf in req_feats {
-                        if !pkg_features.contains(rf) {
-                            pkg_features.push(rf.clone());
-                        }
-                    }
-                }
-            }
-            pkg_features.sort();
-            pkg_features.dedup();
-            if args.feature_plan {
-                let build_key = TargetBuildKey {
-                    cargo_profile: cargo_profile.clone(),
-                    pkg: pkg.clone(),
-                    target_label: target_kind.label(),
-                    pkg_features: pkg_features.clone(),
-                    no_default: *cell_no_default,
-                    cfgs: cell_cfgs.clone(),
-                    rustflags: cell_rustflags.clone(),
-                };
-                if !verified_target_builds.insert(build_key) {
-                    continue;
-                }
-            }
+        for (target_idx, pkg_features) in cell.builds {
+            let (pkg, target_kind, _) = &targets[target_idx];
             // Always clean only `pkg` when reusing a shared target dir so `RUSTC_WRAPPER`
             // emits a fresh MIR extraction receipt with this cell's nonce while keeping
             // all compiled external dependencies warm in `profile_target_dir`.
@@ -1555,7 +1492,7 @@ required-features = ["extra"]
     }
 
     #[test]
-    fn feature_plan_profile_selection_and_sharding_partition_disjointly() {
+    fn feature_plan_selects_profiles_and_delegates_shard() {
         let configured = vec![
             ("rust-dev".to_string(), "dev".to_string()),
             ("rust-release".to_string(), "release".to_string()),
@@ -1577,19 +1514,6 @@ required-features = ["extra"]
         for bad in ["0/2", "3/2", "1/0", "abc", "1/", "/2"] {
             assert!(parse_shard_spec(bad).is_err(), "expected error for {bad}");
         }
-
-        let all: Vec<usize> = (0..45).collect();
-        let s1 = shard_feature_plan_requests(all.clone(), Some("1/3")).unwrap();
-        let s2 = shard_feature_plan_requests(all.clone(), Some("2/3")).unwrap();
-        let s3 = shard_feature_plan_requests(all.clone(), Some("3/3")).unwrap();
-        assert_eq!(s1.len(), 15);
-        assert_eq!(s2.len(), 15);
-        assert_eq!(s3.len(), 15);
-        let mut combined: Vec<usize> = [s1, s2, s3].concat();
-        combined.sort();
-        assert_eq!(combined, all);
-
-        assert!(shard_feature_plan_requests(vec![1usize], Some("2/2")).is_err());
 
         let tmp = tempfile::tempdir().unwrap();
         let cli = Cli::try_parse_from([

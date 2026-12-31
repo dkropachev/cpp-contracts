@@ -238,8 +238,20 @@ When `--manifest-path <Cargo.toml>` is supplied, `contracts verify` invokes the 
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
 `--budget-report`, including on warm runs. With `--feature-plan`, verification plans
-feature requests once per invocation and extracts each profile and feature combination
-separately.
+feature requests once per invocation. It projects features onto each Cargo target
+and compares builds by target, package features, Cargo profile, default feature
+mode, cfgs and Rust flags.
+
+Use `--feature-plan --shard K/N` with the same inputs on all N workers, numbered
+from 1. The planner starts with N round-robin partitions. It deduplicates
+binaries, examples and benchmarks across partitions. It deduplicates libraries
+within each partition so a caller and its library callees still have fresh MIR
+in the same cell for call graph analysis. It schedules whole cells on workers,
+assigning the largest groups first, balancing variants of each target
+and then total builds. Use at most as many workers as there are nonempty groups.
+For targets with Cargo `required-features`, the final N requests of the last
+profile also enable any missing required features. Changing N can therefore
+change the extra variants checked for these targets.
 
 Within one Rust verification run, targets that generate identical AnTT projects
 share a successful dual-kernel check. The comparison includes all source files,

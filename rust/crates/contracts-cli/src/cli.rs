@@ -766,7 +766,7 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub feature_plan: bool,
 
-    /// Optional deterministic 1-indexed shard `K/N` (`1 <= K <= N`) for partitioning `--feature-plan` cells across parallel CI workers
+    /// Optional deterministic 1-indexed shard `K/N` (`1 <= K <= N`) for balancing Cargo builds across `--feature-plan` workers
     #[arg(long)]
     pub shard: Option<String>,
 
