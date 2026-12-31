@@ -33,7 +33,7 @@ mod receipt;
 pub use receipt::{
     parse_driver_output, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
     ProgressClauseSpec, RawDriverExtraction, RawRustFunction, RustDefinition,
-    RustExtractionReport, Translation, UnsafeBoundarySpec,
+    RustExtractionReport, RustInventoryArtifact, Translation, UnsafeBoundarySpec,
 };
 
 /// Native Rust frontend implementation version.
