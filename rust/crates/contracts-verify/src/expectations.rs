@@ -757,6 +757,9 @@ impl CompilationInputs {
 
 #[derive(Debug, serde::Serialize)]
 pub struct TransitionWitnesses {
+    pub premises: Option<BTreeMap<String, ConcreteValue>>,
+    pub trigger: Option<BTreeMap<String, ConcreteValue>>,
+    pub exhaustive: bool,
     pub satisfying: Option<BTreeMap<String, ConcreteValue>>,
     pub non_vacuity: Option<BTreeMap<String, ConcreteValue>>,
 }
@@ -832,6 +835,9 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
         .iter()
         .map(|(k, t)| (k.clone(), VcType::from_shared(t)))
         .collect::<std::collections::BTreeMap<_, _>>();
+    let mut premise_witness = None;
+    let mut trigger_witness = None;
+    let mut exhaustive = free.values().all(VcType::is_bool);
     let mut yes = None;
     let mut no = None;
     // Bound the search, never infer unsatisfiability from exhaustion.
@@ -839,7 +845,10 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
     let size = free.values().fold(1usize, |n, t| {
         n.saturating_mul(if t.is_bool() { 2 } else { samples.len() })
     });
-    for mut i in 0..size.min(65536) {
+    exhaustive &= size <= 65536;
+    let (trigger,assumptions) = premises.split_last().ok_or("missing trigger")?;
+    for index in 0..size.min(65536) {
+        let mut i = index;
         let mut model = ConcreteModel::new();
         for (name, ty) in &free {
             let value = if ty.is_bool() {
@@ -853,16 +862,35 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
             };
             model.values.insert(name.clone(), value);
         }
-        match eval_vc_under_model(&premises, &goal, &free, &model) {
+        match eval_vc_under_model(assumptions, trigger, &free, &model) {
+            ModelEvalOutcome::PremisesNotSatisfied => continue,
+            ModelEvalOutcome::Indeterminate => {
+                exhaustive = false;
+                continue;
+            }
+            ModelEvalOutcome::ViolatesGoal => {
+                premise_witness.get_or_insert_with(|| model.values.clone());
+                continue;
+            }
+            ModelEvalOutcome::SatisfiesGoal => {
+                premise_witness.get_or_insert_with(|| model.values.clone());
+                trigger_witness.get_or_insert_with(|| model.values.clone());
+            }
+        }
+        match eval_vc_under_model(&[], &goal, &free, &model) {
             ModelEvalOutcome::SatisfiesGoal => yes = Some(model.values),
             ModelEvalOutcome::ViolatesGoal => no = Some(model.values),
-            _ => continue,
+            _ => exhaustive = false,
         }
         if yes.is_some() && no.is_some() {
+            exhaustive &= index == size - 1;
             break;
         }
     }
     Ok(TransitionWitnesses {
+        premises: premise_witness,
+        trigger: trigger_witness,
+        exhaustive,
         satisfying: yes,
         non_vacuity: no,
     })
