@@ -14,7 +14,7 @@ use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use super::cache::RustMirProofCache;
+use super::cache::{non_feature_cfgs, RustMirProofCache};
 use crate::classify::{build_progress_record, validate_target_verdict};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
@@ -133,6 +133,7 @@ fn verify_one_with_cache<E: AnTTExecutor>(
     report: &RustExtractionReport,
     engine: &VerificationEngine<E>,
     cache: Option<&RustMirProofCache>,
+    extra_cfgs: &[(&str, Option<&str>)],
 ) -> Result<TargetVerdict, VerifyError> {
     if let Some(store) = cache {
         // Pending definitions always produce a fresh Unproved verdict. Invalid
@@ -142,7 +143,7 @@ fn verify_one_with_cache<E: AnTTExecutor>(
             store.record_miss();
             return Ok(verdict);
         }
-        let key = store.compute_key(def, report)?;
+        let key = store.compute_key_with_cfgs(def, report, extra_cfgs)?;
         if let Some(mut cached) = store.lookup(&key)? {
             cached.target_id = def.id.clone();
             store.record_hit();
@@ -407,11 +408,16 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         max_workers.min(selected.len())
     };
 
+    let extra_cfgs = if cache.is_some() && !is_dep_crate && annotated_count > 0 {
+        non_feature_cfgs(report)
+    } else {
+        Vec::new()
+    };
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
             verify_one_dep_definition(def, report, engine)
         } else {
-            verify_one_with_cache(def, report, engine, cache)
+            verify_one_with_cache(def, report, engine, cache, &extra_cfgs)
         }
     };
 
@@ -886,9 +892,82 @@ mod tests {
             .unwrap()
             .clone();
         def.function_index = report.extraction.functions.len();
-        let err = verify_one_with_cache(&def, &report, &engine, Some(&cache)).unwrap_err();
+        let err = verify_one_with_cache(&def, &report, &engine, Some(&cache), &[]).unwrap_err();
         assert!(matches!(err, VerifyError::RustMir(msg) if msg.contains("out-of-bounds")));
         assert_eq!(cache.stats(0).total_targets, 0);
+    }
+
+    #[test]
+    fn batch_cache_keys_track_non_feature_cfgs_per_report() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+
+        let check_batch = |report: &RustExtractionReport, hits| {
+            cache.reset_stats();
+            verify_rust_extraction_verdicts(report, &engine, None, Some(&cache)).unwrap();
+            assert_eq!(cache.stats(0).cache_hits, hits);
+            for def in report.units.iter().filter(|def| def.annotation.is_some()) {
+                let key = cache.compute_key(def, report).unwrap();
+                assert!(cache.lookup(&key).unwrap().is_some());
+            }
+        };
+
+        check_batch(&report, 0);
+        report
+            .extraction
+            .cfg
+            .push(("feature".into(), Some("extra".into())));
+        check_batch(&report, 3);
+        report.extraction.cfg.push(("custom".into(), None));
+        check_batch(&report, 0);
+        report
+            .extraction
+            .cfg
+            .push(("custom".into(), Some("value".into())));
+        check_batch(&report, 0);
+    }
+
+    #[test]
+    fn cache_rejects_invalid_receipts_on_store_and_inside_resealed_records() {
+        let report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+        let key = cache.compute_key(&report.units[0], &report).unwrap();
+        verify_rust_extraction_verdicts(&report, &engine, Some("good_inc"), Some(&cache)).unwrap();
+        let mut verdict = cache.lookup(&key).unwrap().unwrap();
+        verdict.antt_receipt.as_mut().unwrap().receipt_sha256 = sha256_bytes(b"corrupted");
+        assert!(matches!(
+            cache.store(&key, &verdict),
+            Err(VerifyError::AnTT(_))
+        ));
+        assert!(cache.lookup(&key).unwrap().is_some());
+
+        let hex = key.strip_prefix("rmc:v1:").unwrap();
+        let path = cache
+            .store_dir()
+            .join(&hex[..2])
+            .join(format!("{hex}.json"));
+        let mut record = json!({"cache_key": key, "schema_version": 1, "verdict": verdict});
+        let digest = contracts_schema::canonical_json_sha256(&record).unwrap();
+        record["record_sha256"] = json!(digest);
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            cache.lookup(&key),
+            Err(VerifyError::IntegrityViolation(msg)) if msg.contains("receipt_sha256 mismatch")
+        ));
     }
 
     #[test]
