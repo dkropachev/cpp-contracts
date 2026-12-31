@@ -224,7 +224,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     &Default::default(),
                     &flags,
                 )?;
-                if *all_profiles {
+                if *all_profiles && !matches!(stage, Stage::Approvals | Stage::Verify) {
                     let covered: std::collections::BTreeSet<_> = assessment.results.iter()
                         .filter_map(|r| r["expectation"]["profiles"].as_array())
                         .flatten().filter_map(serde_json::Value::as_str).collect();

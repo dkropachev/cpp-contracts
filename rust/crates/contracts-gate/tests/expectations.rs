@@ -59,6 +59,25 @@ fn review_binds_semantics_scope_and_evidence() {
 }
 
 #[test]
+fn release_requires_coverage_of_every_project_profile_and_the_trusted_scope() {
+    let (repo, _) = candidate();
+    let profiles = serde_json::from_value(json!({"debug":{},"release":{}})).unwrap();
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    let mut integration = integration(&"a".repeat(64));
+    integration.accepted.clear();
+    let run = |stage| assess(repo.path(), &profiles, Some(policy.path()), stage);
+    fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
+    for stage in [Stage::Verify, Stage::Approvals] {
+        let result = run(stage).unwrap();
+        assert!(result.gaps.iter().any(|g|g=="no expectations cover profile release"));
+        assert!(result.gaps.iter().any(|g|g.contains("no accepted expectations")));
+    }
+    integration.repository="other/project".into();
+    fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
+    assert!(run(Stage::Verify).unwrap_err().contains("different repository"));
+}
+
+#[test]
 fn baseline_cannot_be_supplied_by_target_or_deleted_with_inventory() {
     let (tmp, mut inv) = candidate();
     let root = tmp.path();
