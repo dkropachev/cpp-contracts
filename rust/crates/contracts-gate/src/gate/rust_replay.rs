@@ -11,6 +11,7 @@ pub(super) struct LiveProofs {
     profiles: String,
     termination: BTreeMap<String, BTreeSet<String>>,
     pub(super) observations: RustObservations,
+    pub(super) interfaces: BTreeMap<String, ProfileInterfaces>,
     pub(super) nested: BTreeMap<String, BTreeMap<String, NestedBody>>,
 }
 
@@ -40,6 +41,7 @@ impl CoverageGateRequest {
         let mut profiles = Vec::new();
         let mut termination = BTreeMap::new();
         let mut observations = BTreeMap::new();
+        let mut interfaces = BTreeMap::new();
         let mut nested = BTreeMap::new();
         for proof in proofs {
             let receipt = proof.receipt();
@@ -113,7 +115,11 @@ impl CoverageGateRequest {
                 }
                 children.insert(id.clone(), child.clone());
             }
-            observations.insert(pid.clone(), proof.observations().clone());
+            let coverage = match_rust_coverage_profile(&inventory, pid, Some(config))
+                .ok_or_else(|| GateError::Integrity(format!("missing Rust profile {pid}")))?;
+            let (items, slots) = declarations(coverage, &registry, &owners, &proof)?;
+            observations.insert(pid.clone(), items);
+            interfaces.insert(pid.clone(), slots);
             nested.insert(pid.clone(), children);
             termination.insert(pid.clone(), terminating);
             profiles.push(ProfileReportInput {
@@ -138,6 +144,7 @@ impl CoverageGateRequest {
             profiles: canonical_json_sha256(&profiles)?,
             termination,
             observations,
+            interfaces,
             nested,
         });
         self.rust_coverage_report = Some(inventory);
@@ -145,6 +152,82 @@ impl CoverageGateRequest {
         self.profile_reports = Some(profiles);
         Ok(())
     }
+}
+
+// The compiler checks a required trait signature but supplies no body.
+// Check every available implementation independently. Public slots also
+// need an explicit assumption for implementations outside this workspace.
+fn declarations(
+    profile: &contracts_frontend_rust::ProfileCoverage,
+    registry: &BoundaryRegistry,
+    owners: &BTreeSet<&str>,
+    proof: &LibraryReplay,
+) -> Result<(ProfileItems, ProfileInterfaces), GateError> {
+    let mut items = ProfileItems::new();
+    let mut interfaces = ProfileInterfaces::new();
+    let mut implementations: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (hash, def) in &profile.definitions {
+        if let Some(slot) = &def.implements {
+            implementations.entry(slot).or_default().push((hash, def));
+        }
+    }
+    for (id, item) in proof.observations() {
+        let method = item.observation == "trait-method";
+        if method || item.observation == "trait-constant" {
+            let visible = !item.details["visibility"].is_null();
+            let mut evidence = RustInterface::default();
+            if visible {
+                for entry in &registry.entries {
+                    if entry.category == "callback_and_policy"
+                        && entry.target_patterns.contains(&item.qualified_name)
+                        && entry.allowed_verdicts.iter().any(|s| s == "conditional")
+                        && entry.forbidden_verdicts.iter().any(|s| s == "proved")
+                        && entry
+                            .required_assumptions
+                            .iter()
+                            .any(|a| a.category == "caller_callback_contract")
+                    {
+                        evidence.boundaries.insert(
+                            entry.id.clone(),
+                            entry
+                                .required_assumptions
+                                .iter()
+                                .map(|a| a.id.clone())
+                                .collect(),
+                        );
+                    }
+                }
+                if evidence.boundaries.is_empty() {
+                    continue;
+                }
+            }
+            let mut missing = false;
+            for &(hash, def) in implementations.get(&item.def_hash).into_iter().flatten() {
+                let unit = profile
+                    .invocations
+                    .get(&def.unit)
+                    .ok_or_else(|| GateError::Integrity(format!("missing unit for {hash}")))?;
+                let implementation =
+                    contracts_frontend_rust::rust_definition_id(&unit.crate_name, hash, &def.name)
+                        .map_err(|e| GateError::Integrity(e.to_string()))?;
+                if method {
+                    missing |= def.kind != "AssocFn" || !owners.contains(implementation.as_str());
+                } else {
+                    missing |= !proof
+                        .observations()
+                        .get(&implementation)
+                        .is_some_and(|i| matches!(i.observation.as_str(), "constant" | "literal"));
+                }
+                evidence.implementations.push(implementation);
+            }
+            if missing || (!visible && evidence.implementations.is_empty()) {
+                continue;
+            }
+            interfaces.insert(id.clone(), evidence);
+        }
+        items.insert(id.clone(), item.clone());
+    }
+    Ok((items, interfaces))
 }
 
 impl LiveProofs {
