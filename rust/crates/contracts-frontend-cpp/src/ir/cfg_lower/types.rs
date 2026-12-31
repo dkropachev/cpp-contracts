@@ -52,6 +52,8 @@ pub struct TuTypeIndex {
     pub records: BTreeMap<String, RecordMeta>,
     /// Enum underlying integer types keyed by qualified name and short name.
     pub enums: BTreeMap<String, SharedType>,
+    /// Enum member `(name, value)` lists keyed by qualified name and short name.
+    pub enum_members: BTreeMap<String, Vec<(String, i128)>>,
     /// Enum constant integer values keyed by AST JSON id and qualified/short name.
     pub enum_constants: BTreeMap<String, i128>,
     /// Function/method metadata keyed by AST JSON id.
@@ -116,6 +118,7 @@ impl TuTypeIndex {
                     self.enums.insert(qualified.clone(), underlying_ty);
                 }
                 let mut next_val: i128 = 0;
+                let mut members = Vec::new();
                 for child in inner {
                     if child.get("kind").and_then(Value::as_str) == Some("EnumConstantDecl") {
                         let cname = child.get("name").and_then(Value::as_str).unwrap_or("");
@@ -125,6 +128,7 @@ impl TuTypeIndex {
                             self.enum_constants.insert(cid.to_string(), val);
                         }
                         if !cname.is_empty() {
+                            members.push((cname.to_string(), val));
                             self.enum_constants.insert(cname.to_string(), val);
                             if !qualified.is_empty() {
                                 self.enum_constants
@@ -132,6 +136,10 @@ impl TuTypeIndex {
                             }
                         }
                     }
+                }
+                if !short.is_empty() && !members.is_empty() {
+                    self.enum_members.insert(short.to_string(), members.clone());
+                    self.enum_members.insert(qualified, members);
                 }
                 return;
             }
@@ -264,6 +272,63 @@ impl TuTypeIndex {
             self.records.get(short)
         })
     }
+
+    /// Lookup declared enum members `(name, value)` by written or desugared C++ type spelling.
+    pub fn lookup_enum_members(
+        &self,
+        written: &str,
+        desugared: &str,
+    ) -> Option<(String, &[(String, i128)])> {
+        for cand in [written, desugared] {
+            let cleaned = strip_type_qualifiers_and_elaboration(cand);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Some(members) = self.enum_members.get(cleaned) {
+                return Some((cleaned.to_string(), members.as_slice()));
+            }
+            let short = cleaned.rsplit("::").next().unwrap_or(cleaned);
+            if let Some(members) = self.enum_members.get(short) {
+                return Some((cleaned.to_string(), members.as_slice()));
+            }
+        }
+        None
+    }
+}
+
+/// Extract static element count `N` from fixed-size C arrays (`T[N]`) or `std::array<T, N>`.
+pub fn parse_fixed_array_len(written: &str, desugared: &str) -> Option<u64> {
+    for raw in [written, desugared] {
+        let cleaned = strip_type_qualifiers_and_elaboration(raw);
+        if let Some(lbracket) = cleaned.rfind('[') {
+            if cleaned.ends_with(']') && lbracket + 1 < cleaned.len() - 1 {
+                let inner = cleaned[lbracket + 1..cleaned.len() - 1].trim();
+                if let Ok(n) = inner.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+        if let Some((head, args)) = extract_template_args(cleaned) {
+            if matches!(head, "std::array" | "array") && args.len() >= 2 {
+                let raw_n = args[1]
+                    .trim()
+                    .trim_end_matches("ULL")
+                    .trim_end_matches("ull")
+                    .trim_end_matches("UL")
+                    .trim_end_matches("ul")
+                    .trim_end_matches('U')
+                    .trim_end_matches('u')
+                    .trim_end_matches("LL")
+                    .trim_end_matches("ll")
+                    .trim_end_matches('L')
+                    .trim_end_matches('l');
+                if let Ok(n) = raw_n.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn qualify_name(ns: &[String], short: &str) -> String {

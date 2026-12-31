@@ -16,9 +16,11 @@ pub mod schema;
 pub use cfg_lower::{
     binary_expr_domain_and_outcomes, collect_unsupported_constructs, convert_rule_for_types,
     is_narrowing_conversion, is_noexcept_signature, lower_clang_ast_json_to_cfg,
-    lower_cpp_file_to_cfg, normalize_rel_path, parse_cpp_type_to_shared, AtomicOpRecord,
-    CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction, CoawaitSiteRecord, CppTuTypeIndex,
-    LambdaCaptureEntry, LambdaCaptureRecord, LoopAnnotation, UnsupportedConstructDiagnostic,
+    lower_cpp_file_to_cfg, normalize_rel_path, parse_cpp_type_to_shared, AliasingCastRecord,
+    AtomicOpRecord, CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction, CoawaitSiteRecord,
+    ContainerMutationRecord, CppTuTypeIndex, LambdaCaptureEntry, LambdaCaptureRecord,
+    LoopAnnotation, RefBindingRecord, SwitchEnumRecord, UninitLocalRecord,
+    UnsupportedConstructDiagnostic,
 };
 
 pub use execute::{

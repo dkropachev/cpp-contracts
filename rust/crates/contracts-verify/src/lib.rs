@@ -88,9 +88,10 @@ pub use temporal::{
 };
 pub use vc::{
     build_batched_vc_antt_project, build_contract_env_from_cfg, build_vc_antt_project,
-    generate_vcs, parse_sidecar_contract_for_cfg, solve_vc, verify_cfg_function,
-    verify_cfg_function_with_antt, AnTTDischargeTier, ConcreteCounterexample, ConcreteModel,
-    ConcreteValue, FunctionVcReport, ProofCertificate, ProofStrategy, SolverOptions,
-    UnsupportedVcDiagnostic, VcAnTTProject, VcExpr, VcGenOptions, VcGenerationResult, VcKind,
-    VcOutcome, VcResult, VcType, VcVerifyOptions, VerificationCondition,
+    classify_safety_vc, generate_vcs, parse_sidecar_contract_for_cfg, solve_vc,
+    verify_cfg_function, verify_cfg_function_with_antt, AnTTDischargeTier, ConcreteCounterexample,
+    ConcreteModel, ConcreteValue, FunctionVcReport, ImplicitSafetyCategory, ImplicitSafetyOptions,
+    ProofCertificate, ProofStrategy, SolverOptions, UnsupportedVcDiagnostic, VcAnTTProject, VcExpr,
+    VcGenOptions, VcGenerationResult, VcKind, VcOutcome, VcResult, VcType, VcVerifyOptions,
+    VerificationCondition,
 };

@@ -845,6 +845,9 @@ impl<'a> OmegaEmitCtx<'a> {
                 if items.is_empty() {
                     return Some("⊥".to_string());
                 }
+                if !in_premise && items.len() > 1 {
+                    return None;
+                }
                 if items.len() > 1 {
                     self.logic_syms.insert("◌⊎◌");
                 }

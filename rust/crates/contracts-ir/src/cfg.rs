@@ -447,6 +447,10 @@ impl BasicBlock {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Typed behavioral contract attached to a [`CfgFunction`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -463,6 +467,10 @@ pub struct CfgContract {
     pub invariants: Vec<SharedExpr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decreases: Option<SharedExpr>,
+    /// Explicit opt-in (`//@ allows_wrap`) allowing unsigned wrap-around arithmetic
+    /// without triggering VC-5 unsigned underflow/overflow safety obligations.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allows_wrap: bool,
 }
 
 /// Execution / ownership domain attached to a function, type, or object
@@ -1577,6 +1585,7 @@ mod tests {
                 }],
                 invariants: Vec::new(),
                 decreases: None,
+                allows_wrap: false,
             },
             metadata: CfgMetadata {
                 provenance: Some("source-ast".into()),
