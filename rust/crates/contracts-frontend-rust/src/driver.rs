@@ -4,7 +4,7 @@
 //! - Pinned `nightly-2026-08-20` toolchain and `librustc_driver*.so` sysroot verification.
 //! - Symlink-free SHA-256 pinning of the `cpp-contracts-rustc-driver` binary via `fs_safe`.
 //! - Fresh per-invocation nonce so warm Cargo cache hits skipping `RUSTC_WRAPPER` fail closed.
-//! - Directory receipt collection for `coverage_mode = true` (`<crate>-<metadata>.json`),
+//! - Directory receipt collection for `DriverMode::Coverage` (`<crate>-<metadata>.json`),
 //!   rejecting symlinks, stale nonces, and duplicates.
 //! - Deterministic `native_frontend_identity` SHA-256 over `rust/driver/` and
 //!   `rust/crates/contracts-frontend-rust/`.
@@ -177,6 +177,17 @@ pub fn encode_cargo_rustflags(
     }
 }
 
+/// Which compiler outputs the consumer needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverMode {
+    /// One fresh MIR receipt from Cargo check, without requiring a linked artifact.
+    Check,
+    /// One receipt and the regular Cargo build artifacts.
+    Build,
+    /// A directory of receipts and the compiled artifacts for workspace coverage.
+    Coverage,
+}
+
 /// Configuration for invoking `cargo` with `RUSTC_WRAPPER=cpp-contracts-rustc-driver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverConfig {
@@ -187,7 +198,7 @@ pub struct DriverConfig {
     pub no_default_features: bool,
     pub toolchain: Option<String>,
     pub target_dir: PathBuf,
-    pub coverage_mode: bool,
+    pub mode: DriverMode,
     pub target_kind: RustTargetKind,
     pub extra_cfgs: Vec<String>,
     pub rustflags: Vec<String>,
@@ -204,7 +215,7 @@ pub struct DriverInvocationPlan {
     pub driver: PinnedDriver,
 }
 
-/// One validated `<crate>-<metadata>.json` receipt file emitted in `coverage_mode`.
+/// One validated `<crate>-<metadata>.json` receipt file emitted in `DriverMode::Coverage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageReceiptFile {
     /// Deterministic unit stem `<crate>-<metadata>`.
@@ -216,7 +227,7 @@ pub struct CoverageReceiptFile {
     pub payload: Value,
 }
 
-/// Output of executing a `coverage_mode = true` driver invocation plan.
+/// Output of executing a `DriverMode::Coverage` driver invocation plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoveragePlanExecution {
     pub stdout: String,
@@ -612,8 +623,8 @@ pub(crate) fn is_safe_cargo_identifier(s: &str) -> bool {
 
 /// Construct the exact Cargo invocation plan without side effects.
 ///
-/// - When `config.coverage_mode == false`: requires exactly one package and a file `output_path`.
-/// - When `config.coverage_mode == true`: requires one or more distinct valid packages and a
+/// - When using `Check` or `Build`: requires exactly one package and a file `output_path`.
+/// - When using `Coverage`: requires one or more distinct valid packages and a
 ///   directory `output_path` where the driver writes `<crate>-<metadata>.json` receipts.
 pub fn build_driver_plan(
     config: &DriverConfig,
@@ -626,7 +637,7 @@ pub fn build_driver_plan(
             "driver extraction requires at least one Cargo package".into(),
         ));
     }
-    if !config.coverage_mode && config.packages.len() != 1 {
+    if config.mode != DriverMode::Coverage && config.packages.len() != 1 {
         return Err(RustFrontendError::Driver(
             "ordinary driver extraction requires exactly one Cargo package per output file".into(),
         ));
@@ -684,10 +695,10 @@ pub fn build_driver_plan(
                 path: output_path,
             }));
         }
-        if config.coverage_mode {
+        if config.mode == DriverMode::Coverage {
             if !meta.file_type().is_dir() {
                 return Err(RustFrontendError::Driver(format!(
-                    "coverage_mode output path `{}` must be a directory, not a file",
+                    "coverage output path `{}` must be a directory, not a file",
                     output_path.display()
                 )));
             }
@@ -718,7 +729,11 @@ pub fn build_driver_plan(
         }
     }
     args.extend([
-        "build".to_string(),
+        match config.mode {
+            DriverMode::Check => "check",
+            DriverMode::Build | DriverMode::Coverage => "build",
+        }
+        .to_string(),
         "--locked".to_string(),
     ]);
     args.extend(config.target_kind.cargo_args());
@@ -772,7 +787,7 @@ pub fn build_driver_plan(
     if let Some(encoded) = encode_cargo_rustflags(&config.extra_cfgs, &config.rustflags)? {
         env.insert("CARGO_ENCODED_RUSTFLAGS".to_string(), encoded);
     }
-    if config.coverage_mode {
+    if config.mode == DriverMode::Coverage {
         env.insert("CPP_CONTRACTS_RUST_COVERAGE".to_string(), "1".to_string());
     }
     env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
@@ -1127,7 +1142,7 @@ pub fn execute_driver_plan(
     Ok(report)
 }
 
-/// Execute a `coverage_mode = true` `DriverInvocationPlan`, clearing any stale `.json` receipts
+/// Execute a `DriverMode::Coverage` `DriverInvocationPlan`, clearing any stale `.json` receipts
 /// from the output directory before invocation and validating every emitted `<crate>-<metadata>.json`.
 pub fn execute_coverage_plan(
     plan: &DriverInvocationPlan,
@@ -1240,12 +1255,19 @@ mod target_and_cfg_tests {
             no_default_features: false,
             toolchain: None,
             target_dir: tmp.path().join("target"),
-            coverage_mode: false,
+            mode: DriverMode::Build,
             target_kind: RustTargetKind::Example("hello-world".into()),
             extra_cfgs: vec!["custom_unstable".into()],
             rustflags: vec!["-Cdebuginfo=0".into()],
         };
-        let plan = build_driver_plan(&cfg, pinned, tmp.path().join("out.json"), "abcd").unwrap();
+        let output = tmp.path().join("out.json");
+        let plan = build_driver_plan(&cfg, pinned.clone(), output.clone(), "abcd").unwrap();
+        assert_eq!(plan.args[0], "build");
+        let check = DriverConfig { mode: DriverMode::Check, ..cfg };
+        let checked = build_driver_plan(&check, pinned, output, "abcd").unwrap();
+        assert_eq!(checked.args[0], "check");
+        assert_eq!(checked.args[1..], plan.args[1..]);
+        assert_eq!(checked.env, plan.env);
         assert!(plan.args.windows(2).any(|w| w == ["--example", "hello-world"]));
         assert_eq!(
             plan.env.get("CPP_CONTRACTS_RUST_TARGET_CRATE").map(String::as_str),

@@ -722,6 +722,10 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub manifest_path: Option<PathBuf>,
 
+    /// Extract source MIR with Cargo check, skipping code generation and link diagnostics
+    #[arg(long, requires = "manifest_path", conflicts_with = "spec")]
+    pub cargo_check: bool,
+
     /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,

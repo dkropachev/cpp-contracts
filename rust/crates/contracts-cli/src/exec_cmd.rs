@@ -1861,7 +1861,7 @@ fn run_rust_m2_pipeline(
     use contracts_exec::rust_m2::machine::packaged_codegen_antt_digests;
     use contracts_frontend_rust::{
         build_driver_plan, execute_driver_plan, generate_random_nonce,
-        verify_driver_toolchain_match, verify_toolchain, DriverConfig, PinnedDriver,
+        verify_driver_toolchain_match, verify_toolchain, DriverConfig, DriverMode, PinnedDriver,
         PINNED_NIGHTLY,
     };
     use contracts_schema::{canonical_json_sha256, sha256_bytes};
@@ -1920,7 +1920,7 @@ fn run_rust_m2_pipeline(
             no_default_features,
             toolchain: Some(PINNED_NIGHTLY.to_string()),
             target_dir: target_dir.clone(),
-            coverage_mode: false,
+            mode: DriverMode::Build,
             target_kind: contracts_frontend_rust::RustTargetKind::Lib,
             extra_cfgs: Vec::new(),
             rustflags: Vec::new(),

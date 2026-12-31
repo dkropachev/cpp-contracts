@@ -241,7 +241,7 @@ Combines `contracts-sidecar` linting, transitive `#include` closure resolution, 
 ```bash
 contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
   [--profile <ID>] [--target <FILTER>] \
-  [--manifest-path <PATH>] [--package <NAME>] [--driver-bin <PATH>] \
+  [--manifest-path <PATH>] [--cargo-check] [--package <NAME>] [--driver-bin <PATH>] \
   [--include-proc-macros] [--bins] [--examples] [--benches] [--all-targets] \
   [--cfg <LIST>] [--features <LIST>] [--no-default-features] \
   [--feature-plan] [--shard <K/N>] [--verify-dep <LIST>] \
@@ -252,6 +252,15 @@ contracts verify [--suite <NAME>] [--spec <PATH>] [--boundaries <PATH>] \
 Runs source-linked verification through BOTH `antt` and `antt-core` (dual-kernel agreement required, zero axioms, zero holes), enforces `#219` boundary non-promotion, and seals receipts with `progress.discharged_by_safety = false`.
 
 When `--manifest-path <Cargo.toml>` is supplied, `contracts verify` invokes the pinned `cpp-contracts-rustc-driver` (`nightly-2026-08-20`) with a fresh extraction nonce on the selected Cargo package(s), lowers every inline `#[contract(...)]` scalar function to `SharedVerificationUnit` + `Scalar.antt` + Rattle `.rt`, refutes broken contracts with concrete counterexamples (`violated`), discharges supported functions through dual-kernel AnTT, and honestly leaves unannotated definitions `pending`/`unproved` and unsupported MIR bodies `unsupported`.
+
+For source verification alone, add `--cargo-check` to use `cargo check --locked`
+with the selected Cargo profile. The wrapper still extracts fresh typed MIR for
+each selected target. This skips final code generation and linking for ordinary
+targets, so it can miss errors that only appear during monomorphization or linking.
+Build scripts and required proc macros still compile. The sealed suite name ends
+in `:cargo-check`. Compiler-derived target IDs can change between modes.
+Leave the flag off when build success is part of the check. Inventory, workspace
+coverage and executable verification continue to use full builds.
 
 Rust MIR verification caches only annotated definitions. It derives each unannotated
 verdict directly from the fresh extraction and counts it as a cache miss in
@@ -288,6 +297,7 @@ forms of reuse.
 | `--target <FILTER>` | none | Filter targets by ID or substring. |
 | `--manifest-path <PATH>` | none | Cargo manifest path for real source-linked Rust MIR extraction and verification. |
 | `--package <NAME>` | all lib pkgs | Cargo package selector when `--manifest-path` is given. |
+| `--cargo-check` | `false` | Use Cargo check for source MIR extraction. Requires `--manifest-path` and conflicts with `--spec`. |
 | `--driver-bin <PATH>` | env/PATH | Explicit path to pinned `cpp-contracts-rustc-driver` binary (overrides `CPP_CONTRACTS_DRIVER_BIN` / `PATH`). |
 | `--include-proc-macros` | `false` | Include `proc-macro` crates when verifying all library packages in a Cargo workspace. |
 | `--bins`, `--examples`, `--benches`, `--all-targets` | `false` | Include `[[bin]]`, `[[example]]`, `[[bench]]`, or all Cargo target kinds during Rust verification. |

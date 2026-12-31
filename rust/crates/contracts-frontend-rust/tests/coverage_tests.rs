@@ -5,7 +5,7 @@ use contracts_frontend_rust::{
     workspace_archive_digest, BodySupport, CargoArtifactRecord, CargoUnitProfile,
     CoverageDefinition, CoverageExpansion, CoverageInstance, CoverageInvocation,
     CoveragePackageTarget, CoverageReexport, CoverageUseEdge, Dependency, DependencyGraph,
-    DriverConfig, FrontendIdentity, InternalCallSite, PinnedDriver, ProfileCoverage,
+    DriverConfig, DriverMode, FrontendIdentity, InternalCallSite, PinnedDriver, ProfileCoverage,
     RawRustFunction, WorkspaceCoverageConfig, WorkspaceCoverageReport, COVERAGE_KIND,
     COVERAGE_SCHEMA_VERSION, PINNED_NIGHTLY,
 };
@@ -516,7 +516,7 @@ fn coverage_directory_receipt_reader_and_native_identity_positive_and_negative()
         no_default_features: false,
         toolchain: None,
         target_dir: tmp.path().join("target"),
-        coverage_mode: true,
+        mode: DriverMode::Coverage,
         target_kind: contracts_frontend_rust::RustTargetKind::Lib,
         extra_cfgs: Vec::new(),
         rustflags: Vec::new(),
