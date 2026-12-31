@@ -275,6 +275,79 @@ fn substitute_shared_params(
                 .map(|g| Box::new(substitute_shared_params(g, subs))),
             ty: ty.clone(),
         },
+        SharedExpr::Result { ty } => SharedExpr::Result { ty: ty.clone() },
+        SharedExpr::Old { expr, ty } => SharedExpr::Old {
+            expr: Box::new(substitute_shared_params(expr, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Deref { pointer, ty } => SharedExpr::Deref {
+            pointer: Box::new(substitute_shared_params(pointer, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Index { base, index, ty } => SharedExpr::Index {
+            base: Box::new(substitute_shared_params(base, subs)),
+            index: Box::new(substitute_shared_params(index, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::SliceLen { expr, ty } => SharedExpr::SliceLen {
+            expr: Box::new(substitute_shared_params(expr, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::SizeOf { target_type, ty } => SharedExpr::SizeOf {
+            target_type: target_type.clone(),
+            ty: ty.clone(),
+        },
+        SharedExpr::Implies {
+            antecedent,
+            consequent,
+            ty,
+        } => SharedExpr::Implies {
+            antecedent: Box::new(substitute_shared_params(antecedent, subs)),
+            consequent: Box::new(substitute_shared_params(consequent, subs)),
+            ty: ty.clone(),
+        },
+        SharedExpr::Forall {
+            var,
+            var_type,
+            lower,
+            upper,
+            inclusive,
+            body,
+            ty,
+        } => {
+            let mut inner_subs = subs.clone();
+            inner_subs.remove(var);
+            SharedExpr::Forall {
+                var: var.clone(),
+                var_type: var_type.clone(),
+                lower: Box::new(substitute_shared_params(lower, subs)),
+                upper: Box::new(substitute_shared_params(upper, subs)),
+                inclusive: *inclusive,
+                body: Box::new(substitute_shared_params(body, &inner_subs)),
+                ty: ty.clone(),
+            }
+        }
+        SharedExpr::Exists {
+            var,
+            var_type,
+            lower,
+            upper,
+            inclusive,
+            body,
+            ty,
+        } => {
+            let mut inner_subs = subs.clone();
+            inner_subs.remove(var);
+            SharedExpr::Exists {
+                var: var.clone(),
+                var_type: var_type.clone(),
+                lower: Box::new(substitute_shared_params(lower, subs)),
+                upper: Box::new(substitute_shared_params(upper, subs)),
+                inclusive: *inclusive,
+                body: Box::new(substitute_shared_params(body, &inner_subs)),
+                ty: ty.clone(),
+            }
+        }
     }
 }
 

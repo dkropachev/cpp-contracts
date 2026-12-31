@@ -607,7 +607,16 @@ pub fn serialize_shared_expr_to_antt(
         | SharedExpr::StructUpdate { .. }
         | SharedExpr::CursorSplit { .. }
         | SharedExpr::CollectionOp { .. }
-        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+        | SharedExpr::AsyncTransition { .. }
+        | SharedExpr::Result { .. }
+        | SharedExpr::Old { .. }
+        | SharedExpr::Deref { .. }
+        | SharedExpr::Index { .. }
+        | SharedExpr::SliceLen { .. }
+        | SharedExpr::SizeOf { .. }
+        | SharedExpr::Implies { .. }
+        | SharedExpr::Forall { .. }
+        | SharedExpr::Exists { .. } => Err(VerifyError::SharedScalar(
             "non-scalar functional IR node must be discharged by `stateful` or `functional` verifier"
                 .to_string(),
         )),
@@ -882,7 +891,16 @@ pub fn emit_shared_expr_to_rattle(
         | SharedExpr::StructUpdate { .. }
         | SharedExpr::CursorSplit { .. }
         | SharedExpr::CollectionOp { .. }
-        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+        | SharedExpr::AsyncTransition { .. }
+        | SharedExpr::Result { .. }
+        | SharedExpr::Old { .. }
+        | SharedExpr::Deref { .. }
+        | SharedExpr::Index { .. }
+        | SharedExpr::SliceLen { .. }
+        | SharedExpr::SizeOf { .. }
+        | SharedExpr::Implies { .. }
+        | SharedExpr::Forall { .. }
+        | SharedExpr::Exists { .. } => Err(VerifyError::SharedScalar(
             "non-scalar functional IR node cannot be lowered to scalar Rattle expression"
                 .to_string(),
         )),
@@ -2146,7 +2164,16 @@ pub fn evaluate_shared_expr(
         | SharedExpr::StructUpdate { .. }
         | SharedExpr::CursorSplit { .. }
         | SharedExpr::CollectionOp { .. }
-        | SharedExpr::AsyncTransition { .. } => Err(VerifyError::SharedScalar(
+        | SharedExpr::AsyncTransition { .. }
+        | SharedExpr::Result { .. }
+        | SharedExpr::Old { .. }
+        | SharedExpr::Deref { .. }
+        | SharedExpr::Index { .. }
+        | SharedExpr::SliceLen { .. }
+        | SharedExpr::SizeOf { .. }
+        | SharedExpr::Implies { .. }
+        | SharedExpr::Forall { .. }
+        | SharedExpr::Exists { .. } => Err(VerifyError::SharedScalar(
             "cannot concretely evaluate non-scalar functional IR node in scalar evaluator"
                 .to_string(),
         )),
