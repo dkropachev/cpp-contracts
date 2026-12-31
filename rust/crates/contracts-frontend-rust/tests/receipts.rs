@@ -905,7 +905,17 @@ fn real_cargo_wrapper() {
         #[derive(Clone)]
         #[doc = "cpp-contracts-invariant:v1:BOUND"]
         pub struct Settings { id: u8, period: Duration, factor: f64, other: u8 }
+        fn change(value: &mut u8) { *value = 99; }
+        fn reset(value: &mut Duration) { *value = Duration::ZERO; }
+        fn overwrite(value: &mut Settings) { value.id = 99; }
         impl Settings {
+            pub fn change_sibling(&mut self) { change(&mut self.other); }
+            pub fn change_id(&mut self) { change(&mut self.id); }
+            pub fn change_period(&mut self) { reset(&mut self.period); }
+            pub fn change_whole(&mut self) { overwrite(self); }
+            pub fn change_either(&mut self, b: bool) {
+                change(if b { &mut self.other } else { &mut self.id });
+            }
             pub fn nested_copy(&self) -> Self {
                 Self { id: self.id.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
             }
@@ -928,6 +938,11 @@ fn real_cargo_wrapper() {
         let report = execute_driver_plan(&plan, "dev").unwrap();
         for (name, expected) in [
             ("::clone", true),
+            ("::change_sibling", true),
+            ("::change_id", false),
+            ("::change_period", false),
+            ("::change_whole", false),
+            ("::change_either", false),
             ("::nested_copy", true),
             ("::wrong_copy", false),
             ("::merged_copy", false),
