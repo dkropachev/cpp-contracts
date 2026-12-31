@@ -601,6 +601,19 @@ fn real_cargo_wrapper() {
         pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
             x.split_first_chunk::<4>()
         }
+        pub fn rotate_one(x: &mut [u8]) {
+            if !x.is_empty() { x.rotate_right(1); }
+        }
+        pub fn rotate_two(x: &mut [u8]) {
+            if !x.is_empty() { x.rotate_right(2); }
+        }
+        pub fn wrong_guard(x: &mut [u8], y: &[u8]) {
+            if !y.is_empty() { x.rotate_right(1); }
+        }
+        pub fn stale_nonempty<'a>(mut x: &'a mut [u8], y: &'a mut [u8]) {
+            if !x.is_empty() { x = y; x.rotate_right(1); }
+        }
+        pub fn rotate_zero(x: &mut [u8]) { x.rotate_right(0); }
         pub fn guarded_rotation(x: &mut [u8], n: usize) {
             if n > x.len() { return; }
             x.rotate_right(n);
@@ -1188,7 +1201,22 @@ fn real_cargo_wrapper() {
                 .contains("rotate_right"),
             "{rotated}"
         );
-        for name in ["unrelated_rotation", "replaced_rotation"] {
+        for name in ["rotate_one", "rotate_zero"] {
+            let facts = safety(name);
+            assert!(
+                facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("rotate_right"),
+                "{name}: {facts}"
+            );
+        }
+        for name in [
+            "unrelated_rotation",
+            "replaced_rotation",
+            "rotate_two",
+            "wrong_guard",
+            "stale_nonempty",
+        ] {
             let facts = safety(name);
             assert!(
                 facts["known_panicking_sysroot_callees"]
