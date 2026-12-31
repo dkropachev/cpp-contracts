@@ -258,6 +258,7 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -450,6 +451,7 @@ pub(super) fn violated_verdict<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1299,6 +1301,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1751,37 +1754,23 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
 }
 
 pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
+    // A single missing or failed conjunct defeats the proof. Preserve
+    // the failing verdict and its diagnostic, including unsupported inputs.
+    let status = crate::classify::aggregate_proof_status(&verdicts);
+    if !status.is_discharged() {
+        return verdicts.into_iter().find(|v| v.proof_status == status);
+    }
+    if verdicts
+        .iter()
+        .any(|v| v.proof_status.is_declaration_discharged() || v.antt_receipt.is_none())
+    {
+        return None;
+    }
     let mut iter = verdicts.into_iter();
     let mut combined = iter.next()?;
-    let mut violation_diags: Vec<String> = Vec::new();
-    let mut ok_diags: Vec<String> = Vec::new();
-    let mut saw_tool_error = combined.proof_status == ProofStatus::ToolError;
-    let mut saw_violated = combined.proof_status == ProofStatus::Violated;
-    let mut saw_conditional = combined.proof_status == ProofStatus::Conditional;
-
-    if let Some(d) = combined.diagnostic.take() {
-        if matches!(combined.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
-            violation_diags.push(d);
-        } else {
-            ok_diags.push(d);
-        }
-    }
-
+    let mut ok_diags: Vec<_> = combined.diagnostic.take().into_iter().collect();
     for next in iter {
-        if next.proof_status == ProofStatus::ToolError {
-            saw_tool_error = true;
-        } else if next.proof_status == ProofStatus::Violated {
-            saw_violated = true;
-        } else if next.proof_status == ProofStatus::Conditional {
-            saw_conditional = true;
-        }
-        if let Some(d) = next.diagnostic {
-            if matches!(next.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
-                violation_diags.push(d);
-            } else {
-                ok_diags.push(d);
-            }
-        }
+        ok_diags.extend(next.diagnostic);
         for thm in next.theorem_names {
             if !combined.theorem_names.contains(&thm) {
                 combined.theorem_names.push(thm);
@@ -1796,9 +1785,8 @@ pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option
                 combined.active_boundaries.push(b);
             }
         }
-        if combined.antt_receipt.is_none() && next.antt_receipt.is_some() {
-            combined.antt_receipt = next.antt_receipt;
-        }
+        combined.conjunct_receipts.extend(next.antt_receipt);
+        combined.conjunct_receipts.extend(next.conjunct_receipts);
         if combined.progress.outcome == ProofStatus::Unproved
             && next.progress.outcome != ProofStatus::Unproved
         {
@@ -1806,23 +1794,12 @@ pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option
         }
     }
 
-    if saw_tool_error {
-        combined.proof_status = ProofStatus::ToolError;
-        combined.theorem_names.clear();
-        combined.antt_receipt = None;
-        combined.diagnostic = Some(violation_diags.join("; "));
-    } else if saw_violated {
-        combined.proof_status = ProofStatus::Violated;
-        combined.theorem_names.clear();
-        combined.antt_receipt = None;
-        combined.diagnostic = Some(violation_diags.join("; "));
-    } else {
-        if saw_conditional || !combined.active_boundaries.is_empty() {
-            combined.proof_status = ProofStatus::Conditional;
-        }
-        if !ok_diags.is_empty() {
-            combined.diagnostic = Some(ok_diags.join("; "));
-        }
+    combined.proof_status = status;
+    if !combined.active_boundaries.is_empty() {
+        combined.proof_status = ProofStatus::Conditional;
+    }
+    if !ok_diags.is_empty() {
+        combined.diagnostic = Some(ok_diags.join("; "));
     }
     Some(combined)
 }
@@ -2166,6 +2143,22 @@ mod tests {
             .expect("should verify");
         assert_eq!(v_pure.domain, VerificationDomain::Exits);
         assert_eq!(v_pure.proof_status, ProofStatus::Proved);
+
+        // An incomplete check defeats a conjunction in either order.
+        for status in [ProofStatus::Unproved, ProofStatus::Unsupported] {
+            let mut incomplete = v_pure.clone();
+            incomplete.proof_status = status;
+            incomplete.antt_receipt = None;
+            incomplete.theorem_names.clear();
+            for checks in [
+                vec![v_pure.clone(), incomplete.clone()],
+                vec![incomplete.clone(), v_pure.clone()],
+            ] {
+                let merged = merge_conjunctive_verdicts(checks).unwrap();
+                assert_eq!(merged.proof_status, status);
+                assert!(merged.antt_receipt.is_none());
+            }
+        }
 
         // 2. Delegates to external callee -> honestly capped at Conditional (#219)
         let mut delegated = dummy_fn();

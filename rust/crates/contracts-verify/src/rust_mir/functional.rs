@@ -1414,6 +1414,7 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
         active_boundaries,
         progress: fv.progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: fv.antt_receipt,
         theorem_strength: None,
         unlowered_clause_count: 0,

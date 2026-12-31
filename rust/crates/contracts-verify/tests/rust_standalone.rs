@@ -111,12 +111,30 @@ pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
                     ),
                     "{verdict:?}"
                 );
-                for theorem in ["stateful_delta_ok_exhausted_ok", "exits_panic_free_ok"] {
+                assert_eq!(verdict.conjunct_receipts.len(), 1);
+                let checks = verdict
+                    .antt_receipt
+                    .iter()
+                    .chain(&verdict.conjunct_receipts);
+                for (theorem, check) in ["stateful_delta_ok_exhausted_ok", "exits_panic_free_ok"]
+                    .into_iter()
+                    .zip(checks)
+                {
+                    check.verify_integrity().unwrap();
+                    assert!(check.dual_kernel.terminal_passed);
+                    assert!(check
+                        .dual_kernel
+                        .shown_theorems
+                        .iter()
+                        .any(|n| n.ends_with(theorem)));
                     assert!(
                         verdict.theorem_names.iter().any(|n| n.ends_with(theorem)),
                         "{verdict:?}"
                     );
                 }
+                let mut corrupted = verdict.clone();
+                corrupted.conjunct_receipts[0].receipt_sha256.clear();
+                assert!(contracts_verify::validate_target_verdict(&corrupted).is_err());
                 continue;
             }
             assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");

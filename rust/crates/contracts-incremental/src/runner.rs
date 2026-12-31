@@ -421,6 +421,7 @@ pub fn contracts_verify_source_check(
             premises: key_inputs.progress_premises.clone(),
         },
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,

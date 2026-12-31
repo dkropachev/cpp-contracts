@@ -278,6 +278,7 @@ pub fn propagate_unwind_exits(
                     v.proof_status = ProofStatus::Violated;
                     v.theorem_names.clear();
                     v.antt_receipt = None;
+                    v.conjunct_receipts.clear();
                     let msg = format!(
                         "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
                     );
@@ -767,6 +768,7 @@ pub fn verify_call_site_preconditions(
                         v.proof_status = ProofStatus::Violated;
                         v.theorem_names.clear();
                         v.antt_receipt = None;
+                        v.conjunct_receipts.clear();
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");
@@ -893,6 +895,7 @@ pub fn verify_iterator_error_progress(
                         v.proof_status = ProofStatus::Violated;
                         v.theorem_names.clear();
                         v.antt_receipt = None;
+                        v.conjunct_receipts.clear();
                         match v.diagnostic {
                             Some(ref mut d) if !d.is_empty() => {
                                 d.push_str("; ");
@@ -1175,6 +1178,7 @@ mod tests {
                 premises: Vec::new(),
             },
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
