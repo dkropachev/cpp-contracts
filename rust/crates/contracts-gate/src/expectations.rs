@@ -101,7 +101,13 @@ impl Pull {
         let Some(review) = self.effective.get(&approval.reviewer) else {
             return false;
         };
-        pr["merged"] == true
+        let (Some(author),Some(reviewer)) = (pr["user"]["id"].as_u64(), review["user"]["id"].as_u64()) else {
+            return false;
+        };
+        author != 0 && reviewer != 0 && author != reviewer
+            && pr["number"] == approval.pull_request
+            && review["user"]["login"] == approval.reviewer
+            && pr["merged"] == true
             && pr["base"]["repo"]["full_name"] == repo
             && pr["head"]["sha"] == approval.reviewed_commit
             && pr["merge_commit_sha"] == approval.merge_commit
@@ -249,11 +255,7 @@ impl ReviewCache {
             .current
             .as_ref()
             .ok_or("missing reviewed contracts.toml configuration")?;
-        let extra_files = if matches!(e.binding, Binding::Function { .. }) {
-            flag_files(self.project.as_ref(), current, &e.profiles)
-        } else {
-            BTreeSet::new()
-        };
+        let extra_files = flag_files(self.project.as_ref(), current, &e.profiles);
         for revision in [&approval.reviewed_commit, &approval.merge_commit] {
             let reviewed = match self.revisions.entry(revision.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -427,14 +429,30 @@ pub fn assess_with_databases(
         return Ok(out);
     }
     let inv = live.inventory(root)?;
+    // Enforce scope at the common release boundary, including callers
+    // that do not use the standalone CLI's --all-profiles option.
+    if release {
+        let covered: BTreeSet<_> = inv.expectations.iter()
+            .flat_map(|e| &e.profiles)
+            .collect();
+        for id in profiles.keys().filter(|id| !covered.contains(id)) {
+            out.gaps.push(format!("no expectations cover profile {id}"));
+        }
+        if let Some(p) = &policy {
+            if p.repository != inv.repository {
+                return Err("trusted expectation baseline names a different repository".into());
+            }
+            if p.accepted.is_empty() {
+                out.gaps.push("trusted baseline has no accepted expectations".into());
+            }
+        }
+    }
     let project = current_project(root)?;
     if let Some(path) = project {
         reviews.project = Some(project_flags(&live.read_input(root, path)?)?);
         let mut files = BTreeSet::new();
         for e in &inv.expectations {
-            if matches!(e.binding, Binding::Function { .. }) {
-                files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
-            }
+            files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
         }
         for file in files {
             live.read_input(root, file)?;
@@ -813,7 +831,9 @@ pub fn assess_with_databases(
             .iter()
             .map(|p| (p, profiles.get(p)))
             .collect::<BTreeMap<_, _>>();
-        out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,"approved":approved,"profiles":receipts}));
+        let approval = policy.as_ref().and_then(|p|p.accepted.get(&e.id)).filter(|_|approved);
+        out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,
+            "approved":approved,"approval":approval,"profiles":receipts}));
     }
     inputs.verify_live()?;
     live.verify_live(root)?;
@@ -832,6 +852,37 @@ pub fn assess_with_databases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_approval_requires_distinct_accounts_and_the_same_pull_and_head() {
+        let approval: Approval = serde_json::from_value(json!({
+            "pull_request":3,"review_id":42,"digest":"a".repeat(64),
+            "reviewed_commit":"e".repeat(40),"merge_commit":"d".repeat(40),
+            "author":"author","reviewer":"reviewer","reviewer_type":"User","state":"APPROVED"
+        })).unwrap();
+        let repo = "example/project";
+        let metadata = json!({"number":3,"merged":true,"base":{"repo":{"full_name":repo}},
+            "head":{"sha":approval.reviewed_commit},"merge_commit_sha":approval.merge_commit,
+            "user":{"id":1,"login":"author"}});
+        let review = json!({"id":42,"state":"APPROVED","commit_id":approval.reviewed_commit,
+            "user":{"type":"User","id":2,"login":"reviewer"}});
+        let matches = |pr:&Value, decision:&Value| Pull {
+            metadata:pr.clone(), effective:BTreeMap::from([("reviewer".into(),decision.clone())]),
+        }.matches(repo,&approval);
+        assert!(matches(&metadata,&review));
+        for (path,value) in [("/user/id",json!(1)),("/user/id",Value::Null),
+            ("/user/type",json!("Bot")),("/state",json!("DISMISSED")),
+            ("/state",json!("CHANGES_REQUESTED")),("/commit_id",json!("f".repeat(40)))] {
+            let mut wrong=review.clone();
+            *wrong.pointer_mut(path).unwrap()=value;
+            assert!(!matches(&metadata,&wrong));
+        }
+        for (path,value) in [("/merged",json!(false)),("/number",json!(4)),("/head/sha",json!("b".repeat(40)))] {
+            let mut wrong=metadata.clone();
+            *wrong.pointer_mut(path).unwrap()=value;
+            assert!(!matches(&wrong,&review));
+        }
+    }
 
     #[test]
     fn review_pins_the_declared_mode_even_without_a_profile_suffix() {

@@ -731,6 +731,16 @@ pub(super) fn lower(
                     "ownership rule disagrees with operation at {line}"
                 )));
             }
+            // Only acquisition models an exceptional exit. Other operations
+            // cannot reuse the transfer proof if they can unwind.
+            let signature = node["type"]["qualType"]
+                .as_str()
+                .ok_or_else(|| fail("missing ownership signature"))?;
+            if signature.ends_with(" noexcept") == (rule == Rule::Acquire) {
+                return Err(fail(format!(
+                    "unsupported ownership exception specification at {line}"
+                )));
+            }
             terms.insert(format!("owner_{line}"), ownership::lower(&actions));
             effects.insert(line, (rule, actions));
         }
