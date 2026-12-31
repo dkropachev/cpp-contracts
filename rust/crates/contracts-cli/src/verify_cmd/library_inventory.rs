@@ -139,6 +139,8 @@ fn validate_unit(
             || def.name != item.qualified_name
             || def.kind != item.kind
             || def.stage != item.stage
+            || (item.stage == "declaration"
+                && def.visibility.as_deref() != item.details["visibility"].as_str())
             || def.source_file != item.source.begin.file
         {
             return Err(format!("compiler item mismatch for {}", item.def_hash));

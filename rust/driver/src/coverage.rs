@@ -268,7 +268,7 @@ fn definition(
     if matches!(kind, DefKind::AssocFn) && tcx.trait_of_assoc(def).is_some() {
         edges.boundary("trait-dispatch", name(tcx, def));
     }
-    let method = if matches!(kind, DefKind::AssocFn) {
+    let method = if matches!(kind, DefKind::AssocFn | DefKind::AssocConst { .. }) {
         tcx.trait_item_of(def)
     } else {
         None
