@@ -11,8 +11,30 @@
 use contracts_antt::AnTTProjectInput;
 use contracts_schema::{canonical_json_sha256, ProgressRecord, ProofStatus};
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::borrow::{Borrow, Cow};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COMPONENT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BFS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_temporal_test_counters() {
+    TEST_COMPONENT_CALLS.with(|c| c.set(0));
+    TEST_BFS_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn test_component_calls() -> usize {
+    TEST_COMPONENT_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn test_bfs_visits() -> usize {
+    TEST_BFS_VISITS.with(|c| c.get())
+}
 
 use crate::classify::build_progress_record;
 use crate::engine::{AnTTExecutor, VerificationEngine};
@@ -256,17 +278,23 @@ pub(crate) struct Visit<'a> {
     parent: Option<&'a Transition>,
 }
 
-pub(crate) fn bfs<'a, E: Borrow<Transition>>(
+pub(crate) fn bfs_in_subset<'a, E: Borrow<Transition>>(
     starts: &[StateId],
     edges: &'a Graph<E>,
+    allowed: Option<&[StateId]>,
     destination: Option<StateId>,
 ) -> BTreeMap<StateId, Visit<'a>> {
     use std::collections::btree_map::Entry;
     let mut parents = BTreeMap::new();
     let mut todo = VecDeque::new();
     for &s in starts {
+        if allowed.is_some_and(|set| set.binary_search(&s).is_err()) {
+            continue;
+        }
         let order = parents.len();
         if let Entry::Vacant(e) = parents.entry(s) {
+            #[cfg(test)]
+            TEST_BFS_VISITS.with(|c| c.set(c.get() + 1));
             e.insert(Visit {
                 order,
                 parent: None,
@@ -280,8 +308,13 @@ pub(crate) fn bfs<'a, E: Borrow<Transition>>(
     while let Some(src) = todo.pop_front() {
         for edge in edges.get(&src).into_iter().flatten() {
             let edge = edge.borrow();
+            if allowed.is_some_and(|set| set.binary_search(&edge.to).is_err()) {
+                continue;
+            }
             let order = parents.len();
             if let Entry::Vacant(e) = parents.entry(edge.to) {
+                #[cfg(test)]
+                TEST_BFS_VISITS.with(|c| c.set(c.get() + 1));
                 e.insert(Visit {
                     order,
                     parent: Some(edge),
@@ -294,6 +327,14 @@ pub(crate) fn bfs<'a, E: Borrow<Transition>>(
         }
     }
     parents
+}
+
+pub(crate) fn bfs<'a, E: Borrow<Transition>>(
+    starts: &[StateId],
+    edges: &'a Graph<E>,
+    destination: Option<StateId>,
+) -> BTreeMap<StateId, Visit<'a>> {
+    bfs_in_subset(starts, edges, None, destination)
 }
 
 pub(crate) fn reconstruct_path(
@@ -318,12 +359,23 @@ pub(crate) fn shortest_path<E: Borrow<Transition>>(
     reconstruct_path(&bfs(starts, edges, Some(end)), end)
 }
 
+pub(crate) fn shortest_path_in_component<E: Borrow<Transition>>(
+    start: StateId,
+    edges: &Graph<E>,
+    members: &[StateId],
+    end: StateId,
+) -> Vec<Transition> {
+    reconstruct_path(&bfs_in_subset(&[start], edges, Some(members), Some(end)), end)
+}
+
 // Iterative Kosaraju. Both passes stay inside the selected subgraph, including
 // when unreachable states have edges into it. Components are in topological order.
 pub(crate) fn components<E: Borrow<Transition>>(
     states: &[StateId],
     edges: &Graph<E>,
 ) -> Vec<Vec<StateId>> {
+    #[cfg(test)]
+    TEST_COMPONENT_CALLS.with(|c| c.set(c.get() + 1));
     let mut reverse: BTreeMap<_, Vec<_>> = states.iter().map(|&s| (s, vec![])).collect();
     for s in states {
         for edge in &edges[s] {
@@ -371,75 +423,180 @@ pub(crate) fn components<E: Borrow<Transition>>(
     result
 }
 
+fn sorted_members(component: &[StateId]) -> Cow<'_, [StateId]> {
+    if component.is_sorted() {
+        Cow::Borrowed(component)
+    } else {
+        let mut sorted = component.to_vec();
+        sorted.sort_unstable();
+        Cow::Owned(sorted)
+    }
+}
+
+fn find_premise_witness<'a, E: Borrow<Transition>>(
+    members: &[StateId],
+    edges: &'a Graph<E>,
+    premise: &FairnessPremise,
+    terminal_states: &BTreeSet<StateId>,
+    mut is_enabled: impl FnMut(StateId) -> bool,
+) -> Option<&'a Transition> {
+    members.iter().find_map(|&s| {
+        let mut outgoing = edges[&s]
+            .iter()
+            .map(Borrow::borrow)
+            .filter(|e| members.binary_search(&e.to).is_ok());
+        let first = outgoing.next()?;
+        if premise.fair_events.contains(&first.event)
+            || (first.from == first.to && terminal_states.contains(&first.from))
+            || !is_enabled(s)
+        {
+            return Some(first);
+        }
+        outgoing.find(|e| {
+            premise.fair_events.contains(&e.event)
+                || (e.from == e.to && terminal_states.contains(&e.from))
+        })
+    })
+}
+
+fn component_is_fair_cyclic<E: Borrow<Transition>>(
+    component: &[StateId],
+    edges: &Graph<E>,
+    premises: &[&FairnessPremise],
+    enabled_by_premise: &[&BTreeSet<StateId>],
+    terminal_states: &BTreeSet<StateId>,
+) -> bool {
+    let start = component[0];
+    if component.len() == 1 && !edges[&start].iter().any(|e| e.borrow().to == start) {
+        return false;
+    }
+    let members = sorted_members(component);
+    premises
+        .iter()
+        .zip(enabled_by_premise)
+        .all(|(premise, enabled)| {
+            find_premise_witness(&members, edges, premise, terminal_states, |s| {
+                enabled.contains(&s)
+            })
+            .is_some()
+        })
+}
+
+type FairCyclicComponent<'a> = (StateId, Cow<'a, [StateId]>, Vec<&'a Transition>);
+
+fn first_fair_cyclic_component<'a, E: Borrow<Transition>>(
+    order: &'a [Vec<StateId>],
+    edges: &'a Graph<E>,
+    premises: &[&FairnessPremise],
+    enabled_by_premise: &[&BTreeSet<StateId>],
+    terminal_states: &BTreeSet<StateId>,
+) -> Option<FairCyclicComponent<'a>> {
+    for component in order {
+        let start = component[0];
+        if component.len() == 1 && !edges[&start].iter().any(|e| e.borrow().to == start) {
+            continue;
+        }
+        let members = sorted_members(component);
+        let mut witnesses = Vec::with_capacity(premises.len().max(1));
+        let mut ok = true;
+        for (premise, enabled) in premises.iter().zip(enabled_by_premise) {
+            match find_premise_witness(&members, edges, premise, terminal_states, |s| {
+                enabled.contains(&s)
+            }) {
+                Some(w) => witnesses.push(w),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if witnesses.is_empty() {
+            let first = members
+                .iter()
+                .flat_map(|s| {
+                    edges[s]
+                        .iter()
+                        .map(Borrow::borrow)
+                        .filter(|e| members.binary_search(&e.to).is_ok())
+                })
+                .next()
+                .unwrap();
+            witnesses.push(first);
+        }
+        return Some((start, members, witnesses));
+    }
+    None
+}
+
 pub(crate) fn fair_cyclic_components<'a, E: Borrow<Transition>>(
     order: &'a [Vec<StateId>],
     edges: &'a Graph<E>,
     full_edges: &'a Graph,
     premises: &'a [&FairnessPremise],
     terminal_states: &'a BTreeSet<StateId>,
-) -> impl Iterator<Item = (StateId, Vec<&'a Transition>)> + 'a {
+) -> impl Iterator<Item = (StateId, Cow<'a, [StateId]>, Vec<&'a Transition>)> + 'a {
+    // Memoize per-(premise, state) enablement checks across components so
+    // full_edges[s] is scanned at most once per queried (premise, state).
+    let mut enabled_cache: HashMap<(usize, StateId), bool> = HashMap::new();
     order.iter().filter_map(move |component| {
         let start = component[0];
         if component.len() == 1 && !edges[&start].iter().any(|e| e.borrow().to == start) {
             return None;
         }
-        // Fairness visits states in ID order. Keep the original order intact
-        // for deadline diagnostics and borrow already sorted components.
-        let mut sorted;
-        let members = if component.is_sorted() {
-            component
-        } else {
-            sorted = component.clone();
-            sorted.sort_unstable();
-            &sorted
-        };
-        let internal = |s: &StateId| {
-            edges[s]
-                .iter()
-                .map(Borrow::borrow)
-                .filter(|e| members.binary_search(&e.to).is_ok())
-        };
-        let mut witnesses = Vec::new();
-        for premise in premises {
-            let witness = members.iter().find_map(|s| {
-                let mut outgoing = internal(s);
-                let first = outgoing.next()?;
-                // The first internal edge wins if the service is disabled here.
-                // Otherwise the remaining edges need no further enablement scans.
-                if premise.matches_edge(first, full_edges, terminal_states) {
-                    return Some(first);
-                }
-                outgoing.find(|e| {
-                    premise.fair_events.contains(&e.event)
-                        || (e.from == e.to && terminal_states.contains(&e.from))
+        let members = sorted_members(component);
+        let mut witnesses = Vec::with_capacity(premises.len().max(1));
+        for (p_idx, premise) in premises.iter().enumerate() {
+            let witness = find_premise_witness(&members, edges, premise, terminal_states, |s| {
+                *enabled_cache.entry((p_idx, s)).or_insert_with(|| {
+                    full_edges
+                        .get(&s)
+                        .is_some_and(|out| out.iter().any(|e| premise.fair_events.contains(&e.event)))
                 })
             })?;
             witnesses.push(witness);
         }
         if witnesses.is_empty() {
-            witnesses.push(members.iter().flat_map(internal).next().unwrap());
+            let first = members
+                .iter()
+                .flat_map(|s| {
+                    edges[s]
+                        .iter()
+                        .map(Borrow::borrow)
+                        .filter(|e| members.binary_search(&e.to).is_ok())
+                })
+                .next()
+                .unwrap();
+            witnesses.push(first);
         }
-        Some((start, witnesses))
+        Some((start, members, witnesses))
     })
 }
 
-/// Connect service witnesses within their strongly connected component.
+/// Connect service witnesses strictly within their strongly connected component.
+/// Because any path between two vertices of an SCC stays inside that SCC,
+/// restricting BFS to `members` yields the exact shortest cycle segments
+/// without exploring unrelated states outside the SCC.
 pub(crate) fn fair_cycle<E: Borrow<Transition>>(
     graph: &Graph<E>,
+    members: &[StateId],
     start: StateId,
     witnesses: &[&Transition],
 ) -> Vec<Transition> {
+    let members = sorted_members(members);
     let mut cycle = Vec::new();
     let mut current = start;
     for &w in witnesses {
         if current != w.from {
-            cycle.extend(shortest_path(&[current], graph, w.from));
+            cycle.extend(shortest_path_in_component(current, graph, &members, w.from));
         }
         cycle.push(w.clone());
         current = w.to;
     }
     if current != start {
-        cycle.extend(shortest_path(&[current], graph, start));
+        cycle.extend(shortest_path_in_component(current, graph, &members, start));
     }
     cycle
 }
@@ -469,6 +626,312 @@ pub struct FairLeadsToReport {
     pub diagnostic: Option<String>,
 }
 
+struct ClosedLeadsToModel {
+    initial: StateId,
+    edges: Graph,
+    all_states: Vec<StateId>,
+    predecessors: BTreeMap<StateId, Vec<StateId>>,
+    all_sccs: Vec<Vec<StateId>>,
+    /// For each premise index in `model.fairness`, the set of states where
+    /// at least one outgoing edge in `edges` belongs to `premise.fair_events`.
+    enabled_by_premise: Vec<BTreeSet<StateId>>,
+}
+
+enum PreparedModel {
+    Unsupported(String),
+    Ready(ClosedLeadsToModel),
+}
+
+impl ClosedLeadsToModel {
+    fn prepare(model: &FiniteModel) -> Result<PreparedModel, VerifyError> {
+        let closure = check_invariant(model, |_| None, model.state_names.len().max(1) + 1024)?;
+        let InvariantOutcome::Closed {
+            initial,
+            states,
+            transitions,
+        } = closure
+        else {
+            return Ok(PreparedModel::Unsupported(
+                "incomplete state space closure".to_string(),
+            ));
+        };
+
+        let mut edges: Graph = states.iter().map(|&s| (s, Vec::new())).collect();
+        for e in transitions {
+            edges.entry(e.from).or_default().push(e);
+        }
+
+        if edges.values().any(|out| out.is_empty()) {
+            return Ok(PreparedModel::Unsupported(
+                "expected a reachable total transition system (found dead-end or unreachable state)"
+                    .to_string(),
+            ));
+        }
+
+        let all_states: Vec<StateId> = edges.keys().copied().collect();
+        let mut predecessors = BTreeMap::<StateId, Vec<StateId>>::new();
+        let mut event_to_premises: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (p_idx, premise) in model.fairness.iter().enumerate() {
+            for ev in &premise.fair_events {
+                event_to_premises.entry(ev.as_str()).or_default().push(p_idx);
+            }
+        }
+        let mut enabled_by_premise = vec![BTreeSet::new(); model.fairness.len()];
+        for (&s, out) in &edges {
+            for edge in out {
+                predecessors.entry(edge.to).or_default().push(edge.from);
+                if let Some(p_indices) = event_to_premises.get(edge.event.as_str()) {
+                    for &p_idx in p_indices {
+                        enabled_by_premise[p_idx].insert(s);
+                    }
+                }
+            }
+        }
+        let all_sccs = components(&all_states, &edges);
+
+        Ok(PreparedModel::Ready(Self {
+            initial,
+            edges,
+            all_states,
+            predecessors,
+            all_sccs,
+            enabled_by_premise,
+        }))
+    }
+}
+
+struct PreparedLeadsToQuery<'a> {
+    model: &'a FiniteModel,
+    closed: &'a ClosedLeadsToModel,
+    reachable: BTreeMap<StateId, Visit<'a>>,
+    triggers: Vec<StateId>,
+    outside: Graph<&'a Transition>,
+    pending_sccs: Vec<Vec<StateId>>,
+}
+
+impl<'a> PreparedLeadsToQuery<'a> {
+    fn build<Tr, Ta>(
+        model: &'a FiniteModel,
+        closed: &'a ClosedLeadsToModel,
+        trigger: Tr,
+        target: Ta,
+    ) -> Self
+    where
+        Tr: Fn(StateId) -> bool,
+        Ta: Fn(StateId) -> bool,
+    {
+        let reachable = bfs(&[closed.initial], &closed.edges, None);
+        let triggers: Vec<StateId> = closed
+            .all_states
+            .iter()
+            .copied()
+            .filter(|&s| trigger(s))
+            .collect();
+        let mut outside: Graph<&'a Transition> = Graph::new();
+        let mut outside_edge_count = 0usize;
+        let mut full_edge_count = 0usize;
+        for (&s, out) in &closed.edges {
+            full_edge_count += out.len();
+            if !target(s) {
+                let filtered: Vec<&'a Transition> =
+                    out.iter().filter(|e| !target(e.to)).collect();
+                outside_edge_count += filtered.len();
+                outside.insert(s, filtered);
+            }
+        }
+        let pending_sccs = if triggers.is_empty() {
+            Vec::new()
+        } else {
+            let pending_starts: Vec<StateId> = triggers
+                .iter()
+                .copied()
+                .filter(|s| outside.contains_key(s))
+                .collect();
+            let pending = bfs(&pending_starts, &outside, None);
+            if pending.len() == closed.all_states.len() && outside_edge_count == full_edge_count {
+                // Pending graph is identical to the full graph: reuse its SCC decomposition.
+                closed.all_sccs.clone()
+            } else {
+                let pending_states: Vec<StateId> = pending.keys().copied().collect();
+                components(&pending_states, &outside)
+            }
+        };
+        Self {
+            model,
+            closed,
+            reachable,
+            triggers,
+            outside,
+            pending_sccs,
+        }
+    }
+
+    fn evaluate(&self, omit_premises: &[&str]) -> Result<FairLeadsToReport, VerifyError> {
+        let omit_set: BTreeSet<&str> = omit_premises.iter().copied().collect();
+        for &name in &omit_set {
+            if !self.model.fairness.iter().any(|p| p.name == name) {
+                return Err(VerifyError::Temporal(format!(
+                    "unknown omitted fairness premise `{name}`"
+                )));
+            }
+        }
+
+        if self.reachable.len() != self.closed.edges.len() {
+            let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
+            return Ok(FairLeadsToReport {
+                status: ProofStatus::Unsupported,
+                progress,
+                active_premises: Vec::new(),
+                omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+                trigger_count: 0,
+                pending_count: 0,
+                lasso: None,
+                diagnostic: Some(
+                    "expected a reachable total transition system (found dead-end or unreachable state)"
+                        .to_string(),
+                ),
+            });
+        }
+
+        let mut active_premises = Vec::with_capacity(self.model.fairness.len());
+        let mut active_enabled = Vec::with_capacity(self.model.fairness.len());
+        let mut active_names = Vec::with_capacity(self.model.fairness.len());
+        let mut active_statements = Vec::with_capacity(self.model.fairness.len());
+        for (p_idx, p) in self.model.fairness.iter().enumerate() {
+            if !omit_set.contains(p.name.as_str()) {
+                active_premises.push(p);
+                active_enabled.push(&self.closed.enabled_by_premise[p_idx]);
+                active_names.push(p.name.clone());
+                active_statements.push(p.statement.clone());
+            }
+        }
+
+        // Check fairness viability in reverse topological order (sinks first):
+        // skip fairness checks on any SCC that can already reach a downstream fair cycle,
+        // and never allocate witness edge vectors during viability checking.
+        let mut viable = BTreeSet::new();
+        let mut todo = Vec::new();
+        for component in self.closed.all_sccs.iter().rev() {
+            let start = component[0];
+            if viable.contains(&start) {
+                continue;
+            }
+            if component_is_fair_cyclic(
+                component,
+                &self.closed.edges,
+                &active_premises,
+                &active_enabled,
+                &self.model.terminal_states,
+            ) {
+                todo.push(start);
+                while let Some(s) = todo.pop() {
+                    if viable.insert(s) {
+                        todo.extend(
+                            self.closed
+                                .predecessors
+                                .get(&s)
+                                .into_iter()
+                                .flatten()
+                                .copied(),
+                        );
+                    }
+                }
+            }
+        }
+        if viable.len() != self.reachable.len() {
+            let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
+            return Ok(FairLeadsToReport {
+                status: ProofStatus::Unsupported,
+                progress,
+                active_premises: active_names,
+                omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+                trigger_count: 0,
+                pending_count: 0,
+                lasso: None,
+                diagnostic: Some(
+                    "fairness premises exclude all fair continuations from at least one reachable state"
+                        .to_string(),
+                ),
+            });
+        }
+
+        if self.triggers.is_empty() {
+            let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
+            return Ok(FairLeadsToReport {
+                status: ProofStatus::Unsupported,
+                progress,
+                active_premises: active_names,
+                omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+                trigger_count: 0,
+                pending_count: 0,
+                lasso: None,
+                diagnostic: Some("trigger predicate is unreachable".to_string()),
+            });
+        }
+
+        let pending_count: usize = self.pending_sccs.iter().map(Vec::len).sum();
+        if let Some((start, members, witnesses)) = first_fair_cyclic_component(
+            &self.pending_sccs,
+            &self.outside,
+            &active_premises,
+            &active_enabled,
+            &self.model.terminal_states,
+        ) {
+            let cycle = fair_cycle(&self.outside, &members, start, &witnesses);
+            let pending_starts: Vec<StateId> = self
+                .triggers
+                .iter()
+                .copied()
+                .filter(|s| self.outside.contains_key(s))
+                .collect();
+            let suffix = shortest_path(&pending_starts, &self.outside, start);
+            let origin = suffix.first().map(|e| e.from).unwrap_or(start);
+            let prefix = reconstruct_path(&self.reachable, origin);
+
+            let progress = build_progress_record(ProofStatus::Violated, active_statements)?;
+            return Ok(FairLeadsToReport {
+                status: ProofStatus::Violated,
+                progress,
+                active_premises: active_names,
+                omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+                trigger_count: self.triggers.len(),
+                pending_count,
+                lasso: Some(LassoWitness {
+                    prefix,
+                    trigger: origin,
+                    suffix,
+                    cycle,
+                    omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+                }),
+                diagnostic: Some(format!(
+                    "fair Büchi lasso counterexample found from trigger state s{}",
+                    origin.0
+                )),
+            });
+        }
+
+        // Discharged under explicit fairness premises -> max `Conditional`, NEVER unconditional `Proved`.
+        // Finite paths may force completion even without a fairness premise.
+        // The closed model itself remains a premise of any such result.
+        let statements = if active_statements.is_empty() {
+            vec!["All executions follow paths in the supplied total transition system".into()]
+        } else {
+            active_statements
+        };
+        let progress = build_progress_record(ProofStatus::Conditional, statements)?;
+        Ok(FairLeadsToReport {
+            status: ProofStatus::Conditional,
+            progress,
+            active_premises: active_names,
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: self.triggers.len(),
+            pending_count,
+            lasso: None,
+            diagnostic: None,
+        })
+    }
+}
+
 /// Check `G(trigger -> F target)` over all fair infinite paths of `model`.
 ///
 /// - Rejects non-total transition systems (dead ends) fail-closed.
@@ -487,194 +950,31 @@ where
     Tr: Fn(StateId) -> bool,
     Ta: Fn(StateId) -> bool,
 {
-    let omit_set: BTreeSet<&str> = omit_premises.iter().copied().collect();
-    for &name in &omit_set {
+    for &name in omit_premises {
         if !model.fairness.iter().any(|p| p.name == name) {
             return Err(VerifyError::Temporal(format!(
                 "unknown omitted fairness premise `{name}`"
             )));
         }
     }
-
-    let closure = check_invariant(model, |_| None, model.state_names.len().max(1) + 1024)?;
-    let InvariantOutcome::Closed {
-        initial,
-        states,
-        transitions,
-    } = closure
-    else {
-        let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
-        return Ok(FairLeadsToReport {
-            status: ProofStatus::Unsupported,
-            progress,
-            active_premises: Vec::new(),
-            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            trigger_count: 0,
-            pending_count: 0,
-            lasso: None,
-            diagnostic: Some("incomplete state space closure".to_string()),
-        });
-    };
-
-    let mut edges: BTreeMap<StateId, Vec<Transition>> =
-        states.iter().map(|&s| (s, Vec::new())).collect();
-    for e in transitions {
-        edges.entry(e.from).or_default().push(e);
-    }
-
-    let reachable = bfs(&[initial], &edges, None);
-    if reachable.len() != edges.len() || edges.values().any(|out| out.is_empty()) {
-        let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
-        return Ok(FairLeadsToReport {
-            status: ProofStatus::Unsupported,
-            progress,
-            active_premises: Vec::new(),
-            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            trigger_count: 0,
-            pending_count: 0,
-            lasso: None,
-            diagnostic: Some(
-                "expected a reachable total transition system (found dead-end or unreachable state)"
-                    .to_string(),
-            ),
-        });
-    }
-
-    let active_premises: Vec<&FairnessPremise> = model
-        .fairness
-        .iter()
-        .filter(|p| !omit_set.contains(p.name.as_str()))
-        .collect();
-    let active_names: Vec<String> = active_premises.iter().map(|p| p.name.clone()).collect();
-    let active_statements: Vec<String> = active_premises
-        .iter()
-        .map(|p| p.statement.clone())
-        .collect();
-
-    // Check fairness viability: every reachable state must be able to reach some fair cycle.
-    let all_states: Vec<StateId> = reachable.keys().copied().collect();
-    let mut predecessors = BTreeMap::<_, Vec<_>>::new();
-    for edge in edges.values().flatten() {
-        predecessors.entry(edge.to).or_default().push(edge.from);
-    }
-    let mut viable = BTreeSet::new();
-    let mut todo = Vec::new();
-    for (start, _) in fair_cyclic_components(
-        &components(&all_states, &edges),
-        &edges,
-        &edges,
-        &active_premises,
-        &model.terminal_states,
-    ) {
-        todo.push(start);
-    }
-    while let Some(s) = todo.pop() {
-        if viable.insert(s) {
-            todo.extend(predecessors.get(&s).into_iter().flatten().copied());
-        }
-    }
-    if viable.len() != reachable.len() {
-        let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
-        return Ok(FairLeadsToReport {
-            status: ProofStatus::Unsupported,
-            progress,
-            active_premises: active_names,
-            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            trigger_count: 0,
-            pending_count: 0,
-            lasso: None,
-            diagnostic: Some(
-                "fairness premises exclude all fair continuations from at least one reachable state"
-                    .to_string(),
-            ),
-        });
-    }
-
-    let triggers: Vec<StateId> = all_states.iter().copied().filter(|&s| trigger(s)).collect();
-    if triggers.is_empty() {
-        let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
-        return Ok(FairLeadsToReport {
-            status: ProofStatus::Unsupported,
-            progress,
-            active_premises: active_names,
-            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            trigger_count: 0,
-            pending_count: 0,
-            lasso: None,
-            diagnostic: Some("trigger predicate is unreachable".to_string()),
-        });
-    }
-
-    // Build subgraph of states outside target.
-    let mut outside: Graph<&Transition> = Graph::new();
-    for (&s, out) in &edges {
-        if !target(s) {
-            outside.insert(s, out.iter().filter(|e| !target(e.to)).collect());
-        }
-    }
-    let pending_starts: Vec<StateId> = triggers
-        .iter()
-        .copied()
-        .filter(|s| outside.contains_key(s))
-        .collect();
-    let pending = bfs(&pending_starts, &outside, None);
-    let pending_states: Vec<StateId> = pending.keys().copied().collect();
-
-    if let Some((start, witnesses)) = fair_cyclic_components(
-        &components(&pending_states, &outside),
-        &outside,
-        &edges,
-        &active_premises,
-        &model.terminal_states,
-    )
-    .next()
-    {
-        let cycle = fair_cycle(&outside, start, &witnesses);
-        let suffix = reconstruct_path(&pending, start);
-        let origin = suffix.first().map(|e| e.from).unwrap_or(start);
-        let prefix = reconstruct_path(&reachable, origin);
-
-        let progress = build_progress_record(ProofStatus::Violated, active_statements)?;
-        return Ok(FairLeadsToReport {
-            status: ProofStatus::Violated,
-            progress,
-            active_premises: active_names,
-            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            trigger_count: triggers.len(),
-            pending_count: pending.len(),
-            lasso: Some(LassoWitness {
-                prefix,
-                trigger: origin,
-                suffix,
-                cycle,
+    let closed = match ClosedLeadsToModel::prepare(model)? {
+        PreparedModel::Ready(c) => c,
+        PreparedModel::Unsupported(reason) => {
+            let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
+            return Ok(FairLeadsToReport {
+                status: ProofStatus::Unsupported,
+                progress,
+                active_premises: Vec::new(),
                 omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-            }),
-            diagnostic: Some(format!(
-                "fair Büchi lasso counterexample found from trigger state s{}",
-                origin.0
-            )),
-        });
-    }
-
-    // Discharged under explicit fairness premises -> max `Conditional`, NEVER unconditional `Proved`.
-    // Finite paths may force completion even without a fairness premise.
-    // The closed model itself remains a premise of any such result.
-    let statements = if active_statements.is_empty() {
-        vec!["All executions follow paths in the supplied total transition system".into()]
-    } else {
-        active_statements
+                trigger_count: 0,
+                pending_count: 0,
+                lasso: None,
+                diagnostic: Some(reason),
+            });
+        }
     };
-    let progress = build_progress_record(ProofStatus::Conditional, statements)?;
-    Ok(FairLeadsToReport {
-        status: ProofStatus::Conditional,
-        progress,
-        active_premises: active_names,
-        omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
-        trigger_count: triggers.len(),
-        pending_count: pending.len(),
-        lasso: None,
-        diagnostic: None,
-    })
+    let query = PreparedLeadsToQuery::build(model, &closed, trigger, target);
+    query.evaluate(omit_premises)
 }
 
 /// Omission-cycle witness report verifying that dropping each `FairnessPremise`
@@ -697,11 +997,43 @@ where
     Tr: Fn(StateId) -> bool,
     Ta: Fn(StateId) -> bool,
 {
-    let full_report = check_fair_leads_to(model, &trigger, &target, &[])?;
+    let closed = match ClosedLeadsToModel::prepare(model)? {
+        PreparedModel::Ready(c) => c,
+        PreparedModel::Unsupported(reason) => {
+            let make_unsupported = |omitted: Vec<String>| -> Result<FairLeadsToReport, VerifyError> {
+                let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
+                Ok(FairLeadsToReport {
+                    status: ProofStatus::Unsupported,
+                    progress,
+                    active_premises: Vec::new(),
+                    omitted_premises: omitted,
+                    trigger_count: 0,
+                    pending_count: 0,
+                    lasso: None,
+                    diagnostic: Some(reason.clone()),
+                })
+            };
+            let full_report = make_unsupported(Vec::new())?;
+            let mut omissions = BTreeMap::new();
+            for premise in &model.fairness {
+                omissions.insert(
+                    premise.name.clone(),
+                    make_unsupported(vec![premise.name.clone()])?,
+                );
+            }
+            return Ok(OmissionWitnessReport {
+                full_report,
+                omissions,
+                all_premises_necessary: false,
+            });
+        }
+    };
+    let query = PreparedLeadsToQuery::build(model, &closed, &trigger, &target);
+    let full_report = query.evaluate(&[])?;
     let mut omissions = BTreeMap::new();
     let mut all_necessary = true;
     for premise in &model.fairness {
-        let rep = check_fair_leads_to(model, &trigger, &target, &[premise.name.as_str()])?;
+        let rep = query.evaluate(&[premise.name.as_str()])?;
         if rep.status != ProofStatus::Violated || rep.lasso.is_none() {
             all_necessary = false;
         }
@@ -979,12 +1311,22 @@ pub fn verify_protocol_fair_progress(
             spec.protocol_id
         )));
     }
-    let positive = check_fair_leads_to(
+    let closed = match ClosedLeadsToModel::prepare(&spec.model)? {
+        PreparedModel::Ready(c) => c,
+        PreparedModel::Unsupported(reason) => {
+            return Err(VerifyError::Temporal(format!(
+                "protocol `{}` failed positive fair leads-to check (status=unsupported, diag=Some({reason:?}))",
+                spec.protocol_id
+            )));
+        }
+    };
+    let query = PreparedLeadsToQuery::build(
         &spec.model,
+        &closed,
         |s| spec.trigger_states.contains(&s),
         |s| spec.target_states.contains(&s),
-        &[],
-    )?;
+    );
+    let positive = query.evaluate(&[])?;
     if positive.status != ProofStatus::Conditional
         || positive.progress.discharged_by_safety
         || positive.active_premises.is_empty()
@@ -997,12 +1339,7 @@ pub fn verify_protocol_fair_progress(
 
     let mut omission_counterexamples = BTreeMap::new();
     for premise in &spec.required_fairness_premises {
-        let omitted = check_fair_leads_to(
-            &spec.model,
-            |s| spec.trigger_states.contains(&s),
-            |s| spec.target_states.contains(&s),
-            &[premise.as_str()],
-        )?;
+        let omitted = query.evaluate(&[premise.as_str()])?;
         if omitted.status != ProofStatus::Violated {
             return Err(VerifyError::Temporal(format!(
                 "protocol `{}` fairness premise `{premise}` is vacuous: omitting it produced status={} instead of violated",
@@ -1167,5 +1504,72 @@ mod protocol_progress_tests {
         let mut livelock = sample_gate_spec();
         livelock.model.add_transition(StateId(1), "last_holder_leaves", StateId(1));
         assert!(verify_protocol_fair_progress(&livelock).is_err());
+    }
+
+    #[test]
+    fn omission_checks_decompose_graphs_once_and_cycle_reconstruction_stays_inside_scc() {
+        let mut model = FiniteModel::new("two_premise_chain", StateId(0));
+        model.add_transition(StateId(0), "start", StateId(1));
+        model.add_transition(StateId(1), "wait1", StateId(1));
+        model.add_transition(StateId(1), "step1", StateId(2));
+        model.add_transition(StateId(2), "wait2", StateId(2));
+        model.add_transition(StateId(2), "step2", StateId(3));
+        model.mark_terminal(StateId(3));
+        model.add_fairness(FairnessPremise::new("p1", "p1 holds", ["step1"]));
+        model.add_fairness(FairnessPremise::new("p2", "p2 holds", ["step2"]));
+
+        reset_temporal_test_counters();
+        let report =
+            check_fair_leads_to_with_omissions(&model, |s| s == StateId(1), |s| s == StateId(3))
+                .unwrap();
+        assert!(report.all_premises_necessary);
+        assert_eq!(report.full_report.status, ProofStatus::Conditional);
+        // Full graph + pending graph decomposed ONCE total across all 3 evaluations (full + 2 omissions).
+        assert_eq!(test_component_calls(), 2);
+
+        // When pending graph equals full graph (empty target), components() is called only ONCE.
+        reset_temporal_test_counters();
+        let no_target = check_fair_leads_to(&model, |s| s == StateId(0), |_| false, &[]).unwrap();
+        assert_eq!(no_target.status, ProofStatus::Violated);
+        assert_eq!(test_component_calls(), 1);
+
+        // Cycle reconstruction must NOT explore states outside the fair SCC.
+        let mut branch_graph: Graph<Transition> = Graph::new();
+        let e01 = Transition {
+            from: StateId(0),
+            event: "a".into(),
+            to: StateId(1),
+        };
+        let e10 = Transition {
+            from: StateId(1),
+            event: "b".into(),
+            to: StateId(0),
+        };
+        let mut out0 = Vec::new();
+        for detour in 10..200 {
+            out0.push(Transition {
+                from: StateId(0),
+                event: "detour".into(),
+                to: StateId(detour),
+            });
+            branch_graph.insert(
+                StateId(detour),
+                vec![Transition {
+                    from: StateId(detour),
+                    event: "loop".into(),
+                    to: StateId(detour),
+                }],
+            );
+        }
+        out0.push(e01.clone());
+        branch_graph.insert(StateId(0), out0);
+        branch_graph.insert(StateId(1), vec![e10.clone()]);
+
+        let scc = [StateId(0), StateId(1)];
+        reset_temporal_test_counters();
+        let cycle = fair_cycle(&branch_graph, &scc, StateId(0), &[&e10]);
+        assert_eq!(cycle, vec![e01, e10]);
+        // Only the 2 SCC states should be visited — none of the 190 outside detour states!
+        assert_eq!(test_bfs_visits(), 2);
     }
 }

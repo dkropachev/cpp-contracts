@@ -682,6 +682,40 @@ fn select_feature_plan_profiles(
     ))
 }
 
+fn pending_verify_dep_crates(
+    requested: &[String],
+    verified: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    let mut pending = Vec::new();
+    for dep in requested {
+        let dep_crate = dep.replace('-', "_");
+        if !verified.contains(&dep_crate) && seen.insert(dep_crate.clone()) {
+            pending.push((dep.clone(), dep_crate));
+        }
+    }
+    pending
+}
+
+fn apply_verify_dep_env(
+    env: &mut BTreeMap<String, String>,
+    pending: &[(String, String)],
+    deps_out_dir: &Path,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let dep_list: Vec<&str> = pending.iter().map(|(_, crate_name)| crate_name.as_str()).collect();
+    env.insert(
+        "CPP_CONTRACTS_RUST_VERIFY_DEPS".to_string(),
+        dep_list.join(","),
+    );
+    env.insert(
+        "CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR".to_string(),
+        deps_out_dir.to_string_lossy().to_string(),
+    );
+}
+
 mod feature_plan;
 
 fn verify_rust_manifest(
@@ -870,17 +904,16 @@ fn verify_rust_manifest(
                     &driver_env,
                 );
             }
-            for dep in &args.verify_dep {
-                let dep_crate = dep.replace('-', "_");
-                if !verified_dep_crates.contains(&dep_crate) {
-                    clean_package_in_shared_target(
-                        &manifest_path,
-                        &profile_target_dir,
-                        cargo_profile,
-                        dep,
-                        &driver_env,
-                    );
-                }
+            let pending_verify_deps =
+                pending_verify_dep_crates(&args.verify_dep, &verified_dep_crates);
+            for (dep, _) in &pending_verify_deps {
+                clean_package_in_shared_target(
+                    &manifest_path,
+                    &profile_target_dir,
+                    cargo_profile,
+                    dep,
+                    &driver_env,
+                );
             }
             let out_file = work_dir.path().join(format!(
                 "extract-{cell_idx}-{target_idx}-{pkg}-{}.json",
@@ -916,19 +949,7 @@ fn verify_rust_manifest(
                     "1".to_string(),
                 );
             }
-            if !args.verify_dep.is_empty() {
-                let dep_list: Vec<String> = args
-                    .verify_dep
-                    .iter()
-                    .map(|d| d.replace('-', "_"))
-                    .collect();
-                plan.env
-                    .insert("CPP_CONTRACTS_RUST_VERIFY_DEPS".to_string(), dep_list.join(","));
-                plan.env.insert(
-                    "CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR".to_string(),
-                    deps_out_dir.to_string_lossy().to_string(),
-                );
-            }
+            apply_verify_dep_env(&mut plan.env, &pending_verify_deps, &deps_out_dir);
             let extraction = execute_driver_plan(&plan, cargo_profile)
                 .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
             // Only this private primary receipt is consumed. The validated report
@@ -961,30 +982,28 @@ fn verify_rust_manifest(
             }
 
             // C-2 (#503): Verify any extracted pure-Rust dependency crates offline (once per crate)
-            if !args.verify_dep.is_empty() {
-                for dep in &args.verify_dep {
-                    let dep_crate = dep.replace('-', "_");
-                    let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
-                    if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
-                        let dep_text = read_regular_to_string(&dep_json)
-                            .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
-                        let dep_report = contracts_frontend_rust::parse_driver_output(
-                            &dep_text,
-                            &nonce,
-                            cargo_profile,
-                        )
-                        .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
-                        let dep_verdicts = verify_dep_extraction_verdicts(
-                            &dep_report,
-                            engine,
-                            args.target.as_deref(),
-                            proof_cache.as_ref(),
-                        )
-                        .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
-                        cell_verdicts.extend(dep_verdicts);
-                        if args.target.is_none() {
-                            cell_extractions.push(dep_report);
-                        }
+            for (_, dep_crate) in &pending_verify_deps {
+                let dep_json = deps_out_dir.join(format!("dep-{dep_crate}.json"));
+                if dep_json.is_file() && verified_dep_crates.insert(dep_crate.clone()) {
+                    let dep_text = read_regular_to_string(&dep_json)
+                        .map_err(|e| format!("failed to read dep MIR `{dep_crate}`: {e}"))?;
+                    let _ = fs::remove_file(&dep_json);
+                    let dep_report = contracts_frontend_rust::parse_driver_output(
+                        &dep_text,
+                        &nonce,
+                        cargo_profile,
+                    )
+                    .map_err(|e| format!("failed to parse dep MIR `{dep_crate}`: {e}"))?;
+                    let dep_verdicts = verify_dep_extraction_verdicts(
+                        &dep_report,
+                        engine,
+                        args.target.as_deref(),
+                        proof_cache.as_ref(),
+                    )
+                    .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
+                    cell_verdicts.extend(dep_verdicts);
+                    if args.target.is_none() {
+                        cell_extractions.push(dep_report);
                     }
                 }
             }
@@ -1578,5 +1597,57 @@ required-features = ["extra"]
         assert!(mapped.contains(&"--feature-plan".to_string()));
         assert!(mapped.contains(&"--shard".to_string()));
         assert!(mapped.contains(&"2/3".to_string()));
+    }
+
+    #[test]
+    fn verify_dep_skips_already_verified_crates_on_later_builds() {
+        let requested = vec![
+            "scylla-cql".to_string(),
+            "bytes".to_string(),
+            "scylla_cql".to_string(),
+        ];
+        let mut verified = BTreeSet::new();
+        let deps_dir = Path::new("/tmp/deps-out");
+
+        // Build 1: both distinct deps are pending (deduplicated by crate name).
+        let pending1 = pending_verify_dep_crates(&requested, &verified);
+        assert_eq!(
+            pending1,
+            vec![
+                ("scylla-cql".to_string(), "scylla_cql".to_string()),
+                ("bytes".to_string(), "bytes".to_string()),
+            ]
+        );
+        let mut env1 = BTreeMap::new();
+        apply_verify_dep_env(&mut env1, &pending1, deps_dir);
+        assert_eq!(
+            env1.get("CPP_CONTRACTS_RUST_VERIFY_DEPS").map(String::as_str),
+            Some("scylla_cql,bytes")
+        );
+        assert_eq!(
+            env1.get("CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR")
+                .map(String::as_str),
+            Some("/tmp/deps-out")
+        );
+
+        // After build 1 verifies `scylla_cql`, build 2 only requests `bytes`.
+        verified.insert("scylla_cql".to_string());
+        let pending2 = pending_verify_dep_crates(&requested, &verified);
+        assert_eq!(pending2, vec![("bytes".to_string(), "bytes".to_string())]);
+        let mut env2 = BTreeMap::new();
+        apply_verify_dep_env(&mut env2, &pending2, deps_dir);
+        assert_eq!(
+            env2.get("CPP_CONTRACTS_RUST_VERIFY_DEPS").map(String::as_str),
+            Some("bytes")
+        );
+
+        // Once all requested deps are verified, build 3 omits dep-extraction env vars entirely.
+        verified.insert("bytes".to_string());
+        let pending3 = pending_verify_dep_crates(&requested, &verified);
+        assert!(pending3.is_empty());
+        let mut env3 = BTreeMap::new();
+        apply_verify_dep_env(&mut env3, &pending3, deps_dir);
+        assert!(!env3.contains_key("CPP_CONTRACTS_RUST_VERIFY_DEPS"));
+        assert!(!env3.contains_key("CPP_CONTRACTS_RUST_VERIFY_DEPS_DIR"));
     }
 }

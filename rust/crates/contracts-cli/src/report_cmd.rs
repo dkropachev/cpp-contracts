@@ -6,30 +6,36 @@
 //! interrupted, tool-error, symlinked, schema-invalid, or tampered inputs;
 //! exiting `1` when `--require-completed` or `--require-success` is violated).
 
-use contracts_schema::canonical::into_pretty_canonical_json_string;
 use contracts_schema::reports::{
     validate_report_value, CombinedReport, ReportBatch, ReportEnvelope, ReportKind,
-    ReportProvenance,
+    ReportProvenance, REPORT_SCHEMA_VERSION,
 };
 use contracts_schema::{
     read_regular_to_string, to_pretty_canonical_json_string, validate_run_seal, BoundaryVerdict,
-    ExitCode, ProgressRecord, ProofStatus, RunState, ValidatedRun,
+    ExitCode, ProgressRecord, ProofStatus, RunManifest, RunState, ValidatedRun,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use crate::cli::{Cli, OutputFormat, ReportArgs};
 
 #[derive(Serialize)]
 struct ReportFinding<'a> {
+    // Keep fields in canonical alphabetical key order for direct JSON streaming.
     artifact: &'a str,
-    rule_id: Cow<'a, str>,
     level: &'a str,
+    message: Cow<'a, str>,
+    rule_id: Cow<'a, str>,
     target: &'a str,
     verdict: &'a str,
-    message: Cow<'a, str>,
+}
+
+enum CombineInput {
+    Envelope(Box<ReportEnvelope>),
+    Raw(Value),
 }
 
 fn is_envelope_candidate(val: &Value) -> bool {
@@ -85,10 +91,11 @@ fn parse_boundary_verdict(s: &str) -> BoundaryVerdict {
 }
 
 /// Normalize standalone native Rust `contracts-verification-report` and
-/// `rust-m2-executable-assurance-receipt` JSON artifacts into validated
-/// `schema_version = 1` `ReportEnvelope` values for `contracts report --combine`.
+/// `rust-m2-executable-assurance-receipt` JSON artifacts directly into
+/// `schema_version = 1` `ReportEnvelope` values for `contracts report --combine`
+/// without round-tripping through `serde_json::Value` or double-validating.
 /// All other inputs pass through untouched to fail-closed `ReportBatch` validation.
-fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
+fn normalize_report_for_combine(mut val: Value) -> Result<CombineInput, String> {
     let kind = val.get("kind").and_then(Value::as_str);
     match kind {
         Some("contracts-verification-report") => {
@@ -128,10 +135,13 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                         .into(),
                 );
             }
-            let overall_str = val
-                .get("overall_status")
-                .and_then(Value::as_str)
-                .ok_or("contracts-verification-report missing `overall_status`")?;
+            let overall_verdict = {
+                let overall_str = val
+                    .get("overall_status")
+                    .and_then(Value::as_str)
+                    .ok_or("contracts-verification-report missing `overall_status`")?;
+                parse_boundary_verdict(overall_str)
+            };
             let profile = val
                 .get("profile")
                 .and_then(Value::as_str)
@@ -169,7 +179,7 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
             let outcome = if progress_violated {
                 BoundaryVerdict::Violated
             } else {
-                parse_boundary_verdict(overall_str)
+                overall_verdict
             };
             let progress = if progress_violated {
                 ProgressRecord {
@@ -201,15 +211,18 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                 prov.declared_profiles.push(profile.clone());
                 prov.examined_profiles.push(profile);
             }
-            let rev = val
-                .get("source_revision")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let obj = val.as_object_mut().expect("object checked via kind");
+            let rev = obj
+                .remove("source_revision")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                });
             prov.source_revision = rev.clone();
             let payload = json!({
-                "suite": val.get("suite").cloned().unwrap_or(Value::Null),
-                "profile": val.get("profile").cloned().unwrap_or(Value::Null),
-                "receipt_sha256": val.get("receipt_sha256").cloned().unwrap_or(Value::Null),
+                "suite": obj.remove("suite").unwrap_or(Value::Null),
+                "profile": obj.remove("profile").unwrap_or(Value::Null),
+                "receipt_sha256": obj.remove("receipt_sha256").unwrap_or(Value::Null),
                 "target_count": target_count,
                 "proved_count": proved,
                 "conditional_count": conditional,
@@ -217,22 +230,21 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                 "unproved_count": unproved,
                 "violated_count": violated,
                 "tool_error_count": tool_error,
-                "unlowered_clause_count": val.get("unlowered_clause_count").cloned().unwrap_or(json!(0)),
-                "structural_ast_audit_count": val.get("structural_ast_audit_count").cloned().unwrap_or(json!(0)),
-                "semantic_vc_proved_count": val.get("semantic_vc_proved_count").cloned().unwrap_or(json!(0)),
+                "unlowered_clause_count": obj.remove("unlowered_clause_count").unwrap_or_else(|| json!(0)),
+                "structural_ast_audit_count": obj.remove("structural_ast_audit_count").unwrap_or_else(|| json!(0)),
+                "semantic_vc_proved_count": obj.remove("semantic_vc_proved_count").unwrap_or_else(|| json!(0)),
             });
-            let env = ReportEnvelope::new(
-                ReportKind::RustProofSuite,
-                rev,
-                prov,
+            Ok(CombineInput::Envelope(Box::new(ReportEnvelope {
+                schema_version: REPORT_SCHEMA_VERSION,
+                kind: ReportKind::RustProofSuite,
+                source_revision: rev,
+                provenance: prov,
                 outcome,
                 progress,
-                true,
+                completed: true,
                 succeeded,
                 payload,
-            )
-            .map_err(|e| e.to_string())?;
-            serde_json::to_value(env).map_err(|e| e.to_string())
+            })))
         }
         Some("rust-m2-executable-assurance-receipt") => {
             if val.get("schema_version").and_then(Value::as_u64) != Some(1) {
@@ -241,16 +253,6 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                 );
             }
             has_illegal_soundness_flags(&val)?;
-            let cert_verdict = val
-                .get("antt_receipt")
-                .and_then(|a| a.get("verdict"))
-                .and_then(Value::as_str);
-            let passed = cert_verdict == Some("passed");
-            let outcome = if passed {
-                BoundaryVerdict::Conditional
-            } else {
-                BoundaryVerdict::Violated
-            };
             let mut prov = ReportProvenance::new("contracts-exec-rust");
             if let Some(profs) = val.get("profiles").and_then(Value::as_array) {
                 for p in profs {
@@ -264,35 +266,62 @@ fn normalize_report_for_combine(val: Value) -> Result<Value, String> {
                     }
                 }
             }
+            let obj = val.as_object_mut().expect("object checked via kind");
+            let cert_verdict = obj
+                .get("antt_receipt")
+                .and_then(|a| a.get("verdict"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let passed = cert_verdict.as_deref() == Some("passed");
+            let outcome = if passed {
+                BoundaryVerdict::Conditional
+            } else {
+                BoundaryVerdict::Violated
+            };
             let payload = json!({
-                "package": val.get("package").cloned().unwrap_or(Value::Null),
-                "receipt_sha256": val.get("receipt_sha256").cloned().unwrap_or(Value::Null),
-                "total_llvm_ir_files": val.get("total_llvm_ir_files").cloned().unwrap_or(json!(0)),
-                "total_rlib_members": val.get("total_rlib_members").cloned().unwrap_or(json!(0)),
-                "total_lsda_tables": val.get("total_lsda_tables").cloned().unwrap_or(json!(0)),
-                "total_x86_decoded_functions": val.get("total_x86_decoded_functions").cloned().unwrap_or(json!(0)),
-                "total_leaf_conditional": val.get("total_leaf_conditional").cloned().unwrap_or(json!(0)),
-                "total_unproved_341": val.get("total_unproved_341").cloned().unwrap_or(json!(0)),
+                "package": obj.remove("package").unwrap_or(Value::Null),
+                "receipt_sha256": obj.remove("receipt_sha256").unwrap_or(Value::Null),
+                "total_llvm_ir_files": obj.remove("total_llvm_ir_files").unwrap_or_else(|| json!(0)),
+                "total_rlib_members": obj.remove("total_rlib_members").unwrap_or_else(|| json!(0)),
+                "total_lsda_tables": obj.remove("total_lsda_tables").unwrap_or_else(|| json!(0)),
+                "total_x86_decoded_functions": obj.remove("total_x86_decoded_functions").unwrap_or_else(|| json!(0)),
+                "total_leaf_conditional": obj.remove("total_leaf_conditional").unwrap_or_else(|| json!(0)),
+                "total_unproved_341": obj.remove("total_unproved_341").unwrap_or_else(|| json!(0)),
                 "antt_verdict": cert_verdict,
             });
-            let env = ReportEnvelope::new(
-                ReportKind::PreservationEvidenceSummary,
-                None,
-                prov,
+            Ok(CombineInput::Envelope(Box::new(ReportEnvelope {
+                schema_version: REPORT_SCHEMA_VERSION,
+                kind: ReportKind::PreservationEvidenceSummary,
+                source_revision: None,
+                provenance: prov,
                 outcome,
-                ProgressRecord {
+                progress: ProgressRecord {
                     outcome: ProofStatus::Unproved,
                     discharged_by_safety: false,
                     premises: Vec::new(),
                 },
-                true,
-                passed,
+                completed: true,
+                succeeded: passed,
                 payload,
-            )
-            .map_err(|e| e.to_string())?;
-            serde_json::to_value(env).map_err(|e| e.to_string())
+            })))
         }
-        _ => Ok(val),
+        _ => Ok(CombineInput::Raw(val)),
+    }
+}
+
+fn target_verdict_rule_id(verdict: &str) -> Cow<'static, str> {
+    match verdict {
+        "proved" => Cow::Borrowed("target-verdict/proved"),
+        "conditional" => Cow::Borrowed("target-verdict/conditional"),
+        "violated" => Cow::Borrowed("target-verdict/violated"),
+        "unsupported" => Cow::Borrowed("target-verdict/unsupported"),
+        "unproved" => Cow::Borrowed("target-verdict/unproved"),
+        "unexamined" => Cow::Borrowed("target-verdict/unexamined"),
+        "tool-error" => Cow::Borrowed("target-verdict/tool-error"),
+        "non-callable" => Cow::Borrowed("target-verdict/non-callable"),
+        "interface-contract" => Cow::Borrowed("target-verdict/interface-contract"),
+        "assumed-boundary" => Cow::Borrowed("target-verdict/assumed-boundary"),
+        other => Cow::Owned(format!("target-verdict/{other}")),
     }
 }
 
@@ -372,7 +401,7 @@ fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding<'_>> {
                 };
                 findings.push(ReportFinding {
                     artifact: artifact_name,
-                    rule_id: Cow::Owned(format!("target-verdict/{verdict}")),
+                    rule_id: target_verdict_rule_id(verdict),
                     level,
                     target: name,
                     verdict,
@@ -484,7 +513,7 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            let val = match normalize_report_for_combine(val) {
+            let normalized = match normalize_report_for_combine(val) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = writeln!(
@@ -495,7 +524,11 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            if let Err(e) = batch.push(Cow::Owned(val)) {
+            let push_result = match normalized {
+                CombineInput::Envelope(env) => batch.push_envelope(*env),
+                CombineInput::Raw(raw) => batch.push(Cow::Owned(raw)),
+            };
+            if let Err(e) = push_result {
                 let _ = writeln!(
                     err,
                     "contracts report: fail-closed report validation failed for `{}`: {e}",
@@ -534,14 +567,22 @@ pub fn run<W1: Write, W2: Write>(
         return ExitCode::Pass;
     }
 
-    let validated = validated_run.expect("run is present when combine is empty");
-    let findings = extract_findings(&validated);
+    let mut validated = validated_run.expect("run is present when combine is empty");
 
     match fmt {
-        OutputFormat::Human | OutputFormat::Table => render_table(&validated, &findings, out),
-        OutputFormat::Markdown => render_markdown(&validated, &findings, out),
-        OutputFormat::Json => render_json(&validated, &findings, out),
-        OutputFormat::Sarif => render_sarif(&validated, &findings, out),
+        OutputFormat::Human | OutputFormat::Table => {
+            let findings = extract_findings(&validated);
+            render_table(&validated, &findings, out);
+        }
+        OutputFormat::Markdown => {
+            let findings = extract_findings(&validated);
+            render_markdown(&validated, &findings, out);
+        }
+        OutputFormat::Json => render_json(&mut validated, out),
+        OutputFormat::Sarif => {
+            let findings = extract_findings(&validated);
+            render_sarif(&validated, &findings, out);
+        }
     }
 
     ExitCode::Pass
@@ -565,17 +606,17 @@ fn render_combined_table<W: Write>(combined: &CombinedReport, out: &mut W) {
     let _ = writeln!(
         out,
         "| Overall Outcome   | {:<64} |",
-        combined.overall_outcome.to_string()
+        combined.overall_outcome.as_str()
     );
     let _ = writeln!(
         out,
         "| Completed         | {:<64} |",
-        combined.completed.to_string()
+        if combined.completed { "true" } else { "false" }
     );
     let _ = writeln!(
         out,
         "| Succeeded         | {:<64} |",
-        combined.succeeded.to_string()
+        if combined.succeeded { "true" } else { "false" }
     );
     let _ = writeln!(out, "| Source Revision   | {:<64} |", rev);
     let _ = writeln!(
@@ -638,6 +679,68 @@ fn render_combined_json<W: Write>(combined: &CombinedReport, out: &mut W) {
     }
 }
 
+fn write_canonical_pretty_json<T: Serialize, W: Write>(value: &T, out: &mut W) {
+    if serde_json::to_writer_pretty(&mut *out, value).is_ok() {
+        let _ = out.write_all(b"\n");
+    }
+}
+
+#[derive(Serialize)]
+struct SarifText<'a> {
+    text: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifResultProps {
+    completed: bool,
+    kind: &'static str,
+    outcome: &'static str,
+    succeeded: bool,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifResult<'a> {
+    level: &'static str,
+    message: SarifText<'a>,
+    properties: CombinedSarifResultProps,
+    #[serde(rename = "ruleId")]
+    rule_id: String,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifDriver {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifTool {
+    driver: CombinedSarifDriver,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifRunProps<'a> {
+    completed: bool,
+    overall_outcome: &'static str,
+    report_sha256: &'a str,
+    succeeded: bool,
+}
+
+#[derive(Serialize)]
+struct CombinedSarifRun<'a> {
+    properties: CombinedSarifRunProps<'a>,
+    results: Vec<CombinedSarifResult<'a>>,
+    tool: CombinedSarifTool,
+}
+
+#[derive(Serialize)]
+struct CombinedSarif<'a> {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    runs: [CombinedSarifRun<'a>; 1],
+    version: &'static str,
+}
+
 fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
     let mut results = Vec::with_capacity(combined.reports.len());
     for env in &combined.reports {
@@ -646,44 +749,43 @@ fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
             "unsupported" | "unproved" | "unexamined" => "warning",
             _ => "note",
         };
-        results.push(json!({
-            "ruleId": format!("report/{}", env.kind.as_str()),
-            "level": level,
-            "message": {
-                "text": format!(
+        results.push(CombinedSarifResult {
+            level,
+            message: SarifText {
+                text: Cow::Owned(format!(
                     "Stage `{}` completed={} succeeded={} outcome={}",
                     env.kind, env.completed, env.succeeded, env.outcome
-                )
+                )),
             },
-            "properties": {
-                "kind": env.kind.as_str(),
-                "outcome": env.outcome.as_str(),
-                "completed": env.completed,
-                "succeeded": env.succeeded,
-            }
-        }));
+            properties: CombinedSarifResultProps {
+                completed: env.completed,
+                kind: env.kind.as_str(),
+                outcome: env.outcome.as_str(),
+                succeeded: env.succeeded,
+            },
+            rule_id: format!("report/{}", env.kind.as_str()),
+        });
     }
-    let mut sarif = json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "contracts-report",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
+    let sarif = CombinedSarif {
+        schema: "https://json.schemastore.org/sarif-2.1.0.json",
+        runs: [CombinedSarifRun {
+            properties: CombinedSarifRunProps {
+                completed: combined.completed,
+                overall_outcome: combined.overall_outcome.as_str(),
+                report_sha256: &combined.report_sha256,
+                succeeded: combined.succeeded,
             },
-            "properties": {
-                "overall_outcome": combined.overall_outcome.as_str(),
-                "completed": combined.completed,
-                "succeeded": combined.succeeded,
-                "report_sha256": combined.report_sha256,
+            results,
+            tool: CombinedSarifTool {
+                driver: CombinedSarifDriver {
+                    name: "contracts-report",
+                    version: env!("CARGO_PKG_VERSION"),
+                },
             },
-            "results": [],
-        }]
-    });
-    sarif["runs"][0]["results"] = Value::Array(results);
-    write_json_value(sarif, out);
+        }],
+        version: "2.1.0",
+    };
+    write_canonical_pretty_json(&sarif, out);
 }
 
 fn render_table<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
@@ -773,24 +875,111 @@ fn render_markdown<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>],
     }
 }
 
-fn render_json<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
-    let payload = json!({
-        "schema_version": 1,
-        "kind": "contracts-run-report",
-        "seal_verified": true,
-        "run_directory": run.directory.display().to_string(),
-        "manifest": run.manifest,
-        "artifact_count": run.artifacts.len(),
-        "artifacts": run.artifacts,
-        "findings": findings,
-    });
-    write_json_value(payload, out);
+#[derive(Serialize)]
+struct RunReportJson<'a> {
+    // Keep fields in exact canonical alphabetical key order for direct JSON streaming.
+    artifact_count: usize,
+    artifacts: &'a BTreeMap<String, Value>,
+    findings: &'a [ReportFinding<'a>],
+    kind: &'static str,
+    manifest: &'a RunManifest,
+    run_directory: Cow<'a, str>,
+    schema_version: u32,
+    seal_verified: bool,
 }
 
-fn write_json_value<W: Write>(value: Value, out: &mut W) {
-    if let Ok(s) = into_pretty_canonical_json_string(value) {
-        let _ = write!(out, "{s}");
+fn render_json<W: Write>(run: &mut ValidatedRun, out: &mut W) {
+    for val in run.artifacts.values_mut() {
+        val.sort_all_objects();
     }
+    let findings = extract_findings(run);
+    let payload = RunReportJson {
+        artifact_count: run.artifacts.len(),
+        artifacts: &run.artifacts,
+        findings: &findings,
+        kind: "contracts-run-report",
+        manifest: &run.manifest,
+        run_directory: run.directory.to_string_lossy(),
+        schema_version: 1,
+        seal_verified: true,
+    };
+    write_canonical_pretty_json(&payload, out);
+}
+
+#[derive(Serialize)]
+struct SarifRule<'a> {
+    id: &'a str,
+    #[serde(rename = "shortDescription")]
+    short_description: SarifText<'a>,
+}
+
+#[derive(Serialize)]
+struct SarifArtifactLocation<'a> {
+    uri: &'a str,
+}
+
+#[derive(Serialize)]
+struct SarifPhysicalLocation<'a> {
+    #[serde(rename = "artifactLocation")]
+    artifact_location: SarifArtifactLocation<'a>,
+}
+
+#[derive(Serialize)]
+struct SarifLocation<'a> {
+    #[serde(rename = "physicalLocation")]
+    physical_location: SarifPhysicalLocation<'a>,
+}
+
+#[derive(Serialize)]
+struct RunSarifResultProps<'a> {
+    target: &'a str,
+    verdict: &'a str,
+}
+
+#[derive(Serialize)]
+struct RunSarifResult<'a> {
+    level: &'a str,
+    locations: [SarifLocation<'a>; 1],
+    message: SarifText<'a>,
+    properties: RunSarifResultProps<'a>,
+    #[serde(rename = "ruleId")]
+    rule_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct RunSarifDriver<'a> {
+    #[serde(rename = "informationUri")]
+    information_uri: &'static str,
+    name: &'static str,
+    rules: Vec<SarifRule<'a>>,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct RunSarifTool<'a> {
+    driver: RunSarifDriver<'a>,
+}
+
+#[derive(Serialize)]
+struct RunSarifProps<'a> {
+    command: &'a str,
+    exit_code: Option<i32>,
+    terminal_seal: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RunSarifRun<'a> {
+    properties: RunSarifProps<'a>,
+    results: Vec<RunSarifResult<'a>>,
+    tool: RunSarifTool<'a>,
+}
+
+#[derive(Serialize)]
+struct RunSarif<'a> {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    runs: [RunSarifRun<'a>; 1],
+    version: &'static str,
 }
 
 fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], out: &mut W) {
@@ -800,49 +989,146 @@ fn render_sarif<W: Write>(run: &ValidatedRun, findings: &[ReportFinding<'_>], ou
 
     for f in findings {
         if seen_rules.insert(f.rule_id.as_ref()) {
-            rules.push(json!({
-                "id": f.rule_id,
-                "shortDescription": { "text": format!("Contract verification rule `{}`", f.rule_id) },
-            }));
+            rules.push(SarifRule {
+                id: f.rule_id.as_ref(),
+                short_description: SarifText {
+                    text: Cow::Owned(format!("Contract verification rule `{}`", f.rule_id)),
+                },
+            });
         }
-        results.push(json!({
-            "ruleId": f.rule_id,
-            "level": f.level,
-            "message": { "text": f.message },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": { "uri": f.artifact }
-                }
+        results.push(RunSarifResult {
+            level: f.level,
+            locations: [SarifLocation {
+                physical_location: SarifPhysicalLocation {
+                    artifact_location: SarifArtifactLocation { uri: f.artifact },
+                },
             }],
-            "properties": {
-                "target": f.target,
-                "verdict": f.verdict,
-            }
-        }));
+            message: SarifText {
+                text: Cow::Borrowed(f.message.as_ref()),
+            },
+            properties: RunSarifResultProps {
+                target: f.target,
+                verdict: f.verdict,
+            },
+            rule_id: f.rule_id.as_ref(),
+        });
     }
 
-    let mut sarif = json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "contracts",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/dkropachev/cpp-contracts",
-                    "rules": [],
-                }
+    let sarif = RunSarif {
+        schema: "https://json.schemastore.org/sarif-2.1.0.json",
+        runs: [RunSarifRun {
+            properties: RunSarifProps {
+                command: &run.manifest.command,
+                exit_code: run.manifest.exit_code,
+                terminal_seal: run.manifest.terminal_seal.as_deref(),
             },
-            "properties": {
-                "command": run.manifest.command,
-                "terminal_seal": run.manifest.terminal_seal,
-                "exit_code": run.manifest.exit_code,
+            results,
+            tool: RunSarifTool {
+                driver: RunSarifDriver {
+                    information_uri: "https://github.com/dkropachev/cpp-contracts",
+                    name: "contracts",
+                    rules,
+                    version: env!("CARGO_PKG_VERSION"),
+                },
             },
-            "results": [],
-        }]
-    });
+        }],
+        version: "2.1.0",
+    };
+    write_canonical_pretty_json(&sarif, out);
+}
 
-    sarif["runs"][0]["tool"]["driver"]["rules"] = Value::Array(rules);
-    sarif["runs"][0]["results"] = Value::Array(results);
-    write_json_value(sarif, out);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts_schema::canonical::into_pretty_canonical_json_string;
+    use contracts_schema::{validate_run_seal, RunManager};
+
+    #[test]
+    fn direct_json_and_sarif_renderers_match_canonical_json_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RunManager::create_fresh(tmp.path(), "verify").unwrap();
+        mgr.add_artifact(
+            "verification.json",
+            &json!({
+                "z_key": 1,
+                "a_key": 2,
+                "targets": [
+                    {"name": "demo::ok", "verdict": "proved"},
+                    {"name": "demo::bad", "verdict": "violated"}
+                ],
+                "violations": [
+                    {"code": "policy-x", "target": "demo::bad", "message": "failed policy"}
+                ]
+            }),
+        )
+        .unwrap();
+        mgr.finish(ExitCode::GateFailed).unwrap();
+
+        let mut validated = validate_run_seal(mgr.directory()).unwrap();
+        let mut json_buf = Vec::new();
+        render_json(&mut validated, &mut json_buf);
+        let json_str = String::from_utf8(json_buf).unwrap();
+        let parsed: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json_str, into_pretty_canonical_json_string(parsed).unwrap());
+
+        let findings = extract_findings(&validated);
+        assert!(matches!(
+            findings[1].rule_id,
+            Cow::Borrowed("target-verdict/proved")
+        ));
+        let mut sarif_buf = Vec::new();
+        render_sarif(&validated, &findings, &mut sarif_buf);
+        let sarif_str = String::from_utf8(sarif_buf).unwrap();
+        let parsed_sarif: Value = serde_json::from_str(&sarif_str).unwrap();
+        assert_eq!(
+            sarif_str,
+            into_pretty_canonical_json_string(parsed_sarif).unwrap()
+        );
+    }
+
+    #[test]
+    fn normalize_and_combined_sarif_validate_once_and_emit_canonical_output() {
+        let verification_report = json!({
+            "schema_version": 1,
+            "kind": "contracts-verification-report",
+            "suite": "rust-source:demo",
+            "profile": "rust-dev:1cells",
+            "overall_status": "conditional",
+            "target_count": 1,
+            "proved_count": 0,
+            "conditional_count": 1,
+            "unsupported_count": 0,
+            "unproved_count": 0,
+            "violated_count": 0,
+            "tool_error_count": 0,
+            "verdicts": [
+                {
+                    "id": "demo::f",
+                    "status": "conditional",
+                    "progress": {
+                        "outcome": "conditional",
+                        "discharged_by_safety": false,
+                        "premises": ["scheduler_fair"]
+                    }
+                }
+            ]
+        });
+        let CombineInput::Envelope(env) =
+            normalize_report_for_combine(verification_report).unwrap()
+        else {
+            panic!("expected direct ReportEnvelope without Value round-trip");
+        };
+        let mut batch = ReportBatch::with_capacity(1);
+        batch.push_envelope(*env).unwrap();
+        let combined = batch.finish().unwrap();
+
+        let mut sarif_buf = Vec::new();
+        render_combined_sarif(&combined, &mut sarif_buf);
+        let sarif_str = String::from_utf8(sarif_buf).unwrap();
+        let parsed: Value = serde_json::from_str(&sarif_str).unwrap();
+        assert_eq!(
+            sarif_str,
+            into_pretty_canonical_json_string(parsed).unwrap()
+        );
+    }
 }

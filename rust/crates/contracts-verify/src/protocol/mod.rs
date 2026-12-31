@@ -350,7 +350,7 @@ impl<'a> System<'a> {
             &self.model.terminal_states,
         )
         .next()
-        .map(|(s, _)| s);
+        .map(|(s, _, _)| s);
         if let Some(s) = starving {
             Finding::violation(format!(
                 "service can starve on cycle through {}",

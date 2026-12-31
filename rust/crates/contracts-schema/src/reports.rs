@@ -829,6 +829,14 @@ impl ReportBatch {
         Ok(())
     }
 
+    /// Validate and push an already-constructed `ReportEnvelope` without
+    /// round-tripping through `serde_json::Value`.
+    pub fn push_envelope(&mut self, envelope: ReportEnvelope) -> Result<(), SchemaError> {
+        envelope.validate()?;
+        self.envelopes.push(envelope);
+        Ok(())
+    }
+
     /// Apply cross-stage checks and aggregate all successfully added reports.
     pub fn finish(self) -> Result<CombinedReport, SchemaError> {
         combine_validated(self.envelopes)

@@ -7,7 +7,8 @@ use std::{collections::VecDeque, path::Path};
 #[derive(Default)]
 pub(super) struct Cache {
     pub units: codegen::Cache,
-    pub sidecars: Option<contracts_sidecar::scanner::ScanCache>,
+    pub sidecars: Option<super::SidecarIndexCache>,
+    pub databases: Option<super::CompileDbCache>,
 }
 
 impl Checked {
@@ -22,6 +23,7 @@ impl Checked {
         let mut proofs = Vec::new();
         let inputs = Cache {
             sidecars: (requests.len() > 1).then(Default::default),
+            databases: (requests.len() > 1).then(Default::default),
             ..Cache::default()
         };
         ordered(
