@@ -652,6 +652,33 @@ fn real_cargo_wrapper() {
         .replace("INVARIANT", &invariant),
     )
     .unwrap();
+    use std::io::Write;
+    let bounded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        r#"{"invariant":"self.value < 12"}"#,
+    );
+    let nested = r#"
+        #[doc = "cpp-contracts-invariant:v1:BOUNDED"]
+        pub struct Bounded { value: u8 }
+        impl Bounded {
+            pub fn valid_some(value: u8) -> Option<Self> {
+                if value >= 12 { return None; }
+                Some(Self { value })
+            }
+            pub fn invalid_some(value: u8) -> Option<Self> {
+                Some(Self { value })
+            }
+            pub fn invalid_ok() -> Result<Self, ()> { Ok(Self { value: 20 }) }
+            pub fn invalid_box() -> Box<Self> { Box::new(Self { value: 15 }) }
+        }
+    "#
+    .replace("BOUNDED", &bounded);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("src/lib.rs"))
+        .unwrap()
+        .write_all(nested.as_bytes())
+        .unwrap();
     for mode in [DriverMode::Build, DriverMode::Check] {
         let cfg = DriverConfig {
             mode,
@@ -686,6 +713,19 @@ fn real_cargo_wrapper() {
                 .unwrap_or_else(|| panic!("no extracted function matching {part}"))
                 .mir_safety
         };
+        for (name, valid) in [
+            ("valid_some", true),
+            ("invalid_some", false),
+            ("invalid_ok", false),
+            ("invalid_box", false),
+        ] {
+            let violations = &safety(&format!("::{name}"))["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                valid,
+                "{name}: {violations}"
+            );
+        }
         assert_eq!(
             safety("Stalled")["iterator_progress"]["stalls_on_err"],
             true

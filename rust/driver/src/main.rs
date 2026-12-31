@@ -4351,6 +4351,7 @@ fn analyze_mir_intervals<'tcx>(
     local_def_id: LocalDefId,
     body: &Body<'tcx>,
     contract_docs: &[String],
+    invariant_violations: &mut Vec<String>,
 ) -> HashMap<BasicBlock, IntervalState<'tcx>> {
     use std::collections::VecDeque;
 
@@ -4967,6 +4968,49 @@ fn analyze_mir_intervals<'tcx>(
     for (bb, mut st) in entry_states {
         for stmt in &body.basic_blocks[bb].statements {
             transfer_statement(tcx, body, &mut st, stmt);
+            // A value may escape inside an enum, another aggregate or a call
+            // without ever being assigned to RETURN_PLACE as a bare struct.
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
+            };
+            let (dest, Rvalue::Aggregate(kind, _)) = assign.as_ref() else {
+                continue;
+            };
+            let mir::AggregateKind::Adt(id, ..) = **kind else {
+                continue;
+            };
+            if !id.is_local() {
+                continue;
+            }
+            let adt = tcx.adt_def(id);
+            if !adt.is_struct() {
+                continue;
+            }
+            let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, adt);
+            if exprs.is_empty() {
+                continue;
+            }
+            invariant_violations.extend(safety_analysis::check_adt_invariant_pub_fields(
+                tcx, adt, &exprs,
+            ));
+            if !dest.projection.is_empty() {
+                invariant_violations.push(format!(
+                    "cannot establish invariants for projected construction of `{}` at bb{}",
+                    tcx.def_path_str(id),
+                    bb.index()
+                ));
+                continue;
+            }
+            check_value_invariants(
+                tcx,
+                adt,
+                &exprs,
+                dest.local,
+                false,
+                bb,
+                &st,
+                invariant_violations,
+            );
         }
         exit_states.insert(bb, st);
     }
@@ -5183,132 +5227,156 @@ fn check_struct_invariants_on_exit<'tcx>(
         };
         for &(adt_def, local, is_deref, _is_ctor) in &candidate_targets {
             let exprs = safety_analysis::extract_adt_invariant_exprs(tcx, adt_def);
-            let variant = adt_def.non_enum_variant();
-            for expr in exprs {
-                for hint in safety_analysis::parse_bound_conjuncts_public(&expr) {
-                    match hint {
-                        safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
-                            let dur_base = name
-                                .strip_suffix(".as_nanos()")
-                                .map(|b| (b, false))
-                                .or_else(|| name.strip_suffix(".as_micros()").map(|b| (b, false)))
-                                .or_else(|| name.strip_suffix(".as_millis()").map(|b| (b, false)))
-                                .or_else(|| name.strip_suffix(".as_secs()").map(|b| (b, true)));
-                            if let Some((base, is_secs)) = dur_base {
-                                let Some(fname) = base.strip_prefix("self.") else {
-                                    continue;
-                                };
-                                let Some((fidx, _)) = variant
-                                    .fields
-                                    .iter_enumerated()
-                                    .find(|(_, f)| f.name.as_str() == fname)
-                                else {
-                                    continue;
-                                };
-                                let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
-                                let flags = st.get_domain_flags(place);
-                                let needs_pos = (matches!(op, BinOp::Gt) && val >= 0)
-                                    || (matches!(op, BinOp::Ge) && val >= 1)
-                                    || (matches!(op, BinOp::Ne) && val == 0);
-                                if needs_pos {
-                                    let req_flag = if is_secs {
-                                        DOM_DUR_SECS_GE1
-                                    } else {
-                                        DOM_DUR_NONZERO
-                                    };
-                                    if flags & req_flag == 0 {
-                                        violations.push(format!(
-                                            "struct invariant `{expr}` not established on exit at bb{}: Duration field `{base}` is not proven {}",
-                                            bb.index(),
-                                            if is_secs { ">= 1s" } else { "non-zero" }
-                                        ));
-                                    }
-                                }
-                                continue;
-                            }
-                            let Some(fname) = name.strip_prefix("self.") else {
-                                continue;
-                            };
-                            let Some((fidx, field)) = variant
-                                .fields
-                                .iter_enumerated()
-                                .find(|(_, f)| f.name.as_str() == fname)
-                            else {
-                                continue;
-                            };
-                            let field_ty =
-                                tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
-                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
-                            let iv_opt = st
-                                .get_bound(place)
-                                .or_else(|| int_type_bounds(tcx, field_ty));
-                            let ok = iv_opt.is_some_and(|iv| interval_satisfies_cmp(iv, op, val));
-                            if !ok {
-                                let iv_desc = iv_opt
-                                    .map(|iv| format!("[{}, {}]", iv.lo, iv.hi))
-                                    .unwrap_or_else(|| "unknown".into());
-                                violations.push(format!(
-                                    "struct invariant `{expr}` not established on exit at bb{}: `{name}` has interval {iv_desc}",
-                                    bb.index()
-                                ));
-                            }
-                        }
-                        safety_analysis::ParsedBoundHint::DomainPred { name, pred } => {
-                            let Some(fname) = name.strip_prefix("self.") else {
-                                continue;
-                            };
-                            let Some((fidx, _)) = variant
-                                .fields
-                                .iter_enumerated()
-                                .find(|(_, f)| f.name.as_str() == fname)
-                            else {
-                                continue;
-                            };
-                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
-                            let flags = st.get_domain_flags(place);
-                            if pred == "is_finite" && (flags & DOM_FLT_FINITE == 0) {
-                                violations.push(format!(
-                                    "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven finite",
-                                    bb.index()
-                                ));
-                            }
-                        }
-                        safety_analysis::ParsedBoundHint::FloatCmp { name, op, val } => {
-                            let Some(fname) = name.strip_prefix("self.") else {
-                                continue;
-                            };
-                            let Some((fidx, _)) = variant
-                                .fields
-                                .iter_enumerated()
-                                .find(|(_, f)| f.name.as_str() == fname)
-                            else {
-                                continue;
-                            };
-                            let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
-                            let flags = st.get_domain_flags(place);
-                            let req_flag = match (op, val) {
-                                (BinOp::Gt, v) if v >= 0.0 => Some((DOM_FLT_POS, "> 0.0")),
-                                (BinOp::Ge, v) if v > 0.0 => Some((DOM_FLT_POS, "> 0.0")),
-                                (BinOp::Ge, v) if v == 0.0 => Some((DOM_FLT_NONNEG, ">= 0.0")),
-                                _ => None,
-                            };
-                            if let Some((req, label)) = req_flag {
-                                if flags & req == 0 {
-                                    violations.push(format!(
-                                        "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven {label}",
-                                        bb.index()
-                                    ));
-                                }
-                            }
-                        }
-                        safety_analysis::ParsedBoundHint::PlaceCmp { .. } => {}
-                    }
-                }
-            }
+            check_value_invariants(
+                tcx,
+                adt_def,
+                &exprs,
+                local,
+                is_deref,
+                bb,
+                st,
+                &mut violations,
+            );
         }
     }
 
     violations
+}
+
+fn check_value_invariants<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    adt_def: ty::AdtDef<'tcx>,
+    exprs: &[String],
+    local: Local,
+    is_deref: bool,
+    bb: BasicBlock,
+    st: &IntervalState<'tcx>,
+    violations: &mut Vec<String>,
+) {
+    let variant = adt_def.non_enum_variant();
+    for expr in exprs {
+        for hint in safety_analysis::parse_bound_conjuncts_public(expr) {
+            match hint {
+                safety_analysis::ParsedBoundHint::ConstCmp { name, op, val } => {
+                    let dur_base = name
+                        .strip_suffix(".as_nanos()")
+                        .map(|b| (b, false))
+                        .or_else(|| name.strip_suffix(".as_micros()").map(|b| (b, false)))
+                        .or_else(|| name.strip_suffix(".as_millis()").map(|b| (b, false)))
+                        .or_else(|| name.strip_suffix(".as_secs()").map(|b| (b, true)));
+                    if let Some((base, is_secs)) = dur_base {
+                        let Some(fname) = base.strip_prefix("self.") else {
+                            continue;
+                        };
+                        let Some((fidx, _)) = variant
+                            .fields
+                            .iter_enumerated()
+                            .find(|(_, f)| f.name.as_str() == fname)
+                        else {
+                            continue;
+                        };
+                        let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                        let flags = st.get_domain_flags(place);
+                        let needs_pos = (matches!(op, BinOp::Gt) && val >= 0)
+                            || (matches!(op, BinOp::Ge) && val >= 1)
+                            || (matches!(op, BinOp::Ne) && val == 0);
+                        if needs_pos {
+                            let req_flag = if is_secs {
+                                DOM_DUR_SECS_GE1
+                            } else {
+                                DOM_DUR_NONZERO
+                            };
+                            if flags & req_flag == 0 {
+                                violations.push(format!(
+                                    "struct invariant `{expr}` not established on exit at bb{}: Duration field `{base}` is not proven {}",
+                                    bb.index(),
+                                    if is_secs { ">= 1s" } else { "non-zero" }
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(fname) = name.strip_prefix("self.") else {
+                        continue;
+                    };
+                    let Some((fidx, field)) = variant
+                        .fields
+                        .iter_enumerated()
+                        .find(|(_, f)| f.name.as_str() == fname)
+                    else {
+                        continue;
+                    };
+                    let field_ty = tcx
+                        .type_of(field.did)
+                        .instantiate_identity()
+                        .skip_norm_wip();
+                    let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                    let iv_opt = st
+                        .get_bound(place)
+                        .or_else(|| int_type_bounds(tcx, field_ty));
+                    let ok = iv_opt.is_some_and(|iv| interval_satisfies_cmp(iv, op, val));
+                    if !ok {
+                        let iv_desc = iv_opt
+                            .map(|iv| format!("[{}, {}]", iv.lo, iv.hi))
+                            .unwrap_or_else(|| "unknown".into());
+                        violations.push(format!(
+                            "struct invariant `{expr}` not established on exit at bb{}: `{name}` has interval {iv_desc}",
+                            bb.index()
+                        ));
+                    }
+                }
+                safety_analysis::ParsedBoundHint::DomainPred { name, pred } => {
+                    let Some(fname) = name.strip_prefix("self.") else {
+                        continue;
+                    };
+                    let Some((fidx, _)) = variant
+                        .fields
+                        .iter_enumerated()
+                        .find(|(_, f)| f.name.as_str() == fname)
+                    else {
+                        continue;
+                    };
+                    let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                    let flags = st.get_domain_flags(place);
+                    if pred == "is_finite" && (flags & DOM_FLT_FINITE == 0) {
+                        violations.push(format!(
+                            "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven finite",
+                            bb.index()
+                        ));
+                    }
+                }
+                safety_analysis::ParsedBoundHint::FloatCmp { name, op, val } => {
+                    let Some(fname) = name.strip_prefix("self.") else {
+                        continue;
+                    };
+                    let Some((fidx, _)) = variant
+                        .fields
+                        .iter_enumerated()
+                        .find(|(_, f)| f.name.as_str() == fname)
+                    else {
+                        continue;
+                    };
+                    let place = IntervalPlace::Field(local, is_deref, fidx.as_u32());
+                    let flags = st.get_domain_flags(place);
+                    let req_flag = match (op, val) {
+                        (BinOp::Gt, v) if v >= 0.0 => Some((DOM_FLT_POS, "> 0.0")),
+                        (BinOp::Ge, v) if v > 0.0 => Some((DOM_FLT_POS, "> 0.0")),
+                        (BinOp::Ge, v) if v == 0.0 => Some((DOM_FLT_NONNEG, ">= 0.0")),
+                        _ => None,
+                    };
+                    if let Some((req, label)) = req_flag {
+                        if flags & req == 0 {
+                            violations.push(format!(
+                                "struct invariant `{expr}` not established on exit at bb{}: float field `{name}` is not proven {label}",
+                                bb.index()
+                            ));
+                        }
+                    }
+                }
+                safety_analysis::ParsedBoundHint::PlaceCmp { .. } => {}
+            }
+        }
+    }
 }
 
 fn extract_mir_safety<'tcx>(
@@ -5325,7 +5393,14 @@ fn extract_mir_safety<'tcx>(
 
     let BodyFacts { has_unsafe_block, has_uninhabited_param } = facts;
     let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
-    let exit_states = analyze_mir_intervals(tcx, local_def_id, body, contract_docs);
+    let mut invariant_exit_violations = Vec::new();
+    let exit_states = analyze_mir_intervals(
+        tcx,
+        local_def_id,
+        body,
+        contract_docs,
+        &mut invariant_exit_violations,
+    );
     let is_acyclic = safety_analysis::cfg_is_acyclic(body);
 
     // Compute reachable normal basic blocks from START_BLOCK.
@@ -5891,11 +5966,17 @@ fn extract_mir_safety<'tcx>(
         &discharged_assert_blocks,
     );
 
-    let invariant_exit_violations = if !is_coroutine_body {
-        check_struct_invariants_on_exit(tcx, local_def_id, body, &reachable, &exit_states)
-    } else {
-        Vec::new()
-    };
+    if !is_coroutine_body {
+        invariant_exit_violations.extend(check_struct_invariants_on_exit(
+            tcx,
+            local_def_id,
+            body,
+            &reachable,
+            &exit_states,
+        ));
+    }
+    invariant_exit_violations.sort_unstable();
+    invariant_exit_violations.dedup();
 
     let param_names: Vec<Json> = if matches!(
         tcx.def_kind(local_def_id),
