@@ -732,4 +732,25 @@ cpp_contracts_macros::extern_contract! {
         assert_eq!(scalar["mir_safety"]["extern_boundaries"]["enforced"], true);
     }
     assert_eq!((inherited, direct), (2, 1));
+
+    let mut config = WorkspaceCoverageConfig::new(
+        dir.join("Cargo.toml"),
+        repo_root(),
+        vec!["coverage-tables".into()],
+    );
+    config.driver_binary = Some(driver.path.clone());
+    let report = inventory_workspace_coverage(&config).unwrap();
+    for profile in &report.profiles {
+        let mut annotated = 0;
+        for row in profile.definitions.values() {
+            if row.implements.is_some() {
+                assert_eq!(row.annotation.as_ref().unwrap().len(), 64);
+                annotated += 1;
+            } else {
+                assert!(row.annotation.is_none());
+            }
+            assert_ne!(row.outcome, "proved");
+        }
+        assert_eq!(annotated, 2);
+    }
 }
