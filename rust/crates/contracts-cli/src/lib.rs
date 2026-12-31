@@ -229,9 +229,10 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     req.expectation_baseline = baseline_path();
                     req.expectation_flags = flags;
                     req.boundary_registry_path = Some(root.join(&cfg.boundaries.registry));
-                    verify_cmd::library_inventory::replay_gate(
+                    verify_cmd::library_inventory::replay_libraries(
                         &mut req,
                         &dir.path().join("proofs"),
+                        true,
                     )?;
                     req.assess_rust_expectations(stage)?
                 } else {
