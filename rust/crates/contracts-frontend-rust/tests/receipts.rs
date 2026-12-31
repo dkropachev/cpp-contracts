@@ -589,6 +589,19 @@ fn real_cargo_wrapper() {
         pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
             x.split_first_chunk::<4>()
         }
+        pub fn guarded_rotation(x: &mut [u8], n: usize) {
+            if n > x.len() { return; }
+            x.rotate_right(n);
+        }
+        pub fn unrelated_rotation(x: &mut [u8], y: &[u8], n: usize) {
+            if n <= y.len() { x.rotate_right(n); }
+        }
+        pub fn replaced_rotation<'a>(mut x: &'a mut [u8], y: &'a mut [u8], n: usize) {
+            if n <= x.len() {
+                x = y;
+                x.rotate_left(n);
+            }
+        }
         pub fn byte_split(x: &str, n: usize) -> (&str, &str) {
             if n <= x.len() { x.split_at(n) } else { (x, "") }
         }
@@ -1043,6 +1056,22 @@ fn real_cargo_wrapper() {
                     .to_string()
                     .contains("array_windows"),
                 "{facts}"
+            );
+        }
+        let rotated = safety("guarded_rotation");
+        assert!(
+            rotated["verified_sysroot_callees"]
+                .to_string()
+                .contains("rotate_right"),
+            "{rotated}"
+        );
+        for name in ["unrelated_rotation", "replaced_rotation"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("rotate_"),
+                "{name}: {facts}"
             );
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
