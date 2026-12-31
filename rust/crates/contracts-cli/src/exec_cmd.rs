@@ -1728,6 +1728,14 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     }
     if let Some(ref ar) = receipt.antt_receipt {
         ar.verify_integrity().map_err(|e| format!("AnTT receipt integrity failed: {e}"))?;
+        let source = rust_accounting_source(&receipt.profiles);
+        let digest = contracts_schema::sha256_bytes(source.as_bytes());
+        if ar.project_name != "rust_m2_cert"
+            || ar.dual_kernel.shown_theorems != [RUST_ACCOUNTING_THEOREM]
+            || ar.input_digests.get("src/Lib.antt") != Some(&digest)
+        {
+            return Err("AnTT certificate does not match the Rust artifact counts".into());
+        }
         if ar.verdict != contracts_antt::DualKernelVerdict::Passed {
             return Err("M2 AnTT dual-kernel certificate did not pass".to_string());
         }
@@ -1747,10 +1755,9 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     Ok(())
 }
 
-fn replay_rust_m2_antt_certificate(
-    toolchain: &contracts_antt::AnTTToolchain,
-    profiles: &[RustM2ProfileEvidence],
-) -> Result<contracts_antt::AnTTReceipt, String> {
+const RUST_ACCOUNTING_THEOREM: &str = "rust_m2_cert.rust_m2_executable_accounting_ok";
+
+fn rust_accounting_source(profiles: &[RustM2ProfileEvidence]) -> String {
     let mut conjuncts = Vec::new();
     let profile_count = profiles.len();
     conjuncts.push(format!("(leb 1 {profile_count})"));
@@ -1781,7 +1788,7 @@ fn replay_rust_m2_antt_certificate(
         }
     }
     let expr = conjuncts.join(" && ");
-    let lib_source = format!(
+    format!(
         concat!(
             "from Prim.Native.Nat use ℕ, ◌+◌\n",
             "from native.Bool use eqb, leb\n",
@@ -1791,11 +1798,16 @@ fn replay_rust_m2_antt_certificate(
             "rust_m2_executable_accounting_ok = refl\n",
         ),
         expr = expr
-    );
+    )
+}
 
+fn replay_rust_m2_antt_certificate(
+    toolchain: &contracts_antt::AnTTToolchain,
+    profiles: &[RustM2ProfileEvidence],
+) -> Result<contracts_antt::AnTTReceipt, String> {
     let mut project = contracts_antt::AnTTProjectInput::new("rust_m2_cert");
-    project.add_file("src/Lib.antt", lib_source);
-    project.show_theorem("rust_m2_cert.rust_m2_executable_accounting_ok");
+    project.add_file("src/Lib.antt", rust_accounting_source(profiles));
+    project.show_theorem(RUST_ACCOUNTING_THEOREM);
 
     let runner = contracts_antt::AnTTRunner::new(toolchain.clone());
     let receipt = runner
