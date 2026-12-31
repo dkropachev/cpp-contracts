@@ -39,7 +39,27 @@ pub enum Binding {
         variables: BTreeMap<String, Sort>,
         operations: Vec<String>,
         fairness: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        implementation: Option<Box<Implementation>>,
     },
+}
+
+/// A reviewed map from semantic operations to definitions in one C++ record.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Implementation {
+    pub source: String,
+    pub sidecar: String,
+    pub record: String,
+    pub methods: BTreeMap<String, Method>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Method {
+    pub target_id: String,
+    pub symbol: String,
+    pub signature: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

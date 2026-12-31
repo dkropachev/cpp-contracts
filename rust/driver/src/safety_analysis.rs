@@ -1779,16 +1779,27 @@ fn sysroot_precondition_check(
     bb: BasicBlock,
     sub_id: DefId,
 ) -> bool {
-    let enabled = match &body.basic_blocks.predecessors()[bb][..] {
-        [pred] => matches!(
-            &body.basic_blocks[*pred].terminator().kind,
+    // Inlined helpers may compute an argument on both arms of a
+    // constant switch (e.g. capacity for zero-sized elements). Require
+    // every incoming edge to trace back to the enabled side. Limit the
+    // search and refuse loops, calls and dynamic branches.
+    fn guarded(body: &Body<'_>, block: BasicBlock, depth: usize) -> bool {
+        let incoming = &body.basic_blocks.predecessors()[block];
+        if depth == 0 || block == mir::START_BLOCK || incoming.is_empty() || incoming.len() > 2 {
+            return false;
+        }
+        incoming.iter().all(|&pred| match &body.basic_blocks[pred].terminator().kind {
             TerminatorKind::SwitchInt {
                 discr: mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks),
                 targets,
-            } if targets.target_for_value(1) == bb && targets.target_for_value(0) != bb
-        ),
-        _ => false,
-    };
+            } => targets.target_for_value(1) == block && targets.target_for_value(0) != block,
+            TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { discr: mir::Operand::Constant(_), .. } =>
+                guarded(body, pred, depth - 1),
+            _ => false,
+        })
+    }
+    let enabled = guarded(body, bb, 3);
     // rustc folds the switch into an assumption when the disabled arm
     // would enter an unreachable block.
     let assumed = body.basic_blocks[bb].statements.last().is_some_and(|stmt| {
@@ -1850,6 +1861,160 @@ pub(crate) fn const_slice_width<'tcx>(
             .is_some_and(|n| n > 0)
             && widths.next().is_none(),
     )
+}
+
+/// Follow a promoted shared reference to the actual std thread-local accessor.
+/// The key is represented by a function pointer to a closure shim. Neither
+/// the payload type alone nor the spelling of the key identifies its storage.
+fn promoted_tls_accessor<'tcx>(tcx: TyCtxt<'tcx>, receiver: &mir::Operand<'tcx>) -> Option<DefId> {
+    let mir::Operand::Constant(c) = receiver else {
+        return None;
+    };
+    let mir::Const::Unevaluated(reference, _) = c.const_ else {
+        return None;
+    };
+    if !reference.args.is_empty()
+        || tcx.crate_name(reference.def.krate).as_str() != "std"
+        || !tcx.is_mir_available(reference.def)
+    {
+        return None;
+    }
+    let body = tcx.promoted_mir(reference.def).get(reference.promoted?)?;
+    let block = &body.basic_blocks[mir::START_BLOCK];
+    let [load, borrow] = block.statements.as_slice() else {
+        return None;
+    };
+    let (StatementKind::Assign(load), StatementKind::Assign(borrow)) = (&load.kind, &borrow.kind)
+    else {
+        return None;
+    };
+    let Rvalue::Ref(_, mir::BorrowKind::Shared, source) = borrow.1 else {
+        return None;
+    };
+    let Rvalue::Use(mir::Operand::Constant(key), _) = &load.1 else {
+        return None;
+    };
+    let mir::Const::Unevaluated(key, _) = key.const_ else {
+        return None;
+    };
+    if !matches!(block.terminator().kind, TerminatorKind::Return)
+        || borrow.0.as_local() != Some(mir::RETURN_PLACE)
+        || source != load.0
+        || key.promoted.is_some()
+        || !key.args.is_empty()
+        || key.def.krate != reference.def.krate
+        || !matches!(
+            tcx.def_kind(key.def),
+            rustc_hir::def::DefKind::Const {
+                is_type_const: false
+            }
+        )
+    {
+        return None;
+    }
+    let mir::ConstValue::Scalar(mir::interpret::Scalar::Ptr(ptr, _)) =
+        tcx.const_eval_poly(key.def).ok()?
+    else {
+        return None;
+    };
+    let mir::interpret::GlobalAlloc::Function { instance, .. } =
+        tcx.global_alloc(ptr.provenance.alloc_id())
+    else {
+        return None;
+    };
+    let ty::InstanceKind::Shim(ty::ShimKind::ClosureOnce { closure, .. }) = instance.def else {
+        return None;
+    };
+    (closure.krate == key.def.krate && tcx.is_mir_available(closure)).then_some(closure)
+}
+
+/// A native LazyStorage<T, !> has no destroyed state. Require the accessor
+/// to return that storage's pointer directly. The initializer and callback
+/// are distinct obligations, and OS services remain conditional.
+fn native_tls_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+    id: DefId,
+) -> Option<[DefId; 2]> {
+    if tcx.crate_name(id.krate).as_str() != "std" || tcx.opt_item_name(id)?.as_str() != "with" {
+        return None;
+    }
+    let TerminatorKind::Call { args, .. } = &body.basic_blocks[bb].terminator().kind else {
+        return None;
+    };
+    let [receiver, callback] = args.as_ref() else {
+        return None;
+    };
+    let TyKind::Adt(key, key_args) = *receiver.node.ty(body, tcx).peel_refs().kind() else {
+        return None;
+    };
+    let TyKind::Closure(callback, _) = *callback.node.ty(body, tcx).kind() else {
+        return None;
+    };
+    if tcx.def_path_str(key.did()) != "std::thread::LocalKey"
+        || key_args.len() != 1
+        || callback.krate != id.krate
+        || !tcx.is_mir_available(callback)
+    {
+        return None;
+    }
+    let accessor = tcx.optimized_mir(promoted_tls_accessor(tcx, &receiver.node)?);
+    let entry = &accessor.basic_blocks[mir::START_BLOCK];
+    let [live, load] = entry.statements.as_slice() else {
+        return None;
+    };
+    let StatementKind::Assign(load) = &load.kind else {
+        return None;
+    };
+    if !matches!(live.kind, StatementKind::StorageLive(local) if load.0.as_local() == Some(local)) {
+        return None;
+    }
+    let Rvalue::ThreadLocalRef(_) = load.1 else {
+        return None;
+    };
+    let TerminatorKind::Call {
+        func,
+        args,
+        destination,
+        target: Some(next),
+        ..
+    } = &entry.terminator().kind
+    else {
+        return None;
+    };
+    let [storage, _, init] = args.as_ref() else {
+        return None;
+    };
+    let TyKind::FnDef(get, _) = *func.ty(accessor, tcx).kind() else {
+        return None;
+    };
+    let TyKind::FnDef(init, _) = *init.node.ty(accessor, tcx).kind() else {
+        return None;
+    };
+    let TyKind::Adt(adt, params) = *storage.node.ty(accessor, tcx).peel_refs().kind() else {
+        return None;
+    };
+    let exit = &accessor.basic_blocks[*next];
+    if get.krate != id.krate
+        || tcx.opt_item_name(get)?.as_str() != "get_or_init"
+        || tcx.def_path_str(adt.did()) != "std::thread::local_impl::LazyStorage"
+        || params.len() != 2
+        || params.type_at(0) != key_args.type_at(0)
+        || !params.type_at(1).is_never()
+        || storage.node.place()? != load.0
+        || destination.as_local() != Some(mir::RETURN_PLACE)
+        || !exit
+            .statements
+            .iter()
+            .all(|s| matches!(s.kind, StatementKind::StorageDead(_)))
+        || !matches!(exit.terminator().kind, TerminatorKind::Return)
+        || init.krate != id.krate
+        || !tcx.is_mir_available(init)
+    {
+        return None;
+    }
+    Some([init, callback])
 }
 
 /// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
@@ -1964,11 +2129,61 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     saw_opaque = true;
                 }
             }
+            // A diverging call with an unwind edge may be a cold failure
+            // path whose body is absent from the sysroot metadata. Keep
+            // that obligation even if another branch has only UB checks.
+            TerminatorKind::Call {
+                func,
+                args,
+                target: None,
+                unwind: mir::UnwindAction::Continue | mir::UnwindAction::Cleanup(_),
+                ..
+            } => {
+                // Preserve the allocation failure boundary specifically for
+                // the sysroot allocator's diverging Layout handler. Ordinary
+                // range/length failures are still panic obligations.
+                if let TyKind::FnDef(id, _) = func.ty(body, tcx).kind() {
+                    if crate::shrink::allocation_failure(tcx, body, bb, *id).is_some() {
+                        saw_opaque = true;
+                        continue;
+                    }
+                    if tcx.crate_name(id.krate).as_str() == "alloc"
+                        && tcx
+                            .opt_item_name(*id)
+                            .is_some_and(|n| n.as_str() == "handle_alloc_error")
+                        && args.len() == 1
+                        && matches!(args[0].node.ty(body, tcx).kind(), TyKind::Adt(adt, _)
+                            if tcx.lang_items().alloc_layout() == Some(adt.did()))
+                        && tcx
+                            .fn_sig(*id)
+                            .instantiate_identity()
+                            .skip_binder()
+                            .output()
+                            .is_never()
+                    {
+                        saw_opaque = true;
+                        continue;
+                    }
+                }
+                cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                return SysrootCalleeClass::KnownMayPanic;
+            }
             TerminatorKind::Call { func, .. } => {
                 let TyKind::FnDef(sub_id, _) = func.ty(body, tcx).kind() else {
                     saw_opaque = true;
                     continue;
                 };
+                if let Some(calls) = native_tls_calls(tcx, body, bb, *sub_id) {
+                    if calls.into_iter().any(|id| {
+                        classify_sysroot_callee_mir(tcx, id, cache, depth + 1)
+                            == SysrootCalleeClass::KnownMayPanic
+                    }) {
+                        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                        return SysrootCalleeClass::KnownMayPanic;
+                    }
+                    saw_opaque = true;
+                    continue;
+                }
                 if sysroot_precondition_check(tcx, body, bb, *sub_id)
                     || constant_fence(tcx, body, bb, *sub_id)
                 {
@@ -1984,6 +2199,9 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     None => {}
                 }
                 match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
+                    SysrootCalleeClass::KnownMayPanic
+                        if acyclic
+                            && crate::guarded_call::selects_fast_arm(tcx, body, bb, *sub_id) => {}
                     SysrootCalleeClass::PanicFree => {}
                     SysrootCalleeClass::KnownMayPanic => {
                         cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
@@ -2008,12 +2226,12 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
 
 /// Resolve a callee `DefId` + generic args to its concrete implementation qualified name
 /// (`crate_name::def_path`) whenever monomorphic or sealed/crate-internal impl resolution succeeds.
-pub(crate) fn resolve_callee_qualified_name<'tcx>(
+pub(crate) fn resolve_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     callee_id: DefId,
     callee_args: ty::GenericArgsRef<'tcx>,
-) -> String {
+) -> (DefId, String) {
     let resolved_id = ty::Instance::try_resolve(tcx, typing_env, callee_id, callee_args)
         .ok()
         .flatten()
@@ -2021,11 +2239,12 @@ pub(crate) fn resolve_callee_qualified_name<'tcx>(
         .unwrap_or(callee_id);
     let krate = tcx.crate_name(resolved_id.krate);
     let path = tcx.def_path_str(resolved_id);
-    if path.starts_with(&format!("{krate}::")) {
+    let qualified = if path.starts_with(&format!("{krate}::")) {
         path
     } else {
         format!("{krate}::{path}")
-    }
+    };
+    (resolved_id, qualified)
 }
 
 /// Collect workspace-local `Drop::drop` callees and detect external/allocator drops
@@ -2034,7 +2253,7 @@ pub(crate) fn collect_drop_glue_info<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     ty: Ty<'tcx>,
-    local_drops: &mut Vec<String>,
+    local_drops: &mut Vec<(String, String)>,
     has_external_drop: &mut bool,
     visited: &mut HashSet<DefId>,
 ) {
@@ -2053,8 +2272,9 @@ pub(crate) fn collect_drop_glue_info<'tcx>(
                         tcx.crate_name(dtor.did.krate),
                         tcx.def_path_str(dtor.did)
                     );
-                    if !local_drops.contains(&qname) {
-                        local_drops.push(qname);
+                    let edge = (qname, tcx.def_path_hash(dtor.did).0.to_string());
+                    if !local_drops.contains(&edge) {
+                        local_drops.push(edge);
                     }
                 } else {
                     // External crate / stdlib / alloc destructor (e.g. Vec, Box, String, Arc)
@@ -2464,6 +2684,13 @@ pub(crate) fn extract_entry_bound_hints(
     }
     // 2. From `#[contract_invariant(...)]` on receiver ADT (`Self`)
     let def_id = local_def_id.to_def_id();
+    // The first argument of an associated function is not necessarily
+    // a receiver. Nor do smart pointer receivers expose Self's field layout.
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn)
+        || !tcx.associated_item(def_id).is_method()
+    {
+        return hints;
+    }
     if let Some(parent) = tcx.opt_parent(def_id) {
         if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Impl { .. }) {
             let mut self_ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip();
@@ -2471,6 +2698,14 @@ pub(crate) fn extract_entry_bound_hints(
                 self_ty = *inner;
             }
             if let TyKind::Adt(adt_def, _) = self_ty.kind() {
+                let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+                if !sig
+                    .inputs()
+                    .first()
+                    .is_some_and(|ty| ty.peel_refs() == self_ty)
+                {
+                    return hints;
+                }
                 for expr in extract_adt_invariant_exprs(tcx, *adt_def) {
                     parse_bound_conjuncts(&expr, &mut hints);
                 }
@@ -3831,12 +4066,8 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
                 if let TerminatorKind::Call { func, .. } = &body.basic_blocks[bb].terminator().kind
                 {
                     if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
-                        err_path_mut_callees.insert(resolve_callee_qualified_name(
-                            tcx,
-                            typing_env,
-                            *did,
-                            gargs.skip_binder(),
-                        ));
+                        let (_, name) = resolve_callee(tcx, typing_env, *did, gargs.skip_binder());
+                        err_path_mut_callees.insert(name);
                     }
                 }
             }

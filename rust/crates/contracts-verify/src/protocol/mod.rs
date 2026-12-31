@@ -1,5 +1,7 @@
 //! Finite, language-independent protocol contracts. Evidence here is about
 //! the supplied transition system. It never certifies extraction or code.
+mod controls;
+pub use controls::{check_model_controls, ModelControls, Omission};
 mod dispatch;
 pub use dispatch::Dispatch;
 mod drain;

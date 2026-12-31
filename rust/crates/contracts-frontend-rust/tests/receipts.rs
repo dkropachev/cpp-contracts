@@ -490,6 +490,18 @@ fn real_cargo_wrapper() {
         let cfg = DriverConfig { mode, ..cfg.clone() };
         let plan = build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
         let report = execute_driver_plan(&plan, "dev").unwrap();
+        let item = |path: &str| {
+            report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path == path)
+                .unwrap()
+        };
+        assert_eq!(
+            item("caller1").mir_safety["delegated_def_hashes"],
+            serde_json::json!([item("identity").def_hash]),
+        );
         check_live_receipt(&report);
     }
 
@@ -567,7 +579,19 @@ fn real_cargo_wrapper() {
         pub fn initialize_panic(x: &mut Option<u8>) -> u8 {
             *x.get_or_insert_with(|| panic!("initialization failed"))
         }
+        pub fn new_map() -> std::collections::HashMap<u8,u8> { std::collections::HashMap::new() }
+        pub fn new_set() -> std::collections::HashSet<u8> { std::collections::HashSet::new() }
+        pub fn arbitrary_tls(key: &'static std::thread::LocalKey<u8>) -> u8 { key.with(|v| *v) }
+        pub fn bad_tls_callback(key: &'static std::thread::LocalKey<u8>) -> u8 {
+            key.with(|_| panic!("bad callback"))
+        }
         pub fn insert_unique(x: &mut std::collections::BTreeSet<u8>) -> bool { x.insert(1) }
+        pub fn keep_positive(x: &mut Vec<u8>) { x.retain(|v| *v > 0); }
+        pub fn keep_panics(x: &mut Vec<u8>) { x.retain(|_| panic!("bad predicate")); }
+        pub fn allocate_box(x: u8) -> Box<u8> { Box::new(x) }
+        pub fn allocate_arc(x: u8) -> std::sync::Arc<u8> { std::sync::Arc::new(x) }
+        pub fn bad_drain(x: &mut Vec<u8>, i: usize) { drop(x.drain(i..)); }
+        pub fn bad_insert(x: &mut Vec<u8>, i: usize) { x.insert(i, 0); }
         pub fn stale_check(input: &mut &[u8]) -> Result<(), ()> {
             if !input.is_empty() { return Err(()); }
             *input = &[1];
@@ -589,6 +613,19 @@ fn real_cargo_wrapper() {
         pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
             x.split_first_chunk::<4>()
         }
+        pub fn rotate_one(x: &mut [u8]) {
+            if !x.is_empty() { x.rotate_right(1); }
+        }
+        pub fn rotate_two(x: &mut [u8]) {
+            if !x.is_empty() { x.rotate_right(2); }
+        }
+        pub fn wrong_guard(x: &mut [u8], y: &[u8]) {
+            if !y.is_empty() { x.rotate_right(1); }
+        }
+        pub fn stale_nonempty<'a>(mut x: &'a mut [u8], y: &'a mut [u8]) {
+            if !x.is_empty() { x = y; x.rotate_right(1); }
+        }
+        pub fn rotate_zero(x: &mut [u8]) { x.rotate_right(0); }
         pub fn guarded_rotation(x: &mut [u8], n: usize) {
             if n > x.len() { return; }
             x.rotate_right(n);
@@ -608,6 +645,8 @@ fn real_cargo_wrapper() {
         pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
             x.split_at_checked(n).unwrap()
         }
+        pub fn add_durations(x: Duration, y: Duration) -> Duration { x + y }
+        pub fn add_floats(x: f64, y: f64) -> f64 { x + y }
         pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
         use std::sync::atomic::{fence, Ordering};
         pub fn valid_fence() { fence(Ordering::SeqCst); }
@@ -630,6 +669,10 @@ fn real_cargo_wrapper() {
             }
             Ok(())
         }
+        pub fn boxed_bytes(v: Vec<u8>) -> Box<[u8]> { v.into_boxed_slice() }
+        pub fn boxed_zst(v: Vec<()>) -> Box<[()]> { v.into_boxed_slice() }
+        pub fn boxed_generic<T>(v: Vec<T>) -> Box<[T]> { v.into_boxed_slice() }
+        pub fn insert_vec(v: &mut Vec<u8>, n: usize) { v.insert(n, 7); }
         pub fn packed(out: &mut Vec<u8>) -> Result<(), ()> {
             let holder = (out,);
             holder.0.push(1);
@@ -653,6 +696,11 @@ fn real_cargo_wrapper() {
             out.truncate(old);
             Err(())
         }
+        pub fn sat_add_time(x: Duration, y: Duration) -> Duration { x.saturating_add(y) }
+        pub fn sat_sub_time(x: Duration, y: Duration) -> Duration { x.saturating_sub(y) }
+        pub fn from_float_time(x: f64) -> Option<Duration> { Duration::try_from_secs_f64(x).ok() }
+        pub fn unchecked_time(x: u64, y: u32) -> Duration { Duration::new(x, y) }
+        pub fn overflow_time(x: f64) -> Duration { Duration::from_secs_f64(x) }
         fn pair(_x: u16, _y: u16) {}
         pub fn ordered(x: u16, n: std::num::NonZeroU16) {
             let y = n.get();
@@ -697,9 +745,27 @@ fn real_cargo_wrapper() {
             x?;
             Ok(())
         }
+        pub async fn leaf() -> u32 { 42 }
+        pub async fn fallible_leaf(x: Option<u32>) -> u32 { x.unwrap() }
+        pub async fn repeated_tag(x: Option<Result<String, u8>>) -> Option<String> {
+            let result = std::future::ready(x).await;
+            Some(result?.ok()?)
+        }
+        pub async fn boxed_value(x: Box<u64>) -> u64 { *x }
+        pub async fn raw_value(x: *const u64) -> u64 { unsafe { *x } }
+        pub async fn boxed_plus(x: Box<u64>) -> u64 { *x + 1 }
         pub async fn nested(x: Option<u8>) -> u8 {
             std::future::ready(()).await;
             x.unwrap()
+        }
+        pub enum Disabled {}
+        pub struct Wrapper(pub Disabled);
+        pub async fn config(x: &Option<Wrapper>) -> u32 {
+            if let Some(w) = x { match w.0 {} }
+            std::future::ready(0).await
+        }
+        pub fn configured(x: &Option<u8>) -> u8 {
+            match x { None => 0, Some(_) => panic!("active") }
         }
         fn limits(_a: u32, _b: u8, _c: i8, _d: u8) {}
         pub fn unsigned_bounds(x: usize, y: u8, z: i8) {
@@ -793,7 +859,10 @@ fn real_cargo_wrapper() {
     let nested = r#"
         #[doc = "cpp-contracts-invariant:v1:BOUNDED"]
         pub struct Bounded { value: u8 }
+        pub struct Unbounded { pub value: u8 }
         impl Bounded {
+            pub fn copy_receiver(&self) -> Self { Self { value: self.value } }
+            pub fn copy_unrelated(other: &Unbounded) -> Self { Self { value: other.value } }
             pub fn good_source() -> Self { Self { value: 11 } }
             pub fn bad_source() -> Self { Self { value: 12 } }
             pub fn forward_good() -> Self { Self::good_source() }
@@ -867,7 +936,26 @@ fn real_cargo_wrapper() {
                 .unwrap_or_else(|| panic!("no extracted function matching {part}"))
                 .mir_safety
         };
+        assert!(safety("add_durations")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("Add::add"));
+        assert_eq!(
+            safety("add_floats")["known_panicking_sysroot_callees"],
+            json!([])
+        );
         for name in ["valid_fence", "shared_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert_ne!(facts["callees"], json!([]));
+        }
+        assert!(safety("insert_vec")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
+        for name in ["boxed_bytes", "boxed_zst", "boxed_generic"] {
             let facts = safety(name);
             assert_eq!(
                 facts["known_panicking_sysroot_callees"],
@@ -885,7 +973,25 @@ fn real_cargo_wrapper() {
                 "{name}: {facts}"
             );
         }
+        for name in ["sat_add_time", "sat_sub_time", "from_float_time"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["unchecked_time", "overflow_time"] {
+            let facts = safety(name);
+            assert_ne!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+        }
         for (name, valid) in [
+            ("copy_receiver", true),
+            ("copy_unrelated", false),
             ("forward_good", true),
             ("forward_bad", false),
             ("overwrite_good", false),
@@ -946,6 +1052,35 @@ fn real_cargo_wrapper() {
         assert!(safety("insert_unique")["known_panicking_sysroot_callees"]
             .to_string()
             .contains("insert"));
+        for name in ["allocate_box", "allocate_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{facts}"
+            );
+            assert!(
+                !facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("::new"),
+                "{facts}"
+            );
+        }
+        assert!(safety("bad_drain")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("drain"));
+        let keep = safety("keep_positive");
+        assert_eq!(keep["known_panicking_sysroot_callees"], json!([]), "{keep}");
+        assert!(keep["callees"].to_string().contains("retain"), "{keep}");
+        assert!(!keep["verified_sysroot_callees"]
+            .to_string()
+            .contains("retain"));
+        assert!(safety("keep_panics")["closures"]
+            .to_string()
+            .contains("panic_fmt"));
+        assert!(safety("bad_insert")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
         let bad = safety("initialize_panic");
         assert!(bad["closures"].to_string().contains("panic_fmt"), "{bad}");
         for (name, expected) in [
@@ -982,6 +1117,24 @@ fn real_cargo_wrapper() {
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false
         );
+        for name in ["leaf", "repeated_tag"] {
+            let facts = &safety(name)["coroutine_bodies"][0]["mir_safety"];
+            assert_eq!(
+                facts["non_exhaustive_unreachables"],
+                json!([]),
+                "{name}: {facts}"
+            );
+        }
+        let fallible = &safety("fallible_leaf")["coroutine_bodies"][0]["mir_safety"];
+        assert!(
+            fallible["callees"].to_string().contains("unwrap"),
+            "{fallible}"
+        );
+        let config = &safety("config")["coroutine_bodies"][0]["mir_safety"];
+        assert_eq!(config["non_exhaustive_unreachables"], json!([]), "{config}");
+        assert!(safety("configured")["callees"]
+            .to_string()
+            .contains("panic"));
         let bounds = &safety("unsigned_bounds")["call_sites"][0]["args"];
         assert_eq!(bounds[0]["interval"], json!(["0", "63"]), "{bounds}");
         assert_eq!(bounds[1]["interval"], json!(["0", "15"]));
@@ -1081,6 +1234,24 @@ fn real_cargo_wrapper() {
                 "{facts}"
             );
         }
+        for name in ["new_map", "new_set"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert!(facts["callees"].to_string().contains("::new"), "{facts}");
+            assert!(!facts["verified_sysroot_callees"]
+                .to_string()
+                .contains("::new"));
+        }
+        assert!(safety("arbitrary_tls")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("::with"));
+        assert!(safety("bad_tls_callback")["closures"]
+            .to_string()
+            .contains("panic_fmt"));
         let rotated = safety("guarded_rotation");
         assert!(
             rotated["verified_sysroot_callees"]
@@ -1088,7 +1259,22 @@ fn real_cargo_wrapper() {
                 .contains("rotate_right"),
             "{rotated}"
         );
-        for name in ["unrelated_rotation", "replaced_rotation"] {
+        for name in ["rotate_one", "rotate_zero"] {
+            let facts = safety(name);
+            assert!(
+                facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("rotate_right"),
+                "{name}: {facts}"
+            );
+        }
+        for name in [
+            "unrelated_rotation",
+            "replaced_rotation",
+            "rotate_two",
+            "wrong_guard",
+            "stale_nonempty",
+        ] {
             let facts = safety(name);
             assert!(
                 facts["known_panicking_sysroot_callees"]
@@ -1099,6 +1285,19 @@ fn real_cargo_wrapper() {
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
         assert!(child["callees"].to_string().contains("unwrap"), "{child}");
+        let boxed = &safety("boxed_value")["coroutine_bodies"][0]["mir_safety"];
+        assert_eq!(boxed["asserts"], json!([]), "{boxed}");
+        assert!(
+            boxed["discharged_asserts"].as_u64().unwrap() >= 1,
+            "{boxed}"
+        );
+        let raw = &safety("raw_value")["coroutine_bodies"][0]["mir_safety"];
+        assert!(
+            raw["asserts"].to_string().contains("PointerDereference"),
+            "{raw}"
+        );
+        let plus = &safety("boxed_plus")["coroutine_bodies"][0]["mir_safety"];
+        assert!(plus["asserts"].to_string().contains("Overflow"), "{plus}");
         for (name, method) in [
             ("checked_split", "split_at_checked"),
             ("first_array", "split_first_chunk"),

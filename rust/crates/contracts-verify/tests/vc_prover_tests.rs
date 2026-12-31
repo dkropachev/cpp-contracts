@@ -1223,6 +1223,19 @@ fn a_kernel_receipt_only_credits_the_original_obligations() {
         unrelated.to_target_verdict().proof_status,
         ProofStatus::Unproved
     );
+    let mut incomplete = original.clone();
+    incomplete.unknown_reasons.push("unresolved path".into());
+    let verdict = incomplete.to_target_verdict();
+    assert_eq!(verdict.proof_status, ProofStatus::Unproved);
+    assert!(verdict.antt_receipt.is_none() && verdict.theorem_strength.is_none());
+
+    let mut extra_input = original.clone();
+    let mut extended = original.antt_project.clone().unwrap();
+    extended.files.get_mut("src/Lib.antt").unwrap().insert_str(0, "mod Unused\n");
+    extended.add_file("src/Unused.antt", "-- unrelated input\n".to_owned());
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    extra_input.antt_receipt = Some(runner.verify_project(&extended).unwrap());
+    assert_eq!(extra_input.to_target_verdict().proof_status, ProofStatus::Unproved);
     let mut stale = original;
     stale.cfg_fingerprint.push('0');
     assert_eq!(

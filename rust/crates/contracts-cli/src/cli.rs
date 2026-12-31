@@ -176,6 +176,9 @@ pub enum Commands {
     Expectations {
         #[arg(value_enum)]
         stage: ExpectationStage,
+        /// Require the inventory to cover every configured profile
+        #[arg(long)]
+        all_profiles: bool,
         #[arg(long)]
         replay: Option<PathBuf>,
     },

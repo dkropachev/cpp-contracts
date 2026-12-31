@@ -1,6 +1,8 @@
 //! Live expectation verification for total scalar functions.
+pub mod mutations;
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+pub mod sources;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
 use contracts_ir::{CfgFunction, CfgStmt, CfgTerminator};
 use contracts_schema::{
@@ -101,11 +103,8 @@ impl CompilationInputs {
                 "unsupported feature profile".into(),
             ));
         }
-        let (dialect, mode) = ProfileSpec::resolve_settings(
-            profile,
-            config.std.as_deref(),
-            config.mode.as_deref(),
-        );
+        let (dialect, mode) =
+            ProfileSpec::resolve_settings(profile, config.std.as_deref(), config.mode.as_deref());
         if !matches!(mode, "debug" | "dev" | "release" | "") {
             return Err(ScalarError::Unsupported(
                 "unsupported compilation mode".into(),
@@ -302,8 +301,56 @@ fn extract(
             ));
         }
     }
-    let before = sha256_file(&src).map_err(|err| err.to_string())?;
-    inputs.record(&src, &before)?;
+    let wanted: Vec<_> = targets.values().collect();
+    let (summaries, input_sha, input_digest) = ast(
+        Compile {
+            inputs,
+            root,
+            src: &src,
+            profile,
+            flags,
+            sidecar_sha: &sc.sha256,
+        },
+        mutation,
+        None,
+        |reader| {
+            contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(TranslationUnit {
+        summaries,
+        targets,
+        source_digest: input_sha,
+        input_digest,
+    })
+}
+
+struct Compile<'a> {
+    inputs: &'a mut CompilationInputs,
+    root: &'a Path,
+    src: &'a Path,
+    profile: &'a str,
+    flags: &'a [String],
+    sidecar_sha: &'a str,
+}
+
+fn ast<T>(
+    request: Compile<'_>,
+    mutation: Option<&str>,
+    record: Option<&str>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> Result<T, String>,
+) -> Result<(T, String, String), ScalarError> {
+    let Compile {
+        inputs,
+        root,
+        src,
+        profile,
+        flags,
+        sidecar_sha,
+    } = request;
+    let before = sha256_file(src).map_err(|err| err.to_string())?;
+    inputs.record(src, &before)?;
     use contracts_exec::llvm_ir::extract::{
         compiler_command, discover_compiler, probe_compiler_identity,
     };
@@ -327,7 +374,7 @@ fn extract(
         std::fs::write(
             &overlay,
             json!({"version":0,"use-external-names":false,
-             "roots":[{"type":"file","name":src,"external-contents":changed}]})
+         "roots":[{"type":"file","name":src,"external-contents":changed}]})
             .to_string(),
         )
         .map_err(|e| e.to_string())?;
@@ -340,21 +387,24 @@ fn extract(
     // Dropping the reader before wait also unblocks Clang on a parse failure.
     let diagnostics = temp.path().join("diagnostics");
     cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
-        .arg(&src)
+        .arg(src)
         .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?);
-    let wanted: Vec<_> = targets.values().collect();
-    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, |reader| {
-        contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
-    })?;
+    if let Some(record) = record {
+        cmd.args(["-Xclang", &format!("-ast-dump-filter={record}")]);
+    }
+    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, read)?;
     if !status.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
+        if status.code() != Some(1) || String::from_utf8_lossy(&stderr).contains("PLEASE submit a bug report") {
+            return Err(ScalarError::Invalid(format!("Clang process failed: {status}")));
+        }
         return Err(ScalarError::Failed(format!(
             "compilation failed: {}",
             String::from_utf8_lossy(&stderr)
         )));
     }
-    let summaries = summaries.map_err(|err| err.to_string())?;
-    if sha256_file(&src).map_err(|err| err.to_string())? != before {
+    let summaries = summaries?;
+    if sha256_file(src).map_err(|err| err.to_string())? != before {
         return Err(ScalarError::Invalid(
             "source changed during extraction".into(),
         ));
@@ -383,20 +433,10 @@ fn extract(
             "translation unit absent from dependency closure".into(),
         ));
     }
-    let input_digest = contracts_schema::canonical_json_sha256(&(
-        profile,
-        flags,
-        compiler,
-        closure,
-        contracts_schema::sha256_bytes(text.as_bytes()),
-    ))
-    .map_err(|e| e.to_string())?;
-    Ok(TranslationUnit {
-        summaries,
-        targets,
-        source_digest: input_sha,
-        input_digest,
-    })
+    let input_digest =
+        contracts_schema::canonical_json_sha256(&(profile, flags, compiler, closure, sidecar_sha))
+            .map_err(|e| e.to_string())?;
+    Ok((summaries, input_sha, input_digest))
 }
 
 impl TranslationUnit {
@@ -555,12 +595,16 @@ fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarChe
     let mut witnesses = BTreeMap::new();
     use vcgen::ExpectationRole::*;
     let mut proofs = BTreeMap::new();
+    let mut obligations = BTreeMap::new();
     for (role, vc) in vcs {
         let witness = role.is_witness();
         if !witness && !prove {
             continue;
         }
         let outcome = solve_vc(&vc, &Default::default());
+        // Retain the original premises and countermodels even when there
+        // is no pair of successful conditions to send to the kernels.
+        obligations.insert(role, json!({"vc":vc,"outcome":outcome}));
         match outcome {
             VcOutcome::Refuted(cex) => {
                 if !verify_counterexample_against_vc(&vc, &cex) {
@@ -595,13 +639,14 @@ fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarChe
     }
     report.satisfiable = witnesses.contains_key(&Reachable) && witnesses.contains_key(&Consistent);
     report.non_vacuous = witnesses.contains_key(&NonVacuous);
-    report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses});
+    report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses,"obligations":obligations});
     if !prove {
         return Ok(report);
     }
     let runner = AnTTRunner::discover().map_err(|err| err.to_string())?;
     let implementation = verify_cfg_function_with_antt(&cfg, &Default::default(), &runner)
         .map_err(|err| err.to_string())?;
+    report.evidence["implementation_conditions"] = json!(implementation.vc_results);
     let status = implementation.overall_status;
     if status == ProofStatus::ToolError
         || (status == ProofStatus::Proved
@@ -753,6 +798,9 @@ impl CompilationInputs {
 
 #[derive(Debug, serde::Serialize)]
 pub struct TransitionWitnesses {
+    pub premises: Option<BTreeMap<String, ConcreteValue>>,
+    pub trigger: Option<BTreeMap<String, ConcreteValue>>,
+    pub exhaustive: bool,
     pub satisfying: Option<BTreeMap<String, ConcreteValue>>,
     pub non_vacuity: Option<BTreeMap<String, ConcreteValue>>,
 }
@@ -828,6 +876,9 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
         .iter()
         .map(|(k, t)| (k.clone(), VcType::from_shared(t)))
         .collect::<std::collections::BTreeMap<_, _>>();
+    let mut premise_witness = None;
+    let mut trigger_witness = None;
+    let mut exhaustive = free.values().all(VcType::is_bool);
     let mut yes = None;
     let mut no = None;
     // Bound the search, never infer unsatisfiability from exhaustion.
@@ -835,7 +886,10 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
     let size = free.values().fold(1usize, |n, t| {
         n.saturating_mul(if t.is_bool() { 2 } else { samples.len() })
     });
-    for mut i in 0..size.min(65536) {
+    exhaustive &= size <= 65536;
+    let (trigger,assumptions) = premises.split_last().ok_or("missing trigger")?;
+    for index in 0..size.min(65536) {
+        let mut i = index;
         let mut model = ConcreteModel::new();
         for (name, ty) in &free {
             let value = if ty.is_bool() {
@@ -849,16 +903,35 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
             };
             model.values.insert(name.clone(), value);
         }
-        match eval_vc_under_model(&premises, &goal, &free, &model) {
+        match eval_vc_under_model(assumptions, trigger, &free, &model) {
+            ModelEvalOutcome::PremisesNotSatisfied => continue,
+            ModelEvalOutcome::Indeterminate => {
+                exhaustive = false;
+                continue;
+            }
+            ModelEvalOutcome::ViolatesGoal => {
+                premise_witness.get_or_insert_with(|| model.values.clone());
+                continue;
+            }
+            ModelEvalOutcome::SatisfiesGoal => {
+                premise_witness.get_or_insert_with(|| model.values.clone());
+                trigger_witness.get_or_insert_with(|| model.values.clone());
+            }
+        }
+        match eval_vc_under_model(&[], &goal, &free, &model) {
             ModelEvalOutcome::SatisfiesGoal => yes = Some(model.values),
             ModelEvalOutcome::ViolatesGoal => no = Some(model.values),
-            _ => continue,
+            _ => exhaustive = false,
         }
         if yes.is_some() && no.is_some() {
+            exhaustive &= index == size - 1;
             break;
         }
     }
     Ok(TransitionWitnesses {
+        premises: premise_witness,
+        trigger: trigger_witness,
+        exhaustive,
         satisfying: yes,
         non_vacuity: no,
     })

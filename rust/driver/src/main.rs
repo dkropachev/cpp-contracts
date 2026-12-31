@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod boundaries;
+mod box_checks;
 mod external;
 mod atomic;
 mod coverage;
@@ -11,10 +12,12 @@ mod cursor;
 mod counted;
 mod suspension;
 mod frame;
+mod guarded_call;
 mod cleanup;
 mod sync;
 mod take;
 mod reader;
+mod shrink;
 mod effects;
 mod preservation;
 mod lowering;
@@ -2800,11 +2803,16 @@ fn variant_is_trivially_uninhabited<'tcx>(
 ) -> bool {
     adt_def.variant(variant_idx).fields.iter().any(|field| {
         let fty = field.ty(tcx, args).skip_norm_wip();
+        // A disabled implementation can be wrapped in one or more
+        // aggregates. Use rustc's actual layout for concrete fields only.
         fty.is_never()
-            || matches!(
-                fty.kind(),
-                TyKind::Adt(inner, _) if inner.is_enum() && inner.variants().is_empty()
-            )
+            || matches!(fty.kind(), TyKind::Adt(inner, _) if inner.is_enum() && inner.variants().is_empty())
+            || (matches!(fty.kind(), TyKind::Adt(..) | TyKind::Tuple(..))
+                && !fty.has_non_region_param()
+                && !fty.has_aliases()
+                && !fty.has_bound_vars()
+                && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(fty))
+                    .is_ok_and(|layout| layout.is_uninhabited()))
     })
 }
 
@@ -3563,9 +3571,14 @@ fn flip_cmp(op: BinOp) -> Option<BinOp> {
 
 fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: BinOp, rhs: i128) {
     let apply_one = |state: &mut IntervalState, target: IntervalPlace| {
-        let cur = state
-            .get_bound(target)
-            .unwrap_or(Interval { lo: i128::MIN, hi: i128::MAX });
+        let cur = state.get_bound(target).unwrap_or(Interval {
+            lo: if matches!(target, IntervalPlace::Len(_)) {
+                0
+            } else {
+                i128::MIN
+            },
+            hi: i128::MAX,
+        });
         let constraint = match op {
             BinOp::Lt => rhs.checked_sub(1).map(|h| Interval { lo: i128::MIN, hi: h }),
             BinOp::Le => Some(Interval { lo: i128::MIN, hi: rhs }),
@@ -5026,6 +5039,37 @@ fn analyze_mir_intervals<'tcx>(
                                 }
                             }
                         }
+                    } else if krate.as_str() == "core"
+                        && tcx
+                            .opt_item_name(*callee_id)
+                            .is_some_and(|n| n.as_str() == "is_empty")
+                        && tcx.trait_of_assoc(*callee_id).is_none()
+                        && args.len() == 1
+                        && dest_ty == tcx.types.bool
+                        && destination.projection.is_empty()
+                        && matches!(
+                            args[0].node.ty(body, tcx).peel_refs().kind(),
+                            TyKind::Slice(_)
+                        )
+                    {
+                        if let Some(local) = args[0].node.place().and_then(|p| p.as_local()) {
+                            let root = state
+                                .get_ref_origin(IntervalPlace::Local(local))
+                                .unwrap_or(local);
+                            if matches!(
+                                body.local_decls[root].ty.peel_refs().kind(),
+                                TyKind::Slice(_)
+                            ) {
+                                state.insert_cmp(
+                                    destination.local,
+                                    CmpFact {
+                                        key: IntervalPlace::Len(root),
+                                        op: BinOp::Eq,
+                                        rhs: 0,
+                                    },
+                                );
+                            }
+                        }
                     } else if matches!(krate.as_str(), "core" | "alloc" | "bytes")
                         && path.ends_with("::len")
                         && args.len() == 1
@@ -5284,6 +5328,76 @@ fn analyze_mir_intervals<'tcx>(
     exit_states
 }
 
+/// Optimized drop paths can switch a second time on a discriminant
+/// computed several blocks earlier, even on paths pruned by interval
+/// analysis. Recover its enum type only for a single dominating store
+/// to a temporary that is never borrowed or written by another operation.
+fn dominating_discriminant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    local: Local,
+    switch: BasicBlock,
+) -> Option<Ty<'tcx>> {
+    use mir::visit::{MutatingUseContext as M, NonMutatingUseContext as N, PlaceContext, Visitor};
+    struct Writes {
+        local: Local,
+        store: Option<mir::Location>,
+        escaped: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Writes {
+        fn visit_place(
+            &mut self,
+            place: &mir::Place<'tcx>,
+            context: PlaceContext,
+            at: mir::Location,
+        ) {
+            if place.local != self.local {
+                return;
+            }
+            match context {
+                PlaceContext::NonMutatingUse(N::Copy | N::Move | N::Inspect)
+                | PlaceContext::NonUse(_) => {}
+                PlaceContext::MutatingUse(M::Store)
+                    if place.projection.is_empty() && self.store.is_none() =>
+                {
+                    self.store = Some(at)
+                }
+                _ => self.escaped = true,
+            }
+        }
+    }
+    if local.index() <= body.arg_count {
+        return None;
+    }
+    let mut writes = Writes {
+        local,
+        store: None,
+        escaped: false,
+    };
+    writes.visit_body(body);
+    let store = writes.store?;
+    if writes.escaped
+        || !body
+            .basic_blocks
+            .dominators()
+            .dominates(store.block, switch)
+    {
+        return None;
+    }
+    let StatementKind::Assign(pair) = &body.basic_blocks[store.block]
+        .statements
+        .get(store.statement_index)?
+        .kind
+    else {
+        return None;
+    };
+    let Rvalue::Discriminant(place) = pair.1 else {
+        return None;
+    };
+    let ty = place.ty(body, tcx).ty;
+    matches!(ty.kind(), TyKind::Adt(def, _) if def.is_enum()).then_some(ty)
+}
+
 fn is_compiler_exhaustive_unreachable<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -5359,7 +5473,8 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                 exit_states
                     .get(&pred_bb)
                     .and_then(|st| st.discr_enum_tys.get(&discr_place.local).copied())
-            });
+            })
+            .or_else(|| dominating_discriminant(tcx, body, discr_place.local, pred_bb));
         let Some(enum_ty) = enum_ty else {
             return false;
         };
@@ -5370,7 +5485,8 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                         || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
                 })
             }
-            TyKind::Coroutine(..) => {
+            TyKind::Coroutine(id, _) if *id == body.source.def_id() => {
+                use rustc_middle::ty::CoroutineArgsExt;
                 // `rustc`'s coroutine state-machine transform emits an exhaustive
                 // `SwitchInt` on `Rvalue::Discriminant(coro)` covering every state
                 // variant with `otherwise -> Unreachable`.
@@ -5378,7 +5494,19 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                     layout
                         .variant_fields
                         .indices()
-                        .all(|variant_idx| covered.contains(&(variant_idx.as_u32() as u128)))
+                        .all(|variant_idx| {
+                            if covered.contains(&(variant_idx.as_u32() as u128)) { return true; }
+                            // A leaf coroutine without any cleanup paths cannot
+                            // enter the poison state. Check the transformed
+                            // body itself for explicit state writes too.
+                            pred_bb == mir::START_BLOCK
+                                && layout.variant_fields.len() == 3
+                                && variant_idx.index() == ty::CoroutineArgs::POISONED
+                                && body.basic_blocks.iter().all(|block| {
+                                    !block.is_cleanup && block.statements.iter().all(|stmt|
+                                        !matches!(stmt.kind, StatementKind::SetDiscriminant {variant_index, ..} if variant_index == variant_idx))
+                                })
+                        })
                 })
             }
             _ => false,
@@ -5713,7 +5841,9 @@ fn extract_mir_safety<'tcx>(
     let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
-    let mut local_drop_callees: Vec<String> = Vec::new();
+    let mut local_drop_callees = Vec::new();
+    let mut delegated_def_hashes = BTreeSet::new();
+    let mut open_dispatch = false;
     let mut has_external_drop = false;
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
@@ -5807,7 +5937,10 @@ fn extract_mir_safety<'tcx>(
                 {
                     coroutine_resume_guards += 1;
                     discharged_assert_blocks.insert(bb);
-                } else if discharged_interval || discharged_relational {
+                } else if discharged_interval
+                    || discharged_relational
+                    || (!has_unsafe_block && box_checks::proven(tcx, body, bb))
+                {
                     discharged_asserts += 1;
                     discharged_assert_blocks.insert(bb);
                 } else {
@@ -5845,7 +5978,7 @@ fn extract_mir_safety<'tcx>(
                     if safety_analysis::is_uninhabited_err_unwrap(tcx, *callee_id, callee_args_ref) {
                         verified_uninhabited_unwraps.insert(display_path);
                     } else {
-                        let qname = safety_analysis::resolve_callee_qualified_name(
+                        let (resolved, qname) = safety_analysis::resolve_callee(
                             tcx,
                             typing_env,
                             *callee_id,
@@ -6057,26 +6190,30 @@ fn extract_mir_safety<'tcx>(
                                     TyKind::Slice(_)
                                 )
                             {
-                                if let (
-                                    Operand::Copy(sp) | Operand::Move(sp),
-                                    Operand::Copy(mp) | Operand::Move(mp),
-                                ) = (&args[0].node, &args[1].node)
-                                {
-                                    let root = st
-                                        .get_ref_origin(IntervalPlace::Local(sp.local))
-                                        .unwrap_or(sp.local);
-                                    if let Some(mk) = place_key(*mp) {
-                                        if !sp.projection.is_empty()
-                                            || !matches!(
-                                                body.local_decls[root].ty.peel_refs().kind(),
-                                                TyKind::Slice(_)
-                                            )
-                                        {
-                                            return false;
-                                        }
-                                        return rel_proves_le(st, mk, IntervalPlace::Len(root), 0);
+                                let Some(slice) = args[0].node.place().and_then(|p| p.as_local())
+                                else {
+                                    return false;
+                                };
+                                let root = st
+                                    .get_ref_origin(IntervalPlace::Local(slice))
+                                    .unwrap_or(slice);
+                                if !matches!(
+                                    body.local_decls[root].ty.peel_refs().kind(),
+                                    TyKind::Slice(_)
+                                ) {
+                                    return false;
+                                }
+                                let len = IntervalPlace::Len(root);
+                                if let Some(key) = args[1].node.place().and_then(place_key) {
+                                    if rel_proves_le(st, key, len, 0) {
+                                        return true;
                                     }
                                 }
+                                // Constants have no MIR place. A live lower bound
+                                // on this slice also suffices for a bounded offset.
+                                let minimum = st.get_bound(len).map_or(0, |iv| iv.lo.max(0));
+                                return eval_operand_interval(tcx, body, st, &args[1].node)
+                                    .is_some_and(|iv| iv.lo >= 0 && iv.hi <= minimum);
                             }
                             if let Some(positive) = const_width {
                                 return positive;
@@ -6121,6 +6258,50 @@ fn extract_mir_safety<'tcx>(
                                     0,
                                 )
                             };
+                            // A trait declaration may have no MIR, or its default
+                            // method may be overridden. A panic in a concrete
+                            // implementation is an obligation at this call site.
+                            // Do not mark the shared trait path safe on this basis.
+                            use safety_analysis::SysrootCalleeClass::{KnownMayPanic, Opaque};
+                            let class = if class != KnownMayPanic
+                                && resolved != *callee_id
+                                && tcx.trait_of_assoc(*callee_id).is_some()
+                                && matches!(
+                                    tcx.crate_name(resolved.krate).as_str(),
+                                    "core" | "alloc" | "std"
+                                ) {
+                                match safety_analysis::classify_sysroot_callee_mir(
+                                    tcx,
+                                    resolved,
+                                    sysroot_cache,
+                                    0,
+                                ) {
+                                    KnownMayPanic => KnownMayPanic,
+                                    _ => Opaque,
+                                }
+                            } else {
+                                class
+                            };
+                            // A display path can denote multiple implementations or
+                            // crate versions. Only a concrete item can close an edge.
+                            if class != safety_analysis::SysrootCalleeClass::PanicFree
+                                || pin_calls.contains_key(&bb)
+                            {
+                                match ty::Instance::try_resolve(
+                                    tcx,
+                                    typing_env,
+                                    *callee_id,
+                                    callee_args_ref,
+                                ) {
+                                    Ok(Some(inst))
+                                        if matches!(inst.def, ty::InstanceKind::Item(_)) =>
+                                    {
+                                        delegated_def_hashes
+                                            .insert(tcx.def_path_hash(inst.def_id()).0.to_string());
+                                    }
+                                    _ => open_dispatch = true,
+                                }
+                            }
                             match class {
                                 // Keep the sysroot safety assumption visible to call-graph closure.
                                 safety_analysis::SysrootCalleeClass::PanicFree
@@ -6160,6 +6341,7 @@ fn extract_mir_safety<'tcx>(
                 } else {
                     callees.insert("<indirect-call>".into());
                     callee_qualified_names.insert("<indirect-call>".into());
+                    open_dispatch = true;
                 }
             }
             TerminatorKind::Drop { place, .. } => {
@@ -6436,11 +6618,33 @@ fn extract_mir_safety<'tcx>(
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
         ),
         (
+            "delegated_def_hashes",
+            if open_dispatch {
+                Json::Null
+            } else {
+                Json::Arr(delegated_def_hashes.into_iter().map(Json::Str).collect())
+            },
+        ),
+        (
             "drop_glue_info",
             Json::obj(vec![
                 (
+                    "local_drop_hashes",
+                    Json::Arr(
+                        local_drop_callees
+                            .iter()
+                            .map(|(_, hash)| Json::Str(hash.clone()))
+                            .collect(),
+                    ),
+                ),
+                (
                     "local_drops",
-                    Json::Arr(local_drop_callees.into_iter().map(Json::Str).collect()),
+                    Json::Arr(
+                        local_drop_callees
+                            .into_iter()
+                            .map(|(name, _)| Json::Str(name))
+                            .collect(),
+                    ),
                 ),
                 ("has_external_drop", Json::Bool(has_external_drop)),
             ]),

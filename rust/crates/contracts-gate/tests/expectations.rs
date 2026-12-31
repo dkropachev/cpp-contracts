@@ -59,6 +59,25 @@ fn review_binds_semantics_scope_and_evidence() {
 }
 
 #[test]
+fn release_requires_coverage_of_every_project_profile_and_the_trusted_scope() {
+    let (repo, _) = candidate();
+    let profiles = serde_json::from_value(json!({"debug":{},"release":{}})).unwrap();
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    let mut integration = integration(&"a".repeat(64));
+    integration.accepted.clear();
+    let run = |stage| assess(repo.path(), &profiles, Some(policy.path()), stage);
+    fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
+    for stage in [Stage::Verify, Stage::Approvals] {
+        let result = run(stage).unwrap();
+        assert!(result.gaps.iter().any(|g|g=="no expectations cover profile release"));
+        assert!(result.gaps.iter().any(|g|g.contains("no accepted expectations")));
+    }
+    integration.repository="other/project".into();
+    fs::write(policy.path(),serde_json::to_vec(&integration).unwrap()).unwrap();
+    assert!(run(Stage::Verify).unwrap_err().contains("different repository"));
+}
+
+#[test]
 fn baseline_cannot_be_supplied_by_target_or_deleted_with_inventory() {
     let (tmp, mut inv) = candidate();
     let root = tmp.path();
@@ -114,7 +133,18 @@ fn model_witnesses_are_distinct_from_source_proofs() {
     assert_eq!(verify(Stage::Prove).adequacy.unsupported, 1);
     inv.expectations[0].assumptions.push("!flag".into());
     fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
-    assert!(!verify(Stage::Validate).gaps.is_empty());
+    let unreachable = verify(Stage::Validate);
+    assert!(unreachable.gaps.iter().any(|g|g.contains("unreachable trigger")));
+    let spec = &unreachable.results[0]["profiles"]["specification"];
+    assert!(spec["premises"].is_object() && spec["trigger"].is_null());
+    inv.expectations[0].assumptions.push("flag".into());
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(verify(Stage::Validate).gaps.iter().any(|g|g.contains("inconsistent transition premises")));
+    let Binding::Transition { variables, .. } = &mut inv.expectations[0].binding else {unreachable!()};
+    variables.insert("count".into(),Sort::Integer);
+    inv.expectations[0].assumptions = vec!["count > 1000".into()];
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(verify(Stage::Validate).gaps.iter().any(|g|g.contains("inconclusive")));
 }
 
 #[test]
@@ -136,4 +166,21 @@ fn opposing_observations_block_validation() {
         .gaps
         .iter()
         .any(|g| g.contains("conflicting observations")));
+}
+
+#[test]
+fn protocol_omissions_never_count_as_detected_source_mutations() {
+    let (repo, mut inv) = candidate();
+    let root = repo.path();
+    inv.expectations[0].evidence.push("response.json".into());
+    fs::write(root.join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    fs::write(root.join("response.json"), include_str!("../../../../examples/protocol/drain.json")).unwrap();
+    let profiles = [("debug".to_owned(), serde_json::from_value(json!({})).unwrap())].into();
+    let checked = assess(root, &profiles, None, Stage::Mutate).unwrap();
+    let control = &checked.results[0]["profiles"]["protocols"]["response.json"];
+    assert_eq!(control["baseline"]["scope"], "model-only");
+    assert_eq!(control["omissions"][0]["outcome"], "model-counterexample");
+    assert_eq!(checked.adequacy.detected_mutations, 0);
+    assert_eq!(checked.adequacy.source_proved, 0);
+    assert!(!checked.gaps.is_empty());
 }

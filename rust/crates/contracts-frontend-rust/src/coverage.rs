@@ -490,6 +490,8 @@ pub struct CoverageDefinition {
     #[serde(default)]
     pub uses: Vec<CoverageUseEdge>,
     pub lowering_error: Option<String>,
+    /// Digest of the validated contract metadata from this definition's MIR receipt.
+    /// A digest records an annotation, independently of lowering and proof outcomes.
     pub annotation: Option<String>,
     /// Must be `"unsupported"` or `"unproved"`; coverage can NEVER assert `"proved"`.
     pub outcome: String,
@@ -1421,6 +1423,15 @@ pub fn inventory_workspace_coverage(
     Ok(report)
 }
 
+fn coverage_annotation(definition: &Value) -> Result<Option<String>, RustFrontendError> {
+    let Some(scalar) = definition.get("scalar").filter(|s| !s.is_null()) else {
+        return Ok(None);
+    };
+    let docs: Vec<String> = serde_json::from_value(scalar["contract_docs"].clone())?;
+    let metadata = crate::driver::metadata(&docs)?;
+    Ok(metadata.as_ref().map(canonical_json_sha256).transpose()?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_coverage_profile(
     root: &Path,
@@ -1920,7 +1931,7 @@ fn run_single_coverage_profile(
                         expansion,
                         uses,
                         lowering_error,
-                        annotation: None,
+                        annotation: coverage_annotation(d)?,
                         outcome,
                         rlib_artifact_sha256: rlib_archive_sha256.clone(),
                         boundaries: d.get("boundaries").cloned(),

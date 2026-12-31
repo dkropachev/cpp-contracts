@@ -195,7 +195,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
         Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
-        Commands::Expectations { stage, replay } => {
+        Commands::Expectations { stage, replay, all_profiles } => {
             use cli::ExpectationStage as E;
             use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
             let result = (|| -> Result<_, String> {
@@ -216,7 +216,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                 let flags = contracts_cpp::CppProjectConfig::load(&root)
                     .and_then(|project| project.expectation_flags(&root, &root, &cfg))
                     .map_err(|e| e.to_string())?;
-                let assessment = assess_with_databases(
+                let mut assessment = assess_with_databases(
                     &root,
                     &cfg.profiles,
                     baseline_path().as_deref(),
@@ -224,18 +224,62 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     &Default::default(),
                     &flags,
                 )?;
-                let report =
-                    serde_json::json!({"stage":format!("{stage:?}"),"assessment":assessment});
+                if *all_profiles && !matches!(stage, Stage::Approvals | Stage::Verify) {
+                    let covered: std::collections::BTreeSet<_> = assessment.results.iter()
+                        .filter_map(|r| r["expectation"]["profiles"].as_array())
+                        .flatten().filter_map(serde_json::Value::as_str).collect();
+                    for id in cfg.profiles.keys() {
+                        if !covered.contains(id.as_str()) {
+                            assessment.gaps.push(format!("no expectations cover profile {id}"));
+                        }
+                    }
+                    if cfg.profiles.is_empty() {
+                        assessment.gaps.push("project declares no profiles".into());
+                    }
+                }
+                let report = serde_json::json!({
+                    "stage":format!("{stage:?}"), "all_profiles":all_profiles,
+                    "declared_profiles":cfg.profiles, "assessment":assessment,
+                }).to_string();
                 if let Some(path) = replay {
                     let raw = contracts_schema::read_regular_to_string(path)
                         .map_err(|e| e.to_string())?;
-                    let old: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                    if old != report {
+                    // Compare the emitted representation, preserving duplicate keys and
+                    // array order as integrity failures instead of collapsing them.
+                    if raw.trim() != report {
                         return Err("expectations differ from fresh replay".into());
                     }
                 }
-                writeln!(out, "{}", report).map_err(|e| e.to_string())?;
+                if cli.format == cli::OutputFormat::Table {
+                    writeln!(out, "Expectation    Profile    Evidence").map_err(|e| e.to_string())?;
+                    for item in &assessment.results {
+                        let id = item["expectation"]["id"].as_str().unwrap_or("?");
+                        for profile in item["expectation"]["profiles"].as_array().into_iter()
+                            .flatten().filter_map(serde_json::Value::as_str) {
+                            let evidence = &item["profiles"][profile];
+                            let summary = if evidence.is_null() {
+                                "no profile evidence"
+                            } else {
+                                evidence["cfg"].as_str().unwrap_or("see JSON for profile evidence")
+                            };
+                            writeln!(out, "{id}    {profile}    {summary}").map_err(|e| e.to_string())?;
+                            if let Some(sites) = evidence["mutations"].as_array() {
+                                for site in sites {
+                                    let operator = site["operator"].as_str().unwrap_or("mutation");
+                                    let outcome = site["outcome"].as_str().unwrap_or("see JSON");
+                                    let reason = site["reason"].as_str().unwrap_or_default();
+                                    writeln!(out, "    {operator}    {outcome}    {reason}")
+                                        .map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
+                    }
+                    for gap in &assessment.gaps {
+                        writeln!(out, "Gap    {gap}").map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    writeln!(out, "{report}").map_err(|e| e.to_string())?;
+                }
                 Ok(if assessment.gaps.is_empty() {
                     ExitCode::Pass
                 } else {

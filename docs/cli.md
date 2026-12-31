@@ -413,11 +413,11 @@ contracts expectations inventory
 contracts expectations validate
 contracts expectations approvals
 contracts expectations prove
-contracts expectations mutate
+contracts expectations mutate --all-profiles
 contracts expectations verify
 ```
 
-Add `--replay <JSON>` to any stage to recompute and compare the entire assessment. See [Behavioral expectations](expectations.md) for the manifest, review policy, supported proof fragment and exit codes.
+Use `--all-profiles` to require at least one expectation for every configured profile. Use `--format table` for inspection. Save the default JSON unchanged and use `--replay <JSON>` with the same scope to recompute and compare the entire assessment. See [Behavioral expectations](expectations.md) for the manifest, review policy, supported proof fragment and exit codes.
 
 ### `scorecard` — 6-Axis Verification Coverage Scorecard
 

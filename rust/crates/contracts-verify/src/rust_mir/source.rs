@@ -62,6 +62,37 @@ impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
     }
 }
 
+/// Independent Tier 0 termination evidence for a synchronous scalar leaf.
+/// A finite acyclic graph has no infinite path when every block consists
+/// only of primitive operations. Reject missing evidence and delegated
+/// operations, including calls discharged separately for panic freedom.
+fn terminating_scalar_leaf(raw: &RawRustFunction) -> bool {
+    let mir = &raw.mir_safety;
+    !raw.is_async
+        && !raw.is_unsafe
+        && raw.coroutines.is_empty()
+        && raw.dependencies.is_empty()
+        && raw.cleanups.is_empty()
+        && raw.unrolled_backedges == 0
+        && mir["is_acyclic"] == true
+        && mir["has_normal_return"] == true
+        && mir["has_unsafe_block"] == false
+        && mir["block_count"].as_u64().is_some_and(|count| count > 0)
+        && [
+            "callees",
+            "callee_qualified_names",
+            "verified_sysroot_callees",
+            "verified_uninhabited_unwraps",
+            "normal_drops",
+            "closures",
+            "coroutine_bodies",
+            "inline_asm_blocks",
+            "other_terminators",
+        ]
+        .iter()
+        .all(|&key| mir[key].as_array().is_some_and(Vec::is_empty))
+}
+
 fn verify_one_definition<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
@@ -150,7 +181,19 @@ fn verify_one_definition<E: AnTTExecutor>(
             Ok(verdict)
         }
         Translation::Shared { unit } => {
-            let shared = batch.engine.verify_shared_unit(unit, None)?;
+            let mut shared = batch.engine.verify_shared_unit(unit, None)?;
+            if shared.progress.outcome == ProofStatus::Unproved
+                && shared.progress.premises.is_empty()
+                && shared.proof_status == ProofStatus::Proved
+                && shared.active_boundaries.is_empty()
+                && def
+                    .annotation
+                    .as_ref()
+                    .is_some_and(|a| a.progress.is_none() && a.decreases.is_none())
+                && terminating_scalar_leaf(raw)
+            {
+                shared.progress = build_progress_record(ProofStatus::Proved, Vec::new())?;
+            }
             let theorem_names = shared.theorem_name.into_iter().collect();
             let verdict = TargetVerdict {
                 target_id: shared.target_id,
@@ -477,12 +520,13 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
         } else {
-            let verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
+            let mut verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
             if verdict.proof_status.is_discharged() {
                 let raw = &report.extraction.functions[def.function_index];
                 let unwind =
                     def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
-                let failures = super::structural::explicit_mir_failures(&raw.mir_safety, unwind);
+                let failures =
+                    super::structural::explicit_mir_failures(&batch, raw, unwind, &mut verdict);
                 if !failures.is_empty() {
                     return super::structural::violated_verdict(
                         &batch,
@@ -937,6 +981,12 @@ mod tests {
                 }}}]}),
                 "runtime::start",
             ),
+            (
+                json!({"coroutine_bodies": [{"mir_safety": {"extern_boundaries": {
+                    "enforced": true, "undeclared": ["codec::compress"]
+                }}}]}),
+                "undeclared external crate call(s): codec::compress",
+            ),
         ] {
             report.extraction.functions[0].mir_safety = summary;
             let result =
@@ -948,6 +998,21 @@ mod tests {
             assert!(verdict.antt_receipt.is_none());
             assert!(verdict.theorem_names.is_empty());
         }
+    }
+
+    #[test]
+    fn scalar_proof_keeps_external_assumptions() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        report.extraction.functions[0].mir_safety = json!({"extern_boundaries": {
+            "enforced": true, "matched": [{"id": "ffi/codec", "safety": "valid output"}]
+        }});
+        let result =
+            verify_rust_extraction_report(&report, &engine, "rust-dev", Some("good_inc")).unwrap();
+        let verdict = &result.verdicts[0];
+        assert_eq!(verdict.proof_status, ProofStatus::Conditional);
+        assert_eq!(verdict.active_boundaries.len(), 1);
+        assert_eq!(verdict.active_boundaries[0].boundary_id, "ffi/codec");
     }
 
     #[test]
@@ -1550,5 +1615,38 @@ mod tests {
             strict_verdicts[1].target_id,
             "rustc-error-source::err_demo::WrapperError"
         );
+    }
+
+    #[test]
+    fn scalar_termination_requires_complete_leaf_evidence() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let raw = &mut report.extraction.functions[0];
+        raw.mir_safety = json!({
+            "block_count": 2, "has_normal_return": true, "has_unsafe_block": false,
+            "is_acyclic": true, "normal_drops": [], "inline_asm_blocks": [],
+            "callees": [], "callee_qualified_names": [], "verified_sysroot_callees": [],
+            "verified_uninhabited_unwraps": [], "other_terminators": [],
+            "closures": [], "coroutine_bodies": []
+        });
+        assert!(terminating_scalar_leaf(raw));
+        for key in [
+            "callees",
+            "verified_sysroot_callees",
+            "normal_drops",
+            "closures",
+            "other_terminators",
+        ] {
+            raw.mir_safety[key] = json!(["opaque"]);
+            assert!(!terminating_scalar_leaf(raw));
+            raw.mir_safety[key] = json!([]);
+        }
+        raw.mir_safety["is_acyclic"] = json!(false);
+        assert!(!terminating_scalar_leaf(raw));
+        raw.mir_safety["is_acyclic"] = json!(true);
+        raw.is_async = true;
+        assert!(!terminating_scalar_leaf(raw));
+        raw.is_async = false;
+        raw.mir_safety.as_object_mut().unwrap().remove("closures");
+        assert!(!terminating_scalar_leaf(raw));
     }
 }

@@ -98,7 +98,13 @@ impl Pull {
         let Some(review) = self.effective.get(&approval.reviewer) else {
             return false;
         };
-        pr["merged"] == true
+        let (Some(author),Some(reviewer)) = (pr["user"]["id"].as_u64(), review["user"]["id"].as_u64()) else {
+            return false;
+        };
+        author != 0 && reviewer != 0 && author != reviewer
+            && pr["number"] == approval.pull_request
+            && review["user"]["login"] == approval.reviewer
+            && pr["merged"] == true
             && pr["base"]["repo"]["full_name"] == repo
             && pr["head"]["sha"] == approval.reviewed_commit
             && pr["merge_commit_sha"] == approval.merge_commit
@@ -246,11 +252,7 @@ impl ReviewCache {
             .current
             .as_ref()
             .ok_or("missing reviewed contracts.toml configuration")?;
-        let extra_files = if matches!(e.binding, Binding::Function { .. }) {
-            flag_files(self.project.as_ref(), current, &e.profiles)
-        } else {
-            BTreeSet::new()
-        };
+        let extra_files = flag_files(self.project.as_ref(), current, &e.profiles);
         for revision in [&approval.reviewed_commit, &approval.merge_commit] {
             let reviewed = match self.revisions.entry(revision.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -286,11 +288,14 @@ impl ReviewCache {
             {
                 return Ok(false);
             }
+            if reviewed.project != self.project {
+                return Ok(false);
+            }
             if matches!(e.binding, Binding::Function { .. }) {
                 let identity = reviewed.sidecars.function_identity(e, |sidecar| {
                     String::from_utf8(show(root, revision, sidecar)?).map_err(|err| err.to_string())
                 })?;
-                if Some(identity.as_str()) != live_binding || reviewed.project != self.project {
+                if Some(identity.as_str()) != live_binding {
                     return Ok(false);
                 }
             }
@@ -358,10 +363,17 @@ pub fn assess_with_databases(
     if stage == Stage::Inventory || (present && configured) {
         let text = live.read_input(root, "contracts.toml")?;
         let config = contracts_schema::parse_config_str(&text).map_err(|e| e.to_string())?;
-        if profiles.iter().any(|(id, cfg)| config.profiles.get(id) != Some(cfg)) {
+        if profiles
+            .iter()
+            .any(|(id, cfg)| config.profiles.get(id) != Some(cfg))
+        {
             return Err("effective profiles differ from live contracts.toml".into());
         }
-        for id in config.profiles.keys().filter(|id| !profiles.contains_key(*id)) {
+        for id in config
+            .profiles
+            .keys()
+            .filter(|id| !profiles.contains_key(*id))
+        {
             out.gaps.push(format!("missing declared profile {id}"));
         }
         if stage == Stage::Inventory {
@@ -414,14 +426,30 @@ pub fn assess_with_databases(
         return Ok(out);
     }
     let inv = live.inventory(root)?;
+    // Enforce scope at the common release boundary, including callers
+    // that do not use the standalone CLI's --all-profiles option.
+    if release {
+        let covered: BTreeSet<_> = inv.expectations.iter()
+            .flat_map(|e| &e.profiles)
+            .collect();
+        for id in profiles.keys().filter(|id| !covered.contains(id)) {
+            out.gaps.push(format!("no expectations cover profile {id}"));
+        }
+        if let Some(p) = &policy {
+            if p.repository != inv.repository {
+                return Err("trusted expectation baseline names a different repository".into());
+            }
+            if p.accepted.is_empty() {
+                out.gaps.push("trusted baseline has no accepted expectations".into());
+            }
+        }
+    }
     let project = current_project(root)?;
     if let Some(path) = project {
         reviews.project = Some(project_flags(&live.read_input(root, path)?)?);
         let mut files = BTreeSet::new();
         for e in &inv.expectations {
-            if matches!(e.binding, Binding::Function { .. }) {
-                files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
-            }
+            files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
         }
         for file in files {
             live.read_input(root, file)?;
@@ -471,6 +499,7 @@ pub fn assess_with_databases(
     let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut checks = BTreeMap::new();
+    let mut records = BTreeMap::new();
     if !matches!(stage, Stage::Inventory | Stage::Approvals) {
         for e in &inv.expectations {
             if let Binding::Function {
@@ -546,16 +575,53 @@ pub fn assess_with_databases(
         if stage != Stage::Inventory {
             if let Binding::Transition { fairness, .. } = &e.binding {
                 out.conditional |= !fairness.is_empty();
+                if matches!(stage, Stage::Prove | Stage::Mutate | Stage::Verify) {
+                    use contracts_verify::protocol::{check_model_controls, Protocol};
+                    let mut models = BTreeMap::new();
+                    for file in e.evidence.iter().filter(|f| f.ends_with(".json")) {
+                        let data = live.read_input(root, file)?;
+                        // Evidence can also contain non-protocol JSON such as
+                        // source selectors. Only a full protocol is executable.
+                        let Ok(spec) = serde_json::from_str::<Protocol>(&data) else {
+                            continue;
+                        };
+                        let controls = check_model_controls(&spec).map_err(|err| err.to_string())?;
+                        if !controls.baseline.passed {
+                            out.gaps.push(format!("{} failed protocol baseline {file}", e.id));
+                        }
+                        for omitted in &controls.omissions {
+                            if omitted.outcome != "model-counterexample" {
+                                out.gaps.push(format!("{} {} without service {} is {}",
+                                    e.id, omitted.response, omitted.omitted_service, omitted.outcome));
+                            }
+                        }
+                        models.insert(file, controls);
+                    }
+                    if !fairness.is_empty() && !models.values().any(|r| !r.omissions.is_empty()) {
+                        out.gaps.push(format!("{} lacks a checked response model", e.id));
+                    }
+                    if !models.is_empty() {
+                        receipts.insert("protocols", json!(models));
+                    }
+                }
                 match contracts_verify::expectations::transition_witnesses(e) {
                     Ok(witnesses) => {
                         m.satisfiable += usize::from(witnesses.satisfying.is_some());
                         m.non_vacuous += usize::from(witnesses.non_vacuity.is_some());
                         if witnesses.satisfying.is_none() || witnesses.non_vacuity.is_none() {
                             unsupported = true;
-                            out.gaps.push(format!(
-                                "{} missing satisfying or non-vacuity witness for transition",
-                                e.id
-                            ));
+                            let reason = if !witnesses.exhaustive {
+                                "transition witness search inconclusive"
+                            } else if witnesses.premises.is_none() {
+                                "inconsistent transition premises"
+                            } else if witnesses.trigger.is_none() {
+                                "unreachable trigger in transition specification"
+                            } else if witnesses.satisfying.is_none() {
+                                "inconsistent transition observation"
+                            } else {
+                                "vacuous transition observation"
+                            };
+                            out.gaps.push(format!("{} {reason}", e.id));
                         }
                         receipts.insert("specification", json!(witnesses));
                     }
@@ -571,9 +637,31 @@ pub fn assess_with_databases(
                     unsupported = true;
                     continue;
                 };
-                if matches!(e.binding, Binding::Transition { .. }) {
+                if let Binding::Transition { implementation, .. } = &e.binding {
                     if prove {
-                        unsupported = true
+                        unsupported = true;
+                        if let Some(i) = implementation {
+                            let flags = profile_overrides
+                                .get(profile)
+                                .ok_or_else(|| format!("missing header flags for {profile}"))?;
+                            let record = records
+                                .entry((profile, &i.source, &i.sidecar, &i.record))
+                                .or_insert_with(|| {
+                                    inputs.record_methods(root, i, profile, flags, None)
+                                });
+                            match record
+                                .as_ref()
+                                .map_err(|err| err.to_string())
+                                .and_then(|r| r.evidence(i))
+                            {
+                                Ok(receipt) => {
+                                    receipts.insert(profile.as_str(), receipt);
+                                }
+                                Err(reason) => {
+                                    out.gaps.push(format!("{} {profile} {reason}", e.id))
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -655,7 +743,9 @@ pub fn assess_with_databases(
             .iter()
             .map(|p| (p, profiles.get(p)))
             .collect::<BTreeMap<_, _>>();
-        out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,"approved":approved,"profiles":receipts}));
+        let approval = policy.as_ref().and_then(|p|p.accepted.get(&e.id)).filter(|_|approved);
+        out.results.push(json!({"expectation":e,"configuration":declared,"review_digest":hash,
+            "approved":approved,"approval":approval,"profiles":receipts}));
     }
     inputs.verify_live()?;
     live.verify_live(root)?;
@@ -674,6 +764,37 @@ pub fn assess_with_databases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_approval_requires_distinct_accounts_and_the_same_pull_and_head() {
+        let approval: Approval = serde_json::from_value(json!({
+            "pull_request":3,"review_id":42,"digest":"a".repeat(64),
+            "reviewed_commit":"e".repeat(40),"merge_commit":"d".repeat(40),
+            "author":"author","reviewer":"reviewer","reviewer_type":"User","state":"APPROVED"
+        })).unwrap();
+        let repo = "example/project";
+        let metadata = json!({"number":3,"merged":true,"base":{"repo":{"full_name":repo}},
+            "head":{"sha":approval.reviewed_commit},"merge_commit_sha":approval.merge_commit,
+            "user":{"id":1,"login":"author"}});
+        let review = json!({"id":42,"state":"APPROVED","commit_id":approval.reviewed_commit,
+            "user":{"type":"User","id":2,"login":"reviewer"}});
+        let matches = |pr:&Value, decision:&Value| Pull {
+            metadata:pr.clone(), effective:BTreeMap::from([("reviewer".into(),decision.clone())]),
+        }.matches(repo,&approval);
+        assert!(matches(&metadata,&review));
+        for (path,value) in [("/user/id",json!(1)),("/user/id",Value::Null),
+            ("/user/type",json!("Bot")),("/state",json!("DISMISSED")),
+            ("/state",json!("CHANGES_REQUESTED")),("/commit_id",json!("f".repeat(40)))] {
+            let mut wrong=review.clone();
+            *wrong.pointer_mut(path).unwrap()=value;
+            assert!(!matches(&metadata,&wrong));
+        }
+        for (path,value) in [("/merged",json!(false)),("/number",json!(4)),("/head/sha",json!("b".repeat(40)))] {
+            let mut wrong=metadata.clone();
+            *wrong.pointer_mut(path).unwrap()=value;
+            assert!(!matches(&wrong,&review));
+        }
+    }
 
     #[test]
     fn review_pins_the_declared_mode_even_without_a_profile_suffix() {
