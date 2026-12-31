@@ -1967,10 +1967,34 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
             // path whose body is absent from the sysroot metadata. Keep
             // that obligation even if another branch has only UB checks.
             TerminatorKind::Call {
+                func,
+                args,
                 target: None,
                 unwind: mir::UnwindAction::Continue | mir::UnwindAction::Cleanup(_),
                 ..
             } => {
+                // Preserve the allocation failure boundary specifically for
+                // the sysroot allocator's diverging Layout handler. Ordinary
+                // range/length failures are still panic obligations.
+                if let TyKind::FnDef(id, _) = func.ty(body, tcx).kind() {
+                    if tcx.crate_name(id.krate).as_str() == "alloc"
+                        && tcx
+                            .opt_item_name(*id)
+                            .is_some_and(|n| n.as_str() == "handle_alloc_error")
+                        && args.len() == 1
+                        && matches!(args[0].node.ty(body, tcx).kind(), TyKind::Adt(adt, _)
+                            if tcx.lang_items().alloc_layout() == Some(adt.did()))
+                        && tcx
+                            .fn_sig(*id)
+                            .instantiate_identity()
+                            .skip_binder()
+                            .output()
+                            .is_never()
+                    {
+                        saw_opaque = true;
+                        continue;
+                    }
+                }
                 cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
                 return SysrootCalleeClass::KnownMayPanic;
             }
