@@ -267,13 +267,9 @@ pub struct CppExitSummary {
 }
 
 impl CppExitSummary {
-    /// Lower the very declaration selected by the streaming location matcher.
-    pub fn lower_definition(
-        &self,
-        target: &TargetBlock,
-        profile: &str,
-        source_digest: &str,
-    ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
+    /// The precise live declaration selected by the streaming matcher. No
+    /// serialized summary or secondary text search can supply these ranges.
+    pub fn matched_definition(&self, target: &TargetBlock) -> Result<Value, CppFrontendError> {
         let live = self
             .functional
             .definition
@@ -291,15 +287,24 @@ impl CppExitSummary {
             .body
             .as_ref()
             .map_err(|e| CppFrontendError::Ir(e.clone()))?;
-        let node =
-            serde_json::from_slice(bytes).map_err(|e| CppFrontendError::Ir(e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| CppFrontendError::Ir(e.to_string()))
+    }
+
+    /// Lower the very declaration selected by the streaming location matcher.
+    pub fn lower_definition(
+        &self,
+        target: &TargetBlock,
+        profile: &str,
+        source_digest: &str,
+    ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
+        let node = self.matched_definition(target)?;
         let options = crate::CfgLowerOptions::new()
             .with_profile(profile)
             .with_source_sha256(source_digest);
         crate::ir::cfg_lower::lower_definition(
             &node,
             &self.owner_file,
-            &live.qualified_name,
+            target.qualified_name.trim_start_matches("::"),
             &options,
         )
     }
