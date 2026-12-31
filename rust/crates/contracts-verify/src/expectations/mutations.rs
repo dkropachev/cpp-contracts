@@ -3,7 +3,7 @@
 use super::*;
 use serde::Serialize;
 
-pub const OPERATOR_VERSION: u32 = 1;
+pub const OPERATOR_VERSION: u32 = 2;
 const EXECUTION_LIMIT: usize = 64;
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +45,48 @@ fn span(node: &Value) -> Option<std::ops::Range<usize>> {
     (start < stop).then_some(usize::try_from(start).ok()?..usize::try_from(stop).ok()?)
 }
 
+fn children(node: &Value) -> &[Value] {
+    node["inner"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+// Gather only directly spelled members of this instance. Do not transplant
+// expressions with an arbitrary receiver or a second evaluation of a call.
+fn fields<'a>(source: &'a str, node: &Value, out: &mut BTreeSet<&'a str>) {
+    if matches!(
+        node["kind"].as_str(),
+        Some("LambdaExpr" | "CXXMethodDecl" | "FunctionDecl")
+    ) {
+        return;
+    }
+    if node["kind"] == "MemberExpr"
+        && node["valueCategory"] == "lvalue"
+        && node["type"]["qualType"] != "<bound member function type>"
+        && node["inner"][0]["kind"] == "CXXThisExpr"
+        && node["inner"][0]["implicit"] == true
+        && node["referencedMemberDecl"].is_string()
+    {
+        if let Some(text) = span(node)
+            .and_then(|r| source.get(r))
+            .filter(|t| node["name"] == *t)
+        {
+            out.insert(text);
+        }
+    }
+    for child in children(node) {
+        fields(source, child, out);
+    }
+}
+
+fn uses_parameter(node: &Value, param: &Value) -> bool {
+    (node["kind"] == "DeclRefExpr"
+        && param["id"].is_string()
+        && node["referencedDecl"]["id"] == param["id"])
+        || children(node).iter().any(|n| uses_parameter(n, param))
+}
+
 impl Sites {
     fn insert(
         &mut self,
@@ -77,6 +119,18 @@ impl Sites {
     pub fn discover(source: &str, definition: &Value) -> Self {
         let mut sites = Self::default();
         let mut todo = vec![];
+        let mut members = BTreeSet::new();
+        for body in children(definition) {
+            if body["kind"] == "CompoundStmt" {
+                fields(source, body, &mut members);
+            }
+        }
+        let move_parameter = children(definition).iter().find(|n| {
+            n["kind"] == "ParmVarDecl"
+                && n["type"]["qualType"]
+                    .as_str()
+                    .is_some_and(|t| t.strip_suffix(" &&") == definition["name"].as_str())
+        });
         for child in definition["inner"].as_array().into_iter().flatten() {
             if matches!(
                 child["kind"].as_str(),
@@ -94,6 +148,40 @@ impl Sites {
             let op = node["opcode"].as_str().unwrap_or_default();
             let mut arms = usize::MAX;
             match kind {
+                "CXXCtorInitializer"
+                    if children.len() == 1 && node["anyInit"]["kind"] == "FieldDecl" =>
+                {
+                    let value = &children[0];
+                    if node["anyInit"]["type"]["qualType"]
+                        .as_str()
+                        .is_some_and(|t| t.ends_with('*'))
+                    {
+                        sites.insert(source, value, "clear-pointer", |_| "nullptr".into());
+                        if let Some(param) = move_parameter.filter(|p| uses_parameter(value, p)) {
+                            if let (Some(name), Some(field)) =
+                                (param["name"].as_str(), node["anyInit"]["name"].as_str())
+                            {
+                                sites.insert(source, value, "copy-instead-of-transfer", |_| {
+                                    format!("{name}.{field}")
+                                });
+                            }
+                        }
+                    }
+                }
+                "VarDecl"
+                    if node["type"]["qualType"] == "bool"
+                        && children.len() == 1
+                        && node["init"] == "c" =>
+                {
+                    let value = &children[0];
+                    sites.insert(source, value, "force-true", |_| "true".into());
+                    sites.insert(source, value, "force-false", |_| "false".into());
+                    for field in &members {
+                        sites.insert(source, value, "weaken-on-empty", |v| {
+                            format!("({v}) || !this->{field}")
+                        });
+                    }
+                }
                 "ReturnStmt" if children.len() == 1 => {
                     let value = &children[0];
                     let ty = &value["type"];
@@ -112,6 +200,9 @@ impl Sites {
                             sites.insert(source, value, "replace-return", |v| {
                                 if v.trim() == "0" { "1" } else { "0" }.into()
                             });
+                        }
+                        _ if value["kind"] == "CXXConstructExpr" => {
+                            sites.insert(source, value, "default-result", |_| "{}".into());
                         }
                         _ => {
                             sites
@@ -192,7 +283,16 @@ impl Sites {
                     sites.insert(source, node, "delete-update", |_| "(void)0".into())
                 }
                 "CallExpr" | "CXXMemberCallExpr" | "CXXOperatorCallExpr" if statement => {
-                    sites.insert(source, node, "delete-call", |_| "(void)0".into())
+                    sites.insert(source, node, "delete-call", |_| "(void)0".into());
+                    if kind == "CXXMemberCallExpr" {
+                        let mut receivers = BTreeSet::new();
+                        fields(source, &node["inner"][0], &mut receivers);
+                        for field in receivers {
+                            sites.insert(source, node, "clear-receiver", |v| {
+                                format!("((void)({v}), this->{field} = {{}})")
+                            });
+                        }
+                    }
                 }
                 "LambdaExpr" | "FunctionDecl" | "CXXMethodDecl" => {
                     sites
