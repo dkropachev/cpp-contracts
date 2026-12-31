@@ -568,6 +568,12 @@ fn real_cargo_wrapper() {
             *x.get_or_insert_with(|| panic!("initialization failed"))
         }
         pub fn insert_unique(x: &mut std::collections::BTreeSet<u8>) -> bool { x.insert(1) }
+        pub fn keep_positive(x: &mut Vec<u8>) { x.retain(|v| *v > 0); }
+        pub fn keep_panics(x: &mut Vec<u8>) { x.retain(|_| panic!("bad predicate")); }
+        pub fn allocate_box(x: u8) -> Box<u8> { Box::new(x) }
+        pub fn allocate_arc(x: u8) -> std::sync::Arc<u8> { std::sync::Arc::new(x) }
+        pub fn bad_drain(x: &mut Vec<u8>, i: usize) { drop(x.drain(i..)); }
+        pub fn bad_insert(x: &mut Vec<u8>, i: usize) { x.insert(i, 0); }
         pub fn stale_check(input: &mut &[u8]) -> Result<(), ()> {
             if !input.is_empty() { return Err(()); }
             *input = &[1];
@@ -961,6 +967,35 @@ fn real_cargo_wrapper() {
         // The pinned tree insertion path also has a separate ordinary
         // panic in a descendant. It must survive precondition handling.
         assert!(safety("insert_unique")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
+        for name in ["allocate_box", "allocate_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{facts}"
+            );
+            assert!(
+                !facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("::new"),
+                "{facts}"
+            );
+        }
+        assert!(safety("bad_drain")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("drain"));
+        let keep = safety("keep_positive");
+        assert_eq!(keep["known_panicking_sysroot_callees"], json!([]), "{keep}");
+        assert!(keep["callees"].to_string().contains("retain"), "{keep}");
+        assert!(!keep["verified_sysroot_callees"]
+            .to_string()
+            .contains("retain"));
+        assert!(safety("keep_panics")["closures"]
+            .to_string()
+            .contains("panic_fmt"));
+        assert!(safety("bad_insert")["known_panicking_sysroot_callees"]
             .to_string()
             .contains("insert"));
         let bad = safety("initialize_panic");
