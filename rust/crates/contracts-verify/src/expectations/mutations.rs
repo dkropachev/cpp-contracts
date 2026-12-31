@@ -62,6 +62,8 @@ fn fields<'a>(source: &'a str, node: &Value, out: &mut BTreeSet<&'a str>) {
         return;
     }
     if node["kind"] == "MemberExpr"
+        && node["valueCategory"] == "lvalue"
+        && node["type"]["qualType"] != "<bound member function type>"
         && node["inner"][0]["kind"] == "CXXThisExpr"
         && node["inner"][0]["implicit"] == true
         && node["referencedMemberDecl"].is_string()

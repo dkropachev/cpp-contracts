@@ -10,9 +10,11 @@ fn move_initializers_and_receiver_edits_use_the_live_field_and_parameter() {
     int pending;
     File(File&& old): device(old.take()) {}
     Device *take();
+    void notify();
     bool flush() {
         bool dirty = pending != 0;
         if (dirty) device->sync();
+        notify();
         return dirty;
     }
 };"#;
