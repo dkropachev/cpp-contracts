@@ -784,7 +784,10 @@ fn real_cargo_wrapper() {
     let nested = r#"
         #[doc = "cpp-contracts-invariant:v1:BOUNDED"]
         pub struct Bounded { value: u8 }
+        pub struct Unbounded { pub value: u8 }
         impl Bounded {
+            pub fn copy_receiver(&self) -> Self { Self { value: self.value } }
+            pub fn copy_unrelated(other: &Unbounded) -> Self { Self { value: other.value } }
             pub fn good_source() -> Self { Self { value: 11 } }
             pub fn bad_source() -> Self { Self { value: 12 } }
             pub fn forward_good() -> Self { Self::good_source() }
@@ -877,6 +880,8 @@ fn real_cargo_wrapper() {
             );
         }
         for (name, valid) in [
+            ("copy_receiver", true),
+            ("copy_unrelated", false),
             ("forward_good", true),
             ("forward_bad", false),
             ("overwrite_good", false),
