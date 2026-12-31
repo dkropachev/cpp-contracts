@@ -469,7 +469,11 @@ first kernel receipt in `antt_receipt` and the rest in `conjunct_receipts`.
 This includes temporal proofs of decreasing ranks and conditional progress.
 The verifier checks the receipts on read and requires kernel evidence for
 each theorem listed by a passing MIR verdict. Automatic termination from
-an acyclic call-free graph remains a separate compiler check.
+an acyclic call-free graph remains a separate compiler check. For scalar
+functions, including state updates, the verifier checks the freshly extracted
+graph after any cache lookup. A return-value theorem alone supplies no
+termination evidence. Calls, drops, cycles, suspension and incomplete graph
+evidence prevent this automatic leaf check from succeeding.
 
 The Rust builder check follows copies, moves and struct construction along
 a straight-line MIR path. Each return equality binds the local and field
