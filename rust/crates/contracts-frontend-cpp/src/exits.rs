@@ -3809,8 +3809,23 @@ fn inspect_chunk(
 fn scan_chunk_last_loc(part: &str, cur_file: &mut String, cur_line: &mut Option<u64>) {
     // Fast linear scan over raw JSON lines to keep Clang's delta-encoded
     // file/line cursor accurate across skipped top-level declarations.
+    // Clang's includedFrom object describes the includer. Its file is not
+    // the current spelling or expansion location. Use the same indentation
+    // convention as the top-level stream splitter to skip the entire object.
+    let mut includer_indent = None;
     for l in part.lines() {
         let t = l.trim_start();
+        let indent = l.len() - t.len();
+        if let Some(start) = includer_indent {
+            if indent == start && t.starts_with('}') {
+                includer_indent = None;
+            }
+            continue;
+        }
+        if t == "\"includedFrom\": {" {
+            includer_indent = Some(indent);
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("\"file\": \"") {
             if let Some((f, _)) = rest.split_once('"') {
                 cur_file.clear();
@@ -4436,6 +4451,37 @@ mod tests {
             .unwrap()
             .target_blocks
             .remove(0)
+    }
+
+    #[test]
+    fn streamed_declarations_keep_the_included_file_across_skipped_chunks() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none()
+            && std::process::Command::new("clang++")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let header = "extern int first;\nvoid second() noexcept {}\n";
+        let probe = root.join("probe.cc");
+        std::fs::write(root.join("api.hh"), header).unwrap();
+        std::fs::write(&probe, "#include \"api.hh\"\n").unwrap();
+        let output = std::process::Command::new("clang++")
+            .args(["-std=c++23", "-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let offset = header.find("second").unwrap();
+        let method = target_block("second()", "clang:second", "api.hh", 2, 6, offset);
+        let wrong = target_block("second()", "clang:wrong", "probe.cc", 2, 6, offset);
+        let found =
+            extract_from_reader(&root, output.stdout.as_slice(), &[&method, &wrong]).unwrap();
+        assert!(found.get("clang:second").is_some_and(|s| s.has_body));
+        assert!(!found.contains_key("clang:wrong"));
     }
 
     #[test]
