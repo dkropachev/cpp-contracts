@@ -2,7 +2,7 @@
 //! definitions it cannot lower. Retain those records regardless of translation.
 
 use super::lowering;
-use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceSpan};
+use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceLocation, SourceSpan};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use contracts_schema::{canonical_json_sha256, sha256_bytes, ProofStatus};
 use serde::{Deserialize, Serialize};
@@ -161,7 +161,7 @@ pub struct RustDefinition {
 
 /// A parsed receipt is evidence of extraction only. Import it through
 /// `parse_driver_output` so no input can dictate a computed verdict.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RustExtractionReport {
     pub schema_version: u32,
     pub kind: String,
@@ -170,7 +170,50 @@ pub struct RustExtractionReport {
     pub receipt_sha256: String,
     pub extraction: RawDriverExtraction,
     pub units: Vec<RustDefinition>,
-    pub fingerprint: String,
+}
+
+/// Inventory publishes one aggregate fingerprint alongside the extraction.
+/// Verification uses the report directly and does not need this digest.
+#[derive(Serialize)]
+pub struct RustInventoryArtifact<'a> {
+    schema_version: u32,
+    kind: &'a str,
+    profile: &'a str,
+    proof_status: ProofStatus,
+    receipt_sha256: &'a str,
+    extraction: &'a RawDriverExtraction,
+    units: &'a [RustDefinition],
+    fingerprint: String,
+}
+
+impl RustInventoryArtifact<'_> {
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+impl RustExtractionReport {
+    /// Bind this report and its summary row to the same inventory fingerprint.
+    pub fn inventory_artifact(&self) -> Result<RustInventoryArtifact<'_>> {
+        let fingerprint = canonical_json_sha256(&(
+            self.schema_version,
+            &self.kind,
+            &self.profile,
+            self.proof_status,
+            &self.receipt_sha256,
+            &self.units,
+        ))?;
+        Ok(RustInventoryArtifact {
+            schema_version: self.schema_version,
+            kind: &self.kind,
+            profile: &self.profile,
+            proof_status: self.proof_status,
+            receipt_sha256: &self.receipt_sha256,
+            extraction: &self.extraction,
+            units: &self.units,
+            fingerprint,
+        })
+    }
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -263,13 +306,52 @@ fn check_envelope(raw: &RawDriverExtraction, nonce: &str, profile: &str) -> Resu
     Ok(())
 }
 
-pub(super) fn span(span: &SourceSpan) -> Result<()> {
-    span.validate("rustc source")?;
-    coordinates(span)
+// Observation paths are already owned by the JSON tree. Borrow both endpoints
+// while enforcing the same wire schema and coordinate checks as owned spans.
+#[derive(Deserialize)]
+#[serde(rename = "SourceLocation", deny_unknown_fields)]
+struct LocationRef<'a> {
+    file: &'a str,
+    line: u32,
+    column: u32,
+    offset: u32,
 }
 
-pub(super) fn coordinates(span: &SourceSpan) -> Result<()> {
-    let (b, e) = (&span.begin, &span.end);
+impl<'a> From<&'a SourceLocation> for LocationRef<'a> {
+    fn from(location: &'a SourceLocation) -> Self {
+        Self {
+            file: &location.file,
+            line: location.line,
+            column: location.column,
+            offset: location.offset,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "SourceSpan", deny_unknown_fields)]
+struct SpanRef<'a> {
+    #[serde(borrow)]
+    begin: LocationRef<'a>,
+    #[serde(borrow)]
+    end: LocationRef<'a>,
+}
+
+pub(super) fn observation_file(value: &Value) -> Result<&str> {
+    let span = SpanRef::deserialize(value)?;
+    coordinates(&span.begin, &span.end)?;
+    Ok(span.begin.file)
+}
+
+pub(super) fn span(span: &SourceSpan) -> Result<()> {
+    span.validate("rustc source")?;
+    coordinates(
+        &LocationRef::from(&span.begin),
+        &LocationRef::from(&span.end),
+    )
+}
+
+fn coordinates(b: &LocationRef<'_>, e: &LocationRef<'_>) -> Result<()> {
     if b.file != e.file
         || b.offset > e.offset
         || b.line == 0
@@ -348,9 +430,11 @@ fn observations(value: &Value, files: &[String]) -> Result<()> {
             }
         }
         Value::Object(map) if map.contains_key("begin") || map.contains_key("end") => {
-            let src = SourceSpan::deserialize(value)?;
-            coordinates(&src)?;
-            if files.binary_search(&src.begin.file).is_err() {
+            let file = observation_file(value)?;
+            if files
+                .binary_search_by(|path| path.as_str().cmp(file))
+                .is_err()
+            {
                 return Err(Error::Driver(
                     "unbound compiler observation location".into(),
                 ));
@@ -600,18 +684,13 @@ pub fn parse_driver_output(
                 .unwrap_or_else(lowering::needs_separate_verification),
         });
     }
-    let kind = "rust-driver-extraction".to_owned();
-    let proof_status = ProofStatus::Unproved;
-    let fingerprint =
-        canonical_json_sha256(&(1, &kind, profile, proof_status, &receipt_sha256, &units))?;
     Ok(RustExtractionReport {
         schema_version: 1,
-        kind,
+        kind: "rust-driver-extraction".into(),
         profile: profile.into(),
-        proof_status,
+        proof_status: ProofStatus::Unproved,
         receipt_sha256,
         extraction,
         units,
-        fingerprint,
     })
 }

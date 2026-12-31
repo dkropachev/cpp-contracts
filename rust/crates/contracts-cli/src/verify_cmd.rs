@@ -931,6 +931,9 @@ fn verify_rust_manifest(
             }
             let extraction = execute_driver_plan(&plan, cargo_profile)
                 .map_err(|e| format!("Rust MIR extraction failed for `{pkg}`: {e}"))?;
+            // Only this private primary receipt is consumed. The validated report
+            // owns all evidence needed for closure. TempDir retries any failed cleanup.
+            let _ = fs::remove_file(&plan.output_path);
             let cell_profile_tag = format!(
                 "{prof_label}[opt={},overflow={},no_default={},features={}]",
                 extraction.extraction.opt_level,
