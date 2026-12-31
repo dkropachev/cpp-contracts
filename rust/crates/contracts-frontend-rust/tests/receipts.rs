@@ -553,6 +553,19 @@ fn real_cargo_wrapper() {
             *value = input?;
             Ok(())
         }
+        pub fn checked_split(x: &[u8], n: usize) -> Option<(&[u8], &[u8])> {
+            x.split_at_checked(n)
+        }
+        pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
+            x.split_first_chunk::<4>()
+        }
+        pub fn byte_split(x: &str, n: usize) -> (&str, &str) {
+            if n <= x.len() { x.split_at(n) } else { (x, "") }
+        }
+        pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
+            x.split_at_checked(n).unwrap()
+        }
+        pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
         pub fn commit(out: &mut Vec<u8>, x: Result<u8, ()>) -> Result<(), ()> {
             out.push(x?);
             Ok(())
@@ -606,19 +619,6 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
-        pub fn checked_split(x: &[u8], n: usize) -> Option<(&[u8], &[u8])> {
-            x.split_at_checked(n)
-        }
-        pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
-            x.split_first_chunk::<4>()
-        }
-        pub fn byte_split(x: &str, n: usize) -> (&str, &str) {
-            if n <= x.len() { x.split_at(n) } else { (x, "") }
-        }
-        pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
-            x.split_at_checked(n).unwrap()
-        }
-        pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
         pub fn bad_window(x: &[u8]) -> usize {
             let _ = x.windows(2);
             x.windows(0).count()
