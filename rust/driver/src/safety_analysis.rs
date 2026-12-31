@@ -3125,6 +3125,16 @@ fn classify_return_paths<'tcx, S: Copy + Eq + std::hash::Hash>(
     initial: S,
     transfer: impl Fn(S, BasicBlock) -> S,
 ) -> HashMap<(BasicBlock, S), RetTagSet> {
+    classify_return_edges(tcx, body, initial, transfer, |state, _, _| state)
+}
+
+fn classify_return_edges<'tcx, S: Copy + Eq + std::hash::Hash>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    initial: S,
+    transfer: impl Fn(S, BasicBlock) -> S,
+    edge: impl Fn(S, BasicBlock, BasicBlock) -> S,
+) -> HashMap<(BasicBlock, S), RetTagSet> {
     use std::collections::hash_map::Entry;
     let mut result = HashMap::new();
     if body.basic_blocks.is_empty() {
@@ -3210,7 +3220,7 @@ fn classify_return_paths<'tcx, S: Copy + Eq + std::hash::Hash>(
             .successors()
             .filter(|&s| !body.basic_blocks[s].is_cleanup)
         {
-            let key = (succ, effect);
+            let key = (succ, edge(effect, bb, succ));
             let changed = match states.entry(key) {
                 Entry::Vacant(e) => {
                     e.insert(env.clone());
@@ -3341,6 +3351,182 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
     ])
 }
 
+/// Track an actual slice observation along the corresponding branch. The
+/// check must concern this argument, and a write or opaque call can invalidate
+/// the observation before returning. Keep the effect separate through merged
+/// Ok/Err returns and fail closed on an unknown constructor.
+fn slice_exhausted_on_success<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir::Local) -> bool {
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    enum Fact {
+        Unknown,
+        Empty,
+        Length(mir::Local),
+        Test(mir::Local, bool),
+    }
+    use Fact::*;
+    // Rebinding a parameter can redirect an observation to another cursor.
+    // A store through its dereference is handled by the transfer below.
+    if body.basic_blocks.iter().any(|bb| {
+        bb.statements.iter().any(|stmt| {
+            matches!(&stmt.kind,
+            StatementKind::Assign(a) if a.0 == mir::Place::from(arg))
+        }) || matches!(&bb.terminator().kind, TerminatorKind::Call { destination, .. }
+                if *destination == mir::Place::from(arg))
+    }) {
+        return false;
+    }
+    let paths = classify_return_edges(
+        tcx,
+        body,
+        Unknown,
+        |mut fact, bb| {
+            let data = &body.basic_blocks[bb];
+            // Only accept direct, local reborrows. A saved copy in an earlier
+            // block could describe an older value of a mutable slice cursor.
+            let mut sources = HashSet::from([arg]);
+            let direct = |place: &mir::Place<'tcx>, sources: &HashSet<mir::Local>| {
+                sources.contains(&place.local)
+                    && place
+                        .projection
+                        .iter()
+                        .all(|p| matches!(p, mir::ProjectionElem::Deref))
+            };
+            for stmt in &data.statements {
+                let StatementKind::Assign(a) = &stmt.kind else {
+                    continue;
+                };
+                let (dest, value) = a.as_ref();
+                if !dest.projection.is_empty() || dest.local == arg {
+                    fact = Unknown;
+                    sources.retain(|l| *l == arg);
+                    continue;
+                }
+                sources.remove(&dest.local);
+                let prev = fact;
+                if matches!(fact, Length(l) | Test(l, _) if l == dest.local) {
+                    fact = Unknown;
+                }
+                match value {
+                    Rvalue::Ref(_, _, p)
+                    | Rvalue::CopyForDeref(p)
+                    | Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
+                        if direct(p, &sources) =>
+                    {
+                        sources.insert(dest.local);
+                    }
+                    Rvalue::UnaryOp(
+                        mir::UnOp::PtrMetadata,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p),
+                    ) if direct(p, &sources) => fact = Length(dest.local),
+                    Rvalue::BinaryOp(op, operands) => {
+                        let zero = |operand: &mir::Operand<'tcx>| {
+                            matches!(operand, mir::Operand::Constant(c)
+                        if !c.const_.has_non_region_param() && !c.const_.has_aliases()
+                        && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0))
+                        };
+                        let length = |operand: &mir::Operand<'tcx>| {
+                            matches!(operand,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p)
+                            if p.projection.is_empty() && prev == Length(p.local))
+                        };
+                        let (a, b) = operands.as_ref();
+                        let forward = length(a) && zero(b);
+                        let backward = length(b) && zero(a);
+                        if forward || backward {
+                            match op {
+                                BinOp::Eq => fact = Test(dest.local, true),
+                                BinOp::Ne => fact = Test(dest.local, false),
+                                BinOp::Le if forward => fact = Test(dest.local, true),
+                                BinOp::Ge if backward => fact = Test(dest.local, true),
+                                BinOp::Gt if forward => fact = Test(dest.local, false),
+                                BinOp::Lt if backward => fact = Test(dest.local, false),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Rvalue::UnaryOp(
+                        mir::UnOp::Not,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p),
+                    ) if p.projection.is_empty() => {
+                        if let Test(l, sense) = prev {
+                            if l == p.local {
+                                fact = Test(dest.local, !sense);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match &data.terminator().kind {
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } => {
+                    let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+                        return Unknown;
+                    };
+                    if !did.is_local()
+                        && tcx.crate_name(did.krate).as_str() == "core"
+                        && matches!(tcx.def_kind(*did), rustc_hir::def::DefKind::AssocFn)
+                        && tcx.trait_of_assoc(*did).is_none()
+                        && destination.projection.is_empty()
+                        && args.len() == 1
+                        && matches!(&args[0].node, mir::Operand::Copy(p) | mir::Operand::Move(p)
+                        if direct(p, &sources)
+                            && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, ty, _)
+                                if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str)))
+                    {
+                        match tcx.item_name(*did).as_str() {
+                            "is_empty" => return Test(destination.local, true),
+                            "len" => return Length(destination.local),
+                            _ => {}
+                        }
+                    }
+                    Unknown
+                }
+                TerminatorKind::Drop { .. } | TerminatorKind::InlineAsm { .. } => Unknown,
+                _ => fact,
+            }
+        },
+        |fact, bb, succ| {
+            let TerminatorKind::SwitchInt { discr, targets } =
+                &body.basic_blocks[bb].terminator().kind
+            else {
+                return fact;
+            };
+            let (mir::Operand::Copy(p) | mir::Operand::Move(p)) = discr else {
+                return fact;
+            };
+            if !p.projection.is_empty() {
+                return fact;
+            }
+            let guarded = match fact {
+                Test(l, sense) if l == p.local => {
+                    targets.target_for_value(u128::from(sense)) == succ
+                        && targets.target_for_value(u128::from(!sense)) != succ
+                }
+                Length(l) if l == p.local => {
+                    targets.target_for_value(0) == succ
+                        && targets.otherwise() != succ
+                        && targets.iter().all(|(v, target)| v == 0 || target != succ)
+                }
+                _ => false,
+            };
+            if guarded {
+                Empty
+            } else {
+                fact
+            }
+        },
+    );
+    paths.values().any(|tags| tags.has(RetTagSet::RESULT_OK))
+        && paths
+            .iter()
+            .all(|((_, fact), tags)| *fact == Empty || tags.is_only(RetTagSet::RESULT_ERR))
+}
+
 /// WS-5: Extract generic stateful delta facts (`err_rolls_back_mut_buffers`,
 /// `ok_checks_input_exhausted`, `err_preserves_self_fields`, `backoff_strictly_grows`)
 /// directly from `rustc` MIR for Family 8 (`StatefulDelta`) verification.
@@ -3377,8 +3563,6 @@ fn extract_state_delta_facts<'tcx>(
             }),
         );
     }
-
-    let ret_tags = classify_return_blocks(tcx, body);
 
     // 1. `err_rolls_back_mut_buffers`: `&mut Vec<_>` / `&mut BytesMut` / `&mut String` params.
     let mut mut_buf_entries: Vec<(String, Json)> = Vec::new();
@@ -3422,226 +3606,18 @@ fn extract_state_delta_facts<'tcx>(
         }
     }
 
-    // 2. `ok_checks_input_exhausted`: slice / `&mut &[u8]` / `Bytes` / cursor params.
+    // 2. A user-defined method called is_empty does not establish a slice fact.
     let mut exhausted_entries: Vec<(String, Json)> = Vec::new();
-    let ok_blocks: Vec<BasicBlock> = ret_tags
-        .iter()
-        .filter(|(_, t)| {
-            t.has(
-                RetTagSet::RESULT_OK
-                    | RetTagSet::OPTION_SOME_OK
-                    | RetTagSet::UNKNOWN
-                    | RetTagSet::OPTION_SOME_RESULT_UNKNOWN,
-            )
-        })
-        .map(|(&bb, _)| bb)
-        .collect();
-    for arg in body.args_iter() {
-        let ty = body.local_decls[arg].ty;
-        let is_slice_like = match ty.kind() {
-            TyKind::Ref(_, inner, _) => match inner.kind() {
-                TyKind::Slice(_) | TyKind::Str => true,
-                TyKind::Ref(_, inner2, _) => {
-                    matches!(inner2.kind(), TyKind::Slice(_) | TyKind::Str)
-                }
-                TyKind::Adt(adt, _) => {
-                    let p = tcx.def_path_str(adt.did());
-                    p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
-                }
-                _ => false,
-            },
-            TyKind::Adt(adt, _) => {
-                let p = tcx.def_path_str(adt.did());
-                p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
+    if is_result_ty(tcx, body.return_ty()) {
+        for arg in body.args_iter() {
+            let ty = body.local_decls[arg].ty;
+            let Some(name) = param_names.get(&arg) else {
+                continue;
+            };
+            if matches!(ty.peel_refs().kind(), TyKind::Slice(_) | TyKind::Str) {
+                let checked = slice_exhausted_on_success(tcx, body, arg);
+                exhausted_entries.push((name.clone(), Json::Bool(checked)));
             }
-            _ => false,
-        };
-        if !is_slice_like {
-            continue;
-        }
-        // Collect locals aliasing `arg` (shared or mutable refs / copies)
-        let mut ref_aliases: HashSet<mir::Local> = HashSet::from([arg]);
-        let mut len_locals: HashSet<mir::Local> = HashSet::new();
-        let mut is_empty_bools: HashMap<mir::Local, bool> = HashMap::new(); // true => var==true means empty; false => var==false means empty
-        for _ in 0..3 {
-            for bb in body.basic_blocks.iter() {
-                if bb.is_cleanup {
-                    continue;
-                }
-                for stmt in &bb.statements {
-                    let StatementKind::Assign(assign) = &stmt.kind else {
-                        continue;
-                    };
-                    let (dest, rval) = assign.as_ref();
-                    if !dest.projection.is_empty() {
-                        continue;
-                    }
-                    match rval {
-                        Rvalue::Ref(_, _, p)
-                        | Rvalue::CopyForDeref(p)
-                        | Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
-                            if ref_aliases.contains(&p.local) =>
-                        {
-                            ref_aliases.insert(dest.local);
-                        }
-                        Rvalue::UnaryOp(mir::UnOp::PtrMetadata, mir::Operand::Copy(p) | mir::Operand::Move(p))
-                            if ref_aliases.contains(&p.local) =>
-                        {
-                            len_locals.insert(dest.local);
-                        }
-                        Rvalue::BinaryOp(op, ops)
-                            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Le | BinOp::Gt) =>
-                        {
-                            let lhs_is_len = matches!(&ops.0, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
-                            let rhs_is_zero = matches!(&ops.1, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
-                            let rhs_is_len = matches!(&ops.1, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
-                            let lhs_is_zero = matches!(&ops.0, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
-                            if (lhs_is_len && rhs_is_zero) || (rhs_is_len && lhs_is_zero) {
-                                match op {
-                                    BinOp::Eq | BinOp::Le => {
-                                        is_empty_bools.insert(dest.local, true);
-                                    }
-                                    BinOp::Ne | BinOp::Gt => {
-                                        is_empty_bools.insert(dest.local, false);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Rvalue::UnaryOp(mir::UnOp::Not, mir::Operand::Copy(p) | mir::Operand::Move(p))
-                            if p.projection.is_empty() =>
-                        {
-                            if let Some(&sense) = is_empty_bools.get(&p.local) {
-                                is_empty_bools.insert(dest.local, !sense);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    ..
-                } = &bb.terminator().kind
-                {
-                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                        let p = tcx.def_path_str(*did);
-                        let on_arg = args.first().is_some_and(|a| {
-                            matches!(&a.node, mir::Operand::Copy(pl) | mir::Operand::Move(pl)
-                                if ref_aliases.contains(&pl.local))
-                        });
-                        if on_arg {
-                            if p.ends_with("::is_empty") {
-                                is_empty_bools.insert(destination.local, true);
-                            } else if p.ends_with("::len") || p.ends_with("::remaining") {
-                                len_locals.insert(destination.local);
-                            } else if p.ends_with("::as_slice") {
-                                ref_aliases.insert(destination.local);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Forward must-analysis (`known_empty: bool`, join `&&`).
-        let mut known_in: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut q = VecDeque::new();
-        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-            known_in.insert(mir::START_BLOCK, false);
-            q.push_back(mir::START_BLOCK);
-        }
-        while let Some(bb) = q.pop_front() {
-            let cur = known_in[&bb];
-            let data = &body.basic_blocks[bb];
-            match &data.terminator().kind {
-                TerminatorKind::SwitchInt { discr, targets } => {
-                    let discr_sense = match discr {
-                        mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
-                            is_empty_bools.get(&p.local).copied()
-                        }
-                        _ => None,
-                    };
-                    let mut seen_zero = false;
-                    let mut seen_one = false;
-                    for (val, target) in targets.iter() {
-                        if val == 0 {
-                            seen_zero = true;
-                        } else if val == 1 {
-                            seen_one = true;
-                        }
-                        if body.basic_blocks[target].is_cleanup {
-                            continue;
-                        }
-                        let edge_val = cur
-                            || discr_sense.is_some_and(|sense| {
-                                (sense && val == 1) || (!sense && val == 0)
-                            });
-                        match known_in.get(&target).copied() {
-                            None => {
-                                known_in.insert(target, edge_val);
-                                q.push_back(target);
-                            }
-                            Some(prev) => {
-                                let joined = prev && edge_val;
-                                if joined != prev {
-                                    known_in.insert(target, joined);
-                                    q.push_back(target);
-                                }
-                            }
-                        }
-                    }
-                    let ow = targets.otherwise();
-                    if !body.basic_blocks[ow].is_cleanup {
-                        let ow_val = cur
-                            || (seen_zero ^ seen_one)
-                                && discr_sense.is_some_and(|sense| {
-                                    let val = if seen_zero { 1u128 } else { 0u128 };
-                                    (sense && val == 1) || (!sense && val == 0)
-                                });
-                        match known_in.get(&ow).copied() {
-                            None => {
-                                known_in.insert(ow, ow_val);
-                                q.push_back(ow);
-                            }
-                            Some(prev) => {
-                                let joined = prev && ow_val;
-                                if joined != prev {
-                                    known_in.insert(ow, joined);
-                                    q.push_back(ow);
-                                }
-                            }
-                        }
-                    }
-                }
-                term => {
-                    for succ in term.successors() {
-                        if body.basic_blocks[succ].is_cleanup {
-                            continue;
-                        }
-                        match known_in.get(&succ).copied() {
-                            None => {
-                                known_in.insert(succ, cur);
-                                q.push_back(succ);
-                            }
-                            Some(prev) => {
-                                let joined = prev && cur;
-                                if joined != prev {
-                                    known_in.insert(succ, joined);
-                                    q.push_back(succ);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let all_ok_exhausted = !ok_blocks.is_empty()
-            && ok_blocks
-                .iter()
-                .all(|bb| known_in.get(bb).copied().unwrap_or(false));
-        if let Some(name) = param_names.get(&arg) {
-            exhausted_entries.push((name.clone(), Json::Bool(all_ok_exhausted)));
         }
     }
 
