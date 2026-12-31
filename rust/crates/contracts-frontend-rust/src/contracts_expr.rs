@@ -130,6 +130,11 @@ pub enum ContractType {
         signed: bool,
         source_type: String,
     },
+    Float {
+        bits: u16,
+        source_type: String,
+    },
+    Duration,
     MathematicalInteger,
     Unit,
     Tuple {
@@ -154,13 +159,23 @@ impl ContractType {
         }
     }
 
-    /// Resolve a Rust primitive type name (`bool`, `u8..u128`, `usize`, `i8..i128`, `isize`).
+    pub fn float(bits: u16, source_type: impl Into<String>) -> Self {
+        Self::Float {
+            bits,
+            source_type: source_type.into(),
+        }
+    }
+
+    /// Resolve a Rust primitive type name (`bool`, `u8..u128`, `usize`, `i8..i128`, `isize`, `f32`, `f64`).
     pub fn from_rust_type_name(
         name: &str,
         pointer_width: Option<u16>,
     ) -> Result<Self, RustFrontendError> {
         match name {
             "bool" => Ok(Self::Bool),
+            "f32" => Ok(Self::float(32, "f32")),
+            "f64" => Ok(Self::float(64, "f64")),
+            "Duration" => Ok(Self::Duration),
             "u8" => Ok(Self::integer(8, false, "u8")),
             "u16" => Ok(Self::integer(16, false, "u16")),
             "u32" => Ok(Self::integer(32, false, "u32")),
@@ -274,6 +289,10 @@ impl ContractType {
         matches!(self, Self::Integer { .. } | Self::MathematicalInteger)
     }
 
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Float { .. })
+    }
+
     pub fn is_machine_integer(&self) -> bool {
         matches!(self, Self::Integer { .. })
     }
@@ -281,8 +300,13 @@ impl ContractType {
     pub fn same_type(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Bool, Self::Bool) => true,
+            (Self::Duration, Self::Duration) => true,
             (Self::MathematicalInteger, Self::MathematicalInteger) => true,
             (Self::Unit, Self::Unit) => true,
+            (
+                Self::Float { bits: b1, .. },
+                Self::Float { bits: b2, .. },
+            ) => b1 == b2,
             (
                 Self::Integer {
                     bits: b1,
@@ -470,6 +494,17 @@ pub enum ContractExpr {
         #[serde(rename = "type")]
         ty: ContractType,
     },
+    FloatLit {
+        raw: String,
+        #[serde(rename = "type")]
+        ty: ContractType,
+    },
+    MethodCall {
+        receiver: Box<ContractExpr>,
+        method: String,
+        #[serde(rename = "type")]
+        ty: ContractType,
+    },
     Symbol {
         name: String,
         #[serde(rename = "type")]
@@ -533,6 +568,8 @@ impl ContractExpr {
         match self {
             Self::BoolLit { ty, .. }
             | Self::IntLit { ty, .. }
+            | Self::FloatLit { ty, .. }
+            | Self::MethodCall { ty, .. }
             | Self::Symbol { ty, .. }
             | Self::FieldAccess { ty, .. }
             | Self::IndexAccess { ty, .. }
@@ -689,6 +726,7 @@ pub fn decode_contract_metadata(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Num(String),
+    Float(String),
     Ident(String),
     Op(String),
     Eof,
@@ -739,6 +777,35 @@ fn tokenize(input: &str) -> Result<Vec<Token>, RustFrontendError> {
             } else {
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
+                }
+                // Check for floating-point literal (e.g. `0.0`, `1.5f64`, `1e-3`)
+                let is_float_dot = i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit();
+                let is_float_exp = i < len && matches!(bytes[i], b'e' | b'E');
+                let is_float_suf =
+                    i + 3 <= len && (&input[i..i + 3] == "f32" || &input[i..i + 3] == "f64");
+                if is_float_dot || is_float_exp || is_float_suf {
+                    if is_float_dot {
+                        i += 1;
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                    if i < len && matches!(bytes[i], b'e' | b'E') {
+                        i += 1;
+                        if i < len && matches!(bytes[i], b'+' | b'-') {
+                            i += 1;
+                        }
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                    if i < len && bytes[i] == b'f' {
+                        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                    tokens.push(Token::Float(input[start..i].to_string()));
+                    continue;
                 }
             }
             // Optional integer type suffix (starts with 'u' or 'i')
@@ -1040,6 +1107,7 @@ impl<'a> Parser<'a> {
             ContractExpr::FieldAccess { base, .. } | ContractExpr::IndexAccess { base, .. } => {
                 Self::validate_literals(base)?;
             }
+            ContractExpr::MethodCall { receiver, .. } => Self::validate_literals(receiver)?,
             ContractExpr::Unary { operand, .. } => Self::validate_literals(operand)?,
             ContractExpr::Binary { left, right, .. } => {
                 Self::validate_literals(left)?;
@@ -1058,7 +1126,9 @@ impl<'a> Parser<'a> {
                 Self::validate_literals(then_branch)?;
                 Self::validate_literals(else_branch)?;
             }
-            ContractExpr::BoolLit { .. } | ContractExpr::Symbol { .. } => {}
+            ContractExpr::BoolLit { .. }
+            | ContractExpr::FloatLit { .. }
+            | ContractExpr::Symbol { .. } => {}
         }
         Ok(())
     }
@@ -1235,6 +1305,44 @@ impl<'a> Parser<'a> {
                 })
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                if left.ty().is_float() || right.ty().is_float() {
+                    let mut l = left;
+                    let mut r = right;
+                    if let ContractExpr::FloatLit { ty, .. } = &mut l {
+                        if r.ty().is_float() {
+                            *ty = r.ty().clone();
+                        }
+                    }
+                    if let ContractExpr::FloatLit { ty, .. } = &mut r {
+                        if l.ty().is_float() {
+                            *ty = l.ty().clone();
+                        }
+                    }
+                    if !l.ty().same_type(r.ty()) {
+                        return Err(RustFrontendError::Contract(format!(
+                            "float comparison `{op}` has incompatible types ({:?} vs {:?})",
+                            l.ty(),
+                            r.ty()
+                        )));
+                    }
+                    let bin_op = match op {
+                        "==" => ContractBinaryOp::Eq,
+                        "!=" => ContractBinaryOp::Ne,
+                        "<" => ContractBinaryOp::Lt,
+                        "<=" => ContractBinaryOp::Le,
+                        ">" => ContractBinaryOp::Gt,
+                        ">=" => ContractBinaryOp::Ge,
+                        _ => unreachable!(),
+                    };
+                    return Ok(ContractExpr::Binary {
+                        operator: bin_op,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                        domain: self.domain,
+                        overflow: OverflowMode::NotApplicable,
+                        ty: ContractType::Bool,
+                    });
+                }
                 let (l, r) = if left.ty().is_numeric() || right.ty().is_numeric() {
                     if self.domain == ContractDomain::Machine {
                         self.machine_pair(left, right)?
@@ -1422,6 +1530,25 @@ impl<'a> Parser<'a> {
                 self.take()?;
                 let (value, ty) = parse_int_literal(&raw, self.env.pointer_width)?;
                 ContractExpr::IntLit { value, ty }
+            }
+            Token::Float(raw) => {
+                self.take()?;
+                let ty = if raw.ends_with("f32") {
+                    ContractType::float(32, "f32")
+                } else {
+                    ContractType::float(64, "f64")
+                };
+                let stripped = raw
+                    .strip_suffix("f64")
+                    .or_else(|| raw.strip_suffix("f32"))
+                    .unwrap_or(&raw)
+                    .replace('_', "");
+                if !stripped.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+                    return Err(RustFrontendError::Contract(format!(
+                        "invalid float literal `{raw}`"
+                    )));
+                }
+                ContractExpr::FloatLit { raw, ty }
             }
             Token::Ident(ref s) if s == "true" || s == "false" => {
                 let val = s == "true";
@@ -1741,6 +1868,36 @@ impl<'a> Parser<'a> {
                     kind: ContractCastKind::CastSigned,
                     expr: Box::new(receiver),
                     ty: ContractType::integer(bits, true, signed_name),
+                })
+            }
+            "is_finite" | "is_nan" => {
+                self.expect_op(")")?;
+                if !receiver.ty().is_float() {
+                    return Err(RustFrontendError::Contract(format!(
+                        "`{method}()` requires a floating-point receiver (`f32`/`f64`)"
+                    )));
+                }
+                Ok(ContractExpr::MethodCall {
+                    receiver: Box::new(receiver),
+                    method: method.to_string(),
+                    ty: ContractType::Bool,
+                })
+            }
+            "as_nanos" | "as_micros" | "as_millis" | "as_secs" => {
+                self.expect_op(")")?;
+                if receiver.ty() != &ContractType::Duration {
+                    return Err(RustFrontendError::Contract(format!(
+                        "`{method}()` requires a `Duration` receiver"
+                    )));
+                }
+                let ret_ty = match method {
+                    "as_secs" => ContractType::integer(64, false, "u64"),
+                    _ => ContractType::integer(128, false, "u128"),
+                };
+                Ok(ContractExpr::MethodCall {
+                    receiver: Box::new(receiver),
+                    method: method.to_string(),
+                    ty: ret_ty,
                 })
             }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "checked_add" | "checked_sub"

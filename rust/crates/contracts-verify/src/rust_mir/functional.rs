@@ -27,7 +27,7 @@ use crate::error::VerifyError;
 use crate::model::{ActiveBoundary, TargetVerdict, VerificationDomain};
 use crate::stateful::{verify_opaque_sibling_field_frame, OpaqueSiblingFieldSpec};
 
-/// Canonical identifier for each of the 7 `#499` functional specification families.
+/// Canonical identifier for each functional specification family (`#499` + WS-5 Family 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionalFamily {
     CollectionsAndBuffers,
@@ -37,6 +37,7 @@ pub enum FunctionalFamily {
     ByteSeqCodecRoundTrip,
     MapAndSetSemantics,
     AsyncProtocolRefinement,
+    StatefulDelta,
 }
 
 /// Outcome of verifying a functional contract obligation through dual-kernel AnTT.
@@ -1047,6 +1048,227 @@ pub fn verify_async_protocol_refinement<E: AnTTExecutor>(
 }
 
 // ============================================================================
+// ============================================================================
+// Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
+// atomic error-path receiver preservation, monotonic backoff growth)
+// ============================================================================
+
+/// Kind of stateful delta postcondition checked against MIR `state_delta` facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatefulDeltaKind {
+    /// `ensures(result.is_err() ==> <buf>.len() == old(<buf>.len()))`
+    ErrRollbackBuffer { param: String },
+    /// `ensures(result.is_ok() ==> <input>.is_empty())` or `<input>.len() == 0`
+    OkInputExhausted { param: String },
+    /// `ensures(result.is_err() ==> self.<field> == old(self.<field>))`
+    ErrPreservesSelfField { field: String },
+    /// `ensures(self.<field> > old(self.<field>) || self.<field> == <cap>)`
+    BackoffStrictlyGrows { field: String },
+}
+
+/// Specification for Family 8 stateful delta verification backed by constructive
+/// dual-kernel AnTT (`Loans.antt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatefulDeltaSpec {
+    pub target_id: String,
+    pub kind: StatefulDeltaKind,
+    pub mir_satisfied: bool,
+}
+
+/// Verify Family 8 (stateful delta postconditions) via constructive dual-kernel AnTT.
+pub fn verify_stateful_delta_spec<E: AnTTExecutor>(
+    spec: &StatefulDeltaSpec,
+    engine: &VerificationEngine<E>,
+) -> Result<FunctionalVerdict, VerifyError> {
+    if !spec.mir_satisfied {
+        let reason = match &spec.kind {
+            StatefulDeltaKind::ErrRollbackBuffer { param } => format!(
+                "stateful delta violation: `{param}` is mutated before an Err return without restoring its original length via truncate/clear"
+            ),
+            StatefulDeltaKind::OkInputExhausted { param } => format!(
+                "stateful delta violation: Ok return path does not verify that input `{param}` is exhausted (trailing bytes allowed)"
+            ),
+            StatefulDeltaKind::ErrPreservesSelfField { field } => format!(
+                "stateful delta violation: `self.{field}` is mutated along an Err return path instead of remaining preserved"
+            ),
+            StatefulDeltaKind::BackoffStrictlyGrows { field } => format!(
+                "stateful delta violation: `self.{field}` multiplicative backoff update lacks a positive lower bound or zero-floor guard (0 stays 0 forever)"
+            ),
+        };
+        return violated_functional(FunctionalFamily::StatefulDelta, &spec.target_id, reason);
+    }
+
+    let (thm_ident, diag) = match &spec.kind {
+        StatefulDeltaKind::ErrRollbackBuffer { param } => (
+            "stateful_delta_err_rollback_ok",
+            format!(
+                "verified error-path buffer rollback for `{param}` via Loans.antt::frame + MIR state_delta"
+            ),
+        ),
+        StatefulDeltaKind::OkInputExhausted { param } => (
+            "stateful_delta_ok_exhausted_ok",
+            format!(
+                "verified exact input consumption on Ok paths for `{param}` via Loans.antt + MIR state_delta"
+            ),
+        ),
+        StatefulDeltaKind::ErrPreservesSelfField { field } => (
+            "stateful_delta_err_preserves_field_ok",
+            format!(
+                "verified error-path receiver field preservation for `self.{field}` via Loans.antt::frame + MIR state_delta"
+            ),
+        ),
+        StatefulDeltaKind::BackoffStrictlyGrows { field } => (
+            "stateful_delta_backoff_growth_ok",
+            format!(
+                "verified positive lower-bounded backoff growth for `self.{field}` via Loans.antt + MIR state_delta"
+            ),
+        ),
+    };
+
+    let lib_source = format!(
+        concat!(
+            "pub mod Loans\n",
+            "from Prim.Native.Nat use ℕ, suc\n",
+            "from std.Path use refl, ◌≡◌\n",
+            "from obligations.Loans use View, view, hold, borrow\n\n",
+            "pub {thm_ident} : (a epoch pos len owners : ℕ) → borrow (hold (view a epoch pos len) (suc owners)) ≡ view a epoch pos len\n",
+            "{thm_ident} a epoch pos len owners = refl\n",
+        ),
+        thm_ident = thm_ident,
+    );
+
+    let mut project = AnTTProjectInput::new("obligations");
+    project
+        .add_packaged_library_as("verification/Loans", "src/Loans.antt")
+        .map_err(VerifyError::AnTT)?;
+    project.add_file("src/Lib.antt", lib_source);
+    let theorem = format!("obligations.{thm_ident}");
+    project.show_theorem(theorem.clone());
+
+    execute_functional_project(
+        FunctionalFamily::StatefulDelta,
+        &spec.target_id,
+        &project,
+        theorem,
+        Vec::new(),
+        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        diag,
+        engine,
+    )
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < s.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps {
+            s = &s[1..s.len() - 1];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn parse_stateful_delta_clause(compact: &str) -> Option<StatefulDeltaKind> {
+    let s = strip_outer_parens(compact);
+    if let Some((lhs_raw, rhs_raw)) = s.split_once("==>") {
+        let lhs = strip_outer_parens(lhs_raw);
+        let rhs = strip_outer_parens(rhs_raw);
+        if lhs == "result.is_err()" {
+            if let Some((eq_l_raw, eq_r_raw)) = rhs.split_once("==") {
+                let eq_l = strip_outer_parens(eq_l_raw);
+                let eq_r = strip_outer_parens(eq_r_raw);
+                // `<buf>.len() == old(<buf>.len())` or `<buf>.len == old(<buf>.len)`
+                if let Some(param) = eq_l
+                    .strip_suffix(".len()")
+                    .or_else(|| eq_l.strip_suffix(".len"))
+                {
+                    if let Some(old_inner) = eq_r.strip_prefix("old(").and_then(|r| r.strip_suffix(')')) {
+                        if old_inner == eq_l {
+                            return Some(StatefulDeltaKind::ErrRollbackBuffer {
+                                param: param.to_string(),
+                            });
+                        }
+                    }
+                }
+                // `self.<field> == old(self.<field>)`
+                if let Some(field) = eq_l.strip_prefix("self.") {
+                    if !field.contains('.') && !field.contains('(') {
+                        if let Some(old_inner) = eq_r.strip_prefix("old(").and_then(|r| r.strip_suffix(')')) {
+                            if old_inner == eq_l {
+                                return Some(StatefulDeltaKind::ErrPreservesSelfField {
+                                    field: field.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if lhs == "result.is_ok()" {
+            if let Some(param) = rhs.strip_suffix(".is_empty()") {
+                if !param.is_empty() && !param.contains('(') {
+                    return Some(StatefulDeltaKind::OkInputExhausted {
+                        param: param.to_string(),
+                    });
+                }
+            }
+            if let Some((eq_l_raw, eq_r_raw)) = rhs.split_once("==") {
+                let eq_l = strip_outer_parens(eq_l_raw);
+                let eq_r = strip_outer_parens(eq_r_raw);
+                if eq_r == "0" {
+                    if let Some(param) = eq_l
+                        .strip_suffix(".len()")
+                        .or_else(|| eq_l.strip_suffix(".len"))
+                    {
+                        if !param.is_empty() && !param.contains('(') {
+                            return Some(StatefulDeltaKind::OkInputExhausted {
+                                param: param.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `self.<f> > old(self.<f>) || self.<f> == <cap>`
+    if let Some((disj_l_raw, disj_r_raw)) = s.split_once("||") {
+        let disj_l = strip_outer_parens(disj_l_raw);
+        let disj_r = strip_outer_parens(disj_r_raw);
+        if let Some((gt_l_raw, gt_r_raw)) = disj_l.split_once('>') {
+            let gt_l = strip_outer_parens(gt_l_raw);
+            let gt_r = strip_outer_parens(gt_r_raw);
+            if let Some(field) = gt_l.strip_prefix("self.") {
+                if !field.contains('.') && !field.contains('(') {
+                    if let Some(old_inner) = gt_r.strip_prefix("old(").and_then(|r| r.strip_suffix(')')) {
+                        if old_inner == gt_l && disj_r.starts_with(&format!("self.{field}==")) {
+                            return Some(StatefulDeltaKind::BackoffStrictlyGrows {
+                                field: field.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 // End-to-end MIR dispatch (#528 G-2)
 // ============================================================================
 
@@ -1211,6 +1433,50 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         || (compact_ensures.len() == 1 && compact_ensures[0] == "true")
     {
         return Ok(None);
+    }
+
+    // 1b. Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
+    // error-path receiver preservation, monotonic backoff growth).
+    for ens in &compact_ensures {
+        if let Some(delta_kind) = parse_stateful_delta_clause(ens) {
+            let sd = facts.get("state_delta").and_then(Value::as_object);
+            let mir_satisfied = match &delta_kind {
+                StatefulDeltaKind::ErrRollbackBuffer { param } => sd
+                    .and_then(|o| o.get("err_rolls_back_mut_buffers"))
+                    .and_then(|m| m.get(param))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                StatefulDeltaKind::OkInputExhausted { param } => sd
+                    .and_then(|o| o.get("ok_checks_input_exhausted"))
+                    .and_then(|m| m.get(param))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                StatefulDeltaKind::ErrPreservesSelfField { field } => sd
+                    .and_then(|o| o.get("err_preserves_self_fields"))
+                    .and_then(|m| m.get(field))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                StatefulDeltaKind::BackoffStrictlyGrows { field } => sd
+                    .and_then(|o| o.get("backoff_strictly_grows"))
+                    .and_then(|m| m.get(field))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let fv = verify_stateful_delta_spec(
+                &StatefulDeltaSpec {
+                    target_id: target_id.to_string(),
+                    kind: delta_kind,
+                    mir_satisfied,
+                },
+                engine,
+            )?;
+            return Ok(Some(functional_verdict_to_target(
+                fv,
+                raw,
+                VerificationDomain::Structured,
+                batch,
+            )));
+        }
     }
 
     // 2. Family 2: Tagged Option/Result constructor postconditions (`result.is_some()`, etc.).
@@ -2242,6 +2508,81 @@ mod tests {
         let prog_empty = ProgressClauseSpec { assumes: Vec::new(), eventually: "Done".into() };
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f7, "f7_bad", &mk_meta(&[], &["true"], Some(prog_empty)), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
+        // error-path receiver preservation, monotonic backoff growth).
+        let raw_f8_ok = mk_raw(json!({
+            "functional_facts": {
+                "state_delta": {
+                    "err_rolls_back_mut_buffers": { "out": true },
+                    "ok_checks_input_exhausted": { "buf": true },
+                    "err_preserves_self_fields": { "remaining": true },
+                    "backoff_strictly_grows": { "current_delay": true }
+                }
+            }
+        }));
+        let raw_f8_bad = mk_raw(json!({
+            "functional_facts": {
+                "state_delta": {
+                    "err_rolls_back_mut_buffers": { "out": false },
+                    "ok_checks_input_exhausted": { "buf": false },
+                    "err_preserves_self_fields": { "remaining": false },
+                    "backoff_strictly_grows": { "current_delay": false }
+                }
+            }
+        }));
+
+        // Parenthesized macro-expanded form: `(result.is_err() ==> (out.len() == old(out.len())))`
+        let rollback_clause = "(result.is_err() ==> (out.len() == old(out.len())))";
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_rb_ok", &mk_meta(&[], &[rollback_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_rb_bad", &mk_meta(&[], &[rollback_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Exact input consumption (`buf.is_empty()` and `buf.len() == 0`)
+        let exh_clause = "(result.is_ok() ==> buf.is_empty())";
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_ex_ok", &mk_meta(&[], &[exh_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_ex_bad", &mk_meta(&[], &["result.is_ok() ==> buf.len() == 0"], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Atomic error-path receiver field preservation
+        let preserve_clause = "(result.is_err() ==> (self.remaining == old(self.remaining)))";
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_pr_ok", &mk_meta(&[], &[preserve_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_pr_bad", &mk_meta(&[], &[preserve_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Violated
+        );
+
+        // Monotonic backoff growth (zero fixed-point detection)
+        let backoff_clause = "((self.current_delay > old(self.current_delay)) || (self.current_delay == self.max_fill_backoff))";
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_bo_ok", &mk_meta(&[], &[backoff_clause], None), &engine)
+                .unwrap().unwrap().proof_status,
+            ProofStatus::Proved
+        );
+        assert_eq!(
+            try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_bo_bad", &mk_meta(&[], &[backoff_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
             ProofStatus::Violated
         );

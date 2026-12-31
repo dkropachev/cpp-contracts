@@ -1024,6 +1024,10 @@ fn verify_rust_manifest(
                 &mut cell_verdicts,
                 &refs,
             );
+            contracts_verify::rust_mir::closure::verify_iterator_error_progress(
+                &mut cell_verdicts,
+                &refs,
+            );
             contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
                 &mut cell_verdicts,
                 &refs,

@@ -51,6 +51,7 @@ impl Error {
 enum TokKind {
     Ident(String),
     IntLit(String),
+    FloatLit(String),
     Index(usize),
     BoolLit(bool),
     Op(String),
@@ -84,16 +85,22 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
             }
             TokenTree::Literal(lit) => {
                 let s = lit.to_string();
-                if !is_valid_int_literal(&s) {
+                if is_valid_int_literal(&s) {
+                    out.push(Tok {
+                        kind: TokKind::IntLit(s),
+                        span: lit.span(),
+                    });
+                } else if is_valid_float_literal(&s) {
+                    out.push(Tok {
+                        kind: TokKind::FloatLit(s),
+                        span: lit.span(),
+                    });
+                } else {
                     return Err(Error::new(
                         lit.span(),
-                        format!("unsupported literal in contract expression: `{s}` (expected unsigned integer or bool)"),
+                        format!("unsupported literal in contract expression: `{s}` (expected integer, float, or bool)"),
                     ));
                 }
-                out.push(Tok {
-                    kind: TokKind::IntLit(s),
-                    span: lit.span(),
-                });
                 i += 1;
             }
             TokenTree::Group(g) => {
@@ -196,6 +203,19 @@ fn is_valid_int_literal(raw: &str) -> bool {
     }
 }
 
+fn is_valid_float_literal(raw: &str) -> bool {
+    let trimmed = raw
+        .strip_suffix("f64")
+        .or_else(|| raw.strip_suffix("f32"))
+        .unwrap_or(raw);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean: String = trimmed.chars().filter(|&c| c != '_').collect();
+    (clean.contains('.') || clean.contains('e') || clean.contains('E'))
+        && clean.parse::<f64>().is_ok_and(|v| v.is_finite())
+}
+
 struct ExprParser<'a> {
     toks: &'a [Tok],
     pos: usize,
@@ -290,7 +310,7 @@ impl<'a> ExprParser<'a> {
                 self.pos += 1;
                 if *b { "true".into() } else { "false".into() }
             }
-            TokKind::IntLit(lit) => {
+            TokKind::IntLit(lit) | TokKind::FloatLit(lit) => {
                 self.pos += 1;
                 lit.clone()
             }
@@ -371,7 +391,19 @@ impl<'a> ExprParser<'a> {
             }
             if matches!(
                 method_name.as_str(),
-                "cast_unsigned" | "len" | "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err"
+                "cast_unsigned"
+                    | "len"
+                    | "is_empty"
+                    | "is_some"
+                    | "is_none"
+                    | "is_ok"
+                    | "is_err"
+                    | "as_nanos"
+                    | "as_micros"
+                    | "as_millis"
+                    | "as_secs"
+                    | "is_finite"
+                    | "is_nan"
             ) {
                 if !matches!(self.toks.get(self.pos + 1), Some(Tok { kind: TokKind::LParen(args), .. }) if args.is_empty()) {
                     return Err(Error::new(method_sp, format!("{method_name} takes no arguments")));
@@ -393,7 +425,7 @@ impl<'a> ExprParser<'a> {
                 return Err(Error::new(
                     method_sp,
                     format!(
-                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, contains, contains_key, get, has, wrapping_add, wrapping_sub, wrapping_mul)"
+                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, len, is_empty, is_some, is_none, is_ok, is_err, as_nanos, as_micros, as_millis, as_secs, is_finite, is_nan, contains, contains_key, get, has, wrapping_add, wrapping_sub, wrapping_mul)"
                     ),
                 ));
             }
