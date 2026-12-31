@@ -1049,6 +1049,8 @@ pub struct WorkspaceCoverageConfig {
     pub toolchain: String,
     pub driver_binary: Option<PathBuf>,
     pub verify_unit_graph: bool,
+    /// Cargo profile to its validated CARGO_ENCODED_RUSTFLAGS value.
+    profile_flags: BTreeMap<String, Option<String>>,
 }
 
 impl WorkspaceCoverageConfig {
@@ -1066,7 +1068,34 @@ impl WorkspaceCoverageConfig {
             toolchain: PINNED_NIGHTLY.to_string(),
             driver_binary: None,
             verify_unit_graph: true,
+            profile_flags: BTreeMap::new(),
         }
+    }
+
+    /// A single inventory build cannot attest two different flag sets.
+    pub fn set_profile_flags(
+        &mut self,
+        profile: &str,
+        cfgs: &[String],
+        rustflags: &[String],
+    ) -> Result<(), RustFrontendError> {
+        let flags = crate::driver::encode_cargo_rustflags(cfgs, rustflags)?;
+        if !matches!(profile, "dev" | "release") {
+            return Err(RustFrontendError::Coverage(format!(
+                "unsupported coverage profile {profile}"
+            )));
+        }
+        if self
+            .profile_flags
+            .get(profile)
+            .is_some_and(|previous| previous != &flags)
+        {
+            return Err(RustFrontendError::Coverage(format!(
+                "conflicting compiler flags for Cargo profile {profile}"
+            )));
+        }
+        self.profile_flags.insert(profile.to_owned(), flags);
+        Ok(())
     }
 }
 
@@ -1360,6 +1389,10 @@ pub fn inventory_workspace_coverage(
             path: work_base.clone(),
             source,
         })?;
+        let mut profile_env = base_env.clone();
+        if let Some(Some(flags)) = config.profile_flags.get(profile_name) {
+            profile_env.insert("CARGO_ENCODED_RUSTFLAGS".into(), flags.clone());
+        }
         let profile_res = run_single_coverage_profile(
             &root,
             &manifest,
@@ -1372,7 +1405,7 @@ pub fn inventory_workspace_coverage(
             &features,
             !config.no_default_features,
             &config.toolchain,
-            &base_env,
+            &profile_env,
             &tc_info.sysroot,
             config.verify_unit_graph,
         );
