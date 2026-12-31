@@ -37,6 +37,8 @@ pub struct RawDriverExtraction {
     pub proc_macros: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_error_sources: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiler_items: Vec<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

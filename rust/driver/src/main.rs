@@ -5,6 +5,7 @@ mod box_checks;
 mod external;
 mod atomic;
 mod coverage;
+mod compiler_items;
 mod specialization;
 mod structured;
 mod dispatch;
@@ -7639,6 +7640,9 @@ impl Callbacks for ExtractCallbacks {
             (field, records),
             ("events", events::capture(tcx)),
         ];
+        if !self.coverage && env::var_os("CPP_CONTRACTS_RUST_LIBRARY_UNITS").is_some() {
+            payload_fields.push(("compiler_items", compiler_items::collect(tcx)));
+        }
         if !missing_error_sources.is_empty() {
             payload_fields.push(("missing_error_sources", Json::Arr(missing_error_sources)));
         }
