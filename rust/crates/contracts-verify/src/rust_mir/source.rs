@@ -224,6 +224,45 @@ fn verify_one_definition<E: AnTTExecutor>(
     }
 }
 
+// A passing specialized verdict alone is insufficient when an owner has
+// closures or coroutines. Complete the exit proof before caching the result.
+fn verify_one_fresh<E: AnTTExecutor>(
+    def: &RustDefinition,
+    report: &RustExtractionReport,
+    batch: &MirBatch<'_, E>,
+) -> Result<TargetVerdict, VerifyError> {
+    let mut verdict = verify_one_definition(def, report, batch)?;
+    if verdict.proof_status.is_discharged() {
+        let raw = &report.extraction.functions[def.function_index];
+        let unwind = def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
+        if let Some(proofs) = batch.nested {
+            // Specialized functional proofs need a separate structural
+            // check if their lowering did not already check the children.
+            if !unwind
+                && nested::has_children(raw)
+                && !proofs.lock().unwrap().certificates.contains_key(&def.id)
+            {
+                let meta = def
+                    .annotation
+                    .as_ref()
+                    .ok_or_else(|| VerifyError::RustMir("missing owner annotation".into()))?;
+                let exits =
+                    super::structural::verify_effects_exits(raw, &def.id, meta, false, batch)?
+                        .ok_or_else(|| VerifyError::RustMir("missing owner exits".into()))?;
+                if !matches!(
+                    exits.proof_status,
+                    ProofStatus::Proved | ProofStatus::Conditional
+                ) {
+                    return Ok(exits);
+                }
+                verdict =
+                    super::structural::merge_conjunctive_verdicts(vec![verdict, exits]).unwrap();
+            }
+        }
+    }
+    Ok(verdict)
+}
+
 fn verify_one_with_cache<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
@@ -235,7 +274,7 @@ fn verify_one_with_cache<E: AnTTExecutor>(
         // Pending definitions always produce a fresh Unproved verdict. Invalid
         // indices still go through compute_key's checked error path.
         if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
-            let verdict = verify_one_definition(def, report, batch)?;
+            let verdict = verify_one_fresh(def, report, batch)?;
             store.record_miss();
             return Ok(verdict);
         }
@@ -245,12 +284,12 @@ fn verify_one_with_cache<E: AnTTExecutor>(
             store.record_hit();
             return Ok(cached);
         }
-        let verdict = verify_one_definition(def, report, batch)?;
+        let verdict = verify_one_fresh(def, report, batch)?;
         store.record_miss();
         store.store(&key, &verdict)?;
         return Ok(verdict);
     }
-    verify_one_definition(def, report, batch)
+    verify_one_fresh(def, report, batch)
 }
 
 /// Verify all compiler-extracted definitions in a `RustExtractionReport` through
@@ -522,7 +561,12 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         Vec::new()
     };
     let mut batch = MirBatch::new(engine);
-    batch.nested = nested;
+    // A standalone verify has the same obligations as a library replay.
+    // Only the latter publishes its nested certificates in the gate report.
+    let scratch = Mutex::new(nested::NestedProofs::default());
+    if !is_dep_crate {
+        batch.nested = Some(nested.unwrap_or(&scratch));
+    }
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
@@ -532,31 +576,6 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 let raw = &report.extraction.functions[def.function_index];
                 let unwind =
                     def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
-                if let Some(proofs) = batch.nested {
-                    // Specialized functional proofs need a separate structural
-                    // check if their lowering did not already check the children.
-                    if !unwind
-                        && nested::has_children(raw)
-                        && !proofs.lock().unwrap().certificates.contains_key(&def.id)
-                    {
-                        let meta = def.annotation.as_ref().ok_or_else(|| {
-                            VerifyError::RustMir("missing owner annotation".into())
-                        })?;
-                        let exits = super::structural::verify_effects_exits(
-                            raw, &def.id, meta, false, &batch,
-                        )?
-                        .ok_or_else(|| VerifyError::RustMir("missing owner exits".into()))?;
-                        if !matches!(
-                            exits.proof_status,
-                            ProofStatus::Proved | ProofStatus::Conditional
-                        ) {
-                            return Ok(exits);
-                        }
-                        verdict =
-                            super::structural::merge_conjunctive_verdicts(vec![verdict, exits])
-                                .unwrap();
-                    }
-                }
                 let failures =
                     super::structural::explicit_mir_failures(&batch, raw, unwind, &mut verdict);
                 if !failures.is_empty() {
