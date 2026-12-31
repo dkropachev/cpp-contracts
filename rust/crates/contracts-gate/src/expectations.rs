@@ -627,9 +627,12 @@ pub fn assess_with_databases(
                         unsupported = true;
                         outstanding |= mutate;
                         if let Some(i) = implementation {
-                            let flags = profile_overrides
-                                .get(profile)
-                                .ok_or_else(|| format!("missing header flags for {profile}"))?;
+                            let Some(flags) = profile_overrides.get(profile) else {
+                                // A coverage scan may run before any build has supplied
+                                // its header settings. Keep that profile unverified.
+                                out.gaps.push(format!("{} missing header flags for {profile}", e.id));
+                                continue;
+                            };
                             let record = records
                                 .entry((profile, &i.source, &i.sidecar, &i.record))
                                 .or_insert_with(|| {
