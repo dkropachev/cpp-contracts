@@ -1264,7 +1264,7 @@ fn is_panicking_callee_path(callee: &str) -> bool {
         || callee.ends_with("::expect")
         || callee.ends_with("::expect_err")
         || callee.ends_with("::panic")
-        || callee.ends_with("::abort")
+        || matches!(callee, "std::process::abort" | "core::intrinsics::abort")
         || callee.ends_with("::unreachable_unchecked")
 }
 
@@ -1667,6 +1667,191 @@ pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
     true
 }
 
+/// A fence with a statically known ordering can select just one arm of the
+/// sysroot's ordering switch. Keep the atomic operation delegated. Never
+/// cache this result by DefId, since another call can select the panic arm.
+pub(crate) fn constant_fence<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: &Body<'tcx>,
+    bb: BasicBlock,
+    id: DefId,
+) -> bool {
+    let data = &caller.basic_blocks[bb];
+    let TerminatorKind::Call { args, .. } = &data.terminator().kind else {
+        return false;
+    };
+    if args.len() != 1
+        || tcx.crate_name(id.krate).as_str() != "core"
+        || !tcx.opt_item_name(id).is_some_and(|n| n.as_str() == "fence")
+        || !tcx.is_mir_available(id)
+    {
+        return false;
+    }
+    let arg = &args[0].node;
+    let TyKind::Adt(adt, _) = arg.ty(caller, tcx).kind() else {
+        return false;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::Symbol::intern("Ordering"), adt.did())
+        || !adt.is_enum()
+        || !adt.variants().iter().all(|v| v.fields.is_empty())
+    {
+        return false;
+    }
+    let value = match arg {
+        mir::Operand::Constant(c) => {
+            if c.const_.has_non_region_param() || c.const_.has_aliases() {
+                return false;
+            }
+            let Some(bits) = c.const_.try_eval_bits(tcx, caller.typing_env(tcx)) else {
+                return false;
+            };
+            bits
+        }
+        mir::Operand::Move(place) | mir::Operand::Copy(place) if place.projection.is_empty() => {
+            let Some(stmt) = data.statements.last() else {
+                return false;
+            };
+            let StatementKind::Assign(assignment) = &stmt.kind else {
+                return false;
+            };
+            let (dest, Rvalue::Aggregate(kind, fields)) = assignment.as_ref() else {
+                return false;
+            };
+            let mir::AggregateKind::Adt(did, variant, ..) = **kind else {
+                return false;
+            };
+            if dest != place || !fields.is_empty() || did != adt.did() {
+                return false;
+            }
+            adt.discriminant_for_variant(tcx, variant).val
+        }
+        _ => return false,
+    };
+    let body = tcx.optimized_mir(id);
+    let entry = &body.basic_blocks[mir::START_BLOCK];
+    let [stmt] = entry.statements.as_slice() else {
+        return false;
+    };
+    let StatementKind::Assign(assignment) = &stmt.kind else {
+        return false;
+    };
+    let (key, Rvalue::Discriminant(src)) = assignment.as_ref() else {
+        return false;
+    };
+    let TerminatorKind::SwitchInt { discr, targets } = &entry.terminator().kind else {
+        return false;
+    };
+    if src.as_local() != Some(mir::Local::from_usize(1)) || discr.place() != Some(*key) {
+        return false;
+    }
+    let arm = &body.basic_blocks[targets.target_for_value(value)];
+    let TerminatorKind::Call {
+        func,
+        target: Some(ret),
+        unwind: mir::UnwindAction::Unreachable,
+        ..
+    } = &arm.terminator().kind
+    else {
+        return false;
+    };
+    let TyKind::FnDef(intrinsic, _) = func.ty(body, tcx).kind() else {
+        return false;
+    };
+    arm.statements.is_empty()
+        && tcx
+            .intrinsic(*intrinsic)
+            .is_some_and(|i| i.name.as_str() == "atomic_fence")
+        && body.basic_blocks[*ret].statements.is_empty()
+        && matches!(
+            body.basic_blocks[*ret].terminator().kind,
+            TerminatorKind::Return
+        )
+}
+
+/// A compiler UB check can abort on an invalid unsafe precondition, but it
+/// cannot unwind. Keep this dependency on the sysroot termination boundary.
+/// Require an exclusive enabled edge or its optimized compiler assumption
+/// plus a returning nounwind helper. An ordinary assertion, a call to
+/// abort, or just a similarly named function is insufficient.
+fn sysroot_precondition_check(
+    tcx: TyCtxt<'_>,
+    body: &Body<'_>,
+    bb: BasicBlock,
+    sub_id: DefId,
+) -> bool {
+    let enabled = match &body.basic_blocks.predecessors()[bb][..] {
+        [pred] => matches!(
+            &body.basic_blocks[*pred].terminator().kind,
+            TerminatorKind::SwitchInt {
+                discr: mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks),
+                targets,
+            } if targets.target_for_value(1) == bb && targets.target_for_value(0) != bb
+        ),
+        _ => false,
+    };
+    // rustc folds the switch into an assumption when the disabled arm
+    // would enter an unreachable block.
+    let assumed = body.basic_blocks[bb].statements.last().is_some_and(|stmt| {
+        matches!(&stmt.kind, StatementKind::Intrinsic(op)
+        if matches!(**op, mir::NonDivergingIntrinsic::Assume(
+            mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks)
+        )))
+    });
+    (enabled || assumed)
+        && matches!(
+            tcx.crate_name(sub_id.krate).as_str(),
+            "core" | "alloc" | "std"
+        )
+        && tcx
+            .opt_item_name(sub_id)
+            .is_some_and(|name| name.as_str() == "precondition_check")
+        && matches!(
+            body.basic_blocks[bb].terminator().kind,
+            TerminatorKind::Call {
+                target: Some(_),
+                unwind: mir::UnwindAction::Unreachable,
+                ..
+            }
+        )
+}
+
+/// Check the width at this call site, including calls inside optimized
+/// sysroot MIR. A zero or unresolved width cannot discharge a precondition.
+pub(crate) fn const_slice_width<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    bb: BasicBlock,
+) -> Option<bool> {
+    let TerminatorKind::Call { func, args, .. } = &body.basic_blocks[bb].terminator().kind else {
+        return None;
+    };
+    let TyKind::FnDef(id, generics) = func.ty(body, tcx).kind() else {
+        return None;
+    };
+    if args.len() != 1
+        || tcx.crate_name(id.krate).as_str() != "core"
+        || !matches!(
+            args[0].node.ty(body, tcx).peel_refs().kind(),
+            TyKind::Slice(_)
+        )
+        || !matches!(
+            tcx.opt_item_name(*id)?.as_str(),
+            "array_windows" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
+        )
+        || tcx.trait_of_assoc(*id).is_some()
+    {
+        return None;
+    }
+    let mut widths = generics.skip_binder().consts();
+    Some(
+        widths
+            .next()
+            .and_then(|n| n.try_to_target_usize(tcx))
+            .is_some_and(|n| n > 0)
+            && widths.next().is_none(),
+    )
+}
+
 /// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
 /// `tcx.optimized_mir` into `PanicFree`, `KnownMayPanic`, or `Opaque`.
 ///
@@ -1748,6 +1933,18 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
             | TerminatorKind::SwitchInt { .. }
             | TerminatorKind::FalseEdge { .. }
             | TerminatorKind::FalseUnwind { .. } => {}
+            // A division guard can survive sysroot optimization even
+            // when its divisor is a concrete nonzero constant. Keep the
+            // distinct signed overflow guard and all dynamic checks.
+            TerminatorKind::Assert {
+                msg,
+                expected: false,
+                ..
+            } if matches!(**msg, mir::AssertKind::DivisionByZero(ref divisor)
+                    | mir::AssertKind::RemainderByZero(ref divisor)
+                    if matches!(divisor, mir::Operand::Constant(_))
+                        && crate::eval_operand_interval(tcx, body, &Default::default(), divisor)
+                            .is_some_and(|iv| iv.lo > 0 || iv.hi < 0)) => {}
             TerminatorKind::Assert { .. } => {
                 cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
                 return SysrootCalleeClass::KnownMayPanic;
@@ -1772,6 +1969,20 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
                     saw_opaque = true;
                     continue;
                 };
+                if sysroot_precondition_check(tcx, body, bb, *sub_id)
+                    || constant_fence(tcx, body, bb, *sub_id)
+                {
+                    saw_opaque = true;
+                    continue;
+                }
+                match const_slice_width(tcx, body, bb) {
+                    Some(true) => continue,
+                    Some(false) => {
+                        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                        return SysrootCalleeClass::KnownMayPanic;
+                    }
+                    None => {}
+                }
                 match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
                     SysrootCalleeClass::PanicFree => {}
                     SysrootCalleeClass::KnownMayPanic => {
@@ -2574,76 +2785,7 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     contract_docs: &[String],
 ) -> Json {
     // 1. Family 2: Unambiguous Option/Result tagged constructor across ALL returning blocks.
-    let mut ctor_writes: HashMap<mir::Local, String> = HashMap::new();
-    let mut return_ctors: Vec<Option<String>> = Vec::new();
-    for bb_data in body.basic_blocks.iter() {
-        if bb_data.is_cleanup {
-            continue;
-        }
-        for stmt in &bb_data.statements {
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (dest, rval) = assign.as_ref();
-            if !dest.projection.is_empty() {
-                continue;
-            }
-            match rval {
-                Rvalue::Aggregate(kind, _) => {
-                    if let mir::AggregateKind::Adt(adt_did, vidx, _, _, _) = **kind {
-                        let adt_def = tcx.adt_def(adt_did);
-                        let path = tcx.def_path_str(adt_did);
-                        let vname = adt_def.variant(vidx).name.as_str();
-                        let tag = if path.ends_with("::Option") || path == "Option" {
-                            match vname {
-                                "Some" => Some("OptionSome"),
-                                "None" => Some("OptionNone"),
-                                _ => None,
-                            }
-                        } else if path.ends_with("::Result") || path == "Result" {
-                            match vname {
-                                "Ok" => Some("ResultOk"),
-                                "Err" => Some("ResultErr"),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(t) = tag {
-                            ctor_writes.insert(dest.local, t.to_string());
-                        } else {
-                            ctor_writes.remove(&dest.local);
-                        }
-                    }
-                }
-                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _)
-                    if src.projection.is_empty() =>
-                {
-                    if let Some(t) = ctor_writes.get(&src.local).cloned() {
-                        ctor_writes.insert(dest.local, t);
-                    } else {
-                        ctor_writes.remove(&dest.local);
-                    }
-                }
-                _ => {
-                    ctor_writes.remove(&dest.local);
-                }
-            }
-        }
-        if matches!(bb_data.terminator().kind, TerminatorKind::Return) {
-            return_ctors.push(ctor_writes.get(&mir::RETURN_PLACE).cloned());
-        }
-    }
-    let tagged_ctor = if !return_ctors.is_empty() && return_ctors.iter().all(|c| c.is_some()) {
-        let first = return_ctors[0].clone().unwrap();
-        if return_ctors.iter().all(|c| c.as_deref() == Some(first.as_str())) {
-            Json::Str(first)
-        } else {
-            Json::Null
-        }
-    } else {
-        Json::Null
-    };
+    let (tagged_ctor, guarded_ctor) = constructor_facts(tcx, local_def_id, body);
 
     // 2. Family 1: Collection / byte-buffer MIR observations (slice/Vec/Bytes/str len & bounds).
     let mut collection_kind: Option<&'static str> = None;
@@ -2960,6 +3102,7 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     Json::obj(vec![
         ("collection_buffer", collection_buffer),
         ("tagged_ctor", tagged_ctor),
+        ("guarded_ctor", guarded_ctor),
         ("precondition_guarded", precondition_guarded),
         ("generic_specialization", generic_specialization),
         ("codec_roundtrip", codec_roundtrip),
@@ -2972,16 +3115,17 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
 
 fn is_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if let TyKind::Adt(adt, _) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        return p.ends_with("::Result") || p == "Result";
+        return tcx
+            .lang_items()
+            .result_ok_variant()
+            .is_some_and(|id| tcx.parent(id) == adt.did());
     }
     false
 }
 
 fn is_option_of_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if let TyKind::Adt(adt, args) = ty.kind() {
-        let p = tcx.def_path_str(adt.did());
-        if p.ends_with("::Option") || p == "Option" {
+        if Some(adt.did()) == tcx.lang_items().option_type() {
             if let Some(inner) = args.types().next() {
                 return is_result_ty(tcx, inner);
             }
@@ -2992,15 +3136,21 @@ fn is_option_of_result_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 
 fn is_iterator_next_impl<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
     let def_id = local_def_id.to_def_id();
-    if tcx.item_name(def_id).as_str() != "next" {
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn) {
+        return false;
+    }
+    if !tcx
+        .opt_item_name(def_id)
+        .is_some_and(|s| s.as_str() == "next")
+    {
         return false;
     }
     let Some(parent) = tcx.opt_parent(def_id) else {
         return false;
     };
     if let Some(trait_ref) = tcx.impl_opt_trait_ref(parent) {
-        let trait_path = tcx.def_path_str(trait_ref.instantiate_identity().skip_norm_wip().def_id);
-        return trait_path.ends_with("::Iterator") || trait_path == "Iterator";
+        return Some(trait_ref.instantiate_identity().skip_norm_wip().def_id)
+            == tcx.lang_items().iterator_trait();
     }
     false
 }
@@ -3064,33 +3214,447 @@ fn collect_mut_aliases_of<'tcx>(
     aliases
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RetTag {
-    ResultOk,
-    ResultErr,
-    OptionNone,
-    OptionSomeErr,
-    OptionSomeOk,
-    OptionSomeResultUnknown,
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RetTagSet(u8);
+
+impl RetTagSet {
+    const RESULT_OK: u8 = 1 << 0;
+    const RESULT_ERR: u8 = 1 << 1;
+    const OPTION_NONE: u8 = 1 << 2;
+    const OPTION_SOME_ERR: u8 = 1 << 3;
+    const OPTION_SOME_OK: u8 = 1 << 4;
+    const OPTION_SOME_RESULT_UNKNOWN: u8 = 1 << 5;
+    const UNKNOWN: u8 = 1 << 6;
+    const OPTION_SOME: u8 = 1 << 7;
+
+    fn constructor(self) -> Option<&'static str> {
+        match self.0 {
+            Self::RESULT_OK => Some("ResultOk"),
+            Self::RESULT_ERR => Some("ResultErr"),
+            Self::OPTION_NONE => Some("OptionNone"),
+            bits if bits != 0
+                && bits
+                    & !(Self::OPTION_SOME
+                        | Self::OPTION_SOME_OK
+                        | Self::OPTION_SOME_ERR
+                        | Self::OPTION_SOME_RESULT_UNKNOWN)
+                    == 0 =>
+            {
+                Some("OptionSome")
+            }
+            _ => None,
+        }
+    }
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    fn is_only(self, bit: u8) -> bool {
+        self.0 == bit
+    }
+
+    fn wrapped(self) -> Self {
+        let mut out = Self::default();
+        if self.has(Self::RESULT_ERR) {
+            out.0 |= Self::OPTION_SOME_ERR;
+        }
+        if self.has(Self::RESULT_OK) {
+            out.0 |= Self::OPTION_SOME_OK;
+        }
+        if self.has(Self::UNKNOWN) || out.0 == 0 {
+            out.0 |= Self::OPTION_SOME_RESULT_UNKNOWN;
+        }
+        out
+    }
 }
 
-/// Classify return tags (`Ok`, `Err`, `Some(Err)`, `Some(Ok)`, `None`, `Some(<unknown Result>)`)
-/// per basic block via a simple forward dataflow over local constructor assignments.
+/// Length relative to the vector's value at function entry. Once the buffer
+/// may have shrunk, truncation cannot prove that the original length is back.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum BufferLength {
+    #[default]
+    Original,
+    AtLeastOriginal,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct BufferState {
+    length: BufferLength,
+    saved: Option<mir::Local>,
+    checked_sum: Option<mir::Local>,
+    lower_bound: Option<mir::Local>,
+}
+
+impl BufferState {
+    fn forget(&mut self, local: mir::Local) {
+        for slot in [
+            &mut self.saved,
+            &mut self.checked_sum,
+            &mut self.lower_bound,
+        ] {
+            if *slot == Some(local) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Recognize a length snapshot and subsequent exact rollback, including
+/// resizing to a checked sum of the snapshot and a nonnegative size.
+/// Unknown mutable calls still invalidate the fact. All positive receiver
+/// matches must be direct reborrows of this specific argument.
+fn buffer_rollback_on_error<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir::Local) -> bool {
+    use BufferLength::*;
+    let aliases = collect_mut_aliases_of(body, arg);
+    let vec = matches!(body.local_decls[arg].ty.peel_refs().kind(),
+        TyKind::Adt(adt, _) if tcx.is_diagnostic_item(rustc_span::sym::Vec, adt.did()));
+    let carries_buffer = |op: &mir::Operand<'tcx>| {
+        matches!(op,
+        mir::Operand::Copy(p) | mir::Operand::Move(p) if aliases.contains_key(&p.local)
+            && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
+    };
+    let paths = classify_return_paths(tcx, body, BufferState::default(), |mut state, bb| {
+        let data = &body.basic_blocks[bb];
+        let mut receivers = HashSet::from([arg]);
+        let mut snapshots = HashSet::<mir::Local>::from_iter(state.saved);
+        let mut bounds = HashSet::<mir::Local>::from_iter(state.lower_bound);
+        let plain = |op: &mir::Operand<'tcx>| match op {
+            mir::Operand::Move(p) | mir::Operand::Copy(p) if p.projection.is_empty() => {
+                Some(p.local)
+            }
+            _ => None,
+        };
+        for stmt in &data.statements {
+            let StatementKind::Assign(a) = &stmt.kind else {
+                continue;
+            };
+            let (dest, value) = a.as_ref();
+            if dest.local == arg
+                || (!dest.projection.is_empty() && aliases.contains_key(&dest.local))
+            {
+                state.length = Unknown;
+            }
+            state.forget(dest.local);
+            receivers.remove(&dest.local);
+            snapshots.remove(&dest.local);
+            bounds.remove(&dest.local);
+            if !dest.projection.is_empty() {
+                continue;
+            }
+            match value {
+                Rvalue::Ref(_, _, place)
+                    if place.local == arg
+                        && matches!(place.projection.as_slice(), [mir::ProjectionElem::Deref]) =>
+                {
+                    receivers.insert(dest.local);
+                }
+                Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                | Rvalue::RawPtr(mir::RawPtrKind::Mut, place) => {
+                    state.forget(place.local);
+                    snapshots.remove(&place.local);
+                    bounds.remove(&place.local);
+                }
+                // A buffer stored in another object can be modified later
+                // through a projection that is no longer a plain reborrow.
+                Rvalue::Aggregate(_, fields) if fields.iter().any(carries_buffer) => {
+                    state.length = Unknown;
+                }
+                Rvalue::Cast(_, op, _) if carries_buffer(op) => {
+                    state.length = Unknown;
+                }
+                Rvalue::Use(op, _) => {
+                    if let Some(source) = plain(op) {
+                        if snapshots.contains(&source) {
+                            snapshots.insert(dest.local);
+                        }
+                        if bounds.contains(&source) {
+                            bounds.insert(dest.local);
+                        }
+                    } else if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op {
+                        if Some(p.local) == state.checked_sum
+                            && matches!(p.projection.as_slice(),
+                                [mir::ProjectionElem::Downcast(_, idx), mir::ProjectionElem::Field(field, _)]
+                                if field.index() == 0 && matches!(body.local_decls[p.local].ty.kind(),
+                                    TyKind::Adt(adt, _) if Some(adt.variant(*idx).def_id) == tcx.lang_items().option_some_variant()))
+                        {
+                            state.lower_bound = Some(dest.local);
+                            bounds.insert(dest.local);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } = &data.terminator().kind
+        else {
+            return state;
+        };
+        state.forget(destination.local);
+        if destination.local == arg
+            || (!destination.projection.is_empty() && aliases.contains_key(&destination.local))
+        {
+            state.length = Unknown;
+        }
+        let mutable_borrow = args.iter().any(|a| carries_buffer(&a.node));
+        let previous = state.length;
+        if mutable_borrow {
+            state.length = Unknown;
+        }
+        if !vec || previous == Unknown || !destination.projection.is_empty() {
+            return state;
+        }
+        let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+            return state;
+        };
+        if did.is_local() || !matches!(tcx.def_kind(*did), rustc_hir::def::DefKind::AssocFn) {
+            return state;
+        }
+        let Some(receiver) = args.first().and_then(|a| plain(&a.node)) else {
+            return state;
+        };
+        let method = tcx.item_name(*did);
+        let owner = tcx.crate_name(did.krate);
+        if owner.as_str() == "core"
+            && method.as_str() == "checked_add"
+            && tcx.trait_of_assoc(*did).is_none()
+            && snapshots.contains(&receiver)
+            && body.local_decls[receiver].ty == tcx.types.usize
+        {
+            state.checked_sum = Some(destination.local);
+        }
+        if !receivers.contains(&receiver) {
+            return state;
+        }
+        if method.as_str() == "deref_mut"
+            && matches!(owner.as_str(), "core" | "alloc")
+            && matches!(destination.ty(body, tcx).ty.kind(), TyKind::Ref(_, ty, _) if matches!(ty.kind(), TyKind::Slice(_)))
+        {
+            state.length = previous;
+            return state;
+        }
+        if owner.as_str() != "alloc" || tcx.trait_of_assoc(*did).is_some() {
+            return state;
+        }
+        let size = args.get(1).and_then(|a| plain(&a.node));
+        match method.as_str() {
+            "len" if previous == Original => state.saved = Some(destination.local),
+            "try_reserve" | "try_reserve_exact" => state.length = previous,
+            "push" | "extend_from_slice" => state.length = AtLeastOriginal,
+            "resize" if size.is_some_and(|l| bounds.contains(&l)) => state.length = AtLeastOriginal,
+            "truncate" if size.is_some_and(|l| snapshots.contains(&l)) => state.length = Original,
+            _ => {}
+        }
+        state
+    });
+    !paths.is_empty()
+        && paths.iter().all(|((_, state), tags)| {
+            state.length == Original || tags.is_only(RetTagSet::RESULT_OK)
+        })
+}
+
+/// Normalize an entry comparison on an unsigned parameter to `arg < bound`.
+/// Restrict the prefix to simple copies so the compared value really is
+/// the argument at entry and no side effects can change the guard.
+fn unsigned_entry_guard<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    body: &Body<'tcx>,
+) -> Option<(String, u64, BasicBlock)> {
+    if !matches!(
+        tcx.def_kind(def),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) {
+        return None;
+    }
+    let entry = &body.basic_blocks[mir::START_BLOCK];
+    let TerminatorKind::SwitchInt { discr, targets } = &entry.terminator().kind else {
+        return None;
+    };
+    let (mir::Operand::Copy(condition) | mir::Operand::Move(condition)) = discr else {
+        return None;
+    };
+    if !condition.projection.is_empty()
+        || targets.target_for_value(0) == targets.target_for_value(1)
+    {
+        return None;
+    }
+    let mut origins: HashMap<_, _> = body.args_iter().map(|arg| (arg, arg)).collect();
+    let mut guard = None;
+    for stmt in &entry.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
+                continue
+            }
+            StatementKind::Assign(assign) => {
+                let (dest, rv) = assign.as_ref();
+                if !dest.projection.is_empty()
+                    || dest.local.index() <= body.arg_count
+                    || guard.is_some()
+                {
+                    return None;
+                }
+                if let Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _) = rv {
+                    if !src.projection.is_empty() {
+                        return None;
+                    }
+                    origins.insert(dest.local, *origins.get(&src.local)?);
+                    continue;
+                }
+                let Rvalue::BinaryOp(op, ops) = rv else {
+                    return None;
+                };
+                if dest != condition || !matches!(op, BinOp::Lt | BinOp::Ge) {
+                    return None;
+                }
+                let (mir::Operand::Copy(src) | mir::Operand::Move(src), mir::Operand::Constant(k)) =
+                    &**ops
+                else {
+                    return None;
+                };
+                if !src.projection.is_empty()
+                    || !matches!(src.ty(body, tcx).ty.kind(), TyKind::Uint(_))
+                    || k.const_.has_non_region_param()
+                    || k.const_.has_aliases()
+                {
+                    return None;
+                }
+                let arg = origins.get(&src.local)?;
+                let name = tcx
+                    .fn_arg_idents(def)
+                    .get(arg.index().checked_sub(1)?)?
+                    .as_ref()?
+                    .name
+                    .to_string();
+                let bound =
+                    u64::try_from(k.const_.try_eval_bits(tcx, body.typing_env(tcx))?).ok()?;
+                let below = targets.target_for_value(u128::from(*op == BinOp::Lt));
+                guard = Some((name, bound, below));
+            }
+            _ => return None,
+        }
+    }
+    guard
+}
+
+fn constructor_facts<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, body: &Body<'tcx>) -> (Json, Json) {
+    let none = || (Json::Null, Json::Null);
+    let TyKind::Adt(adt, _) = body.return_ty().kind() else {
+        return none();
+    };
+    if body.basic_blocks.is_empty()
+        || (Some(adt.did()) != tcx.lang_items().option_type()
+            && !is_result_ty(tcx, body.return_ty()))
+    {
+        return none();
+    }
+    // The tag environment represents moves and copies, not alias writes.
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::Assign(assign) => {
+                    if let Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) | Rvalue::RawPtr(_, p) =
+                        &assign.1
+                    {
+                        if body.local_decls[p.local].ty == body.return_ty() {
+                            return none();
+                        }
+                    }
+                }
+                StatementKind::SetDiscriminant { .. } => return none(),
+                _ => {}
+            }
+        }
+    }
+    let guard = unsigned_entry_guard(tcx, def, body);
+    let paths = classify_return_edges(
+        tcx,
+        body,
+        None,
+        |state, _| state,
+        |state, src, dst| {
+            if src == mir::START_BLOCK {
+                guard.as_ref().map(|(_, _, below)| dst == *below)
+            } else {
+                state
+            }
+        },
+    );
+    let mut joined = RetTagSet::default();
+    let mut below = RetTagSet::default();
+    let mut above = RetTagSet::default();
+    for ((_, branch), tags) in paths {
+        joined.0 |= tags.0;
+        match branch {
+            Some(true) => below.0 |= tags.0,
+            Some(false) => above.0 |= tags.0,
+            None => {}
+        }
+    }
+    let unconditional = joined
+        .constructor()
+        .map(|tag| Json::Str(tag.into()))
+        .unwrap_or(Json::Null);
+    let guarded = match (guard, below.constructor(), above.constructor()) {
+        (Some((arg, bound, _)), Some(yes), Some(no)) => Json::obj(vec![
+            ("argument", Json::Str(arg)),
+            ("bound", Json::Uint(bound.into())),
+            ("below", Json::Str(yes.into())),
+            ("otherwise", Json::Str(no.into())),
+        ]),
+        _ => Json::Null,
+    };
+    (unconditional, guarded)
+}
+
 fn classify_return_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-) -> HashMap<BasicBlock, RetTag> {
-    let mut block_tags: HashMap<BasicBlock, HashMap<mir::Local, RetTag>> = HashMap::new();
-    let mut queue = VecDeque::new();
-    if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-        block_tags.insert(mir::START_BLOCK, HashMap::new());
-        queue.push_back(mir::START_BLOCK);
-    }
-    let mut visits: HashMap<BasicBlock, usize> = HashMap::new();
-    let mut result = HashMap::new();
+) -> HashMap<BasicBlock, RetTagSet> {
+    classify_return_paths(tcx, body, (), |(), _| ())
+        .into_iter()
+        .map(|((bb, ()), tags)| (bb, tags))
+        .collect()
+}
 
-    while let Some(bb) = queue.pop_front() {
-        let mut env = block_tags[&bb].clone();
+/// Separate paths by a finite effect (e.g. receiver writes) before joining
+/// constructor tags. Rustc often funnels Ok, Err and None into one Return.
+/// Every bit grows monotonically at a join, including in loops.
+fn classify_return_paths<'tcx, S: Copy + Eq + std::hash::Hash>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    initial: S,
+    transfer: impl Fn(S, BasicBlock) -> S,
+) -> HashMap<(BasicBlock, S), RetTagSet> {
+    classify_return_edges(tcx, body, initial, transfer, |state, _, _| state)
+}
+
+fn classify_return_edges<'tcx, S: Copy + Eq + std::hash::Hash>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    initial: S,
+    transfer: impl Fn(S, BasicBlock) -> S,
+    edge: impl Fn(S, BasicBlock, BasicBlock) -> S,
+) -> HashMap<(BasicBlock, S), RetTagSet> {
+    use std::collections::hash_map::Entry;
+    let mut result = HashMap::new();
+    if body.basic_blocks.is_empty() {
+        return result;
+    }
+    let start = (mir::START_BLOCK, initial);
+    let unknown = RetTagSet(RetTagSet::UNKNOWN);
+    let mut states = HashMap::from([(start, vec![unknown; body.local_decls.len()])]);
+    let mut queue = VecDeque::from([start]);
+    let items = tcx.lang_items();
+    while let Some((bb, effect)) = queue.pop_front() {
+        let mut env = states[&(bb, effect)].clone();
+        let effect = transfer(effect, bb);
         let data = &body.basic_blocks[bb];
         for stmt in &data.statements {
             let StatementKind::Assign(assign) = &stmt.kind else {
@@ -3100,128 +3664,86 @@ fn classify_return_blocks<'tcx>(
             if !dest.projection.is_empty() {
                 continue;
             }
-            match rval {
+            let read = |op: &mir::Operand<'tcx>| match op {
+                mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
+                    env[p.local.index()]
+                }
+                _ => unknown,
+            };
+            let tag = match rval {
+                Rvalue::Use(op, _) => read(op),
                 Rvalue::Aggregate(kind, ops) => {
-                    if let mir::AggregateKind::Adt(adt_did, vidx, _, _, _) = **kind {
-                        let adt_def = tcx.adt_def(adt_did);
-                        let path = tcx.def_path_str(adt_did);
-                        let vname = adt_def.variant(vidx).name.as_str();
-                        if path.ends_with("::Result") || path == "Result" {
-                            match vname {
-                                "Ok" => {
-                                    env.insert(dest.local, RetTag::ResultOk);
-                                }
-                                "Err" => {
-                                    env.insert(dest.local, RetTag::ResultErr);
-                                }
-                                _ => {
-                                    env.remove(&dest.local);
-                                }
-                            }
-                        } else if path.ends_with("::Option") || path == "Option" {
-                            match vname {
-                                "None" => {
-                                    env.insert(dest.local, RetTag::OptionNone);
-                                }
-                                "Some" => {
-                                    let inner_tag = ops.iter().next().and_then(|op| {
-                                        let op_ty = op.ty(body, tcx);
-                                        if !is_result_ty(tcx, op_ty) {
-                                            return None;
-                                        }
-                                        if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op {
-                                            if p.projection.is_empty() {
-                                                return match env.get(&p.local).copied() {
-                                                    Some(RetTag::ResultErr) => {
-                                                        Some(RetTag::OptionSomeErr)
-                                                    }
-                                                    Some(RetTag::ResultOk) => {
-                                                        Some(RetTag::OptionSomeOk)
-                                                    }
-                                                    _ => Some(RetTag::OptionSomeResultUnknown),
-                                                };
-                                            }
-                                        }
-                                        Some(RetTag::OptionSomeResultUnknown)
-                                    });
-                                    if let Some(t) = inner_tag {
-                                        env.insert(dest.local, t);
-                                    } else {
-                                        env.remove(&dest.local);
-                                    }
-                                }
-                                _ => {
-                                    env.remove(&dest.local);
-                                }
-                            }
+                    if let mir::AggregateKind::Adt(did, idx, ..) = **kind {
+                        let variant = Some(tcx.adt_def(did).variant(idx).def_id);
+                        if variant == items.result_ok_variant() {
+                            RetTagSet(RetTagSet::RESULT_OK)
+                        } else if variant == items.result_err_variant() {
+                            RetTagSet(RetTagSet::RESULT_ERR)
+                        } else if variant == items.option_none_variant() {
+                            RetTagSet(RetTagSet::OPTION_NONE)
+                        } else if variant == items.option_some_variant() {
+                            ops.iter()
+                                .next()
+                                .filter(|op| is_result_ty(tcx, op.ty(body, tcx)))
+                                .map(|op| read(op).wrapped())
+                                .unwrap_or(RetTagSet(RetTagSet::OPTION_SOME))
                         } else {
-                            env.remove(&dest.local);
+                            unknown
                         }
                     } else {
-                        env.remove(&dest.local);
+                        unknown
                     }
                 }
-                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _)
-                    if src.projection.is_empty() =>
-                {
-                    if let Some(&t) = env.get(&src.local) {
-                        env.insert(dest.local, t);
-                    } else {
-                        env.remove(&dest.local);
-                    }
-                }
-                _ => {
-                    env.remove(&dest.local);
-                }
-            }
+                _ => unknown,
+            };
+            env[dest.local.index()] = tag;
         }
         match &data.terminator().kind {
             TerminatorKind::Return => {
-                if let Some(&t) = env.get(&mir::RETURN_PLACE) {
-                    result.insert(bb, t);
-                }
+                result
+                    .entry((bb, effect))
+                    .or_insert_with(RetTagSet::default)
+                    .0 |= env[mir::RETURN_PLACE.index()].0;
+                continue;
             }
             TerminatorKind::Call {
-                func,
-                destination,
-                target,
-                ..
+                func, destination, ..
             } => {
-                env.remove(&destination.local);
-                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                    let path = tcx.def_path_str(*did);
-                    if path.contains("FromResidual::from_residual") {
-                        let dty = destination.ty(body, tcx).ty;
-                        if is_result_ty(tcx, dty) {
-                            env.insert(destination.local, RetTag::ResultErr);
-                        } else if is_option_of_result_ty(tcx, dty) {
-                            env.insert(destination.local, RetTag::OptionSomeErr);
-                        }
-                    }
-                }
-                if let Some(t) = target {
-                    if !body.basic_blocks[*t].is_cleanup {
-                        let v = visits.entry(*t).or_insert(0);
-                        if *v < 6 && block_tags.get(t) != Some(&env) {
-                            block_tags.insert(*t, env);
-                            *v += 1;
-                            queue.push_back(*t);
-                        }
-                    }
-                }
+                let residual = matches!(func.ty(body, tcx).kind(),
+                    TyKind::FnDef(did, _) if Some(*did) == items.from_residual_fn());
+                env[destination.local.index()] = if residual
+                    && destination.projection.is_empty()
+                    && is_result_ty(tcx, destination.ty(body, tcx).ty)
+                {
+                    RetTagSet(RetTagSet::RESULT_ERR)
+                } else {
+                    unknown
+                };
             }
-            term => {
-                for succ in term.successors() {
-                    if body.basic_blocks[succ].is_cleanup {
-                        continue;
-                    }
-                    let v = visits.entry(succ).or_insert(0);
-                    if *v < 6 && block_tags.get(&succ) != Some(&env) {
-                        block_tags.insert(succ, env.clone());
-                        *v += 1;
-                        queue.push_back(succ);
-                    }
+            _ => {}
+        }
+        for succ in data
+            .terminator()
+            .successors()
+            .filter(|&s| !body.basic_blocks[s].is_cleanup)
+        {
+            let key = (succ, edge(effect, bb, succ));
+            let changed = match states.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(env.clone());
+                    true
                 }
+                Entry::Occupied(mut e) => {
+                    let mut changed = false;
+                    for (dst, src) in e.get_mut().iter_mut().zip(&env) {
+                        changed |= src.0 & !dst.0 != 0;
+                        dst.0 |= src.0;
+                    }
+                    changed
+                }
+            };
+            if changed {
+                queue.push_back(key);
             }
         }
     }
@@ -3259,126 +3781,66 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
 
     let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
     let aliases = collect_mut_aliases_of(body, self_local);
-    let ret_tags = classify_return_blocks(tcx, body);
-
-    // Forward dataflow per block:
-    // - `may_mut`: true if ANY path to this block directly mutated `*self` or called a `&mut` method on `*self`.
-    // - `must_direct_mut`: true if ALL paths to this block directly assigned to `(*self).*`.
-    // - `mut_callees`: set of `&mut` callees invoked on `self` along paths reaching this block (union).
-    #[derive(Clone, PartialEq, Eq)]
-    struct MutState {
-        may_mut: bool,
-        must_direct_mut: bool,
-        mut_callees: std::collections::BTreeSet<String>,
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Effect {
+        Untouched,
+        Delegated(BasicBlock),
+        Modified,
     }
-
-    let mut states: HashMap<BasicBlock, MutState> = HashMap::new();
-    let mut queue = VecDeque::new();
-    if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-        states.insert(
-            mir::START_BLOCK,
-            MutState {
-                may_mut: false,
-                must_direct_mut: false,
-                mut_callees: std::collections::BTreeSet::new(),
-            },
-        );
-        queue.push_back(mir::START_BLOCK);
-    }
-
-    let mut exit_states: HashMap<BasicBlock, MutState> = HashMap::new();
-    while let Some(bb) = queue.pop_front() {
-        let mut st = states[&bb].clone();
+    use Effect::*;
+    let paths = classify_return_paths(tcx, body, Untouched, |effect, bb| {
         let data = &body.basic_blocks[bb];
-        for stmt in &data.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (dest, _) = assign.as_ref();
-                if aliases.contains_key(&dest.local)
-                    && dest
-                        .projection
-                        .iter()
-                        .any(|p| matches!(p, mir::ProjectionElem::Deref))
-                {
-                    st.may_mut = true;
-                    st.must_direct_mut = true;
-                }
-            }
+        let writes = data.statements.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Assign(a) if aliases.contains_key(&a.0.local)
+                && a.0.projection.iter().any(|p| matches!(p, mir::ProjectionElem::Deref)))
+        });
+        if writes || effect == Modified {
+            return Modified;
         }
-        if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-            let touches_self_mut = args.iter().any(|a| {
+        if let TerminatorKind::Call { args, .. } = &data.terminator().kind {
+            if args.iter().any(|a| {
                 matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
-                    if aliases.contains_key(&p.local)
-                        && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
-            });
-            if touches_self_mut {
-                st.may_mut = true;
-                if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
-                    let qname = resolve_callee_qualified_name(
-                        tcx,
-                        typing_env,
-                        *did,
-                        gargs.skip_binder(),
-                    );
-                    st.mut_callees.insert(qname);
+                if aliases.contains_key(&p.local)
+                    && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, _, m) if m.is_mut()))
+            }) {
+                // Only a single delegated operation can be attributed to a returned error.
+                return if effect == Untouched {
+                    Delegated(bb)
                 } else {
-                    st.mut_callees.insert("<indirect>".to_string());
-                }
+                    Modified
+                };
             }
         }
-        exit_states.insert(bb, st.clone());
-        for succ in data.terminator().successors() {
-            if body.basic_blocks[succ].is_cleanup {
-                continue;
-            }
-            match states.get_mut(&succ) {
-                None => {
-                    states.insert(succ, st.clone());
-                    queue.push_back(succ);
-                }
-                Some(existing) => {
-                    let new_may = existing.may_mut || st.may_mut;
-                    let new_must = existing.must_direct_mut && st.must_direct_mut;
-                    let mut changed =
-                        new_may != existing.may_mut || new_must != existing.must_direct_mut;
-                    existing.may_mut = new_may;
-                    existing.must_direct_mut = new_must;
-                    for c in &st.mut_callees {
-                        if existing.mut_callees.insert(c.clone()) {
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        queue.push_back(succ);
-                    }
-                }
-            }
-        }
-    }
-
+        effect
+    });
     let mut stalls_on_err = false;
-    let mut err_path_mut_callees: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
     let mut any_err_preserves_receiver = false;
-
-    for (bb, tag) in &ret_tags {
-        let Some(st) = exit_states.get(bb) else {
-            continue;
-        };
-        if is_res_iter_next
-            && matches!(tag, RetTag::OptionSomeErr | RetTag::OptionSomeResultUnknown)
+    let mut err_path_mut_callees = std::collections::BTreeSet::new();
+    for ((_, effect), tags) in paths {
+        if is_res_method && effect == Untouched && tags.has(RetTagSet::RESULT_ERR) {
+            any_err_preserves_receiver = true;
+        }
+        if !is_res_iter_next
+            || !tags.has(RetTagSet::OPTION_SOME_ERR | RetTagSet::OPTION_SOME_RESULT_UNKNOWN)
         {
-            if !st.must_direct_mut {
-                if st.mut_callees.is_empty() {
-                    stalls_on_err = true;
-                } else {
-                    for c in &st.mut_callees {
-                        err_path_mut_callees.insert(c.clone());
+            continue;
+        }
+        match effect {
+            Untouched => stalls_on_err = true,
+            Delegated(bb) => {
+                if let TerminatorKind::Call { func, .. } = &body.basic_blocks[bb].terminator().kind
+                {
+                    if let TyKind::FnDef(did, gargs) = func.ty(body, tcx).kind() {
+                        err_path_mut_callees.insert(resolve_callee_qualified_name(
+                            tcx,
+                            typing_env,
+                            *did,
+                            gargs.skip_binder(),
+                        ));
                     }
                 }
             }
-        }
-        if is_res_method && matches!(tag, RetTag::ResultErr) && !st.may_mut {
-            any_err_preserves_receiver = true;
+            Modified => {}
         }
     }
 
@@ -3394,6 +3856,182 @@ pub(crate) fn extract_iterator_progress_facts<'tcx>(
             Json::Bool(any_err_preserves_receiver),
         ),
     ])
+}
+
+/// Track an actual slice observation along the corresponding branch. The
+/// check must concern this argument, and a write or opaque call can invalidate
+/// the observation before returning. Keep the effect separate through merged
+/// Ok/Err returns and fail closed on an unknown constructor.
+fn slice_exhausted_on_success<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir::Local) -> bool {
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    enum Fact {
+        Unknown,
+        Empty,
+        Length(mir::Local),
+        Test(mir::Local, bool),
+    }
+    use Fact::*;
+    // Rebinding a parameter can redirect an observation to another cursor.
+    // A store through its dereference is handled by the transfer below.
+    if body.basic_blocks.iter().any(|bb| {
+        bb.statements.iter().any(|stmt| {
+            matches!(&stmt.kind,
+            StatementKind::Assign(a) if a.0 == mir::Place::from(arg))
+        }) || matches!(&bb.terminator().kind, TerminatorKind::Call { destination, .. }
+                if *destination == mir::Place::from(arg))
+    }) {
+        return false;
+    }
+    let paths = classify_return_edges(
+        tcx,
+        body,
+        Unknown,
+        |mut fact, bb| {
+            let data = &body.basic_blocks[bb];
+            // Only accept direct, local reborrows. A saved copy in an earlier
+            // block could describe an older value of a mutable slice cursor.
+            let mut sources = HashSet::from([arg]);
+            let direct = |place: &mir::Place<'tcx>, sources: &HashSet<mir::Local>| {
+                sources.contains(&place.local)
+                    && place
+                        .projection
+                        .iter()
+                        .all(|p| matches!(p, mir::ProjectionElem::Deref))
+            };
+            for stmt in &data.statements {
+                let StatementKind::Assign(a) = &stmt.kind else {
+                    continue;
+                };
+                let (dest, value) = a.as_ref();
+                if !dest.projection.is_empty() || dest.local == arg {
+                    fact = Unknown;
+                    sources.retain(|l| *l == arg);
+                    continue;
+                }
+                sources.remove(&dest.local);
+                let prev = fact;
+                if matches!(fact, Length(l) | Test(l, _) if l == dest.local) {
+                    fact = Unknown;
+                }
+                match value {
+                    Rvalue::Ref(_, _, p)
+                    | Rvalue::CopyForDeref(p)
+                    | Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
+                        if direct(p, &sources) =>
+                    {
+                        sources.insert(dest.local);
+                    }
+                    Rvalue::UnaryOp(
+                        mir::UnOp::PtrMetadata,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p),
+                    ) if direct(p, &sources) => fact = Length(dest.local),
+                    Rvalue::BinaryOp(op, operands) => {
+                        let zero = |operand: &mir::Operand<'tcx>| {
+                            matches!(operand, mir::Operand::Constant(c)
+                        if !c.const_.has_non_region_param() && !c.const_.has_aliases()
+                        && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0))
+                        };
+                        let length = |operand: &mir::Operand<'tcx>| {
+                            matches!(operand,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p)
+                            if p.projection.is_empty() && prev == Length(p.local))
+                        };
+                        let (a, b) = operands.as_ref();
+                        let forward = length(a) && zero(b);
+                        let backward = length(b) && zero(a);
+                        if forward || backward {
+                            match op {
+                                BinOp::Eq => fact = Test(dest.local, true),
+                                BinOp::Ne => fact = Test(dest.local, false),
+                                BinOp::Le if forward => fact = Test(dest.local, true),
+                                BinOp::Ge if backward => fact = Test(dest.local, true),
+                                BinOp::Gt if forward => fact = Test(dest.local, false),
+                                BinOp::Lt if backward => fact = Test(dest.local, false),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Rvalue::UnaryOp(
+                        mir::UnOp::Not,
+                        mir::Operand::Copy(p) | mir::Operand::Move(p),
+                    ) if p.projection.is_empty() => {
+                        if let Test(l, sense) = prev {
+                            if l == p.local {
+                                fact = Test(dest.local, !sense);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match &data.terminator().kind {
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    ..
+                } => {
+                    let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+                        return Unknown;
+                    };
+                    if !did.is_local()
+                        && tcx.crate_name(did.krate).as_str() == "core"
+                        && matches!(tcx.def_kind(*did), rustc_hir::def::DefKind::AssocFn)
+                        && tcx.trait_of_assoc(*did).is_none()
+                        && destination.projection.is_empty()
+                        && args.len() == 1
+                        && matches!(&args[0].node, mir::Operand::Copy(p) | mir::Operand::Move(p)
+                        if direct(p, &sources)
+                            && matches!(p.ty(body, tcx).ty.kind(), TyKind::Ref(_, ty, _)
+                                if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str)))
+                    {
+                        match tcx.item_name(*did).as_str() {
+                            "is_empty" => return Test(destination.local, true),
+                            "len" => return Length(destination.local),
+                            _ => {}
+                        }
+                    }
+                    Unknown
+                }
+                TerminatorKind::Drop { .. } | TerminatorKind::InlineAsm { .. } => Unknown,
+                _ => fact,
+            }
+        },
+        |fact, bb, succ| {
+            let TerminatorKind::SwitchInt { discr, targets } =
+                &body.basic_blocks[bb].terminator().kind
+            else {
+                return fact;
+            };
+            let (mir::Operand::Copy(p) | mir::Operand::Move(p)) = discr else {
+                return fact;
+            };
+            if !p.projection.is_empty() {
+                return fact;
+            }
+            let guarded = match fact {
+                Test(l, sense) if l == p.local => {
+                    targets.target_for_value(u128::from(sense)) == succ
+                        && targets.target_for_value(u128::from(!sense)) != succ
+                }
+                Length(l) if l == p.local => {
+                    targets.target_for_value(0) == succ
+                        && targets.otherwise() != succ
+                        && targets.iter().all(|(v, target)| v == 0 || target != succ)
+                }
+                _ => false,
+            };
+            if guarded {
+                Empty
+            } else {
+                fact
+            }
+        },
+    );
+    paths.values().any(|tags| tags.has(RetTagSet::RESULT_OK))
+        && paths
+            .iter()
+            .all(|((_, fact), tags)| *fact == Empty || tags.is_only(RetTagSet::RESULT_ERR))
 }
 
 /// WS-5: Extract generic stateful delta facts (`err_rolls_back_mut_buffers`,
@@ -3433,8 +4071,6 @@ fn extract_state_delta_facts<'tcx>(
         );
     }
 
-    let ret_tags = classify_return_blocks(tcx, body);
-
     // 1. `err_rolls_back_mut_buffers`: `&mut Vec<_>` / `&mut BytesMut` / `&mut String` params.
     let mut mut_buf_entries: Vec<(String, Json)> = Vec::new();
     for arg in body.args_iter() {
@@ -3454,291 +4090,24 @@ fn extract_state_delta_facts<'tcx>(
         if !is_mut_buf {
             continue;
         }
-        let aliases = collect_mut_aliases_of(body, arg);
-        // Forward dataflow: `dirty: bool` (join `||`).
-        // Length-mutating calls set `dirty = true`; `truncate` / `clear` resets `dirty = false`.
-        let mut dirty_in: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut dirty_out: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut q = VecDeque::new();
-        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-            dirty_in.insert(mir::START_BLOCK, false);
-            q.push_back(mir::START_BLOCK);
-        }
-        while let Some(bb) = q.pop_front() {
-            let mut d = dirty_in[&bb];
-            let data = &body.basic_blocks[bb];
-            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-                let on_buf = args.first().is_some_and(|a| {
-                    matches!(&a.node, mir::Operand::Copy(p) | mir::Operand::Move(p)
-                        if aliases.contains_key(&p.local))
-                });
-                if on_buf {
-                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                        let p = tcx.def_path_str(*did);
-                        let mname = p.rsplit("::").next().unwrap_or(&p);
-                        if matches!(mname, "truncate" | "clear") {
-                            d = false;
-                        } else if matches!(
-                            mname,
-                            "push"
-                                | "resize"
-                                | "extend"
-                                | "extend_from_slice"
-                                | "append"
-                                | "put"
-                                | "put_u8"
-                                | "put_slice"
-                                | "put_bytes"
-                                | "write"
-                                | "write_all"
-                                | "push_str"
-                                | "insert"
-                                | "splice"
-                                | "resize_with"
-                        ) {
-                            d = true;
-                        }
-                    }
-                }
-            }
-            dirty_out.insert(bb, d);
-            for succ in data.terminator().successors() {
-                if body.basic_blocks[succ].is_cleanup {
-                    continue;
-                }
-                let next_d = dirty_in.get(&succ).copied().unwrap_or(false) || d;
-                if dirty_in.get(&succ).copied() != Some(next_d) {
-                    dirty_in.insert(succ, next_d);
-                    q.push_back(succ);
-                }
-            }
-        }
-        let err_blocks: Vec<BasicBlock> = ret_tags
-            .iter()
-            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
-            .map(|(&bb, _)| bb)
-            .collect();
-        let rolled_back = err_blocks
-            .iter()
-            .all(|bb| !dirty_out.get(bb).copied().unwrap_or(false));
+        let rolled_back = buffer_rollback_on_error(tcx, body, arg);
         if let Some(name) = param_names.get(&arg) {
             mut_buf_entries.push((name.clone(), Json::Bool(rolled_back)));
         }
     }
 
-    // 2. `ok_checks_input_exhausted`: slice / `&mut &[u8]` / `Bytes` / cursor params.
+    // 2. A user-defined method called is_empty does not establish a slice fact.
     let mut exhausted_entries: Vec<(String, Json)> = Vec::new();
-    let ok_blocks: Vec<BasicBlock> = ret_tags
-        .iter()
-        .filter(|(_, t)| matches!(t, RetTag::ResultOk | RetTag::OptionSomeOk))
-        .map(|(&bb, _)| bb)
-        .collect();
-    for arg in body.args_iter() {
-        let ty = body.local_decls[arg].ty;
-        let is_slice_like = match ty.kind() {
-            TyKind::Ref(_, inner, _) => match inner.kind() {
-                TyKind::Slice(_) | TyKind::Str => true,
-                TyKind::Ref(_, inner2, _) => {
-                    matches!(inner2.kind(), TyKind::Slice(_) | TyKind::Str)
-                }
-                TyKind::Adt(adt, _) => {
-                    let p = tcx.def_path_str(adt.did());
-                    p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
-                }
-                _ => false,
-            },
-            TyKind::Adt(adt, _) => {
-                let p = tcx.def_path_str(adt.did());
-                p.ends_with("::Bytes") || p.ends_with("::FrameSlice") || p.ends_with("::Cursor")
+    if is_result_ty(tcx, body.return_ty()) {
+        for arg in body.args_iter() {
+            let ty = body.local_decls[arg].ty;
+            let Some(name) = param_names.get(&arg) else {
+                continue;
+            };
+            if matches!(ty.peel_refs().kind(), TyKind::Slice(_) | TyKind::Str) {
+                let checked = slice_exhausted_on_success(tcx, body, arg);
+                exhausted_entries.push((name.clone(), Json::Bool(checked)));
             }
-            _ => false,
-        };
-        if !is_slice_like {
-            continue;
-        }
-        // Collect locals aliasing `arg` (shared or mutable refs / copies)
-        let mut ref_aliases: HashSet<mir::Local> = HashSet::from([arg]);
-        let mut len_locals: HashSet<mir::Local> = HashSet::new();
-        let mut is_empty_bools: HashMap<mir::Local, bool> = HashMap::new(); // true => var==true means empty; false => var==false means empty
-        for _ in 0..3 {
-            for bb in body.basic_blocks.iter() {
-                if bb.is_cleanup {
-                    continue;
-                }
-                for stmt in &bb.statements {
-                    let StatementKind::Assign(assign) = &stmt.kind else {
-                        continue;
-                    };
-                    let (dest, rval) = assign.as_ref();
-                    if !dest.projection.is_empty() {
-                        continue;
-                    }
-                    match rval {
-                        Rvalue::Ref(_, _, p)
-                        | Rvalue::CopyForDeref(p)
-                        | Rvalue::Use(mir::Operand::Copy(p) | mir::Operand::Move(p), _)
-                            if ref_aliases.contains(&p.local) =>
-                        {
-                            ref_aliases.insert(dest.local);
-                        }
-                        Rvalue::UnaryOp(mir::UnOp::PtrMetadata, mir::Operand::Copy(p) | mir::Operand::Move(p))
-                            if ref_aliases.contains(&p.local) =>
-                        {
-                            len_locals.insert(dest.local);
-                        }
-                        Rvalue::BinaryOp(op, ops)
-                            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Le | BinOp::Gt) =>
-                        {
-                            let lhs_is_len = matches!(&ops.0, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
-                            let rhs_is_zero = matches!(&ops.1, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
-                            let rhs_is_len = matches!(&ops.1, mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() && len_locals.contains(&p.local));
-                            let lhs_is_zero = matches!(&ops.0, mir::Operand::Constant(c) if !c.const_.has_non_region_param() && !c.const_.has_aliases() && c.const_.try_eval_bits(tcx, body.typing_env(tcx)) == Some(0));
-                            if (lhs_is_len && rhs_is_zero) || (rhs_is_len && lhs_is_zero) {
-                                match op {
-                                    BinOp::Eq | BinOp::Le => {
-                                        is_empty_bools.insert(dest.local, true);
-                                    }
-                                    BinOp::Ne | BinOp::Gt => {
-                                        is_empty_bools.insert(dest.local, false);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Rvalue::UnaryOp(mir::UnOp::Not, mir::Operand::Copy(p) | mir::Operand::Move(p))
-                            if p.projection.is_empty() =>
-                        {
-                            if let Some(&sense) = is_empty_bools.get(&p.local) {
-                                is_empty_bools.insert(dest.local, !sense);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let TerminatorKind::Call {
-                    func,
-                    args,
-                    destination,
-                    ..
-                } = &bb.terminator().kind
-                {
-                    if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                        let p = tcx.def_path_str(*did);
-                        let on_arg = args.first().is_some_and(|a| {
-                            matches!(&a.node, mir::Operand::Copy(pl) | mir::Operand::Move(pl)
-                                if ref_aliases.contains(&pl.local))
-                        });
-                        if on_arg {
-                            if p.ends_with("::is_empty") {
-                                is_empty_bools.insert(destination.local, true);
-                            } else if p.ends_with("::len") || p.ends_with("::remaining") {
-                                len_locals.insert(destination.local);
-                            } else if p.ends_with("::as_slice") {
-                                ref_aliases.insert(destination.local);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Forward must-analysis (`known_empty: bool`, join `&&`).
-        let mut known_in: HashMap<BasicBlock, bool> = HashMap::new();
-        let mut q = VecDeque::new();
-        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-            known_in.insert(mir::START_BLOCK, false);
-            q.push_back(mir::START_BLOCK);
-        }
-        while let Some(bb) = q.pop_front() {
-            let cur = known_in[&bb];
-            let data = &body.basic_blocks[bb];
-            match &data.terminator().kind {
-                TerminatorKind::SwitchInt { discr, targets } => {
-                    let discr_sense = match discr {
-                        mir::Operand::Copy(p) | mir::Operand::Move(p) if p.projection.is_empty() => {
-                            is_empty_bools.get(&p.local).copied()
-                        }
-                        _ => None,
-                    };
-                    let mut seen_zero = false;
-                    let mut seen_one = false;
-                    for (val, target) in targets.iter() {
-                        if val == 0 {
-                            seen_zero = true;
-                        } else if val == 1 {
-                            seen_one = true;
-                        }
-                        if body.basic_blocks[target].is_cleanup {
-                            continue;
-                        }
-                        let edge_val = cur
-                            || discr_sense.is_some_and(|sense| {
-                                (sense && val == 1) || (!sense && val == 0)
-                            });
-                        match known_in.get(&target).copied() {
-                            None => {
-                                known_in.insert(target, edge_val);
-                                q.push_back(target);
-                            }
-                            Some(prev) => {
-                                let joined = prev && edge_val;
-                                if joined != prev {
-                                    known_in.insert(target, joined);
-                                    q.push_back(target);
-                                }
-                            }
-                        }
-                    }
-                    let ow = targets.otherwise();
-                    if !body.basic_blocks[ow].is_cleanup {
-                        let ow_val = cur
-                            || (seen_zero ^ seen_one)
-                                && discr_sense.is_some_and(|sense| {
-                                    let val = if seen_zero { 1u128 } else { 0u128 };
-                                    (sense && val == 1) || (!sense && val == 0)
-                                });
-                        match known_in.get(&ow).copied() {
-                            None => {
-                                known_in.insert(ow, ow_val);
-                                q.push_back(ow);
-                            }
-                            Some(prev) => {
-                                let joined = prev && ow_val;
-                                if joined != prev {
-                                    known_in.insert(ow, joined);
-                                    q.push_back(ow);
-                                }
-                            }
-                        }
-                    }
-                }
-                term => {
-                    for succ in term.successors() {
-                        if body.basic_blocks[succ].is_cleanup {
-                            continue;
-                        }
-                        match known_in.get(&succ).copied() {
-                            None => {
-                                known_in.insert(succ, cur);
-                                q.push_back(succ);
-                            }
-                            Some(prev) => {
-                                let joined = prev && cur;
-                                if joined != prev {
-                                    known_in.insert(succ, joined);
-                                    q.push_back(succ);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let all_ok_exhausted = !ok_blocks.is_empty()
-            && ok_blocks
-                .iter()
-                .all(|bb| known_in.get(bb).copied().unwrap_or(false));
-        if let Some(name) = param_names.get(&arg) {
-            exhausted_entries.push((name.clone(), Json::Bool(all_ok_exhausted)));
         }
     }
 
@@ -3759,17 +4128,11 @@ fn extract_state_delta_facts<'tcx>(
                             .map(|(idx, f)| (idx.as_u32(), f.name.as_str().to_string()))
                             .collect();
 
-                        // 3a. Per-field dirty tracking on `Err` paths (join `||`)
-                        let mut dirty_in: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
-                        let mut dirty_out: HashMap<BasicBlock, HashSet<u32>> = HashMap::new();
-                        let mut q = VecDeque::new();
-                        if !body.basic_blocks[mir::START_BLOCK].is_cleanup {
-                            dirty_in.insert(mir::START_BLOCK, HashSet::new());
-                            q.push_back(mir::START_BLOCK);
-                        }
-                        while let Some(bb) = q.pop_front() {
-                            let mut dirty = dirty_in[&bb].clone();
-                            let data = &body.basic_blocks[bb];
+                        // Group the blocks that may modify each field once, then
+                        // distinguish clean and dirty paths to the same Return.
+                        let mut writes = HashMap::new();
+                        for (bb, data) in body.basic_blocks.iter_enumerated() {
+                            let mut dirty = HashSet::new();
                             for stmt in &data.statements {
                                 if let StatementKind::Assign(assign) = &stmt.kind {
                                     let (dest, _) = assign.as_ref();
@@ -3814,145 +4177,42 @@ fn extract_state_delta_facts<'tcx>(
                                     }
                                 }
                             }
-                            dirty_out.insert(bb, dirty.clone());
-                            for succ in data.terminator().successors() {
-                                if body.basic_blocks[succ].is_cleanup {
-                                    continue;
-                                }
-                                let entry = dirty_in.entry(succ).or_default();
-                                let before = entry.len();
-                                entry.extend(dirty.iter().copied());
-                                if entry.len() != before || !dirty_out.contains_key(&succ) {
-                                    q.push_back(succ);
-                                }
+                            if !dirty.is_empty() {
+                                writes.insert(bb, dirty);
                             }
                         }
-                        let err_blocks: Vec<BasicBlock> = ret_tags
-                            .iter()
-                            .filter(|(_, t)| matches!(t, RetTag::ResultErr | RetTag::OptionSomeErr))
-                            .map(|(&bb, _)| bb)
-                            .collect();
-                        if !err_blocks.is_empty() {
+                        if is_result_ty(tcx, body.return_ty()) {
                             for &(fi, ref fname) in &fields {
-                                let preserved = err_blocks.iter().all(|bb| {
-                                    !dirty_out.get(bb).is_some_and(|s| s.contains(&fi))
+                                let paths = classify_return_paths(tcx, body, false, |dirty, bb| {
+                                    dirty || writes.get(&bb).is_some_and(|set| set.contains(&fi))
+                                });
+                                let preserved = !paths.is_empty() && paths.iter().all(|((_, dirty), tags)| {
+                                    !dirty || tags.is_only(RetTagSet::RESULT_OK)
                                 });
                                 err_preserves_fields.push((fname.clone(), Json::Bool(preserved)));
                             }
                         }
 
-                        // 4. `backoff_strictly_grows`: check whether multiplicative updates
-                        // to a field `self.<f>` guard against the zero fixed-point (`0 * k == 0`).
-                        let entry_hints = extract_entry_bound_hints(tcx, local_def_id, contract_docs);
-                        let mut written_fields: HashSet<u32> = HashSet::new();
-                        let mut has_mul = false;
-                        let mut has_pos_floor_or_add = false;
-                        for data in body.basic_blocks.iter() {
-                            if data.is_cleanup {
-                                continue;
-                            }
-                            for stmt in &data.statements {
-                                if let StatementKind::Assign(assign) = &stmt.kind {
-                                    let (dest, rval) = assign.as_ref();
-                                    if aliases.contains_key(&dest.local)
-                                        && dest
-                                            .projection
-                                            .iter()
-                                            .any(|p| matches!(p, mir::ProjectionElem::Deref))
-                                    {
-                                        if let Some(fi) = dest.projection.iter().find_map(|p| {
-                                            if let mir::ProjectionElem::Field(f, _) = p {
-                                                Some(f.index() as u32)
-                                            } else {
-                                                None
-                                            }
-                                        }) {
-                                            written_fields.insert(fi);
-                                        }
-                                    }
-                                    if let Rvalue::BinaryOp(op, ops) = rval {
-                                        if matches!(
-                                            op,
-                                            BinOp::Mul
-                                                | BinOp::MulUnchecked
-                                                | BinOp::MulWithOverflow
-                                        ) {
-                                            has_mul = true;
-                                        } else if matches!(
-                                            op,
-                                            BinOp::Add
-                                                | BinOp::AddUnchecked
-                                                | BinOp::AddWithOverflow
-                                        ) {
-                                            if let mir::Operand::Constant(c) = &ops.1 {
-                                                if !c.const_.has_non_region_param()
-                                                    && !c.const_.has_aliases()
-                                                    && c.const_
-                                                        .try_eval_bits(tcx, body.typing_env(tcx))
-                                                        .is_some_and(|v| v > 0)
-                                                {
-                                                    has_pos_floor_or_add = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let TerminatorKind::Call { func, args, .. } = &data.terminator().kind {
-                                if let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() {
-                                    let p = tcx.def_path_str(*did);
-                                    if p.ends_with("::saturating_mul")
-                                        || p.ends_with("::checked_mul")
-                                        || p.ends_with("::mul_f64")
-                                        || p.ends_with("::mul_f32")
-                                    {
-                                        has_mul = true;
-                                    }
-                                    if p.ends_with("::max") || p.ends_with("::clamp") {
-                                        // Check if any constant argument is positive (`>= 1`)
-                                        for a in args {
-                                            if let mir::Operand::Constant(c) = &a.node {
-                                                if !c.const_.has_non_region_param()
-                                                    && !c.const_.has_aliases()
-                                                    && c.const_
-                                                        .try_eval_bits(tcx, body.typing_env(tcx))
-                                                        .is_some_and(|v| v > 0)
-                                                {
-                                                    has_pos_floor_or_add = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if p.ends_with("::saturating_add") || p.ends_with("::checked_add")
-                                    {
-                                        has_pos_floor_or_add = true;
-                                    }
-                                }
-                            }
-                        }
-                        for &(fi, ref fname) in &fields {
-                            if !written_fields.contains(&fi) {
-                                continue;
-                            }
-                            let assumed_positive = entry_hints.iter().any(|h| match h {
-                                ParsedBoundHint::ConstCmp { name, op, val } => {
-                                    let target = format!("self.{fname}");
-                                    let matches_field = name == &target
-                                        || name == &format!("{target}.as_nanos()")
-                                        || name == &format!("{target}.as_millis()")
-                                        || name == &format!("{target}.as_secs()");
-                                    matches_field
-                                        && ((matches!(op, BinOp::Gt) && *val >= 0)
-                                            || (matches!(op, BinOp::Ge) && *val >= 1))
-                                }
-                                _ => false,
+                        if let Some((field, cap)) = capped_duration_update(tcx, body) {
+                            let entry_hints =
+                                extract_entry_bound_hints(tcx, local_def_id, contract_docs);
+                            let name = &fields[field as usize].1;
+                            let positive = entry_hints.iter().any(|hint| {
+                                let ParsedBoundHint::ConstCmp { name: key, op, val } = hint else {
+                                    return false;
+                                };
+                                ["as_nanos", "as_micros", "as_millis", "as_secs"]
+                                    .iter()
+                                    .any(|unit| *key == format!("self.{name}.{unit}()"))
+                                    && (matches!(op, BinOp::Gt) && *val >= 0
+                                        || matches!(op, BinOp::Ge) && *val >= 1)
                             });
-                            let grows = if has_mul {
-                                assumed_positive || has_pos_floor_or_add
-                            } else {
-                                has_pos_floor_or_add
-                            };
-                            backoff_entries.push((fname.clone(), Json::Bool(grows)));
+                            if positive {
+                                backoff_entries.push((
+                                    name.clone(),
+                                    Json::Str(fields[cap as usize].1.clone()),
+                                ));
+                            }
                         }
                     }
                 }
@@ -3986,6 +4246,126 @@ fn extract_state_delta_facts<'tcx>(
             Json::Obj(backoff_entries.into_iter().collect()),
         ),
     ])
+}
+
+/// A positive duration scaled by an integer greater than one grows unless
+/// it saturates. In that case the minimum must equal the supplied cap.
+/// Recognize only straight-line MIR with a single receiver write. Tracking
+/// the cap as well as the destination prevents reuse for a different clause.
+fn capped_duration_update<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<(u32, u32)> {
+    #[derive(Clone, Copy)]
+    enum Value {
+        Field(u32),
+        Scaled(u32),
+        Capped(u32, u32),
+    }
+
+    let receiver = mir::Local::from_usize(1);
+    let field = |p: mir::Place<'tcx>| match p.projection.as_slice() {
+        [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)] if p.local == receiver => {
+            Some(f.as_u32())
+        }
+        _ => None,
+    };
+    let read = |op: &mir::Operand<'tcx>, locals: &HashMap<mir::Local, Value>| {
+        let (mir::Operand::Copy(p) | mir::Operand::Move(p)) = op else {
+            return None;
+        };
+        if p.projection.is_empty() {
+            locals.get(&p.local).copied()
+        } else {
+            field(*p).map(Value::Field)
+        }
+    };
+    let mut locals = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut bb = mir::START_BLOCK;
+    let mut update = None;
+    while seen.insert(bb) {
+        let data = &body.basic_blocks[bb];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
+                    locals.remove(l);
+                }
+                StatementKind::Nop => {}
+                StatementKind::Assign(assign) => {
+                    let (dst, rv) = assign.as_ref();
+                    if dst.local == mir::RETURN_PLACE
+                        && dst.projection.is_empty()
+                        && body.return_ty().is_unit()
+                    {
+                        continue;
+                    }
+                    let Rvalue::Use(src, _) = rv else {
+                        return None;
+                    };
+                    let value = read(src, &locals)?;
+                    if dst.local == receiver {
+                        let Value::Capped(original, cap) = value else {
+                            return None;
+                        };
+                        if update.is_some() || original != field(*dst)? || cap == original {
+                            return None;
+                        }
+                        update = Some((original, cap));
+                    } else if dst.projection.is_empty() {
+                        locals.insert(dst.local, value);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match &data.terminator().kind {
+            TerminatorKind::Return => return update,
+            TerminatorKind::Goto { target } => bb = *target,
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(next),
+                ..
+            } if args.len() == 2 && destination.projection.is_empty() => {
+                let TyKind::FnDef(did, _) = func.ty(body, tcx).kind() else {
+                    return None;
+                };
+                let lhs = read(&args[0].node, &locals)?;
+                let value =
+                    match crate::duration_operation(tcx, *did, destination.ty(body, tcx).ty)? {
+                        crate::DurationOperation::SaturatingMul => {
+                            let Value::Field(idx) = lhs else {
+                                return None;
+                            };
+                            let mir::Operand::Constant(k) = &args[1].node else {
+                                return None;
+                            };
+                            if k.const_.has_non_region_param()
+                                || k.const_.has_aliases()
+                                || k.const_.try_eval_bits(tcx, body.typing_env(tcx))? < 2
+                            {
+                                return None;
+                            }
+                            Value::Scaled(idx)
+                        }
+                        crate::DurationOperation::Min => {
+                            match (lhs, read(&args[1].node, &locals)?) {
+                                (Value::Field(cap), Value::Scaled(idx))
+                                | (Value::Scaled(idx), Value::Field(cap)) => {
+                                    Value::Capped(idx, cap)
+                                }
+                                _ => return None,
+                            }
+                        }
+                    };
+                locals.insert(destination.local, value);
+                bb = *next;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Extract generic source-linked MIR loop-rank facts (#529 G-3) directly from
@@ -4301,7 +4681,10 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
             if steps > 32 {
                 break;
             }
-            if matches!(ret_tags.get(&cur), Some(RetTag::ResultErr)) {
+            if ret_tags
+                .get(&cur)
+                .is_some_and(|t| t.has(RetTagSet::RESULT_ERR))
+            {
                 return true;
             }
             for succ in body.basic_blocks[cur].terminator().successors() {
@@ -4319,6 +4702,7 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
         let data = &body.basic_blocks[bb];
         let TerminatorKind::Call {
             func,
+            args,
             destination,
             target: Some(next_bb),
             ..
@@ -4333,12 +4717,28 @@ pub(crate) fn extract_anti_masking_warnings<'tcx>(
         if !(path.ends_with("::get") || path.ends_with("::get_mut")) {
             continue;
         }
-        let dest_ty = destination.ty(body, tcx).ty;
-        let is_opt = matches!(dest_ty.kind(), TyKind::Adt(adt, _) if {
-            let p = tcx.def_path_str(adt.did());
-            p.ends_with("::Option") || p == "Option"
-        });
-        if !is_opt {
+        // A missing map key is ordinary control flow. Limit this lint to
+        // resolved sequence lookups with an actual Option return type.
+        let Some(receiver) = args.first() else {
+            continue;
+        };
+        let seq_ty = receiver.node.ty(body, tcx).peel_refs();
+        let sequence = match seq_ty.kind() {
+            TyKind::Slice(_) | TyKind::Array(..) => true,
+            TyKind::Adt(adt, _) => matches!(
+                tcx.def_path_str(adt.did()).as_str(),
+                "std::vec::Vec"
+                    | "alloc::vec::Vec"
+                    | "std::collections::VecDeque"
+                    | "alloc::collections::vec_deque::VecDeque"
+            ),
+            _ => false,
+        };
+        if !sequence
+            || !matches!(tcx.crate_name(did.krate).as_str(), "core" | "alloc" | "std")
+            || !matches!(destination.ty(body, tcx).ty.kind(), TyKind::Adt(adt, _)
+                if Some(adt.did()) == tcx.lang_items().option_type())
+        {
             continue;
         }
         // Inspect the continuation block for `Discriminant(destination)` + `SwitchInt`.
@@ -4569,7 +4969,13 @@ pub(crate) fn extract_missing_error_source_fields<'tcx>(
     body: &Body<'tcx>,
 ) -> Vec<String> {
     let def_id = local_def_id.to_def_id();
-    if tcx.item_name(def_id).as_str() != "source" {
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn) {
+        return Vec::new();
+    }
+    if !tcx
+        .opt_item_name(def_id)
+        .is_some_and(|s| s.as_str() == "source")
+    {
         return Vec::new();
     }
     let Some(parent) = tcx.opt_parent(def_id) else {
@@ -4598,7 +5004,7 @@ pub(crate) fn extract_missing_error_source_fields<'tcx>(
     if return_blocks.is_empty()
         || !return_blocks
             .iter()
-            .all(|bb| matches!(ret_tags.get(bb), Some(RetTag::OptionNone)))
+            .all(|bb| ret_tags.get(bb).is_some_and(|t| t.is_only(RetTagSet::OPTION_NONE)))
     {
         return Vec::new();
     }
@@ -4635,10 +5041,10 @@ pub(crate) fn collect_defaulted_error_source_omissions<'tcx>(tcx: TyCtxt<'tcx>) 
             continue;
         }
         // Skip impls that explicitly define `fn source` (already checked per-function above).
-        let defines_source = imp
-            .items
-            .iter()
-            .any(|it| tcx.item_name(it.owner_id.def_id.to_def_id()).as_str() == "source");
+        let defines_source = imp.items.iter().any(|it| {
+            tcx.opt_item_name(it.owner_id.def_id.to_def_id())
+                .is_some_and(|s| s.as_str() == "source")
+        });
         if defines_source {
             continue;
         }

@@ -30,7 +30,8 @@ The entire repository is 100% native Rust with zero Python code or runtime depen
 | [End-to-End User Flows](docs/user-flows.md) | Day-0 bootstrap, author loop, bounded PR CI, release complete-coverage gate, and M2 executable assurance walkthroughs. |
 | [CLI Reference](docs/cli.md) | Complete command, flag, output format (`human`/`table`/`json`/`markdown`/`sarif`), container delegation, and exit-code reference for `contracts`, `cargo contracts`, and `xtask`. |
 | [`contracts.toml` & `boundaries.toml` Reference](docs/contracts-toml.md) | Strict `deny_unknown_fields` manifest schemas, profile declarations, budget enforcement, and fail-closed boundary registry rules. |
-| [Verification Coverage Metrics](docs/verification-metrics.md) | Standard 5-axis verification scorecard (Breadth, Depth L0–L4, 3-Tier Progress, Trust/Closure, Integrity/Budgets) and reporting rules for C++ and Rust repositories. |
+| [Behavioral Expectations](docs/expectations.md) | Specify required behavior, check independent review and replay contract implication proofs. |
+| [Verification Coverage Metrics](docs/verification-metrics.md) | Standard 6-axis verification scorecard (Breadth, Depth L0–L4, 3-Tier Progress, Trust/Closure, Integrity/Budgets, Specification Adequacy) and reporting rules for C++ and Rust repositories. |
 | [Packaging & Compatibility](docs/packaging.md) | Installing `contracts`, `cargo-contracts`, `cpp-contracts-macros`, and `cpp-contracts-rustc-driver`. |
 | [Downstream CI Adoption](docs/downstream-ci.md) | Copyable C++ and Rust downstream CI lanes, measured cold/warm budgets, and warm-cache vs. immutable evidence separation. |
 | [Pinned Development Environment](environment/README.md) | Digest-pinned proof toolchain container (`environment/toolchain.lock.json`) containing Clang 22.1.8, Rattle, AnTT, `antt-core`, and Bazel. |
@@ -93,3 +94,20 @@ Initial C++ target profiles are Linux x86-64, C++23/26 and dev/debug/release; Ru
 ## License
 
 [Apache License 2.0](LICENSE).
+
+### Checking derive macros in a Rust workspace
+
+Run `contracts --root . verify-macros --dep demo_macros=demo-macros --derive demo_macros::MyDerive --target-dir build/probes`.
+The dependency key is the Rust import alias. The package name comes from the
+dependency manifest. Each temporary crate starts with a copy of the workspace
+lockfile when available. Cargo can update that copy offline without modifying
+the workspace. The optional target directory reuses compiled dependencies
+across runs. Configure supported field types and attributes in `[proc_macros]`
+in `contracts.toml`. Probe results describe compilation of the generated code.
+
+To check generated methods too, run the command inside the proof environment
+with `--container never` and append `--verify-expanded-mir --driver-bin <path>`.
+For every probe that compiles, this runs fresh source verification with the
+pinned driver and embeds the verification receipt in the JSON report.
+Methods without contracts can compile and still be unproved. A failed probe
+or proof returns exit code 1. A verifier or receipt error returns 2.

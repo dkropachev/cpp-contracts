@@ -1,4 +1,4 @@
-//! Live CLI handler for `contracts scorecard` (5-axis verification coverage
+//! Live CLI handler for `contracts scorecard` (6-axis verification coverage
 //! scorecard, `docs/verification-metrics.md`).
 
 use contracts_boundaries::load_registry;

@@ -1,4 +1,4 @@
-//! Five-axis verification coverage scorecard builder, baseline comparator,
+//! Six-axis verification coverage scorecard builder, baseline comparator,
 //! and Markdown / table / JSON renderers (`docs/verification-metrics.md`).
 //!
 //! Language-agnostic across C++ (Seastar) and Rust (`scylla-rust-driver`)
@@ -162,10 +162,11 @@ pub struct IntegrityMetrics {
     pub vc_refutation_summary: Option<VcRefutationSummary>,
 }
 
-/// Sealed 5-axis verification coverage scorecard.
+/// Sealed 6-axis verification coverage scorecard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationScorecard {
+    pub adequacy: contracts_schema::expectations::Adequacy,
     pub schema_version: u32,
     pub kind: String,
     pub project_name: String,
@@ -358,7 +359,7 @@ fn attach_vc_refutation_summary(
     }
 }
 
-/// Build a canonical 5-axis `VerificationScorecard` from a verification JSON
+/// Build a canonical 6-axis `VerificationScorecard` from a verification JSON
 /// report (`cpp-full-verification-report`, `coverage-gate-report`,
 /// or generic/Rust verification report), optional M2 matrix JSON report,
 /// optional VC refutation benchmark JSON report (`vc-refutation-benchmark-report`),
@@ -1008,6 +1009,12 @@ pub fn build_scorecard_from_reports(
     let checked_definitions = checked_targets.saturating_sub(l0_declaration_only);
 
     let mut card = VerificationScorecard {
+        adequacy: gate
+            .pointer("/expectations/adequacy")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default(),
         schema_version: SCORECARD_SCHEMA_VERSION,
         kind: SCORECARD_KIND.to_string(),
         project_name: inferred_name,
@@ -1832,6 +1839,7 @@ fn build_rust_verification_scorecard(
         .find_map(|s| s.source_revision.clone());
 
     let mut card = VerificationScorecard {
+        adequacy: Default::default(),
         schema_version: SCORECARD_SCHEMA_VERSION,
         kind: SCORECARD_KIND.to_string(),
         project_name: inferred_name,
@@ -2110,6 +2118,31 @@ pub fn compare_scorecards(
         }
     }
 
+    let (now, prior) = (&current.adequacy, &baseline.adequacy);
+    if now.candidates < prior.candidates
+        || now.candidates.saturating_sub(now.approvals)
+            > prior.candidates.saturating_sub(prior.approvals)
+        || now
+            .required_mutations
+            .saturating_sub(now.detected_mutations)
+            > prior
+                .required_mutations
+                .saturating_sub(prior.detected_mutations)
+        || now.accepted < prior.accepted
+        || now.approvals < prior.approvals
+        || now.stale_approvals > prior.stale_approvals
+        || now.source_proved < prior.source_proved
+        || now.implication_proved < prior.implication_proved
+        || now.non_vacuous < prior.non_vacuous
+        || now.satisfiable < prior.satisfiable
+        || now.independent_evidence < prior.independent_evidence
+        || now.executable_proved < prior.executable_proved
+        || now.detected_mutations < prior.detected_mutations
+        || now.unsupported > prior.unsupported
+        || now.conflicts > prior.conflicts
+    {
+        regressions.push("specification adequacy regressed".into());
+    }
     let passed = regressions.is_empty();
     ScorecardComparison {
         baseline_fingerprint: baseline.fingerprint.clone(),
@@ -2140,7 +2173,7 @@ fn fmt_delta(d: isize) -> String {
     }
 }
 
-/// Render the 5-axis scorecard as canonical JSON (including optional baseline diff).
+/// Render the 6-axis scorecard as canonical JSON (including optional baseline diff).
 pub fn render_scorecard_json(
     card: &VerificationScorecard,
     comparison: Option<&ScorecardComparison>,
@@ -2154,7 +2187,7 @@ pub fn render_scorecard_json(
     }
 }
 
-/// Render the 5-axis scorecard as a GitHub-flavored Markdown summary table
+/// Render the 6-axis scorecard as a GitHub-flavored Markdown summary table
 /// matching `docs/verification-metrics.md`.
 pub fn render_scorecard_markdown(
     card: &VerificationScorecard,
@@ -2163,7 +2196,7 @@ pub fn render_scorecard_markdown(
     let mut out = String::new();
     let rev = card.source_revision.as_deref().unwrap_or("unpinned");
     out.push_str(&format!(
-        "## Five-Axis Verification Coverage Scorecard (`{}`, `{}`)\n\n",
+        "## Six-Axis Verification Coverage Scorecard (`{}`, `{}`)\n\n",
         card.project_name, card.language
     ));
     out.push_str(&format!(
@@ -2506,10 +2539,14 @@ pub fn render_scorecard_markdown(
             "| **5. Integrity** | VC Bug Refutation Rate (`vc_bug_refutation_rate`) | {vc_refute_val} |\n",
         ));
     }
+    out.push_str(&format!(
+        "\n### Axis 6 — Specification adequacy\n\n{}\n",
+        json!(card.adequacy)
+    ));
     out
 }
 
-/// Render the 5-axis scorecard as a concise terminal table.
+/// Render the 6-axis scorecard as a concise terminal table.
 pub fn render_scorecard_table(
     card: &VerificationScorecard,
     comparison: Option<&ScorecardComparison>,
@@ -2701,6 +2738,7 @@ pub fn render_scorecard_table(
             lines.push(format!("    REGRESSION: {r}"));
         }
     }
+    lines.push(format!("  6. Adequacy     {}", json!(card.adequacy)));
     lines.join("\n") + "\n"
 }
 
@@ -2845,6 +2883,18 @@ mod tests {
         assert!(md.contains("1. Breadth"));
         assert!(md.contains("2. Depth (L2)"));
         assert!(md.contains("0 / 0"));
+
+        let mut approved = card.clone();
+        approved.adequacy.candidates = 1;
+        approved.adequacy.approvals = 1;
+        approved.adequacy.detected_mutations = 1;
+        approved.adequacy.required_mutations = 1;
+        let mut uncovered = approved.clone();
+        uncovered.adequacy.required_mutations += 1;
+        assert!(!compare_scorecards(&uncovered, &approved).passed);
+        let mut pending = approved.clone();
+        pending.adequacy.candidates += 1;
+        assert!(!compare_scorecards(&pending, &approved).passed);
 
         // Baseline regression detection
         let mut worse = card.clone();

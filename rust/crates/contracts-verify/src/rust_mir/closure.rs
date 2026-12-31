@@ -195,6 +195,7 @@ pub fn propagate_unwind_exits(
     extractions: &[&RustExtractionReport],
     dep_qualified_names: &BTreeSet<String>,
 ) -> usize {
+    let mut unwind_set = BTreeSet::new();
     let mut graph = Graph::new();
     for report in extractions {
         for raw in &report.extraction.functions {
@@ -206,11 +207,21 @@ pub fn propagate_unwind_exits(
                 ..Default::default()
             };
             collect_closure_info(&raw.mir_safety, &mut info);
+            // A failed panic-free contract has no unwind boundary. Preserve
+            // the explicit external risk when analyzing its callers anyway.
+            super::structural::visit_mir_summaries(&raw.mir_safety, &mut |body| {
+                if super::structural::external_panic_calls(body)
+                    .next()
+                    .is_some()
+                {
+                    unwind_set.insert(raw.qualified_name.clone());
+                }
+            });
             graph.insert(&raw.qualified_name, info);
         }
     }
 
-    let mut unwind_set: BTreeSet<String> = BTreeSet::new();
+
     let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
         verdict_indices
@@ -260,7 +271,7 @@ pub fn propagate_unwind_exits(
                         category: "third_party".to_string(),
                         reason: "unwind-safety-not-panic-freedom".to_string(),
                         assumption_text: format!(
-                            "--verify-dep function transitively calls exits(unwind) callee `{bad_callee}`; panic-freedom remains unproved"
+                            "--verify-dep function transitively calls potentially unwinding callee `{bad_callee}`; panic-freedom remains unproved"
                         ),
                     });
                 } else {
@@ -268,7 +279,7 @@ pub fn propagate_unwind_exits(
                     v.theorem_names.clear();
                     v.antt_receipt = None;
                     let msg = format!(
-                        "inter-procedural unwind violation: panic-free contract calls exits(unwind) callee `{bad_callee}`"
+                        "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
                     );
                     match v.diagnostic {
                         Some(ref mut d) if !d.is_empty() => {
@@ -773,6 +784,37 @@ pub fn verify_call_site_preconditions(
     violated_count
 }
 
+/// Normalize lifetime tokens inside qualified Rust paths (e.g. `FrameSlice::<'frame>::read`
+/// and `FrameSlice::<'_>::read` both become `FrameSlice::<'_>::read`) so caller-side and
+/// callee-side MIR paths match regardless of local lifetime parameter names.
+fn normalize_path_lifetimes(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\''
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            // Don't rewrite char literals like `'a'`
+            if bytes.get(j) != Some(&b'\'') {
+                out.push_str("'_");
+                i = j;
+                continue;
+            }
+        }
+        let ch = path[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// WS-5: Inter-procedural `Iterator::next` error-loop progress check.
 ///
 /// When an `Iterator::next` returning `Option<Result<_, _>>` returns `Some(Err(_))`
@@ -793,7 +835,7 @@ pub fn verify_iterator_error_progress(
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                err_preserving_callees.insert(raw.qualified_name.clone());
+                err_preserving_callees.insert(normalize_path_lifetimes(&raw.qualified_name));
             }
         }
     }
@@ -835,7 +877,7 @@ pub fn verify_iterator_error_progress(
             }
             if callee_names
                 .iter()
-                .all(|c| err_preserving_callees.contains(*c))
+                .all(|c| err_preserving_callees.contains(&normalize_path_lifetimes(c)))
             {
                 let msg = format!(
                     "non-advancing Iterator::next: Some(Err(_)) path delegates only to receiver-preserving helper(s) [{}], causing infinite error loops",
@@ -1278,6 +1320,41 @@ mod tests {
     }
 
     #[test]
+    fn explicit_external_panic_reaches_callers_of_a_failed_body() {
+        let report = mk_report(
+            "app",
+            vec![
+                mk_raw_fn(
+                    "app::worker",
+                    json!({"coroutine_bodies": [{"mir_safety": {
+                        "extern_boundaries": {"may_panic_calls": ["runtime::start"]}
+                    }}]}),
+                ),
+                mk_raw_fn(
+                    "app::build",
+                    json!({"closures": [{"mir_safety": {
+                        "callee_qualified_names": ["app::worker"]
+                    }}]}),
+                ),
+            ],
+        );
+        let mut verdicts = vec![
+            mk_verdict("app::worker", ProofStatus::Violated, None),
+            mk_verdict("app::build", ProofStatus::Proved, None),
+        ];
+        assert_eq!(
+            propagate_unwind_exits(&mut verdicts, &[&report], &BTreeSet::new()),
+            1
+        );
+        assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        assert!(verdicts[1]
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("app::worker"));
+    }
+
+    #[test]
     fn propagate_unwind_exits_fails_panic_free_callers_across_workspace_and_deps() {
         let rep_ws = mk_report(
             "app",
@@ -1544,7 +1621,7 @@ mod tests {
             "frame",
             vec![
                 mk_raw_fn(
-                    "frame::FrameSlice::read_cql_bytes",
+                    "frame::FrameSlice::<'frame>::read_cql_bytes",
                     json!({
                         "iterator_progress": {
                             "is_result_iterator_next": false,
@@ -1571,7 +1648,7 @@ mod tests {
                         "iterator_progress": {
                             "is_result_iterator_next": true,
                             "stalls_on_err": false,
-                            "err_path_mut_callees": ["frame::FrameSlice::read_cql_bytes"],
+                            "err_path_mut_callees": ["frame::FrameSlice::<'_>::read_cql_bytes"],
                             "any_err_preserves_receiver": false
                         }
                     }),
@@ -1590,7 +1667,7 @@ mod tests {
             ],
         );
         let mut verdicts = vec![
-            mk_verdict("frame::FrameSlice::read_cql_bytes", ProofStatus::Proved, None),
+            mk_verdict("frame::FrameSlice::<'frame>::read_cql_bytes", ProofStatus::Proved, None),
             mk_verdict("frame::FrameSlice::read_cql_bytes_advancing", ProofStatus::Proved, None),
             mk_verdict("frame::BytesSeqIter::next_buggy", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
             mk_verdict("frame::BytesSeqIter::next_fixed", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),

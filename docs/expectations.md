@@ -1,0 +1,48 @@
+# Behavioral expectations
+
+An expectation describes behavior that an independently reviewed contract must guarantee. A passing source check alone cannot authorize a release. Both `contracts gate` and the gate inside `contracts cpp verify` check the live inventory, the integration baseline and all named profiles. The report preserves the earlier checks in `source_verdict`. Use the final verdict and exit code for release decisions.
+
+## Target inputs
+
+Store the inventory in `contracts/expectations.json` in the target repository. Set `repository` to its GitHub owner and repository name separated by a slash. Each entry of the nonempty `expectations` array has the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `behavior` | Unique stable identifier and human-readable requirement |
+| `profiles` | Nonempty list of applicable profile IDs from `contracts.toml` |
+| `evidence` | Nonempty list of repository-relative files supporting the requirement independently of the implementation and sidecar |
+| `assumptions`, `trigger`, `property` | Boolean expressions in the contract language. Assumptions form a conjunction. The trigger selects the required domain. |
+| `exclusions` | Human-reviewed scope limitations. They do not add logical premises. |
+| `binding` | Function or transition scope as described below |
+| `required_mutations` | Required negative controls. Use an empty list only if none apply. |
+| `require_executable` | Block release until executable preservation is established when true. |
+
+For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Use the exact source path and definition binding of a ready sidecar target. Keep scalar sidecars and project flags in the reviewed checkout. External contract overlays cannot establish this binding. The verifier resolves the configured compile database entry when present. Otherwise it applies the C++ project's common and mode flags when configured. It extracts the definition with Clang and lowers a fresh CFG. The supported fragment covers acyclic scalar functions with a normal result. Parameters must retain their entry values and cannot use the reserved name `result`. The internal gate uses the same per-profile compile databases as the enclosing verification run. The verifier rejects unsupported effects, ambiguous definitions and missing profiles.
+
+For a `transition` binding, supply `kind`, `variables` mapping names to `bool` or `integer`, `operations` and `fairness`. Validation searches for concrete valuations that satisfy and falsify the observation under the assumptions, fairness predicates and trigger. Failure to find either witness within the search budget blocks validation. These valuations describe the specification alone. Transition correspondence, temporal progress and executable preservation remain unsupported in the expectation gate. A requested proof of any of them blocks release.
+
+When running `contracts gate` on saved reports, supply the original `--compile-commands` file or `--cmake-build-dir` tree if the database is outside the configured profile path. For scalar checks the gate verifies the database digest from each source report before and after assessment.
+
+## Review and acceptance
+
+1. Run `contracts expectations inventory` to inspect each entry and its review digest. Discovery scans independently attributed, RFC and regression postconditions separately from the manifest. Matching source, sidecar and binding IDs identify review leads. Inferred clauses earn no discovery credit.
+2. Run `contracts expectations validate` and `contracts expectations prove` to inspect witnesses, domain inclusion, contract implication and implementation proofs. A candidate can be checked before merge.
+3. Submit the inventory and evidence in a target-repository PR. An authorized human other than the author must approve the reviewed head. Preserve the reviewed and merge Git objects in the CI clone.
+4. Trusted integration supplies an absolute path outside the checkout in `CONTRACTS_EXPECTATION_BASELINE`. Protect both this environment variable and the file from changes by the candidate. The file is JSON with `repository`, `authorized_reviewers` (GitHub logins) and `accepted` (an object keyed by expectation ID). Each record contains numeric `pull_request` and `review_id`, the inventory review digest as `digest`, full `reviewed_commit` and `merge_commit` SHAs, `author`, `reviewer`, `reviewer_type` set to `User` and `state` set to `APPROVED`.
+5. Run `contracts expectations approvals` with Git and an authenticated `gh` on PATH. The verifier checks the merged PR, effective review, merge ancestry, profile definitions, manifest entry and evidence bytes. Changes to semantics, scope, evidence or retirement need a new review and trusted baseline update. Implementation edits trigger fresh extraction.
+6. Run `contracts expectations verify` for approval, proofs and mandatory controls together. CI must also run the complete coverage gate.
+
+## Evidence and replay
+
+For a scalar function the verifier seeks concrete witnesses for the triggered assumptions, contract consistency and a violation of the observation without the contract. It separately proves that the triggered domain implies the contract preconditions and that the postconditions imply the observation. The implication treats the result as an independent symbolic variable. The implementation must satisfy the contract on its own domain. Both AnTT kernels check the generated propositions with zero axioms and holes.
+
+For each scalar control, put a JSON object with string fields `before` and `after` in a file named by `required_mutations`. The first string must occur exactly once in the source. Run `contracts expectations mutate`. A temporary Clang filesystem overlay applies the edit to the full translation unit. Only a rechecked counterexample to the expectation earns credit. A surviving mutation, compiler error, stale edit or unsupported translation blocks the control. All applicable profiles must detect it.
+
+Completed assessments write JSON. Invalid input and replay mismatches produce diagnostics on standard error and exit with code 2. Replay repeats the same stage with live inputs and compares the complete result.
+
+```sh
+contracts expectations validate > validation.json
+contracts expectations validate --replay validation.json
+```
+
+Exit code 0 means the requested stage passed. Exit code 1 indicates incomplete coverage or a failed obligation. Exit code 2 indicates malformed inputs, integrity errors or a replay mismatch. A successful replay of a blocked assessment preserves exit code 1.

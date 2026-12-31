@@ -162,6 +162,11 @@ enum BranchResult {
 /// Prove or refute `vc` (`vc.premises => vc.goal`) by checking satisfiability of
 /// `vc.premises && !vc.goal`.
 pub fn solve_vc(vc: &VerificationCondition, options: &SolverOptions) -> VcOutcome {
+    if !VcExpr::quantifier_budget_ok(vc.premises.iter().chain([&vc.goal])) {
+        return VcOutcome::Unknown {
+            reason: "quantifier expansion exceeds the symbolic expression budget".into(),
+        };
+    }
     let goal_simp = vc.goal.simplify();
     if goal_simp == VcExpr::BoolLit(true) {
         return VcOutcome::Proved(ProofCertificate {
@@ -282,11 +287,28 @@ impl SolverLowerer {
     }
 
     fn fresh_int(&mut self, prefix: &str) -> VcExpr {
-        let id = self.next_aux;
-        self.next_aux += 1;
-        let name = format!("__aux_{prefix}_{id}");
-        self.vars.insert(name.clone(), VcType::math_int());
-        VcExpr::var(name, VcType::math_int())
+        loop {
+            let name = format!("__aux_{prefix}_{}", self.next_aux);
+            self.next_aux += 1;
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.vars.entry(name.clone())
+            {
+                slot.insert(VcType::math_int());
+                return VcExpr::var(name, VcType::math_int());
+            }
+        }
+    }
+
+    // Each wrap uses its inputs in a comparison and two alternative results.
+    // Bind nested piecewise expressions once to keep a chain of sums linear
+    // in size before DPLL's branch budget takes effect.
+    fn wrap_operand(&mut self, operand: VcExpr) -> VcExpr {
+        if !contains_ite(&operand) {
+            return operand;
+        }
+        let value = self.fresh_int("wrap");
+        self.extra_constraints
+            .push(VcExpr::cmp(CmpOp::Eq, value.clone(), operand));
+        value
     }
 
     fn lower_bool(&mut self, expr: &VcExpr) -> VcExpr {
@@ -627,7 +649,9 @@ impl SolverLowerer {
                 // Exact piecewise linear encoding of unsigned wrapping `+` and `-`!
                 if overflow == OverflowMode::Modulo2Bits && !signed {
                     if let Some(b) = bits {
-                        if b <= 64 {
+                        if b <= 64 && matches!(op, ArithOp::Add | ArithOp::Sub) {
+                            let l = self.wrap_operand(l);
+                            let r = self.wrap_operand(r);
                             let modulus = 1i128 << b;
                             let ty = VcType::machine_int(b, false);
                             match op {
@@ -661,7 +685,7 @@ impl SolverLowerer {
                                     }
                                     .simplify();
                                 }
-                                _ => {}
+                                _ => unreachable!(),
                             }
                         }
                     }
@@ -3335,4 +3359,68 @@ fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
     } else {
         Some(q)
     }
+}
+
+#[test]
+fn nested_wrap_lowering_retains_one_definition_per_intermediate() {
+    let ty = VcType::machine_int(32, false);
+    let x = VcExpr::var("__aux_wrap_0", ty.clone());
+    for op in [ArithOp::Add, ArithOp::Sub] {
+        let mut lowerer =
+            SolverLowerer::new(&BTreeMap::from([("__aux_wrap_0".into(), ty.clone())]));
+        let chain = (1..19).fold(x.clone(), |lhs, _| VcExpr::Arith {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(VcExpr::int_lit(1)),
+            bits: Some(32),
+            signed: false,
+            overflow: OverflowMode::Modulo2Bits,
+        });
+        let result = lowerer.lower_term(&chain);
+        assert!(matches!(result, VcExpr::Ite { .. }));
+        assert_eq!(lowerer.extra_constraints.len(), 17);
+        assert_eq!(lowerer.vars["__aux_wrap_0"], ty);
+        assert_eq!(lowerer.vars.len(), 18);
+    }
+}
+
+#[test]
+fn nested_quantifiers_exceed_the_combined_budget_before_substitution() {
+    let int = |name: &str| VcExpr::var(name, VcType::math_int());
+    let nested = |width| {
+        let sum = VcExpr::add_math(int("i"), VcExpr::add_math(int("j"), int("k")));
+        let predicate = VcExpr::cmp(CmpOp::Le, sum, int("x"));
+        ["k", "j", "i"]
+            .into_iter()
+            .fold(predicate, |body, var| VcExpr::Forall {
+                var: var.into(),
+                lower: Box::new(VcExpr::int_lit(0)),
+                upper: Box::new(VcExpr::int_lit(width)),
+                inclusive: false,
+                body: Box::new(body),
+            })
+    };
+    let small = nested(2);
+    assert!(VcExpr::quantifier_budget_ok([&small]));
+    assert!(matches!(small.simplify(), VcExpr::And(_)));
+
+    let goal = nested(64);
+    assert!(!VcExpr::quantifier_budget_ok([&goal]));
+    assert_eq!(goal.simplify(), goal);
+    let vc = VerificationCondition {
+        id: "nested".into(),
+        kind: VcKind::Assertion,
+        description: "nested finite quantifiers".into(),
+        clause_text: goal.to_string(),
+        source_span: None,
+        cfg_path: vec![BlockId(0)],
+        free_vars: BTreeMap::from([("x".into(), VcType::math_int())]),
+        premises: vec![],
+        goal,
+        observed_exprs: BTreeMap::new(),
+    };
+    assert!(matches!(
+        solve_vc(&vc, &SolverOptions::default()),
+        VcOutcome::Unknown { reason } if reason.contains("quantifier expansion")
+    ));
 }

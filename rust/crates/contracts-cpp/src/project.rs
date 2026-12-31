@@ -6,6 +6,7 @@
 //! dynamically from the target repository's `contracts/` directory rather than
 //! hardcoded inside `contracts-cpp`.
 
+use contracts_frontend_cpp::compile_commands::ProfileSpec;
 use contracts_schema::{
     read_regular_to_string, reject_symlink_ancestors, strict_contained_path, ContractsConfig,
     VerifiedDependencySpec,
@@ -13,7 +14,7 @@ use contracts_schema::{
 use contracts_sidecar::subsystem_for_relpath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::CppError;
 
@@ -580,7 +581,87 @@ pub fn is_c_profile(profile: &str) -> bool {
     contracts_frontend_cpp::is_c_dialect(clean)
 }
 
+/// Resolve the database shared by source extraction and expectation replay.
+/// Projects with no scalar bindings may use isolated probes without generating
+/// any of the build directories listed in contracts.toml.
+pub(crate) fn profile_database(
+    root: &Path,
+    contracts_root: &Path,
+    profile: &str,
+    builds: Option<&Path>,
+    explicit: Option<&Path>,
+) -> Result<Option<PathBuf>, CppError> {
+    use contracts_schema::expectations::{Binding, MANIFEST};
+    if let Some(dir) = builds {
+        return Ok(Some(strict_contained_path(dir, &format!("{profile}/compile_commands.json"))?));
+    }
+    if let Some(db) = explicit {
+        reject_symlink_ancestors(db, None)?;
+        return Ok(Some(db.to_owned()));
+    }
+    let manifest = root.join(MANIFEST);
+    if !manifest.try_exists().map_err(|source| CppError::Io { path: manifest, source })? {
+        return Ok(None);
+    }
+    let inventory = contracts_sidecar::expectations::inventory(root).map_err(CppError::Project)?;
+    if !inventory.expectations.iter().any(|e| {
+        matches!(e.binding, Binding::Function { .. }) && e.profiles.iter().any(|p| p == profile)
+    }) {
+        return Ok(None);
+    }
+    let cfg = contracts_schema::load_config(&strict_contained_path(contracts_root, "contracts.toml")?)?;
+    match cfg.profiles.get(profile).and_then(|p| p.compile_commands.as_deref()) {
+        Some(file) => Ok(Some(strict_contained_path(root, file)?)),
+        None => Ok(None),
+    }
+}
+
+/// Prefer the declared dialect, mode and target over profile naming conventions.
+pub(crate) fn profile_spec(root: &Path, profile: &str) -> Result<ProfileSpec, CppError> {
+    let path = root.join("contracts.toml");
+    let config = if path.try_exists().map_err(|source| CppError::Io {
+        path: path.clone(),
+        source,
+    })? {
+        contracts_schema::load_config(&path)?.profiles.remove(profile)
+    } else {
+        None
+    };
+    let (dialect, mode) = ProfileSpec::resolve_settings(
+        profile,
+        config.as_ref().and_then(|c| c.std.as_deref()),
+        config.as_ref().and_then(|c| c.mode.as_deref()),
+    );
+    let mut spec = ProfileSpec::new(profile, dialect, mode, ProfileSpec::default_mode_flags(mode));
+    spec.target_triple = config.and_then(|c| c.target_triple).unwrap_or_default();
+    Ok(spec)
+}
+
 impl CppProjectConfig {
+    /// Resolve scalar probes through the same configuration as ordinary source probes.
+    /// Minimal repositories without a C++ manifest use contracts.toml alone.
+    pub fn expectation_flags(
+        &self,
+        root: &Path,
+        contracts_root: &Path,
+        cfg: &ContractsConfig,
+    ) -> Result<BTreeMap<String, Vec<String>>, CppError> {
+        if !root.join(contracts_schema::expectations::MANIFEST).exists() {
+            return Ok(BTreeMap::new());
+        }
+        let root = root.canonicalize().map_err(|e| CppError::Project(e.to_string()))?;
+        let mut result = BTreeMap::new();
+        for profile in self.declared_profiles(cfg) {
+            let mut flags = self.profile_flags(contracts_root, &profile)?;
+            for dir in [&root, &root.join("include"), &root.join("src")] {
+                flags.push("-I".into());
+                flags.push(dir.display().to_string());
+            }
+            result.insert(profile, flags);
+        }
+        Ok(result)
+    }
+
     /// Load `<contracts_root>/contracts/cpp-project.toml` (or `<contracts_root>/cpp-project.toml`
     /// for external `--contracts-dir` overlays) if present, or return generic
     /// defaults for minimal C/C++ repositories that only ship `contracts.toml`.
@@ -659,10 +740,9 @@ impl CppProjectConfig {
                 "unknown declared profile `{profile}`"
             )));
         }
-        let (raw_std_part, mode) = profile
-            .rsplit_once('-')
-            .ok_or_else(|| CppError::Project(format!("invalid profile `{profile}`")))?;
-        let std_part = raw_std_part.strip_prefix("c-").unwrap_or(raw_std_part);
+        let spec = profile_spec(contracts_root, profile)?;
+        let mode = spec.mode.as_str();
+        let std_part = spec.dialect.as_str();
 
         let mut args = Vec::new();
         if let Some(common_file) = &self.profile_flags.common_file {
@@ -702,9 +782,15 @@ impl CppProjectConfig {
             }
         }
 
+        if !spec.target_triple.is_empty() {
+            let target = format!("--target={}", spec.target_triple);
+            if args.iter().rev().find(|arg| arg.starts_with("--target=")) != Some(&target) {
+                args.push(target);
+            }
+        }
         if let Some(ver) = std_part.strip_prefix("c++") {
             args.push(format!("{}{ver}", self.profile_flags.std_flag_prefix));
-        } else {
+        } else if !std_part.is_empty() {
             args.push(format!("-std={std_part}"));
         }
         Ok(args)

@@ -35,7 +35,7 @@ use contracts_incremental::obligations::{
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
-    AnnotationStatus, TheoremStrength,
+    AnnotationStatus, ProofStatus, TheoremStrength,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
@@ -46,8 +46,9 @@ use contracts_verify::{
         CppExitViolation,
     },
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
-        CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
+        audit_cpp_functional, build_cpp_functional_project, verify_live_cpp_functional,
+        CppFunctionalAuditOutcome, CppFunctionalObligation, CppFunctionalUnverified,
+        CppFunctionalViolation,
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
@@ -365,12 +366,16 @@ pub(crate) fn verify_dep_paths_replay(
     Ok(())
 }
 
-/// Derive minimal targeted Clang `-ast-dump-filter` substrings covering all
-/// `targets` without ever falling back to a massive unfiltered `TranslationUnitDecl`.
+/// Semantic proofs need the complete lexical context. An empty filter streams
+/// the TU once, still parsing only matching top-level declaration chunks.
+/// Keep the narrower exit-only probes for translation units without postconditions.
 fn ast_dump_filters_for_targets(
     project: &CppProjectConfig,
     targets: &[&TargetBlock],
 ) -> BTreeSet<String> {
+    if targets.iter().any(|t| !t.ensures().is_empty() || !t.ensures_on_throw().is_empty()) {
+        return BTreeSet::from([String::new()]);
+    }
     let primary = project.probes.primary_namespace_filter.as_str();
     let mut filters = BTreeSet::new();
     for t in targets {
@@ -413,6 +418,9 @@ fn ast_dump_filters_for_targets(
 }
 
 fn target_matches_filter(project: &CppProjectConfig, t: &TargetBlock, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
     let primary = project.probes.primary_namespace_filter.as_str();
     let q = t.qualified_name.as_str();
     let q_no_anon = q.strip_prefix("(anonymous)::").unwrap_or(q);
@@ -507,7 +515,8 @@ fn run_source_tu_exits(
             &pass_targets,
             collect_defs_rel,
         )
-        .map_err(fail)?;
+        .map_err(fail)?
+        .with_streamed_abi(flags);
         let status = child.wait().map_err(fail)?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -538,6 +547,44 @@ fn run_source_tu_exits(
         cross_tu_defs,
         compile_db_args: None,
     })
+}
+
+fn unique_tu_command<'a>(
+    source: &str,
+    entries: Option<&[&'a CompileCommandEntry]>,
+) -> Result<Option<&'a CompileCommandEntry>, CppError> {
+    match entries {
+        None => Ok(None),
+        Some([command]) => Ok(Some(*command)),
+        Some(_) => Err(fail(format!("ambiguous compilation commands for {source}"))),
+    }
+}
+
+/// Clang writes relative dependencies against the command's working directory.
+pub(crate) fn compile_db_dependencies(
+    root: &Path,
+    work_dir: &Path,
+    dep: &Path,
+    target: &str,
+) -> Result<BTreeMap<String, String>, CppError> {
+    let mut tu_deps = BTreeMap::new();
+    let dep_text = contracts_schema::read_regular_to_string(dep)?;
+    for raw_dep in parse_make_depfile(&dep_text, target).map_err(fail)? {
+        let p = Path::new(&raw_dep);
+        let resolved = if p.is_absolute() {
+            p.canonicalize().map_err(fail)?
+        } else {
+            work_dir.join(p).canonicalize().map_err(fail)?
+        };
+        let key = resolved
+            .strip_prefix(root)
+            .unwrap_or(&resolved)
+            .display()
+            .to_string();
+        let sha = sha256_file(&resolved)?;
+        tu_deps.insert(key, sha);
+    }
+    Ok(tu_deps)
 }
 
 /// Extract AST exit & functional summaries directly for a C / `compile_commands.json`
@@ -631,7 +678,8 @@ fn run_compile_db_tu_exits(
             &pass_targets,
             collect_defs_rel,
         )
-        .map_err(fail)?;
+        .map_err(fail)?
+        .with_streamed_abi(&tu_args);
         let status = child.wait().map_err(fail)?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -640,22 +688,7 @@ fn run_compile_db_tu_exits(
             )));
         }
         if pass_idx == 0 {
-            let dep_text = contracts_schema::read_regular_to_string(&dep)?;
-            for raw_dep in parse_make_depfile(&dep_text, "c_exits:").map_err(fail)? {
-                let p = Path::new(&raw_dep);
-                let resolved = if p.is_absolute() {
-                    p.canonicalize().map_err(fail)?
-                } else {
-                    work_dir.join(p).canonicalize().map_err(fail)?
-                };
-                let key = resolved
-                    .strip_prefix(root)
-                    .unwrap_or(&resolved)
-                    .display()
-                    .to_string();
-                let sha = sha256_file(&resolved)?;
-                tu_deps.insert(key, sha);
-            }
+            tu_deps.extend(compile_db_dependencies(root, work_dir, &dep, "c_exits:")?);
         }
         summaries.extend(pass_out.summaries);
         target_mangled_names.extend(pass_out.target_mangled_names);
@@ -688,6 +721,63 @@ struct CrossTuLink {
     def_file: String,
     def_line: u64,
     def_source_sha256: String,
+}
+
+/// Preserve the concrete model separately from the human-facing diagnostic.
+/// A refuted target earns no functional or executable proof.
+pub(crate) fn refuted_target(
+    target_id: String,
+    qualified_name: String,
+    counterexample: Box<contracts_verify::vc::ConcreteCounterexample>,
+    counterexamples: &mut BTreeMap<String, Box<contracts_verify::vc::ConcreteCounterexample>>,
+) -> CppFunctionalUnverified {
+    let diagnostic = format!(
+        "semantic VC {} refuted for {qualified_name}: {}",
+        counterexample.vc_id, counterexample.explanation
+    );
+    counterexamples.insert(target_id.clone(), counterexample);
+    CppFunctionalUnverified {
+        target_id,
+        qualified_name,
+        proof_status: ProofStatus::Violated,
+        lowering_report: Default::default(),
+        unlowered_clause_count: 0,
+        diagnostic,
+    }
+}
+
+pub(crate) fn replay_refutations(
+    status: &Value,
+    count: &Value,
+    counterexamples: &Value,
+    unverified: &Value,
+) -> Result<(), CppError> {
+    let models: BTreeMap<String, contracts_verify::vc::ConcreteCounterexample> =
+        serde_json::from_value(counterexamples.clone())?;
+    let targets = unverified
+        .as_array()
+        .ok_or_else(|| fail("missing unverified targets"))?;
+    let ids: BTreeSet<_> = targets
+        .iter()
+        .filter(|t| t["proof_status"] == "violated")
+        .map(|t| {
+            t["target_id"]
+                .as_str()
+                .ok_or_else(|| fail("missing refuted target ID"))
+        })
+        .collect::<Result<_, _>>()?;
+    if count != ids.len()
+        || !models.keys().map(String::as_str).eq(ids)
+        || status
+            != if models.is_empty() {
+                "conditional"
+            } else {
+                "violated"
+            }
+    {
+        return Err(fail("inconsistent functional refutations"));
+    }
+    Ok(())
 }
 
 struct VerifiedExitItem<'a> {
@@ -739,23 +829,18 @@ pub(crate) fn verify(
         None => None,
     };
     let compile_db_sha256 = loaded_compile_db.as_ref().map(|db| db.sha256.clone());
-    let (raw_std, mode_str) = profile.rsplit_once('-').unwrap_or((profile, "dev"));
-    let dialect_str = raw_std.strip_prefix("c-").unwrap_or(raw_std);
-    let profile_spec = ProfileSpec::new(
-        profile,
-        dialect_str,
-        mode_str,
-        ProfileSpec::default_mode_flags(mode_str),
-    );
-    let cdb_entries_by_rel: BTreeMap<String, &CompileCommandEntry> = loaded_compile_db
-        .as_ref()
-        .map(|db| {
-            db.entries
-                .iter()
-                .filter_map(|e| e.rel_path.as_ref().map(|r| (r.clone(), e)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut profile_spec = crate::project::profile_spec(contracts_root, profile)?;
+    if profile_spec.target_triple.is_empty() {
+        profile_spec.target_triple = "x86_64-unknown-linux-gnu".to_string();
+    }
+    let mut cdb_entries_by_rel = BTreeMap::<&str, Vec<&CompileCommandEntry>>::new();
+    if let Some(db) = &loaded_compile_db {
+        for command in db.selected_entries(false) {
+            if let Some(rel) = command.rel_path.as_deref() {
+                cdb_entries_by_rel.entry(rel).or_default().push(command);
+            }
+        }
+    }
     // Skip only declaration-only targets (`Kind::Declaration`); targets that
     // already carry implementation facts (`MemberEquation`, `SourceContract`,
     // `FiniteDecision`, `Ownership`, etc.) still need `Kind::Exit`, `Kind::Progress`,
@@ -774,7 +859,7 @@ pub(crate) fn verify(
     let mut header_includes = batch.headers(project);
     let mut header_targets: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
     let mut tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
-    let mut c_tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
+    let mut c_tu_tasks = Vec::new();
     let mut tu_target_index: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
 
     for sc in sidecars {
@@ -799,7 +884,9 @@ pub(crate) fn verify(
                 }
             }
             if !list.is_empty() {
-                c_tu_tasks.push((rel, list));
+                let command =
+                    unique_tu_command(rel, cdb_entries_by_rel.get(rel).map(Vec::as_slice))?;
+                c_tu_tasks.push((rel, list, command));
             }
             continue;
         }
@@ -962,7 +1049,8 @@ pub(crate) fn verify(
                 .ok_or_else(|| fail("failed to capture header exits Clang AST stdout"))?;
             let pass_out =
                 extract_exits_with_defs(root, BufReader::new(stdout), &pass_targets, None)
-                    .map_err(fail)?;
+                    .map_err(fail)?
+                    .with_streamed_abi(&flags);
             let status = child.wait().map_err(fail)?;
             if !status.success() {
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -1034,9 +1122,22 @@ pub(crate) fn verify(
     };
 
     // 2. Parallel per-TU source extraction (`src/**/*.cc`, private `.hh`, and C / compile-DB TUs).
+    let semantic_names: BTreeSet<_> = sidecars.iter()
+        .flat_map(|sc| &sc.target_blocks)
+        .filter(|t| t.effective_profiles.iter().any(|p| p == profile))
+        .filter(|t| !t.ensures().is_empty() || !t.ensures_on_throw().is_empty())
+        .map(|t| normalize_qualified_name_for_cross_tu(&t.qualified_name))
+        .collect();
     let queue = Mutex::new(VecDeque::from(tu_tasks));
     let c_queue = Mutex::new(VecDeque::from(c_tu_tasks));
     let tu_results: Mutex<Vec<Result<TuExitOutput, CppError>>> = Mutex::new(Vec::new());
+    // Drop unused bodies before queuing results from all translation units.
+    let collect = |mut result: Result<TuExitOutput, CppError>| {
+        if let Ok(output) = &mut result {
+            output.cross_tu_defs.retain_live_bodies(&semantic_names);
+        }
+        tu_results.lock().expect("exits TU results").push(result);
+    };
     // Keep in-process Clang JSON AST streaming bounded to 4 threads so peak RSS
     // stays safely under the 4.0 GiB Seastar CI memory budget (`ru_maxrss`).
     let worker_count = 4usize.min(
@@ -1058,13 +1159,12 @@ pub(crate) fn verify(
                 if let Some((rel, targets)) = next_cpp {
                     let res =
                         run_source_tu_exits(root, project, &compiler, &flags, profile, rel, &targets);
-                    tu_results.lock().expect("exits TU results").push(res);
+                    collect(res);
                     continue;
                 }
                 let next_c = c_queue.lock().expect("C exits TU queue").pop_front();
-                if let Some((rel, targets)) = next_c {
+                if let Some((rel, targets, cdb_entry)) = next_c {
                     let cc = c_compiler.as_ref().unwrap_or(&compiler);
-                    let cdb_entry = cdb_entries_by_rel.get(rel).copied();
                     let res = run_compile_db_tu_exits(
                         root,
                         project,
@@ -1076,7 +1176,7 @@ pub(crate) fn verify(
                         rel,
                         &targets,
                     );
-                    tu_results.lock().expect("exits TU results").push(res);
+                    collect(res);
                     continue;
                 }
                 break;
@@ -2002,9 +2102,8 @@ pub(crate) fn verify(
         )));
     }
 
-    // 3d. General L3 functional source-contract verification (`#541`) via
-    // `Structured.antt` + `Bounds.antt` for all concrete-spec implementation bodies
-    // not already carrying `Kind::SourceContract`.
+    // 3d. General L3 source contracts. Keep semantic proofs distinct from
+    // structural audits, including isolated headers without a selected TU.
     let existing_source_contract: BTreeSet<String> = entries
         .iter()
         .filter(|e| e.profile_id == profile && e.facts.contains_key(&Kind::SourceContract))
@@ -2013,18 +2112,44 @@ pub(crate) fn verify(
     let mut func_items: Vec<(usize, CppFunctionalObligation)> = Vec::new();
     let mut func_unverified: Vec<CppFunctionalUnverified> = Vec::new();
     let mut func_violations: Vec<String> = Vec::new();
+    let mut counterexamples = BTreeMap::new();
     let mut func_family_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, item) in verified_items.iter().enumerate() {
         if existing_source_contract.contains(&item.target.bind.id) {
             continue;
         }
         let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
-        match audit_cpp_functional(
-            item.target,
-            &item.summary,
-            is_closed,
-            &item.obligation.matched_boundaries,
-        ) {
+        let (file, digest) = item
+            .cross_tu_def
+            .as_ref()
+            .map_or((&item.sidecar.source_relpath, &item.source_sha256), |d| {
+                (&d.def_file, &d.def_source_sha256)
+            });
+        let result =
+            if loaded_compile_db.is_some() && !cdb_entries_by_rel.contains_key(file.as_str()) {
+                let mut audit = audit_cpp_functional(
+                    item.target,
+                    &item.summary,
+                    is_closed,
+                    &item.obligation.matched_boundaries,
+                );
+                if let Ok(CppFunctionalAuditOutcome::Audited(obl)) = &mut audit {
+                    obl.premises.insert(format!(
+                        "semantic-unsupported:no compilation command for {file}"
+                    ));
+                }
+                audit
+            } else {
+                verify_live_cpp_functional(
+                    item.target,
+                    &item.summary,
+                    is_closed,
+                    &item.obligation.matched_boundaries,
+                    profile,
+                    digest,
+                )
+            };
+        match result {
             Ok(CppFunctionalAuditOutcome::Audited(obl)) => {
                 *func_family_counts
                     .entry(obl.family.as_str().to_string())
@@ -2032,6 +2157,9 @@ pub(crate) fn verify(
                 func_items.push((idx, obl));
             }
             Ok(CppFunctionalAuditOutcome::Unverified(unv)) => {
+                if unv.proof_status == ProofStatus::ToolError {
+                    return Err(fail(unv.diagnostic));
+                }
                 func_unverified.push(unv);
             }
             Ok(CppFunctionalAuditOutcome::NotApplicable) => {}
@@ -2138,9 +2266,11 @@ pub(crate) fn verify(
                 target_id,
                 qualified_name,
                 counterexample,
-            }) => func_violations.push(format!(
-                "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                counterexample.explanation
+            }) => func_unverified.push(refuted_target(
+                target_id,
+                qualified_name,
+                counterexample,
+                &mut counterexamples,
             )),
         }
     }
@@ -2151,14 +2281,45 @@ pub(crate) fn verify(
         )));
     }
 
-    let func_chunk_indices: Vec<(usize, usize, usize)> = func_items
-        .chunks(CHUNK_SIZE)
-        .enumerate()
-        .map(|(chunk_idx, slice)| {
-            let start = chunk_idx * CHUNK_SIZE;
-            (chunk_idx, start, start + slice.len())
-        })
-        .collect();
+    // Keep same-strength obligations adjacent even when target IDs alternate.
+    // Retain the original item index for attaching each theorem to its target.
+    func_items.sort_by_key(|(_, o)| o.theorem_strength);
+    let mut func_targets = Vec::with_capacity(func_items.len());
+    for (idx, o) in &func_items {
+        let item = &verified_items[*idx];
+        func_targets.push(json!({
+            "target_id": item.target.bind.id,
+            "qualified_name": item.target.qualified_name,
+            "source_file": item.sidecar.source_relpath,
+            "source_sha256": item.source_sha256,
+            "cross_tu_def_file": item.cross_tu_def.as_ref().map(|d| &d.def_file),
+            "cross_tu_def_sha256": item.cross_tu_def.as_ref().map(|d| &d.def_source_sha256),
+            "contract_sha256": item.target.block_sha256,
+            "ast_body_sha256": item.summary.ast_body_sha256,
+            "theorem_strength": o.theorem_strength,
+            "functional_sha256": canonical_json_sha256(o)?,
+        }));
+    }
+    let command_digests = compile_db_tu_args
+        .iter()
+        .map(|(file, args)| Ok((file, canonical_json_sha256(args)?)))
+        .collect::<Result<BTreeMap<_, _>, CppError>>()?;
+    let compilation_sha256 = canonical_json_sha256(&(
+        crate::CLANG_SHA256,
+        &flags,
+        &compile_db_sha256,
+        &command_digests,
+        &header_probe_inputs,
+        &source_probes,
+    ))?;
+    let mut func_chunk_indices = Vec::new();
+    let mut start = 0;
+    for group in func_items.chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength) {
+        for chunk in group.chunks(CHUNK_SIZE) {
+            func_chunk_indices.push((func_chunk_indices.len(), start, start + chunk.len()));
+            start += chunk.len();
+        }
+    }
     let func_queue = Mutex::new(VecDeque::from(func_chunk_indices));
     let func_results: Mutex<Vec<ChunkProofResult>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -2174,23 +2335,8 @@ pub(crate) fn verify(
                 let chunk_evidence = json!({
                     "profile": profile,
                     "chunk": chunk_idx,
-                    "targets": slice.iter().map(|(item_idx, o)| {
-                        let it = &verified_items[*item_idx];
-                        json!({
-                            "target_id": o.target_id,
-                            "source_file": it.sidecar.source_relpath,
-                            "source_sha256": it.source_sha256,
-                            "cross_tu_def_file": it.cross_tu_def.as_ref().map(|d| d.def_file.as_str()),
-                            "cross_tu_def_sha256": it.cross_tu_def.as_ref().map(|d| d.def_source_sha256.as_str()),
-                            "contract_sha256": o.block_sha256,
-                            "ast_body_sha256": o.ast_body_sha256,
-                            "family": o.family,
-                            "theorem_strength": o.theorem_strength.as_str(),
-                            "shared_ir_sha256": o.shared_ir_sha256,
-                            "shared_ir_clause_count": o.shared_ir_clauses.len(),
-                            "unlowered_clause_count": o.unlowered_clause_count,
-                        })
-                    }).collect::<Vec<_>>(),
+                    "compilation_sha256": compilation_sha256,
+                    "targets": &func_targets[start..end],
                 });
                 let project_name = format!("cpp_func_c{chunk_idx}");
                 let res = (|| -> Result<(usize, Value, Vec<String>), CppError> {
@@ -2203,7 +2349,7 @@ pub(crate) fn verify(
                         || receipt.tools.antt_sha256 != crate::ANTT_SHA256
                         || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
                         || receipt.dual_kernel.shown_theorems != project.shown_theorems
-                        || receipt.dual_kernel.axioms_none_count != obligations.len()
+                        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
                         || receipt.allow_axioms_used
                         || receipt.allow_holes_used
                     {
@@ -2211,13 +2357,13 @@ pub(crate) fn verify(
                             "C++ L3 functional dual-kernel AnTT chunk {chunk_idx} failed (verdict={:?}, axioms_none={}/{}): {:?}",
                             receipt.verdict,
                             receipt.dual_kernel.axioms_none_count,
-                            obligations.len(),
+                            project.shown_theorems.len(),
                             receipt.elaboration
                         )));
                     }
                     Ok((
                         chunk_idx,
-                        serde_json::to_value(receipt)?,
+                        json!({"receipt": receipt, "inputs": chunk_evidence, "obligations": obligations}),
                         project.shown_theorems,
                     ))
                 })();
@@ -2236,9 +2382,18 @@ pub(crate) fn verify(
         func_chunk_receipts.push(receipt);
         func_theorems.extend(theorems);
     }
-    let mut func_by_item_idx: BTreeMap<usize, (CppFunctionalObligation, String)> = BTreeMap::new();
-    for ((item_idx, obl), thm) in func_items.into_iter().zip(func_theorems) {
-        func_by_item_idx.insert(item_idx, (obl, thm));
+    let mut func_by_item_idx = BTreeMap::new();
+    let mut names = func_theorems.into_iter();
+    for (item_idx, obl) in func_items {
+        let count = obl.vc_results.len().max(1);
+        let theorems = names.by_ref().take(count).collect::<Vec<_>>();
+        if theorems.len() != count {
+            return Err(fail("incomplete functional theorem set"));
+        }
+        func_by_item_idx.insert(item_idx, (obl, theorems));
+    }
+    if names.next().is_some() {
+        return Err(fail("unexpected functional theorem"));
     }
     let structural_ast_audit_count = func_by_item_idx
         .values()
@@ -2253,10 +2408,13 @@ pub(crate) fn verify(
         .map(|u| u.unlowered_clause_count)
         .sum();
     let functional_summary = json!({
+        "targets": func_targets,
         "verified_count": func_by_item_idx.len(),
         "structural_ast_audit_count": structural_ast_audit_count,
         "semantic_vc_proved_count": semantic_vc_proved_count,
         "unverified_target_count": func_unverified.len(),
+        "refuted_count": counterexamples.len(),
+        "counterexamples": counterexamples,
         "unlowered_clause_count": unlowered_clause_count,
         "family_counts": func_family_counts,
         "unverified_targets": func_unverified,
@@ -2601,6 +2759,7 @@ pub(crate) fn verify(
         "compiler": compiler,
         "flags": flags,
         "compile_commands_sha256": compile_db_sha256,
+        "effective_command_digests": command_digests,
         "include_tree_sha256": inc_tree_sha,
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
@@ -2621,8 +2780,8 @@ pub(crate) fn verify(
         "exit_targets_sha256": exit_targets_sha256,
     });
     let report = json!({
-        "status": "conditional",
-        "executable_outcome": "conditional",
+        "status": if counterexamples.is_empty() { "conditional" } else { "violated" },
+        "executable_outcome": "unproved",
         "whole_project_complete": false,
         "evidence": evidence,
         "antt_chunk_receipts": chunk_receipts,
@@ -2832,11 +2991,11 @@ pub(crate) fn verify(
         }
         if let Some((f_obl, f_thm)) = func_by_item_idx.remove(&item_idx) {
             let mut f_claims = BTreeSet::from([
-                f_thm,
                 format!("functional-family:{}", f_obl.family.as_str()),
                 format!("theorem-strength:{}", f_obl.theorem_strength.as_str()),
                 format!("ast-sha256:{}", f_obl.ast_body_sha256),
             ]);
+            f_claims.extend(f_thm);
             if let Some(link) = &item.cross_tu_def {
                 f_claims.insert(format!(
                     "cross-tu-definition:{}:{}",
@@ -3210,22 +3369,49 @@ pub(crate) fn replay(
         return Err(fail("exits replay requires pinned Clang"));
     }
     let ev = &report["evidence"];
-    if ev["flags"] != json!(batch.flags) {
+    if report["executable_outcome"] != "unproved" || report["whole_project_complete"] != false {
+        return Err(fail(
+            "source exit evidence cannot establish executable completeness",
+        ));
+    }
+    let summary = &ev["functional_summary"];
+    replay_refutations(
+        &report["status"],
+        &summary["refuted_count"],
+        &summary["counterexamples"],
+        &summary["unverified_targets"],
+    )?;
+    let db_sha256 = compile_commands.map(sha256_file).transpose()?;
+    let compilation_sha256 = canonical_json_sha256(&(
+        crate::CLANG_SHA256,
+        &batch.flags,
+        &db_sha256,
+        &ev["effective_command_digests"],
+        &ev["header_probe_inputs"],
+        &ev["source_probes"],
+    ))?;
+    replay_functional_batches(
+        &report["functional_antt_chunk_receipts"],
+        &summary["targets"],
+        [
+            &summary["verified_count"],
+            &summary["structural_ast_audit_count"],
+            &summary["semantic_vc_proved_count"],
+        ],
+        profile,
+        &compilation_sha256,
+        false,
+    )?;
+
+    if ev["profile"] != profile || ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "exits flags changed in {profile}, repeat extraction"
         )));
     }
-    if let Some(saved_cdb_sha) = ev.get("compile_commands_sha256").and_then(Value::as_str) {
-        let Some(cdb_path) = compile_commands else {
-            return Err(fail(format!(
-                "exits replay requires compile_commands.json in {profile}"
-            )));
-        };
-        if sha256_file(cdb_path)? != saved_cdb_sha {
-            return Err(fail(format!(
-                "compile_commands.json changed during exits replay in {profile}"
-            )));
-        }
+    if ev["compile_commands_sha256"] != json!(db_sha256) {
+        return Err(fail(format!(
+            "compile_commands.json changed during exits replay in {profile}"
+        )));
     }
     let flags = &batch.flags;
     let live_tree_sha = include_tree_sha256(root, flags)?;
@@ -3402,12 +3588,222 @@ pub(crate) fn replay(
             }
         }
     }
+    for target in summary["targets"]
+        .as_array()
+        .expect("checked during batch replay")
+    {
+        let file = target["source_file"]
+            .as_str()
+            .ok_or_else(|| fail("missing functional source file"))?;
+        if !sha_cache.contains_key(file) {
+            sha_cache.insert(
+                file.to_string(),
+                sha256_file(&strict_contained_path(root, file)?)?,
+            );
+        }
+        let id = target["target_id"]
+            .as_str()
+            .expect("checked during batch replay");
+        let link = &ev["cross_tu_links"][id];
+        if target["source_sha256"] != sha_cache[file]
+            || target["cross_tu_def_file"] != link["def_file"]
+            || target["cross_tu_def_sha256"] != link["def_source_sha256"]
+        {
+            return Err(fail(format!("functional source binding mismatch for {id}")));
+        }
+    }
+    Ok(())
+}
+
+/// A cached receipt is usable only for the exact project rebuilt from live
+/// inputs. Replay applies the same checks to projects rebuilt from sealed CFGs.
+pub(crate) fn verify_functional_receipt(
+    receipt: &contracts_antt::AnTTReceipt,
+    expected: &contracts_antt::AnTTProjectInput,
+) -> Result<(), CppError> {
+    receipt.verify_integrity()?;
+    if receipt.verdict != DualKernelVerdict::Passed
+        || receipt.project_name != expected.project_name
+        || receipt.native_extensions != expected.native_extensions
+        || receipt.tools.antt_sha256 != crate::ANTT_SHA256
+        || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+        || receipt.allow_axioms_used
+        || receipt.allow_holes_used
+        || receipt.dual_kernel.shown_theorems != expected.shown_theorems
+        || receipt.dual_kernel.axioms_none_count != expected.shown_theorems.len()
+        || receipt.input_digests.len() != expected.files.len() + 1
+        || !receipt.input_digests.contains_key("antt-project.json")
+        || expected.files.iter().any(|(file, src)| {
+            receipt.input_digests.get(file) != Some(&sha256_bytes(src.as_bytes()))
+        })
+    {
+        return Err(fail("functional kernel receipt does not match obligations"));
+    }
+    Ok(())
+}
+
+/// Recompute the exact proposition set from each sealed CFG and require a
+/// bijection with the enclosing report's independently recorded target evidence.
+pub(crate) fn replay_functional_batches(
+    batches: &Value,
+    targets: &Value,
+    [total, structural, semantic]: [&Value; 3],
+    profile: &str,
+    compilation_sha256: &str,
+    generated: bool,
+) -> Result<(), CppError> {
+    let mut remaining = BTreeMap::new();
+    for target in targets
+        .as_array()
+        .ok_or_else(|| fail("missing functional targets"))?
+    {
+        if generated && target["theorem_strength"].is_null() {
+            continue;
+        }
+        let id = target["target_id"]
+            .as_str()
+            .ok_or_else(|| fail("missing functional target ID"))?;
+        if remaining.insert(id, target).is_some() {
+            return Err(fail(format!("duplicate functional target {id}")));
+        }
+    }
+    let count = remaining.len();
+    let mut proved = 0usize;
+    for (chunk, batch) in batches
+        .as_array()
+        .ok_or_else(|| fail("missing functional batches"))?
+        .iter()
+        .enumerate()
+    {
+        let receipt: contracts_antt::AnTTReceipt =
+            serde_json::from_value(batch["receipt"].clone())?;
+        let obligations: Vec<CppFunctionalObligation> =
+            serde_json::from_value(batch["obligations"].clone())?;
+        let inputs = &batch["inputs"];
+        let records = inputs["targets"]
+            .as_array()
+            .ok_or_else(|| fail("missing functional batch targets"))?;
+        if inputs["profile"] != profile
+            || inputs["compilation_sha256"] != compilation_sha256
+            || inputs["chunk"] != chunk
+            || records.len() != obligations.len()
+        {
+            return Err(fail("functional batch identity mismatch"));
+        }
+        for (index, (record, o)) in records.iter().zip(&obligations).enumerate() {
+            let target = remaining.remove(o.target_id.as_str()).ok_or_else(|| {
+                fail(format!(
+                    "unexpected or repeated functional proof for {}",
+                    o.target_id
+                ))
+            })?;
+            let source = if generated {
+                for key in [
+                    "generated_path",
+                    "generated_output_sha256",
+                    "dual_binding_sha256",
+                    "deps_sha256",
+                    "proof_input_key",
+                ] {
+                    if !target[key].is_string() || record[key] != target[key] {
+                        return Err(fail(format!(
+                            "generated functional binding mismatch for {}",
+                            o.target_id
+                        )));
+                    }
+                }
+                &target["generated_output_sha256"]
+            } else {
+                if target != record {
+                    return Err(fail(format!(
+                        "functional target evidence mismatch for {}",
+                        o.target_id
+                    )));
+                }
+                if target["cross_tu_def_sha256"].is_null() {
+                    &target["source_sha256"]
+                } else {
+                    &target["cross_tu_def_sha256"]
+                }
+            };
+            if batch["obligations"][index] != json!(o)
+                || record["target_id"] != o.target_id
+                || record["qualified_name"] != o.qualified_name
+                || record["contract_sha256"] != o.block_sha256
+                || record["theorem_strength"] != o.theorem_strength.as_str()
+                || record["functional_sha256"] != canonical_json_sha256(o)?
+                || !record["ast_body_sha256"].is_string()
+                || record.as_object().is_none_or(|fields| {
+                    fields
+                        .iter()
+                        .any(|(key, value)| target.get(key) != Some(value))
+                })
+                || match &o.vc_cfg {
+                    Some(cfg) => {
+                        o.theorem_strength != TheoremStrength::SemanticVcProved
+                            || cfg.metadata.profile.as_deref() != Some(profile)
+                            || cfg.metadata.source_sha256.as_deref() != source.as_str()
+                    }
+                    None => {
+                        o.theorem_strength != TheoremStrength::StructuralAstAudit
+                            || record["ast_body_sha256"] != o.ast_body_sha256
+                    }
+                }
+            {
+                return Err(fail(format!(
+                    "functional obligation mismatch for {}",
+                    o.target_id
+                )));
+            }
+            proved += usize::from(o.theorem_strength == TheoremStrength::SemanticVcProved);
+        }
+        let prefix = if generated {
+            "cpp_gen_func_c"
+        } else {
+            "cpp_func_c"
+        };
+        let expected =
+            build_cpp_functional_project(&format!("{prefix}{chunk}"), inputs, &obligations)
+                .map_err(fail)?;
+        verify_functional_receipt(&receipt, &expected)?;
+    }
+    if !remaining.is_empty() || total != count || semantic != proved || structural != count - proved
+    {
+        return Err(fail("functional theorem totals mismatch"));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_target_cannot_choose_between_distinct_compile_commands() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::write(root.join("sample.cc"), "int sample() { return VALUE; }").unwrap();
+        let db_file = root.join("compile_commands.json");
+        let entries = [1, 2].map(|value| {
+            json!({
+                "directory": root,
+                "file": "sample.cc",
+                "arguments": ["clang++", format!("-DVALUE={value}"), "-c", "sample.cc"],
+            })
+        });
+        std::fs::write(&db_file, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let scope = ScopeFilter::new(root, vec![".".to_owned()], vec![]).unwrap();
+        let db = load_compile_commands(&db_file, &scope).unwrap();
+        let mut selected = db.selected_entries(false);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            unique_tu_command("sample.cc", Some(&selected[..1])).unwrap(),
+            Some(selected[0])
+        );
+        assert!(unique_tu_command("sample.cc", Some(&selected)).is_err());
+        selected.reverse();
+        assert!(unique_tu_command("sample.cc", Some(&selected)).is_err());
+    }
 
     #[test]
     fn streamed_target_digest_matches_canonical_arrays() {
@@ -3730,21 +4126,35 @@ mod tests {
                 missing.len()
             );
         }
-        // Under VC-1 fail-closed lowering, only targets whose contract clauses lower
-        // cleanly with zero unlowered clauses earn L3 structural-ast-audit discharge,
-        // while targets with opaque `@antt` / unsupported clauses stay honestly unverified.
+        // Each lowered target carries exactly the strength that its source
+        // contract fact claims, independently of its position in the batch.
         assert!(
             func_verified >= 1,
             "expected >=1 verified L3 functional target in sample slice, got {func_verified}"
         );
-        assert_eq!(
-            func_summary["structural_ast_audit_count"].as_u64().unwrap(),
-            func_verified
-        );
-        assert_eq!(
-            func_summary["semantic_vc_proved_count"].as_u64().unwrap(),
-            0
-        );
+        let mut counts = BTreeMap::new();
+        let facts: BTreeMap<_, _> = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .facts
+                    .get(&Kind::SourceContract)
+                    .map(|fact| (entry.target_id.as_str(), fact))
+            })
+            .collect();
+        for target in func_summary["targets"].as_array().unwrap() {
+            let id = target["target_id"].as_str().unwrap();
+            let strength = target["theorem_strength"].as_str().unwrap();
+            assert!(facts[id]
+                .claims
+                .contains(&format!("theorem-strength:{strength}")));
+            *counts.entry(strength).or_insert(0u64) += 1;
+        }
+        let structural = counts.get("structural-ast-audit").copied().unwrap_or(0);
+        let semantic = counts.get("semantic-vc-proved").copied().unwrap_or(0);
+        assert_eq!(structural + semantic, func_verified);
+        assert_eq!(func_summary["structural_ast_audit_count"], structural);
+        assert_eq!(func_summary["semantic_vc_proved_count"], semantic);
         assert!(
             func_unlowered > 0,
             "expected unlowered clauses in Seastar sample slice to be explicitly flagged rather than silently dropped"
@@ -3804,6 +4214,27 @@ mod tests {
         }));
         let batch = crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &project, &batch, &report, None).unwrap();
+        assert_eq!(report["executable_outcome"], "unproved");
+        let mut promoted = report.clone();
+        promoted["executable_outcome"] = json!("conditional");
+        assert!(replay(&root, &project, &batch, &promoted, None).is_err());
+        let mut changed_flags = report.clone();
+        let mut other_batch =
+            crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
+        other_batch.flags.push("-DNEW_PROFILE=1".to_owned());
+        changed_flags["evidence"]["flags"] = json!(other_batch.flags);
+        let error = replay(&root, &project, &other_batch, &changed_flags, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("functional batch identity mismatch"));
+        let mut wrong_target = report.clone();
+        wrong_target["evidence"]["functional_summary"]["targets"][0]["target_id"] =
+            json!("unrelated-target");
+        assert!(replay(&root, &project, &batch, &wrong_target, None).is_err());
+        let mut wrong_strength = report.clone();
+        wrong_strength["evidence"]["functional_summary"]["targets"][0]["theorem_strength"] =
+            json!("unknown");
+        assert!(replay(&root, &project, &batch, &wrong_strength, None).is_err());
         // Negative controls: tampering with header probe dependency digest, include tree digest,
         // source TU dependency closure digest, or a cross-TU defining `.cc` digest must all fail replay.
         let mut tampered = report.clone();

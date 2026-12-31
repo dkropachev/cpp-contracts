@@ -97,6 +97,8 @@ pub struct UnsupportedVcDiagnostic {
 pub struct VcGenOptions {
     /// Maximum symbolic CFG paths explored before failing closed.
     pub max_paths: usize,
+    /// Cumulative expression nodes in symbolic bindings across all CFG paths.
+    pub max_binding_nodes: usize,
     /// Maximum constant-guard iterations for exact unrolling of an unannotated loop.
     pub max_loop_unroll: usize,
     /// Whether to emit explicit `ModifiesFrame` VCs when `cfg.contract.modifies` is non-empty.
@@ -110,6 +112,7 @@ impl Default for VcGenOptions {
     fn default() -> Self {
         Self {
             max_paths: 256,
+            max_binding_nodes: 65_536,
             max_loop_unroll: 32,
             check_modifies_frame: true,
             implicit_safety: ImplicitSafetyOptions::default(),
@@ -188,6 +191,7 @@ struct VcGenContext<'a> {
     next_vc_idx: usize,
     next_fresh_idx: usize,
     paths_explored: usize,
+    remaining_binding_nodes: Option<usize>,
 }
 
 impl<'a> VcGenContext<'a> {
@@ -210,6 +214,7 @@ impl<'a> VcGenContext<'a> {
             next_vc_idx: 0,
             next_fresh_idx: 0,
             paths_explored: 0,
+            remaining_binding_nodes: Some(options.max_binding_nodes),
         }
     }
 
@@ -323,6 +328,20 @@ impl<'a> VcGenContext<'a> {
         goal: VcExpr,
         result_expr: Option<&VcExpr>,
     ) {
+        if self.remaining_binding_nodes.is_none() {
+            return;
+        }
+        if !VcExpr::quantifier_budget_ok(
+            state.premises.iter().chain(extra_premises).chain([&goal]),
+        ) {
+            self.unsupported.push(UnsupportedVcDiagnostic {
+                block: state.cfg_path.last().copied().unwrap_or(self.cfg.entry_block),
+                construct: "quantifier_budget_exceeded".into(),
+                reason: "quantifier expansion exceeds the symbolic expression budget".into(),
+                span: source_span,
+            });
+            return;
+        }
         let idx = self.next_vc_idx;
         self.next_vc_idx += 1;
 
@@ -905,9 +924,87 @@ impl<'a> VcGenContext<'a> {
         }
     }
 
-    fn apply_phis(&mut self, bb: &BasicBlock, prev_block: Option<BlockId>, state: &mut SymState) {
+    // SSA substitution turns a small DAG into a tree. Charge each binding
+    // before retaining or duplicating it, including values carried by phis
+    // and memory. Count occurrences, not distinct variable names.
+    fn reserve_binding(&mut self, block: BlockId, value: &VcExpr) -> bool {
+        let Some(remaining) = &mut self.remaining_binding_nodes else {
+            return false;
+        };
+        let mut pending = vec![value];
+        while let Some(node) = pending.pop() {
+            if *remaining == 0 {
+                self.remaining_binding_nodes = None;
+                self.vcs.clear();
+                self.unsupported.push(UnsupportedVcDiagnostic {
+                    block,
+                    construct: "symbolic_binding_budget_exceeded".into(),
+                    reason: format!(
+                        "symbolic bindings exceed {} expression nodes in `{}`",
+                        self.options.max_binding_nodes, self.cfg.symbol
+                    ),
+                    span: None,
+                });
+                return false;
+            }
+            *remaining -= 1;
+            use VcExpr::*;
+            match node {
+                BoolLit(_) | IntLit { .. } | NullLit | Var { .. } => {}
+                Not(e)
+                | Neg { expr: e, .. }
+                | BitNot { expr: e, .. }
+                | Cast { expr: e, .. }
+                | Fits { expr: e, .. }
+                | ArrayLen { array: e } => pending.push(e),
+                And(items) | Or(items) | UninterpretedCall { args: items, .. } => {
+                    pending.extend(items);
+                }
+                Implies(a, b)
+                | Cmp { lhs: a, rhs: b, .. }
+                | Arith { lhs: a, rhs: b, .. }
+                | BinaryFits { lhs: a, rhs: b, .. }
+                | Select {
+                    array: a, index: b, ..
+                } => pending.extend([&**a, &**b]),
+                Ite {
+                    cond: a,
+                    then_e: b,
+                    else_e: c,
+                    ..
+                }
+                | Store {
+                    array: a,
+                    index: b,
+                    value: c,
+                }
+                | Forall {
+                    lower: a,
+                    upper: b,
+                    body: c,
+                    ..
+                }
+                | Exists {
+                    lower: a,
+                    upper: b,
+                    body: c,
+                    ..
+                } => {
+                    pending.extend([&**a, &**b, &**c]);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_phis(
+        &mut self,
+        bb: &BasicBlock,
+        prev_block: Option<BlockId>,
+        state: &mut SymState,
+    ) -> bool {
         let Some(pred) = prev_block else {
-            return;
+            return true;
         };
         let mut updates = Vec::new();
         for phi in &bb.phis {
@@ -926,6 +1023,9 @@ impl<'a> VcGenContext<'a> {
                     _ => None,
                 };
                 let val = self.lower_expr(&inc.value, state, false, false, None);
+                if !self.reserve_binding(bb.id, &val) {
+                    return false;
+                }
                 updates.push((
                     phi.target.ssa_name(),
                     phi.target.name.clone(),
@@ -948,9 +1048,13 @@ impl<'a> VcGenContext<'a> {
                 state.safety.invalidated_refs.insert(ssa_name, reason);
             }
         }
+        true
     }
 
     fn explore_block(&mut self, block_id: BlockId, prev_block: Option<BlockId>, mut state: SymState) {
+        if self.remaining_binding_nodes.is_none() {
+            return;
+        }
         if self.paths_explored >= self.options.max_paths {
             self.unsupported.push(UnsupportedVcDiagnostic {
                 block: block_id,
@@ -970,7 +1074,9 @@ impl<'a> VcGenContext<'a> {
 
         // Check if we arrived via a back-edge to an active inductive loop header.
         if let Some(active) = state.active_inductive_loops.get(&block_id).cloned() {
-            self.apply_phis(bb, prev_block, &mut state);
+            if !self.apply_phis(bb, prev_block, &mut state) {
+                return;
+            }
             state.cfg_path.push(block_id);
             for (idx, inv) in active.invariants.iter().enumerate() {
                 let inv_post = self.lower_expr(inv, &mut state, true, false, None);
@@ -1019,7 +1125,9 @@ impl<'a> VcGenContext<'a> {
         }
 
         // Ordinary basic block: apply phi nodes, execute statements, follow terminator.
-        self.apply_phis(bb, prev_block, &mut state);
+        if !self.apply_phis(bb, prev_block, &mut state) {
+            return;
+        }
         state.cfg_path.push(block_id);
         self.execute_block_body_and_terminator(bb, state);
     }
@@ -1037,7 +1145,9 @@ impl<'a> VcGenContext<'a> {
         if !lh.invariants.is_empty() && !is_back_edge {
             // 1. Entry check: apply header phis from pre-header, prove invariants hold on entry.
             let mut entry_check_state = state.clone();
-            self.apply_phis(bb, prev_block, &mut entry_check_state);
+            if !self.apply_phis(bb, prev_block, &mut entry_check_state) {
+                return;
+            }
             entry_check_state.cfg_path.push(bb.id);
 
             for (idx, inv) in lh.invariants.iter().enumerate() {
@@ -1219,7 +1329,9 @@ impl<'a> VcGenContext<'a> {
             return;
         }
         state.loop_iters.insert(bb.id, iter_count + 1);
-        self.apply_phis(bb, prev_block, &mut state);
+        if !self.apply_phis(bb, prev_block, &mut state) {
+            return;
+        }
         state.cfg_path.push(bb.id);
 
         if !self.execute_statements(bb, &mut state) {
@@ -1367,6 +1479,9 @@ impl<'a> VcGenContext<'a> {
                     let ssa_name = target.ssa_name();
                     if let Some(uninit_var) = meta.uninit_ssa_to_var.get(&ssa_name) {
                         let v = self.lower_expr(value, state, false, false, None).simplify();
+                        if !self.reserve_binding(bb.id, &v) {
+                            return false;
+                        }
                         state.ssa_env.insert(ssa_name.clone(), v.clone());
                         state.latest_var.insert(target.name.clone(), v);
                         state.safety.uninit_vars.insert(uninit_var.clone());
@@ -1375,6 +1490,9 @@ impl<'a> VcGenContext<'a> {
                     }
                     self.check_expr_safety(value, span.as_ref(), bb.id, state);
                     let v = self.lower_expr(value, state, false, false, None).simplify();
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
+                    }
                     state.ssa_env.insert(ssa_name.clone(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1440,6 +1558,9 @@ impl<'a> VcGenContext<'a> {
                     }
                     let ty = VcType::from_shared(&target.ty);
                     let v = self.read_field(state, &canon, field, ty);
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
+                    }
                     state.ssa_env.insert(target.ssa_name(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1489,6 +1610,9 @@ impl<'a> VcGenContext<'a> {
                             &mut pending,
                         );
                         self.emit_pending_safety_vcs(state, pending, None);
+                    }
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
                     }
                     state.fields.insert((canon.clone(), field.clone()), v);
                     state.written_fields.insert((canon, field.clone()));
@@ -1544,6 +1668,9 @@ impl<'a> VcGenContext<'a> {
                         elem_ty,
                     }
                     .simplify();
+                    if !self.reserve_binding(bb.id, &sel) {
+                        return false;
+                    }
                     state.ssa_env.insert(target.ssa_name(), sel.clone());
                     state.latest_var.insert(target.name.clone(), sel);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1597,6 +1724,9 @@ impl<'a> VcGenContext<'a> {
                         index: Box::new(idx),
                         value: Box::new(val),
                     };
+                    if !self.reserve_binding(bb.id, &updated) {
+                        return false;
+                    }
                     state.arrays.insert(canon.clone(), updated);
                     state.written_arrays.insert(canon);
                 }
@@ -1702,6 +1832,9 @@ impl<'a> VcGenContext<'a> {
                                     ),
                                     value: Box::new(val),
                                 };
+                            }
+                            if !self.reserve_binding(bb.id, &cur) {
+                                return false;
                             }
                             state.arrays.insert(dst_name.clone(), cur);
                             state.written_arrays.insert(dst_name);
@@ -2719,7 +2852,7 @@ fn field_allowed_by_modifies(base: &str, field: &str, modifies: &[ModifiesTarget
     false
 }
 
-fn lower_literal(value: &Value, ty: &SharedType) -> VcExpr {
+pub(crate) fn lower_literal(value: &Value, ty: &SharedType) -> VcExpr {
     match value {
         Value::Bool(b) => VcExpr::BoolLit(*b),
         Value::Null => VcExpr::NullLit,
@@ -2870,4 +3003,141 @@ fn collect_shared_ident_order(expr: &SharedExpr, out: &mut Vec<String>) {
             collect_shared_ident_order(body, out);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ExpectationRole {
+    Reachable,
+    NonVacuous,
+    Consistent,
+    Domain,
+    Implication,
+}
+
+impl ExpectationRole {
+    pub(crate) fn is_witness(self) -> bool {
+        matches!(self, Self::Reachable | Self::NonVacuous | Self::Consistent)
+    }
+}
+
+/// Lower the specification in a fresh symbolic state. In particular, no facts
+/// about the implementation or its return expression enter the implication.
+pub(crate) fn expectation_conditions(
+    cfg: &CfgFunction,
+    e: &contracts_schema::expectations::Expectation,
+) -> Result<Vec<(ExpectationRole, VerificationCondition)>, crate::expectations::ScalarError> {
+    use crate::expectations::ScalarError;
+    let scalar = |ty: &SharedType| {
+        matches!(
+            ty,
+            SharedType::Bool { .. } | SharedType::Integer { bits: 1..=64, .. }
+        )
+    };
+    if cfg.contract.ensures.is_empty()
+        || !cfg.contract.invariants.is_empty()
+        || !cfg.contract.ensures_on_throw.is_empty()
+        || !cfg.contract.modifies.is_empty()
+        || !scalar(&cfg.return_type)
+        || !cfg.params.iter().all(|p| scalar(&p.ty))
+    {
+        return Err(ScalarError::Unsupported(
+            "requires a scalar contract with a normal result".into(),
+        ));
+    }
+    let env = build_contract_env_from_cfg(cfg);
+    let parse = |text: &str, phase| {
+        let expr = parse_contract_expr(text, phase, &env).map_err(|err| err.to_string())?;
+        if !matches!(expr.ty(), SharedType::Bool { .. }) {
+            return Err("predicate must be boolean".to_string());
+        }
+        Ok(expr)
+    };
+    let options = VcGenOptions::default();
+    let mut ctx = VcGenContext::new(cfg, &options);
+    let mut state = SymState {
+        ssa_env: Default::default(),
+        latest_var: Default::default(),
+        fields: Default::default(),
+        written_fields: Default::default(),
+        arrays: Default::default(),
+        written_arrays: Default::default(),
+        array_lens: Default::default(),
+        premises: vec![],
+        cfg_path: vec![cfg.entry_block],
+        loop_iters: Default::default(),
+        active_inductive_loops: Default::default(),
+        safety: Default::default(),
+    };
+    for p in &cfg.params {
+        let v = ctx.declare_var(p.name.clone(), VcType::from_shared(&p.ty));
+        ctx.entry_ssa.insert(p.name.clone(), v);
+    }
+    let result = ctx.declare_var("result".into(), VcType::from_shared(&cfg.return_type));
+    for a in e.assumptions.iter().chain([&e.trigger]) {
+        let expr = parse(a, ClausePhase::Requires)?;
+        let v = ctx.lower_expr(&expr, &mut state, true, false, None);
+        state.premises.push(v);
+    }
+    let requires = VcExpr::and(
+        cfg.contract
+            .requires
+            .iter()
+            .map(|x| ctx.lower_expr(x, &mut state, true, false, None))
+            .collect(),
+    );
+    let ensures = VcExpr::and(
+        cfg.contract
+            .ensures
+            .iter()
+            .map(|x| ctx.lower_expr(x, &mut state, true, false, Some(&result)))
+            .collect(),
+    );
+    let property = parse(&e.property, ClausePhase::Ensures)?;
+    let goal = ctx.lower_expr(&property, &mut state, true, false, Some(&result));
+    if !ctx.unsupported.is_empty() {
+        return Err(ScalarError::Unsupported(
+            "unsupported specification expression".into(),
+        ));
+    }
+    // A model refuting false witnesses a feasible trigger. A model refuting
+    // the property without the postcondition rules out tautological goals.
+    use ExpectationRole::*;
+    let mut conditions = Vec::new();
+    let mut emit = |role, state: &SymState, goal| -> Result<(), ScalarError> {
+        let (kind, label) = match role {
+            Reachable => (VcKind::Assertion, "reachable"),
+            NonVacuous => (VcKind::Assertion, "non-vacuous"),
+            Consistent => (VcKind::Assertion, "consistent"),
+            Domain => (VcKind::Assertion, "domain"),
+            Implication => (VcKind::Postcondition, "implication"),
+        };
+        let clause = if role == Implication {
+            e.property.clone()
+        } else {
+            label.into()
+        };
+        ctx.emit_vc(kind, label.into(), clause, None, state, &[], goal, None);
+        if let Some(issue) = ctx.unsupported.first() {
+            return Err(ScalarError::Unsupported(issue.reason.clone()));
+        }
+        let vc = ctx
+            .vcs
+            .pop()
+            .ok_or_else(|| ScalarError::Invalid("missing expectation condition".into()))?;
+        conditions.push((role, vc));
+        Ok(())
+    };
+    emit(Reachable, &state, VcExpr::BoolLit(false))?;
+    emit(NonVacuous, &state, goal.clone())?;
+    emit(Domain, &state, requires.clone())?;
+    state.premises.extend([requires, ensures]);
+    emit(Consistent, &state, VcExpr::BoolLit(false))?;
+    emit(Implication, &state, goal)?;
+    if !ctx.vcs.is_empty() {
+        return Err(ScalarError::Unsupported(
+            "additional specification obligations".into(),
+        ));
+    }
+    Ok(conditions)
 }

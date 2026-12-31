@@ -100,6 +100,34 @@ pub struct FunctionVcReport {
     pub diagnostic: Option<String>,
 }
 
+pub(crate) fn receipt_matches_vcs(
+    project: Option<&AnTTProjectInput>,
+    fingerprint: &str,
+    results: &[VcResult],
+    receipt: &AnTTReceipt,
+) -> bool {
+    let Some(project) = project else { return false };
+    let Ok(expected) = antt_discharge::emit_project(
+        &project.project_name,
+        None,
+        &[(fingerprint.to_owned(), results)],
+    ) else {
+        return false;
+    };
+    !results.is_empty()
+        && project == &expected.project
+        && receipt.verify_integrity().is_ok()
+        && receipt.verdict == DualKernelVerdict::Passed
+        && !receipt.allow_axioms_used
+        && !receipt.allow_holes_used
+        && receipt.project_name == project.project_name
+        && receipt.dual_kernel.shown_theorems == project.shown_theorems
+        && receipt.dual_kernel.axioms_none_count == results.len()
+        && project.files.iter().all(|(file, src)| {
+            receipt.input_digests.get(file) == Some(&contracts_schema::sha256_bytes(src.as_bytes()))
+        })
+}
+
 impl FunctionVcReport {
     /// Returns `true` iff every generated VC was soundly proved with zero unsupported
     /// constructs, zero counterexamples, and zero unknown outcomes.
@@ -122,7 +150,14 @@ impl FunctionVcReport {
 
         // Fail-closed: `ProofStatus::Proved` requires a verified dual-kernel AnTT receipt!
         let (proof_status, theorem_strength) = match (self.overall_status, &self.antt_receipt) {
-            (ProofStatus::Proved, Some(r)) if r.verdict == DualKernelVerdict::Passed => {
+            (ProofStatus::Proved, Some(r))
+                if receipt_matches_vcs(
+                    self.antt_project.as_ref(),
+                    &self.cfg_fingerprint,
+                    &self.vc_results,
+                    r,
+                ) =>
+            {
                 (ProofStatus::Proved, Some(TheoremStrength::SemanticVcProved))
             }
             (ProofStatus::Proved, _) => (ProofStatus::Unproved, None),
@@ -145,7 +180,10 @@ impl FunctionVcReport {
                 premises: Vec::new(),
             },
             async_progress: None,
-            antt_receipt: self.antt_receipt.clone(),
+            antt_receipt: self
+                .antt_receipt
+                .clone()
+                .filter(|_| proof_status == ProofStatus::Proved),
             theorem_strength,
             unlowered_clause_count: 0,
             counterexamples: self.counterexamples.clone(),
@@ -251,7 +289,8 @@ pub fn verify_cfg_function(
             VcOutcome::Unknown { reason } => {
                 unknown_reasons.push(format!("{}: {reason}", vc.id));
             }
-            VcOutcome::Proved(_) | VcOutcome::Unsupported { .. } => {}
+            VcOutcome::Unsupported { reason, .. } => unknown_reasons.push(reason.clone()),
+            VcOutcome::Proved(_) => {}
         }
         vc_results.push(VcResult { vc, outcome });
     }
@@ -280,6 +319,10 @@ pub fn verify_cfg_function(
         });
     }
 
+    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &vc_results);
+    if let Err(VerifyError::Unsupported { reason, .. }) = &antt {
+        unknown_reasons.push(reason.clone());
+    }
     if !unknown_reasons.is_empty() {
         let diag = unknown_reasons.join("; ");
         return Ok(FunctionVcReport {
@@ -301,7 +344,7 @@ pub fn verify_cfg_function(
     }
 
     // All VCs soundly proved! Construct genuine AnTT proof project.
-    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &vc_results)?;
+    let antt = antt?;
     Ok(FunctionVcReport {
         function_id: gen.function_id,
         symbol: gen.symbol,
@@ -312,7 +355,7 @@ pub fn verify_cfg_function(
         counterexamples: Vec::new(),
         unsupported_constructs: Vec::new(),
         unknown_reasons: Vec::new(),
-        theorem_strength: Some(TheoremStrength::SemanticVcProved),
+        theorem_strength: None,
         antt_project: Some(antt.project),
         antt_theorem_tiers: antt.theorem_tiers,
         antt_receipt: None,

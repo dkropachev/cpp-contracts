@@ -47,6 +47,13 @@ fn real_driver_extracts_evidence_without_proof_credit() {
 }
 
 #[test]
+fn generic_receipts_cannot_relabel_an_input_read_as_type_independent() {
+    let mut forged = fixture();
+    forged["functions"][0]["is_generic"] = json!(true);
+    assert!(parse_driver_output(&forged.to_string(), NONCE, "dev").is_err());
+}
+
+#[test]
 fn inventory_publishes_the_complete_report_and_canonical_fingerprint() {
     use contracts_schema::to_pretty_canonical_json_string;
 
@@ -484,6 +491,734 @@ fn real_cargo_wrapper() {
         let plan = build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
         let report = execute_driver_plan(&plan, "dev").unwrap();
         check_live_receipt(&report);
+    }
+
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let invariant = STANDARD
+        .encode(r#"{"invariant":"self.value.as_nanos() > 0 && self.limit.as_nanos() > 0"}"#);
+    // Exercise real, merged return blocks in both extraction modes.
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+        pub struct Marker<T>(pub T);
+        impl<T> Marker<T> {
+            pub fn fixed(&self) -> bool { false }
+            pub fn depends(&self) -> usize { std::mem::size_of::<T>() }
+        }
+        pub struct Count(i32);
+        pub struct Record { pub count: Count }
+        pub fn assign_count(record: &mut Record, input: Count) {
+            record.count = input;
+        }
+        pub struct Pair { pub x: i32, pub y: i32 }
+        pub struct Wide { pub pair: Pair }
+        pub fn assign_pair(record: &mut Wide, input: Pair) {
+            record.pair = input;
+        }
+        pub fn const_param<const B: bool>() -> bool { B }
+        pub struct Stalled(pub u8);
+        impl Iterator for Stalled {
+            type Item = Result<u8, ()>;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0 == 0 { return None; }
+                if self.0 == 1 { return Some(Err(())); }
+                self.0 -= 1;
+                Some(Ok(self.0))
+            }
+        }
+        pub struct Advancing(pub u8);
+        impl Iterator for Advancing {
+            type Item = Result<u8, ()>;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0 == 0 { return Some(Ok(0)); }
+                self.0 -= 1;
+                Some(Err(()))
+            }
+        }
+        pub fn grouped(x: &[u8]) -> usize { x.as_chunks::<2>().0.len() }
+        pub fn reverse_groups(x: &mut [u8]) -> usize { x.as_rchunks_mut::<4>().1.len() }
+        pub fn dynamic_groups<const N: usize>(x: &[u8]) -> usize { x.as_chunks::<N>().0.len() }
+        #[allow(unconditional_panic)]
+        pub fn zero_groups(x: &mut [u8]) -> usize { x.as_chunks_mut::<0>().0.len() }
+        pub fn pairs(x: &[u8]) -> usize { x.array_windows::<2>().count() }
+        pub fn unknown_width<const N: usize>(x: &[u8]) -> usize { x.array_windows::<N>().count() }
+        #[allow(unconditional_panic)] // Exercise a failing instantiation alongside a valid one.
+        pub fn mixed_width(x: &[u8]) -> usize {
+            let _ = x.array_windows::<2>();
+            x.array_windows::<0>().count()
+        }
+        pub fn nonzero_chunks(x: &[u8], size: std::num::NonZeroUsize) -> usize {
+            x.chunks_exact(size.get()).count()
+        }
+        pub fn must_consume(input: &mut &[u8], error: bool) -> Result<u8, ()> {
+            if error { return Err(()); }
+            if !input.is_empty() { return Err(()); }
+            Ok(3)
+        }
+        pub fn len_guard(input: &[u8]) -> Result<(), ()> {
+            if input.len() != 0 { return Err(()); }
+            Ok(())
+        }
+        pub fn bypass(input: &[u8], bypass: bool) -> Result<(), ()> {
+            if bypass || input.is_empty() { return Ok(()); }
+            Err(())
+        }
+        pub fn initialize(x: &mut Option<u8>) -> u8 { *x.get_or_insert_with(|| 3) }
+        pub fn initialize_panic(x: &mut Option<u8>) -> u8 {
+            *x.get_or_insert_with(|| panic!("initialization failed"))
+        }
+        pub fn insert_unique(x: &mut std::collections::BTreeSet<u8>) -> bool { x.insert(1) }
+        pub fn stale_check(input: &mut &[u8]) -> Result<(), ()> {
+            if !input.is_empty() { return Err(()); }
+            *input = &[1];
+            Ok(())
+        }
+        pub fn wrong_slice(input: &[u8], other: &[u8]) -> Result<(), ()> {
+            if other.is_empty() { Ok(()) } else { Err(()) }
+        }
+        pub fn reversed_len(input: &[u8]) -> Result<(), ()> {
+            if 0 <= input.len() { Ok(()) } else { Err(()) }
+        }
+        pub fn maybe_write(value: &mut u8, input: Result<u8, ()>) -> Result<(), ()> {
+            *value = input?;
+            Ok(())
+        }
+        pub fn checked_split(x: &[u8], n: usize) -> Option<(&[u8], &[u8])> {
+            x.split_at_checked(n)
+        }
+        pub fn first_array(x: &[u8]) -> Option<(&[u8; 4], &[u8])> {
+            x.split_first_chunk::<4>()
+        }
+        pub fn guarded_rotation(x: &mut [u8], n: usize) {
+            if n > x.len() { return; }
+            x.rotate_right(n);
+        }
+        pub fn unrelated_rotation(x: &mut [u8], y: &[u8], n: usize) {
+            if n <= y.len() { x.rotate_right(n); }
+        }
+        pub fn replaced_rotation<'a>(mut x: &'a mut [u8], y: &'a mut [u8], n: usize) {
+            if n <= x.len() {
+                x = y;
+                x.rotate_left(n);
+            }
+        }
+        pub fn byte_split(x: &str, n: usize) -> (&str, &str) {
+            if n <= x.len() { x.split_at(n) } else { (x, "") }
+        }
+        pub fn split_and_unwrap(x: &[u8], n: usize) -> (&[u8], &[u8]) {
+            x.split_at_checked(n).unwrap()
+        }
+        pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
+        use std::sync::atomic::{fence, Ordering};
+        pub fn valid_fence() { fence(Ordering::SeqCst); }
+        pub fn variable_fence(order: Ordering) { fence(order); }
+        #[allow(invalid_atomic_ordering)]
+        pub fn relaxed_fence() { fence(Ordering::Relaxed); }
+        pub fn shared_arc(v: std::sync::Arc<u32>) -> u32 { std::sync::Arc::unwrap_or_clone(v) }
+        pub fn commit(out: &mut Vec<u8>, x: Result<u8, ()>) -> Result<(), ()> {
+            out.push(x?);
+            Ok(())
+        }
+        pub fn rollback(out: &mut Vec<u8>, add: usize) -> Result<(), ()> {
+            let old = out.len();
+            out.try_reserve_exact(add).map_err(|_| ())?;
+            let Some(end) = old.checked_add(add) else { return Err(()) };
+            out.resize(end, 0);
+            if add > 0 {
+                out.truncate(old);
+                return Err(());
+            }
+            Ok(())
+        }
+        pub fn packed(out: &mut Vec<u8>) -> Result<(), ()> {
+            let holder = (out,);
+            holder.0.push(1);
+            Err(())
+        }
+        pub fn changed_len(out: &mut Vec<u8>) -> Result<(), ()> {
+            let mut old = out.len();
+            out.push(1);
+            old += 1;
+            out.truncate(old);
+            Err(())
+        }
+        pub fn wrong_truncate(out: &mut Vec<u8>, n: usize) -> Result<(), ()> {
+            out.push(1);
+            out.truncate(n);
+            Err(())
+        }
+        pub fn shrank(out: &mut Vec<u8>) -> Result<(), ()> {
+            let old = out.len();
+            out.clear();
+            out.truncate(old);
+            Err(())
+        }
+        fn pair(_x: u16, _y: u16) {}
+        pub fn ordered(x: u16, n: std::num::NonZeroU16) {
+            let y = n.get();
+            if x >= y { return; }
+            pair(x, y)
+        }
+        fn scalar(_value: f64) {}
+        pub fn finite_guard(x: f64) {
+            if !x.is_finite() || x <= 0.0 { return; }
+            scalar(x)
+        }
+        pub fn nan_guard(x: f64) {
+            if x <= 0.0 { return; }
+            scalar(x)
+        }
+        pub fn stale_guard(mut x: f64, y: f64) {
+            if !x.is_finite() { return; }
+            x = y;
+            if x <= 0.0 { return; }
+            scalar(x)
+        }
+        pub fn late_snapshot(out: &mut Vec<u8>) -> Result<(), ()> {
+            out.push(1);
+            let old = out.len();
+            out.truncate(old);
+            Err(())
+        }
+        pub fn safe_pin(x: u8) -> u8 {
+            let v = std::pin::pin!(x);
+            *v
+        }
+        pub fn unsafe_argument(x: *const u8) -> u8 {
+            let v = std::pin::pin!(unsafe { *x });
+            *v
+        }
+        pub fn local_pin(x: u8) -> u8 {
+            let mut y = x;
+            *unsafe { std::pin::Pin::new_unchecked(&mut y) }
+        }
+        pub fn dirty(out: &mut Vec<u8>, x: Result<(), ()>) -> Result<(), ()> {
+            out.push(1);
+            x?;
+            Ok(())
+        }
+        pub async fn nested(x: Option<u8>) -> u8 {
+            std::future::ready(()).await;
+            x.unwrap()
+        }
+        fn limits(_a: u32, _b: u8, _c: i8, _d: u8) {}
+        pub fn unsigned_bounds(x: usize, y: u8, z: i8) {
+            limits((x % 64) as u32, y & 15, z % 4, 7 & y);
+        }
+        pub fn maybe_zero(x: usize, divisor: usize) -> usize {
+            x % divisor
+        }
+        fn quotient(_q: usize) {}
+        pub fn division_bounds(x: usize, d: usize) {
+            if x < 40 || x > 99 || d < 2 || d > 5 { return; }
+            quotient(x / d);
+        }
+        pub fn division_guard(x: usize) {
+            if x < 4096usize / 32 { quotient(x); }
+        }
+        pub fn division_dynamic(x: usize, d: usize) { quotient(x / d); }
+        pub fn tagged_guard(n: u8) -> Option<u8> {
+            if n >= 17 { return None; }
+            Some(n)
+        }
+        pub fn tagged_reverse(n: u8) -> Option<u8> {
+            if n < 17 { None } else { Some(n) }
+        }
+        pub fn tagged_mixed(n: u8, skip: bool) -> Option<u8> {
+            if n >= 17 || skip { None } else { Some(n) }
+        }
+        pub fn tagged_mutated() -> Option<u8> {
+            let mut v = Some(2);
+            let _ = v.take();
+            v
+        }
+        pub fn tagged_result(n: u8) -> Result<u8, ()> {
+            if n < 17 { Ok(n) } else { Err(()) }
+        }
+        pub mod custom {
+            pub enum Option { Some, None }
+            pub fn tagged_impostor() -> Option { Option::Some }
+        }
+        pub fn bad_window(x: &[u8]) -> usize {
+            let _ = x.windows(2);
+            x.windows(0).count()
+        }
+        pub fn good_window(x: &[u8]) -> usize { x.windows(2).count() }
+        pub fn scale(delay: std::time::Duration, factor: f64) -> std::time::Duration {
+            delay.mul_f64(factor)
+        }
+        use std::time::Duration;
+        #[doc = "cpp-contracts-invariant:v1:INVARIANT"]
+        pub struct Timer { value: Duration, limit: Duration, other: Duration }
+        impl Timer {
+            pub fn grow_valid(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+            pub fn grow_one(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(1));
+            }
+            pub fn grow_zero(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(0));
+            }
+            pub fn grow_unrelated(&mut self) {
+                self.value = std::cmp::min(self.limit, self.other.saturating_mul(2));
+            }
+            pub fn grow_other_cap(&mut self) {
+                self.value = std::cmp::min(self.other, self.value.saturating_mul(2));
+            }
+            pub fn grow_overwritten(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+                self.value = self.other;
+            }
+            pub fn grow_bypassed(&mut self, skip: bool) {
+                if skip { return; }
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+        }
+        pub struct Counter { value: Duration, limit: Duration }
+        impl Counter {
+            pub fn grow_unbounded(&mut self) {
+                self.value = std::cmp::min(self.limit, self.value.saturating_mul(2));
+            }
+        }
+    "#
+        .replace("INVARIANT", &invariant),
+    )
+    .unwrap();
+    use std::io::Write;
+    let bounded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        r#"{"invariant":"self.value < 12"}"#,
+    );
+    let nested = r#"
+        #[doc = "cpp-contracts-invariant:v1:BOUNDED"]
+        pub struct Bounded { value: u8 }
+        impl Bounded {
+            pub fn good_source() -> Self { Self { value: 11 } }
+            pub fn bad_source() -> Self { Self { value: 12 } }
+            pub fn forward_good() -> Self { Self::good_source() }
+            pub fn forward_bad() -> Self { Self::bad_source() }
+            pub fn overwrite_good() -> Self {
+                let mut x = Self::good_source();
+                x.value = 13;
+                x
+            }
+            pub fn valid_some(value: u8) -> Option<Self> {
+                if value >= 12 { return None; }
+                Some(Self { value })
+            }
+            pub fn invalid_some(value: u8) -> Option<Self> {
+                Some(Self { value })
+            }
+            pub fn invalid_ok() -> Result<Self, ()> { Ok(Self { value: 20 }) }
+            pub fn invalid_box() -> Box<Self> { Box::new(Self { value: 15 }) }
+        }
+    "#
+    .replace("BOUNDED", &bounded);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("src/lib.rs"))
+        .unwrap()
+        .write_all(nested.as_bytes())
+        .unwrap();
+    for mode in [DriverMode::Build, DriverMode::Check] {
+        let cfg = DriverConfig {
+            mode,
+            ..cfg.clone()
+        };
+        let plan =
+            build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        let assignment = |name: &str| {
+            report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(name))
+                .unwrap()
+        };
+        let narrow = assignment("assign_count");
+        assert_eq!(narrow.extraction_status, "extracted", "{narrow:?}");
+        assert!(narrow.body.to_string().contains("p1_0"), "{}", narrow.body);
+        assert_eq!(assignment("assign_pair").extraction_status, "unsupported");
+        for (part, expected) in [
+            ("::fixed", "extracted"),
+            ("::depends", "unsupported"),
+            ("const_param", "unsupported"),
+        ] {
+            let f = report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(part))
+                .unwrap();
+            assert!(f.is_generic);
+            assert_eq!(f.extraction_status, expected, "{f:?}");
+            if expected == "extracted" {
+                assert_eq!(f.body["statements"][0]["value"]["value"], false);
+            }
+        }
+        let safety = |part: &str| {
+            &report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.contains(part))
+                .unwrap_or_else(|| panic!("no extracted function matching {part}"))
+                .mir_safety
+        };
+        for name in ["valid_fence", "shared_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert_ne!(facts["callees"], json!([]));
+        }
+        for name in ["variable_fence", "relaxed_fence"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("fence"),
+                "{name}: {facts}"
+            );
+        }
+        for (name, valid) in [
+            ("forward_good", true),
+            ("forward_bad", false),
+            ("overwrite_good", false),
+            ("valid_some", true),
+            ("invalid_some", false),
+            ("invalid_ok", false),
+            ("invalid_box", false),
+        ] {
+            let violations = &safety(&format!("::{name}"))["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                valid,
+                "{name}: {violations}"
+            );
+        }
+        for (name, low, high) in [
+            ("division_bounds", "8", "49"),
+            ("division_guard", "0", "127"),
+        ] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["call_sites"][0]["args"][0]["interval"],
+                json!([low, high]),
+                "{facts}"
+            );
+        }
+        assert!(safety("division_dynamic")["asserts"]
+            .to_string()
+            .contains("DivisionByZero"));
+        let ordered = &safety("ordered")["call_sites"];
+        assert_eq!(ordered[0]["arg_rels"], json!([[0, 1, 1]]), "{ordered}");
+        for (name, positive) in [
+            ("finite_guard", true),
+            ("nan_guard", false),
+            ("stale_guard", false),
+        ] {
+            let calls = &safety(name)["call_sites"];
+            assert_eq!(
+                calls[0]["args"][0]["domain_facts"]
+                    .to_string()
+                    .contains("float_pos"),
+                positive,
+                "{name}: {calls}"
+            );
+        }
+        assert_eq!(
+            safety("Stalled")["iterator_progress"]["stalls_on_err"],
+            true
+        );
+        let init = safety("initialize");
+        assert_eq!(init["known_panicking_sysroot_callees"], json!([]), "{init}");
+        assert!(init["callees"].to_string().contains("get_or_insert_with"));
+        assert!(!init["verified_sysroot_callees"]
+            .to_string()
+            .contains("get_or_insert_with"));
+        // The pinned tree insertion path also has a separate ordinary
+        // panic in a descendant. It must survive precondition handling.
+        assert!(safety("insert_unique")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
+        let bad = safety("initialize_panic");
+        assert!(bad["closures"].to_string().contains("panic_fmt"), "{bad}");
+        for (name, expected) in [
+            ("grow_valid", Some("limit")),
+            ("grow_other_cap", Some("other")),
+            ("grow_one", None),
+            ("grow_zero", None),
+            ("grow_unrelated", None),
+            ("grow_overwritten", None),
+            ("grow_bypassed", None),
+            ("grow_unbounded", None),
+        ] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(
+                facts["backoff_strictly_grows"]["value"].as_str(),
+                expected,
+                "{name}: {}",
+                safety(name)
+            );
+        }
+        for (name, valid) in [
+            ("grow_valid", true),
+            ("grow_zero", false),
+            ("grow_other_cap", false),
+        ] {
+            let violations = &safety(name)["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                valid,
+                "{name}: {violations}"
+            );
+        }
+        assert_eq!(
+            safety("Advancing")["iterator_progress"]["stalls_on_err"],
+            false
+        );
+        let bounds = &safety("unsigned_bounds")["call_sites"][0]["args"];
+        assert_eq!(bounds[0]["interval"], json!(["0", "63"]), "{bounds}");
+        assert_eq!(bounds[1]["interval"], json!(["0", "15"]));
+        assert_eq!(bounds[2]["interval"], json!(["-128", "127"]));
+        assert_eq!(bounds[3]["interval"], json!(["0", "7"]));
+        assert!(safety("maybe_zero")["asserts"]
+            .to_string()
+            .contains("RemainderByZero"));
+        for (name, below, other) in [
+            ("tagged_guard", "OptionSome", "OptionNone"),
+            ("tagged_reverse", "OptionNone", "OptionSome"),
+            ("tagged_result", "ResultOk", "ResultErr"),
+        ] {
+            let facts = &safety(name)["functional_facts"];
+            assert!(facts["tagged_ctor"].is_null(), "{name}: {facts}");
+            assert_eq!(
+                facts["guarded_ctor"],
+                serde_json::json!({
+                    "argument": "n", "bound": 17, "below": below, "otherwise": other
+                }),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["tagged_mixed", "tagged_mutated", "tagged_impostor"] {
+            let facts = &safety(name)["functional_facts"];
+            assert!(
+                facts["tagged_ctor"].is_null() && facts["guarded_ctor"].is_null(),
+                "{name}: {facts}"
+            );
+        }
+        assert_eq!(
+            safety("maybe_write")["iterator_progress"]["any_err_preserves_receiver"],
+            true
+        );
+        for (name, expected) in [
+            ("commit", true),
+            ("dirty", false),
+            ("rollback", true),
+            ("packed", false),
+            ("changed_len", false),
+            ("shrank", false),
+            ("wrong_truncate", false),
+            ("late_snapshot", false),
+        ] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(facts["err_rolls_back_mut_buffers"]["out"], expected, "{facts}");
+        }
+        for (name, expected) in [
+            ("must_consume", true),
+            ("len_guard", true),
+            ("bypass", false),
+            ("stale_check", false),
+            ("wrong_slice", false),
+            ("reversed_len", false),
+        ] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(
+                facts["ok_checks_input_exhausted"]["input"], expected,
+                "{name}: {facts}"
+            );
+        }
+        for (name, method) in [
+            ("grouped", "as_chunks"),
+            ("reverse_groups", "as_rchunks_mut"),
+            ("pairs", "array_windows"),
+            ("nonzero_chunks", "chunks_exact"),
+        ] {
+            let facts = safety(name);
+            assert!(
+                facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains(method),
+                "{facts}"
+            );
+        }
+        for name in ["dynamic_groups", "zero_groups"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("as_chunks"),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["unknown_width", "mixed_width"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("array_windows"),
+                "{facts}"
+            );
+            assert!(
+                !facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("array_windows"),
+                "{facts}"
+            );
+        }
+        let rotated = safety("guarded_rotation");
+        assert!(
+            rotated["verified_sysroot_callees"]
+                .to_string()
+                .contains("rotate_right"),
+            "{rotated}"
+        );
+        for name in ["unrelated_rotation", "replaced_rotation"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("rotate_"),
+                "{name}: {facts}"
+            );
+        }
+        let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
+        assert!(child["callees"].to_string().contains("unwrap"), "{child}");
+        for (name, method) in [
+            ("checked_split", "split_at_checked"),
+            ("first_array", "split_first_chunk"),
+            ("literal_vec", "box_assume_init_into_vec_unsafe"),
+        ] {
+            let facts = safety(name);
+            assert!(facts["callees"].to_string().contains(method), "{facts}");
+            for key in [
+                "known_panicking_sysroot_callees",
+                "verified_sysroot_callees",
+            ] {
+                assert!(!facts[key].to_string().contains(method), "{facts}");
+            }
+        }
+        assert!(
+            safety("split_and_unwrap")["known_panicking_sysroot_callees"]
+                .to_string()
+                .contains("unwrap")
+        );
+        assert!(!safety("byte_split")["verified_sysroot_callees"]
+            .to_string()
+            .contains("split_at"));
+        assert!(safety("byte_split")["callees"]
+            .to_string()
+            .contains("split_at"));
+        assert!(safety("good_window")["verified_sysroot_callees"]
+            .to_string()
+            .contains("windows"));
+        assert!(!safety("bad_window")["verified_sysroot_callees"]
+            .to_string()
+            .contains("windows"));
+        let pin = safety("safe_pin");
+        assert_eq!(pin["has_unsafe_syntax"], true);
+        assert_eq!(pin["has_unsafe_block"], false, "{pin}");
+        assert_eq!(pin["delegated_pin_calls"].as_array().unwrap().len(), 1);
+        assert!(pin["callees"]
+            .to_string()
+            .contains("pin_new_unchecked_in_helper"));
+        assert!(!pin["verified_sysroot_callees"]
+            .to_string()
+            .contains("pin_new_unchecked_in_helper"));
+        for name in ["unsafe_argument", "local_pin"] {
+            assert_eq!(safety(name)["has_unsafe_block"], true);
+            assert_eq!(safety(name)["delegated_pin_calls"], json!([]));
+        }
+        assert!(safety("scale")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("mul_f64"));
+        assert!(
+            safety("bad_window")["known_panicking_sysroot_callees"]
+                .to_string()
+                .contains("windows"),
+            "{}",
+            safety("bad_window")
+        );
+    }
+    let bound = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        r#"{"invariant":"self.id < 16 && self.period.as_nanos() > 0 && self.factor.is_finite()"}"#,
+    );
+    fs::write(root.join("src/lib.rs"), r#"
+        use std::time::Duration;
+        #[derive(Clone)]
+        #[doc = "cpp-contracts-invariant:v1:BOUND"]
+        pub struct Settings { id: u8, period: Duration, factor: f64, other: u8 }
+        fn change(value: &mut u8) { *value = 99; }
+        fn reset(value: &mut Duration) { *value = Duration::ZERO; }
+        fn overwrite(value: &mut Settings) { value.id = 99; }
+        impl Settings {
+            pub fn change_sibling(&mut self) { change(&mut self.other); }
+            pub fn change_id(&mut self) { change(&mut self.id); }
+            pub fn change_period(&mut self) { reset(&mut self.period); }
+            pub fn change_whole(&mut self) { overwrite(self); }
+            pub fn change_either(&mut self, b: bool) {
+                change(if b { &mut self.other } else { &mut self.id });
+            }
+            pub fn nested_copy(&self) -> Self {
+                Self { id: self.id.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+            pub fn wrong_copy(&self) -> Self {
+                Self { id: self.other.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+            pub fn merged_copy(&self, condition: bool) -> Self {
+                let src = if condition { &self.id } else { &self.other };
+                Self { id: src.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+        }
+    "#.replace("BOUND", &bound)).unwrap();
+    for mode in [DriverMode::Build, DriverMode::Check] {
+        let cfg = DriverConfig {
+            mode,
+            ..cfg.clone()
+        };
+        let plan =
+            build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        for (name, expected) in [
+            ("::clone", true),
+            ("::change_sibling", true),
+            ("::change_id", false),
+            ("::change_period", false),
+            ("::change_whole", false),
+            ("::change_either", false),
+            ("::nested_copy", true),
+            ("::wrong_copy", false),
+            ("::merged_copy", false),
+        ] {
+            let function = report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(name))
+                .unwrap();
+            let violations = &function.mir_safety["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                expected,
+                "{name}: {violations}"
+            );
+        }
     }
 }
 

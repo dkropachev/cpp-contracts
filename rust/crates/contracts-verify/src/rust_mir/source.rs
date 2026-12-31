@@ -477,7 +477,23 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
         } else {
-            verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)
+            let verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
+            if verdict.proof_status.is_discharged() {
+                let raw = &report.extraction.functions[def.function_index];
+                let unwind =
+                    def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
+                let failures = super::structural::explicit_mir_failures(&raw.mir_safety, unwind);
+                if !failures.is_empty() {
+                    return super::structural::violated_verdict(
+                        &batch,
+                        raw,
+                        &def.id,
+                        VerificationDomain::Exits,
+                        &failures,
+                    );
+                }
+            }
+            Ok(verdict)
         }
     };
 
@@ -904,6 +920,34 @@ mod tests {
 
         let raw_json = serde_json::to_string(&raw).unwrap();
         parse_driver_output(&raw_json, nonce, "dev").unwrap()
+    }
+
+    #[test]
+    fn scalar_proof_cannot_override_independent_mir_failures() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        for (summary, reason) in [
+            (
+                json!({"invariant_exit_violations": ["unbounded field"]}),
+                "unbounded field",
+            ),
+            (
+                json!({"closures": [{"mir_safety": {"extern_boundaries": {
+                    "may_panic_calls": ["runtime::start"]
+                }}}]}),
+                "runtime::start",
+            ),
+        ] {
+            report.extraction.functions[0].mir_safety = summary;
+            let result =
+                verify_rust_extraction_report(&report, &engine, "rust-dev", Some("good_inc"))
+                    .unwrap();
+            let verdict = &result.verdicts[0];
+            assert_eq!(verdict.proof_status, ProofStatus::Violated);
+            assert!(verdict.diagnostic.as_deref().unwrap().contains(reason));
+            assert!(verdict.antt_receipt.is_none());
+            assert!(verdict.theorem_names.is_empty());
+        }
     }
 
     #[test]

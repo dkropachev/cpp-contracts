@@ -4,9 +4,9 @@ Coverage consumes the actual Clang inventory and reruns adjacent contract lint.
 Every inventoried function/profile pair must have exactly one fresh attached
 contract, including explicitly defaulted and deleted functions. Annotation
 readiness and proof success are separate: all coverage proof states are
-`unproved`, even when every annotation is ready. For the full 5-axis proof
+`unproved`, even when every annotation is ready. For the full 6-axis proof
 coverage scorecard (Breadth, Depth L0–L4, 3-Tier Progress, Trust/Closure, and
-Integrity/Budgets), see [Verification Coverage Metrics](verification-metrics.md).
+Integrity/Budgets and Specification Adequacy), see [Verification Coverage Metrics](verification-metrics.md).
 
 ## Freeze the initial backlog
 

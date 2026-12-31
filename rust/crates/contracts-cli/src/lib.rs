@@ -195,6 +195,58 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
         Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
+        Commands::Expectations { stage, replay } => {
+            use cli::ExpectationStage as E;
+            use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
+            let result = (|| -> Result<_, String> {
+                let root = resolve_root(cli)?;
+                let cfg = contracts_schema::load_config(&root.join("contracts.toml"))
+                    .map_err(|e| e.to_string())?;
+                let stage = match stage {
+                    E::Inventory => Stage::Inventory,
+                    E::Validate => Stage::Validate,
+                    E::Approvals => Stage::Approvals,
+                    E::Prove => Stage::Prove,
+                    E::Verify => Stage::Verify,
+                    E::Mutate => Stage::Mutate,
+                };
+                if cli.contracts_dir.is_some() {
+                    return Err("expectations require the target checkout's own project and sidecars".into());
+                }
+                let flags = contracts_cpp::CppProjectConfig::load(&root)
+                    .and_then(|project| project.expectation_flags(&root, &root, &cfg))
+                    .map_err(|e| e.to_string())?;
+                let assessment = assess_with_databases(
+                    &root,
+                    &cfg.profiles,
+                    baseline_path().as_deref(),
+                    stage,
+                    &Default::default(),
+                    &flags,
+                )?;
+                let report =
+                    serde_json::json!({"stage":format!("{stage:?}"),"assessment":assessment});
+                if let Some(path) = replay {
+                    let raw = contracts_schema::read_regular_to_string(path)
+                        .map_err(|e| e.to_string())?;
+                    let old: serde_json::Value =
+                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if old != report {
+                        return Err("expectations differ from fresh replay".into());
+                    }
+                }
+                writeln!(out, "{}", report).map_err(|e| e.to_string())?;
+                Ok(if assessment.gaps.is_empty() {
+                    ExitCode::Pass
+                } else {
+                    ExitCode::GateFailed
+                })
+            })();
+            result.unwrap_or_else(|e| {
+                let _ = writeln!(err, "contracts expectations: {e}");
+                ExitCode::ToolOrIntegrityError
+            })
+        }
         Commands::Scorecard(args) => scorecard_cmd::run(cli, args, out, err),
 
         // Wave 6 live native Rust M2 executable assurance engine (#297)

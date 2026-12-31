@@ -236,7 +236,7 @@ fn scorecard_cli_renders_json_markdown_and_enforces_baseline_regression_gate() {
     );
     assert_eq!(code, ExitCode::Pass);
     let md = String::from_utf8(out).unwrap();
-    assert!(md.contains("Five-Axis Verification Coverage Scorecard (`demo_lib`, `cpp`)"));
+    assert!(md.contains("Six-Axis Verification Coverage Scorecard (`demo_lib`, `cpp`)"));
     assert!(md.contains("2. Depth (L2)"));
     assert!(md.contains("**50.0%** (`1 / 2` concrete"));
     assert!(md.contains("`2` `unverified-tcb`, `1` `specification-premise`"));

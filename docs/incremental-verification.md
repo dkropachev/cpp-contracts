@@ -299,3 +299,9 @@ dependencies and revalidates the verdict action against the pinned backend
 configuration. Restoring this evidence skips the original Bazel build.
 The user still needs to trust the initial run. The production and scoped
 snapshots have independent digests and counters.
+
+## Behavioral expectation inputs
+
+Clean and incremental bundles include the target's expectation inventory, its evidence files, scalar mutation descriptions and bound source and sidecar files. Live replay checks these inputs even when implementation bytes are unchanged. Deleting or editing evidence invalidates the snapshot. Changes to this file set also prevent clean and incremental equivalence.
+
+Approval decisions stay outside the bundle. Complete coverage checks the current target PR and trusted integration policy on each run. See [Behavioral expectations](expectations.md).

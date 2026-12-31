@@ -75,6 +75,11 @@ fn vc6_generic_paired_systems_cpp_refutation_benchmark_achieves_100_percent() {
             );
         }
 
+        if runner.is_none() {
+            assert!(!outcome.fixed_verified);
+            assert!(outcome.fixed_theorem_strength.is_none());
+            continue;
+        }
         assert!(
             outcome.fixed_verified,
             "case `{}` ({}) FAILED to verify fixed `{}`: status={:?}, strength={:?}, dual_ok={}, diag={:?}",
@@ -128,9 +133,9 @@ fn vc6_generic_paired_systems_cpp_refutation_benchmark_achieves_100_percent() {
     assert_eq!(report.kind, VC_BENCHMARK_KIND);
     assert_eq!(report.total, suite.cases.len());
     assert_eq!(report.buggy_refuted, report.total);
-    assert_eq!(report.fixed_verified, report.total);
+    assert_eq!(report.fixed_verified, report.dual_kernel_verified_cases);
     assert_eq!(report.vc_bug_refutation_rate, 1.0);
-    assert_eq!(report.fixed_pass_rate, 1.0);
+    assert_eq!(report.fixed_pass_rate, if runner.is_some() {1.0} else {0.0});
     assert!(!report.allow_axioms_used);
     assert!(!report.allow_holes_used);
     assert!(!report.progress_discharged_by_safety);

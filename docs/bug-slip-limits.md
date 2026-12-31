@@ -6,7 +6,7 @@ A verification condition (VC) asks whether a particular set of premises implies 
 
 The solver proposes a result for each VC. For a refutation, replay the model against the original premises and goal. For a proof, the emitter translates the VC into a universally quantified integer theorem checked by both AnTT kernels. A strategy label, path or digest cannot discharge a goal.
 
-The emitter also supports a conservative translation for some machine expressions. It can represent a narrowing cast or low-bit mask by a bounded remainder, express unsigned division by a positive constant using two inequalities, and check an unsigned product bound using a division guard. It can replace an unknown product by any value in the destination range or drop a quantified *premise*. This strengthens the obligation. Every original counterexample must still satisfy the translated premises and violate the translated goal. The translator is part of the trusted base. The kernel checks the translated theorem. Unsupported goals and rejected proofs provide no semantic proof credit.
+For supported machine expressions the emitter uses integer arithmetic, including division and remainder lemmas for contiguous low-bit masks and bounds for guarded unsigned products. It may omit an unsupported array-copy premise to prove a stronger theorem. The translation is part of the trusted base. Both kernels must check the translated theorem. Unsupported conclusions and rejected proofs receive no semantic proof credit.
 
 ## 1. Checks available on supported C++ CFGs
 
