@@ -6320,6 +6320,32 @@ fn slice_offsets<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<u128> {
     offsets
 }
 
+/// A generic method can have a monomorphic result for every instantiation.
+/// Only accept a direct scalar constant with no argument reads or drops.
+/// In particular, reject const parameters and associated constants that
+/// would have to be evaluated separately for different substitutions.
+fn independent_literal_result(body: &mir::Body<'_>) -> bool {
+    if body.basic_blocks.len() != 1
+        || !matches!(body.return_ty().kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+        || !body.args_iter().all(|arg| {
+            matches!(body.local_decls[arg].ty.kind(), TyKind::Ref(_, _, mode) if !mode.is_mut())
+        })
+    {
+        return false;
+    }
+    let block = &body.basic_blocks[mir::START_BLOCK];
+    let [statement] = block.statements.as_slice() else {
+        return false;
+    };
+    let mir::StatementKind::Assign(assignment) = &statement.kind else {
+        return false;
+    };
+    matches!(block.terminator().kind, TerminatorKind::Return)
+        && assignment.0 == Place::from(mir::RETURN_PLACE)
+        && matches!(&assignment.1, mir::Rvalue::Use(mir::Operand::Constant(c), _)
+            if !c.const_.has_non_region_param() && !c.const_.has_aliases())
+}
+
 fn extract_function<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
@@ -6637,7 +6663,7 @@ fn extract_function<'tcx>(
     } else if is_unsafe {
         extraction_status = "unsupported";
         unsupported_reason = Some("unsafe functions are outside the scalar fragment".into());
-    } else if is_generic {
+    } else if is_generic && (atomic_word.is_some() || !independent_literal_result(&body)) {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
     } else if facts.has_uninhabited_param {

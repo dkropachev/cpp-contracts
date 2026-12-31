@@ -544,6 +544,21 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
         }
         observations(item, &raw.source_files)?;
     }
+    // Generic scalar lowering is limited to a literal independent of all
+    // input types. Validate the emitted shape before translating the body.
+    let independent_literal = || {
+        let ret = &f.body["statements"][0];
+        f.dependencies.is_empty()
+            && f.mutable_parameters.is_empty()
+            && f.projections.is_empty()
+            && f.cleanups.is_empty()
+            && f.parameters.iter().all(|p| p.ty["kind"] == "reference")
+            && ret["op"] == "return"
+            && ret["type"] == f.result_type
+            && ret["value"]["op"] == "literal"
+            && ret["value"]["type"] == f.result_type
+            && matches!(f.result_type["kind"].as_str(), Some("integer" | "bool"))
+    };
     match f.extraction_status.as_str() {
         "unsupported"
             if f.body.is_null()
@@ -554,7 +569,7 @@ fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> 
             if f.body["op"] == "scope"
                 && f.unsupported_reason.is_none()
                 && !f.is_async
-                && !f.is_generic
+                && (!f.is_generic || independent_literal())
                 && !f.is_unsafe
                 && f.body["id"] == "m0"
                 && f.body["type"] == f.result_type
