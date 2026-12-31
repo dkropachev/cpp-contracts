@@ -3814,8 +3814,21 @@ fn inspect_chunk(
 fn scan_chunk_last_loc(part: &str, cur_file: &mut String, cur_line: &mut Option<u64>) {
     // Fast linear scan over raw JSON lines to keep Clang's delta-encoded
     // file/line cursor accurate across skipped top-level declarations.
+    let mut include_indent = None;
     for l in part.lines() {
         let t = l.trim_start();
+        // The include stack names the includer, not the source location
+        // inherited by the next declaration when Clang omits its file.
+        if let Some(indent) = include_indent {
+            if t.starts_with('}') && l.len() - t.len() <= indent {
+                include_indent = None;
+            }
+            continue;
+        }
+        if t == "\"includedFrom\": {" {
+            include_indent = Some(l.len() - t.len());
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("\"file\": \"") {
             if let Some((f, _)) = rest.split_once('"') {
                 cur_file.clear();
@@ -4654,6 +4667,38 @@ mod tests {
         let dump = format!("{}\n", serde_json::to_string_pretty(&ast).unwrap());
         let out = extract(root, &dump, &[&t]).unwrap();
         assert!(!out.contains_key("clang:id1"));
+    }
+
+    #[test]
+    fn sibling_declarations_in_an_include_keep_their_actual_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let header = "void first() noexcept {}\nvoid second() noexcept {}\n";
+        std::fs::write(root.join("ops.hh"), header).unwrap();
+        let unit = root.join("probe.cc");
+        std::fs::write(&unit, "#include \"ops.hh\"\n").unwrap();
+        let output = std::process::Command::new("clang++")
+            .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(&unit)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let target = target_block(
+            "second()",
+            "clang:second",
+            "ops.hh",
+            2,
+            6,
+            header.find("second").unwrap(),
+        );
+        let ast = std::str::from_utf8(&output.stdout).unwrap();
+        let found = extract(&root, ast, &[&target]).unwrap();
+        assert!(found
+            .get("clang:second")
+            .is_some_and(|summary| summary.has_body));
+        let mut wrong_file = target;
+        wrong_file.bind.owner.file = "probe.cc".into();
+        assert!(extract(&root, ast, &[&wrong_file]).unwrap().is_empty());
     }
 
     #[test]
