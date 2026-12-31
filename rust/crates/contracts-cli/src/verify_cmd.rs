@@ -5,7 +5,7 @@ use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
 use contracts_frontend_rust::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, verify_driver_toolchain_match,
-    verify_toolchain, DriverConfig, PinnedDriver, RustTargetKind, PINNED_NIGHTLY,
+    verify_toolchain, DriverConfig, DriverMode, PinnedDriver, RustTargetKind, PINNED_NIGHTLY,
 };
 use contracts_incremental::{
     evaluate_incremental_only_budget, peak_rss_kib, BudgetThresholds, PhaseTelemetry,
@@ -287,6 +287,9 @@ pub fn build_delegated_verify_args(
     if let Some(ref driver_bin) = args.driver_bin {
         sub.push("--driver-bin".to_string());
         sub.push(map_path_to_container(driver_bin, repo_root, "--driver-bin")?);
+    }
+    if args.cargo_check {
+        sub.push("--cargo-check".to_string());
     }
     if args.include_proc_macros {
         sub.push("--include-proc-macros".to_string());
@@ -691,6 +694,17 @@ fn verify_rust_manifest(
     manifest_raw: &Path,
 ) -> Result<VerificationReceipt, String> {
     let started = Instant::now();
+    if args.cargo_check {
+        for key in [
+            "CPP_CONTRACTS_RUST_CODEGEN",
+            "CPP_CONTRACTS_RUST_LLVM",
+            "CPP_CONTRACTS_RUST_EVENTS",
+        ] {
+            if std::env::var_os(key).is_some() {
+                return Err(format!("--cargo-check cannot capture artifacts requested by {key}"));
+            }
+        }
+    }
     let manifest_path = if manifest_raw.is_absolute() {
         manifest_raw.to_path_buf()
     } else {
@@ -882,7 +896,11 @@ fn verify_rust_manifest(
                 no_default_features: *cell_no_default,
                 toolchain: Some(PINNED_NIGHTLY.to_string()),
                 target_dir: profile_target_dir.clone(),
-                coverage_mode: false,
+                mode: if args.cargo_check {
+                    DriverMode::Check
+                } else {
+                    DriverMode::Build
+                },
                 target_kind: target_kind.clone(),
                 extra_cfgs: cell_cfgs.clone(),
                 rustflags: cell_rustflags.clone(),
@@ -1018,7 +1036,7 @@ fn verify_rust_manifest(
         })?;
     }
 
-    let suite_label = if args.feature_plan {
+    let mut suite_label = if args.feature_plan {
         if let Some(ref shard) = args.shard {
             format!(
                 "rust-source:feature-plan:shard={shard}:{}cells:excluded_unstable={}",
@@ -1048,6 +1066,9 @@ fn verify_rust_manifest(
     } else {
         format!("rust-source:{}packages", packages.len())
     };
+    if args.cargo_check {
+        suite_label.push_str(":cargo-check");
+    }
     let effective_profile = if cell_summaries.len() == 1 {
         cell_summaries[0].clone()
     } else {
@@ -1408,6 +1429,21 @@ required-features = ["extra"]
     }
 
     #[test]
+    fn cargo_check_requires_rust_source_verification() {
+        assert!(Cli::try_parse_from(["contracts", "verify", "--cargo-check"]).is_err());
+        assert!(Cli::try_parse_from([
+            "contracts", "verify", "--manifest-path", "Cargo.toml", "--cargo-check",
+            "--spec", "targets.json",
+        ]).is_err());
+        let cli = Cli::try_parse_from(["contracts", "verify", "--manifest-path", "Cargo.toml"])
+            .unwrap();
+        let crate::cli::Commands::Verify(args) = cli.command else {
+            panic!("expected Verify command");
+        };
+        assert!(!args.cargo_check);
+    }
+
+    #[test]
     fn delegated_verify_args_forward_caching_and_budget_flags() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1421,6 +1457,7 @@ required-features = ["extra"]
             "--manifest-path",
             "Cargo.toml",
             "--feature-plan",
+            "--cargo-check",
             "--target-dir",
             "build/target",
             "--cache-dir",
@@ -1435,6 +1472,7 @@ required-features = ["extra"]
         };
         let mapped = build_delegated_verify_args(&cli, vargs, root).unwrap();
         assert!(mapped.contains(&"--feature-plan".to_string()));
+        assert!(mapped.contains(&"--cargo-check".to_string()));
         assert!(mapped.contains(&"--target-dir".to_string()));
         assert!(mapped.contains(&"/workspace/build/target".to_string()));
         assert!(mapped.contains(&"--cache-dir".to_string()));

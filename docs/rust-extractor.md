@@ -33,12 +33,13 @@ selected proc macros and monomorphized codegen items.
   `ExtractCallbacks::after_analysis`, reading `#[doc = "cpp-contracts:v1:..."]`
   attributes from HIR and lowering each function's typed MIR to JSON bound to a
   per-invocation nonce.
-- Extraction requires explicit `manifest_path`, `package`, and `profile`
-  (`dev` or `release`). By default (`force_rebuild=True`), the selected package
-  is cleaned before `cargo check` while keeping dependencies warm. If a warm
-  Cargo run skips invoking the wrapper (`force_rebuild=False` on an already
-  compiled target dir), missing or nonce-mismatched output fails closed with
-  `RustExtractionError`.
+- `contracts verify --manifest-path` normally uses `cargo build --locked`.
+  With `--cargo-check` it runs `cargo check --locked` under the same profile.
+  Both modes collect source MIR in `after_analysis`. Only the full build
+  checks final code generation and linking for ordinary targets.
+- When reusing a Cargo target directory the verifier cleans the selected
+  package to force a fresh wrapper invocation while keeping dependencies warm.
+  Missing output or a stale nonce fails verification in either mode.
 
 The input key hashes the full compiler-selected definition including its
 body, the effective rustc arguments with the temporary Cargo target root

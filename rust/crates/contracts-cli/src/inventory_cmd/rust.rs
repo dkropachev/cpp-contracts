@@ -1,7 +1,7 @@
 //! One ordinary rustc receipt names one primary library. Keep the package
 //! selection and the per-package artifacts explicit for workspace manifests.
 use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, PinnedDriver,
+    build_driver_plan, execute_driver_plan, generate_random_nonce, DriverConfig, DriverMode, PinnedDriver,
     Translation,
 };
 use contracts_schema::RunManager;
@@ -204,7 +204,7 @@ impl Selection {
                 no_default_features: false,
                 toolchain: Some(channel.into()),
                 target_dir: manager.directory().join(format!("driver-target-{tag}")),
-                coverage_mode: false,
+                mode: DriverMode::Build,
                 target_kind: contracts_frontend_rust::RustTargetKind::Lib,
                 extra_cfgs: Vec::new(),
                 rustflags: Vec::new(),

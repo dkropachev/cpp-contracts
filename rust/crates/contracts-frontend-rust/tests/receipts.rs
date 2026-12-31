@@ -1,5 +1,5 @@
 use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, parse_driver_output, DriverConfig, PinnedDriver,
+    build_driver_plan, execute_driver_plan, parse_driver_output, DriverConfig, DriverMode, PinnedDriver,
     RustExtractionReport, SharedExpr, Translation,
 };
 use contracts_schema::{canonical_json_sha256, sha256_bytes, AnnotationStatus, ProofStatus};
@@ -266,7 +266,7 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         no_default_features: false,
         toolchain: None,
         target_dir: temp.path().join("target"),
-        coverage_mode: false,
+        mode: DriverMode::Build,
         target_kind: contracts_frontend_rust::RustTargetKind::Lib,
         extra_cfgs: Vec::new(),
         rustflags: Vec::new(),
@@ -288,7 +288,7 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
     let cov_dir = temp.path().join("cov-out");
     let cov_plan = build_driver_plan(
         &DriverConfig {
-            coverage_mode: true,
+            mode: DriverMode::Coverage,
             ..cfg.clone()
         },
         pinned.clone(),
@@ -296,6 +296,7 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         NONCE,
     )
     .unwrap();
+    assert!(cov_plan.args.iter().any(|arg| arg == "build"));
     assert_eq!(
         cov_plan
             .env
@@ -390,13 +391,20 @@ fn real_cargo_wrapper() {
         no_default_features: false,
         toolchain: Some("nightly-2026-08-20".into()),
         target_dir: root.join("target"),
-        coverage_mode: false,
+        mode: DriverMode::Build,
         target_kind: contracts_frontend_rust::RustTargetKind::Lib,
         extra_cfgs: Vec::new(),
         rustflags: Vec::new(),
     };
-    let plan = build_driver_plan(&cfg, pinned, root.join("result.json"), NONCE).unwrap();
-    let report = execute_driver_plan(&plan, "dev").unwrap();
+    for mode in [DriverMode::Build, DriverMode::Check] {
+        let cfg = DriverConfig { mode, ..cfg.clone() };
+        let plan = build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        check_live_receipt(&report);
+    }
+}
+
+fn check_live_receipt(report: &RustExtractionReport) {
     assert_eq!(report.units.len(), 14);
     for row in &report.units {
         let f = &report.extraction.functions[row.function_index];
