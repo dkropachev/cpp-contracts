@@ -284,6 +284,11 @@ pub(crate) fn replay_gate(
             .map_err(|e| e.to_string())?;
         atomic_write_json(&output.join(format!("{name}.json")), proof.receipt())
             .map_err(|e| e.to_string())?;
+        atomic_write_json(
+            &output.join(format!("{name}.exits.json")),
+            proof.nested_certificates(),
+        )
+        .map_err(|e| e.to_string())?;
         proofs.push(proof);
     }
     req.install_rust_replays(inventory, proofs)

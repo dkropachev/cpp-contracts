@@ -452,3 +452,13 @@ The command rejects combinations with supplied profile reports, boundary
 reports or replay bundles. It still checks all remaining inventory entries,
 policy restrictions and independent expectation approvals. Run the separate
 all-target verification for examples, benchmarks and binaries.
+
+For each profile, `rust_nested_bodies` records closures and compiler-generated
+coroutine bodies checked inside an annotated owner. Each entry carries the
+compiler definition and parent hashes, source location, MIR stage, summary
+digest and the digest of the recursive exit certificate. The proof directory
+stores these certificates by owner in `<profile>.exits.json`. The gate counts
+the owner once among annotated functions. It accounts for nested bodies
+separately and never copies the owner's progress result to them. A missing
+summary, a failed owner, or an unwind-only check leaves the nested body
+without this coverage.

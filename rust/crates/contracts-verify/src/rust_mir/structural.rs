@@ -1307,7 +1307,7 @@ fn discharge_u2_covariant_lifetime_proof<E: AnTTExecutor>(
     })
 }
 
-fn verify_effects_exits<E: AnTTExecutor>(
+pub(super) fn verify_effects_exits<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
     meta: &ContractMetadata,
@@ -1728,6 +1728,12 @@ fn verify_effects_exits<E: AnTTExecutor>(
         }
     }
 
+    if !allow_unwind_panics && super::source::nested::has_children(raw) {
+        if let Some(proofs) = batch.nested {
+            proofs.lock().unwrap().record(raw, &verdict)?;
+        }
+    }
+
     Ok(Some(verdict))
 }
 
@@ -1744,7 +1750,7 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
 }
 
-fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
+pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
     let mut iter = verdicts.into_iter();
     let mut combined = iter.next()?;
     let mut violation_diags: Vec<String> = Vec::new();

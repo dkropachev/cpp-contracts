@@ -10,6 +10,7 @@ pub(super) struct LiveProofs {
     registry: String,
     profiles: String,
     termination: BTreeMap<String, BTreeSet<String>>,
+    pub(super) nested: BTreeMap<String, BTreeMap<String, NestedBody>>,
 }
 
 impl CoverageGateRequest {
@@ -37,6 +38,7 @@ impl CoverageGateRequest {
         let registry_digest = canonical_json_sha256(&registry)?;
         let mut profiles = Vec::new();
         let mut termination = BTreeMap::new();
+        let mut nested = BTreeMap::new();
         for proof in proofs {
             let receipt = proof.receipt();
             receipt
@@ -80,6 +82,36 @@ impl CoverageGateRequest {
                 }
                 functions.push(project(verdict, &registry));
             }
+            let owners: BTreeSet<_> = functions
+                .iter()
+                .filter(|t| {
+                    t.annotation_status == AnnotationStatus::Ready
+                        && matches!(
+                            t.proof_status,
+                            ProofStatus::Proved | ProofStatus::Conditional
+                        )
+                })
+                .map(|t| t.target_id.as_str())
+                .collect();
+            // A later call-graph failure invalidates even a successful
+            // local exit check. Such a child stays an outstanding target.
+            let mut children = BTreeMap::new();
+            for (id, child) in proof.nested_bodies() {
+                if !owners.contains(child.owner.as_str()) {
+                    continue;
+                }
+                if !proof
+                    .nested_certificates()
+                    .get(&child.owner)
+                    .is_some_and(|cert| cert.receipt_sha256 == child.exit_receipt_sha256)
+                {
+                    return Err(GateError::Integrity(format!(
+                        "missing exit certificate for {id}"
+                    )));
+                }
+                children.insert(id.clone(), child.clone());
+            }
+            nested.insert(pid.clone(), children);
             termination.insert(pid.clone(), terminating);
             profiles.push(ProfileReportInput {
                 id: pid.clone(),
@@ -102,6 +134,7 @@ impl CoverageGateRequest {
             registry: registry_digest,
             profiles: canonical_json_sha256(&profiles)?,
             termination,
+            nested,
         });
         self.rust_coverage_report = Some(inventory);
         self.rust_coverage_path = None;
