@@ -642,6 +642,61 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
     Ok(verdicts)
 }
 
+/// Only a live verification can construct this value. It cannot be imported
+/// from a serialized report, even one with a valid content digest.
+#[derive(Debug, Clone)]
+pub struct LibraryReplay {
+    receipt: VerificationReceipt,
+    registry_sha256: String,
+}
+
+impl LibraryReplay {
+    pub fn run(
+        units: &[RustExtractionReport],
+        engine: &VerificationEngine<contracts_antt::AnTTRunner>,
+        profile: &str,
+    ) -> Result<Self, VerifyError> {
+        let mut verdicts = Vec::new();
+        for unit in units {
+            verdicts.extend(verify_rust_extraction_verdicts(unit, engine, None, None)?);
+        }
+        check_workspace_edges(units, &mut verdicts, &Default::default());
+        let receipt = VerificationReceipt::build(
+            format!("rust-source:library-inventory:{}units", units.len()),
+            profile.to_owned(),
+            verdicts,
+        )?;
+        Ok(Self {
+            receipt,
+            registry_sha256: engine.boundary_registry_sha256()?,
+        })
+    }
+
+    pub fn receipt(&self) -> &VerificationReceipt {
+        &self.receipt
+    }
+
+    pub fn into_receipt(self) -> VerificationReceipt {
+        self.receipt
+    }
+
+    pub fn registry_sha256(&self) -> &str {
+        &self.registry_sha256
+    }
+}
+
+pub fn check_workspace_edges(
+    extractions: &[RustExtractionReport],
+    verdicts: &mut [TargetVerdict],
+    dependencies: &std::collections::BTreeSet<String>,
+) {
+    let refs: Vec<&_> = extractions.iter().collect();
+    super::closure::propagate_unwind_exits(verdicts, &refs, dependencies);
+    super::closure::verify_call_site_preconditions(verdicts, &refs);
+    super::closure::verify_iterator_error_progress(verdicts, &refs);
+    super::closure::apply_workspace_call_graph_closure(verdicts, &refs);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 //! `contracts verify` — run dual-kernel AnTT verification across source
 //! verification domains (`verification`, `lifetime`, `asynchronous`, `preservation`).
 
-mod library_inventory;
+pub(crate) mod library_inventory;
 
 use contracts_antt::{embedded_manifest_sha256, AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
@@ -808,7 +808,7 @@ fn verify_rust_manifest(
             .map_err(|e| e.to_string())?
             .flatten();
         let units = library_inventory::extract(
-            path,
+            &library_inventory::read_inventory(path)?,
             &manifest_path,
             cargo,
             libs,
@@ -816,19 +816,12 @@ fn verify_rust_manifest(
             driver_env,
             flags,
         )?;
-        let mut verdicts = Vec::new();
-        for unit in &units {
-            verdicts.extend(
-                verify_rust_extraction_verdicts(unit, engine, None, None)
-                    .map_err(|e| format!("Rust library verification failed: {e}"))?,
-            );
-        }
-        check_workspace_edges(&units, &mut verdicts, &BTreeSet::new());
-        return VerificationReceipt::build(
-            format!("rust-source:library-inventory:{}units", units.len()),
-            args.profile.clone(),
-            verdicts,
+        return contracts_verify::rust_mir::source::LibraryReplay::run(
+            &units,
+            engine,
+            &args.profile,
         )
+        .map(|r| r.into_receipt())
         .map_err(|e| e.to_string());
     }
 
@@ -1156,11 +1149,7 @@ fn check_workspace_edges(
     verdicts: &mut [contracts_verify::TargetVerdict],
     dependencies: &BTreeSet<String>,
 ) {
-    let refs: Vec<&_> = extractions.iter().collect();
-    contracts_verify::rust_mir::closure::propagate_unwind_exits(verdicts, &refs, dependencies);
-    contracts_verify::rust_mir::closure::verify_call_site_preconditions(verdicts, &refs);
-    contracts_verify::rust_mir::closure::verify_iterator_error_progress(verdicts, &refs);
-    contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(verdicts, &refs);
+    contracts_verify::rust_mir::source::check_workspace_edges(extractions, verdicts, dependencies);
 }
 
 fn persist_output<T: serde::Serialize>(

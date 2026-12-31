@@ -1046,6 +1046,10 @@ pub struct GateArgs {
     #[arg(long)]
     pub rust_coverage: Option<PathBuf>,
 
+    /// Rebuild the inventory's libraries and write fresh proof receipts in a new directory
+    #[arg(long, requires = "rust_coverage", conflicts_with_all = ["profile_reports", "boundary_report", "incremental", "clean_reference"])]
+    pub rust_library_proofs: Option<PathBuf>,
+
     /// Skip on-disk source path existence verification on boundary registry
     #[arg(long)]
     pub no_path_check: bool,

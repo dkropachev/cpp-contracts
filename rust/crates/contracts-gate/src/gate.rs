@@ -45,6 +45,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::GateError;
 
+mod rust_replay;
+
 /// Schema version for complete-coverage gate reports.
 pub const GATE_SCHEMA_VERSION: u32 = 1;
 
@@ -248,6 +250,7 @@ pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, Gate
 /// Request parameters for `evaluate_coverage_gate`.
 #[derive(Debug, Clone)]
 pub struct CoverageGateRequest {
+    live_rust: Option<rust_replay::LiveProofs>,
     pub expectation_baseline: Option<PathBuf>,
     /// Absolute compilation database overrides supplied by the enclosing verifier.
     pub expectation_databases: BTreeMap<String, PathBuf>,
@@ -300,6 +303,7 @@ pub struct CoverageGateRequest {
 impl CoverageGateRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
+            live_rust: None,
             expectation_baseline: None,
             expectation_databases: BTreeMap::new(),
             expectation_flags: BTreeMap::new(),
@@ -1191,6 +1195,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         resolve_boundary_registry_path(&req.repo_root, req.boundary_registry_path.as_deref())?;
     let (registry, reg_summary) =
         load_registry(&reg_path, &req.repo_root, req.validate_boundary_paths)?;
+    if let Some(live) = &req.live_rust {
+        if !using_rust_inventory {
+            return Err(GateError::Integrity(
+                "Rust replay requires the Rust inventory".into(),
+            ));
+        }
+        live.check(req, &registry, rust_coverage.as_ref())?;
+    }
     let reg_sha = reg_summary.registry_sha256;
     let matcher = BoundaryMatcher::new(&registry);
 
@@ -1890,7 +1902,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         .with_target(f.target_id),
                     );
                 }
-                if prog.outcome == ProofStatus::Proved {
+                if prog.outcome == ProofStatus::Proved
+                    && !req
+                        .live_rust
+                        .as_ref()
+                        .is_some_and(|live| live.proved_termination(pid, f.target_id))
+                {
                     blockers.push(
                         GateBlocker::policy(
                             "unconditional-progress-proved",
