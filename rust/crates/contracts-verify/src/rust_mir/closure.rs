@@ -88,10 +88,12 @@ fn collect_closure_info<'a>(mir_safety: &'a Value, info: &mut FunctionClosureInf
         info.has_external_drop = true;
     }
 
-    if let Some(closures) = mir_safety.get("closures").and_then(Value::as_array) {
-        for ch in closures {
-            if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
-                collect_closure_info(csum, info);
+    for key in ["closures", "coroutine_bodies"] {
+        if let Some(children) = mir_safety.get(key).and_then(Value::as_array) {
+            for ch in children {
+                if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
+                    collect_closure_info(csum, info);
+                }
             }
         }
     }

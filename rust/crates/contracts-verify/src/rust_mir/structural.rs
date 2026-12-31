@@ -961,6 +961,31 @@ fn audit_mir_safety_summary(
             }
         }
     }
+    if let Some(coros) = summary.get("coroutine_bodies").and_then(Value::as_array) {
+        for (i, ch) in coros.iter().enumerate() {
+            let cname = ch
+                .get("def_path")
+                .and_then(Value::as_str)
+                .unwrap_or("<coroutine>");
+            if ch.get("missing").and_then(Value::as_bool).unwrap_or(false) {
+                audit.violations.push(format!(
+                    "{label}: nested coroutine `{cname}` MIR was unavailable"
+                ));
+            } else if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
+                audit_mir_safety_summary(
+                    csum,
+                    &format!("{label}::coroutine#{i}({cname})"),
+                    allow_unwind_panics,
+                    false,
+                    audit,
+                );
+            } else {
+                audit.violations.push(format!(
+                    "{label}: nested coroutine `{cname}` lacks extracted MIR safety summary"
+                ));
+            }
+        }
+    }
 }
 
 /// U2 + U4: Constructive AnTT proof discharging a compiler-verified covariant
@@ -1118,54 +1143,78 @@ fn verify_effects_exits<E: AnTTExecutor>(
         )?));
     }
 
-    // C-2 (#503): Validate `extern_contract!` declarations against `boundaries.toml`
-    // and fail closed on undeclared external crate calls when enforcement is active.
+    // Collect extern_boundaries from top-level AND nested closures/coroutine bodies.
     let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
-    if let Some(eb) = raw
-        .mir_safety
-        .get("extern_boundaries")
-        .and_then(Value::as_object)
-    {
-        let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(matched) = eb.get("matched").and_then(Value::as_array) {
-            for m in matched {
-                let id = m.get("id").and_then(Value::as_str).unwrap_or("");
-                let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
-                if !id.is_empty() {
-                    if let Some((reg, _)) = batch.engine.boundaries() {
-                        if !reg.entries.iter().any(|e| e.id == id) {
-                            return Ok(Some(violated_verdict(
-                                batch,
-                                raw,
-                                target_id,
-                                VerificationDomain::Exits,
-                                &[format!(
+    let mut extern_violations: Vec<String> = Vec::new();
+    fn collect_extern_boundaries_recursive(
+        summary: &Value,
+        reg_entries: Option<&[contracts_boundaries::BoundaryEntry]>,
+        matched_out: &mut Vec<(String, String)>,
+        violations_out: &mut Vec<String>,
+    ) {
+        if let Some(eb) = summary.get("extern_boundaries").and_then(Value::as_object) {
+            let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(matched) = eb.get("matched").and_then(Value::as_array) {
+                for m in matched {
+                    let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+                    let safety = m.get("safety").and_then(Value::as_str).unwrap_or("");
+                    if !id.is_empty() {
+                        if let Some(entries) = reg_entries {
+                            if !entries.iter().any(|e| e.id == id) {
+                                violations_out.push(format!(
                                     "C-2 extern_contract! boundary id `{id}` is not registered in boundaries.toml"
-                                )],
-                            )?));
+                                ));
+                                continue;
+                            }
+                        }
+                        if !matched_out.iter().any(|(existing, _)| existing == id) {
+                            matched_out.push((id.to_string(), safety.to_string()));
                         }
                     }
-                    extern_matched_boundaries.push((id.to_string(), safety.to_string()));
                 }
             }
-        }
-        if enforced {
-            if let Some(undeclared) = eb.get("undeclared").and_then(Value::as_array) {
-                if !undeclared.is_empty() {
-                    let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
-                    return Ok(Some(violated_verdict(
-                        batch,
-                        raw,
-                        target_id,
-                        VerificationDomain::Exits,
-                        &[format!(
+            if enforced {
+                if let Some(undeclared) = eb.get("undeclared").and_then(Value::as_array) {
+                    if !undeclared.is_empty() {
+                        let list: Vec<&str> = undeclared.iter().filter_map(Value::as_str).collect();
+                        violations_out.push(format!(
                             "C-2 extern_contract! fail-closed: undeclared external crate call(s): {}",
                             list.join(", ")
-                        )],
-                    )?));
+                        ));
+                    }
                 }
             }
         }
+        for key in ["closures", "coroutine_bodies"] {
+            if let Some(children) = summary.get(key).and_then(Value::as_array) {
+                for ch in children {
+                    if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
+                        collect_extern_boundaries_recursive(
+                            csum,
+                            reg_entries,
+                            matched_out,
+                            violations_out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let reg_entries = batch.engine.boundaries().map(|(reg, _)| reg.entries.as_slice());
+    collect_extern_boundaries_recursive(
+        &raw.mir_safety,
+        reg_entries,
+        &mut extern_matched_boundaries,
+        &mut extern_violations,
+    );
+    if !extern_violations.is_empty() {
+        return Ok(Some(violated_verdict(
+            batch,
+            raw,
+            target_id,
+            VerificationDomain::Exits,
+            &extern_violations,
+        )?));
     }
 
     // U3: fail closed if a boundary registry is loaded and does not contain `unsafe_boundary.id`.
@@ -1449,6 +1498,83 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
 }
 
+fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
+    let mut iter = verdicts.into_iter();
+    let mut combined = iter.next()?;
+    let mut violation_diags: Vec<String> = Vec::new();
+    let mut ok_diags: Vec<String> = Vec::new();
+    let mut saw_tool_error = combined.proof_status == ProofStatus::ToolError;
+    let mut saw_violated = combined.proof_status == ProofStatus::Violated;
+    let mut saw_conditional = combined.proof_status == ProofStatus::Conditional;
+
+    if let Some(d) = combined.diagnostic.take() {
+        if matches!(combined.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
+            violation_diags.push(d);
+        } else {
+            ok_diags.push(d);
+        }
+    }
+
+    for next in iter {
+        if next.proof_status == ProofStatus::ToolError {
+            saw_tool_error = true;
+        } else if next.proof_status == ProofStatus::Violated {
+            saw_violated = true;
+        } else if next.proof_status == ProofStatus::Conditional {
+            saw_conditional = true;
+        }
+        if let Some(d) = next.diagnostic {
+            if matches!(next.proof_status, ProofStatus::Violated | ProofStatus::ToolError) {
+                violation_diags.push(d);
+            } else {
+                ok_diags.push(d);
+            }
+        }
+        for thm in next.theorem_names {
+            if !combined.theorem_names.contains(&thm) {
+                combined.theorem_names.push(thm);
+            }
+        }
+        for b in next.active_boundaries {
+            if !combined
+                .active_boundaries
+                .iter()
+                .any(|e| e.boundary_id == b.boundary_id && e.reason == b.reason)
+            {
+                combined.active_boundaries.push(b);
+            }
+        }
+        if combined.antt_receipt.is_none() && next.antt_receipt.is_some() {
+            combined.antt_receipt = next.antt_receipt;
+        }
+        if combined.progress.outcome == ProofStatus::Unproved
+            && next.progress.outcome != ProofStatus::Unproved
+        {
+            combined.progress = next.progress;
+        }
+    }
+
+    if saw_tool_error {
+        combined.proof_status = ProofStatus::ToolError;
+        combined.theorem_names.clear();
+        combined.antt_receipt = None;
+        combined.diagnostic = Some(violation_diags.join("; "));
+    } else if saw_violated {
+        combined.proof_status = ProofStatus::Violated;
+        combined.theorem_names.clear();
+        combined.antt_receipt = None;
+        combined.diagnostic = Some(violation_diags.join("; "));
+    } else {
+        if saw_conditional || !combined.active_boundaries.is_empty() {
+            combined.proof_status = ProofStatus::Conditional;
+        }
+        if !ok_diags.is_empty() {
+            combined.diagnostic = Some(ok_diags.join("; "));
+        }
+    }
+    Some(combined)
+}
+
 pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     raw: &RawRustFunction,
     target_id: &str,
@@ -1456,10 +1582,24 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     batch: &MirBatch<'_, E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
     if is_unwind_exits_contract(meta) {
-        if raw.mir_safety.is_object() {
-            return verify_effects_exits(raw, target_id, meta, true, batch);
+        if !raw.mir_safety.is_object() {
+            return Ok(None);
         }
-        return Ok(None);
+        let mut checks = Vec::new();
+        if let Some(v) = verify_effects_exits(raw, target_id, meta, true, batch)? {
+            checks.push(v);
+        }
+        if !raw.coroutines.is_empty() {
+            if let Some(v) = verify_coroutines(raw, target_id, batch)? {
+                checks.push(v);
+            }
+        }
+        if !raw.synchronization.is_null() {
+            if let Some(v) = verify_synchronization(raw, target_id, batch)? {
+                checks.push(v);
+            }
+        }
+        return Ok(merge_conjunctive_verdicts(checks));
     }
     // B-1 (#499): Dispatch functional builder/getter field-equality postconditions
     // (`result.field == x` / `result == self.field`) on structs with opaque sibling fields
@@ -1481,21 +1621,42 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     if !is_structural_safety_contract(meta) {
         return Ok(None);
     }
-    let verdict_opt = if !raw.guarded_take.is_null() {
-        verify_guarded_take(raw, target_id, batch)?
-    } else if !raw.coroutines.is_empty() {
-        verify_coroutines(raw, target_id, batch)?
-    } else if !raw.synchronization.is_null() {
-        verify_synchronization(raw, target_id, batch)?
-    } else if !raw.reader_paths.is_null() {
-        verify_reader_paths(raw, target_id, batch)?
-    } else if raw.mir_safety.is_object() || raw.effects.is_object() {
-        return verify_effects_exits(raw, target_id, meta, false, batch);
-    } else {
-        None
-    };
-    if let Some(mut v) = verdict_opt {
-        if v.progress.outcome == ProofStatus::Unproved {
+
+    // Conjunctive structural verification: ALWAYS run `verify_effects_exits` when
+    // `mir_safety` / `effects` is present alongside any specialized structural checks
+    // (`guarded_take`, `coroutines`, `synchronization`, `reader_paths`) so coroutine
+    // and synchronization targets can never bypass panic/assert/unsafe/extern checks.
+    let mut checks: Vec<TargetVerdict> = Vec::new();
+    if !raw.guarded_take.is_null() {
+        if let Some(v) = verify_guarded_take(raw, target_id, batch)? {
+            checks.push(v);
+        }
+    }
+    if !raw.coroutines.is_empty() {
+        if let Some(v) = verify_coroutines(raw, target_id, batch)? {
+            checks.push(v);
+        }
+    }
+    if !raw.synchronization.is_null() {
+        if let Some(v) = verify_synchronization(raw, target_id, batch)? {
+            checks.push(v);
+        }
+    }
+    if !raw.reader_paths.is_null() {
+        if let Some(v) = verify_reader_paths(raw, target_id, batch)? {
+            checks.push(v);
+        }
+    }
+    if raw.mir_safety.is_object() || raw.effects.is_object() {
+        if let Some(v) = verify_effects_exits(raw, target_id, meta, false, batch)? {
+            checks.push(v);
+        }
+    }
+
+    if let Some(mut v) = merge_conjunctive_verdicts(checks) {
+        if v.progress.outcome == ProofStatus::Unproved
+            && matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+        {
             let (progress, prog_theorems) =
                 crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
                     raw,
@@ -1586,7 +1747,7 @@ mod tests {
                     saw_kernel_proved: true,
                     items_checked: 5,
                     shown_theorems: project.shown_theorems.clone(),
-                    axioms_none_count: 1,
+                    axioms_none_count: project.shown_theorems.len().max(1),
                     terminal_passed: true,
                 },
                 verdict: DualKernelVerdict::Passed,
@@ -2081,5 +2242,113 @@ mod tests {
                 .unwrap()
                 .expect("should fail closed on undeclared external crate call");
         assert_eq!(v_ext_bad.proof_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn conjunctive_coroutine_verification_does_not_bypass_mir_safety() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let clean_coro_frame = json!({
+            "def_path": "demo::finish::{closure#0}",
+            "saved": [{"type": "u64"}],
+            "poll_blocks": [
+                {"block": 0, "kind": "goto", "successors": [1]},
+                {"block": 1, "kind": "return", "successors": []}
+            ]
+        });
+
+        // 1. Clean async fn with both coroutine frame and panic-free coroutine_bodies passes
+        let mut clean_async = dummy_fn();
+        clean_async.is_async = true;
+        clean_async.coroutines = vec![clean_coro_frame.clone()];
+        clean_async.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 1,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": [{
+                "def_path": "demo::finish::{closure#0}",
+                "mir_safety": {
+                    "has_unsafe_block": false,
+                    "block_count": 2,
+                    "has_normal_return": true,
+                    "asserts": [],
+                    "non_exhaustive_unreachables": [],
+                    "callees": [],
+                    "normal_drops": [],
+                    "inline_asm_blocks": [],
+                    "other_terminators": [],
+                    "closures": [],
+                    "coroutine_bodies": []
+                }
+            }]
+        });
+        let v_clean =
+            try_verify_structural_rust_function(&clean_async, "async_ok", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should verify clean async fn");
+        assert_eq!(v_clean.proof_status, ProofStatus::Proved);
+
+        // 2. Async fn whose coroutine body contains RemainderByZero (e.g. port % shards) -> Violated
+        let mut mod_zero = clean_async.clone();
+        mod_zero.mir_safety["coroutine_bodies"][0]["mir_safety"]["asserts"] =
+            json!([{"block": 1, "kind": "RemainderByZero"}]);
+        let v_mod_zero =
+            try_verify_structural_rust_function(&mod_zero, "async_mod0", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should detect RemainderByZero inside coroutine body");
+        assert_eq!(v_mod_zero.proof_status, ProofStatus::Violated);
+        assert!(v_mod_zero
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("RemainderByZero"));
+
+        // 3. Async fn whose coroutine body calls panic/unreachable!/unwrap -> Violated
+        let mut panic_coro = clean_async.clone();
+        panic_coro.mir_safety["coroutine_bodies"][0]["mir_safety"]["callees"] =
+            json!(["core::panicking::panic"]);
+        let v_panic =
+            try_verify_structural_rust_function(&panic_coro, "async_panic", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should detect panic inside coroutine body");
+        assert_eq!(v_panic.proof_status, ProofStatus::Violated);
+
+        // 4. Async fn whose coroutine body has undeclared external crate call -> Violated
+        let mut ext_coro = clean_async.clone();
+        ext_coro.mir_safety["coroutine_bodies"][0]["mir_safety"]["extern_boundaries"] = json!({
+            "enforced": true,
+            "matched": [],
+            "undeclared": ["mystery_crate::boom"]
+        });
+        let v_ext =
+            try_verify_structural_rust_function(&ext_coro, "async_ext", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should fail closed on undeclared external call inside coroutine");
+        assert_eq!(v_ext.proof_status, ProofStatus::Violated);
+
+        // 5. Async fn with exits(unwind) STILL rejects lock guard saved across await
+        let mut unwind_bad_guard = clean_async.clone();
+        unwind_bad_guard.coroutines = vec![json!({
+            "def_path": "demo::bad_lock::{closure#0}",
+            "saved": [{"type": "std::sync::MutexGuard<'_, u64>"}],
+            "poll_blocks": [
+                {"block": 0, "kind": "goto", "successors": [1]},
+                {"block": 1, "kind": "return", "successors": []}
+            ]
+        })];
+        let mut unwind_meta = structural_meta();
+        unwind_meta.ensures.clear();
+        unwind_meta.exits = Some("unwind".into());
+        let v_unwind_guard =
+            try_verify_structural_rust_function(&unwind_bad_guard, "async_unwind_lock", &unwind_meta, &engine)
+                .unwrap()
+                .expect("should still check coroutine lock guards under exits(unwind)");
+        assert_eq!(v_unwind_guard.proof_status, ProofStatus::Violated);
     }
 }
