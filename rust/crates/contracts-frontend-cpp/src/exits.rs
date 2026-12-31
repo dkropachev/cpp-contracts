@@ -4457,6 +4457,47 @@ mod tests {
     }
 
     #[test]
+    fn generated_and_ordinary_lowering_follow_the_same_live_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = "output.cc";
+        let path = root.join(file);
+        let mut target = target_block("answer()", "clang:answer", file, 1, 5, 4);
+        target.bind.canonical_signature = "int () noexcept".into();
+        let lower = |statement: &str| {
+            let text = format!("int answer() noexcept {{ {statement} }}\n");
+            std::fs::write(&path, &text).unwrap();
+            let digest = contracts_schema::sha256_bytes(text.as_bytes());
+            let output = std::process::Command::new("clang++")
+                .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let ast = std::str::from_utf8(&output.stdout).unwrap();
+            let generated = extract_generated(&path, file, ast, &[&target]).unwrap();
+            let ordinary = extract(&root, ast, &[&target]).unwrap();
+            let summary = &generated.summaries["clang:answer"];
+            assert!(summary.has_body);
+            let mut stale = target.clone();
+            stale.bind.canonical_signature = "bool () noexcept".into();
+            assert!(summary.matched_definition(&stale).is_err());
+            let a = summary.lower_definition(&target, "dev", &digest).unwrap();
+            let b = ordinary["clang:answer"]
+                .lower_definition(&target, "dev", &digest)
+                .unwrap();
+            assert_eq!(a.compute_fingerprint().unwrap(), b.compute_fingerprint().unwrap());
+            a
+        };
+        let first = lower("return 1;");
+        let second = lower("return 2;");
+        assert!(!first.has_unsupported_constructs());
+        assert_ne!(first.compute_fingerprint().unwrap(), second.compute_fingerprint().unwrap());
+        assert_ne!(first.blocks, second.blocks);
+        assert!(lower("asm volatile(\"\"); return 1;").has_unsupported_constructs());
+    }
+
+    #[test]
     fn extracts_noexcept_raii_throw_coroutine_lambda_delta_loc_and_asm_effects() {
         let root = Path::new("/repo");
         let t_ok = target_block("seastar::safe_fn()", "clang:safe", "src/a.cc", 10, 6, 100);
