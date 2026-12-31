@@ -51,28 +51,32 @@ impl CompilationInputs {
         self.record(&spec, &sc.sha256)?;
         let text = read(&src)?;
         self.record(&src, &contracts_schema::sha256_bytes(text.as_bytes()))?;
-        let (definitions, source_sha256, inputs) = Compile {
-            inputs: self,
-            root: &root,
-            src: &src,
-            profile,
-            flags,
-            sidecar_sha: &sc.sha256,
-        }
-        .ast(edit, Some(&binding.record), |reader| {
-            let mut definitions = vec![];
-            for node in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
-                let node = node.map_err(|e| e.to_string())?;
-                if node["kind"] == "CXXRecordDecl"
-                    && node["completeDefinition"] == true
-                    && node["loc"]["file"].as_str() == src.to_str()
-                    && node["name"].as_str() == binding.record.rsplit("::").next()
-                {
-                    collect(&node, &binding.record, &mut definitions);
+        let (definitions, source_sha256, inputs) = ast(
+            Compile {
+                inputs: self,
+                root: &root,
+                src: &src,
+                profile,
+                flags,
+                sidecar_sha: &sc.sha256,
+            },
+            edit,
+            Some(&binding.record),
+            |reader| {
+                let mut definitions = vec![];
+                for node in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
+                    let node = node.map_err(|e| e.to_string())?;
+                    if node["kind"] == "CXXRecordDecl"
+                        && node["completeDefinition"] == true
+                        && node["loc"]["file"].as_str() == src.to_str()
+                        && node["name"].as_str() == binding.record.rsplit("::").next()
+                    {
+                        collect(&node, &binding.record, &mut definitions);
+                    }
                 }
-            }
-            Ok(definitions)
-        })?;
+                Ok(definitions)
+            },
+        )?;
         let targets = sc
             .target_blocks
             .into_iter()
