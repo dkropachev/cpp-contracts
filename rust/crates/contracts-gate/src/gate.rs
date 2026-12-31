@@ -1864,16 +1864,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
         // Index reported functions for this profile & reject duplicates.
         let mut reported_by_tid = BTreeMap::new();
-        let mut reported_by_qname = BTreeMap::new();
         for f in &pr.functions {
             if reported_by_tid.insert(f.target_id, f).is_some() {
                 return Err(GateError::Integrity(format!(
                     "duplicate target_id `{}` in profile `{pid}` report",
                     f.target_id
                 )));
-            }
-            if using_rust_inventory {
-                reported_by_qname.entry(f.qualified_name).or_insert(f);
             }
             if let Some(prog) = f.progress {
                 if let Err(e) = prog.validate() {
@@ -1960,15 +1956,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         let mut matched_reported_ids: HashSet<&str> = HashSet::new();
 
         for (tid, live_t) in live_targets {
-            let matched_rep = reported_by_tid.get(tid.as_str()).copied().or_else(|| {
-                if !live_t.require_exact_source_file {
-                    reported_by_qname
-                        .get(live_t.qualified_name.as_str())
-                        .copied()
-                } else {
-                    None
-                }
-            });
+            // Distinct rustc definitions can share a display path, including
+            // impls for different versions of one dependency. Never reuse a
+            // verdict across identities, even when the name matches exactly.
+            let matched_rep = reported_by_tid.get(tid.as_str()).copied();
             match matched_rep {
                 None => {
                     missing_live += 1;
