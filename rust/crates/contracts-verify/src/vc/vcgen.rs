@@ -331,6 +331,17 @@ impl<'a> VcGenContext<'a> {
         if self.remaining_binding_nodes.is_none() {
             return;
         }
+        if !VcExpr::quantifier_budget_ok(
+            state.premises.iter().chain(extra_premises).chain([&goal]),
+        ) {
+            self.unsupported.push(UnsupportedVcDiagnostic {
+                block: state.cfg_path.last().copied().unwrap_or(self.cfg.entry_block),
+                construct: "quantifier_budget_exceeded".into(),
+                reason: "quantifier expansion exceeds the symbolic expression budget".into(),
+                span: source_span,
+            });
+            return;
+        }
         let idx = self.next_vc_idx;
         self.next_vc_idx += 1;
 
@@ -3107,6 +3118,9 @@ pub(crate) fn expectation_conditions(
             label.into()
         };
         ctx.emit_vc(kind, label.into(), clause, None, state, &[], goal, None);
+        if let Some(issue) = ctx.unsupported.first() {
+            return Err(ScalarError::Unsupported(issue.reason.clone()));
+        }
         let vc = ctx
             .vcs
             .pop()

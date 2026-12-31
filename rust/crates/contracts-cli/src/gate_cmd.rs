@@ -187,30 +187,26 @@ pub fn run_gate<W1: Write, W2: Write>(
     req.validate_boundary_paths = !args.no_path_check;
 
     // Load optional `[[verified_dependencies]]` from `contracts/cpp-project.toml` fail-closed.
-    if contracts_root.join(contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH).exists()
-        || contracts_root.join("cpp-project.toml").exists()
-    {
-        match contracts_cpp::CppProjectConfig::load(&contracts_root) {
-            Ok(proj) => {
-                if let Some(ref cfg) = cfg {
-                    match proj.expectation_flags(&root, &contracts_root, cfg) {
-                        Ok(flags) => req.expectation_flags = flags,
-                        Err(e) => {
-                            let _ = writeln!(err, "contracts gate: {e}");
-                            return ExitCode::ToolOrIntegrityError;
-                        }
+    match contracts_cpp::CppProjectConfig::load(&contracts_root) {
+        Ok(proj) => {
+            if let Some(ref cfg) = cfg {
+                match proj.expectation_flags(&root, &contracts_root, cfg) {
+                    Ok(flags) => req.expectation_flags = flags,
+                    Err(e) => {
+                        let _ = writeln!(err, "contracts gate: {e}");
+                        return ExitCode::ToolOrIntegrityError;
                     }
                 }
-                req.verified_dependencies = proj.verified_dependencies;
             }
-            Err(e) => {
-                let _ = writeln!(
-                    err,
-                    "contracts gate: failed to load {}: {e}",
-                    contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH
-                );
-                return ExitCode::ToolOrIntegrityError;
-            }
+            req.verified_dependencies = proj.verified_dependencies;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "contracts gate: failed to load {}: {e}",
+                contracts_cpp::CPP_PROJECT_MANIFEST_RELPATH
+            );
+            return ExitCode::ToolOrIntegrityError;
         }
     }
 

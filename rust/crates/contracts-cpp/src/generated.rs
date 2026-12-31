@@ -21,6 +21,7 @@ use contracts_exec::{
     },
 };
 use contracts_frontend_cpp::{
+    compile_commands::{load_compile_commands, ScopeFilter},
     exits::{extract_generated_from_reader, CppExitSummary},
     probe::dependencies,
 };
@@ -460,6 +461,100 @@ fn declaration_record(d: &GeneratedDeclItem<'_>) -> Value {
     })
 }
 
+/// Effective command for a declared generated implementation or its owning
+/// source TU. Keep the same arguments for Clang extraction and M2 codegen.
+#[derive(Serialize)]
+struct GeneratedCommand {
+    source: PathBuf,
+    directory: PathBuf,
+    flags: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+struct GeneratedCommands {
+    database_sha256: Option<String>,
+    units: BTreeMap<String, GeneratedCommand>,
+}
+
+fn generated_unit(source: &ResolvedGeneratedSource) -> &str {
+    if source.generated_path.ends_with(".cc")
+        || source.generated_path.ends_with(".cpp")
+        || source.generated_path.ends_with(".cxx")
+    {
+        &source.generated_path
+    } else {
+        source
+            .translation_unit_anchor
+            .as_deref()
+            .unwrap_or(&source.generated_path)
+    }
+}
+
+fn generated_database_sha256(builds: &Path, profile: &str) -> Result<Option<String>, CppError> {
+    let path = strict_contained_path(builds, &format!("{profile}/compile_commands.json"))?;
+    if path.try_exists().map_err(fail)? {
+        Ok(Some(sha256_file(&path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn generated_commands(
+    root: &Path,
+    builds: &Path,
+    profile: &str,
+    sources: &[ResolvedGeneratedSource],
+) -> Result<GeneratedCommands, CppError> {
+    let path = strict_contained_path(builds, &format!("{profile}/compile_commands.json"))?;
+    if !path.try_exists().map_err(fail)? {
+        return Ok(GeneratedCommands::default());
+    }
+    let scope = ScopeFilter::new(root, vec![".".to_string()], vec![])?;
+    let db = load_compile_commands(&path, &scope)?;
+    let mut spec = crate::project::profile_spec(root, profile)?;
+    if spec.target_triple.is_empty() {
+        spec.target_triple = "x86_64-unknown-linux-gnu".into();
+    }
+    let mut units = BTreeMap::new();
+    for source in sources {
+        let unit = generated_unit(source);
+        if units.contains_key(unit) {
+            continue;
+        }
+        let file = if unit == source.generated_path {
+            source.generated_abs_path.clone()
+        } else {
+            strict_contained_path(root, unit)?
+                .canonicalize()
+                .map_err(fail)?
+        };
+        // Generated implementations may be outside the source checkout.
+        // Only a file explicitly listed in the manifest can match here.
+        let candidates: Vec<_> = db
+            .entries
+            .iter()
+            .filter(|e| !e.is_header_probe && e.file == file)
+            .collect();
+        let [entry] = candidates.as_slice() else {
+            return Err(fail(format!(
+                "missing or ambiguous generated compilation command for {unit} in {profile}"
+            )));
+        };
+        units.insert(
+            unit.to_owned(),
+            GeneratedCommand {
+                source: file,
+                directory: entry.directory.clone(),
+                flags: entry.arguments_for_profile(&spec, None),
+            },
+        );
+    }
+    Ok(GeneratedCommands {
+        database_sha256: Some(db.sha256),
+        units,
+    })
+}
+
 struct LiveProfile<'a> {
     compiler: CompilerIdentity,
     dep_path_table: Vec<String>,
@@ -475,6 +570,7 @@ struct LiveProfile<'a> {
 fn extract_live_profile<'a>(
     root: &Path,
     batch: &crate::probes::Batch<'_>,
+    commands: &GeneratedCommands,
     registry: &BoundaryRegistry,
     resolved_list: &'a [ResolvedGeneratedSource],
     sidecars_by_gen: &'a BTreeMap<String, SidecarFile>,
@@ -494,6 +590,7 @@ fn extract_live_profile<'a>(
         None => canonical_json_sha256(&json!({
             "profile_id": profile,
             "flags": &batch.flags,
+            "compile_commands": commands,
             "generated_sources": resolved_list.iter().map(ResolvedGeneratedSource::digest_record).collect::<Vec<_>>(),
         }))?,
     };
@@ -557,34 +654,28 @@ fn extract_live_profile<'a>(
             )));
         }
 
-        // Determine probe source and include directories.
-        let gen_parent = resolved
-            .generated_abs_path
-            .parent()
-            .unwrap_or(root)
-            .to_path_buf();
-        let is_cc_tu = resolved.generated_path.ends_with(".cc")
-            || resolved.generated_path.ends_with(".cpp")
-            || resolved.generated_path.ends_with(".cxx");
-        let (unit_key, probe_src) = if !is_cc_tu {
-            if let Some(ref tu_anchor) = resolved.translation_unit_anchor {
-                (tu_anchor.clone(), format!("#include \"{tu_anchor}\"\n"))
-            } else {
-                (
-                    resolved.generated_path.clone(),
-                    format!("#include \"{}\"\n", resolved.generated_abs_path.display()),
-                )
-            }
+        let unit_key = generated_unit(resolved).to_owned();
+        let command = commands.units.get(&unit_key);
+        let flags = command.map_or(&batch.flags, |entry| &entry.flags);
+        let mut inc_dirs = Vec::new();
+        let probe_src = if let Some(entry) = command {
+            format!("#include \"{}\"\n", entry.source.display())
         } else {
-            (
-                resolved.generated_path.clone(),
-                format!("#include \"{}\"\n", resolved.generated_abs_path.display()),
-            )
+            inc_dirs = vec![root.to_path_buf(), root.join("include"), root.join("src")];
+            let parent = resolved
+                .generated_abs_path
+                .parent()
+                .unwrap_or(root)
+                .to_path_buf();
+            if !inc_dirs.contains(&parent) {
+                inc_dirs.push(parent);
+            }
+            if unit_key == resolved.generated_path {
+                format!("#include \"{}\"\n", resolved.generated_abs_path.display())
+            } else {
+                format!("#include \"{unit_key}\"\n")
+            }
         };
-        let mut inc_dirs = vec![root.to_path_buf(), root.join("include"), root.join("src")];
-        if !inc_dirs.contains(&gen_parent) {
-            inc_dirs.push(gen_parent.clone());
-        }
 
         let tmp = tempfile::tempdir().map_err(fail)?;
         let probe_file = tmp.path().join("gen_probe.cc");
@@ -597,7 +688,7 @@ fn extract_live_profile<'a>(
         // the full TU once and match all active declarations in their scopes.
         let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
         let mut cmd = compiler_command(&compiler);
-        cmd.args(&batch.flags);
+        cmd.args(flags);
         for dir in &inc_dirs {
             cmd.arg("-I").arg(dir);
         }
@@ -612,7 +703,7 @@ fn extract_live_profile<'a>(
                 "-MF",
             ])
             .arg(&dep_file)
-            .arg(&probe_file)
+            .arg(command.map_or(&probe_file, |entry| &entry.source))
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr_file))
             .spawn()
@@ -630,7 +721,7 @@ fn extract_live_profile<'a>(
         let status = child.wait().map_err(fail)?;
         let mut summaries = extraction
             .map_err(fail)?
-            .with_streamed_abi(&batch.flags)
+            .with_streamed_abi(flags)
             .summaries;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -639,7 +730,11 @@ fn extract_live_profile<'a>(
                 resolved.generated_path
             )));
         }
-        let deps = dependencies(root, &probe_file, &dep_file, "gen_probe:")?;
+        let deps = if let Some(entry) = command {
+            crate::exits::compile_db_dependencies(root, &entry.directory, &dep_file, "gen_probe:")?
+        } else {
+            dependencies(root, &probe_file, &dep_file, "gen_probe:")?
+        };
 
         // Fail closed if any active target in the sidecar was NOT found in the live Clang AST!
         for t in &active_targets {
@@ -657,6 +752,7 @@ fn extract_live_profile<'a>(
             resolved.generated_path.clone(),
             json!({
                 "unit_key": unit_key,
+                "effective_flags_sha256": canonical_json_sha256(flags)?,
                 "probe_sha256": sha256_bytes(probe_src.as_bytes()),
                 "dependencies_sha256": deps_sha256,
                 "dep_indices": dep_indices,
@@ -992,7 +1088,8 @@ fn extract_live_profile<'a>(
 /// - dual-SHA resolution & fail-closed validation,
 /// - real Clang AST JSON extraction & FSM pointer-bounds/termination audit,
 /// - dual-kernel AnTT verification at L1 (`Cleanup`/`External`), FSM (`Bounds`/`Temporal`),
-///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (`Structured`/`Bounds`),
+///   Progress (`Temporal`, `discharged_by_safety == false`), L3 (semantic
+///   verification conditions or a separately classified structural AST audit),
 ///   and L4 M2 (`compile_and_inspect_tu` -> LLVM IR + ELF64 -> `Preservation.antt`),
 /// - optional `CacheStore` lookup/publication keyed on BOTH `generator_input_sha256`
 ///   and `generated_output_sha256`,
@@ -1021,6 +1118,7 @@ pub fn verify_profile(
     let sidecars_by_gen = load_and_lint_generated_sidecars(root, project, registry)?;
     let batch = crate::probes::Batch::new(root, project, profile, Some(build_dir))?;
 
+    let commands = generated_commands(root, build_dir, profile, &resolved_list)?;
     let LiveProfile {
         compiler,
         dep_path_table,
@@ -1032,6 +1130,7 @@ pub fn verify_profile(
     } = extract_live_profile(
         root,
         &batch,
+        &commands,
         registry,
         &resolved_list,
         &sidecars_by_gen,
@@ -1065,7 +1164,8 @@ pub fn verify_profile(
         .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
         .collect();
     func_items.sort_by_key(|(_, o)| o.theorem_strength);
-    let compilation_sha256 = canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags))?;
+    let compilation_sha256 =
+        canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags, &commands))?;
     let mut func_chunk_receipts = Vec::new();
     let mut func_receipt_sha_by_idx = BTreeMap::new();
     let mut func_cache_inputs = BTreeMap::new();
@@ -1264,9 +1364,12 @@ pub fn verify_profile(
                 continue;
             };
             let inc_refs: Vec<&Path> = inc_dirs.iter().map(PathBuf::as_path).collect();
-            let tu_arts =
-                compile_and_inspect_tu(&compiler, &batch.flags, &inc_refs, unit_name, probe_src)
-                    .map_err(fail)?;
+            let flags = commands
+                .units
+                .get(unit_name)
+                .map_or(&batch.flags, |entry| &entry.flags);
+            let tu_arts = compile_and_inspect_tu(&compiler, flags, &inc_refs, unit_name, probe_src)
+                .map_err(fail)?;
             for &idx in target_indices {
                 let item = &verified_items[idx];
                 let sc_receipt = func_receipt_sha_by_idx[&idx].clone();
@@ -1374,7 +1477,9 @@ pub fn verify_profile(
     // TOCTOU post-check BEFORE caching or sealing report: re-hash every generator input,
     // generated C++ output, sidecar, and TU anchor!
     let fresh_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
-    if fresh_resolved != resolved_list {
+    if fresh_resolved != resolved_list
+        || generated_database_sha256(build_dir, profile)? != commands.database_sha256
+    {
         return Err(fail(format!(
             "generated source inputs or outputs changed during verification of {profile}"
         )));
@@ -1583,6 +1688,7 @@ pub fn verify_profile(
         "evidence": {
             "compiler": compiler,
             "flags": batch.flags,
+            "compile_commands_sha256": commands.database_sha256,
             "generated_sources": resolved_records,
             "source_probes": source_probes_meta,
             "dep_path_table": dep_path_table,
@@ -1647,8 +1753,9 @@ pub fn replay_profile_report(
     )?;
     let resolved = resolve_generated_sources(root, project, profile, builds)?;
     let sidecars = load_and_lint_generated_sidecars(root, project, &registry)?;
+    let commands = generated_commands(root, builds, profile, &resolved)?;
     let live = extract_live_profile(
-        root, &batch, &registry, &resolved, &sidecars, None, None, None,
+        root, &batch, &commands, &registry, &resolved, &sidecars, None, None, None,
     )?;
     let evidence = &report["evidence"];
     let mut records = evidence["targets"]
@@ -1709,6 +1816,7 @@ pub fn replay_profile_report(
         || evidence["source_probes"] != json!(live.source_probes_meta)
         || evidence["dep_path_table"] != json!(live.dep_path_table)
         || resolve_generated_sources(root, project, profile, builds)? != resolved
+        || generated_database_sha256(builds, profile)? != commands.database_sha256
     {
         return Err(fail(
             "generated evidence differs from live source extraction",
@@ -1754,6 +1862,13 @@ pub(crate) fn replay(
         &ev["counterexamples"],
         &ev["unverified_functional_targets"],
     )?;
+    let live_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
+    let commands = generated_commands(root, build_dir, profile, &live_resolved)?;
+    if ev["compile_commands_sha256"] != json!(commands.database_sha256) {
+        return Err(fail(format!(
+            "generated compilation database changed in {profile}"
+        )));
+    }
     crate::exits::replay_functional_batches(
         &report["antt_functional_receipts"],
         &ev["targets"],
@@ -1763,7 +1878,7 @@ pub(crate) fn replay(
             &ev["functional_semantic_vc_proved_count"],
         ],
         profile,
-        &canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags))?,
+        &canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags, &commands))?,
         true,
     )?;
 
@@ -1773,7 +1888,6 @@ pub(crate) fn replay(
         )));
     }
 
-    let live_resolved = resolve_generated_sources(root, project, profile, build_dir)?;
     let recorded_list = ev["generated_sources"]
         .as_array()
         .ok_or_else(|| fail(format!("missing generated_sources evidence in {profile}")))?;

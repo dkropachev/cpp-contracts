@@ -171,12 +171,20 @@ impl Scoped {
                 self.source_tu_reports.get(profile).ok_or_else(missing)?,
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
+            let database = crate::project::profile_database(
+                root,
+                contracts_root,
+                profile,
+                builds,
+                compile_commands,
+            )
+            .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::exits::replay(
                 root,
                 project,
                 &batch,
                 self.exit_reports.get(profile).ok_or_else(missing)?,
-                compile_commands,
+                database.as_deref(),
             )
             .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::generated::replay(
@@ -297,6 +305,13 @@ impl Scoped {
         let mut declaration_witnesses = Vec::new();
         let mut m2_witnesses = Vec::new();
         for profile in declared_profiles {
+            let database = crate::project::profile_database(
+                root,
+                contracts_root,
+                profile,
+                builds,
+                compile_commands,
+            )?;
             exit_reports.insert(
                 profile.clone(),
                 crate::exits::verify(
@@ -311,7 +326,7 @@ impl Scoped {
                     &mut declaration_witnesses,
                     &mut m2_witnesses,
                     builds,
-                    compile_commands,
+                    database.as_deref(),
                     source_roots,
                     exclude_prefixes,
                 )?,

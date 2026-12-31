@@ -489,27 +489,37 @@ pub fn run_cpp_full_verification(
         .into_iter()
         .collect();
 
+    let builds = opts.cmake_build_dir.as_deref();
+    let compile_db = opts.compile_commands.as_deref();
+    let mut expectation_databases = BTreeMap::new();
     let mut profiles_map: BTreeMap<String, Value> = BTreeMap::new();
     for pid in &declared_profiles {
         let pcfg = cfg.profiles.get(pid).ok_or_else(|| {
             CppError::FullVerify(format!("contracts.toml missing profile `{pid}`"))
         })?;
-        let std_val = pcfg.std.clone().unwrap_or_else(|| "c++23".to_string());
-        let mode_val = pcfg.mode.clone().unwrap_or_else(|| "dev".to_string());
+        let spec = crate::project::profile_spec(contracts_root, pid)?;
         let triple = pcfg
             .target_triple
             .clone()
             .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_string());
         let mut prof_obj = json!({
             "profile_id": pid,
-            "std": std_val,
-            "mode": mode_val,
+            "std": spec.dialect,
+            "mode": spec.mode,
             "target_triple": triple,
         });
-        if let Some(dir) = &opts.cmake_build_dir {
-            let db = strict_contained_path(dir, &format!("{pid}/compile_commands.json"))?;
-            let sha = sha256_file(&db)?;
+        if let Some(db) = crate::project::profile_database(
+            repo_root, contracts_root, pid, builds, compile_db,
+        )? {
+            let absolute = db.canonicalize().map_err(|e| CppError::FullVerify(e.to_string()))?;
+            let sha = match &compile_commands_sha256 {
+                Some(sha) => sha.clone(),
+                None => sha256_file(&absolute)?,
+            };
             prof_obj["compile_commands_sha256"] = json!(sha);
+            expectation_databases.insert(pid.clone(), absolute);
+        }
+        if let Some(dir) = builds {
             if !project.generated_sources.is_empty() {
                 let resolved_gen =
                     crate::generated::resolve_generated_sources(repo_root, &project, pid, dir)?;
@@ -518,8 +528,6 @@ pub fn run_cpp_full_verification(
                     .map(crate::generated::ResolvedGeneratedSource::digest_record)
                     .collect::<Vec<_>>());
             }
-        } else if let Some(ref sha) = compile_commands_sha256 {
-            prof_obj["compile_commands_sha256"] = json!(sha);
         }
         profiles_map.insert(pid.clone(), prof_obj);
     }
@@ -527,8 +535,6 @@ pub fn run_cpp_full_verification(
     let root = repo_root
         .canonicalize()
         .map_err(|e| CppError::FullVerify(e.to_string()))?;
-    let builds = opts.cmake_build_dir.as_deref();
-    let compile_db = opts.compile_commands.as_deref();
     let snapshot_path = opts.work_dir.join("scoped-evidence.json");
     let context = || {
         crate::scoped::context(
@@ -779,20 +785,15 @@ pub fn run_cpp_full_verification(
             stats,
         )
     };
-    let mut expectation_databases = BTreeMap::new();
+    for (profile, db) in &expectation_databases {
+        if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
+            return Err(CppError::FullVerify(format!(
+                "compile database changed for {profile}"
+            )));
+        }
+    }
     if let Some(dir) = builds {
         for (profile, info) in &profiles_map {
-            let db = strict_contained_path(dir, &format!("{profile}/compile_commands.json"))?;
-            expectation_databases.insert(
-                profile.clone(),
-                db.canonicalize()
-                    .map_err(|e| CppError::FullVerify(e.to_string()))?,
-            );
-            if info["compile_commands_sha256"] != sha256_file(&db)? {
-                return Err(CppError::FullVerify(format!(
-                    "compile database changed for {profile}"
-                )));
-            }
             if !project.generated_sources.is_empty() {
                 let live_gen =
                     crate::generated::resolve_generated_sources(&root, &project, profile, dir)?;
@@ -806,19 +807,6 @@ pub fn run_cpp_full_verification(
                     )));
                 }
             }
-        }
-    }
-    if let (Some(db), Some(ref expected_sha)) = (compile_db, &compile_commands_sha256) {
-        let absolute = db
-            .canonicalize()
-            .map_err(|e| CppError::FullVerify(e.to_string()))?;
-        for profile in profiles_map.keys() {
-            expectation_databases.insert(profile.clone(), absolute.clone());
-        }
-        if sha256_file(db)? != *expected_sha {
-            return Err(CppError::FullVerify(
-                "compile_commands.json changed during verification".into(),
-            ));
         }
     }
     catalog.recheck_projections(opts.max_workers)?;

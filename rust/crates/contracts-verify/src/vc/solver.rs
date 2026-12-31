@@ -162,6 +162,11 @@ enum BranchResult {
 /// Prove or refute `vc` (`vc.premises => vc.goal`) by checking satisfiability of
 /// `vc.premises && !vc.goal`.
 pub fn solve_vc(vc: &VerificationCondition, options: &SolverOptions) -> VcOutcome {
+    if !VcExpr::quantifier_budget_ok(vc.premises.iter().chain([&vc.goal])) {
+        return VcOutcome::Unknown {
+            reason: "quantifier expansion exceeds the symbolic expression budget".into(),
+        };
+    }
     let goal_simp = vc.goal.simplify();
     if goal_simp == VcExpr::BoolLit(true) {
         return VcOutcome::Proved(ProofCertificate {
@@ -3377,4 +3382,45 @@ fn nested_wrap_lowering_retains_one_definition_per_intermediate() {
         assert_eq!(lowerer.vars["__aux_wrap_0"], ty);
         assert_eq!(lowerer.vars.len(), 18);
     }
+}
+
+#[test]
+fn nested_quantifiers_exceed_the_combined_budget_before_substitution() {
+    let int = |name: &str| VcExpr::var(name, VcType::math_int());
+    let nested = |width| {
+        let sum = VcExpr::add_math(int("i"), VcExpr::add_math(int("j"), int("k")));
+        let predicate = VcExpr::cmp(CmpOp::Le, sum, int("x"));
+        ["k", "j", "i"]
+            .into_iter()
+            .fold(predicate, |body, var| VcExpr::Forall {
+                var: var.into(),
+                lower: Box::new(VcExpr::int_lit(0)),
+                upper: Box::new(VcExpr::int_lit(width)),
+                inclusive: false,
+                body: Box::new(body),
+            })
+    };
+    let small = nested(2);
+    assert!(VcExpr::quantifier_budget_ok([&small]));
+    assert!(matches!(small.simplify(), VcExpr::And(_)));
+
+    let goal = nested(64);
+    assert!(!VcExpr::quantifier_budget_ok([&goal]));
+    assert_eq!(goal.simplify(), goal);
+    let vc = VerificationCondition {
+        id: "nested".into(),
+        kind: VcKind::Assertion,
+        description: "nested finite quantifiers".into(),
+        clause_text: goal.to_string(),
+        source_span: None,
+        cfg_path: vec![BlockId(0)],
+        free_vars: BTreeMap::from([("x".into(), VcType::math_int())]),
+        premises: vec![],
+        goal,
+        observed_exprs: BTreeMap::new(),
+    };
+    assert!(matches!(
+        solve_vc(&vc, &SolverOptions::default()),
+        VcOutcome::Unknown { reason } if reason.contains("quantifier expansion")
+    ));
 }

@@ -4,9 +4,9 @@
 //!
 //! Directly callable in-process by `contracts-cli` and
 //! Rust integration test suites. Covers:
-//! - 6-profile C++/Seastar complete conditional + clean/incremental equivalence
-//! - 6-profile C++ unconditional proved (zero boundaries, zero assumptions)
-//! - Rust `rust-dev` + `rust-release` complete proved & conditional fixtures
+//! - Conditional C++ source verdict across six profiles and clean/incremental equivalence
+//! - Proved C++ targets subject to registry boundaries
+//! - Rust source verdicts in dev and release with missing expectations blocking release
 //! - Every non-passing outcome (`violated`, `unproved`, `unsupported`, `tool-error`)
 //! - Missing/unexamined profile blocking (C++ & Rust)
 //! - Non-zero pending annotations & unobserved source files
@@ -676,7 +676,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
     // POSITIVE CONTROLS
     // ------------------------------------------------------------------
     controls.push(run_case(
-        "pos/cpp_6profile_complete_conditional_with_boundaries_and_equivalence",
+        "pos/cpp_6profile_source_conditional_with_boundaries_and_equivalence",
         "positive",
         || {
             let repo = root.join("pos_cpp_cond");
@@ -766,7 +766,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
     ));
 
     controls.push(run_case(
-        "pos/rust_dev_and_release_proved_and_conditional",
+        "pos/rust_dev_and_release_source_proved_and_conditional",
         "positive",
         || {
             let repo = root.join("pos_rust");

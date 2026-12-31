@@ -1079,7 +1079,9 @@ fn validate_expectation_databases(
     for profile in profiles {
         let Some(config) = configs.get(profile.as_str()) else { continue };
         let Some(expected) = config.get("compile_commands_sha256") else {
-            if req.expectation_databases.contains_key(profile) {
+            if req.expectation_databases.contains_key(profile)
+                || req.declared_profiles.get(profile).is_some_and(|p| p.compile_commands.is_some())
+            {
                 return Err(GateError::Integrity(format!(
                     "profile {profile} has no recorded compilation database digest"
                 )));
@@ -2423,60 +2425,27 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     )
     .map_err(GateError::InvalidInput)?;
     check_databases()?;
-    if req.claimed_verdict == Some(ProofStatus::Proved) && expectations.conditional {
-        blockers.push(GateBlocker::policy(
-            "unconditional-proved-forbidden",
-            "expectation assumptions or exclusions require a conditional verdict",
-        ));
-    }
-    any_assumptions |= expectations.conditional;
-    for gap in &expectations.gaps {
-        blockers.push(GateBlocker::incomplete("expectation-unsatisfied", gap));
-    }
-
-    // 11. Compute final verdict, completeness, status, and deterministic exit code.
-    let overall_verdict = compute_gate_overall_verdict(
-        &all_verdicts,
-        unverified_tcb_boundaries > 0 || has_residual_dependency_boundaries,
-        any_assumptions,
-        !unexamined_profiles.is_empty(),
-        annotation_readiness.pending > 0,
-        !blockers.is_empty(),
-    );
-
-    // Belt-and-suspenders: partial profiles can NEVER produce whole_project_complete=true or exit 0!
-    let whole_project_complete = blockers.is_empty()
-        && unexamined_profiles.is_empty()
+    let profiles_complete = unexamined_profiles.is_empty()
         && annotation_readiness.pending == 0
         && profile_summaries
             .iter()
-            .all(|p| p.unobserved_source_files.is_empty() && p.missing_live_targets == 0)
-        && matches!(
-            overall_verdict,
-            ProofStatus::Proved | ProofStatus::Conditional
-        );
-
-    let unconditional_proved = overall_verdict == ProofStatus::Proved
-        && unverified_tcb_boundaries == 0
-        && !has_residual_dependency_boundaries
-        && !any_assumptions
-        && !all_verdicts.contains(&ProofStatus::Conditional)
-        && !all_verdicts.contains(&ProofStatus::AssumedBoundary)
-        && whole_project_complete;
+            .all(|p| p.unobserved_source_files.is_empty() && p.missing_live_targets == 0);
+    let ReleaseDecision {
+        overall_verdict, whole_project_complete, unconditional_proved, status, exit_code,
+    } = release_decision(
+        source_verdict,
+        profiles_complete,
+        req.claimed_verdict,
+        expectations.conditional,
+        &expectations.gaps,
+        &mut blockers,
+    );
 
     let proved_pure_targets: usize = profile_summaries.iter().map(|p| p.proved_pure_targets).sum();
     let conditional_tcb_targets: usize = profile_summaries
         .iter()
         .map(|p| p.conditional_tcb_targets)
         .sum();
-
-    let (status, exit_code) = if whole_project_complete {
-        ("passed".to_string(), ExitCode::Pass.as_i32())
-    } else if blockers.iter().all(|b| b.severity == "incomplete") {
-        ("incomplete".to_string(), ExitCode::GateFailed.as_i32())
-    } else {
-        ("failed".to_string(), ExitCode::GateFailed.as_i32())
-    };
 
     let boundary_audit = GateBoundaryAudit {
         registry_kind: registry.kind.clone(),
@@ -2533,6 +2502,87 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         other => GateError::Schema(other),
     })?;
     Ok(report)
+}
+
+struct ReleaseDecision {
+    overall_verdict: ProofStatus,
+    whole_project_complete: bool,
+    unconditional_proved: bool,
+    status: String,
+    exit_code: i32,
+}
+
+/// Apply expectation policy after computing the independent source verdict.
+/// A gap can block release but must never hide a violation or tool error.
+fn release_decision(
+    source: ProofStatus,
+    profiles_complete: bool,
+    claimed: Option<ProofStatus>,
+    conditional: bool,
+    gaps: &[String],
+    blockers: &mut Vec<GateBlocker>,
+) -> ReleaseDecision {
+    if claimed == Some(ProofStatus::Proved) && conditional {
+        blockers.push(GateBlocker::policy(
+            "unconditional-proved-forbidden",
+            "expectation assumptions or exclusions require a conditional verdict",
+        ));
+    }
+    for gap in gaps {
+        blockers.push(GateBlocker::incomplete("expectation-unsatisfied", gap));
+    }
+    let overall_verdict = match source {
+        ProofStatus::Proved | ProofStatus::Conditional if !blockers.is_empty() || !profiles_complete => {
+            ProofStatus::Unproved
+        }
+        ProofStatus::Proved if conditional => ProofStatus::Conditional,
+        other => other,
+    };
+    let whole_project_complete = matches!(overall_verdict, ProofStatus::Proved | ProofStatus::Conditional);
+    let unconditional_proved = overall_verdict == ProofStatus::Proved;
+    let (status, exit_code) = if whole_project_complete {
+        ("passed".to_string(), ExitCode::Pass.as_i32())
+    } else if blockers.iter().all(|b| b.severity == "incomplete") {
+        ("incomplete".to_string(), ExitCode::GateFailed.as_i32())
+    } else {
+        ("failed".to_string(), ExitCode::GateFailed.as_i32())
+    };
+
+    ReleaseDecision {
+        overall_verdict, whole_project_complete, unconditional_proved, status, exit_code,
+    }
+}
+
+#[test]
+fn release_requires_complete_profiles_and_no_expectation_gaps() {
+    use ProofStatus::{Conditional, Proved, Unproved, Violated};
+    for (source, conditional, expected) in [
+        (Proved, false, Proved),
+        (Conditional, false, Conditional),
+        (Proved, true, Conditional),
+    ] {
+        let decision = release_decision(source, true, None, conditional, &[], &mut vec![]);
+        assert_eq!(decision.overall_verdict, expected);
+        assert!(decision.whole_project_complete);
+        assert_eq!(decision.unconditional_proved, expected == Proved);
+        assert_eq!(decision.exit_code, 0);
+        assert_eq!(decision.status, "passed");
+    }
+    let gap = ["pending review".to_owned()];
+    for (source, complete, gaps, expected) in [
+        (Proved, true, &gap[..], Unproved),
+        (Conditional, false, &[][..], Unproved),
+        (Violated, true, &gap[..], Violated),
+    ] {
+        let decision = release_decision(source, complete, None, false, gaps, &mut vec![]);
+        assert_eq!(decision.overall_verdict, expected);
+        assert!(!decision.whole_project_complete);
+        assert!(!decision.unconditional_proved);
+        assert_eq!(decision.exit_code, 1);
+    }
+    let overclaim = release_decision(Proved, true, Some(Proved), true, &[], &mut vec![]);
+    assert_eq!(overclaim.status, "failed");
+    assert_eq!(overclaim.exit_code, 1);
 }
 
 fn compute_gate_overall_verdict(
@@ -2644,6 +2694,14 @@ mod rust_source_tests {
         let config = serde_json::json!({"compile_commands_sha256":sha256_bytes(contents.as_bytes())});
         let profiles = BTreeMap::from([("dev", &config)]);
         assert!(matches!(validate_expectation_databases(&req, &profiles), Err(GateError::InvalidInput(_))));
+        let configured = serde_json::from_value(serde_json::json!({
+            "compile_commands": "compile_commands.json"
+        })).unwrap();
+        req.declared_profiles.insert("dev".into(), configured);
+        validate_expectation_databases(&req, &profiles).unwrap();
+        let missing = serde_json::json!({});
+        let no_digest = BTreeMap::from([("dev", &missing)]);
+        assert!(matches!(validate_expectation_databases(&req, &no_digest), Err(GateError::Integrity(_))));
         req.expectation_databases.insert("dev".into(), db.clone());
         validate_expectation_databases(&req, &profiles).unwrap();
         fs::write(&db, contents.replace("-DFEATURE", "-UFEATURE")).unwrap();

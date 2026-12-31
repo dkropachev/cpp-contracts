@@ -46,8 +46,9 @@ use contracts_verify::{
         CppExitViolation,
     },
     cpp_functional::{
-        build_cpp_functional_project, verify_live_cpp_functional, CppFunctionalAuditOutcome,
-        CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
+        audit_cpp_functional, build_cpp_functional_project, verify_live_cpp_functional,
+        CppFunctionalAuditOutcome, CppFunctionalObligation, CppFunctionalUnverified,
+        CppFunctionalViolation,
     },
     cpp_progress::{
         build_cpp_progress_project, classify_cpp_progress_with_clauses, premise_temporal_formula,
@@ -559,6 +560,33 @@ fn unique_tu_command<'a>(
     }
 }
 
+/// Clang writes relative dependencies against the command's working directory.
+pub(crate) fn compile_db_dependencies(
+    root: &Path,
+    work_dir: &Path,
+    dep: &Path,
+    target: &str,
+) -> Result<BTreeMap<String, String>, CppError> {
+    let mut tu_deps = BTreeMap::new();
+    let dep_text = contracts_schema::read_regular_to_string(dep)?;
+    for raw_dep in parse_make_depfile(&dep_text, target).map_err(fail)? {
+        let p = Path::new(&raw_dep);
+        let resolved = if p.is_absolute() {
+            p.canonicalize().map_err(fail)?
+        } else {
+            work_dir.join(p).canonicalize().map_err(fail)?
+        };
+        let key = resolved
+            .strip_prefix(root)
+            .unwrap_or(&resolved)
+            .display()
+            .to_string();
+        let sha = sha256_file(&resolved)?;
+        tu_deps.insert(key, sha);
+    }
+    Ok(tu_deps)
+}
+
 /// Extract AST exit & functional summaries directly for a C / `compile_commands.json`
 /// translation unit (such as a Linux kernel `.c` file with `-std=gnu11`, `-nostdinc`,
 /// `-D__KERNEL__`, `-isystem`, `-include`, and stripped GCC-only Kbuild flags).
@@ -660,22 +688,7 @@ fn run_compile_db_tu_exits(
             )));
         }
         if pass_idx == 0 {
-            let dep_text = contracts_schema::read_regular_to_string(&dep)?;
-            for raw_dep in parse_make_depfile(&dep_text, "c_exits:").map_err(fail)? {
-                let p = Path::new(&raw_dep);
-                let resolved = if p.is_absolute() {
-                    p.canonicalize().map_err(fail)?
-                } else {
-                    work_dir.join(p).canonicalize().map_err(fail)?
-                };
-                let key = resolved
-                    .strip_prefix(root)
-                    .unwrap_or(&resolved)
-                    .display()
-                    .to_string();
-                let sha = sha256_file(&resolved)?;
-                tu_deps.insert(key, sha);
-            }
+            tu_deps.extend(compile_db_dependencies(root, work_dir, &dep, "c_exits:")?);
         }
         summaries.extend(pass_out.summaries);
         target_mangled_names.extend(pass_out.target_mangled_names);
@@ -2089,9 +2102,8 @@ pub(crate) fn verify(
         )));
     }
 
-    // 3d. General L3 functional source-contract verification (`#541`) via
-    // `Structured.antt` + `Bounds.antt` for all concrete-spec implementation bodies
-    // not already carrying `Kind::SourceContract`.
+    // 3d. General L3 source contracts. Keep semantic proofs distinct from
+    // structural audits, including isolated headers without a selected TU.
     let existing_source_contract: BTreeSet<String> = entries
         .iter()
         .filter(|e| e.profile_id == profile && e.facts.contains_key(&Kind::SourceContract))
@@ -2107,14 +2119,37 @@ pub(crate) fn verify(
             continue;
         }
         let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
-        match verify_live_cpp_functional(
-            item.target,
-            &item.summary,
-            is_closed,
-            &item.obligation.matched_boundaries,
-            profile,
-            item.cross_tu_def.as_ref().map_or(&item.source_sha256, |d| &d.def_source_sha256),
-        ) {
+        let (file, digest) = item
+            .cross_tu_def
+            .as_ref()
+            .map_or((&item.sidecar.source_relpath, &item.source_sha256), |d| {
+                (&d.def_file, &d.def_source_sha256)
+            });
+        let result =
+            if loaded_compile_db.is_some() && !cdb_entries_by_rel.contains_key(file.as_str()) {
+                let mut audit = audit_cpp_functional(
+                    item.target,
+                    &item.summary,
+                    is_closed,
+                    &item.obligation.matched_boundaries,
+                );
+                if let Ok(CppFunctionalAuditOutcome::Audited(obl)) = &mut audit {
+                    obl.premises.insert(format!(
+                        "semantic-unsupported:no compilation command for {file}"
+                    ));
+                }
+                audit
+            } else {
+                verify_live_cpp_functional(
+                    item.target,
+                    &item.summary,
+                    is_closed,
+                    &item.obligation.matched_boundaries,
+                    profile,
+                    digest,
+                )
+            };
+        match result {
             Ok(CppFunctionalAuditOutcome::Audited(obl)) => {
                 *func_family_counts
                     .entry(obl.family.as_str().to_string())
@@ -2265,10 +2300,15 @@ pub(crate) fn verify(
             "functional_sha256": canonical_json_sha256(o)?,
         }));
     }
+    let command_digests = compile_db_tu_args
+        .iter()
+        .map(|(file, args)| Ok((file, canonical_json_sha256(args)?)))
+        .collect::<Result<BTreeMap<_, _>, CppError>>()?;
     let compilation_sha256 = canonical_json_sha256(&(
         crate::CLANG_SHA256,
         &flags,
         &compile_db_sha256,
+        &command_digests,
         &header_probe_inputs,
         &source_probes,
     ))?;
@@ -2719,6 +2759,7 @@ pub(crate) fn verify(
         "compiler": compiler,
         "flags": flags,
         "compile_commands_sha256": compile_db_sha256,
+        "effective_command_digests": command_digests,
         "include_tree_sha256": inc_tree_sha,
         "header_probe": header_probe_source,
         "header_probe_inputs": header_probe_inputs,
@@ -3345,6 +3386,7 @@ pub(crate) fn replay(
         crate::CLANG_SHA256,
         &batch.flags,
         &db_sha256,
+        &ev["effective_command_digests"],
         &ev["header_probe_inputs"],
         &ev["source_probes"],
     ))?;

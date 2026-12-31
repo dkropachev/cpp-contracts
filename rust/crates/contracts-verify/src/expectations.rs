@@ -12,7 +12,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::BufReader,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -99,16 +101,16 @@ impl CompilationInputs {
                 "unsupported feature profile".into(),
             ));
         }
-        let mode = config
-            .mode
-            .as_deref()
-            .unwrap_or_else(|| profile.rsplit_once('-').map_or("dev", |(_, mode)| mode));
+        let (dialect, mode) = ProfileSpec::resolve_settings(
+            profile,
+            config.std.as_deref(),
+            config.mode.as_deref(),
+        );
         if !matches!(mode, "debug" | "dev" | "release" | "") {
             return Err(ScalarError::Unsupported(
                 "unsupported compilation mode".into(),
             ));
         }
-        let mut flags = ProfileSpec::default_mode_flags(mode);
         let db_path = match database {
             Some(db) => Some(db.to_owned()),
             None => config
@@ -142,14 +144,11 @@ impl CompilationInputs {
             };
             let mut spec = ProfileSpec::new(
                 profile,
-                config
-                    .std
-                    .as_ref()
-                    .ok_or_else(|| ScalarError::Invalid("missing language standard".into()))?,
+                dialect,
                 mode,
-                flags,
+                ProfileSpec::default_mode_flags(mode),
             );
-            if let Some(target) = &config.target_triple {
+            if let Some(target) = config.target_triple.as_ref().filter(|s| !s.is_empty()) {
                 spec.target_triple = target.clone()
             }
             return Ok(entry.arguments_for_profile(&spec, None));
@@ -157,14 +156,92 @@ impl CompilationInputs {
         if let Some(flags) = overrides {
             return Ok(flags.to_vec());
         }
-        if let Some(std) = &config.std {
-            flags.push(format!("-std={std}"))
+        // Match CppProjectConfig's isolated probe defaults when the caller
+        // has no project-specific flags. Database entries use ProfileSpec.
+        let mut flags = match mode {
+            "dev" | "release" => vec!["-O2".to_owned()],
+            "debug" => vec!["-g".to_owned()],
+            _ => Vec::new(),
+        };
+        if let Some(triple) = config.target_triple.as_deref().filter(|s| !s.is_empty()) {
+            flags.push(format!("--target={triple}"));
         }
-        if let Some(triple) = &config.target_triple {
-            flags.push(format!("--target={triple}"))
+        if !dialect.is_empty() {
+            flags.push(format!("-std={dialect}"));
+        }
+        let root = root.canonicalize().map_err(|err| err.to_string())?;
+        for dir in [&root, &root.join("include"), &root.join("src")] {
+            flags.push("-I".into());
+            flags.push(dir.display().to_string());
         }
         Ok(flags)
     }
+}
+
+const CLANG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Wait for both pipe consumption and process exit. Waiting for the reader
+/// first keeps the leader's PID reserved if a subprocess still owns stdout.
+fn wait_for_compiler(
+    mut child: Child,
+    consumed: mpsc::Receiver<()>,
+    deadline: Instant,
+) -> Result<ExitStatus, ScalarError> {
+    let error = match consumed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(()) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Err(err) => break err.to_string(),
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break "Clang timed out".into();
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        },
+        Err(mpsc::RecvTimeoutError::Timeout) => "Clang timed out".into(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => "Clang AST reader stopped".into(),
+    };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: The compiler is the unreaped leader of an isolated process
+        // group created below. Kill inherited pipe writers as well as Clang.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    child.wait().map_err(|err| err.to_string())?;
+    Err(ScalarError::Invalid(error))
+}
+
+fn stream_compiler<T>(
+    command: &mut Command,
+    timeout: Duration,
+    read: impl FnOnce(BufReader<ChildStdout>) -> T,
+) -> Result<(T, ExitStatus), ScalarError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + timeout;
+    let reader = BufReader::new(child.stdout.take().expect("piped Clang output"));
+    std::thread::scope(|scope| {
+        let (done, consumed) = mpsc::channel();
+        let watchdog = scope.spawn(move || wait_for_compiler(child, consumed, deadline));
+        let result = read(reader);
+        let _ = done.send(());
+        let status = watchdog.join().expect("compiler watchdog panicked")?;
+        Ok((result, status))
+    })
 }
 
 struct TranslationUnit {
@@ -262,17 +339,14 @@ fn extract(
     // Keep the AST on a pipe and let Clang write diagnostics independently.
     // Dropping the reader before wait also unblocks Clang on a parse failure.
     let diagnostics = temp.path().join("diagnostics");
-    let mut child = cmd
-        .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+    cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
         .arg(&src)
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?)
-        .spawn()
-        .map_err(|err| err.to_string())?;
-    let reader = BufReader::new(child.stdout.take().expect("piped Clang output"));
+        .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?);
     let wanted: Vec<_> = targets.values().collect();
-    let summaries = contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted);
-    if !child.wait().map_err(|e| e.to_string())?.success() {
+    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, |reader| {
+        contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
+    })?;
+    if !status.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
         return Err(ScalarError::Failed(format!(
             "compilation failed: {}",
@@ -788,4 +862,33 @@ pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, Stri
         satisfying: yes,
         non_vacuity: no,
     })
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, Read};
+
+    #[test]
+    fn timeout_reaps_compiler_with_stalled_or_closed_stdout() {
+        for close in ["", "exec >&-;"] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(format!("echo $$; printf '{{'; {close} sleep 10; :"));
+            let mut pid = String::new();
+            let mut partial = String::new();
+            let started = Instant::now();
+            let outcome = stream_compiler(&mut cmd, Duration::from_millis(300), |mut reader| {
+                reader.read_line(&mut pid).unwrap();
+                reader.read_to_string(&mut partial).unwrap();
+            });
+            assert!(
+                matches!(outcome,Err(ScalarError::Invalid(reason)) if reason.contains("timed out"))
+            );
+            assert_eq!(partial, "{");
+            assert!(started.elapsed() < Duration::from_secs(4));
+            let pid: u32 = pid.trim().parse().unwrap();
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
 }

@@ -184,6 +184,16 @@ fn immutable_parameters_and_acyclic_control_flow() {
         run("while (x) {} return x;"),
         Err(ScalarError::Unsupported(_))
     ));
+    for body in [
+        "int& r = x; r = 0; return x;",
+        "using Ref = int&; Ref r = x; r = 0; return x;",
+        "int* p = &x; *p = 0; return x;",
+    ] {
+        assert!(
+            matches!(run(body), Err(ScalarError::Unsupported(_))),
+            "{body}"
+        );
+    }
     let merged = run("int y; if (x) y = x; else y = 0; return y;").unwrap();
     assert!(merged.gaps.is_empty());
 }
@@ -352,4 +362,56 @@ fn assessment_rechecks_original_and_mutated_translation_unit_inputs() {
         fs::write(path, saved).unwrap();
     }
     inputs.verify_live().unwrap();
+}
+
+#[test]
+fn profile_dialect_and_mode_match_explicit_flags_with_and_without_database() {
+    let (repo, mut e) = example();
+    let root = repo.path();
+    let source = root.join("limit.cc");
+    let db = root.join("compile_commands.json");
+    let sidecar = root.join("limit.cc.contracts.hpp");
+    e.profiles = vec!["c++23-dev".into()];
+    fs::write(
+        &sidecar,
+        fs::read_to_string(&sidecar)
+            .unwrap()
+            .replace("\"dev\"", "\"c++23-dev\""),
+    )
+    .unwrap();
+    fs::write(&source, "int limit(int x) {\n#if __cplusplus < 202100L || !defined(__OPTIMIZE__)\nx=0;\n#endif\nreturn x; }").unwrap();
+    fs::write(&db, serde_json::json!([{"directory":root,"file":source,"arguments":["clang++","-std=c++17","-c",source]}]).to_string()).unwrap();
+    let implicit = serde_json::from_value(serde_json::json!({})).unwrap();
+    let explicit = serde_json::from_value(serde_json::json!({"std":"c++23","mode":"dev"})).unwrap();
+    let mut inputs = CompilationInputs::default();
+    for database in [None, Some(db.as_path())] {
+        let flags = inputs
+            .profile_flags(root, &e, "c++23-dev", &implicit, database, None)
+            .unwrap();
+        let named = inputs
+            .profile_flags(root, &e, "custom", &explicit, database, None)
+            .unwrap();
+        let shorthand = inputs
+            .profile_flags(root, &e, "cpp23-dev", &implicit, database, None)
+            .unwrap();
+        assert_eq!(flags, shorthand);
+        assert_eq!(flags, named);
+        assert!(flags.iter().any(|flag| flag == "-std=c++23"));
+        assert!(!flags.iter().any(|flag| flag == "-std=c++17"));
+        let result = check(root, &e, "c++23-dev", &flags, false).unwrap();
+        assert!(result.gaps.is_empty());
+    }
+    let bare = inputs
+        .profile_flags(root, &e, "dev", &implicit, None, None)
+        .unwrap();
+    assert!(!bare.iter().any(|flag| flag.starts_with("-std=")));
+    let from_db = inputs
+        .profile_flags(root, &e, "dev", &implicit, Some(&db), None)
+        .unwrap();
+    assert!(from_db.iter().any(|flag| flag == "-std=c++17"));
+    let c = inputs
+        .profile_flags(root, &e, "c-gnu11-release", &implicit, Some(&db), None)
+        .unwrap();
+    assert!(c.iter().any(|flag| flag == "-std=gnu11"));
+    assert!(c.iter().any(|flag| flag == "-DNDEBUG"));
 }

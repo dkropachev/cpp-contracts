@@ -204,8 +204,8 @@ const RETURN_OPENED: &str = "return(opened)";
 const DECREMENT: &str = "dec(count(this))";
 const SIGNAL_IF_DRAINED: &str = "if(and(not(nonzero(count(this))),call(engaged(stopped(this)))),block(call(signal(op(arrow,stopped(this))))))";
 
-// Match the full program of a checked method. A policy's spelling cannot
-// turn an observer into a provider of a state-changing operation.
+// The project selects exact statement shapes. Independently check the
+// effect on the open and closed paths using the same steps as translation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Provider {
     Counter,
@@ -214,28 +214,92 @@ pub(super) enum Provider {
     Leave,
 }
 
-impl Provider {
-    fn classify(statements: &[String]) -> Option<Self> {
-        let statements = statements.iter().map(String::as_str).collect::<Vec<_>>();
-        match statements.as_slice() {
-            [READ_CLOSED] => Some(Self::Closed),
-            [OPENED, ENTER_IF_OPEN, RETURN_OPENED] => Some(Self::Attempt),
-            [DECREMENT, SIGNAL_IF_DRAINED] => Some(Self::Leave),
+#[derive(Clone, Copy)]
+enum Returned {
+    Open,
+    Closed,
+}
+
+#[derive(Default)]
+struct Effects {
+    saved_open: bool,
+    returned: Option<Returned>,
+    increments_when_open: usize,
+    decrements: usize,
+    signals_on_last: bool,
+    unsupported: bool,
+}
+
+impl Effects {
+    fn provider(&self) -> Option<Provider> {
+        if self.unsupported {
+            return None;
+        }
+        let no_release = self.decrements == 0 && !self.signals_on_last;
+        match self.returned {
+            Some(Returned::Open) if no_release && self.increments_when_open == 1 => {
+                Some(Provider::Attempt)
+            }
+            Some(Returned::Closed) if no_release && self.increments_when_open == 0 => {
+                Some(Provider::Closed)
+            }
+            None if self.decrements == 1
+                && self.signals_on_last
+                && self.increments_when_open == 0 =>
+            {
+                Some(Provider::Leave)
+            }
             _ => None,
         }
     }
 }
 
-fn translate(shape: &str) -> Result<String> {
+fn translate(shape: &str, effects: &mut Effects) -> Result<String> {
+    if effects.returned.is_some() {
+        return Err(fail("unsupported operation after return"));
+    }
     let code = match shape {
-        "return(count(this))" => format!("finish 1 {COUNT} (literal 0)"),
-        READ_CLOSED => format!("finish 1 {TAG} (literal 0)"),
-        OPENED => format!("write (literal 4) (negate {TAG})"),
-        ENTER_IF_OPEN => format!("branch (cell (literal 4)) (write (literal 16) (add 18446744073709551616 {COUNT} (literal 1))) skip"),
-        RETURN_OPENED => "finish 1 (cell (literal 4)) (literal 0)".into(),
-        DECREMENT => format!("write (literal 16) (subtract 18446744073709551616 {COUNT} (literal 1))"),
-        SIGNAL_IF_DRAINED =>
-            format!("branch (select {EMPTY} {TAG} (literal 0)) ({SIGNAL}) skip"),
+        "return(count(this))" => {
+            effects.unsupported = true;
+            format!("finish 1 {COUNT} (literal 0)")
+        }
+        READ_CLOSED => {
+            effects.returned = Some(Returned::Closed);
+            format!("finish 1 {TAG} (literal 0)")
+        }
+        OPENED => {
+            effects.saved_open = true;
+            format!("write (literal 4) (negate {TAG})")
+        }
+        ENTER_IF_OPEN => {
+            effects.unsupported |= !effects.saved_open;
+            effects.increments_when_open += 1;
+            format!("branch (cell (literal 4)) (write (literal 16) (add 18446744073709551616 {COUNT} (literal 1))) skip")
+        }
+        RETURN_OPENED => {
+            effects.unsupported |= !effects.saved_open;
+            effects.returned = Some(Returned::Open);
+            "finish 1 (cell (literal 4)) (literal 0)".into()
+        }
+        DECREMENT => {
+            effects.decrements += 1;
+            format!("write (literal 16) (subtract 18446744073709551616 {COUNT} (literal 1))")
+        }
+        SIGNAL_IF_DRAINED => {
+            effects.unsupported |= effects.decrements != 1 || effects.signals_on_last;
+            effects.signals_on_last = true;
+            format!("branch (select {EMPTY} {TAG} (literal 0)) ({SIGNAL}) skip")
+        }
+        _ => {
+            effects.unsupported = true;
+            translate_other(shape)?
+        }
+    };
+    Ok(code)
+}
+
+fn translate_other(shape: &str) -> Result<String> {
+    let code = match shape {
         ASSERT_OPEN => format!("assertion (negate {TAG})"),
         "op(assign,stopped(this),CallExpr(optional,promise))" =>
             "sequence (write (literal 56) (literal 1)) (sequence (write (literal 64) (literal 0)) (write (literal 65) (literal 0)))".into(),
@@ -313,7 +377,7 @@ pub(super) fn lower(
     let count_id = count["id"]
         .as_str()
         .ok_or_else(|| fail("missing counter declaration ID"))?;
-    roles.insert(count_id, Provider::Counter);
+    roles.insert(count_id, (Provider::Counter, Vec::new()));
     for anchor in &pilot.required_anchors {
         let method = unique(&gate, "CXXMethodDecl", &anchor.name)?;
         let signature = match anchor.name.as_str() {
@@ -345,11 +409,12 @@ pub(super) fn lower(
             .iter()
             .map(|s| env.shape(s))
             .collect::<Result<Vec<_>>>()?;
+        let mut effects = Effects::default();
         let mut statements = shapes
             .iter()
-            .map(|s| translate(s))
+            .map(|s| translate(s, &mut effects))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(role) = Provider::classify(&shapes) {
+        if let Some(role) = effects.provider() {
             if !cfg
                 .contracts
                 .iter()
@@ -360,7 +425,7 @@ pub(super) fn lower(
             let id = method["id"]
                 .as_str()
                 .ok_or_else(|| fail("missing provider declaration ID"))?;
-            roles.insert(id, role);
+            roles.insert(id, (role, shapes));
         }
         if anchor.name == "leave" {
             statements.push("finish 1 (literal 0) (literal 0)".into());

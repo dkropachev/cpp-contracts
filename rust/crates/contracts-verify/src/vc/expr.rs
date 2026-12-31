@@ -652,14 +652,105 @@ impl VcExpr {
         }
     }
 
+    /// Bound the combined work of substituting finite quantifiers, including
+    /// products of nested ranges and siblings flattened into one conjunction.
+    /// A symbolic bound may become concrete when an outer variable is replaced.
+    pub(crate) fn quantifier_budget_ok<'a>(
+        expressions: impl IntoIterator<Item = &'a Self>,
+    ) -> bool {
+        let mut remaining = 4096;
+        expressions
+            .into_iter()
+            .all(|e| e.charge_quantifiers(0, &mut remaining))
+    }
+
+    fn charge_quantifiers(&self, copies: usize, remaining: &mut usize) -> bool {
+        let Some(left) = remaining.checked_sub(copies) else {
+            return false;
+        };
+        *remaining = left;
+        match self {
+            Self::BoolLit(_) | Self::IntLit { .. } | Self::NullLit | Self::Var { .. } => true,
+            Self::Not(e)
+            | Self::Neg { expr: e, .. }
+            | Self::BitNot { expr: e, .. }
+            | Self::Cast { expr: e, .. }
+            | Self::Fits { expr: e, .. }
+            | Self::ArrayLen { array: e } => e.charge_quantifiers(copies, remaining),
+            Self::And(items) | Self::Or(items) | Self::UninterpretedCall { args: items, .. } => {
+                items
+                    .iter()
+                    .all(|e| e.charge_quantifiers(copies, remaining))
+            }
+            Self::Implies(a, b)
+            | Self::Cmp { lhs: a, rhs: b, .. }
+            | Self::Arith { lhs: a, rhs: b, .. }
+            | Self::BinaryFits { lhs: a, rhs: b, .. }
+            | Self::Select {
+                array: a, index: b, ..
+            } => a.charge_quantifiers(copies, remaining) && b.charge_quantifiers(copies, remaining),
+            Self::Ite {
+                cond: a,
+                then_e: b,
+                else_e: c,
+                ..
+            }
+            | Self::Store {
+                array: a,
+                index: b,
+                value: c,
+            } => {
+                a.charge_quantifiers(copies, remaining)
+                    && b.charge_quantifiers(copies, remaining)
+                    && c.charge_quantifiers(copies, remaining)
+            }
+            Self::Forall {
+                lower,
+                upper,
+                inclusive,
+                body,
+                ..
+            }
+            | Self::Exists {
+                lower,
+                upper,
+                inclusive,
+                body,
+                ..
+            } => {
+                // The simplifier substitutes at most 65 values. A larger range
+                // stays symbolic and can still be instantiated by the solver.
+                let count = match (lower.as_int_lit(), upper.as_int_lit()) {
+                    (Some(lo), Some(hi)) => hi
+                        .saturating_sub(lo)
+                        .saturating_add(i128::from(*inclusive))
+                        .clamp(1, 65) as usize,
+                    _ => 65,
+                };
+                lower.charge_quantifiers(copies, remaining)
+                    && upper.charge_quantifiers(copies, remaining)
+                    && body.charge_quantifiers(copies.max(1) * count, remaining)
+            }
+        }
+    }
+
     /// Sound algebraic, boolean, constant-folding, and read-over-write simplification.
     pub fn simplify(&self) -> VcExpr {
+        if !Self::quantifier_budget_ok([self]) {
+            // Preserve the original proposition. Callers must reject it before
+            // solving instead of substituting a weaker formula.
+            return self.clone();
+        }
+        self.simplify_inner()
+    }
+
+    fn simplify_inner(&self) -> VcExpr {
         match self {
             Self::BoolLit(_) | Self::IntLit { .. } | Self::NullLit | Self::Var { .. } => {
                 self.clone()
             }
             Self::Not(inner) => {
-                let s = inner.simplify();
+                let s = inner.simplify_inner();
                 match s {
                     Self::BoolLit(b) => Self::BoolLit(!b),
                     Self::Not(x) => *x,
@@ -674,7 +765,7 @@ impl VcExpr {
             Self::And(items) => {
                 let mut flat = Vec::new();
                 for item in items {
-                    let s = item.simplify();
+                    let s = item.simplify_inner();
                     match s {
                         Self::BoolLit(false) => return Self::BoolLit(false),
                         Self::BoolLit(true) => continue,
@@ -691,7 +782,7 @@ impl VcExpr {
             Self::Or(items) => {
                 let mut flat = Vec::new();
                 for item in items {
-                    let s = item.simplify();
+                    let s = item.simplify_inner();
                     match s {
                         Self::BoolLit(true) => return Self::BoolLit(true),
                         Self::BoolLit(false) => continue,
@@ -706,12 +797,12 @@ impl VcExpr {
                 Self::or(flat)
             }
             Self::Implies(a, b) => {
-                let sa = a.simplify();
-                let sb = b.simplify();
+                let sa = a.simplify_inner();
+                let sb = b.simplify_inner();
                 match (&sa, &sb) {
                     (Self::BoolLit(false), _) | (_, Self::BoolLit(true)) => Self::BoolLit(true),
                     (Self::BoolLit(true), _) => sb,
-                    (_, Self::BoolLit(false)) => Self::not(sa).simplify(),
+                    (_, Self::BoolLit(false)) => Self::not(sa).simplify_inner(),
                     _ if sa == sb => Self::BoolLit(true),
                     _ => Self::Implies(Box::new(sa), Box::new(sb)),
                 }
@@ -722,9 +813,9 @@ impl VcExpr {
                 else_e,
                 ty,
             } => {
-                let sc = cond.simplify();
-                let st = then_e.simplify();
-                let se = else_e.simplify();
+                let sc = cond.simplify_inner();
+                let st = then_e.simplify_inner();
+                let se = else_e.simplify_inner();
                 match sc {
                     Self::BoolLit(true) => st,
                     Self::BoolLit(false) => se,
@@ -738,8 +829,8 @@ impl VcExpr {
                 }
             }
             Self::Cmp { op, lhs, rhs } => {
-                let l = lhs.simplify();
-                let r = rhs.simplify();
+                let l = lhs.simplify_inner();
+                let r = rhs.simplify_inner();
                 if l == r {
                     return Self::BoolLit(matches!(op, CmpOp::Eq | CmpOp::Le | CmpOp::Ge));
                 }
@@ -771,7 +862,7 @@ impl VcExpr {
                     }
                     if let (Self::BoolLit(false), other) | (other, Self::BoolLit(false)) = (&l, &r)
                     {
-                        return Self::not(other.clone()).simplify();
+                        return Self::not(other.clone()).simplify_inner();
                     }
                 }
                 if matches!(op, CmpOp::Ne) {
@@ -780,7 +871,7 @@ impl VcExpr {
                         return other.clone();
                     }
                     if let (Self::BoolLit(true), other) | (other, Self::BoolLit(true)) = (&l, &r) {
-                        return Self::not(other.clone()).simplify();
+                        return Self::not(other.clone()).simplify_inner();
                     }
                 }
                 Self::Cmp {
@@ -797,8 +888,8 @@ impl VcExpr {
                 signed,
                 overflow,
             } => {
-                let l = lhs.simplify();
-                let r = rhs.simplify();
+                let l = lhs.simplify_inner();
+                let r = rhs.simplify_inner();
                 if let (Some(lv), Some(rv)) = (l.as_int_lit(), r.as_int_lit()) {
                     if let Some(res) = eval_arith_op(*op, lv, rv, *bits, *signed, *overflow) {
                         return Self::IntLit {
@@ -846,7 +937,7 @@ impl VcExpr {
                 signed,
                 overflow,
             } => {
-                let s = expr.simplify();
+                let s = expr.simplify_inner();
                 if let Some(v) = s.as_int_lit() {
                     if let Some(neg) = eval_neg(v, *bits, *signed, *overflow) {
                         return Self::IntLit {
@@ -869,7 +960,7 @@ impl VcExpr {
                 }
             }
             Self::BitNot { expr, bits, signed } => {
-                let s = expr.simplify();
+                let s = expr.simplify_inner();
                 if let Some(v) = s.as_int_lit() {
                     let res = wrap_bits(!v, *bits, *signed);
                     return Self::IntLit {
@@ -890,7 +981,7 @@ impl VcExpr {
                 target_signed,
                 rule,
             } => {
-                let s = expr.simplify();
+                let s = expr.simplify_inner();
                 if rule == "nonzero" {
                     if let Some(v) = s.as_int_lit() {
                         return Self::BoolLit(v != 0);
@@ -925,7 +1016,7 @@ impl VcExpr {
                 target_bits,
                 target_signed,
             } => {
-                let s = expr.simplify();
+                let s = expr.simplify_inner();
                 if let Some(v) = s.as_int_lit() {
                     return Self::BoolLit(in_int_bounds(v, *target_bits, *target_signed));
                 }
@@ -942,8 +1033,8 @@ impl VcExpr {
                 bits,
                 signed,
             } => {
-                let l = lhs.simplify();
-                let r = rhs.simplify();
+                let l = lhs.simplify_inner();
+                let r = rhs.simplify_inner();
                 if let (Some(lv), Some(rv)) = (l.as_int_lit(), r.as_int_lit()) {
                     if let Some(ok) = eval_binary_fits(*op, lv, rv, *bits, *signed) {
                         return Self::BoolLit(ok);
@@ -962,8 +1053,8 @@ impl VcExpr {
                 index,
                 elem_ty,
             } => {
-                let a = array.simplify();
-                let idx = index.simplify();
+                let a = array.simplify_inner();
+                let idx = index.simplify_inner();
                 if let Self::Store {
                     array: prev,
                     index: store_idx,
@@ -980,7 +1071,7 @@ impl VcExpr {
                                 index: Box::new(idx),
                                 elem_ty: elem_ty.clone(),
                             }
-                            .simplify();
+                            .simplify_inner();
                         }
                     }
                     return Self::Select {
@@ -1004,12 +1095,12 @@ impl VcExpr {
                 index,
                 value,
             } => Self::Store {
-                array: Box::new(array.simplify()),
-                index: Box::new(index.simplify()),
-                value: Box::new(value.simplify()),
+                array: Box::new(array.simplify_inner()),
+                index: Box::new(index.simplify_inner()),
+                value: Box::new(value.simplify_inner()),
             },
             Self::ArrayLen { array } => Self::ArrayLen {
-                array: Box::new(array.simplify()),
+                array: Box::new(array.simplify_inner()),
             },
             Self::Forall {
                 var,
@@ -1018,9 +1109,9 @@ impl VcExpr {
                 inclusive,
                 body,
             } => {
-                let lo = lower.simplify();
-                let hi = upper.simplify();
-                let b = body.simplify();
+                let lo = lower.simplify_inner();
+                let hi = upper.simplify_inner();
+                let b = body.simplify_inner();
                 if let (Some(lv), Some(hv)) = (lo.as_int_lit(), hi.as_int_lit()) {
                     let end = if *inclusive { hv } else { hv.saturating_sub(1) };
                     if end < lv {
@@ -1030,13 +1121,13 @@ impl VcExpr {
                         let mut conj = Vec::new();
                         let mut cur = lv;
                         while cur <= end {
-                            conj.push(b.substitute(var, &Self::int_lit(cur)).simplify());
+                            conj.push(b.substitute(var, &Self::int_lit(cur)).simplify_inner());
                             if cur == end {
                                 break;
                             }
                             cur += 1;
                         }
-                        return Self::and(conj).simplify();
+                        return Self::and(conj).simplify_inner();
                     }
                 }
                 Self::Forall {
@@ -1054,9 +1145,9 @@ impl VcExpr {
                 inclusive,
                 body,
             } => {
-                let lo = lower.simplify();
-                let hi = upper.simplify();
-                let b = body.simplify();
+                let lo = lower.simplify_inner();
+                let hi = upper.simplify_inner();
+                let b = body.simplify_inner();
                 if let (Some(lv), Some(hv)) = (lo.as_int_lit(), hi.as_int_lit()) {
                     let end = if *inclusive { hv } else { hv.saturating_sub(1) };
                     if end < lv {
@@ -1066,13 +1157,13 @@ impl VcExpr {
                         let mut disj = Vec::new();
                         let mut cur = lv;
                         while cur <= end {
-                            disj.push(b.substitute(var, &Self::int_lit(cur)).simplify());
+                            disj.push(b.substitute(var, &Self::int_lit(cur)).simplify_inner());
                             if cur == end {
                                 break;
                             }
                             cur += 1;
                         }
-                        return Self::or(disj).simplify();
+                        return Self::or(disj).simplify_inner();
                     }
                 }
                 Self::Exists {
@@ -1085,7 +1176,7 @@ impl VcExpr {
             }
             Self::UninterpretedCall { name, args, ty } => Self::UninterpretedCall {
                 name: name.clone(),
-                args: args.iter().map(Self::simplify).collect(),
+                args: args.iter().map(Self::simplify_inner).collect(),
                 ty: ty.clone(),
             },
         }

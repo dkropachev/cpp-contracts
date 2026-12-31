@@ -182,6 +182,7 @@ fn emit_integer_theorem(
         logic_syms: &mut local_logic,
         path_syms: &mut local_path,
         ite_splits: 0,
+        remaining_terms: 16_384,
         goal_disjunction: false,
     };
 
@@ -311,6 +312,7 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
 
 // Count projected copies of source nodes before cloning any expanded operand.
 // A wrapping sum uses each operand three times (guard and both branches).
+// Boolean equality and inequality emit each operand in both polarities.
 // The later case-split limit only bounds work on an already expanded tree.
 fn expand_bounded(expr: &VcExpr, copies: usize, remaining: &mut usize) -> Option<VcExpr> {
     *remaining = remaining.checked_sub(copies)?;
@@ -333,6 +335,11 @@ fn expand_bounded(expr: &VcExpr, copies: usize, remaining: &mut usize) -> Option
             copies * 3
         }
         VcExpr::Fits { .. } | VcExpr::BinaryFits { .. } => copies * 2,
+        VcExpr::Cmp {
+            op: CmpOp::Eq | CmpOp::Ne,
+            lhs,
+            rhs,
+        } if lhs.ty().is_bool() || rhs.ty().is_bool() => copies * 2,
         _ => copies,
     };
     let mut expand = |child: &VcExpr| expand_bounded(child, child_copies, remaining);
@@ -660,6 +667,7 @@ struct OmegaEmitCtx<'a> {
     logic_syms: &'a mut BTreeSet<&'static str>,
     path_syms: &'a mut BTreeSet<&'static str>,
     ite_splits: usize,
+    remaining_terms: usize,
     goal_disjunction: bool,
 }
 
@@ -667,6 +675,9 @@ impl<'a> OmegaEmitCtx<'a> {
     /// Emit a boolean proposition in `native.Int` (`ℤ`) logic, lifting any nested `Ite`
     /// via case-splitting (`(c × P(t)) ⊎ (¬c × P(e))` in premises, `(c → P(t)) × (¬c → P(e))` in goals).
     fn emit_prop(&mut self, expr: &VcExpr, in_premise: bool) -> Option<String> {
+        // Include every recursive emission, even when splitting an ITE or
+        // normalizing a negation creates more work than the initial estimate.
+        self.remaining_terms = self.remaining_terms.checked_sub(1)?;
         // Lift the first `Ite` inside `expr` into propositional case split!
         if let Some((cond, t_branch, e_branch)) = find_first_ite_omega(expr) {
             self.ite_splits += 1;
@@ -841,6 +852,7 @@ impl<'a> OmegaEmitCtx<'a> {
     }
 
     fn emit_int_term(&mut self, expr: &VcExpr) -> Option<String> {
+        self.remaining_terms = self.remaining_terms.checked_sub(1)?;
         match expr {
             VcExpr::IntLit { value, .. } => {
                 if *value < 0 {
@@ -970,7 +982,8 @@ fn replace_first_ite_omega(expr: &VcExpr, replacement: &VcExpr) -> VcExpr {
 
 fn sanitize_antt_var(name: &str, idx: usize) -> String {
     let mut out = String::from("v_");
-    for ch in name.chars() {
+    // The index keeps identifiers distinct even for long common prefixes.
+    for ch in name.chars().take(96) {
         if ch.is_ascii_alphanumeric() {
             out.push(ch);
         } else {
@@ -986,6 +999,20 @@ fn sanitize_comment(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
+
+#[test]
+fn reject_exponential_boolean_expansion_before_emission() {
+    for op in [CmpOp::Eq, CmpOp::Ne] {
+        let mut chain = VcExpr::var("x", VcType::Bool);
+        for i in 0..28 {
+            chain = VcExpr::cmp(op, chain, VcExpr::var("y", VcType::Bool));
+            if i == 0 {
+                assert!(expand_for_omega(&chain).is_some());
+            }
+        }
+        assert!(expand_for_omega(&chain).is_none());
+    }
+}
 
 #[test]
 fn reject_excessive_wrap_expansion_before_case_splitting() {

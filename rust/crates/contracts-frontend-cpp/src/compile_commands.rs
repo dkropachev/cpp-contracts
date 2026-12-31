@@ -350,6 +350,31 @@ pub struct ProfileSpec {
 }
 
 impl ProfileSpec {
+    /// Explicit profile settings take priority. A bare mode leaves the
+    /// language standard to the translation unit or the compiler default.
+    pub fn resolve_settings<'a>(
+        profile: &'a str,
+        dialect: Option<&str>,
+        mode: Option<&'a str>,
+    ) -> (String, &'a str) {
+        let (raw, fallback) = match profile {
+            "dev" | "debug" | "release" => ("", profile),
+            _ => profile.rsplit_once('-').unwrap_or((profile, "dev")),
+        };
+        let inferred = raw.strip_prefix("c-").unwrap_or(raw);
+        let standard = match dialect {
+            Some(std) => std.to_owned(),
+            None if inferred.starts_with("c++") || inferred.starts_with("gnu++")
+                || is_c_dialect(inferred) => inferred.to_owned(),
+            None => inferred.strip_prefix("cpp")
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .map(|v| format!("c++{v}"))
+                .unwrap_or_default(),
+        };
+        (standard, mode.unwrap_or(fallback))
+    }
+
+
     pub fn new(
         id: impl Into<String>,
         dialect: impl Into<String>,
@@ -457,7 +482,14 @@ impl CompileCommandEntry {
             } else {
                 "c++".to_string()
             });
-            args.push(format!("-std={}", profile.dialect));
+            let dialect = if profile.dialect.is_empty() {
+                self.source_std.as_deref()
+            } else {
+                Some(profile.dialect.as_str())
+            };
+            if let Some(std) = dialect {
+                args.push(format!("-std={std}"));
+            }
         }
         if !profile.target_triple.is_empty() {
             args.push(format!("--target={}", profile.target_triple));

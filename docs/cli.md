@@ -600,7 +600,18 @@ for profile in c++{23,26}-{debug,dev,release}; do
 done
 ```
 
-This enables the member and deleted declaration probes to include the
+The regular semantic checks use each profile's compilation database for
+matching source files. A standalone header without a matching command can
+receive a structural audit only. For generated headers, the verifier selects the
+command for the declared `translation_unit_anchor`. For generated
+implementation files, it selects the command for the generated source.
+When a database exists, missing or ambiguous commands prevent generated
+verification. Standalone `cpp generated` uses the declared profile flags
+when the build has no database. Replay checks the database digest and
+the effective compiler arguments. The report counts structural AST audits
+and semantic proofs separately.
+
+The generated headers allow the member and deleted declaration probes to include the
 HTTP, Prometheus and WebSocket headers and implementation files that depend on generated files.
 They still use the verifier's declared profile flags. The report binds
 the database digest and checks the preprocessed inputs and resolved

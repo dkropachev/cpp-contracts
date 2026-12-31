@@ -847,3 +847,65 @@ fn streamed_abi_guards_only_block_dependent_declarations() {
     assert_eq!(targets[2]["theorem_strength"], "semantic-vc-proved");
     assert!(report.to_string().contains("ABI-dependent type"));
 }
+
+#[test]
+fn generated_anchor_uses_the_profile_command_and_replays_its_digest() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    let profile = "c++23-dev";
+    let dir = build.join(profile);
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+    let driver = repo.join("src/driver.cc");
+    fs::write(
+        &driver,
+        format!(
+            "#ifndef FROM_DATABASE\n#error Missing database define\n#endif\n{SYNTHETIC_DRIVER_CC}"
+        ),
+    )
+    .unwrap();
+    let db = dir.join("compile_commands.json");
+    let command = |value| {
+        serde_json::json!({
+            "directory": dir,
+            "file": driver,
+            "arguments": ["clang++", format!("-DFROM_DATABASE={value}"), "-I", dir.join("gen/include"), "-c", driver],
+        })
+    };
+    let write = |entries| fs::write(&db, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let run = || run_generated_verification(&repo, &runner, &build, Some(profile), Some(&cache));
+    write(vec![command(1)]);
+    let first = run().unwrap();
+    let report = &first.profiles[profile];
+    assert_eq!(report["evidence"]["functional_semantic_vc_proved_count"], 2);
+    assert_eq!(
+        report["evidence"]["compile_commands_sha256"],
+        sha256_bytes(&fs::read(&db).unwrap())
+    );
+    let project = CppProjectConfig::load(&repo).unwrap();
+    let replay = || replay_profile_report(&repo, &project, profile, Some(&build), Some(report));
+    replay().unwrap();
+    write(vec![command(2)]);
+    assert!(replay().is_err());
+    assert_eq!(run().unwrap().total_cache_hits, 0);
+
+    write(vec![command(1), command(2)]);
+    assert!(run()
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous generated compilation command"));
+    let other = repo.join("src/other.cc");
+    fs::write(&other, "int other;\n").unwrap();
+    write(vec![serde_json::json!({
+        "directory": dir, "file": other, "arguments": ["clang++", "-c", other],
+    })]);
+    assert!(run()
+        .unwrap_err()
+        .to_string()
+        .contains("missing or ambiguous generated compilation command"));
+}

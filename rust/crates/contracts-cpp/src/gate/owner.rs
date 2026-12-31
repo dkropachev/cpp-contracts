@@ -13,6 +13,7 @@ struct Policy {
     debug_field: String,
     pointer: String,
     counter: String,
+    provider_shapes: ProviderShapes,
     acquire: String,
     attempt: String,
     closed: String,
@@ -22,6 +23,14 @@ struct Policy {
     throw_closed: String,
     debug_hooks: Vec<String>,
     requirements: Vec<Requirement>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderShapes {
+    attempt: Vec<String>,
+    leave: Vec<String>,
+    closed: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -203,7 +212,7 @@ impl Policy {
         holder: &Value,
         templates: &[Value],
         selected: &BTreeMap<usize, (&Value, Option<Rule>)>,
-        roles: &BTreeMap<&str, Provider>,
+        roles: &BTreeMap<&str, (Provider, Vec<String>)>,
     ) -> Result<()> {
         let mut bindings = BTreeMap::new();
         let mut bind = |record: &Value, kind: &str, name: &str, expected: Option<Rule>| {
@@ -242,7 +251,16 @@ impl Policy {
             bind(gate, kind, name, None)?;
         }
         for (_, name, role) in providers {
-            if roles.get(bindings[name].as_str()) != Some(&role) {
+            let expected: &[String] = match role {
+                Provider::Counter => &[],
+                Provider::Attempt => &self.provider_shapes.attempt,
+                Provider::Leave => &self.provider_shapes.leave,
+                Provider::Closed => &self.provider_shapes.closed,
+            };
+            if !roles
+                .get(bindings[name].as_str())
+                .is_some_and(|(observed, shapes)| *observed == role && shapes == expected)
+            {
                 return Err(fail(format!("incorrect ownership provider for {name}")));
             }
         }
@@ -369,7 +387,7 @@ impl Policy {
         Ok(())
     }
 
-    fn assignment(&self, param: &Value, body: &[Value], actions: &mut Vec<Action>) -> Result<()> {
+    fn assignment(&self, param: &Value, body: &[Value], actions: &mut Vec<Action>) -> Result<Rule> {
         let [guard, ret] = body else {
             return Err(fail("unsupported assignment body"));
         };
@@ -410,12 +428,17 @@ impl Policy {
         if moved != move_guard {
             return Err(fail("assignment guard does not match transfer"));
         }
-        self.finish_transfer(hook, moved, actions)
+        self.finish_transfer(hook, moved, actions)?;
+        Ok(if moved {
+            Rule::MoveAssign
+        } else {
+            Rule::CopyAssign
+        })
     }
 
     // Accept only whole method bodies. A projection of a guard is sound only
     // when every statement under it and both of its continuations are known.
-    fn visit(&self, node: &Value, actions: &mut Vec<Action>) -> Result<()> {
+    fn visit(&self, node: &Value, actions: &mut Vec<Action>) -> Result<Rule> {
         use Action::*;
         let mut parts = children(node).collect::<Vec<_>>();
         let block = parts
@@ -457,8 +480,11 @@ impl Policy {
                 }
             }
             let rhs = peel(&init["inner"][0]);
-            match (param, body) {
-                (None, []) if rhs["kind"] == "CXXNullPtrLiteralExpr" => actions.push(Clear),
+            return match (param, body) {
+                (None, []) if rhs["kind"] == "CXXNullPtrLiteralExpr" => {
+                    actions.push(Clear);
+                    Ok(Rule::Empty)
+                }
                 (Some(p), [acquire, hook])
                     if unary(rhs, "&")
                         && p["type"]["qualType"]
@@ -469,15 +495,20 @@ impl Policy {
                         && self.own_pointer(receiver(acquire))
                         && self.debug_call(hook) =>
                 {
-                    actions.extend([ThrowIfClosed, Enter])
+                    let ty = p["type"]["qualType"].as_str().unwrap_or_default();
+                    if node["type"]["qualType"] != format!("void ({ty})") {
+                        return Err(fail("unsupported throwing constructor signature"));
+                    }
+                    actions.extend([ThrowIfClosed, Enter]);
+                    Ok(Rule::Acquire)
                 }
                 (Some(p), [stmt]) => {
                     let moved = self.transfer(rhs, p, actions)?;
                     self.finish_transfer(stmt, moved, actions)?;
+                    Ok(if moved { Rule::Move } else { Rule::Copy })
                 }
-                _ => return Err(fail("unsupported ownership constructor")),
-            }
-            return Ok(());
+                _ => Err(fail("unsupported ownership constructor")),
+            };
         }
         if !parts.is_empty() {
             return Err(fail("unsupported ownership declaration"));
@@ -489,9 +520,10 @@ impl Policy {
             return self.assignment(p, body, actions);
         }
         if self.debug_hooks.iter().any(|h| h == name) {
-            return self.debug_body(body);
+            self.debug_body(body)?;
+            return Ok(Rule::Preserve);
         }
-        match body {
+        let observed = match body {
             [stmt] if name == self.acquire => {
                 let (test, then) = branch(stmt, false)?;
                 if !unary(test, "!")
@@ -501,6 +533,7 @@ impl Policy {
                     return Err(fail("unsupported acquisition guard"));
                 }
                 actions.extend([ThrowIfClosed, Enter]);
+                Rule::Acquire
             }
             [stmt] if name == self.release => {
                 let (test, then) = branch(stmt, true)?;
@@ -512,6 +545,7 @@ impl Policy {
                     return Err(fail("unsupported release guard"));
                 }
                 actions.extend([Save, Clear, LeaveSaved]);
+                Rule::Release
             }
             [decl, guard, ret] if name == self.detach => {
                 let var = local(decl)?;
@@ -527,11 +561,13 @@ impl Policy {
                     return Err(fail("unsupported detach operation"));
                 }
                 actions.extend([Save, Clear]);
+                Rule::Detach
             }
             [release]
                 if node["kind"] == "CXXDestructorDecl" && this_call(release, &self.release) =>
             {
-                actions.extend([Save, Clear, LeaveSaved])
+                actions.extend([Save, Clear, LeaveSaved]);
+                Rule::Release
             }
             [ret] if node["kind"] == "CXXMethodDecl" => {
                 let value = returned(ret)?;
@@ -543,7 +579,11 @@ impl Policy {
                     && inner(value).len() == 1
                     && deref_this(first)
                 {
+                    if node["type"]["qualType"] != format!("{} ()", self.record) {
+                        return Err(fail("unsupported throwing factory signature"));
+                    }
                     actions.extend([ThrowIfClosed, Enter]);
+                    Rule::Acquire
                 } else if value["kind"] == "ConditionalOperator"
                     && inner(value).len() == 3
                     && this_call(first, &self.closed)
@@ -558,13 +598,14 @@ impl Policy {
                     && deref_this(&create["inner"][1])
                 {
                     actions.extend([IfOpen, Enter]);
+                    Rule::TryAcquire
                 } else {
                     return Err(fail("unsupported ownership factory"));
                 }
             }
             _ => return Err(fail("unsupported ownership operation")),
-        }
-        Ok(())
+        };
+        Ok(observed)
     }
 }
 
@@ -639,7 +680,7 @@ pub(super) fn lower(
     gate: &Value,
     templates: &[Value],
     header: &Path,
-    roles: &BTreeMap<&str, Provider>,
+    roles: &BTreeMap<&str, (Provider, Vec<String>)>,
     terms: &mut BTreeMap<String, String>,
 ) -> Result<Effects> {
     let policy: Policy = serde_json::from_str(policy_json)?;
@@ -685,7 +726,11 @@ pub(super) fn lower(
     for (line, (node, rule)) in selected {
         if let Some(rule) = rule {
             let mut actions = vec![];
-            policy.visit(node, &mut actions)?;
+            if policy.visit(node, &mut actions)? != rule {
+                return Err(fail(format!(
+                    "ownership rule disagrees with operation at {line}"
+                )));
+            }
             terms.insert(format!("owner_{line}"), ownership::lower(&actions));
             effects.insert(line, (rule, actions));
         }

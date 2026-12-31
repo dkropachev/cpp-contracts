@@ -435,6 +435,16 @@ pub(crate) fn check_definition_context(node: &Value) -> Result<(), CppFrontendEr
     let mut pending = vec![node];
     while let Some(n) = pending.pop() {
         match n["kind"].as_str().unwrap_or_default() {
+            "ParmVarDecl" | "VarDecl"
+                if ["qualType", "desugaredQualType"].iter().any(|key| {
+                    n["type"][*key].as_str().is_some_and(|ty| ty.contains('&'))
+                }) =>
+            {
+                return Err(CppFrontendError::Ir("unsupported reference alias".into()));
+            }
+            "UnaryOperator" if n["opcode"] == "&" => {
+                return Err(CppFrontendError::Ir("unsupported address alias".into()));
+            }
             "ParmVarDecl" | "VarDecl" if n.get("storageClass").is_none() => {
                 if let Some(id) = n["id"].as_str() {
                     locals.insert(id);
