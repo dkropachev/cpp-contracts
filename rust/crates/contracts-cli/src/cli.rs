@@ -1393,7 +1393,7 @@ pub struct VerifyMacrosArgs {
     pub verify_expanded_mir: bool,
 
     /// Explicit path to `cpp-contracts-rustc-driver` (used with `--verify-expanded-mir`)
-    #[arg(long)]
+    #[arg(long, requires = "verify_expanded_mir")]
     pub driver_bin: Option<PathBuf>,
 
     /// Optional shared Cargo target directory reused across synthesized probes
