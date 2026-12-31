@@ -331,6 +331,7 @@ fn dependency_graph_and_validate_coverage_positive_and_negative() {
     let mut forged = report.clone();
     forged.whole_driver = ProofStatus::Proved;
     assert!(validate_coverage(&forged, None).is_err());
+    assert!(forged.seal().is_err());
 
     // Negative 2: missing release profile fails closed
     let mut missing_rel = report.clone();
@@ -345,6 +346,7 @@ fn dependency_graph_and_validate_coverage_positive_and_negative() {
         .unwrap()
         .outcome = "proved".into();
     assert!(validate_coverage(&forged_def, None).is_err());
+    assert!(forged_def.seal().is_err());
 
     // Negative 4: missing codegen instance dependency fails closed
     let mut bad_inst = report.profiles[0].clone();
@@ -361,6 +363,20 @@ fn dependency_graph_and_validate_coverage_positive_and_negative() {
     let mut tampered = report.clone();
     tampered.fingerprint = sha256_bytes(b"forged");
     assert!(validate_coverage(&tampered, None).is_err());
+    assert_eq!(tampered.seal().unwrap(), report);
+
+    // A matching fingerprint cannot make a caller-supplied summary trustworthy.
+    let mut stale = report.clone();
+    stale.profiles[1].reachable_nodes += 1;
+    stale.fingerprint = stale.compute_fingerprint().unwrap();
+    assert!(validate_coverage(&stale, None).is_err());
+    assert!(stale.seal().is_err());
+
+    let mut mismatched = report.clone();
+    mismatched.profiles[0].artifacts[0].selected = false;
+    mismatched.fingerprint = mismatched.compute_fingerprint().unwrap();
+    assert!(validate_coverage(&mismatched, None).is_err());
+    assert!(mismatched.seal().is_err());
 
     // Negative 6: differing replay fails closed
     let mut replay = report.clone();
@@ -623,6 +639,21 @@ fn live_pinned_toolchain_and_workspace_coverage_on_fixtures() {
     assert_eq!(ws_report.packages.len(), 2);
     assert_eq!(ws_report.whole_driver, ProofStatus::Unproved);
     validate_coverage(&ws_report, None).expect("rust_workspace coverage must validate");
+
+    // Reproduce the original stable digest ordering and independent public seal.
+    let mut replay = ws_report.clone();
+    for profile in &mut replay.profiles {
+        profile
+            .artifacts
+            .sort_by_key(|a| canonical_json_sha256(a).unwrap());
+        profile
+            .unsafe_impls
+            .sort_by_key(|u| canonical_json_sha256(u).unwrap());
+        profile
+            .reexports
+            .sort_by_key(|r| canonical_json_sha256(r).unwrap());
+    }
+    assert_eq!(replay.seal().unwrap(), ws_report);
 }
 
 fn check_coverage_contract_tables(driver: &PinnedDriver) {
