@@ -589,7 +589,7 @@ pub fn run_cpp_full_verification(
         .map(|s| (*s).to_string())
         .collect();
 
-    let clean_cfg = IncrementalPassConfig {
+    let mut clean_cfg = IncrementalPassConfig {
         repo_root: repo_root.to_path_buf(),
         contracts_dir: opts.contracts_dir.clone(),
         cache_dir: cache_dir.clone(),
@@ -660,9 +660,30 @@ pub fn run_cpp_full_verification(
         catalog.add_m2_preservation(witness, fact)?;
     }
     catalog.recheck_projections(opts.max_workers)?;
+    // Generated sidecars have no regular source rows. Carry their failures
+    // in both fingerprinted profile configurations so standalone re-gating
+    // cannot lose checked counterexamples.
+    for (profile, report) in &scoped.generated_reports {
+        let failures = &report["evidence"]["counterexamples"];
+        if failures.as_object().is_some_and(|cases| !cases.is_empty()) {
+            let config = clean_cfg.profiles.get_mut(profile).ok_or_else(|| {
+                CppError::FullVerify(format!("unknown generated profile {profile}"))
+            })?;
+            config["generated_functional_refutations"] = failures.clone();
+        }
+    }
     let check_target = |closure: &contracts_incremental::TargetDependencyClosure,
                         inputs: &contracts_incremental::PreparedCacheKey| {
-        catalog.check(closure, inputs)
+        let mut result = catalog.check(closure, inputs)?;
+        let refutations = &scoped.exit_reports[&closure.profile_id]["evidence"]
+            ["functional_summary"]["counterexamples"];
+        if let Some(model) = refutations.get(&closure.target_id) {
+            result.outcome = ProofStatus::Violated;
+            result
+                .generated_inputs
+                .insert("functional_counterexample".into(), model.clone());
+        }
+        Ok(result)
     };
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -817,6 +838,7 @@ pub fn run_cpp_full_verification(
     // 6. Complete-coverage CI gate evaluation (#189).
     let mut gate_req = CoverageGateRequest::for_repo(repo_root.to_path_buf());
     gate_req.expectation_databases = expectation_databases;
+    gate_req.expectation_flags = project.expectation_flags(&root, contracts_root, &cfg)?;
     gate_req.expectation_baseline = contracts_gate::expectations::baseline_path();
     gate_req.contracts_dir = opts.contracts_dir.clone();
     gate_req.declared_profiles = cfg.profiles.clone();

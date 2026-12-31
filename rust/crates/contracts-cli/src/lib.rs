@@ -197,7 +197,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
         Commands::Expectations { stage, replay } => {
             use cli::ExpectationStage as E;
-            use contracts_gate::expectations::{assess, baseline_path, Stage};
+            use contracts_gate::expectations::{assess_with_databases, baseline_path, Stage};
             let result = (|| -> Result<_, String> {
                 let root = resolve_root(cli)?;
                 let cfg = contracts_schema::load_config(&root.join("contracts.toml"))
@@ -210,7 +210,20 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     E::Verify => Stage::Verify,
                     E::Mutate => Stage::Mutate,
                 };
-                let assessment = assess(&root, &cfg.profiles, baseline_path().as_deref(), stage)?;
+                if cli.contracts_dir.is_some() {
+                    return Err("expectations require the target checkout's own project and sidecars".into());
+                }
+                let flags = contracts_cpp::CppProjectConfig::load(&root)
+                    .and_then(|project| project.expectation_flags(&root, &root, &cfg))
+                    .map_err(|e| e.to_string())?;
+                let assessment = assess_with_databases(
+                    &root,
+                    &cfg.profiles,
+                    baseline_path().as_deref(),
+                    stage,
+                    &Default::default(),
+                    &flags,
+                )?;
                 let report =
                     serde_json::json!({"stage":format!("{stage:?}"),"assessment":assessment});
                 if let Some(path) = replay {

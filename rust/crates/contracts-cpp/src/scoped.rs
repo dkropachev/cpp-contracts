@@ -31,6 +31,19 @@ pub(crate) struct Scoped {
     pub decision_reports: BTreeMap<String, Value>,
 }
 
+fn owner_policy_sha256(
+    root: &Path,
+    project: &CppProjectConfig,
+) -> Result<Option<String>, CppError> {
+    let Some(cfg) = &project.reviewed_checks.gate_methods else {
+        return Ok(None);
+    };
+    Ok(Some(sha256_file(&strict_contained_path(
+        root,
+        &cfg.owner_shapes,
+    )?)?))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn context(
     root: &Path,
@@ -96,6 +109,7 @@ pub(crate) fn context(
         "verifier": sha256_file(&exe)?,
         "config": sha256_file(&strict_contained_path(contracts_root, "contracts.toml")?)?,
         "project_manifest": project_manifest_sha,
+        "owner_policy_sha256": owner_policy_sha256(root, project)?,
         "boundaries": sha256_file(boundary)?,
         "lock": lock,
         "compile_commands": cdb_sha,
@@ -120,7 +134,19 @@ impl Scoped {
         compile_commands: Option<&Path>,
     ) -> Result<(), IncrementalError> {
         let missing = || IncrementalError::Integrity("missing scoped profile".into());
+        let owner_policy = owner_policy_sha256(root, project)
+            .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
         for profile in declared_profiles {
+            match (self.gate_method_reports.get(profile), &owner_policy) {
+                (None, None) => (),
+                (Some(report), Some(digest))
+                    if report["evidence"]["owner_policy_sha256"] == *digest => {}
+                _ => {
+                    return Err(IncrementalError::Integrity(format!(
+                        "ownership policy mismatch for {profile}"
+                    )))
+                }
+            }
             let batch = crate::probes::Batch::new(contracts_root, project, profile, builds)
                 .map_err(|e| IncrementalError::Integrity(e.to_string()))?;
             crate::callbacks::replay(root, project, profile, self.callback_reports.get(profile))?;

@@ -3,8 +3,62 @@
 use super::{fail, Result};
 use crate::project::{GateMethodsCheckConfig, PilotSpec};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+// Keep these declarations in the same Clang invocation as the source.
+// Only then can we compare the resolved declaration IDs across both ASTs.
+pub(super) const STANDARD_PROVIDERS: &str = r#"
+namespace contracts_gate_providers {
+    using ::std::exchange;
+    using ::std::make_optional;
+    using ::std::move;
+}
+"#;
+
+fn check_standard_calls(gate: &Value, providers: &Value) -> Result<()> {
+    let mut templates = BTreeSet::new();
+    let mut using = None;
+    for decl in children(providers) {
+        match decl["kind"].as_str() {
+            Some("UsingDecl") => using = decl["name"].as_str(),
+            Some("UsingShadowDecl") => {
+                let target = &decl["target"];
+                let Some((name, id)) = target["name"].as_str().zip(target["id"].as_str()) else {
+                    return Err(fail("unresolved standard using declaration"));
+                };
+                if target["kind"] != "FunctionTemplateDecl"
+                    || using.and_then(|n| n.strip_prefix("::std::")) != Some(name)
+                {
+                    return Err(fail("unexpected standard provider declaration"));
+                }
+                templates.insert((name, id));
+            }
+            _ => return Err(fail("unexpected standard provider namespace member")),
+        }
+    }
+    fn check(node: &Value, templates: &BTreeSet<(&str, &str)>) -> Result<()> {
+        if node["kind"] == "DeclRefExpr" {
+            let decl = &node["referencedDecl"];
+            if let Some(name @ ("exchange" | "make_optional" | "move")) = decl["name"].as_str() {
+                let found = &node["foundReferencedDecl"];
+                if decl["kind"] != "FunctionDecl"
+                    || found["kind"] != "FunctionTemplateDecl"
+                    || !found["id"]
+                        .as_str()
+                        .is_some_and(|id| templates.contains(&(name, id)))
+                {
+                    return Err(fail(format!("unverified std::{name} declaration")));
+                }
+            }
+        }
+        for child in children(node) {
+            check(child, templates)?;
+        }
+        Ok(())
+    }
+    check(gate, &templates)
+}
 
 fn children(n: &Value) -> &[Value] {
     n["inner"].as_array().map(Vec::as_slice).unwrap_or_default()
@@ -155,9 +209,16 @@ pub(super) fn lower(
     header: &Path,
 ) -> Result<(BTreeMap<String, String>, super::owner::Effects)> {
     let mut record = None;
+    let mut providers = None;
     let mut templates = Vec::new();
     for item in serde_json::Deserializer::from_slice(ast).into_iter::<Value>() {
         let node = item?;
+        if node["kind"] == "NamespaceDecl" && node["name"] == "contracts_gate_providers" {
+            if providers.replace(node).is_some() {
+                return Err(fail("ambiguous standard provider namespace"));
+            }
+            continue;
+        }
         if node["kind"] == "FunctionTemplateDecl"
             && matches!(
                 node["name"].as_str(),
@@ -178,6 +239,10 @@ pub(super) fn lower(
         }
     }
     let gate = record.ok_or_else(|| fail("no gate definition in header"))?;
+    check_standard_calls(
+        &gate,
+        &providers.ok_or_else(|| fail("missing standard provider namespace"))?,
+    )?;
     let copy_decl = contracts_exec::declaration::DeletedMember {
         kind: &cfg.deleted_copy.kind,
         name: &cfg.deleted_copy.name,

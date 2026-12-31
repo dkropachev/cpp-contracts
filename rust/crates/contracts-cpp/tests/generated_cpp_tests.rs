@@ -712,3 +712,64 @@ translation_unit_anchor = "src/alt.cc"
     assert_eq!(keys.iter().filter(|same| **same).count(), 1);
     assert_eq!(run().total_cache_hits, 2);
 }
+
+#[test]
+fn generated_replay_binds_flags_and_reports_checked_counterexamples() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    let cache = tmp.path().join("cache");
+    stage_synthetic_repo(&repo, &build, SYNTHETIC_GOOD_PARSER_HH);
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let profile = "c++23-dev";
+    let run =
+        || run_generated_verification(&repo, &runner, &build, Some(profile), Some(&cache)).unwrap();
+    let first = run();
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        SYNTHETIC_CPP_PROJECT_TOML.replace(
+            r#"common = ["-O1"]"#,
+            r#"common = ["-O1", "-DNEW_PROFILE=1"]"#,
+        ),
+    )
+    .unwrap();
+    let second = run();
+    let project = CppProjectConfig::load(&repo).unwrap();
+    let mut changed = second.profiles[profile].clone();
+    changed["antt_functional_receipts"] =
+        first.profiles[profile]["antt_functional_receipts"].clone();
+    changed["evidence"]["targets"] = first.profiles[profile]["evidence"]["targets"].clone();
+    let error = replay_profile_report(&repo, &project, profile, Some(&build), Some(&changed))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("functional batch identity mismatch"),
+        "{error}"
+    );
+
+    fs::write(
+        build.join("c++23-dev/gen/include/demo/parser.hh"),
+        SYNTHETIC_GOOD_PARSER_HH.replace("_fsm_cs = 1;", "_fsm_cs = 2;"),
+    )
+    .unwrap();
+    let refuted = run();
+    assert_eq!(refuted.total_functional_refutations, 1);
+    let report = &refuted.profiles[profile];
+    assert_eq!(report["status"], "violated");
+    let evidence = &report["evidence"];
+    assert_eq!(evidence["functional_verified_count"], 1);
+    let target = &evidence["targets"][0];
+    assert_eq!(target["outcome"], "violated");
+    assert_eq!(target["cache_hit"], false);
+    assert!(target["theorem_strength"].is_null());
+    let model = &evidence["counterexamples"][target["target_id"].as_str().unwrap()];
+    assert!(model["vc_id"].is_string());
+    assert!(model["violated_clause"].is_string());
+    assert_eq!(
+        evidence["unverified_functional_targets"][0]["proof_status"],
+        "violated"
+    );
+}

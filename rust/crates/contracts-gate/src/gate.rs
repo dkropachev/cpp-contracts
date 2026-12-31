@@ -251,6 +251,8 @@ pub struct CoverageGateRequest {
     pub expectation_baseline: Option<PathBuf>,
     /// Absolute compilation database overrides supplied by the enclosing verifier.
     pub expectation_databases: BTreeMap<String, PathBuf>,
+    /// The project's effective arguments for profiles with no database.
+    pub expectation_flags: BTreeMap<String, Vec<String>>,
     pub repo_root: PathBuf,
     /// Optional external `--contracts-dir` overlay holding sidecars, `boundaries.toml`,
     /// and `contracts.toml` while `repo_root` remains unmodified and read-only.
@@ -300,6 +302,7 @@ impl CoverageGateRequest {
         Self {
             expectation_baseline: None,
             expectation_databases: BTreeMap::new(),
+            expectation_flags: BTreeMap::new(),
             repo_root,
             contracts_dir: None,
             declared_profiles: BTreeMap::new(),
@@ -1675,6 +1678,27 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let mut profile_summaries = Vec::new();
     let mut all_boundary_audit_targets: Vec<Value> = Vec::new();
     let mut all_verdicts: HashSet<ProofStatus> = HashSet::new();
+    // Generated sources are outside the ordinary sidecar inventory. Their
+    // checked counterexamples are part of the sealed profile configuration.
+    if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
+        for (profile, config) in &bundle.profiles {
+            if let Some(raw) = config.configuration.get("generated_functional_refutations") {
+                let models: BTreeMap<String, contracts_verify::vc::ConcreteCounterexample> =
+                    serde_json::from_value(raw.clone())?;
+                for (id, model) in models {
+                    all_verdicts.insert(ProofStatus::Violated);
+                    blockers.push(
+                        GateBlocker::policy(
+                            "generated-functional-refutation",
+                            format!("{}: {}", model.vc_id, model.explanation),
+                        )
+                        .with_target(id)
+                        .with_profile(profile),
+                    );
+                }
+            }
+        }
+    }
     let mut any_assumptions = false;
     let mut unwind_allowed_count = 0usize;
     let mut public_api_unwind_count = 0usize;
@@ -2317,12 +2341,33 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         annotation_readiness.pending > 0,
         !blockers.is_empty(),
     );
+    if let Some(dir) = &req.contracts_dir {
+        let root = &req.repo_root;
+        let absolute = |path: &Path| path.canonicalize().map_err(|source| GateError::Io {
+            path: path.to_owned(),
+            source,
+        });
+        let manifest = root.join(contracts_schema::expectations::MANIFEST);
+        if manifest.try_exists().map_err(|source| GateError::Io { path: manifest, source })?
+            && absolute(dir)? != absolute(root)?
+            && contracts_sidecar::expectations::inventory(root)
+                .map_err(GateError::InvalidInput)?
+                .expectations
+                .iter()
+                .any(|e| matches!(e.binding, contracts_schema::expectations::Binding::Function { .. }))
+        {
+            return Err(GateError::InvalidInput(
+                "scalar expectation approvals require project and sidecar files in the target checkout".into(),
+            ));
+        }
+    }
     let expectations = crate::expectations::assess_with_databases(
         &req.repo_root,
         &req.declared_profiles,
         req.expectation_baseline.as_deref(),
         crate::expectations::Stage::Verify,
         &req.expectation_databases,
+        &req.expectation_flags,
     )
     .map_err(GateError::InvalidInput)?;
     if req.claimed_verdict == Some(ProofStatus::Proved) && expectations.conditional {

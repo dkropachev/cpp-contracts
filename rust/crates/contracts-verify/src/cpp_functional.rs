@@ -1596,6 +1596,16 @@ pub fn verify_live_cpp_functional(
             diagnostic: error.to_string(),
         }),
     };
+    // A name mismatch cannot refute a semantic equality under a precondition
+    // such as x == y. Keep independent safety and protocol violations binding.
+    if matches!(
+        structural,
+        Err(CppFunctionalViolation::ReturnParamMismatch { .. }
+            | CppFunctionalViolation::ReturnFieldMismatch { .. })
+    ) && matches!(semantic, CppFunctionalAuditOutcome::Audited(_))
+    {
+        return Ok(semantic);
+    }
     match (structural?, semantic) {
         (_, proved @ CppFunctionalAuditOutcome::Audited(_)) => Ok(proved),
         (
@@ -1606,6 +1616,16 @@ pub fn verify_live_cpp_functional(
                 .premises
                 .insert(format!("semantic-unsupported:{}", reason.diagnostic));
             Ok(CppFunctionalAuditOutcome::Audited(audit))
+        }
+        (
+            CppFunctionalAuditOutcome::Unverified(mut audit),
+            CppFunctionalAuditOutcome::Unverified(reason),
+        ) if reason.proof_status == ProofStatus::Unsupported
+            && reason.lowering_report.unlowered.is_empty()
+            && !audit.lowering_report.unlowered.is_empty() =>
+        {
+            audit.diagnostic.push_str(&format!("; {}", reason.diagnostic));
+            Ok(CppFunctionalAuditOutcome::Unverified(audit))
         }
         (_, result) => Ok(result),
     }
@@ -2140,6 +2160,15 @@ mod tests {
         assert_eq!(unv_mod.unlowered_clause_count, 1);
         assert_eq!(unv_mod.lowering_report.lowered.len(), 0);
         assert_eq!(unv_mod.lowering_report.unlowered.len(), 1);
+        let live =
+            verify_live_cpp_functional(&t_mod, &s, true, &BTreeSet::new(), "dev", &"a".repeat(64))
+                .unwrap();
+        let CppFunctionalAuditOutcome::Unverified(unproved) = live else {
+            panic!("unsupported live definition must retain its clause diagnostic");
+        };
+        assert_eq!(unproved.unlowered_clause_count, 1);
+        assert_eq!(unproved.lowering_report, unv_mod.lowering_report);
+        assert!(unproved.diagnostic.contains("no unique live definition"));
         assert_eq!(
             unv_mod.lowering_report.unlowered[0].kind,
             FunctionalClauseKind::Ensures
@@ -2333,6 +2362,61 @@ mod tests {
                 observed_param: "y".into(),
             }
         );
+    }
+
+    #[test]
+    fn parameter_equality_can_justify_returning_a_different_parameter() {
+        let root = tempfile::tempdir().unwrap();
+        let source = "int pick(int x, int y) { return y; }\n";
+        let path = root.path().join("pick.cc");
+        std::fs::write(&path, source).unwrap();
+        let sidecar = r#"//@ target pick(int, int)
+//@ bind {"canonical_signature":"int (int, int)","id":"clang:pick","owner":{"column":5,"file":"pick.cc","line":1,"offset":4},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires x == y
+//@ ensures result == x
+//@ throws false
+int c_pick(int x, int y);
+"#;
+        let target =
+            contracts_sidecar::parse_sidecar_str("pick.cc.contracts.hpp", sidecar, Some("pick.cc"))
+                .unwrap()
+                .target_blocks
+                .remove(0);
+        let ast = std::process::Command::new("clang++")
+            .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(ast.status.success());
+        let summary = contracts_frontend_cpp::exits::extract_from_reader(
+            root.path(),
+            &ast.stdout[..],
+            &[&target],
+        )
+        .unwrap()
+        .remove(&target.bind.id)
+        .unwrap();
+        assert!(matches!(
+            audit_cpp_functional(&target, &summary, true, &BTreeSet::new()),
+            Err(CppFunctionalViolation::ReturnParamMismatch { .. })
+        ));
+        let proved = verify_live_cpp_functional(
+            &target,
+            &summary,
+            true,
+            &BTreeSet::new(),
+            "dev",
+            &contracts_schema::sha256_bytes(source.as_bytes()),
+        )
+        .unwrap();
+        assert!(matches!(
+            proved,
+            CppFunctionalAuditOutcome::Audited(CppFunctionalObligation {
+                theorem_strength: TheoremStrength::SemanticVcProved,
+                ..
+            })
+        ));
     }
 
     #[test]

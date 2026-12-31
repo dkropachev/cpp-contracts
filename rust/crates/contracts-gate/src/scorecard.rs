@@ -1,4 +1,4 @@
-//! Five-axis verification coverage scorecard builder, baseline comparator,
+//! Six-axis verification coverage scorecard builder, baseline comparator,
 //! and Markdown / table / JSON renderers (`docs/verification-metrics.md`).
 //!
 //! Language-agnostic across C++ (Seastar) and Rust (`scylla-rust-driver`)

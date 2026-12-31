@@ -35,7 +35,7 @@ use contracts_incremental::obligations::{
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, sha256_bytes, sha256_file, strict_contained_path,
-    AnnotationStatus, TheoremStrength,
+    AnnotationStatus, ProofStatus, TheoremStrength,
 };
 use contracts_sidecar::{SidecarFile, TargetBlock};
 use contracts_verify::{
@@ -697,6 +697,63 @@ struct CrossTuLink {
     def_source_sha256: String,
 }
 
+/// Preserve the concrete model separately from the human-facing diagnostic.
+/// A refuted target earns no functional or executable proof.
+pub(crate) fn refuted_target(
+    target_id: String,
+    qualified_name: String,
+    counterexample: Box<contracts_verify::vc::ConcreteCounterexample>,
+    counterexamples: &mut BTreeMap<String, Box<contracts_verify::vc::ConcreteCounterexample>>,
+) -> CppFunctionalUnverified {
+    let diagnostic = format!(
+        "semantic VC {} refuted for {qualified_name}: {}",
+        counterexample.vc_id, counterexample.explanation
+    );
+    counterexamples.insert(target_id.clone(), counterexample);
+    CppFunctionalUnverified {
+        target_id,
+        qualified_name,
+        proof_status: ProofStatus::Violated,
+        lowering_report: Default::default(),
+        unlowered_clause_count: 0,
+        diagnostic,
+    }
+}
+
+pub(crate) fn replay_refutations(
+    status: &Value,
+    count: &Value,
+    counterexamples: &Value,
+    unverified: &Value,
+) -> Result<(), CppError> {
+    let models: BTreeMap<String, contracts_verify::vc::ConcreteCounterexample> =
+        serde_json::from_value(counterexamples.clone())?;
+    let targets = unverified
+        .as_array()
+        .ok_or_else(|| fail("missing unverified targets"))?;
+    let ids: BTreeSet<_> = targets
+        .iter()
+        .filter(|t| t["proof_status"] == "violated")
+        .map(|t| {
+            t["target_id"]
+                .as_str()
+                .ok_or_else(|| fail("missing refuted target ID"))
+        })
+        .collect::<Result<_, _>>()?;
+    if count != ids.len()
+        || !models.keys().map(String::as_str).eq(ids)
+        || status
+            != if models.is_empty() {
+                "conditional"
+            } else {
+                "violated"
+            }
+    {
+        return Err(fail("inconsistent functional refutations"));
+    }
+    Ok(())
+}
+
 struct VerifiedExitItem<'a> {
     target: &'a TargetBlock,
     sidecar: &'a SidecarFile,
@@ -1041,9 +1098,22 @@ pub(crate) fn verify(
     };
 
     // 2. Parallel per-TU source extraction (`src/**/*.cc`, private `.hh`, and C / compile-DB TUs).
+    let semantic_names: BTreeSet<_> = sidecars.iter()
+        .flat_map(|sc| &sc.target_blocks)
+        .filter(|t| t.effective_profiles.iter().any(|p| p == profile))
+        .filter(|t| !t.ensures().is_empty() || !t.ensures_on_throw().is_empty())
+        .map(|t| normalize_qualified_name_for_cross_tu(&t.qualified_name))
+        .collect();
     let queue = Mutex::new(VecDeque::from(tu_tasks));
     let c_queue = Mutex::new(VecDeque::from(c_tu_tasks));
     let tu_results: Mutex<Vec<Result<TuExitOutput, CppError>>> = Mutex::new(Vec::new());
+    // Drop unused bodies before queuing results from all translation units.
+    let collect = |mut result: Result<TuExitOutput, CppError>| {
+        if let Ok(output) = &mut result {
+            output.cross_tu_defs.retain_live_bodies(&semantic_names);
+        }
+        tu_results.lock().expect("exits TU results").push(result);
+    };
     // Keep in-process Clang JSON AST streaming bounded to 4 threads so peak RSS
     // stays safely under the 4.0 GiB Seastar CI memory budget (`ru_maxrss`).
     let worker_count = 4usize.min(
@@ -1065,7 +1135,7 @@ pub(crate) fn verify(
                 if let Some((rel, targets)) = next_cpp {
                     let res =
                         run_source_tu_exits(root, project, &compiler, &flags, profile, rel, &targets);
-                    tu_results.lock().expect("exits TU results").push(res);
+                    collect(res);
                     continue;
                 }
                 let next_c = c_queue.lock().expect("C exits TU queue").pop_front();
@@ -1083,7 +1153,7 @@ pub(crate) fn verify(
                         rel,
                         &targets,
                     );
-                    tu_results.lock().expect("exits TU results").push(res);
+                    collect(res);
                     continue;
                 }
                 break;
@@ -2020,6 +2090,7 @@ pub(crate) fn verify(
     let mut func_items: Vec<(usize, CppFunctionalObligation)> = Vec::new();
     let mut func_unverified: Vec<CppFunctionalUnverified> = Vec::new();
     let mut func_violations: Vec<String> = Vec::new();
+    let mut counterexamples = BTreeMap::new();
     let mut func_family_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, item) in verified_items.iter().enumerate() {
         if existing_source_contract.contains(&item.target.bind.id) {
@@ -2041,6 +2112,9 @@ pub(crate) fn verify(
                 func_items.push((idx, obl));
             }
             Ok(CppFunctionalAuditOutcome::Unverified(unv)) => {
+                if unv.proof_status == ProofStatus::ToolError {
+                    return Err(fail(unv.diagnostic));
+                }
                 func_unverified.push(unv);
             }
             Ok(CppFunctionalAuditOutcome::NotApplicable) => {}
@@ -2147,9 +2221,11 @@ pub(crate) fn verify(
                 target_id,
                 qualified_name,
                 counterexample,
-            }) => func_violations.push(format!(
-                "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                serde_json::to_string(&counterexample)?
+            }) => func_unverified.push(refuted_target(
+                target_id,
+                qualified_name,
+                counterexample,
+                &mut counterexamples,
             )),
         }
     }
@@ -2179,6 +2255,13 @@ pub(crate) fn verify(
             "functional_sha256": canonical_json_sha256(o)?,
         }));
     }
+    let compilation_sha256 = canonical_json_sha256(&(
+        crate::CLANG_SHA256,
+        &flags,
+        &compile_db_sha256,
+        &header_probe_inputs,
+        &source_probes,
+    ))?;
     let mut func_chunk_indices = Vec::new();
     let mut start = 0;
     for group in func_items.chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength) {
@@ -2202,6 +2285,7 @@ pub(crate) fn verify(
                 let chunk_evidence = json!({
                     "profile": profile,
                     "chunk": chunk_idx,
+                    "compilation_sha256": compilation_sha256,
                     "targets": &func_targets[start..end],
                 });
                 let project_name = format!("cpp_func_c{chunk_idx}");
@@ -2279,6 +2363,8 @@ pub(crate) fn verify(
         "structural_ast_audit_count": structural_ast_audit_count,
         "semantic_vc_proved_count": semantic_vc_proved_count,
         "unverified_target_count": func_unverified.len(),
+        "refuted_count": counterexamples.len(),
+        "counterexamples": counterexamples,
         "unlowered_clause_count": unlowered_clause_count,
         "family_counts": func_family_counts,
         "unverified_targets": func_unverified,
@@ -2643,8 +2729,8 @@ pub(crate) fn verify(
         "exit_targets_sha256": exit_targets_sha256,
     });
     let report = json!({
-        "status": "conditional",
-        "executable_outcome": "conditional",
+        "status": if counterexamples.is_empty() { "conditional" } else { "violated" },
+        "executable_outcome": if counterexamples.is_empty() { "conditional" } else { "unproved" },
         "whole_project_complete": false,
         "evidence": evidence,
         "antt_chunk_receipts": chunk_receipts,
@@ -3233,6 +3319,20 @@ pub(crate) fn replay(
     }
     let ev = &report["evidence"];
     let summary = &ev["functional_summary"];
+    replay_refutations(
+        &report["status"],
+        &summary["refuted_count"],
+        &summary["counterexamples"],
+        &summary["unverified_targets"],
+    )?;
+    let db_sha256 = compile_commands.map(sha256_file).transpose()?;
+    let compilation_sha256 = canonical_json_sha256(&(
+        crate::CLANG_SHA256,
+        &batch.flags,
+        &db_sha256,
+        &ev["header_probe_inputs"],
+        &ev["source_probes"],
+    ))?;
     replay_functional_batches(
         &report["functional_antt_chunk_receipts"],
         &summary["targets"],
@@ -3242,6 +3342,7 @@ pub(crate) fn replay(
             &summary["semantic_vc_proved_count"],
         ],
         profile,
+        &compilation_sha256,
         false,
     )?;
 
@@ -3250,17 +3351,10 @@ pub(crate) fn replay(
             "exits flags changed in {profile}, repeat extraction"
         )));
     }
-    if let Some(saved_cdb_sha) = ev.get("compile_commands_sha256").and_then(Value::as_str) {
-        let Some(cdb_path) = compile_commands else {
-            return Err(fail(format!(
-                "exits replay requires compile_commands.json in {profile}"
-            )));
-        };
-        if sha256_file(cdb_path)? != saved_cdb_sha {
-            return Err(fail(format!(
-                "compile_commands.json changed during exits replay in {profile}"
-            )));
-        }
+    if ev["compile_commands_sha256"] != json!(db_sha256) {
+        return Err(fail(format!(
+            "compile_commands.json changed during exits replay in {profile}"
+        )));
     }
     let flags = &batch.flags;
     let live_tree_sha = include_tree_sha256(root, flags)?;
@@ -3498,6 +3592,7 @@ pub(crate) fn replay_functional_batches(
     targets: &Value,
     [total, structural, semantic]: [&Value; 3],
     profile: &str,
+    compilation_sha256: &str,
     generated: bool,
 ) -> Result<(), CppError> {
     let mut remaining = BTreeMap::new();
@@ -3532,6 +3627,7 @@ pub(crate) fn replay_functional_batches(
             .as_array()
             .ok_or_else(|| fail("missing functional batch targets"))?;
         if inputs["profile"] != profile
+            || inputs["compilation_sha256"] != compilation_sha256
             || inputs["chunk"] != chunk
             || records.len() != obligations.len()
         {
@@ -4033,6 +4129,15 @@ mod tests {
         }));
         let batch = crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
         replay(&root, &project, &batch, &report, None).unwrap();
+        let mut changed_flags = report.clone();
+        let mut other_batch =
+            crate::probes::Batch::new(&root, &project, "c++23-dev", builds.as_deref()).unwrap();
+        other_batch.flags.push("-DNEW_PROFILE=1".to_owned());
+        changed_flags["evidence"]["flags"] = json!(other_batch.flags);
+        let error = replay(&root, &project, &other_batch, &changed_flags, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("functional batch identity mismatch"));
         let mut wrong_target = report.clone();
         wrong_target["evidence"]["functional_summary"]["targets"][0]["target_id"] =
             json!("unrelated-target");

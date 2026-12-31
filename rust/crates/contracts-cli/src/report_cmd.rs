@@ -353,33 +353,39 @@ fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding<'_>> {
                 });
             }
         }
-        if let Some(exit_reports) = val.get("exit_reports").and_then(Value::as_object) {
-            for prof_report in exit_reports.values() {
-                if let Some(unverified) = prof_report
-                    .get("evidence")
-                    .and_then(|e| e.get("functional_summary"))
-                    .and_then(|fs| fs.get("unverified_targets"))
-                    .and_then(Value::as_array)
-                {
-                    for u in unverified {
-                        let target = u
-                            .get("qualified_name")
-                            .or_else(|| u.get("target_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        let diag = u
-                            .get("diagnostic")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unlowered contract clause(s)");
-                        findings.push(ReportFinding {
-                            artifact: artifact_name,
-                            rule_id: Cow::Borrowed("contracts.verify.unlowered-clause"),
-                            level: "warning",
-                            target,
-                            verdict: "unsupported",
-                            message: Cow::Borrowed(diag),
-                        });
-                    }
+        for key in ["exit_reports", "generated_reports", "profiles"] {
+            let Some(profiles) = val.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            for report in profiles.values() {
+                let evidence = &report["evidence"];
+                let unverified = if key == "exit_reports" {
+                    &evidence["functional_summary"]["unverified_targets"]
+                } else {
+                    &evidence["unverified_functional_targets"]
+                };
+                for target in unverified.as_array().into_iter().flatten() {
+                    let verdict = target["proof_status"].as_str().unwrap_or("unsupported");
+                    let (rule_id, level) = match verdict {
+                        "violated" => ("contracts.verify.functional-refutation", "error"),
+                        "tool-error" => ("contracts.verify.functional-tool-error", "error"),
+                        _ => ("contracts.verify.unlowered-clause", "warning"),
+                    };
+                    findings.push(ReportFinding {
+                        artifact: artifact_name,
+                        rule_id: Cow::Borrowed(rule_id),
+                        level,
+                        target: target["qualified_name"]
+                            .as_str()
+                            .or_else(|| target["target_id"].as_str())
+                            .unwrap_or("unknown"),
+                        verdict,
+                        message: Cow::Borrowed(
+                            target["diagnostic"]
+                                .as_str()
+                                .unwrap_or("unlowered contract clause(s)"),
+                        ),
+                    });
                 }
             }
         }

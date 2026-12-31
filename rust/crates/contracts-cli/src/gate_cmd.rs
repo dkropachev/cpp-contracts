@@ -192,6 +192,15 @@ pub fn run_gate<W1: Write, W2: Write>(
     {
         match contracts_cpp::CppProjectConfig::load(&contracts_root) {
             Ok(proj) => {
+                if let Some(ref cfg) = cfg {
+                    match proj.expectation_flags(&root, &contracts_root, cfg) {
+                        Ok(flags) => req.expectation_flags = flags,
+                        Err(e) => {
+                            let _ = writeln!(err, "contracts gate: {e}");
+                            return ExitCode::ToolOrIntegrityError;
+                        }
+                    }
+                }
                 req.verified_dependencies = proj.verified_dependencies;
             }
             Err(e) => {

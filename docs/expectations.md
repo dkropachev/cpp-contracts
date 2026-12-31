@@ -17,7 +17,7 @@ Store the inventory in `contracts/expectations.json` in the target repository. S
 | `required_mutations` | Required negative controls. Use an empty list only if none apply. |
 | `require_executable` | Block release until executable preservation is established when true. |
 
-For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Use the exact source path and definition binding of a ready sidecar target. The verifier resolves the configured compile database entry when present, extracts the definition with Clang and lowers a fresh CFG. The supported fragment covers acyclic scalar functions with a normal result. Parameters must retain their entry values and cannot use the reserved name `result`. The internal gate uses the same per-profile compile databases as the enclosing verification run. The verifier rejects unsupported effects, ambiguous definitions and missing profiles.
+For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Use the exact source path and definition binding of a ready sidecar target. Keep scalar sidecars and project flags in the reviewed checkout. External contract overlays cannot establish this binding. The verifier resolves the configured compile database entry when present. Otherwise it applies the C++ project's common and mode flags when configured. It extracts the definition with Clang and lowers a fresh CFG. The supported fragment covers acyclic scalar functions with a normal result. Parameters must retain their entry values and cannot use the reserved name `result`. The internal gate uses the same per-profile compile databases as the enclosing verification run. The verifier rejects unsupported effects, ambiguous definitions and missing profiles.
 
 For a `transition` binding, supply `kind`, `variables` mapping names to `bool` or `integer`, `operations` and `fairness`. Validation searches for concrete valuations that satisfy and falsify the observation under the assumptions, fairness predicates and trigger. Failure to find either witness within the search budget blocks validation. These valuations describe the specification alone. Transition correspondence, temporal progress and executable preservation remain unsupported in the expectation gate. A requested proof of any of them blocks release.
 
@@ -36,7 +36,7 @@ For a scalar function the verifier seeks concrete witnesses for the triggered as
 
 For each scalar control, put a JSON object with string fields `before` and `after` in a file named by `required_mutations`. The first string must occur exactly once in the source. Run `contracts expectations mutate`. A temporary Clang filesystem overlay applies the edit to the full translation unit. Only a rechecked counterexample to the expectation earns credit. A surviving mutation, compiler error, stale edit or unsupported translation blocks the control. All applicable profiles must detect it.
 
-Every command writes JSON. Replay repeats the same stage with live inputs and compares the complete result.
+Completed assessments write JSON. Invalid input and replay mismatches produce diagnostics on standard error and exit with code 2. Replay repeats the same stage with live inputs and compares the complete result.
 
 ```sh
 contracts expectations validate > validation.json

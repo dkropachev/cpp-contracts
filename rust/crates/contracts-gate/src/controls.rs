@@ -1320,7 +1320,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req2.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req2.boundary_report = Some(bad_brep);
             let rep2 = evaluate_coverage_gate(&req2).map_err(|e| format!("brep proved: {e}"))?;
-            if rep2.exit_code != 1 || rep2.unconditional_proved {
+            if rep2.exit_code != 1 || rep2.unconditional_proved
+                || !rep2.blockers.iter().any(|b| b.code == "boundary/unconditional_overall_proved")
+            {
                 return Err("boundary_report overall_verdict=proved was not blocked".to_string());
             }
             Ok(())
@@ -1348,7 +1350,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_dns.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req_dns.boundary_report = Some(brep_dns);
             let r_dns = evaluate_coverage_gate(&req_dns).map_err(|e| format!("dns: {e}"))?;
-            if r_dns.exit_code != 1 {
+            if r_dns.exit_code != 1
+                || !r_dns.blockers.iter().any(|b| b.code == "boundary/forbidden_verdict")
+            {
                 return Err("whole-file templated ffi/c-ares proved evasion was not blocked".to_string());
             }
 
@@ -1369,7 +1373,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 req_sig.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
                 req_sig.boundary_report = Some(brep_sig);
                 let r_sig = evaluate_coverage_gate(&req_sig).map_err(|e| format!("sig {sig}: {e}"))?;
-                if r_sig.exit_code != 1 {
+                if r_sig.exit_code != 1
+                    || !r_sig.blockers.iter().any(|b| b.code == "boundary/forbidden_verdict")
+                {
                     return Err(format!("signature evasion `{sig}` was not blocked"));
                 }
             }
@@ -1386,12 +1392,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 req_p.declared_profiles = seastar_declared_profiles();
                 req_p.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
                 req_p.boundary_report = Some(brep_p);
-                let res_p = evaluate_coverage_gate(&req_p);
-                let blocked = match res_p {
-                    Ok(r) => r.exit_code != 0,
-                    Err(_) => true,
+                let expected = if path.starts_with("../") {
+                    "boundary/invalid_target_source_path"
+                } else {
+                    "boundary/forbidden_verdict"
                 };
-                if !blocked {
+                let result = evaluate_coverage_gate(&req_p).map_err(|e| format!("alias: {e}"))?;
+                if result.exit_code != 1 || !result.blockers.iter().any(|b| b.code == expected) {
                     return Err(format!("path alias/escape `{path}` was not blocked"));
                 }
             }
@@ -1444,7 +1451,9 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_inv.declared_profiles = seastar_declared_profiles();
             req_inv.profile_reports = Some(inv_st);
             let r_inv = evaluate_coverage_gate(&req_inv).map_err(|e| format!("inv: {e}"))?;
-            if r_inv.exit_code != 1 {
+            if r_inv.exit_code != 1
+                || !r_inv.blockers.iter().any(|b| b.code == "profile-not-checked")
+            {
                 return Err("inventoried-only profile passed gate".to_string());
             }
             Ok(())

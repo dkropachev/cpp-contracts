@@ -1022,6 +1022,15 @@ impl CfgFunction {
         let mut defined_ssa: BTreeSet<(String, u32)> = BTreeSet::new();
         let mut record_ssa = |var: &SsaVar, label: &str| -> Result<(), IrError> {
             var.validate(label)?;
+            // The symbolic executor looks up entry parameters and SSA values in
+            // the same environment. An assignment to y must not overwrite an
+            // unrelated parameter whose source name happens to be y_0.
+            if param_names.contains(var.ssa_name().as_str()) {
+                return Err(IrError::InvalidIr(format!(
+                    "{label}: SSA definition `{}` collides with a parameter",
+                    var.ssa_name()
+                )));
+            }
             let key = (var.name.clone(), var.version);
             if !defined_ssa.insert(key) {
                 return Err(IrError::InvalidIr(format!(
@@ -1835,6 +1844,16 @@ mod tests {
                 attributes: BTreeMap::new(),
             },
             fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn cfg_rejects_ssa_names_that_alias_parameters() {
+        for name in ["i_0", "i_1", "len_0"] {
+            let mut cfg = sample_cfg_with_loop_and_unwind();
+            cfg.params[1].name = name.to_owned();
+            let error = cfg.seal().unwrap_err().to_string();
+            assert!(error.contains("collides with a parameter"), "{error}");
         }
     }
 

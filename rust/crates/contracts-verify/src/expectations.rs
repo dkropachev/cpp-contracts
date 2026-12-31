@@ -1,20 +1,21 @@
 //! Live expectation verification for total scalar functions.
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
 use contracts_ir::{CfgFunction, CfgStmt, CfgTerminator};
 use contracts_schema::{
     expectations::*, read_regular_to_string, sha256_file, strict_contained_path, ProofStatus,
 };
-use contracts_sidecar::parse_sidecar_str;
+use contracts_sidecar::{parse_sidecar_str, TargetBlock};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::BufReader,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ScalarError {
     #[error("{0}")]
     Unsupported(String),
@@ -30,120 +31,154 @@ impl From<String> for ScalarError {
     }
 }
 
-pub fn profile_flags(
-    root: &Path,
-    e: &Expectation,
-    profile: &str,
-    config: &contracts_schema::ProfileConfig,
-    database: Option<&Path>,
-) -> Result<Vec<String>, ScalarError> {
-    use contracts_frontend_cpp::compile_commands::{
-        load_compile_commands, ProfileSpec, ScopeFilter,
-    };
-    let Binding::Function { source, .. } = &e.binding else {
-        return Err(ScalarError::Invalid("expected function binding".into()));
-    };
-    if !config.features.is_empty()
-        || !config.cfgs.is_empty()
-        || !config.rustflags.is_empty()
-        || config.cargo_profile.is_some()
-    {
-        return Err(ScalarError::Unsupported(
-            "unsupported feature profile".into(),
-        ));
-    }
-    let mode = config.mode.as_deref().unwrap_or_default();
-    if !matches!(mode, "debug" | "dev" | "release" | "") {
-        return Err(ScalarError::Unsupported(
-            "unsupported compilation mode".into(),
-        ));
-    }
-    let mut flags = ProfileSpec::default_mode_flags(mode);
-    let db_path = match database {
-        Some(db) => Some(db.to_owned()),
-        None => config
-            .compile_commands
-            .as_ref()
-            .map(|file| strict_contained_path(root, file))
-            .transpose()
-            .map_err(|e| e.to_string())?,
-    };
-    if let Some(db_path) = db_path {
-        let scope = ScopeFilter::new(root, vec![".".into()], vec![]).map_err(|e| e.to_string())?;
-        let db = load_compile_commands(&db_path, &scope).map_err(|e| e.to_string())?;
-        let entries = db
-            .selected_entries(false)
-            .into_iter()
-            .filter(|entry| entry.rel_path.as_ref() == Some(source))
-            .collect::<Vec<_>>();
-        let [entry] = entries.as_slice() else {
-            return Err(ScalarError::Unsupported(
-                "missing or ambiguous translation unit".into(),
-            ));
+#[derive(Default)]
+pub struct CompilationInputs {
+    databases: BTreeMap<PathBuf, CompileDatabase>,
+}
+
+impl CompilationInputs {
+    pub fn profile_flags(
+        &mut self,
+        root: &Path,
+        e: &Expectation,
+        profile: &str,
+        config: &contracts_schema::ProfileConfig,
+        database: Option<&Path>,
+        overrides: Option<&[String]>,
+    ) -> Result<Vec<String>, ScalarError> {
+        use contracts_frontend_cpp::compile_commands::{
+            load_compile_commands, ProfileSpec, ScopeFilter,
         };
-        let mut spec = ProfileSpec::new(
-            profile,
-            config
-                .std
-                .as_ref()
-                .ok_or_else(|| ScalarError::Invalid("missing language standard".into()))?,
-            mode,
-            flags,
-        );
-        if let Some(target) = &config.target_triple {
-            spec.target_triple = target.clone()
+        let Binding::Function { source, .. } = &e.binding else {
+            return Err(ScalarError::Invalid("expected function binding".into()));
+        };
+        if !config.features.is_empty()
+            || !config.cfgs.is_empty()
+            || !config.rustflags.is_empty()
+            || config.cargo_profile.is_some()
+        {
+            return Err(ScalarError::Unsupported(
+                "unsupported feature profile".into(),
+            ));
         }
-        return Ok(entry.arguments_for_profile(&spec, None));
+        let mode = config.mode.as_deref().unwrap_or_default();
+        if !matches!(mode, "debug" | "dev" | "release" | "") {
+            return Err(ScalarError::Unsupported(
+                "unsupported compilation mode".into(),
+            ));
+        }
+        let mut flags = ProfileSpec::default_mode_flags(mode);
+        let db_path = match database {
+            Some(db) => Some(db.to_owned()),
+            None => config
+                .compile_commands
+                .as_ref()
+                .map(|file| strict_contained_path(root, file))
+                .transpose()
+                .map_err(|e| e.to_string())?,
+        };
+        if let Some(db_path) = db_path {
+            use std::collections::btree_map::Entry;
+            let db = match self.databases.entry(db_path) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let scope = ScopeFilter::new(root, vec![".".into()], vec![])
+                        .map_err(|e| e.to_string())?;
+                    let db =
+                        load_compile_commands(entry.key(), &scope).map_err(|e| e.to_string())?;
+                    entry.insert(db)
+                }
+            };
+            let entries = db
+                .selected_entries(false)
+                .into_iter()
+                .filter(|entry| entry.rel_path.as_ref() == Some(source))
+                .collect::<Vec<_>>();
+            let [entry] = entries.as_slice() else {
+                return Err(ScalarError::Unsupported(
+                    "missing or ambiguous translation unit".into(),
+                ));
+            };
+            let mut spec = ProfileSpec::new(
+                profile,
+                config
+                    .std
+                    .as_ref()
+                    .ok_or_else(|| ScalarError::Invalid("missing language standard".into()))?,
+                mode,
+                flags,
+            );
+            if let Some(target) = &config.target_triple {
+                spec.target_triple = target.clone()
+            }
+            return Ok(entry.arguments_for_profile(&spec, None));
+        }
+        if let Some(flags) = overrides {
+            return Ok(flags.to_vec());
+        }
+        if let Some(std) = &config.std {
+            flags.push(format!("-std={std}"))
+        }
+        if let Some(triple) = &config.target_triple {
+            flags.push(format!("--target={triple}"))
+        }
+        Ok(flags)
     }
-    if let Some(std) = &config.std {
-        flags.push(format!("-std={std}"))
-    }
-    if let Some(triple) = &config.target_triple {
-        flags.push(format!("--target={triple}"))
-    }
-    Ok(flags)
+}
+
+struct TranslationUnit {
+    summaries: BTreeMap<String, CppExitSummary>,
+    targets: BTreeMap<String, TargetBlock>,
+    source_digest: String,
+    input_digest: String,
 }
 
 fn extract(
     root: &Path,
-    e: &Expectation,
+    group: &[&Expectation],
     profile: &str,
     flags: &[String],
     mutation: Option<&str>,
-) -> Result<CfgFunction, ScalarError> {
-    let Binding::Function {
-        source,
-        sidecar,
-        target_id,
-    } = &e.binding
+) -> Result<TranslationUnit, ScalarError> {
+    let root = std::path::absolute(root).map_err(|err| err.to_string())?;
+    let root = root.as_path();
+    let Some(Expectation {
+        binding: Binding::Function {
+            source, sidecar, ..
+        },
+        ..
+    }) = group.first().copied()
     else {
-        return Err(ScalarError::Unsupported(
-            "missing transition correspondence".into(),
-        ));
+        return Err(ScalarError::Invalid("expected function binding".into()));
     };
     let src = strict_contained_path(root, source).map_err(|err| err.to_string())?;
     let spec = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
     let text = read_regular_to_string(&spec).map_err(|err| err.to_string())?;
     let sc = parse_sidecar_str(sidecar, &text, Some(source)).map_err(|err| err.to_string())?;
-    let matches = sc
-        .target_blocks
-        .iter()
-        .filter(|t| {
-            &t.bind.id == target_id
-                && t.bind.owner.file == *source
-                && t.effective_profiles.iter().any(|p| p == profile)
-                && t.status == contracts_schema::AnnotationStatus::Ready
-        })
-        .collect::<Vec<_>>();
-    let [target] = matches.as_slice() else {
-        return Err(ScalarError::Unsupported(
-            "missing or ambiguous target/profile binding".into(),
-        ));
-    };
-    if !target.models().is_empty() {
-        return Err(ScalarError::Unsupported(
-            "untranslated model clauses".into(),
-        ));
+    let mut ids = BTreeSet::new();
+    for e in group {
+        match &e.binding {
+            Binding::Function {
+                source: s,
+                sidecar: c,
+                target_id,
+            } if s == source && c == sidecar => {
+                ids.insert(target_id.as_str());
+            }
+            _ => return Err(ScalarError::Invalid("mixed translation units".into())),
+        }
+    }
+    let mut targets = BTreeMap::new();
+    for t in sc.target_blocks.into_iter().filter(|t| {
+        ids.contains(t.bind.id.as_str())
+            && t.bind.owner.file == *source
+            && t.effective_profiles.iter().any(|p| p == profile)
+    }) {
+        if targets.insert(t.bind.id.clone(), t).is_some() {
+            return Err(ScalarError::Invalid(
+                "ambiguous target/profile binding".into(),
+            ));
+        }
     }
     let before = sha256_file(&src).map_err(|err| err.to_string())?;
     use contracts_exec::llvm_ir::extract::{
@@ -188,7 +223,8 @@ fn extract(
         .spawn()
         .map_err(|err| err.to_string())?;
     let reader = BufReader::new(child.stdout.take().expect("piped Clang output"));
-    let summaries = contracts_frontend_cpp::exits::extract_from_reader(root, reader, &[*target]);
+    let wanted: Vec<_> = targets.values().collect();
+    let summaries = contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted);
     if !child.wait().map_err(|e| e.to_string())?.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
         return Err(ScalarError::Failed(format!(
@@ -196,18 +232,12 @@ fn extract(
             String::from_utf8_lossy(&stderr)
         )));
     }
-    let summary = summaries
-        .map_err(|err| err.to_string())?
-        .remove(target_id)
-        .ok_or_else(|| ScalarError::Unsupported("unmatched definition".into()))?;
+    let summaries = summaries.map_err(|err| err.to_string())?;
     if sha256_file(&src).map_err(|err| err.to_string())? != before {
         return Err(ScalarError::Invalid(
             "source changed during extraction".into(),
         ));
     }
-    let mut cfg = summary
-        .lower_definition(target, profile, &input_sha)
-        .map_err(|err| ScalarError::Unsupported(err.to_string()))?;
     let deps = read_regular_to_string(&depfile).map_err(|e| e.to_string())?;
     let mut closure = std::collections::BTreeMap::new();
     let mut found = false;
@@ -230,8 +260,7 @@ fn extract(
             "translation unit absent from dependency closure".into(),
         ));
     }
-    let key = contracts_schema::canonical_json_sha256(&(
-        e,
+    let input_digest = contracts_schema::canonical_json_sha256(&(
         profile,
         flags,
         compiler,
@@ -239,13 +268,58 @@ fn extract(
         contracts_schema::sha256_bytes(text.as_bytes()),
     ))
     .map_err(|e| e.to_string())?;
-    cfg.metadata
-        .attributes
-        .insert("expectation.inputs".into(), key);
-    cfg.contract =
-        parse_sidecar_contract_for_cfg(&cfg, target, None).map_err(|errors| errors.join(", "))?;
-    cfg.seal()
-        .map_err(|err| ScalarError::Invalid(err.to_string()))
+    Ok(TranslationUnit {
+        summaries,
+        targets,
+        source_digest: input_sha,
+        input_digest,
+    })
+}
+
+impl TranslationUnit {
+    fn lower(&self, e: &Expectation, profile: &str) -> Result<CfgFunction, ScalarError> {
+        let Binding::Function { target_id, .. } = &e.binding else {
+            return Err(ScalarError::Invalid("expected function binding".into()));
+        };
+        let target = self
+            .targets
+            .get(target_id)
+            .filter(|t| t.status == contracts_schema::AnnotationStatus::Ready)
+            .ok_or_else(|| {
+                ScalarError::Unsupported("missing ready target/profile binding".into())
+            })?;
+        if !target.models().is_empty() {
+            return Err(ScalarError::Unsupported(
+                "untranslated model clauses".into(),
+            ));
+        }
+        let summary = self
+            .summaries
+            .get(target_id)
+            .ok_or_else(|| ScalarError::Unsupported("unmatched definition".into()))?;
+        let mut cfg = summary
+            .lower_definition(target, profile, &self.source_digest)
+            .map_err(|err| ScalarError::Unsupported(err.to_string()))?;
+        if cfg
+            .params
+            .iter()
+            .map(|p| &p.name)
+            .ne(target.stub.params.iter().map(|p| &p.name))
+        {
+            return Err(ScalarError::Unsupported(
+                "live parameter identity differs from sidecar".into(),
+            ));
+        }
+        let key = contracts_schema::canonical_json_sha256(&(e, &self.input_digest))
+            .map_err(|err| err.to_string())?;
+        cfg.metadata
+            .attributes
+            .insert("expectation.inputs".into(), key);
+        cfg.contract = parse_sidecar_contract_for_cfg(&cfg, target, None)
+            .map_err(|errors| errors.join(", "))?;
+        cfg.seal()
+            .map_err(|err| ScalarError::Invalid(err.to_string()))
+    }
 }
 
 fn total(cfg: &CfgFunction) -> bool {
@@ -318,7 +392,34 @@ pub fn check(
     flags: &[String],
     prove: bool,
 ) -> Result<ScalarCheck, ScalarError> {
-    let cfg = extract(root, e, profile, flags, None)?;
+    let unit = extract(root, &[e], profile, flags, None)?;
+    check_cfg(unit.lower(e, profile)?, e, prove)
+}
+
+/// Extract each unchanged translation unit once. The distinct expectation
+/// inputs still receive separate sealed CFGs, conditions and kernel receipts.
+pub fn check_group(
+    root: &Path,
+    group: &[&Expectation],
+    profile: &str,
+    flags: &[String],
+    prove: bool,
+) -> BTreeMap<String, Result<ScalarCheck, ScalarError>> {
+    let unit = extract(root, group, profile, flags, None);
+    group
+        .iter()
+        .map(|e| {
+            let checked = unit
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|unit| unit.lower(e, profile))
+                .and_then(|cfg| check_cfg(cfg, e, prove));
+            (e.id.clone(), checked)
+        })
+        .collect()
+}
+
+fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarCheck, ScalarError> {
     if !total(&cfg) {
         return Err(ScalarError::Unsupported(
             "requires total scalar control flow with immutable parameters and a distinct result"
@@ -328,12 +429,10 @@ pub fn check(
     let vcs = vcgen::expectation_conditions(&cfg, e)?;
     let mut report = ScalarCheck::default();
     let mut witnesses = BTreeMap::new();
-    let mut proofs = vec![];
-    for vc in vcs {
-        let witness = matches!(
-            vc.description.as_str(),
-            "reachable" | "non-vacuous" | "consistent"
-        );
+    use vcgen::ExpectationRole::*;
+    let mut proofs = BTreeMap::new();
+    for (role, vc) in vcs {
+        let witness = role.is_witness();
         if !witness && !prove {
             continue;
         }
@@ -347,14 +446,16 @@ pub fn check(
                     )));
                 }
                 if witness {
-                    witnesses.insert(vc.description, cex);
+                    witnesses.insert(role, cex);
                 } else {
                     report
                         .gaps
                         .push(format!("{} refuted: {}", vc.description, json!(cex)));
                 }
             }
-            VcOutcome::Proved(_) if !witness => proofs.push(VcResult { vc, outcome }),
+            VcOutcome::Proved(_) if !witness => {
+                proofs.insert(role, VcResult { vc, outcome });
+            }
             _ => {
                 report.unsupported |= matches!(
                     outcome,
@@ -368,9 +469,8 @@ pub fn check(
             }
         }
     }
-    report.satisfiable =
-        witnesses.contains_key("reachable") && witnesses.contains_key("consistent");
-    report.non_vacuous = witnesses.contains_key("non-vacuous");
+    report.satisfiable = witnesses.contains_key(&Reachable) && witnesses.contains_key(&Consistent);
+    report.non_vacuous = witnesses.contains_key(&NonVacuous);
     report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses});
     if !prove {
         return Ok(report);
@@ -404,8 +504,9 @@ pub fn check(
 
     // A source counterexample does not invalidate an independently proved
     // implication. Conversely, a refuted implication retains the source proof.
-    if matches!(proofs.as_slice(), [domain, implication] if domain.vc.description == "domain" && implication.vc.description == "implication")
+    if let (Some(domain), Some(implication)) = (proofs.remove(&Domain), proofs.remove(&Implication))
     {
+        let proofs = [domain, implication];
         let project = match build_vc_antt_project("expectation", &cfg, &proofs) {
             Ok(project) => project,
             Err(crate::VerifyError::Unsupported { reason, .. }) => {
@@ -474,7 +575,7 @@ pub fn mutate(
         return Err(ScalarError::Invalid("stale or ambiguous mutation".into()));
     }
     let changed = original.replacen(&edit.before, &edit.after, 1);
-    let mut cfg = extract(root, e, profile, flags, Some(&changed))?;
+    let mut cfg = extract(root, &[e], profile, flags, Some(&changed))?.lower(e, profile)?;
     if !total(&cfg) {
         return Err(ScalarError::Unsupported(
             "unsupported mutant control flow".into(),

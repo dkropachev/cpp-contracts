@@ -484,18 +484,20 @@ fn run_generated(
     } else {
         writeln!(
             out,
-            "contracts cpp generated: PASSED ({} generated source(s) across {} profile(s), {} verified targets, {} FSMs, cache_hits={}, cache_misses={}, progress.discharged_by_safety={})",
+            "contracts cpp generated: {} ({} generated source(s) across {} profile(s), {} exit checks, {} FSMs, {} functional refutations, cache_hits={}, cache_misses={}, progress.discharged_by_safety={})",
+            if report.total_functional_refutations == 0 { "PASSED" } else { "FAILED" },
             report.total_generated_sources,
             report.profiles.len(),
             report.total_verified_targets,
             report.total_fsm_verified,
+            report.total_functional_refutations,
             report.total_cache_hits,
             report.total_cache_misses,
             report.progress_discharged_by_safety
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(true)
+    Ok(report.total_functional_refutations == 0)
 }
 
 fn run_full_verify(

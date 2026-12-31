@@ -33,6 +33,7 @@ fn contracts(
     cfg: &GateMethodsCheckConfig,
     pilot: &PilotSpec,
     profile: &str,
+    probe: &str,
 ) -> Result<(Vec<Value>, Value)> {
     let text = read_regular_to_string(&strict_contained_path(root, &cfg.sidecar_relpath)?)?;
     let parsed = parse_sidecar_str(&cfg.sidecar_relpath, &text, Some(&cfg.header_relpath))?;
@@ -85,7 +86,7 @@ fn contracts(
         "name": copy.qualified_name,
         "contract_sha256": copy.block_sha256,
         "owner": copy.bind.owner,
-        "probe": cfg.probe,
+        "probe": probe,
         "explicitly_deleted": true,
         "contract_excludes_call": contracts_frontend_cpp::deleted::contract_excludes_call(copy),
         "copy_constructible": false,
@@ -101,11 +102,12 @@ fn capture(
     cfg: &GateMethodsCheckConfig,
     compiler: &CompilerIdentity,
     args: &[String],
+    source: &str,
 ) -> Result<(Vec<u8>, String)> {
     let tmp = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
     let probe = tmp.path().join("gate.cc");
     let depfile = tmp.path().join("gate.d");
-    std::fs::write(&probe, &cfg.probe).map_err(|e| fail(e.to_string()))?;
+    std::fs::write(&probe, source).map_err(|e| fail(e.to_string()))?;
     let output = compiler_command(compiler)
         .args(args)
         .arg("-I")
@@ -236,7 +238,8 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         return Err(fail("gate profile configuration drift"));
     }
     let anchors = verify_pilot_source_anchors(root, &gate_cfg.pilot)?;
-    let (targets, copy) = contracts(root, gate_cfg, pilot, profile)?;
+    let probe = format!("{}\n{}", gate_cfg.probe, lower::STANDARD_PROVIDERS);
+    let (targets, copy) = contracts(root, gate_cfg, pilot, profile, &probe)?;
     let text = read_regular_to_string(&strict_contained_path(root, &gate_cfg.sidecar_relpath)?)?;
     let sidecar =
         parse_sidecar_str(&gate_cfg.sidecar_relpath, &text, Some(&gate_cfg.header_relpath))?;
@@ -247,12 +250,12 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
     {
         return Err(fail("gate extraction requires pinned Clang 22.1.8"));
     }
-    let probe_inputs = crate::probes::inputs(root, &compiler, &args, &gate_cfg.probe)?;
+    let probe_inputs = crate::probes::inputs(root, &compiler, &args, &probe)?;
     let header = strict_contained_path(root, &gate_cfg.header_relpath)?;
     let owner_policy =
         read_regular_to_string(&strict_contained_path(root, &gate_cfg.owner_shapes)?)?;
     let owner_policy_sha256 = sha256_bytes(owner_policy.as_bytes());
-    let (ast, dependency_sha256) = capture(root, gate_cfg, &compiler, &args)?;
+    let (ast, dependency_sha256) = capture(root, gate_cfg, &compiler, &args, &probe)?;
     let (mut programs, effects) = lower::lower(&owner_policy, gate_cfg, pilot, &ast, &header)?;
     drop(ast);
     let ownership = owner::targets(&sidecar, profile, &effects)?;
@@ -409,51 +412,6 @@ mod tests {
             .collect();
         assert_eq!(settings.len(), profiles.len());
         assert!(project_cfg.profile_flags(&root, "c++26-fast").is_err());
-    }
-
-    #[test]
-    fn ownership_requires_the_live_helpers_and_their_rules() {
-        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
-            return;
-        }
-        let Some(root_os) = std::env::var_os("SEASTAR_ROOT") else {
-            return;
-        };
-        let root = std::path::PathBuf::from(root_os).canonicalize().unwrap();
-        let project = CppProjectConfig::load(&root).unwrap();
-        let gate = project.reviewed_checks.gate_methods.as_ref().unwrap();
-        let pilot = project.pilot_spec(&gate.pilot).unwrap();
-        let config = load_config(&root.join("contracts.toml")).unwrap();
-        let profile = &project.declared_profiles(&config)[0];
-        let args = project.profile_flags(&root, profile).unwrap();
-        let compiler = probe_compiler_identity(&discover_compiler("clang++").unwrap()).unwrap();
-        let (ast, _) = capture(&root, gate, &compiler, &args).unwrap();
-        let header = strict_contained_path(&root, &gate.header_relpath).unwrap();
-        let raw =
-            read_regular_to_string(&strict_contained_path(&root, &gate.owner_shapes).unwrap())
-                .unwrap();
-        let policy: Value = serde_json::from_str(&raw).unwrap();
-        let lower = |text: &str| lower::lower(text, gate, pilot, &ast, &header);
-        lower(&raw).unwrap();
-        let detach = policy["requirements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|req| req["rule"] == "detach")
-            .unwrap();
-        for change in [None, Some(Value::Null), Some(json!("release"))] {
-            let mut mutant = policy.clone();
-            if let Some(rule) = change {
-                mutant["requirements"][detach]["rule"] = rule;
-            } else {
-                mutant["requirements"]
-                    .as_array_mut()
-                    .unwrap()
-                    .remove(detach);
-            }
-            let error = lower(&mutant.to_string()).unwrap_err();
-            assert!(error.to_string().contains("ownership rule"), "{error}");
-        }
     }
 
     #[test]

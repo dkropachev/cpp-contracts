@@ -581,6 +581,33 @@ pub fn is_c_profile(profile: &str) -> bool {
 }
 
 impl CppProjectConfig {
+    /// Resolve scalar probes through the same configuration as ordinary source probes.
+    /// Minimal repositories without a C++ manifest use contracts.toml alone.
+    pub fn expectation_flags(
+        &self,
+        root: &Path,
+        contracts_root: &Path,
+        cfg: &ContractsConfig,
+    ) -> Result<BTreeMap<String, Vec<String>>, CppError> {
+        if !root.join("contracts/expectations.json").exists()
+            || !(contracts_root.join(CPP_PROJECT_MANIFEST_RELPATH).exists()
+                || contracts_root.join("cpp-project.toml").exists())
+        {
+            return Ok(BTreeMap::new());
+        }
+        let root = root.canonicalize().map_err(|e| CppError::Project(e.to_string()))?;
+        let mut result = BTreeMap::new();
+        for profile in self.declared_profiles(cfg) {
+            let mut flags = self.profile_flags(contracts_root, &profile)?;
+            for dir in [&root, &root.join("include"), &root.join("src")] {
+                flags.push("-I".into());
+                flags.push(dir.display().to_string());
+            }
+            result.insert(profile, flags);
+        }
+        Ok(result)
+    }
+
     /// Load `<contracts_root>/contracts/cpp-project.toml` (or `<contracts_root>/cpp-project.toml`
     /// for external `--contracts-dir` overlays) if present, or return generic
     /// defaults for minimal C/C++ repositories that only ship `contracts.toml`.

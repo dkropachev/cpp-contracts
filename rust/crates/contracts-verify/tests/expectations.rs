@@ -1,5 +1,5 @@
 use contracts_schema::expectations::{Binding, Expectation};
-use contracts_verify::expectations::{check, mutate, profile_flags, ScalarError};
+use contracts_verify::expectations::{check, mutate, CompilationInputs, ScalarError};
 use std::fs;
 
 fn example() -> (tempfile::TempDir, Expectation) {
@@ -227,7 +227,9 @@ fn effective_compilation_database_selects_the_live_definition() {
     fs::write(&db, serde_json::json!([{"directory":root,"file":source,"arguments":["clang++","-DOVERRIDE","-c",source]}]).to_string()).unwrap();
     let config = serde_json::from_value(serde_json::json!({"std":"c++20","mode":"dev"})).unwrap();
     let run = |database| {
-        let flags = profile_flags(root, &e, "dev", &config, database).unwrap();
+        let flags = CompilationInputs::default()
+            .profile_flags(root, &e, "dev", &config, database, None)
+            .unwrap();
         check(root, &e, "dev", &flags, false)
     };
     assert!(run(None).unwrap().gaps.is_empty());
@@ -253,4 +255,56 @@ fn transition_search_retains_each_witness_independently() {
     e.property = "!flag".into();
     let result = transition_witnesses(&e).unwrap();
     assert!(result.satisfying.is_none() && result.non_vacuity.is_some());
+}
+
+#[test]
+fn function_review_binds_selector_signature_template_and_parameter_identity() {
+    use contracts_sidecar::expectations::digest;
+    let (repo, e) = example();
+    let root = repo.path();
+    let path = root.join("limit.cc.contracts.hpp");
+    let sidecar = fs::read_to_string(&path).unwrap();
+    fs::write(root.join("spec.md"), "preserve positive inputs").unwrap();
+    let hash = || digest(root, "org/project", &e).unwrap();
+    let original = hash();
+    for edited in [
+        sidecar.replace("target limit(", "target alternate("),
+        sidecar.replace("int (int)", "long (int)"),
+        sidecar.replace(
+            "\"template_context\":[]",
+            "\"template_context\":[\"Other\"]",
+        ),
+        sidecar.replace("c_limit(int x)", "c_limit(int y)"),
+    ] {
+        fs::write(&path, edited).unwrap();
+        assert_ne!(hash(), original);
+    }
+    fs::write(&path, sidecar.replace("\"line\":1", "\"line\":2")).unwrap();
+    assert_eq!(hash(), original);
+}
+
+#[test]
+fn source_parameter_names_must_match_reviewed_positions() {
+    let (repo, e) = example();
+    let root = repo.path();
+    fs::write(root.join("limit.cc"), "int limit(int y) { return y; }").unwrap();
+    assert!(
+        matches!(check(root,&e,"dev",&[],false),Err(ScalarError::Unsupported(reason)) if reason.contains("parameter identity"))
+    );
+}
+
+#[test]
+fn grouped_extraction_keeps_distinct_goals() {
+    let (repo, e) = example();
+    let root = repo.path();
+    let mut tautology = e.clone();
+    tautology.id = "tautological".into();
+    tautology.property = "x > 0".into();
+    let results =
+        contracts_verify::expectations::check_group(root, &[&e, &tautology], "dev", &[], false);
+    let first = results[&e.id].as_ref().unwrap();
+    let second = results[&tautology.id].as_ref().unwrap();
+    assert!(first.gaps.is_empty());
+    assert!(first.non_vacuous && !second.non_vacuous);
+    assert_ne!(first.evidence["cfg"], second.evidence["cfg"]);
 }

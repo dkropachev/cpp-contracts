@@ -1,7 +1,7 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
-use contracts_sidecar::expectations::{digest, inventory};
-use contracts_verify::expectations::{check, mutate, profile_flags, ScalarError};
+use contracts_sidecar::expectations::{digest, function_identity, inventory};
+use contracts_verify::expectations::{check_group, mutate, CompilationInputs, ScalarError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -113,6 +113,8 @@ struct ReviewedRevision {
     inventory: Inventory,
     profiles: BTreeMap<String, ProfileConfig>,
     files: BTreeMap<String, String>,
+    sidecars: BTreeMap<String, String>,
+    project: Option<toml::Table>,
 }
 
 fn show(root: &Path, revision: &str, file: &str) -> Result<Vec<u8>, String> {
@@ -125,6 +127,60 @@ fn show(root: &Path, revision: &str, file: &str) -> Result<Vec<u8>, String> {
         return Err(format!("missing reviewed object {file}"));
     }
     Ok(out.stdout)
+}
+
+const PROJECTS: [&str; 2] = ["contracts/cpp-project.toml", "cpp-project.toml"];
+
+fn current_project(root: &Path) -> Result<Option<&'static str>, String> {
+    for project in PROJECTS {
+        if root
+            .join(project)
+            .try_exists()
+            .map_err(|err| err.to_string())?
+        {
+            return Ok(Some(project));
+        }
+    }
+    Ok(None)
+}
+
+fn project_flags(text: &str) -> Result<toml::Table, String> {
+    let project: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    match project.get("profile_flags") {
+        None => Ok(toml::Table::new()),
+        Some(toml::Value::Table(flags)) => Ok(flags.clone()),
+        _ => Err("invalid project profile_flags".into()),
+    }
+}
+
+fn reviewed_flags(root: &Path, revision: &str) -> Result<Option<toml::Table>, String> {
+    let listed = Command::new("git")
+        .current_dir(root)
+        .args(["ls-tree", "--name-only", revision, "--"])
+        .args(PROJECTS)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !listed.status.success() {
+        return Err("failed to inspect reviewed project flags".into());
+    }
+    let names = String::from_utf8(listed.stdout).map_err(|err| err.to_string())?;
+    let Some(project) = PROJECTS
+        .into_iter()
+        .find(|name| names.lines().any(|path| path == *name))
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(show(root, revision, project)?).map_err(|err| err.to_string())?;
+    project_flags(&text).map(Some)
+}
+
+fn current_flags(root: &Path) -> Result<Option<toml::Table>, String> {
+    let Some(project) = current_project(root)? else {
+        return Ok(None);
+    };
+    let path = contracts_schema::strict_contained_path(root, project).map_err(|e| e.to_string())?;
+    let text = read_regular_to_string(&path).map_err(|e| e.to_string())?;
+    project_flags(&text).map(Some)
 }
 
 impl ReviewCache {
@@ -173,6 +229,31 @@ impl ReviewCache {
             );
         }
         let current = self.current.as_ref().expect("current config loaded");
+        let mut extra_files = Vec::new();
+        let mut live_binding = None;
+        let mut flags = None;
+        if let Binding::Function { sidecar, .. } = &e.binding {
+            let path = contracts_schema::strict_contained_path(root, sidecar)
+                .map_err(|err| err.to_string())?;
+            let live = read_regular_to_string(&path).map_err(|err| err.to_string())?;
+            live_binding = Some((sidecar, function_identity(e, &live)?));
+            flags = current_flags(root)?;
+            if let Some(project) = &flags {
+                if let Some(file) = project.get("common_file").and_then(toml::Value::as_str) {
+                    extra_files.push(file);
+                }
+                if let Some(modes) = project.get("mode_files").and_then(toml::Value::as_table) {
+                    for profile in &e.profiles {
+                        let Some((_, mode)) = profile.rsplit_once('-') else {
+                            continue;
+                        };
+                        if let Some(file) = modes.get(mode).and_then(toml::Value::as_str) {
+                            extra_files.push(file);
+                        }
+                    }
+                }
+            }
+        }
         for revision in [&approval.reviewed_commit, &approval.merge_commit] {
             let reviewed = match self.revisions.entry(revision.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -189,6 +270,8 @@ impl ReviewCache {
                         inventory,
                         profiles,
                         files: BTreeMap::new(),
+                        sidecars: BTreeMap::new(),
+                        project: reviewed_flags(root, revision)?,
                     })
                 }
             };
@@ -206,15 +289,31 @@ impl ReviewCache {
             {
                 return Ok(false);
             }
-            for file in contracts_sidecar::expectations::review_files(e) {
-                let digest = match reviewed.files.entry(file.clone()) {
+            if let Some((sidecar, identity)) = &live_binding {
+                let text = match reviewed.sidecars.entry((*sidecar).clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        String::from_utf8(show(root, revision, sidecar)?)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                };
+                if &function_identity(e, text)? != identity || reviewed.project != flags {
+                    return Ok(false);
+                }
+            }
+            for file in contracts_sidecar::expectations::review_files(e)
+                .map(String::as_str)
+                .chain(extra_files.iter().copied())
+            {
+                let digest = match reviewed.files.entry(file.to_owned()) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
                         entry.insert(contracts_schema::sha256_bytes(&show(root, revision, file)?))
                     }
                 };
-                let live = contracts_schema::sha256_file(&root.join(file))
+                let path = contracts_schema::strict_contained_path(root, file)
                     .map_err(|err| err.to_string())?;
+                let live = contracts_schema::sha256_file(&path).map_err(|err| err.to_string())?;
                 if *digest != live {
                     return Ok(false);
                 }
@@ -230,7 +329,17 @@ pub fn assess(
     baseline: Option<&Path>,
     stage: Stage,
 ) -> Result<Assessment, String> {
-    assess_with_databases(root, profiles, baseline, stage, &BTreeMap::new())
+    if current_project(root)?.is_some() {
+        return Err("resolve C++ project flags before assessing expectations".into());
+    }
+    assess_with_databases(
+        root,
+        profiles,
+        baseline,
+        stage,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 pub fn assess_with_databases(
@@ -239,6 +348,7 @@ pub fn assess_with_databases(
     baseline: Option<&Path>,
     stage: Stage,
     databases: &BTreeMap<String, PathBuf>,
+    profile_overrides: &BTreeMap<String, Vec<String>>,
 ) -> Result<Assessment, String> {
     let mut reviews = ReviewCache::default();
     let mut out = Assessment::default();
@@ -320,6 +430,53 @@ pub fn assess_with_databases(
             }
         }
     }
+    let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut checks = BTreeMap::new();
+    if !matches!(stage, Stage::Inventory | Stage::Approvals) {
+        for e in &inv.expectations {
+            if let Binding::Function {
+                source, sidecar, ..
+            } = &e.binding
+            {
+                for profile in &e.profiles {
+                    groups
+                        .entry((source, sidecar, profile))
+                        .or_default()
+                        .push(e);
+                }
+            }
+        }
+        let mut inputs = CompilationInputs::default();
+        let project_configured = current_project(root)?.is_some();
+        for ((_, _, profile), group) in groups {
+            let Some(config) = profiles.get(profile) else {
+                continue;
+            };
+            let database = databases.get(profile).map(PathBuf::as_path);
+            let overrides = profile_overrides.get(profile).map(Vec::as_slice);
+            if project_configured
+                && database.is_none()
+                && config.compile_commands.is_none()
+                && overrides.is_none()
+            {
+                return Err(format!("missing C++ project flags for {profile}"));
+            }
+            match inputs.profile_flags(root, group[0], profile, config, database, overrides) {
+                Ok(flags) => {
+                    let flags = std::sync::Arc::new(flags);
+                    for (id, result) in check_group(root, &group, profile, &flags, prove) {
+                        checks.insert((id, profile), result.map(|r| (flags.clone(), r)));
+                    }
+                }
+                Err(err) => {
+                    for e in group {
+                        checks.insert((e.id.clone(), profile), Err(err.clone()));
+                    }
+                }
+            }
+        }
+    }
     for e in &inv.expectations {
         let hash = digest(root, &inv.repository, e)?;
 
@@ -345,7 +502,6 @@ pub fn assess_with_databases(
         let mut unsupported = false;
         let mut scalar_checks = Vec::new();
         let mut detections = BTreeMap::new();
-        let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
         if stage != Stage::Inventory {
             if let Binding::Transition { fairness, .. } = &e.binding {
                 out.conditional |= !fairness.is_empty();
@@ -369,7 +525,7 @@ pub fn assess_with_databases(
                 }
             }
             for profile in &e.profiles {
-                let Some(config) = profiles.get(profile) else {
+                if !profiles.contains_key(profile) {
                     out.gaps.push(format!("{} unknown profile {profile}", e.id));
                     unsupported = true;
                     continue;
@@ -383,9 +539,9 @@ pub fn assess_with_databases(
                 if stage == Stage::Approvals {
                     continue;
                 }
-                let database = databases.get(profile).map(PathBuf::as_path);
-                let checked = profile_flags(root, e, profile, config, database)
-                    .and_then(|flags| check(root, e, profile, &flags, prove).map(|r| (flags, r)));
+                let checked = checks
+                    .remove(&(e.id.clone(), profile))
+                    .ok_or_else(|| format!("missing scalar assessment for {} {profile}", e.id))?;
                 let (flags, mut r) = match checked {
                     Ok(result) => result,
                     Err(ScalarError::Invalid(reason)) => {

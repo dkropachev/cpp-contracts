@@ -3134,6 +3134,16 @@ pub struct CrossTuDefIndex {
 }
 
 impl CrossTuDefIndex {
+    /// Keep the compact live body only for potential semantic cross-TU checks.
+    /// Resolution and ambiguity detection still need every exit summary.
+    pub fn retain_live_bodies(&mut self, names: &BTreeSet<String>) {
+        for def in self.by_mangled.values_mut().chain(self.by_qname_sig.values_mut()).flatten() {
+            if !names.contains(&def.normalized_qualified_name) {
+                def.summary.functional.definition = None;
+            }
+        }
+    }
+
     fn insert_slot<K: Ord>(
         map: &mut BTreeMap<K, Option<CrossTuDefinition>>,
         key: K,

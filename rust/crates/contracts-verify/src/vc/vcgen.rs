@@ -2872,12 +2872,28 @@ fn collect_shared_ident_order(expr: &SharedExpr, out: &mut Vec<String>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ExpectationRole {
+    Reachable,
+    NonVacuous,
+    Consistent,
+    Domain,
+    Implication,
+}
+
+impl ExpectationRole {
+    pub(crate) fn is_witness(self) -> bool {
+        matches!(self, Self::Reachable | Self::NonVacuous | Self::Consistent)
+    }
+}
+
 /// Lower the specification in a fresh symbolic state. In particular, no facts
 /// about the implementation or its return expression enter the implication.
 pub(crate) fn expectation_conditions(
     cfg: &CfgFunction,
     e: &contracts_schema::expectations::Expectation,
-) -> Result<Vec<VerificationCondition>, crate::expectations::ScalarError> {
+) -> Result<Vec<(ExpectationRole, VerificationCondition)>, crate::expectations::ScalarError> {
     use crate::expectations::ScalarError;
     let scalar = |ty: &SharedType| {
         matches!(
@@ -2953,42 +2969,39 @@ pub(crate) fn expectation_conditions(
     }
     // A model refuting false witnesses a feasible trigger. A model refuting
     // the property without the postcondition rules out tautological goals.
-    for (label, prop) in [
-        ("reachable", VcExpr::BoolLit(false)),
-        ("non-vacuous", goal.clone()),
-        ("domain", requires.clone()),
-    ] {
-        ctx.emit_vc(
-            VcKind::Assertion,
-            label.into(),
-            label.into(),
-            None,
-            &state,
-            &[],
-            prop,
-            None,
-        );
-    }
+    use ExpectationRole::*;
+    let mut conditions = Vec::new();
+    let mut emit = |role, state: &SymState, goal| -> Result<(), ScalarError> {
+        let (kind, label) = match role {
+            Reachable => (VcKind::Assertion, "reachable"),
+            NonVacuous => (VcKind::Assertion, "non-vacuous"),
+            Consistent => (VcKind::Assertion, "consistent"),
+            Domain => (VcKind::Assertion, "domain"),
+            Implication => (VcKind::Postcondition, "implication"),
+        };
+        let clause = if role == Implication {
+            e.property.clone()
+        } else {
+            label.into()
+        };
+        ctx.emit_vc(kind, label.into(), clause, None, state, &[], goal, None);
+        let vc = ctx
+            .vcs
+            .pop()
+            .ok_or_else(|| ScalarError::Invalid("missing expectation condition".into()))?;
+        conditions.push((role, vc));
+        Ok(())
+    };
+    emit(Reachable, &state, VcExpr::BoolLit(false))?;
+    emit(NonVacuous, &state, goal.clone())?;
+    emit(Domain, &state, requires.clone())?;
     state.premises.extend([requires, ensures]);
-    ctx.emit_vc(
-        VcKind::Assertion,
-        "consistent".into(),
-        "consistent".into(),
-        None,
-        &state,
-        &[],
-        VcExpr::BoolLit(false),
-        None,
-    );
-    ctx.emit_vc(
-        VcKind::Postcondition,
-        "implication".into(),
-        e.property.clone(),
-        None,
-        &state,
-        &[],
-        goal,
-        None,
-    );
-    Ok(ctx.vcs)
+    emit(Consistent, &state, VcExpr::BoolLit(false))?;
+    emit(Implication, &state, goal)?;
+    if !ctx.vcs.is_empty() {
+        return Err(ScalarError::Unsupported(
+            "additional specification obligations".into(),
+        ));
+    }
+    Ok(conditions)
 }

@@ -493,6 +493,7 @@ pub fn verify_profile(
     let mut m2_compile_units: BTreeMap<String, (String, Vec<PathBuf>)> = BTreeMap::new();
     let mut source_probes_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut violations: Vec<String> = Vec::new();
+    let mut counterexamples = BTreeMap::new();
 
     for resolved in &resolved_list {
         let sc = sidecars_by_gen.get(&resolved.generated_path).ok_or_else(|| {
@@ -728,6 +729,11 @@ pub fn verify_profile(
                 &resolved.generated_output_sha256,
             ) {
                 Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
+                Ok(CppFunctionalAuditOutcome::Unverified(unv))
+                    if unv.proof_status == ProofStatus::ToolError =>
+                {
+                    return Err(fail(unv.diagnostic));
+                }
                 Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
                 Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
                 Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
@@ -872,13 +878,15 @@ pub fn verify_profile(
                     target_id,
                     qualified_name,
                     counterexample,
-                }) => {
-                    violations.push(format!(
-                        "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                        serde_json::to_string(&counterexample)?
-                    ));
-                    continue;
-                }
+                }) => (
+                    None,
+                    Some(crate::exits::refuted_target(
+                        target_id,
+                        qualified_name,
+                        counterexample,
+                        &mut counterexamples,
+                    )),
+                ),
             };
 
             let mut proof_assumptions = assumptions.clone();
@@ -952,6 +960,7 @@ pub fn verify_profile(
         .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
         .collect();
     func_items.sort_by_key(|(_, o)| o.theorem_strength);
+    let compilation_sha256 = canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags))?;
     let mut func_chunk_receipts = Vec::new();
     let mut func_receipt_sha_by_idx = BTreeMap::new();
     let mut func_cache_inputs = BTreeMap::new();
@@ -965,6 +974,7 @@ pub fn verify_profile(
             "profile": profile,
             "chunk": chunk_idx,
             "kind": "generated-cpp-functional",
+            "compilation_sha256": compilation_sha256,
             "targets": slice.iter().map(|(idx, o)| {
                 let it = &verified_items[*idx];
                 json!({
@@ -1269,10 +1279,8 @@ pub fn verify_profile(
     let mut target_records = Vec::with_capacity(verified_items.len() + decl_items.len());
     for (idx, item) in verified_items.iter().enumerate() {
         let was_cached = cached_target_entries.contains_key(&item.target.bind.id);
-        let outcome = if item.functional_unverified.is_some() {
-            // Fail closed: any target with unlowered functional clauses MUST NOT claim
-            // Conditional/Proved discharge or be cached as discharged.
-            ProofStatus::Unsupported
+        let outcome = if let Some(unverified) = &item.functional_unverified {
+            unverified.proof_status
         } else if was_cached {
             cached_target_entries[&item.target.bind.id].outcome
         } else if m2_receipt_by_idx.contains_key(&idx) {
@@ -1496,7 +1504,7 @@ pub fn verify_profile(
         "schema_version": 1,
         "kind": "cpp-generated-verification-profile-report",
         "profile": profile,
-        "status": "conditional",
+        "status": if counterexamples.is_empty() { "conditional" } else { "violated" },
         "progress": {
             "discharged_by_safety": false,
             "summary": progress_summary,
@@ -1518,6 +1526,8 @@ pub fn verify_profile(
             "functional_structural_ast_audit_count": functional_structural_ast_audit_count,
             "functional_semantic_vc_proved_count": functional_semantic_vc_proved_count,
             "functional_unverified_count": unverified_functional_targets.len(),
+            "functional_refuted_count": counterexamples.len(),
+            "counterexamples": counterexamples,
             "unlowered_clause_count": total_unlowered_clauses,
             "unverified_functional_targets": unverified_functional_targets,
             "m2_verified_count": m2_obligations_by_idx.len(),
@@ -1585,6 +1595,12 @@ pub(crate) fn replay(
     })?;
 
     let ev = &report["evidence"];
+    crate::exits::replay_refutations(
+        &report["status"],
+        &ev["functional_refuted_count"],
+        &ev["counterexamples"],
+        &ev["unverified_functional_targets"],
+    )?;
     crate::exits::replay_functional_batches(
         &report["antt_functional_receipts"],
         &ev["targets"],
@@ -1594,6 +1610,7 @@ pub(crate) fn replay(
             &ev["functional_semantic_vc_proved_count"],
         ],
         profile,
+        &canonical_json_sha256(&(crate::CLANG_SHA256, &batch.flags))?,
         true,
     )?;
 
@@ -1655,11 +1672,12 @@ pub(crate) fn replay(
             .ok_or_else(|| fail(format!("unexpected generated target {id}")))?;
         let outcome_matches = match record["outcome"].as_str() {
             Some("conditional") => record["theorem_strength"].is_string(),
-            Some("unproved" | "unsupported") => record["theorem_strength"].is_null(),
+            Some("violated" | "unproved" | "unsupported") => record["theorem_strength"].is_null(),
             None => record["decl_kind"].is_string() && record["theorem_strength"].is_null(),
             _ => false,
         };
         if !outcome_matches
+            || (record["outcome"] == "violated") != ev["counterexamples"][id].is_object()
             || record["generated_path"] != live.generated_path
             || record["dual_binding_sha256"] != live.dual_binding_sha256
             || record["generated_output_sha256"] != live.generated_output_sha256
@@ -1735,6 +1753,7 @@ pub struct GeneratedVerificationReport {
     pub total_generated_sources: usize,
     pub total_verified_targets: usize,
     pub total_fsm_verified: usize,
+    pub total_functional_refutations: usize,
     pub total_cache_hits: u64,
     pub total_cache_misses: u64,
     pub progress_discharged_by_safety: bool,
@@ -1784,6 +1803,7 @@ pub fn run_generated_verification(
     let mut profiles = BTreeMap::new();
     let mut total_verified_targets = 0usize;
     let mut total_fsm_verified = 0usize;
+    let mut total_functional_refutations = 0usize;
     let mut total_cache_hits = 0u64;
     let mut total_cache_misses = 0u64;
 
@@ -1809,6 +1829,10 @@ pub fn run_generated_verification(
         total_verified_targets += report["evidence"]["verified_target_count"]
             .as_u64()
             .unwrap_or(0) as usize;
+        total_functional_refutations += report["evidence"]["functional_refuted_count"]
+            .as_u64()
+            .ok_or_else(|| fail("missing generated refutation count"))?
+            as usize;
         total_fsm_verified += report["evidence"]["fsm_verified_count"]
             .as_u64()
             .unwrap_or(0) as usize;
@@ -1825,6 +1849,7 @@ pub fn run_generated_verification(
         total_generated_sources: project.generated_sources.len(),
         total_verified_targets,
         total_fsm_verified,
+        total_functional_refutations,
         total_cache_hits,
         total_cache_misses,
         progress_discharged_by_safety: false,

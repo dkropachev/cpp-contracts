@@ -65,7 +65,54 @@ pub fn digest(root: &Path, repo: &str, e: &Expectation) -> Result<String, String
         let p = strict_contained_path(root, file).map_err(|err| err.to_string())?;
         graph.insert(file, sha256_file(&p).map_err(|err| err.to_string())?);
     }
-    canonical_json_sha256(&(repo, e, graph)).map_err(|err| err.to_string())
+    let identity = if let Binding::Function { sidecar, .. } = &e.binding {
+        let path = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
+        let text = read_regular_to_string(&path).map_err(|err| err.to_string())?;
+        Some(function_identity(e, &text)?)
+    } else {
+        None
+    };
+    canonical_json_sha256(&(repo, e, graph, identity)).map_err(|err| err.to_string())
+}
+
+/// The reviewed API stays stable when a body moves within the same file.
+/// A target ID alone does not identify the function or name its arguments.
+pub fn function_identity(e: &Expectation, text: &str) -> Result<String, String> {
+    let Binding::Function {
+        source,
+        sidecar,
+        target_id,
+    } = &e.binding
+    else {
+        return Err("expected a function binding".into());
+    };
+    let sc =
+        crate::parse_sidecar_str(sidecar, text, Some(source)).map_err(|err| err.to_string())?;
+    let mut bindings = BTreeMap::new();
+    for profile in &e.profiles {
+        let (target, _) = sc
+            .target_review(target_id, profile)
+            .map_err(|err| err.to_string())?;
+        let bind = &target.bind;
+        if &bind.owner.file != source {
+            return Err(format!("wrong source for {target_id}"));
+        }
+        bindings.insert(
+            profile,
+            (
+                &target.qualified_name,
+                &target.selector,
+                &bind.canonical_signature,
+                &bind.qualifiers,
+                &bind.ownership,
+                &bind.template_context,
+                &bind.template_parameters,
+                &target.stub.return_type,
+                &target.stub.params,
+            ),
+        );
+    }
+    canonical_json_sha256(&bindings).map_err(|err| err.to_string())
 }
 
 pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {

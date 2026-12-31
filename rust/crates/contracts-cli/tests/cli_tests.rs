@@ -2110,3 +2110,57 @@ Task cli_coro_raii(int x) {
     ]);
     assert_eq!(bad_code, ExitCode::GateFailed);
 }
+
+#[test]
+fn scalar_validation_uses_project_flags_with_a_relative_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let (code, _, error) = run_args(&[
+        "contracts", "--root", root.to_str().unwrap(), "init", "--lang", "cpp",
+        "--build", "cmake", "--name", "sample",
+    ]);
+    assert_eq!(code, ExitCode::Pass, "{error}");
+    let config = root.join("contracts.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let config_text = text
+        .replace("profiles.cpp23-dev", r#"profiles."c++23-dev""#)
+        .replace(r#"compile_commands = "build/dev/compile_commands.json""#, "");
+    fs::write(config, config_text).unwrap();
+    fs::write(
+        root.join("contracts/cpp-project.toml"),
+        "[profile_flags]\ncommon = ['-DFEATURE']\n[profile_flags.mode_flags]\ndev = ['-DDEV']\n",
+    ).unwrap();
+    fs::write(root.join("sample.cc"), r#"int sample(int x) {
+#if !defined(FEATURE) || !defined(DEV)
+#error Missing project flags
+#endif
+    return x;
+}
+"#).unwrap();
+    fs::write(root.join("sample.cc.contracts.hpp"), r#"
+//@ target sample(int)
+//@ bind {"canonical_signature":"int (int)","id":"clang:sample","owner":{"column":5,"file":"sample.cc","line":1,"offset":4},"ownership":"definition","profiles":{"c++23-dev":{}},"qualifiers":{"const":false,"exception_specification":0,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires x >= 0
+//@ ensures result == x
+//@ throws false
+int c_sample(int x);
+"#).unwrap();
+    fs::write(root.join("spec.md"), "Positive inputs yield positive outputs.").unwrap();
+    let inventory = json!({"repository":"demo/project","expectations":[{
+        "id":"positive","behavior":"Preserve positivity","profiles":["c++23-dev"],
+        "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
+        "property":"result > 0","required_mutations":[],"require_executable":false,
+        "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",
+                   "target_id":"clang:sample"}
+    }]});
+    fs::write(root.join("contracts/expectations.json"), inventory.to_string()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_contracts"))
+        .current_dir(tmp.path())
+        .args(["--root", "project", "--container", "never", "expectations", "validate"])
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["assessment"]["adequacy"]["non_vacuous"], 1);
+}

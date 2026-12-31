@@ -6,6 +6,7 @@ license.workspace = true
 description = "Complete-coverage CI gate, PR incremental CI runner, and consolidated table/Markdown/JSON/SARIF renderers (#296)"
 
 [dependencies]
+toml.workspace = true
 chrono = { workspace = true }
 contracts-boundaries = { workspace = true }
 contracts-frontend-rust = { workspace = true }
