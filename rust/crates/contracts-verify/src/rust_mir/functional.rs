@@ -1559,22 +1559,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                 VerificationDomain::Structured,
                 batch,
             );
-            if !matches!(delta.proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
-                return Ok(Some(delta));
-            }
-            // The state-delta theorem only concerns a specific return edge.
-            // Check all other paths, including failures in a body with no closures.
-            let Some(exits) =
-                super::structural::verify_effects_exits(raw, target_id, meta, false, batch)?
-            else {
-                return Ok(None);
-            };
-            if !matches!(exits.proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
-                return Ok(Some(exits));
-            }
-            return Ok(super::structural::merge_conjunctive_verdicts(vec![
-                delta, exits,
-            ]));
+            return super::structural::check_return_exits(raw, meta, batch, delta);
         }
     }
 
@@ -1585,12 +1570,13 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
             facts.get("guarded_ctor").filter(|v| v.is_object()),
         ) {
             let verdict = verify_guarded_tag(target_id, guard, fact, engine)?;
-            return Ok(Some(functional_verdict_to_target(
+            let tag = functional_verdict_to_target(
                 verdict,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            return super::structural::check_return_exits(raw, meta, batch, tag);
         }
     }
     for ens in &compact_ensures {
@@ -1636,12 +1622,13 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     ),
                 )?,
             };
-            return Ok(Some(functional_verdict_to_target(
+            let tag = functional_verdict_to_target(
                 fv,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            return super::structural::check_return_exits(raw, meta, batch, tag);
         }
     }
 
@@ -2514,7 +2501,7 @@ mod tests {
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f2, "f2_ok", &mk_meta(&[], &["result.is_ok()"], None), &engine)
                 .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
+            ProofStatus::Violated // no CFG for the exit check
         );
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f2, "f2_bad", &mk_meta(&[], &["result.is_err()"], None), &engine)
@@ -2632,7 +2619,7 @@ mod tests {
             "argument": "n", "bound": 17, "below": "OptionSome", "otherwise": "OptionNone"
         }}}));
         for (clause, expected) in [
-            ("(result.is_some() == (n < 17))", ProofStatus::Proved),
+            ("(result.is_some() == (n < 17))", ProofStatus::Violated), // missing CFG
             ("result.is_none() == (n < 17)", ProofStatus::Violated),
             ("result.is_some() == (n < 18)", ProofStatus::Violated),
             ("result.is_some() == (m < 17)", ProofStatus::Violated),

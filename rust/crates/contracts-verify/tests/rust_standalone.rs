@@ -59,6 +59,26 @@ pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
     if !input.is_empty() { return Err(input.len()); }
     Ok(())
 }
+#[contract(ensures(result.is_some()))]
+pub fn overflow(n: usize) -> Option<usize> {
+    Some(n + 1)
+}
+#[contract(ensures(result.is_some()))]
+pub fn wrapped(n: usize) -> Option<usize> {
+    Some(n)
+}
+#[contract(ensures(result.is_some() == (n < 17)))]
+pub fn guarded(n: usize) -> Option<usize> {
+    if n < 17 { Some(n) } else { None }
+}
+pub struct Config { pub flag: bool, pub name: String }
+impl Config {
+    #[contract(ensures(result.flag == flag))]
+    pub fn update(mut self, flag: bool) -> Self {
+        self.flag = flag;
+        self
+    }
+}
 "#,
     )
     .unwrap();
@@ -100,10 +120,17 @@ pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 3);
-        assert_eq!(receipt.violated_count, 2);
+        assert_eq!(receipt.target_count, 7);
+        assert_eq!(receipt.violated_count, 3);
         for verdict in &receipt.verdicts {
-            if verdict.qualified_name == "nested_test::checked" {
+            let expected = match verdict.qualified_name.as_str() {
+                "nested_test::checked" => Some("stateful_delta_ok_exhausted_ok"),
+                "nested_test::wrapped" => Some("tagged_ctor_ok"),
+                "nested_test::guarded" => Some("guarded_tag"),
+                name if name.ends_with("::update") => Some("opaque_field_frame_slot_1"),
+                _ => None,
+            };
+            if let Some(primary) = expected {
                 assert!(
                     matches!(
                         verdict.proof_status,
@@ -116,7 +143,7 @@ pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
                     .antt_receipt
                     .iter()
                     .chain(&verdict.conjunct_receipts);
-                for (theorem, check) in ["stateful_delta_ok_exhausted_ok", "exits_panic_free_ok"]
+                for (theorem, check) in [primary, "exits_panic_free_ok"]
                     .into_iter()
                     .zip(checks)
                 {

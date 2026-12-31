@@ -1753,6 +1753,26 @@ pub fn try_verify_structural_rust_function<E: AnTTExecutor>(
     try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
 }
 
+/// A relation on normal returns cannot exclude a panic on another path.
+pub(super) fn check_return_exits<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    meta: &ContractMetadata,
+    batch: &MirBatch<'_, E>,
+    postcondition: TargetVerdict,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    if !matches!(
+        postcondition.proof_status,
+        ProofStatus::Proved | ProofStatus::Conditional
+    ) {
+        return Ok(Some(postcondition));
+    }
+    let Some(exits) = verify_effects_exits(raw, &postcondition.target_id, meta, false, batch)?
+    else {
+        return Ok(None);
+    };
+    Ok(merge_conjunctive_verdicts(vec![postcondition, exits]))
+}
+
 pub(super) fn merge_conjunctive_verdicts(verdicts: Vec<TargetVerdict>) -> Option<TargetVerdict> {
     // A single missing or failed conjunct defeats the proof. Preserve
     // the failing verdict and its diagnostic, including unsupported inputs.
@@ -1844,7 +1864,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         if let Some(verdict) =
             crate::stateful::try_verify_builder_field_postcondition(raw, target_id, meta, batch.engine)?
         {
-            return Ok(Some(verdict));
+            return check_return_exits(raw, meta, batch, verdict);
         }
     }
     if !is_structural_safety_contract(meta) {

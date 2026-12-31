@@ -462,9 +462,9 @@ reports or replay bundles. It still checks all remaining inventory entries,
 policy restrictions and independent expectation approvals. Run the separate
 all-target verification for examples, benchmarks and binaries.
 
-A state-change postcondition describes a particular return path. The verifier
-also checks MIR exits on all paths, including errors in functions that have
-no closures. When several checks must pass together, the target stores the
+Postconditions about state changes, constructor tags and builder fields
+describe particular return paths. The verifier also checks MIR exits on
+all paths, including errors in functions that have no closures. When several checks must pass together, the target stores the
 first kernel receipt in `antt_receipt` and the rest in `conjunct_receipts`.
 The verifier validates each one when reading a report or a cache entry.
 

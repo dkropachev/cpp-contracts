@@ -142,19 +142,33 @@ fn verify_one_definition<E: AnTTExecutor>(
     match &def.translation {
         Translation::Unsupported { reason } => {
             if let Some(meta) = def.annotation.as_ref() {
-                if let Some(verdict) = crate::stateful::try_verify_stateful_rust_function(
+                // A scalar payload exposes result.tag and result.<variant>
+                // to the stateful parser. Handle pure discriminant predicates
+                // with the constructor analysis before that parser sees them.
+                let functional = || super::functional::try_verify_in_batch(raw, &def.id, meta, batch);
+                let stateful = || crate::stateful::try_verify_stateful_rust_function(
                     raw,
                     &def.id,
                     meta,
                     report.extraction.pointer_width,
                     batch.engine,
-                )? {
-                    validate_target_verdict(&verdict)?;
-                    return Ok(verdict);
-                }
-                if let Some(verdict) =
-                    super::functional::try_verify_in_batch(raw, &def.id, meta, batch)?
+                );
+                let specialized = if raw.result_variants.is_array()
+                    && raw.mutable_parameters.is_empty()
+                    && meta.modifies.is_empty()
+                    && meta.ordering.is_none()
                 {
+                    match functional()? {
+                        Some(v) => Some(v),
+                        None => stateful()?,
+                    }
+                } else {
+                    match stateful()? {
+                        Some(v) => Some(v),
+                        None => functional()?,
+                    }
+                };
+                if let Some(verdict) = specialized {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
                 }
