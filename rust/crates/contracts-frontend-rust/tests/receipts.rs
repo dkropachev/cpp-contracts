@@ -586,6 +586,12 @@ fn real_cargo_wrapper() {
             x.split_at_checked(n).unwrap()
         }
         pub fn literal_vec() -> Vec<u32> { vec![7, 11, 13] }
+        use std::sync::atomic::{fence, Ordering};
+        pub fn valid_fence() { fence(Ordering::SeqCst); }
+        pub fn variable_fence(order: Ordering) { fence(order); }
+        #[allow(invalid_atomic_ordering)]
+        pub fn relaxed_fence() { fence(Ordering::Relaxed); }
+        pub fn shared_arc(v: std::sync::Arc<u32>) -> u32 { std::sync::Arc::unwrap_or_clone(v) }
         pub fn commit(out: &mut Vec<u8>, x: Result<u8, ()>) -> Result<(), ()> {
             out.push(x?);
             Ok(())
@@ -799,6 +805,24 @@ fn real_cargo_wrapper() {
                 .unwrap_or_else(|| panic!("no extracted function matching {part}"))
                 .mir_safety
         };
+        for name in ["valid_fence", "shared_arc"] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["known_panicking_sysroot_callees"],
+                json!([]),
+                "{name}: {facts}"
+            );
+            assert_ne!(facts["callees"], json!([]));
+        }
+        for name in ["variable_fence", "relaxed_fence"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("fence"),
+                "{name}: {facts}"
+            );
+        }
         for (name, valid) in [
             ("valid_some", true),
             ("invalid_some", false),
