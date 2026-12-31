@@ -525,6 +525,16 @@ fn real_cargo_wrapper() {
                 Some(Err(()))
             }
         }
+        pub fn pairs(x: &[u8]) -> usize { x.array_windows::<2>().count() }
+        pub fn unknown_width<const N: usize>(x: &[u8]) -> usize { x.array_windows::<N>().count() }
+        #[allow(unconditional_panic)] // Exercise a failing instantiation alongside a valid one.
+        pub fn mixed_width(x: &[u8]) -> usize {
+            let _ = x.array_windows::<2>();
+            x.array_windows::<0>().count()
+        }
+        pub fn nonzero_chunks(x: &[u8], size: std::num::NonZeroUsize) -> usize {
+            x.chunks_exact(size.get()).count()
+        }
         pub fn must_consume(input: &mut &[u8], error: bool) -> Result<u8, ()> {
             if error { return Err(()); }
             if !input.is_empty() { return Err(()); }
@@ -793,6 +803,33 @@ fn real_cargo_wrapper() {
             assert_eq!(
                 facts["ok_checks_input_exhausted"]["input"], expected,
                 "{name}: {facts}"
+            );
+        }
+        for (name, method) in [
+            ("pairs", "array_windows"),
+            ("nonzero_chunks", "chunks_exact"),
+        ] {
+            let facts = safety(name);
+            assert!(
+                facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains(method),
+                "{facts}"
+            );
+        }
+        for name in ["unknown_width", "mixed_width"] {
+            let facts = safety(name);
+            assert!(
+                facts["known_panicking_sysroot_callees"]
+                    .to_string()
+                    .contains("array_windows"),
+                "{facts}"
+            );
+            assert!(
+                !facts["verified_sysroot_callees"]
+                    .to_string()
+                    .contains("array_windows"),
+                "{facts}"
             );
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
