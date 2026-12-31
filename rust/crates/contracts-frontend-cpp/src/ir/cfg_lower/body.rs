@@ -354,6 +354,8 @@ pub(super) fn lower_collected_function(
         provenance: Some("clang-ast-json".to_string()),
         source_sha256: options.source_sha256.clone(),
         profile: options.profile.clone(),
+        execution_domains: Vec::new(),
+        object_domains: BTreeMap::new(),
         attributes,
     };
 

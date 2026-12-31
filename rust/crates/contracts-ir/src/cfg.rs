@@ -465,6 +465,59 @@ pub struct CfgContract {
     pub decreases: Option<SharedExpr>,
 }
 
+/// Execution / ownership domain attached to a function, type, or object
+/// (`//@ domain shard_local | cross_shard_atomic | immutable_after_publish | non_blocking_reactor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionDomain {
+    /// Confined to its owning shard/thread; foreign-shard access requires
+    /// explicit cross-shard message passing (`submit_to` / `invoke_on`).
+    ShardLocal,
+    /// Shared across shards/threads; concurrent mutations require atomic
+    /// synchronization (`std::atomic` / mutex / lock guard) or message passing.
+    CrossShardAtomic,
+    /// Immutable once published to other shards/threads; post-publish non-atomic
+    /// mutation is a data race.
+    ImmutableAfterPublish,
+    /// Non-blocking cooperative reactor execution domain; reachable blocking
+    /// syscalls or blocking OS synchronization primitives are forbidden.
+    NonBlockingReactor,
+}
+
+impl ExecutionDomain {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "shard_local",
+        "cross_shard_atomic",
+        "immutable_after_publish",
+        "non_blocking_reactor",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ShardLocal => "shard_local",
+            Self::CrossShardAtomic => "cross_shard_atomic",
+            Self::ImmutableAfterPublish => "immutable_after_publish",
+            Self::NonBlockingReactor => "non_blocking_reactor",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "shard_local" => Some(Self::ShardLocal),
+            "cross_shard_atomic" => Some(Self::CrossShardAtomic),
+            "immutable_after_publish" => Some(Self::ImmutableAfterPublish),
+            "non_blocking_reactor" => Some(Self::NonBlockingReactor),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ExecutionDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Provenance and extraction metadata attached to a [`CfgFunction`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,6 +528,10 @@ pub struct CfgMetadata {
     pub source_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_domains: Vec<ExecutionDomain>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub object_domains: BTreeMap<String, ExecutionDomain>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attributes: BTreeMap<String, String>,
 }
@@ -615,6 +672,23 @@ impl CfgFunction {
     /// Lookup a basic block by its [`BlockId`].
     pub fn block(&self, id: BlockId) -> Option<&BasicBlock> {
         self.blocks.iter().find(|bb| bb.id == id)
+    }
+
+    /// Returns `true` if `domain` is declared in `self.metadata.execution_domains`.
+    pub fn has_execution_domain(&self, domain: ExecutionDomain) -> bool {
+        self.metadata.execution_domains.contains(&domain)
+    }
+
+    /// Attach a function-level [`ExecutionDomain`] (deduplicated).
+    pub fn add_execution_domain(&mut self, domain: ExecutionDomain) {
+        if !self.metadata.execution_domains.contains(&domain) {
+            self.metadata.execution_domains.push(domain);
+        }
+    }
+
+    /// Attach an object/parameter-scoped [`ExecutionDomain`] (e.g. `"self"` -> `CrossShardAtomic`).
+    pub fn add_object_domain(&mut self, object: impl Into<String>, domain: ExecutionDomain) {
+        self.metadata.object_domains.insert(object.into(), domain);
     }
 
     /// Validate all CFG, SSA, loop, unwind, contract, and fingerprint invariants fail-closed.
@@ -1508,6 +1582,8 @@ mod tests {
                 provenance: Some("source-ast".into()),
                 source_sha256: Some("a".repeat(64)),
                 profile: Some("default".into()),
+                execution_domains: Vec::new(),
+                object_domains: BTreeMap::new(),
                 attributes: BTreeMap::new(),
             },
             fingerprint: None,
