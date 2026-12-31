@@ -195,6 +195,7 @@ pub fn propagate_unwind_exits(
     extractions: &[&RustExtractionReport],
     dep_qualified_names: &BTreeSet<String>,
 ) -> usize {
+    let mut unwind_set = BTreeSet::new();
     let mut graph = Graph::new();
     for report in extractions {
         for raw in &report.extraction.functions {
@@ -206,11 +207,21 @@ pub fn propagate_unwind_exits(
                 ..Default::default()
             };
             collect_closure_info(&raw.mir_safety, &mut info);
+            // A failed panic-free contract has no unwind boundary. Preserve
+            // the explicit external risk when analyzing its callers anyway.
+            super::structural::visit_mir_summaries(&raw.mir_safety, &mut |body| {
+                if super::structural::external_panic_calls(body)
+                    .next()
+                    .is_some()
+                {
+                    unwind_set.insert(raw.qualified_name.clone());
+                }
+            });
             graph.insert(&raw.qualified_name, info);
         }
     }
 
-    let mut unwind_set: BTreeSet<String> = BTreeSet::new();
+
     let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, v) in verdicts.iter().enumerate() {
         verdict_indices
@@ -260,7 +271,7 @@ pub fn propagate_unwind_exits(
                         category: "third_party".to_string(),
                         reason: "unwind-safety-not-panic-freedom".to_string(),
                         assumption_text: format!(
-                            "--verify-dep function transitively calls exits(unwind) callee `{bad_callee}`; panic-freedom remains unproved"
+                            "--verify-dep function transitively calls potentially unwinding callee `{bad_callee}`; panic-freedom remains unproved"
                         ),
                     });
                 } else {
@@ -268,7 +279,7 @@ pub fn propagate_unwind_exits(
                     v.theorem_names.clear();
                     v.antt_receipt = None;
                     let msg = format!(
-                        "inter-procedural unwind violation: panic-free contract calls exits(unwind) callee `{bad_callee}`"
+                        "inter-procedural unwind violation: panic-free contract calls potentially unwinding callee `{bad_callee}`"
                     );
                     match v.diagnostic {
                         Some(ref mut d) if !d.is_empty() => {
@@ -1306,6 +1317,41 @@ mod tests {
         assert_eq!(verdicts[3].proof_status, ProofStatus::Conditional);
         assert_eq!(verdicts[4].proof_status, ProofStatus::Conditional);
         assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
+    }
+
+    #[test]
+    fn explicit_external_panic_reaches_callers_of_a_failed_body() {
+        let report = mk_report(
+            "app",
+            vec![
+                mk_raw_fn(
+                    "app::worker",
+                    json!({"coroutine_bodies": [{"mir_safety": {
+                        "extern_boundaries": {"may_panic_calls": ["runtime::start"]}
+                    }}]}),
+                ),
+                mk_raw_fn(
+                    "app::build",
+                    json!({"closures": [{"mir_safety": {
+                        "callee_qualified_names": ["app::worker"]
+                    }}]}),
+                ),
+            ],
+        );
+        let mut verdicts = vec![
+            mk_verdict("app::worker", ProofStatus::Violated, None),
+            mk_verdict("app::build", ProofStatus::Proved, None),
+        ];
+        assert_eq!(
+            propagate_unwind_exits(&mut verdicts, &[&report], &BTreeSet::new()),
+            1
+        );
+        assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        assert!(verdicts[1]
+            .diagnostic
+            .as_deref()
+            .unwrap()
+            .contains("app::worker"));
     }
 
     #[test]
