@@ -1,6 +1,7 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::{digest, inventory};
+use contracts_verify::expectations::{check, mutate, profile_flags, ScalarError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -33,126 +34,194 @@ pub fn baseline_path() -> Option<PathBuf> {
     std::env::var_os("CONTRACTS_EXPECTATION_BASELINE").map(PathBuf::from)
 }
 
-fn review_matches(
-    root: &Path,
-    repo: &str,
-    e: &Expectation,
-    approval: &Approval,
-) -> Result<bool, String> {
-    // Recheck the target PR and its effective review. Neither identity nor
-    // approval is read from the proposed manifest.
-    let api = |suffix: &str| -> Result<Value, String> {
-        let out = Command::new("gh")
-            .args([
-                "api",
-                "--hostname",
-                "github.com",
-                &format!("repos/{repo}/pulls/{}{suffix}", approval.pull_request),
-            ])
-            .output()
-            .map_err(|err| err.to_string())?;
-        if !out.status.success() {
-            return Err("failed to fetch target PR review".into());
-        }
-        serde_json::from_slice(&out.stdout).map_err(|err| err.to_string())
-    };
-    let pr = api("")?;
-    if pr["merged"] != true
-        || pr["base"]["repo"]["full_name"] != repo
-        || pr["head"]["sha"] != approval.reviewed_commit
-        || pr["merge_commit_sha"] != approval.merge_commit
-        || pr["user"]["login"] != approval.author
-    {
-        return Ok(false);
-    }
-    let mut effective = None;
-    for page in 1.. {
-        let reviews = api(&format!("/reviews?per_page=100&page={page}"))?;
-        let entries = reviews.as_array().ok_or("invalid review response")?;
-        for item in entries {
-            if item["user"]["login"] == approval.reviewer
-                && matches!(
-                    item["state"].as_str(),
-                    Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
-                )
-            {
-                effective = Some(item.clone());
-            }
-        }
-        if entries.len() < 100 {
-            break;
-        }
-    }
-    let Some(review) = effective else {
-        return Ok(false);
-    };
-    if review["id"] != approval.review_id {
-        return Ok(false);
-    }
-    if review["state"] != "APPROVED"
-        || review["user"]["type"] != "User"
-        || review["user"]["login"] != approval.reviewer
-        || review["commit_id"] != approval.reviewed_commit
-    {
-        return Ok(false);
-    }
-    let merged = Command::new("git")
-        .current_dir(root)
-        .args([
-            "merge-base",
-            "--is-ancestor",
-            &approval.merge_commit,
-            "HEAD",
-        ])
-        .status()
-        .map_err(|err| err.to_string())?;
-    if !merged.success() {
-        return Ok(false);
-    }
-    for revision in [&approval.reviewed_commit, &approval.merge_commit] {
-        let show = |file: &str| -> Result<Vec<u8>, String> {
-            let out = Command::new("git")
-                .current_dir(root)
-                .args(["show", &format!("{revision}:{file}")])
+// Scope the cache to one checkout, repository and assessment. Never reuse
+// GitHub responses across assessments, since reviews can be dismissed.
+#[derive(Default)]
+struct ReviewCache {
+    pulls: BTreeMap<u64, Pull>,
+    revisions: BTreeMap<String, ReviewedRevision>,
+    ancestors: BTreeMap<String, bool>,
+    current: Option<BTreeMap<String, ProfileConfig>>,
+}
+
+struct Pull {
+    metadata: Value,
+    effective: BTreeMap<String, Value>,
+}
+
+impl Pull {
+    fn fetch(repo: &str, number: u64) -> Result<Self, String> {
+        let api = |suffix: &str| -> Result<Value, String> {
+            let out = Command::new("gh")
+                .args([
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    &format!("repos/{repo}/pulls/{number}{suffix}"),
+                ])
                 .output()
                 .map_err(|err| err.to_string())?;
             if !out.status.success() {
-                return Err(format!("missing reviewed object {file}"));
+                return Err("failed to fetch target PR review".into());
             }
-            Ok(out.stdout)
+            serde_json::from_slice(&out.stdout).map_err(|err| err.to_string())
         };
-        let reviewed: Inventory =
-            serde_json::from_slice(&show(MANIFEST)?).map_err(|err| err.to_string())?;
-        if reviewed.repository != repo
-            || reviewed
-                .expectations
-                .iter()
-                .filter(|c| c.id == e.id)
-                .collect::<Vec<_>>()
-                != [e]
-        {
+        let metadata = api("")?;
+        let mut effective = BTreeMap::new();
+        for page in 1.. {
+            let reviews = api(&format!("/reviews?per_page=100&page={page}"))?;
+            let entries = reviews.as_array().ok_or("invalid review response")?;
+            for item in entries {
+                let Some(login) = item["user"]["login"].as_str() else {
+                    continue;
+                };
+                if matches!(
+                    item["state"].as_str(),
+                    Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")
+                ) {
+                    effective.insert(login.to_owned(), item.clone());
+                }
+            }
+            if entries.len() < 100 {
+                break;
+            }
+        }
+        Ok(Self {
+            metadata,
+            effective,
+        })
+    }
+
+    fn matches(&self, repo: &str, approval: &Approval) -> bool {
+        let pr = &self.metadata;
+        let Some(review) = self.effective.get(&approval.reviewer) else {
+            return false;
+        };
+        pr["merged"] == true
+            && pr["base"]["repo"]["full_name"] == repo
+            && pr["head"]["sha"] == approval.reviewed_commit
+            && pr["merge_commit_sha"] == approval.merge_commit
+            && pr["user"]["login"] == approval.author
+            && review["id"] == approval.review_id
+            && review["state"] == "APPROVED"
+            && review["user"]["type"] == "User"
+            && review["commit_id"] == approval.reviewed_commit
+    }
+}
+
+struct ReviewedRevision {
+    inventory: Inventory,
+    profiles: BTreeMap<String, ProfileConfig>,
+    files: BTreeMap<String, String>,
+}
+
+fn show(root: &Path, revision: &str, file: &str) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["show", &format!("{revision}:{file}")])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !out.status.success() {
+        return Err(format!("missing reviewed object {file}"));
+    }
+    Ok(out.stdout)
+}
+
+impl ReviewCache {
+    fn matches(
+        &mut self,
+        root: &Path,
+        repo: &str,
+        e: &Expectation,
+        approval: &Approval,
+    ) -> Result<bool, String> {
+        use std::collections::btree_map::Entry;
+        let pull = match self.pulls.entry(approval.pull_request) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Pull::fetch(repo, approval.pull_request)?),
+        };
+        if !pull.matches(repo, approval) {
             return Ok(false);
         }
-        let config = String::from_utf8(show("contracts.toml")?).map_err(|e| e.to_string())?;
-        let reviewed_config =
-            contracts_schema::parse_config_str(&config).map_err(|e| e.to_string())?;
-        let current = contracts_schema::load_config(&root.join("contracts.toml"))
-            .map_err(|e| e.to_string())?;
-        if e.profiles
-            .iter()
-            .any(|id| current.profiles.get(id) != reviewed_config.profiles.get(id))
-        {
+        let merged = match self.ancestors.entry(approval.merge_commit.clone()) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let status = Command::new("git")
+                    .current_dir(root)
+                    .args([
+                        "merge-base",
+                        "--is-ancestor",
+                        &approval.merge_commit,
+                        "HEAD",
+                    ])
+                    .status()
+                    .map_err(|err| err.to_string())?;
+                if !matches!(status.code(), Some(0 | 1)) {
+                    return Err("failed to verify target PR merge ancestry".into());
+                }
+                *entry.insert(status.success())
+            }
+        };
+        if !merged {
             return Ok(false);
         }
-        for file in contracts_sidecar::expectations::review_files(e) {
-            let live = contracts_schema::read_regular_bytes(&root.join(file))
-                .map_err(|err| err.to_string())?;
-            if show(file)? != live {
+        if self.current.is_none() {
+            self.current = Some(
+                contracts_schema::load_config(&root.join("contracts.toml"))
+                    .map_err(|e| e.to_string())?
+                    .profiles,
+            );
+        }
+        let current = self.current.as_ref().expect("current config loaded");
+        for revision in [&approval.reviewed_commit, &approval.merge_commit] {
+            let reviewed = match self.revisions.entry(revision.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let inventory: Inventory =
+                        serde_json::from_slice(&show(root, revision, MANIFEST)?)
+                            .map_err(|err| err.to_string())?;
+                    let config = String::from_utf8(show(root, revision, "contracts.toml")?)
+                        .map_err(|e| e.to_string())?;
+                    let profiles = contracts_schema::parse_config_str(&config)
+                        .map_err(|e| e.to_string())?
+                        .profiles;
+                    entry.insert(ReviewedRevision {
+                        inventory,
+                        profiles,
+                        files: BTreeMap::new(),
+                    })
+                }
+            };
+            if reviewed.inventory.repository != repo
+                || reviewed
+                    .inventory
+                    .expectations
+                    .iter()
+                    .filter(|c| c.id == e.id)
+                    .collect::<Vec<_>>()
+                    != [e]
+                || e.profiles.iter().any(|id| {
+                    !current.contains_key(id) || current.get(id) != reviewed.profiles.get(id)
+                })
+            {
                 return Ok(false);
             }
+            for file in contracts_sidecar::expectations::review_files(e) {
+                let digest = match reviewed.files.entry(file.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(contracts_schema::sha256_bytes(&show(root, revision, file)?))
+                    }
+                };
+                let live = contracts_schema::sha256_file(&root.join(file))
+                    .map_err(|err| err.to_string())?;
+                if *digest != live {
+                    return Ok(false);
+                }
+            }
         }
+        Ok(true)
     }
-    Ok(true)
 }
 
 pub fn assess(
@@ -161,6 +230,17 @@ pub fn assess(
     baseline: Option<&Path>,
     stage: Stage,
 ) -> Result<Assessment, String> {
+    assess_with_databases(root, profiles, baseline, stage, &BTreeMap::new())
+}
+
+pub fn assess_with_databases(
+    root: &Path,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    baseline: Option<&Path>,
+    stage: Stage,
+    databases: &BTreeMap<String, PathBuf>,
+) -> Result<Assessment, String> {
+    let mut reviews = ReviewCache::default();
     let mut out = Assessment::default();
     if stage == Stage::Inventory {
         let config = contracts_schema::load_config(&root.join("contracts.toml"))
@@ -248,7 +328,7 @@ pub fn assess(
         let mut approved = false;
         if let Some(p) = &policy {
             if p.approves(&inv.repository, &e.id, &hash) {
-                approved = review_matches(root, &inv.repository, e, &p.accepted[&e.id])?;
+                approved = reviews.matches(root, &inv.repository, e, &p.accepted[&e.id])?;
             }
             if approved {
                 m.independent_evidence += 1;
@@ -262,7 +342,8 @@ pub fn assess(
                 .push(format!("{} lacks current independent approval", e.id))
         }
         let mut receipts = BTreeMap::new();
-        let mut valid = true;
+        let mut unsupported = false;
+        let mut scalar_checks = Vec::new();
         let mut detections = BTreeMap::new();
         let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
         if stage != Stage::Inventory {
@@ -270,12 +351,19 @@ pub fn assess(
                 out.conditional |= !fairness.is_empty();
                 match contracts_verify::expectations::transition_witnesses(e) {
                     Ok(witnesses) => {
-                        m.satisfiable += 1;
-                        m.non_vacuous += 1;
-                        receipts.insert("specification", witnesses);
+                        m.satisfiable += usize::from(witnesses.satisfying.is_some());
+                        m.non_vacuous += usize::from(witnesses.non_vacuity.is_some());
+                        if witnesses.satisfying.is_none() || witnesses.non_vacuity.is_none() {
+                            unsupported = true;
+                            out.gaps.push(format!(
+                                "{} missing satisfying or non-vacuity witness for transition",
+                                e.id
+                            ));
+                        }
+                        receipts.insert("specification", json!(witnesses));
                     }
                     Err(reason) => {
-                        valid = false;
+                        unsupported = true;
                         out.gaps.push(format!("{} {reason}", e.id));
                     }
                 }
@@ -283,68 +371,71 @@ pub fn assess(
             for profile in &e.profiles {
                 let Some(config) = profiles.get(profile) else {
                     out.gaps.push(format!("{} unknown profile {profile}", e.id));
-                    valid = false;
+                    unsupported = true;
                     continue;
                 };
                 if matches!(e.binding, Binding::Transition { .. }) {
                     if prove {
-                        valid = false
+                        unsupported = true
                     }
                     continue;
                 }
                 if stage == Stage::Approvals {
                     continue;
                 }
-                let flags =
-                    match contracts_verify::expectations::profile_flags(root, e, profile, config) {
-                        Ok(flags) => flags,
-                        Err(reason) => {
-                            out.gaps.push(format!("{} {profile} {reason}", e.id));
-                            valid = false;
-                            continue;
-                        }
-                    };
-                match contracts_verify::expectations::check(root, e, profile, &flags, prove) {
-                    Ok(mut r) => {
-                        if matches!(stage, Stage::Verify | Stage::Mutate) {
-                            let mut mutations = vec![];
-                            for path in &e.required_mutations {
-                                match contracts_verify::expectations::mutate(
-                                    root, e, profile, &flags, path,
-                                ) {
-                                    Ok(witness) => {
-                                        *detections.entry(path).or_insert(0usize) += 1;
-                                        mutations.push(witness);
-                                    }
-                                    Err(reason) => out
-                                        .gaps
-                                        .push(format!("{} {profile} {path}: {reason}", e.id)),
-                                }
+                let database = databases.get(profile).map(PathBuf::as_path);
+                let checked = profile_flags(root, e, profile, config, database)
+                    .and_then(|flags| check(root, e, profile, &flags, prove).map(|r| (flags, r)));
+                let (flags, mut r) = match checked {
+                    Ok(result) => result,
+                    Err(ScalarError::Invalid(reason)) => {
+                        return Err(format!("{} {profile} {reason}", e.id))
+                    }
+                    Err(err) => {
+                        unsupported |= matches!(err, ScalarError::Unsupported(_));
+                        out.gaps.push(format!("{} {profile} {err}", e.id));
+                        continue;
+                    }
+                };
+                unsupported |= r.unsupported;
+                out.gaps.extend(
+                    r.gaps
+                        .iter()
+                        .map(|reason| format!("{} {profile} {reason}", e.id)),
+                );
+                if r.gaps.is_empty() && matches!(stage, Stage::Verify | Stage::Mutate) {
+                    let mut mutations = vec![];
+                    for path in &e.required_mutations {
+                        match mutate(root, e, profile, &flags, path) {
+                            Ok(witness) => {
+                                *detections.entry(path).or_insert(0usize) += 1;
+                                mutations.push(witness);
                             }
-                            r["mutations"] = json!(mutations);
+                            Err(ScalarError::Invalid(reason)) => {
+                                return Err(format!("{} {profile} {path}: {reason}", e.id))
+                            }
+                            Err(err) => {
+                                unsupported |= matches!(err, ScalarError::Unsupported(_));
+                                out.gaps.push(format!("{} {profile} {path}: {err}", e.id));
+                            }
                         }
-                        receipts.insert(profile.as_str(), r);
                     }
-                    Err(reason) => {
-                        out.gaps.push(format!("{} {profile} {reason}", e.id));
-                        valid = false;
-                    }
+                    r.evidence["mutations"] = json!(mutations);
                 }
+                receipts.insert(profile.as_str(), r.evidence.take());
+                scalar_checks.push(r);
             }
             if matches!(e.binding, Binding::Transition { .. }) && prove {
                 out.gaps
                     .push(format!("{} unsupported transition correspondence", e.id));
             }
-            if !valid {
-                m.unsupported += 1
-            }
-            if valid && !receipts.is_empty() && matches!(e.binding, Binding::Function { .. }) {
-                m.satisfiable += 1;
-                m.non_vacuous += 1;
-                if prove {
-                    m.implication_proved += 1;
-                    m.source_proved += 1;
-                }
+            m.unsupported += usize::from(unsupported);
+            if scalar_checks.len() == e.profiles.len() {
+                m.satisfiable += usize::from(scalar_checks.iter().all(|r| r.satisfiable));
+                m.non_vacuous += usize::from(scalar_checks.iter().all(|r| r.non_vacuous));
+                m.implication_proved +=
+                    usize::from(scalar_checks.iter().all(|r| r.implication_proved));
+                m.source_proved += usize::from(scalar_checks.iter().all(|r| r.source_proved));
             }
             if stage == Stage::Verify && e.require_executable {
                 out.gaps

@@ -15,7 +15,8 @@ use contracts_exec::llvm_ir::extract::{
 };
 use contracts_frontend_cpp::probe::dependencies;
 use contracts_schema::{
-    canonical_json_sha256, load_config, read_regular_to_string, sha256_file, strict_contained_path,
+    canonical_json_sha256, load_config, read_regular_to_string, sha256_bytes, sha256_file,
+    strict_contained_path,
 };
 use contracts_sidecar::parse_sidecar_str;
 use serde_json::{json, Value};
@@ -98,11 +99,9 @@ fn contracts(
 fn capture(
     root: &Path,
     cfg: &GateMethodsCheckConfig,
-    pilot: &PilotSpec,
     compiler: &CompilerIdentity,
     args: &[String],
-) -> Result<(BTreeMap<String, String>, owner::Effects, String)> {
-    let header = strict_contained_path(root, &cfg.header_relpath)?;
+) -> Result<(Vec<u8>, String)> {
     let tmp = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
     let probe = tmp.path().join("gate.cc");
     let depfile = tmp.path().join("gate.d");
@@ -132,12 +131,11 @@ fn capture(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let (programs, effects) = lower::lower(root, cfg, pilot, &output.stdout, &header)?;
     let dependencies = dependencies(root, &probe, &depfile, "gate:")?;
     if !dependencies.contains_key(&cfg.header_relpath) {
         return Err(fail("gate header missing from dependency closure"));
     }
-    Ok((programs, effects, canonical_json_sha256(&dependencies)?))
+    Ok((output.stdout, canonical_json_sha256(&dependencies)?))
 }
 
 fn project(
@@ -250,8 +248,13 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         return Err(fail("gate extraction requires pinned Clang 22.1.8"));
     }
     let probe_inputs = crate::probes::inputs(root, &compiler, &args, &gate_cfg.probe)?;
-    let (mut programs, effects, dependency_sha256) =
-        capture(root, gate_cfg, pilot, &compiler, &args)?;
+    let header = strict_contained_path(root, &gate_cfg.header_relpath)?;
+    let owner_policy =
+        read_regular_to_string(&strict_contained_path(root, &gate_cfg.owner_shapes)?)?;
+    let owner_policy_sha256 = sha256_bytes(owner_policy.as_bytes());
+    let (ast, dependency_sha256) = capture(root, gate_cfg, &compiler, &args)?;
+    let (mut programs, effects) = lower::lower(&owner_policy, gate_cfg, pilot, &ast, &header)?;
+    drop(ast);
     let ownership = owner::targets(&sidecar, profile, &effects)?;
     if probe_inputs.dependencies_sha256 != dependency_sha256 {
         return Err(fail("gate probe dependencies changed during extraction"));
@@ -275,7 +278,7 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         "programs": programs,
         "conditional_drain": drain_model(root, gate_cfg)?,
         "deleted_copy": copy,
-        "owner_policy_sha256": sha256_file(&strict_contained_path(root,&gate_cfg.owner_shapes)?)?,
+        "owner_policy_sha256": owner_policy_sha256,
         "ownership": ownership,
         "ownership_effects": effects,
         "finalizer": finalizer,
@@ -337,6 +340,8 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
             != sha256_file(&strict_contained_path(root, &gate_cfg.finalizer_header)?)?
         || evidence["finalizer"]["sidecar_sha256"]
             != sha256_file(&strict_contained_path(root, &gate_cfg.finalizer_sidecar)?)?
+        || owner_policy_sha256
+            != sha256_file(&strict_contained_path(root, &gate_cfg.owner_shapes)?)?
         || evidence["config_sha256"] != sha256_file(&config_path)?
         || evidence["verifier_pin_sha256"]
             != sha256_file(&strict_contained_path(root, &cfg.toolchain.lock_file)?)?
@@ -407,6 +412,51 @@ mod tests {
     }
 
     #[test]
+    fn ownership_requires_the_live_helpers_and_their_rules() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let Some(root_os) = std::env::var_os("SEASTAR_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root_os).canonicalize().unwrap();
+        let project = CppProjectConfig::load(&root).unwrap();
+        let gate = project.reviewed_checks.gate_methods.as_ref().unwrap();
+        let pilot = project.pilot_spec(&gate.pilot).unwrap();
+        let config = load_config(&root.join("contracts.toml")).unwrap();
+        let profile = &project.declared_profiles(&config)[0];
+        let args = project.profile_flags(&root, profile).unwrap();
+        let compiler = probe_compiler_identity(&discover_compiler("clang++").unwrap()).unwrap();
+        let (ast, _) = capture(&root, gate, &compiler, &args).unwrap();
+        let header = strict_contained_path(&root, &gate.header_relpath).unwrap();
+        let raw =
+            read_regular_to_string(&strict_contained_path(&root, &gate.owner_shapes).unwrap())
+                .unwrap();
+        let policy: Value = serde_json::from_str(&raw).unwrap();
+        let lower = |text: &str| lower::lower(text, gate, pilot, &ast, &header);
+        lower(&raw).unwrap();
+        let detach = policy["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|req| req["rule"] == "detach")
+            .unwrap();
+        for change in [None, Some(Value::Null), Some(json!("release"))] {
+            let mut mutant = policy.clone();
+            if let Some(rule) = change {
+                mutant["requirements"][detach]["rule"] = rule;
+            } else {
+                mutant["requirements"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(detach);
+            }
+            let error = lower(&mutant.to_string()).unwrap_err();
+            assert!(error.to_string().contains("ownership rule"), "{error}");
+        }
+    }
+
+    #[test]
     fn gate_source_matrix_and_negative_controls() {
         if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
             return;
@@ -435,6 +485,11 @@ mod tests {
             assert_eq!(
                 report["evidence"]["deleted_copy"]["move_constructible"],
                 true
+            );
+            assert_eq!(
+                report["evidence"]["owner_policy_sha256"],
+                sha256_file(&strict_contained_path(&root, &gate_cfg.owner_shapes).unwrap())
+                    .unwrap()
             );
             let checked = &report["antt_receipt"]["dual_kernel"];
             assert_eq!(

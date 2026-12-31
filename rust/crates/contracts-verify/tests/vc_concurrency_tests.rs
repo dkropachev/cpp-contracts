@@ -103,8 +103,8 @@ fn verify_safety_with_real_antt(
             assert!(
                 rep.antt_theorem_tiers
                     .values()
-                    .all(|t| *t == AnTTDischargeTier::KernelOmegaLinear),
-                "VC-8 safety theorems should discharge via Tier 1 kernel `omega linear`: {:?}",
+                    .all(|t| *t == AnTTDischargeTier::KernelInteger),
+                "VC-8 safety theorems require kernel-checked integer proofs: {:?}",
                 rep.antt_theorem_tiers
             );
         }

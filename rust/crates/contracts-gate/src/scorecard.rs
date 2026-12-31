@@ -2149,7 +2149,16 @@ pub fn compare_scorecards(
     }
 
     let (now, prior) = (&current.adequacy, &baseline.adequacy);
-    if now.accepted < prior.accepted
+    if now.candidates < prior.candidates
+        || now.candidates.saturating_sub(now.approvals)
+            > prior.candidates.saturating_sub(prior.approvals)
+        || now
+            .required_mutations
+            .saturating_sub(now.detected_mutations)
+            > prior
+                .required_mutations
+                .saturating_sub(prior.detected_mutations)
+        || now.accepted < prior.accepted
         || now.approvals < prior.approvals
         || now.stale_approvals > prior.stale_approvals
         || now.source_proved < prior.source_proved
@@ -2904,6 +2913,18 @@ mod tests {
         assert!(md.contains("1. Breadth"));
         assert!(md.contains("2. Depth (L2)"));
         assert!(md.contains("0 / 0"));
+
+        let mut approved = card.clone();
+        approved.adequacy.candidates = 1;
+        approved.adequacy.approvals = 1;
+        approved.adequacy.detected_mutations = 1;
+        approved.adequacy.required_mutations = 1;
+        let mut uncovered = approved.clone();
+        uncovered.adequacy.required_mutations += 1;
+        assert!(!compare_scorecards(&uncovered, &approved).passed);
+        let mut pending = approved.clone();
+        pending.adequacy.candidates += 1;
+        assert!(!compare_scorecards(&pending, &approved).passed);
 
         // Baseline regression detection
         let mut worse = card.clone();

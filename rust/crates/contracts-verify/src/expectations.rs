@@ -7,34 +7,68 @@ use contracts_schema::{
 };
 use contracts_sidecar::parse_sidecar_str;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::BufReader,
+    path::Path,
+    process::Stdio,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScalarError {
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Failed(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<String> for ScalarError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
 
 pub fn profile_flags(
     root: &Path,
     e: &Expectation,
     profile: &str,
     config: &contracts_schema::ProfileConfig,
-) -> Result<Vec<String>, String> {
+    database: Option<&Path>,
+) -> Result<Vec<String>, ScalarError> {
     use contracts_frontend_cpp::compile_commands::{
         load_compile_commands, ProfileSpec, ScopeFilter,
     };
     let Binding::Function { source, .. } = &e.binding else {
-        return Err("expected function binding".into());
+        return Err(ScalarError::Invalid("expected function binding".into()));
     };
     if !config.features.is_empty()
         || !config.cfgs.is_empty()
         || !config.rustflags.is_empty()
         || config.cargo_profile.is_some()
     {
-        return Err("unsupported feature profile".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported feature profile".into(),
+        ));
     }
     let mode = config.mode.as_deref().unwrap_or_default();
     if !matches!(mode, "debug" | "dev" | "release" | "") {
-        return Err("unsupported compilation mode".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported compilation mode".into(),
+        ));
     }
     let mut flags = ProfileSpec::default_mode_flags(mode);
-    if let Some(file) = &config.compile_commands {
-        let db_path = strict_contained_path(root, file).map_err(|e| e.to_string())?;
+    let db_path = match database {
+        Some(db) => Some(db.to_owned()),
+        None => config
+            .compile_commands
+            .as_ref()
+            .map(|file| strict_contained_path(root, file))
+            .transpose()
+            .map_err(|e| e.to_string())?,
+    };
+    if let Some(db_path) = db_path {
         let scope = ScopeFilter::new(root, vec![".".into()], vec![]).map_err(|e| e.to_string())?;
         let db = load_compile_commands(&db_path, &scope).map_err(|e| e.to_string())?;
         let entries = db
@@ -43,11 +77,16 @@ pub fn profile_flags(
             .filter(|entry| entry.rel_path.as_ref() == Some(source))
             .collect::<Vec<_>>();
         let [entry] = entries.as_slice() else {
-            return Err("missing or ambiguous translation unit".into());
+            return Err(ScalarError::Unsupported(
+                "missing or ambiguous translation unit".into(),
+            ));
         };
         let mut spec = ProfileSpec::new(
             profile,
-            config.std.as_ref().ok_or("missing language standard")?,
+            config
+                .std
+                .as_ref()
+                .ok_or_else(|| ScalarError::Invalid("missing language standard".into()))?,
             mode,
             flags,
         );
@@ -71,14 +110,16 @@ fn extract(
     profile: &str,
     flags: &[String],
     mutation: Option<&str>,
-) -> Result<CfgFunction, String> {
+) -> Result<CfgFunction, ScalarError> {
     let Binding::Function {
         source,
         sidecar,
         target_id,
     } = &e.binding
     else {
-        return Err("missing transition correspondence".into());
+        return Err(ScalarError::Unsupported(
+            "missing transition correspondence".into(),
+        ));
     };
     let src = strict_contained_path(root, source).map_err(|err| err.to_string())?;
     let spec = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
@@ -95,10 +136,14 @@ fn extract(
         })
         .collect::<Vec<_>>();
     let [target] = matches.as_slice() else {
-        return Err("missing or ambiguous target/profile binding".into());
+        return Err(ScalarError::Unsupported(
+            "missing or ambiguous target/profile binding".into(),
+        ));
     };
     if !target.models().is_empty() {
-        return Err("untranslated model clauses".into());
+        return Err(ScalarError::Unsupported(
+            "untranslated model clauses".into(),
+        ));
     }
     let before = sha256_file(&src).map_err(|err| err.to_string())?;
     use contracts_exec::llvm_ir::extract::{
@@ -132,27 +177,37 @@ fn extract(
     } else {
         before.clone()
     };
-    let ast = cmd
+    // Keep the AST on a pipe and let Clang write diagnostics independently.
+    // Dropping the reader before wait also unblocks Clang on a parse failure.
+    let diagnostics = temp.path().join("diagnostics");
+    let mut child = cmd
         .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
         .arg(&src)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?)
+        .spawn()
         .map_err(|err| err.to_string())?;
-    if !ast.status.success() {
-        return Err(format!(
+    let reader = BufReader::new(child.stdout.take().expect("piped Clang output"));
+    let summaries = contracts_frontend_cpp::exits::extract_from_reader(root, reader, &[*target]);
+    if !child.wait().map_err(|e| e.to_string())?.success() {
+        let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
+        return Err(ScalarError::Failed(format!(
             "compilation failed: {}",
-            String::from_utf8_lossy(&ast.stderr)
-        ));
+            String::from_utf8_lossy(&stderr)
+        )));
     }
-    let mut summaries =
-        contracts_frontend_cpp::exits::extract_from_reader(root, ast.stdout.as_slice(), &[*target])
-            .map_err(|err| err.to_string())?;
-    let summary = summaries.remove(target_id).ok_or("unmatched definition")?;
+    let summary = summaries
+        .map_err(|err| err.to_string())?
+        .remove(target_id)
+        .ok_or_else(|| ScalarError::Unsupported("unmatched definition".into()))?;
     if sha256_file(&src).map_err(|err| err.to_string())? != before {
-        return Err("source changed during extraction".into());
+        return Err(ScalarError::Invalid(
+            "source changed during extraction".into(),
+        ));
     }
     let mut cfg = summary
         .lower_definition(target, profile, &input_sha)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| ScalarError::Unsupported(err.to_string()))?;
     let deps = read_regular_to_string(&depfile).map_err(|e| e.to_string())?;
     let mut closure = std::collections::BTreeMap::new();
     let mut found = false;
@@ -165,13 +220,15 @@ fn extract(
             continue;
         }
         if !path.is_absolute() {
-            return Err(format!("unresolved dependency {dep}"));
+            return Err(ScalarError::Invalid(format!("unresolved dependency {dep}")));
         }
         let resolved = path.canonicalize().map_err(|e| e.to_string())?;
         closure.insert(dep, sha256_file(&resolved).map_err(|e| e.to_string())?);
     }
     if !found {
-        return Err("translation unit absent from dependency closure".into());
+        return Err(ScalarError::Invalid(
+            "translation unit absent from dependency closure".into(),
+        ));
     }
     let key = contracts_schema::canonical_json_sha256(&(
         e,
@@ -187,17 +244,35 @@ fn extract(
         .insert("expectation.inputs".into(), key);
     cfg.contract =
         parse_sidecar_contract_for_cfg(&cfg, target, None).map_err(|errors| errors.join(", "))?;
-    cfg.seal().map_err(|err| err.to_string())
+    cfg.seal()
+        .map_err(|err| ScalarError::Invalid(err.to_string()))
 }
 
 fn total(cfg: &CfgFunction) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut todo = vec![cfg.entry_block];
-    while let Some(id) = todo.pop() {
-        if !visited.insert(id) {
+    // The specification interprets a parameter as its entry value. The
+    // implementation uses its latest SSA value in postconditions. Require
+    // the two to coincide and keep the symbolic return value independent.
+    let params: BTreeSet<_> = cfg.params.iter().map(|p| p.name.as_str()).collect();
+    if params.contains("result") || params.len() != cfg.params.len() {
+        return false;
+    }
+    let blocks: BTreeMap<_, _> = cfg.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    let mut todo = vec![(cfg.entry_block, false)];
+    while let Some((id, leaving)) = todo.pop() {
+        if leaving {
+            active.remove(&id);
+            done.insert(id);
             continue;
         }
-        let Some(b) = cfg.blocks.iter().find(|b| b.id == id) else {
+        if done.contains(&id) {
+            continue;
+        }
+        if !active.insert(id) {
+            return false;
+        }
+        let Some(b) = blocks.get(&id) else {
             return false;
         };
         if b.loop_header.is_some()
@@ -208,20 +283,32 @@ fn total(cfg: &CfgFunction) -> bool {
                     | CfgTerminator::Goto { .. }
                     | CfgTerminator::Switch { .. }
             )
-            || b.statements
+            || b.phis
                 .iter()
-                .any(|s| !matches!(s, CfgStmt::Assign { .. } | CfgStmt::Assert { .. }))
+                .any(|phi| params.contains(phi.target.name.as_str()))
+            || b.statements.iter().any(|s| match s {
+                CfgStmt::Assign { target, .. } => params.contains(target.name.as_str()),
+                CfgStmt::Assert { .. } => false,
+                _ => true,
+            })
         {
             return false;
         }
-        for next in b.successors() {
-            if next <= id {
-                return false;
-            }
-            todo.push(next);
-        }
+        todo.push((id, true));
+        todo.extend(b.successors().into_iter().map(|next| (next, false)));
     }
     true
+}
+
+#[derive(Debug, Default)]
+pub struct ScalarCheck {
+    pub satisfiable: bool,
+    pub non_vacuous: bool,
+    pub implication_proved: bool,
+    pub source_proved: bool,
+    pub unsupported: bool,
+    pub gaps: Vec<String>,
+    pub evidence: Value,
 }
 
 pub fn check(
@@ -230,68 +317,126 @@ pub fn check(
     profile: &str,
     flags: &[String],
     prove: bool,
-) -> Result<Value, String> {
+) -> Result<ScalarCheck, ScalarError> {
     let cfg = extract(root, e, profile, flags, None)?;
     if !total(&cfg) {
-        return Err("unsupported transition or non-total control flow".into());
+        return Err(ScalarError::Unsupported(
+            "requires total scalar control flow with immutable parameters and a distinct result"
+                .into(),
+        ));
     }
     let vcs = vcgen::expectation_conditions(&cfg, e)?;
-    let mut witnesses = vec![];
+    let mut report = ScalarCheck::default();
+    let mut witnesses = BTreeMap::new();
     let mut proofs = vec![];
     for vc in vcs {
+        let witness = matches!(
+            vc.description.as_str(),
+            "reachable" | "non-vacuous" | "consistent"
+        );
+        if !witness && !prove {
+            continue;
+        }
         let outcome = solve_vc(&vc, &Default::default());
-        match vc.description.as_str() {
-            "reachable" | "non-vacuous" | "consistent" => match outcome {
-                VcOutcome::Refuted(cex) if verify_counterexample_against_vc(&vc, &cex) => {
-                    witnesses.push(cex)
+        match outcome {
+            VcOutcome::Refuted(cex) => {
+                if !verify_counterexample_against_vc(&vc, &cex) {
+                    return Err(ScalarError::Invalid(format!(
+                        "invalid {} counterexample",
+                        vc.description
+                    )));
                 }
-                _ => return Err(format!("missing checked {} witness", vc.description)),
-            },
-            _ if !prove => continue,
-            _ => match outcome {
-                VcOutcome::Proved(_) => proofs.push(VcResult { vc, outcome }),
-                VcOutcome::Refuted(cex) if verify_counterexample_against_vc(&vc, &cex) => {
-                    return Err(format!("{} refuted: {}", vc.description, json!(cex)))
+                if witness {
+                    witnesses.insert(vc.description, cex);
+                } else {
+                    report
+                        .gaps
+                        .push(format!("{} refuted: {}", vc.description, json!(cex)));
                 }
-                _ => return Err(format!("{} unproved", vc.description)),
-            },
+            }
+            VcOutcome::Proved(_) if !witness => proofs.push(VcResult { vc, outcome }),
+            _ => {
+                report.unsupported |= matches!(
+                    outcome,
+                    VcOutcome::Unsupported { .. } | VcOutcome::Unknown { .. }
+                );
+                report.gaps.push(if witness {
+                    format!("missing checked {} witness", vc.description)
+                } else {
+                    format!("{} unproved", vc.description)
+                });
+            }
         }
     }
+    report.satisfiable =
+        witnesses.contains_key("reachable") && witnesses.contains_key("consistent");
+    report.non_vacuous = witnesses.contains_key("non-vacuous");
+    report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses});
     if !prove {
-        return Ok(json!({"witnesses":witnesses}));
+        return Ok(report);
     }
     let runner = AnTTRunner::discover().map_err(|err| err.to_string())?;
     let implementation = verify_cfg_function_with_antt(&cfg, &Default::default(), &runner)
         .map_err(|err| err.to_string())?;
-    if implementation.to_target_verdict().proof_status != ProofStatus::Proved
-        || !implementation
+    let status = implementation.overall_status;
+    if status == ProofStatus::ToolError
+        || (status == ProofStatus::Proved
+            && implementation.to_target_verdict().proof_status != ProofStatus::Proved)
+    {
+        return Err(ScalarError::Invalid(
+            "invalid implementation proof receipt".into(),
+        ));
+    }
+    report.source_proved = status == ProofStatus::Proved
+        && implementation
             .vc_results
             .iter()
-            .any(|r| r.vc.kind == VcKind::Postcondition)
-    {
-        return Err(format!(
-            "implementation {:?}: {}",
-            implementation.overall_status,
+            .any(|r| r.vc.kind == VcKind::Postcondition);
+    if report.source_proved {
+        report.evidence["implementation"] = json!(implementation.antt_receipt);
+    } else {
+        report.unsupported |= matches!(status, ProofStatus::Unsupported | ProofStatus::Unproved);
+        report.gaps.push(format!(
+            "implementation {status:?}: {}",
             json!(implementation.counterexamples)
         ));
     }
-    let project =
-        build_vc_antt_project("expectation", &cfg, &proofs).map_err(|err| err.to_string())?;
-    let receipt = runner
-        .verify_project(&project.project)
-        .map_err(|err| err.to_string())?;
-    if !crate::vc::receipt_matches_vcs(
-        Some(&project.project),
-        &implementation.cfg_fingerprint,
-        &proofs,
-        &receipt,
-    ) {
-        return Err("kernel receipt does not match implication and domain".into());
+
+    // A source counterexample does not invalidate an independently proved
+    // implication. Conversely, a refuted implication retains the source proof.
+    if matches!(proofs.as_slice(), [domain, implication] if domain.vc.description == "domain" && implication.vc.description == "implication")
+    {
+        let project = match build_vc_antt_project("expectation", &cfg, &proofs) {
+            Ok(project) => project,
+            Err(crate::VerifyError::Unsupported { reason, .. }) => {
+                report.unsupported = true;
+                report.gaps.push(reason);
+                return Ok(report);
+            }
+            Err(err) => return Err(ScalarError::Invalid(err.to_string())),
+        };
+        let receipt = runner
+            .verify_project(&project.project)
+            .map_err(|err| err.to_string())?;
+        if !crate::vc::receipt_matches_vcs(
+            Some(&project.project),
+            &implementation.cfg_fingerprint,
+            &proofs,
+            &receipt,
+        ) {
+            return Err(ScalarError::Invalid(
+                "kernel receipt does not match implication and domain".into(),
+            ));
+        }
+        report.implication_proved = report.satisfiable && report.non_vacuous;
+        report.evidence["conditions"] = json!(proofs);
+        report.evidence["expectation"] = json!(receipt);
+    } else if report.gaps.is_empty() {
+        return Err(ScalarError::Invalid(
+            "missing domain or implication condition".into(),
+        ));
     }
-    Ok(
-        json!({"cfg":implementation.cfg_fingerprint,"witnesses":witnesses,
-        "implementation":implementation.antt_receipt,"conditions":proofs,"expectation":receipt}),
-    )
+    Ok(report)
 }
 
 /// Run after the unchanged source and contract have passed. An implementation
@@ -302,7 +447,7 @@ pub fn mutate(
     profile: &str,
     flags: &[String],
     path: &str,
-) -> Result<Value, String> {
+) -> Result<Value, ScalarError> {
     use contracts_sidecar::{parse_contract_expr, ClausePhase};
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -311,7 +456,9 @@ pub fn mutate(
         after: String,
     }
     let Binding::Function { source, .. } = &e.binding else {
-        return Err("unsupported transition mutation".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported transition mutation".into(),
+        ));
     };
     let read = |name: &str| {
         strict_contained_path(root, name)
@@ -324,12 +471,14 @@ pub fn mutate(
         || edit.before == edit.after
         || original.matches(&edit.before).count() != 1
     {
-        return Err("stale or ambiguous mutation".into());
+        return Err(ScalarError::Invalid("stale or ambiguous mutation".into()));
     }
     let changed = original.replacen(&edit.before, &edit.after, 1);
     let mut cfg = extract(root, e, profile, flags, Some(&changed))?;
     if !total(&cfg) {
-        return Err("unsupported mutant control flow".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported mutant control flow".into(),
+        ));
     }
     let env = build_contract_env_from_cfg(&cfg);
     cfg.contract.requires = e
@@ -345,11 +494,15 @@ pub fn mutate(
     let report =
         verify_cfg_function(&cfg, &VcVerifyOptions::default()).map_err(|e| e.to_string())?;
     if !report.unsupported_constructs.is_empty() || !report.unknown_reasons.is_empty() {
-        return Err("unsupported mutant verification".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported mutant verification".into(),
+        ));
     }
     for r in &report.vc_results {
         if r.vc.kind != VcKind::Postcondition && !r.outcome.is_proved() {
-            return Err("mutant safety obligations incomplete".into());
+            return Err(ScalarError::Failed(
+                "mutant safety obligations incomplete".into(),
+            ));
         }
     }
     for r in &report.vc_results {
@@ -362,12 +515,18 @@ pub fn mutate(
             }
         }
     }
-    Err("mutation survived".into())
+    Err(ScalarError::Failed("mutation survived".into()))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct TransitionWitnesses {
+    pub satisfying: Option<BTreeMap<String, ConcreteValue>>,
+    pub non_vacuity: Option<BTreeMap<String, ConcreteValue>>,
 }
 
 /// Search for models of the specification alone. These witnesses cannot
 /// establish reachability in any particular program or temporal progress.
-pub fn transition_witnesses(e: &Expectation) -> Result<Value, String> {
+pub fn transition_witnesses(e: &Expectation) -> Result<TransitionWitnesses, String> {
     use contracts_ir::{OverflowMode, SharedExpr};
     use contracts_sidecar::{parse_contract_expr, ClausePhase};
     fn lower(expr: &SharedExpr) -> Result<VcExpr, String> {
@@ -463,8 +622,11 @@ pub fn transition_witnesses(e: &Expectation) -> Result<Value, String> {
             _ => continue,
         }
         if yes.is_some() && no.is_some() {
-            return Ok(json!({"satisfying":yes,"non_vacuity":no}));
+            break;
         }
     }
-    Err("missing satisfying or non-vacuity witness for transition".into())
+    Ok(TransitionWitnesses {
+        satisfying: yes,
+        non_vacuity: no,
+    })
 }

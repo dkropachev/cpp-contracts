@@ -177,6 +177,7 @@ pub fn run_gate<W1: Write, W2: Write>(
 
     let contracts_root = resolve_contracts_root(cli, &root);
     let mut req = CoverageGateRequest::for_repo(root.clone());
+    req.expectation_baseline = contracts_gate::expectations::baseline_path();
     req.contracts_dir = cli.contracts_dir.clone();
     let _ = args.all_profiles;
     req.require_all_profiles = true;

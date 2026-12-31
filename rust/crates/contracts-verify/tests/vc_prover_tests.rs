@@ -220,8 +220,8 @@ int32_t classify_switch(int32_t mode) {
     assert!(
         rep.antt_theorem_tiers
             .values()
-            .all(|t| *t == AnTTDischargeTier::KernelOmegaLinear),
-        "clamp VCs should discharge via kernel-checked `omega linear`: {:?}",
+            .all(|t| *t == AnTTDischargeTier::KernelInteger),
+        "clamp VCs require a kernel-checked integer proof: {:?}",
         rep.antt_theorem_tiers
     );
 

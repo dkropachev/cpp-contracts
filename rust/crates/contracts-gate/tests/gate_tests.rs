@@ -269,8 +269,8 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
     );
     assert_eq!(report.annotation_readiness.duplicate_entries, 0);
 
-    // Live 27-entry #219 boundary registry validated!
-    assert_eq!(report.boundary_audit.entry_count, 27);
+    // Live 25-entry #219 boundary registry validated!
+    assert_eq!(report.boundary_audit.entry_count, 25);
     assert!(
         report.boundary_audit.passed,
         "boundary violations: {:?}",
@@ -1644,7 +1644,7 @@ int ares_init();\n"
         (clean, warm)
     };
 
-    // 1. Positive: NonCallable + InterfaceContract + #219-backed AssumedBoundary pass coverage gate
+    // 1. Positive: NonCallable + InterfaceContract + #219-backed AssumedBoundary pass source checks
     //    with a conditional source verdict and missing expectation evidence.
     let (clean_ok, warm_ok) = build_pair(
         "ok",

@@ -2874,10 +2874,11 @@ fn collect_shared_ident_order(expr: &SharedExpr, out: &mut Vec<String>) {
 
 /// Lower the specification in a fresh symbolic state. In particular, no facts
 /// about the implementation or its return expression enter the implication.
-pub fn expectation_conditions(
+pub(crate) fn expectation_conditions(
     cfg: &CfgFunction,
     e: &contracts_schema::expectations::Expectation,
-) -> Result<Vec<VerificationCondition>, String> {
+) -> Result<Vec<VerificationCondition>, crate::expectations::ScalarError> {
+    use crate::expectations::ScalarError;
     let scalar = |ty: &SharedType| {
         matches!(
             ty,
@@ -2891,7 +2892,9 @@ pub fn expectation_conditions(
         || !scalar(&cfg.return_type)
         || !cfg.params.iter().all(|p| scalar(&p.ty))
     {
-        return Err("requires a scalar contract with a normal result".into());
+        return Err(ScalarError::Unsupported(
+            "requires a scalar contract with a normal result".into(),
+        ));
     }
     let env = build_contract_env_from_cfg(cfg);
     let parse = |text: &str, phase| {
@@ -2944,7 +2947,9 @@ pub fn expectation_conditions(
     let property = parse(&e.property, ClausePhase::Ensures)?;
     let goal = ctx.lower_expr(&property, &mut state, true, false, Some(&result));
     if !ctx.unsupported.is_empty() {
-        return Err("unsupported specification expression".into());
+        return Err(ScalarError::Unsupported(
+            "unsupported specification expression".into(),
+        ));
     }
     // A model refuting false witnesses a feasible trigger. A model refuting
     // the property without the postcondition rules out tautological goals.

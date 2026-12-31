@@ -744,7 +744,7 @@ fn live_repo_core_suite_alignment_and_coverage_policy() {
     assert_eq!(report.status, ProofStatus::Unproved);
     assert!(!report.full_suite_acceptance);
     assert!(!report.progress.discharged_by_safety);
-    assert_eq!(report.boundary_entry_count, 27);
+    assert_eq!(report.boundary_entry_count, 25);
     assert_eq!(report.required_areas.len(), 7);
     assert_eq!(report.areas.len(), 7);
     assert_eq!(

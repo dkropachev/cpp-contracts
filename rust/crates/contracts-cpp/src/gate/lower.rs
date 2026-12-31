@@ -10,7 +10,7 @@ fn children(n: &Value) -> &[Value] {
     n["inner"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn unique<'a>(parent: &'a Value, kind: &str, name: &str) -> Result<&'a Value> {
+pub(super) fn unique<'a>(parent: &'a Value, kind: &str, name: &str) -> Result<&'a Value> {
     let mut found = children(parent)
         .iter()
         .filter(|n| n["kind"] == kind && n["name"] == name);
@@ -148,7 +148,7 @@ fn translate(shape: &str) -> Result<String> {
 }
 
 pub(super) fn lower(
-    root: &Path,
+    policy_json: &str,
     cfg: &GateMethodsCheckConfig,
     pilot: &PilotSpec,
     ast: &[u8],
@@ -238,6 +238,6 @@ pub(super) fn lower(
             .ok_or_else(|| fail("empty gate method"))?;
         terms.insert(anchor.name.clone(), term);
     }
-    let effects = super::owner::lower(root, cfg, &gate, &templates, header, &mut terms)?;
+    let effects = super::owner::lower(policy_json, &gate, &templates, header, &mut terms)?;
     Ok((terms, effects))
 }

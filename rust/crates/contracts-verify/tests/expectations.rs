@@ -1,5 +1,5 @@
 use contracts_schema::expectations::{Binding, Expectation};
-use contracts_verify::expectations::check;
+use contracts_verify::expectations::{check, mutate, profile_flags, ScalarError};
 use std::fs;
 
 fn example() -> (tempfile::TempDir, Expectation) {
@@ -44,9 +44,12 @@ int c_limit(int x);
 fn independent_implication_and_domain_controls() {
     let (repo, mut e) = example();
     let verify = |e: &Expectation, prove| check(repo.path(), e, "dev", &[], prove);
-    verify(&e, false).unwrap();
+    assert!(verify(&e, false).unwrap().gaps.is_empty());
     if contracts_antt::AnTTRunner::discover().is_ok() {
-        let receipt = verify(&e, true).unwrap();
+        let result = verify(&e, true).unwrap();
+        assert!(result.gaps.is_empty());
+        assert!(result.implication_proved && result.source_proved);
+        let receipt = result.evidence;
         assert_eq!(
             receipt["expectation"]["dual_kernel"]["axioms_none_count"],
             2
@@ -57,13 +60,29 @@ fn independent_implication_and_domain_controls() {
         );
     }
     e.trigger = "x < 0 && x > 0".into();
-    assert!(verify(&e, false).unwrap_err().contains("reachable"));
+    assert!(verify(&e, false)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|gap| gap.contains("reachable")));
     e.trigger = "x > 0".into();
     e.property = "x > 0".into();
-    assert!(verify(&e, false).unwrap_err().contains("non-vacuous"));
+    assert!(verify(&e, false)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|gap| gap.contains("non-vacuous")));
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        assert!(matches!(verify(&e, true), Err(ScalarError::Invalid(_))));
+        return;
+    }
     e.trigger = "x >= -1".into();
     e.property = "result == x".into();
-    assert!(verify(&e, true).unwrap_err().contains("domain refuted"));
+    assert!(verify(&e, true)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|gap| gap.contains("domain refuted")));
     e.trigger = "x > 0".into();
     let p = repo.path().join("limit.cc.contracts.hpp");
     fs::write(
@@ -73,26 +92,165 @@ fn independent_implication_and_domain_controls() {
             .replace("result == x", "result >= 0"),
     )
     .unwrap();
-    assert!(verify(&e, true)
-        .unwrap_err()
-        .contains("implication refuted"));
+    let result = verify(&e, true).unwrap();
+    assert!(result
+        .gaps
+        .iter()
+        .any(|gap| gap.contains("implication refuted")));
+    assert!(result.satisfiable && result.non_vacuous);
+    assert!(result.source_proved && !result.implication_proved && !result.unsupported);
+    fs::write(
+        &p,
+        fs::read_to_string(&p)
+            .unwrap()
+            .replace("result >= 0", "result == x"),
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("limit.cc"),
+        "int limit(int x) { return 0; }",
+    )
+    .unwrap();
+    let result = verify(&e, true).unwrap();
+    assert!(result.implication_proved && !result.source_proved && !result.unsupported);
 }
 
 #[test]
 fn mutation_requires_checked_behavioral_refutation() {
     let (repo, e) = example();
+    fs::write(repo.path().join("edit.json"), "{").unwrap();
+    assert!(matches!(
+        mutate(repo.path(), &e, "dev", &[], "edit.json"),
+        Err(ScalarError::Invalid(_))
+    ));
     let run = |after: &str| {
         let edit = serde_json::json!({"before":"return x;","after":after});
         fs::write(repo.path().join("edit.json"), edit.to_string()).unwrap();
-        contracts_verify::expectations::mutate(repo.path(), &e, "dev", &[], "edit.json")
+        mutate(repo.path(), &e, "dev", &[], "edit.json")
     };
     let detected = run("return 0;").unwrap();
     assert!(detected["counterexample"].is_object());
-    assert!(run("return (x);").unwrap_err().contains("survived"));
-    assert!(run("return x;").unwrap_err().contains("stale"));
-    assert!(run("return ;").unwrap_err().contains("compilation failed"));
+    assert!(
+        matches!(run("return (x);"), Err(ScalarError::Failed(reason)) if reason.contains("survived"))
+    );
+    assert!(
+        matches!(run("return x;"), Err(ScalarError::Invalid(reason)) if reason.contains("stale"))
+    );
+    assert!(
+        matches!(run("return ;"), Err(ScalarError::Failed(reason)) if reason.contains("compilation failed"))
+    );
     assert_eq!(
         fs::read_to_string(repo.path().join("limit.cc")).unwrap(),
         "int limit(int x) { return x; }\n"
     );
+}
+
+#[test]
+fn streamed_functions_do_not_invent_global_values_or_callee_effects() {
+    let (repo, e) = example();
+    for implementation in [
+        "extern const int outside; return outside;",
+        "return sizeof(int);",
+        r#"return "fixed"[0];"#,
+        "extern int compute(int); return compute(x);",
+    ] {
+        let source = format!("int limit(int x) {{ {implementation} }}\n");
+        fs::write(repo.path().join("limit.cc"), source).unwrap();
+        let reason = check(repo.path(), &e, "dev", &[], false).unwrap_err();
+        assert!(
+            reason
+                .to_string()
+                .contains("missing translation unit context"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn immutable_parameters_and_acyclic_control_flow() {
+    let (repo, e) = example();
+    let run = |body: &str| {
+        fs::write(
+            repo.path().join("limit.cc"),
+            format!("int limit(int x) {{ {body} }}\n"),
+        )
+        .unwrap();
+        check(repo.path(), &e, "dev", &[], false)
+    };
+    assert!(
+        matches!(run("x = 0; return x;"), Err(ScalarError::Unsupported(reason)) if reason.contains("immutable parameters"))
+    );
+    assert!(matches!(
+        run("while (x) {} return x;"),
+        Err(ScalarError::Unsupported(_))
+    ));
+    let merged = run("int y; if (x) y = x; else y = 0; return y;").unwrap();
+    assert!(merged.gaps.is_empty());
+}
+
+#[test]
+fn matching_location_and_short_name_cannot_replace_scope() {
+    let (repo, e) = example();
+    let sidecar = repo.path().join("limit.cc.contracts.hpp");
+    let source = repo.path().join("limit.cc");
+    let original = "namespace a { int limit(int x) { return x; } }\n";
+    let offset = original.find("limit").unwrap();
+    fs::write(&source, original).unwrap();
+    fs::write(
+        &sidecar,
+        fs::read_to_string(&sidecar)
+            .unwrap()
+            .replace("target limit(", "target a::limit(")
+            .replace("\"column\":5", &format!("\"column\":{}", offset + 1))
+            .replace("\"offset\":4", &format!("\"offset\":{offset}")),
+    )
+    .unwrap();
+    let run = || check(repo.path(), &e, "dev", &[], false);
+    assert!(run().unwrap().gaps.is_empty());
+    fs::write(source, original.replace("namespace a", "namespace b")).unwrap();
+    assert!(
+        matches!(run(), Err(ScalarError::Unsupported(reason)) if reason.contains("identity differs"))
+    );
+}
+
+#[test]
+fn effective_compilation_database_selects_the_live_definition() {
+    let (repo, e) = example();
+    let root = repo.path();
+    let db = root.join("override.json");
+    let source = root.join("limit.cc");
+    fs::write(
+        &source,
+        "int limit(int x) {\n#ifdef OVERRIDE\nx = 0;\n#endif\nreturn x; }",
+    )
+    .unwrap();
+    fs::write(&db, serde_json::json!([{"directory":root,"file":source,"arguments":["clang++","-DOVERRIDE","-c",source]}]).to_string()).unwrap();
+    let config = serde_json::from_value(serde_json::json!({"std":"c++20","mode":"dev"})).unwrap();
+    let run = |database| {
+        let flags = profile_flags(root, &e, "dev", &config, database).unwrap();
+        check(root, &e, "dev", &flags, false)
+    };
+    assert!(run(None).unwrap().gaps.is_empty());
+    assert!(
+        matches!(run(Some(&db)), Err(ScalarError::Unsupported(reason)) if reason.contains("immutable parameters"))
+    );
+}
+
+#[test]
+fn transition_search_retains_each_witness_independently() {
+    use contracts_schema::expectations::Sort;
+    use contracts_verify::expectations::transition_witnesses;
+    let (_repo, mut e) = example();
+    e.binding = Binding::Transition {
+        variables: [("flag".into(), Sort::Bool)].into(),
+        operations: vec!["step".into()],
+        fairness: vec![],
+    };
+    e.trigger = "flag".into();
+    e.property = "flag".into();
+    let result = transition_witnesses(&e).unwrap();
+    assert!(result.satisfying.is_some() && result.non_vacuity.is_none());
+    e.property = "!flag".into();
+    let result = transition_witnesses(&e).unwrap();
+    assert!(result.satisfying.is_none() && result.non_vacuity.is_some());
 }

@@ -404,7 +404,53 @@ pub fn lower_cpp_file_to_cfg(
     lower_clang_ast_json_to_cfg(&ast, &source_str, options)
 }
 
-/// The caller already resolved the definition by file, line, column and byte offset.
+/// A streamed declaration lacks the translation unit's global initializers,
+/// record layouts and callee summaries. Keep those dependencies explicit.
+/// Treating them as free inputs can produce impossible counterexamples.
+pub(crate) fn check_definition_context(node: &Value) -> Result<(), CppFrontendError> {
+    use std::collections::BTreeSet;
+
+    let mut locals = BTreeSet::new();
+    let mut references = BTreeSet::new();
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        match n["kind"].as_str().unwrap_or_default() {
+            "ParmVarDecl" | "VarDecl" if n.get("storageClass").is_none() => {
+                if let Some(id) = n["id"].as_str() {
+                    locals.insert(id);
+                }
+            }
+            "DeclRefExpr" => {
+                let id = n["referencedDecl"]["id"].as_str().ok_or_else(|| {
+                    CppFrontendError::Ir("unresolved declaration reference".into())
+                })?;
+                references.insert(id);
+            }
+            kind @ ("StringLiteral"
+            | "UnaryExprOrTypeTraitExpr"
+            | "CXXConstructExpr"
+            | "CallExpr"
+            | "CXXOperatorCallExpr"
+            | "CXXMemberCallExpr") => {
+                return Err(CppFrontendError::Ir(format!(
+                    "missing translation unit context for {kind}"
+                )));
+            }
+            _ => {}
+        }
+        if let Some(children) = n["inner"].as_array() {
+            pending.extend(children);
+        }
+    }
+    if !references.is_subset(&locals) {
+        return Err(CppFrontendError::Ir(
+            "missing translation unit context for external declaration".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The streaming matcher checked the definition context and declaration identity.
 /// Clang may elide its file name relative to the preceding streamed declaration.
 pub(crate) fn lower_definition(
     node: &Value,

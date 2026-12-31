@@ -249,6 +249,8 @@ pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, Gate
 #[derive(Debug, Clone)]
 pub struct CoverageGateRequest {
     pub expectation_baseline: Option<PathBuf>,
+    /// Absolute compilation database overrides supplied by the enclosing verifier.
+    pub expectation_databases: BTreeMap<String, PathBuf>,
     pub repo_root: PathBuf,
     /// Optional external `--contracts-dir` overlay holding sidecars, `boundaries.toml`,
     /// and `contracts.toml` while `repo_root` remains unmodified and read-only.
@@ -296,7 +298,8 @@ pub struct CoverageGateRequest {
 impl CoverageGateRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
-            expectation_baseline: crate::expectations::baseline_path(),
+            expectation_baseline: None,
+            expectation_databases: BTreeMap::new(),
             repo_root,
             contracts_dir: None,
             declared_profiles: BTreeMap::new(),
@@ -2314,11 +2317,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         annotation_readiness.pending > 0,
         !blockers.is_empty(),
     );
-    let expectations = crate::expectations::assess(
+    let expectations = crate::expectations::assess_with_databases(
         &req.repo_root,
         &req.declared_profiles,
         req.expectation_baseline.as_deref(),
         crate::expectations::Stage::Verify,
+        &req.expectation_databases,
     )
     .map_err(GateError::InvalidInput)?;
     if req.claimed_verdict == Some(ProofStatus::Proved) && expectations.conditional {

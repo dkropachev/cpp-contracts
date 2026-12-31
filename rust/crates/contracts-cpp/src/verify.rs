@@ -758,9 +758,15 @@ pub fn run_cpp_full_verification(
             stats,
         )
     };
+    let mut expectation_databases = BTreeMap::new();
     if let Some(dir) = builds {
         for (profile, info) in &profiles_map {
             let db = strict_contained_path(dir, &format!("{profile}/compile_commands.json"))?;
+            expectation_databases.insert(
+                profile.clone(),
+                db.canonicalize()
+                    .map_err(|e| CppError::FullVerify(e.to_string()))?,
+            );
             if info["compile_commands_sha256"] != sha256_file(&db)? {
                 return Err(CppError::FullVerify(format!(
                     "compile database changed for {profile}"
@@ -782,6 +788,12 @@ pub fn run_cpp_full_verification(
         }
     }
     if let (Some(db), Some(ref expected_sha)) = (compile_db, &compile_commands_sha256) {
+        let absolute = db
+            .canonicalize()
+            .map_err(|e| CppError::FullVerify(e.to_string()))?;
+        for profile in profiles_map.keys() {
+            expectation_databases.insert(profile.clone(), absolute.clone());
+        }
         if sha256_file(db)? != *expected_sha {
             return Err(CppError::FullVerify(
                 "compile_commands.json changed during verification".into(),
@@ -804,6 +816,8 @@ pub fn run_cpp_full_verification(
 
     // 6. Complete-coverage CI gate evaluation (#189).
     let mut gate_req = CoverageGateRequest::for_repo(repo_root.to_path_buf());
+    gate_req.expectation_databases = expectation_databases;
+    gate_req.expectation_baseline = contracts_gate::expectations::baseline_path();
     gate_req.contracts_dir = opts.contracts_dir.clone();
     gate_req.declared_profiles = cfg.profiles.clone();
     gate_req.source_roots = cfg.project.source_roots.clone();
@@ -824,6 +838,13 @@ pub fn run_cpp_full_verification(
     }
 
     let gate_report = evaluate_coverage_gate(&gate_req)?;
+    for (profile, db) in &gate_req.expectation_databases {
+        if profiles_map[profile]["compile_commands_sha256"] != sha256_file(db)? {
+            return Err(CppError::FullVerify(format!(
+                "compile database changed during expectation checks for {profile}"
+            )));
+        }
+    }
     require_same_replays(&equivalence, gate_report.equivalence.as_ref())?;
 
     let progress = gate_report.progress.clone();

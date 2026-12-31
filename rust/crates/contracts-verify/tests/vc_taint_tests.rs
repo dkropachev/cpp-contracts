@@ -351,8 +351,8 @@ void* c_alloc_frame_fixed(unsigned int wire_len);
         fixed_rep
             .antt_theorem_tiers
             .values()
-            .all(|t| *t == AnTTDischargeTier::KernelOmegaLinear),
-        "allocation bound VC should discharge via kernel-checked omega linear: {:?}",
+            .all(|t| *t == AnTTDischargeTier::KernelInteger),
+        "allocation bound VC require a kernel-checked integer proof: {:?}",
         fixed_rep.antt_theorem_tiers
     );
 

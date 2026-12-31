@@ -310,62 +310,6 @@ pub fn load_and_lint_generated_sidecars(
     Ok(by_gen_path)
 }
 
-/// Derive minimal targeted Clang `-ast-dump-filter` substrings covering all
-/// targets in one generated source file.
-fn ast_filters_for_generated_targets(
-    project: &CppProjectConfig,
-    targets: &[&TargetBlock],
-) -> BTreeSet<String> {
-    let mut filters = BTreeSet::new();
-    for t in targets {
-        let q = t.qualified_name.trim().trim_start_matches("::");
-        if let Some(extra) = project
-            .probes
-            .extra_namespace_filters
-            .iter()
-            .find(|p| !p.is_empty() && q.starts_with(p.as_str()))
-        {
-            filters.insert(extra.clone());
-            continue;
-        }
-        // Use owner class/namespace prefix when available so Clang dumps all methods cleanly.
-        let (owner, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
-        let owner_clean = owner.split('<').next().unwrap_or(&owner).trim();
-        if !owner_clean.is_empty() {
-            filters.insert(owner_clean.to_string());
-        } else {
-            let fn_clean = tail.split('<').next().unwrap_or(&tail).trim();
-            if !fn_clean.is_empty() {
-                filters.insert(fn_clean.to_string());
-            }
-        }
-    }
-    filters
-}
-
-fn target_matches_generated_filter(
-    project: &CppProjectConfig,
-    t: &TargetBlock,
-    filter: &str,
-) -> bool {
-    let q = t.qualified_name.trim().trim_start_matches("::");
-    if project
-        .probes
-        .extra_namespace_filters
-        .iter()
-        .any(|p| p == filter)
-    {
-        return q.starts_with(filter);
-    }
-    let (owner, tail) = contracts_sidecar::hygiene::split_owner_and_fn(q);
-    let owner_clean = owner.split('<').next().unwrap_or(&owner).trim();
-    if !owner_clean.is_empty() {
-        owner_clean == filter
-    } else {
-        tail.split('<').next().unwrap_or(&tail).trim() == filter
-    }
-}
-
 /// Build the dual-SHA incremental cache key (`pik:v1:...`) for one generated target,
 /// explicitly binding BOTH `generator_input_sha256` AND `generated_output_sha256`.
 #[allow(clippy::too_many_arguments)]
@@ -450,6 +394,7 @@ struct GeneratedTargetItem<'a> {
     fsm_obligation: Option<CppFsmObligation>,
     progress_obligation: Option<CppProgressObligation>,
     functional_obligation: Option<CppFunctionalObligation>,
+    functional_sha256: String,
     functional_unverified: Option<CppFunctionalUnverified>,
     unit_key: String,
     deps_sha256: String,
@@ -548,8 +493,6 @@ pub fn verify_profile(
     let mut m2_compile_units: BTreeMap<String, (String, Vec<PathBuf>)> = BTreeMap::new();
     let mut source_probes_meta: BTreeMap<String, Value> = BTreeMap::new();
     let mut violations: Vec<String> = Vec::new();
-    let mut cache_hits = 0u64;
-    let mut cache_misses = 0u64;
 
     for resolved in &resolved_list {
         let sc = sidecars_by_gen.get(&resolved.generated_path).ok_or_else(|| {
@@ -609,65 +552,51 @@ pub fn verify_profile(
         let stderr_path = tmp.path().join("gen_probe.stderr");
         std::fs::write(&probe_file, &probe_src).map_err(fail)?;
 
-        let filters = ast_filters_for_generated_targets(project, &active_targets);
-        let mut summaries = BTreeMap::new();
-        let mut deps = BTreeMap::new();
-
-        for (pass_idx, filter) in filters.iter().enumerate() {
-            let pass_targets: Vec<&TargetBlock> = active_targets
-                .iter()
-                .copied()
-                .filter(|t| target_matches_generated_filter(project, t, filter))
-                .collect();
-            if pass_targets.is_empty() {
-                continue;
-            }
-            let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
-            let mut cmd = compiler_command(&compiler);
-            cmd.args(&batch.flags);
-            for dir in &inc_dirs {
-                cmd.arg("-I").arg(dir);
-            }
-            cmd.args([
+        // Filtered declarations can omit an enclosing namespace or record,
+        // leaving the sidecar as the only source of owner identity. Stream
+        // the full TU once and match all active declarations in their scopes.
+        let stderr_file = std::fs::File::create(&stderr_path).map_err(fail)?;
+        let mut cmd = compiler_command(&compiler);
+        cmd.args(&batch.flags);
+        for dir in &inc_dirs {
+            cmd.arg("-I").arg(dir);
+        }
+        let mut child = cmd
+            .args([
                 "-Xclang",
                 "-ast-dump=json",
-                "-Xclang",
-                &format!("-ast-dump-filter={filter}"),
                 "-fsyntax-only",
-            ]);
-            if pass_idx == 0 {
-                cmd.args(["-MD", "-MT", "gen_probe", "-MF"]).arg(&dep_file);
-            }
-            let mut child = cmd
-                .arg(&probe_file)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::from(stderr_file))
-                .spawn()
-                .map_err(fail)?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| fail("failed to capture generated Clang AST stdout"))?;
-            let pass_out = extract_generated_from_reader(
-                &resolved.generated_abs_path,
-                &resolved.generated_path,
-                BufReader::new(stdout),
-                &pass_targets,
-            )
+                "-MD",
+                "-MT",
+                "gen_probe",
+                "-MF",
+            ])
+            .arg(&dep_file)
+            .arg(&probe_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
             .map_err(fail)?;
-            let status = child.wait().map_err(fail)?;
-            if !status.success() {
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                return Err(fail(format!(
-                    "Clang AST extraction failed for generated source `{}` in {profile} (filter={filter}): {stderr}",
-                    resolved.generated_path
-                )));
-            }
-            if pass_idx == 0 {
-                deps = dependencies(root, &probe_file, &dep_file, "gen_probe:")?;
-            }
-            summaries.extend(pass_out.summaries);
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| fail("failed to capture generated Clang AST stdout"))?;
+        let extraction = extract_generated_from_reader(
+            &resolved.generated_abs_path,
+            &resolved.generated_path,
+            BufReader::new(stdout),
+            &active_targets,
+        );
+        let status = child.wait().map_err(fail)?;
+        let mut summaries = extraction.map_err(fail)?.summaries;
+        if !status.success() {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(fail(format!(
+                "Clang AST extraction failed for generated source `{}` in {profile}: {stderr}",
+                resolved.generated_path
+            )));
         }
+        let deps = dependencies(root, &probe_file, &dep_file, "gen_probe:")?;
 
         // Fail closed if any active target in the sidecar was NOT found in the live Clang AST!
         for t in &active_targets {
@@ -953,10 +882,8 @@ pub fn verify_profile(
             };
 
             let mut proof_assumptions = assumptions.clone();
-            proof_assumptions.push(format!(
-                "functional-sha256:{}",
-                canonical_json_sha256(&functional_obligation)?
-            ));
+            let functional_sha256 = canonical_json_sha256(&functional_obligation)?;
+            proof_assumptions.push(format!("functional-sha256:{functional_sha256}"));
             let cache_key = build_generated_cache_key(
                 resolved,
                 t,
@@ -977,6 +904,7 @@ pub fn verify_profile(
                 fsm_obligation,
                 progress_obligation,
                 functional_obligation,
+                functional_sha256,
                 functional_unverified,
                 unit_key: unit_key.clone(),
                 deps_sha256: deps_sha256.clone(),
@@ -1003,20 +931,117 @@ pub fn verify_profile(
     let mut cached_target_entries: BTreeMap<String, CacheEntry> = BTreeMap::new();
     if let Some(store) = cache_store {
         for item in &verified_items {
+            if item.functional_obligation.is_none() {
+                continue;
+            }
             if let Some(hit) = store.lookup(&item.cache_key)? {
-                cache_hits += 1;
+                if hit.outcome != ProofStatus::Conditional {
+                    return Err(fail("unexpected generated cache outcome"));
+                }
                 cached_target_entries.insert(item.target.bind.id.clone(), hit);
-            } else {
-                cache_misses += 1;
             }
         }
-    } else {
-        cache_misses = verified_items.len() as u64;
     }
 
-    let need_live_proofs = verified_items
+    // L3 receipts cover entire same-strength batches. A neighbor can change
+    // without invalidating this target's key, so check the complete batch
+    // before crediting any member with a hit (including its L4 evidence).
+    let mut func_items: Vec<(usize, CppFunctionalObligation)> = verified_items
         .iter()
-        .any(|i| !cached_target_entries.contains_key(&i.target.bind.id));
+        .enumerate()
+        .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
+        .collect();
+    func_items.sort_by_key(|(_, o)| o.theorem_strength);
+    let mut func_chunk_receipts = Vec::new();
+    let mut func_receipt_sha_by_idx = BTreeMap::new();
+    let mut func_cache_inputs = BTreeMap::new();
+    for (chunk_idx, slice) in func_items
+        .chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength)
+        .flat_map(|group| group.chunks(GENERATED_CHUNK_SIZE))
+        .enumerate()
+    {
+        let obligations: Vec<_> = slice.iter().map(|(_, o)| o.clone()).collect();
+        let ev = json!({
+            "profile": profile,
+            "chunk": chunk_idx,
+            "kind": "generated-cpp-functional",
+            "targets": slice.iter().map(|(idx, o)| {
+                let it = &verified_items[*idx];
+                json!({
+                    "target_id": it.target.bind.id,
+                    "qualified_name": it.target.qualified_name,
+                    "contract_sha256": it.target.block_sha256,
+                    "generated_path": it.resolved.generated_path,
+                    "generated_output_sha256": it.resolved.generated_output_sha256,
+                    "dual_binding_sha256": it.resolved.dual_binding_sha256,
+                    "ast_body_sha256": it.summary.ast_body_sha256,
+                    "theorem_strength": o.theorem_strength,
+                    "functional_sha256": it.functional_sha256,
+                    "deps_sha256": it.deps_sha256,
+                    "proof_input_key": it.cache_key.key(),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let proj =
+            build_cpp_functional_project(&format!("cpp_gen_func_c{chunk_idx}"), &ev, &obligations)
+                .map_err(fail)?;
+        let batch_digest = canonical_json_sha256(&ev)?;
+        let warm = slice.iter().all(|(_, o)| {
+            cached_target_entries
+                .get(&o.target_id)
+                .is_some_and(|entry| {
+                    entry
+                        .generated_inputs
+                        .get("functional_batch_sha256")
+                        .and_then(Value::as_str)
+                        == Some(batch_digest.as_str())
+                })
+        });
+        let receipt = if warm {
+            // Store the receipt once per batch and its digest on every member.
+            let first = &cached_target_entries[&slice[0].1.target_id];
+            let saved = first
+                .generated_inputs
+                .get("functional_receipt")
+                .ok_or_else(|| fail("missing cached functional receipt"))?;
+            serde_json::from_value(saved.clone())?
+        } else {
+            runner.verify_project(&proj)?
+        };
+        crate::exits::verify_functional_receipt(&receipt, &proj)?;
+        for (position, (idx, o)) in slice.iter().enumerate() {
+            if warm {
+                let cached = &cached_target_entries[&o.target_id];
+                if cached
+                    .checks
+                    .get("source_contract_kernel")
+                    .and_then(|c| c.log_sha256.as_ref())
+                    != Some(&receipt.receipt_sha256)
+                {
+                    return Err(fail("cached target does not match functional receipt"));
+                }
+            } else {
+                cached_target_entries.remove(&o.target_id);
+                func_cache_inputs.insert(
+                    *idx,
+                    (
+                        batch_digest.clone(),
+                        if position == 0 {
+                            json!(receipt)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                );
+            }
+            func_receipt_sha_by_idx.insert(*idx, receipt.receipt_sha256.clone());
+        }
+        func_chunk_receipts.push(json!({"receipt":receipt,"inputs":ev,"obligations":obligations}));
+    }
+
+    let cache_hits = cached_target_entries.len();
+    let cache_misses = verified_items.len() - cache_hits;
+    let need_live_proofs = cache_misses > 0;
 
     // Dual-kernel AnTT L1 Exit proofs (`Cleanup.antt` + `External.antt`).
     let mut exit_chunk_receipts = Vec::new();
@@ -1103,56 +1128,6 @@ pub fn verify_profile(
     } else {
         Value::Null
     };
-
-    // Dual-kernel AnTT L3 Functional proofs (`Structured.antt` + `Bounds.antt`).
-    let func_items: Vec<(usize, CppFunctionalObligation)> = verified_items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, i)| i.functional_obligation.clone().map(|o| (idx, o)))
-        .collect();
-    let mut func_chunk_receipts = Vec::new();
-    let mut func_receipt_sha_by_idx: BTreeMap<usize, String> = BTreeMap::new();
-    if !func_items.is_empty() {
-        for (chunk_idx, slice) in func_items
-            .chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength)
-            .flat_map(|group| group.chunks(GENERATED_CHUNK_SIZE))
-            .enumerate()
-        {
-            let obligations: Vec<CppFunctionalObligation> =
-                slice.iter().map(|(_, o)| o.clone()).collect();
-            let ev = json!({
-                "profile": profile,
-                "chunk": chunk_idx,
-                "kind": "generated-cpp-functional",
-                "targets": slice.iter().map(|(item_idx, o)| {
-                    let it = &verified_items[*item_idx];
-                    json!({
-                        "target_id": o.target_id,
-                        "generated_path": it.resolved.generated_path,
-                        "dual_binding_sha256": it.resolved.dual_binding_sha256,
-                        "ast_body_sha256": o.ast_body_sha256,
-                        "family": o.family,
-                        "theorem_strength": o.theorem_strength.as_str(),
-                        "unlowered_clause_count": o.unlowered_clause_count,
-                    })
-                }).collect::<Vec<_>>(),
-            });
-            let proj = build_cpp_functional_project(
-                &format!("cpp_gen_func_c{chunk_idx}"),
-                &ev,
-                &obligations,
-            )
-            .map_err(fail)?;
-            let receipt = runner.verify_project(&proj)?;
-            verify_antt_receipt_strict(&receipt, &proj.shown_theorems, "generated functional")?;
-            let rsha = receipt.receipt_sha256.clone();
-            for (item_idx, _) in slice {
-                func_receipt_sha_by_idx.insert(*item_idx, rsha.clone());
-            }
-            func_chunk_receipts
-                .push(json!({"receipt":receipt,"inputs":ev,"obligations":obligations}));
-        }
-    }
 
     // L4 M2 Executable Preservation: authentic pinned Clang LLVM IR + x86-64 ELF64 + `Preservation.antt::refines`.
     let mut m2_tu_artifacts: BTreeMap<String, CompiledTuSummary> = BTreeMap::new();
@@ -1294,17 +1269,6 @@ pub fn verify_profile(
     let mut target_records = Vec::with_capacity(verified_items.len() + decl_items.len());
     for (idx, item) in verified_items.iter().enumerate() {
         let was_cached = cached_target_entries.contains_key(&item.target.bind.id);
-        if was_cached
-            && cached_target_entries[&item.target.bind.id]
-                .checks
-                .get("source_contract_kernel")
-                .and_then(|c| c.log_sha256.as_ref())
-                != func_receipt_sha_by_idx.get(&idx)
-        {
-            return Err(fail(
-                "cached functional theorem receipt differs from live extraction",
-            ));
-        }
         let outcome = if item.functional_unverified.is_some() {
             // Fail closed: any target with unlowered functional clauses MUST NOT claim
             // Conditional/Proved discharge or be cached as discharged.
@@ -1321,6 +1285,9 @@ pub fn verify_profile(
             if !was_cached && outcome.is_discharged() {
                 let (m2_rsha, m2_thm, m2_obl) = &m2_receipt_by_idx[&idx];
                 let func_rsha = &func_receipt_sha_by_idx[&idx];
+                let (batch_digest, receipt) = func_cache_inputs
+                    .remove(&idx)
+                    .ok_or_else(|| fail("missing functional batch for cached target"))?;
                 let verdict_sha =
                     canonical_json_sha256(&(m2_rsha, m2_thm, &item.resolved.dual_binding_sha256))?;
                 let theorem_sha =
@@ -1421,6 +1388,8 @@ pub fn verify_profile(
                         ("m2_theorem".to_string(), m2_thm.clone()),
                     ]),
                     BTreeMap::from([
+                        ("functional_batch_sha256".to_string(), json!(batch_digest)),
+                        ("functional_receipt".to_string(), receipt),
                         (
                             "generator_input_sha256".to_string(),
                             json!(item.resolved.generator_input_sha256),
@@ -1455,6 +1424,8 @@ pub fn verify_profile(
             "exit_class": item.exit_obligation.exit_class,
             "progress_tier": item.progress_obligation.as_ref().map(|p| p.tier.as_str()),
             "progress_discharged_by_safety": false,
+            "contract_sha256": item.target.block_sha256,
+            "functional_sha256": item.functional_sha256,
             "functional_family": item.functional_obligation.as_ref().map(|f| f.family.as_str()),
             "theorem_strength": item.functional_obligation.as_ref().map(|f| f.theorem_strength.as_str()),
             "unlowered_clause_count": item.functional_unverified.as_ref().map_or(0, |u| u.unlowered_clause_count),
@@ -1616,12 +1587,17 @@ pub(crate) fn replay(
     let ev = &report["evidence"];
     crate::exits::replay_functional_batches(
         &report["antt_functional_receipts"],
-        &ev["functional_verified_count"],
-        &ev["functional_semantic_vc_proved_count"],
+        &ev["targets"],
+        [
+            &ev["functional_verified_count"],
+            &ev["functional_structural_ast_audit_count"],
+            &ev["functional_semantic_vc_proved_count"],
+        ],
         profile,
+        true,
     )?;
 
-    if ev["flags"] != json!(batch.flags) {
+    if report["profile"] != profile || ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "generated source flags changed in {profile}, repeat extraction"
         )));
@@ -1649,6 +1625,56 @@ pub(crate) fn replay(
                 live.dual_binding_sha256
             )));
         }
+    }
+
+    // Join the outer target records to live source bindings and active sidecar
+    // blocks. Swapping both the kernel batch and its target records must fail.
+    let mut active = BTreeMap::new();
+    for live in &live_resolved {
+        let raw = read_regular_to_string(&strict_contained_path(root, &live.sidecar_path)?)?;
+        let sc = parse_sidecar_str(&live.sidecar_path, &raw, Some(&live.generated_path))?;
+        for t in sc.target_blocks {
+            if t.status == AnnotationStatus::Ready
+                && (t.effective_profiles.is_empty()
+                    || t.effective_profiles.iter().any(|p| p == profile))
+                && active.insert(t.bind.id.clone(), (live, t)).is_some()
+            {
+                return Err(fail("duplicate active generated target"));
+            }
+        }
+    }
+    for record in ev["targets"]
+        .as_array()
+        .expect("checked during batch replay")
+    {
+        let id = record["target_id"]
+            .as_str()
+            .ok_or_else(|| fail("missing generated target ID"))?;
+        let (live, t) = active
+            .remove(id)
+            .ok_or_else(|| fail(format!("unexpected generated target {id}")))?;
+        let outcome_matches = match record["outcome"].as_str() {
+            Some("conditional") => record["theorem_strength"].is_string(),
+            Some("unproved" | "unsupported") => record["theorem_strength"].is_null(),
+            None => record["decl_kind"].is_string() && record["theorem_strength"].is_null(),
+            _ => false,
+        };
+        if !outcome_matches
+            || record["generated_path"] != live.generated_path
+            || record["dual_binding_sha256"] != live.dual_binding_sha256
+            || record["generated_output_sha256"] != live.generated_output_sha256
+            || record["generator_input_sha256"] != live.generator_input_sha256
+            || record["qualified_name"] != t.qualified_name
+            || (!record["theorem_strength"].is_null()
+                && (record["contract_sha256"] != t.block_sha256
+                    || record["deps_sha256"]
+                        != ev["source_probes"][&live.generated_path]["dependencies_sha256"]))
+        {
+            return Err(fail(format!("generated source binding mismatch for {id}")));
+        }
+    }
+    if !active.is_empty() {
+        return Err(fail("missing generated targets"));
     }
 
     // Also verify Clang transitive dependency closure digests for every generated probe.

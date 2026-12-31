@@ -26,13 +26,45 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
+// The cross-TU index and sidecar matches can refer to the same declaration.
+// Share compact bytes only for bodies which can be lowered without TU context.
+#[derive(Debug, PartialEq, Eq)]
+struct LiveDefinition {
+    qualified_name: String,
+    body: Result<Vec<u8>, String>,
+}
+
+fn live_definition(
+    node: &Value,
+    scope: &[String],
+    contexts: &BTreeMap<String, String>,
+) -> Option<std::sync::Arc<LiveDefinition>> {
+    let parent = match node["parentDeclContextId"].as_str() {
+        Some(id) => contexts.get(id)?.clone(),
+        None => scope.join("::"),
+    };
+    let name = node["name"].as_str()?;
+    let qualified_name = if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}::{name}")
+    };
+    let body = crate::ir::cfg_lower::check_definition_context(node)
+        .map_err(|e| e.to_string())
+        .and_then(|()| serde_json::to_vec(node).map_err(|e| e.to_string()));
+    Some(std::sync::Arc::new(LiveDefinition {
+        qualified_name,
+        body,
+    }))
+}
+
 /// Compiler-extracted functional C++ / GNU-C AST summary for L3 source-contract verification (`#541`, `#602`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CppFunctionalAst {
     // Only available during live extraction. Cached summaries cannot generate VCs.
     #[serde(skip)]
-    definition: Option<std::sync::Arc<Value>>,
+    definition: Option<std::sync::Arc<LiveDefinition>>,
     #[serde(default)]
     pub return_kinds: BTreeSet<String>,
     #[serde(default)]
@@ -198,18 +230,32 @@ impl CppExitSummary {
         profile: &str,
         source_digest: &str,
     ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
-        let node = self
+        let live = self
             .functional
             .definition
             .as_deref()
             .ok_or_else(|| CppFrontendError::Ir("no unique live definition".into()))?;
+        if live.qualified_name != target.qualified_name.trim_start_matches("::")
+            || normalize_signature_for_cross_tu(&self.signature)
+                != normalize_signature_for_cross_tu(&target.bind.canonical_signature)
+        {
+            return Err(CppFrontendError::Ir(
+                "live definition identity differs from sidecar".into(),
+            ));
+        }
+        let bytes = live
+            .body
+            .as_ref()
+            .map_err(|e| CppFrontendError::Ir(e.clone()))?;
+        let node =
+            serde_json::from_slice(bytes).map_err(|e| CppFrontendError::Ir(e.to_string()))?;
         let options = crate::CfgLowerOptions::new()
             .with_profile(profile)
             .with_source_sha256(source_digest);
         crate::ir::cfg_lower::lower_definition(
-            node,
+            &node,
             &self.owner_file,
-            &target.qualified_name,
+            &live.qualified_name,
             &options,
         )
     }
@@ -2921,9 +2967,6 @@ fn build_summary(
         None
     };
 
-    if has_body && !is_defaulted && !is_deleted {
-        audit.functional.definition = Some(std::sync::Arc::new(node.clone()));
-    }
     let mut summary = CppExitSummary {
         kind,
         name,
@@ -3278,6 +3321,7 @@ fn record_matched_node(
     root: &Path,
     block: &TargetBlock,
     node: &Value,
+    live: impl FnOnce() -> Option<std::sync::Arc<LiveDefinition>>,
     line: u64,
     col: u64,
     offset: u64,
@@ -3302,7 +3346,7 @@ fn record_matched_node(
         }
         return Ok(());
     }
-    let summary = build_summary(
+    let mut summary = build_summary(
         root,
         &block.bind.owner.file,
         node,
@@ -3312,6 +3356,13 @@ fn record_matched_node(
         in_extern_linkage,
         file_cache,
     )?;
+    if summary.has_body
+        && !summary.is_defaulted
+        && !summary.is_deleted
+        && (!block.ensures().is_empty() || !block.ensures_on_throw().is_empty())
+    {
+        summary.functional.definition = live();
+    }
     if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
         target_mangled_names
             .entry(id.clone())
@@ -3372,6 +3423,8 @@ fn walk_decl(
     if let Some(loc) = node.get("loc") {
         advance_loc_and_collect_candidates(loc, cur_file, cur_line, false, &mut loc_candidates);
         if !skip_decls && node["isImplicit"] != true && is_supported_decl_kind(kind) {
+            let live =
+                std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
             for (path, line, col, offset, is_macro) in &loc_candidates {
                 if path.starts_with(root) {
                     if let Some(blocks) = wanted.get(&(path.clone(), *line, *col, *offset)) {
@@ -3380,6 +3433,7 @@ fn walk_decl(
                                 root,
                                 block,
                                 node,
+                                || (*live).clone(),
                                 *line,
                                 *col,
                                 *offset,
@@ -3404,7 +3458,7 @@ fn walk_decl(
                         .iter()
                         .find(|(path, _, _, _, _)| path.as_path() == def_abs_path)
                     {
-                        let summary = build_summary(
+                        let mut summary = build_summary(
                             root,
                             def_relpath,
                             node,
@@ -3415,6 +3469,9 @@ fn walk_decl(
                             file_cache,
                         )?;
                         if summary.has_body {
+                            if !summary.is_defaulted {
+                                summary.functional.definition = (*live).clone();
+                            }
                             let mangled_name = node["mangledName"]
                                 .as_str()
                                 .filter(|s| !s.is_empty())
@@ -3482,6 +3539,7 @@ fn walk_decl(
                                         root,
                                         block,
                                         op_node,
+                                        || None,
                                         *line,
                                         *col,
                                         *offset,
@@ -3957,6 +4015,8 @@ fn walk_generated_decl(
                         matched_blocks.extend(blocks.iter().copied());
                     }
                 }
+                let live =
+                    std::cell::LazyCell::new(|| live_definition(node, scope_stack, decl_ctx_names));
                 for block in matched_blocks {
                     let id = &block.bind.id;
                     if poisoned.contains(id) {
@@ -3983,6 +4043,13 @@ fn walk_generated_decl(
                         file_cache,
                     )?;
                     summary.owner_file = gen_relpath.to_string();
+                    if summary.has_body
+                        && !summary.is_defaulted
+                        && !summary.is_deleted
+                        && (!block.ensures().is_empty() || !block.ensures_on_throw().is_empty())
+                    {
+                        summary.functional.definition = (*live).clone();
+                    }
                     if let Some(mangled) = node["mangledName"].as_str().filter(|s| !s.is_empty()) {
                         target_mangled_names
                             .entry(id.clone())

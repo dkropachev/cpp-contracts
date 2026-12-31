@@ -1,8 +1,6 @@
 //! Reviewed structural translation of the holder operations. Debug hooks
 //! have no ownership effect under the explicit intrusive-list premise.
 use super::{fail, Result};
-use crate::project::GateMethodsCheckConfig;
-use contracts_schema::{read_regular_to_string, strict_contained_path};
 use contracts_verify::ownership::{self, Action, Rule};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -69,6 +67,84 @@ fn callee(n: &Value) -> Option<&str> {
 }
 
 impl Policy {
+    // A policy may select the shape of a helper, but cannot remove its proof or
+    // redirect a call to a different declaration with the same spelling.
+    fn validate_bindings(
+        &self,
+        gate: &Value,
+        holder: &Value,
+        templates: &[Value],
+        selected: &BTreeMap<usize, (&Value, Option<Rule>)>,
+        terms: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut bindings = BTreeMap::new();
+        let mut bind = |record: &Value, kind: &str, name: &str, expected: Option<Rule>| {
+            let decl = super::lower::unique(record, kind, name)?;
+            let id = decl["id"]
+                .as_str()
+                .ok_or_else(|| fail("missing declaration ID"))?;
+            if bindings.insert(name.to_owned(), id.to_owned()).is_some() {
+                return Err(fail(format!("ambiguous ownership role {name}")));
+            }
+            if let Some(expected) = expected {
+                let rule = selected.get(&line_of(decl)?).and_then(|(_, rule)| *rule);
+                if rule != Some(expected) {
+                    return Err(fail(format!(
+                        "missing or incorrect ownership rule for {name}"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        bind(holder, "FieldDecl", &self.pointer, None)?;
+        bind(gate, "FieldDecl", &self.counter, None)?;
+        bind(gate, "CXXMethodDecl", &self.acquire, Some(Rule::Acquire))?;
+        bind(holder, "CXXMethodDecl", &self.detach, Some(Rule::Detach))?;
+        bind(holder, "CXXMethodDecl", &self.release, Some(Rule::Release))?;
+        for hook in &self.debug_hooks {
+            bind(holder, "CXXMethodDecl", hook, Some(Rule::Preserve))?;
+        }
+        bind(gate, "CXXMethodDecl", &self.throw_closed, None)?;
+        for name in [&self.attempt, &self.leave, &self.closed] {
+            bind(gate, "CXXMethodDecl", name, None)?;
+            if !terms.contains_key(name) {
+                return Err(fail(format!("missing provider proof for {name}")));
+            }
+        }
+
+        // Derive the coverage obligation from explicit owner operations and
+        // factories in the live AST, including the constructor used by factories.
+        let operations = children(holder).filter(|n| {
+            n["isImplicit"] != true
+                && matches!(
+                    n["kind"].as_str(),
+                    Some("CXXConstructorDecl" | "CXXMethodDecl" | "CXXDestructorDecl")
+                )
+        });
+        let optional = format!("std::optional<{}>", self.record);
+        let factories = children(gate).filter(|n| {
+            n["kind"] == "CXXMethodDecl"
+                && n["type"]["qualType"]
+                    .as_str()
+                    .and_then(|ty| ty.split_once(" ("))
+                    .is_some_and(|(result, _)| result == self.record || result == optional)
+        });
+        for node in operations.chain(factories).chain(templates) {
+            if !selected.contains_key(&line_of(node)?) {
+                return Err(fail(format!(
+                    "missing ownership requirement for {}",
+                    node["name"]
+                )));
+            }
+        }
+        for (node, rule) in selected.values() {
+            if rule.is_some() {
+                validate_references(node, &bindings)?;
+            }
+        }
+        Ok(())
+    }
+
     fn field(&self, n: &Value, field: &str) -> bool {
         let n = peel(n);
         n["kind"] == "MemberExpr" && n["name"] == field && n["referencedMemberDecl"].is_string()
@@ -196,6 +272,30 @@ impl Policy {
     }
 }
 
+fn line_of(node: &Value) -> Result<usize> {
+    node["loc"]["line"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| fail("missing ownership declaration line"))
+}
+
+fn validate_references(node: &Value, bindings: &BTreeMap<String, String>) -> Result<()> {
+    if node["kind"] == "MemberExpr" {
+        if let Some(id) = node["name"].as_str().and_then(|name| bindings.get(name)) {
+            if node["referencedMemberDecl"] != *id {
+                return Err(fail(format!(
+                    "ownership declaration mismatch for {}",
+                    node["name"]
+                )));
+            }
+        }
+    }
+    for child in children(node) {
+        validate_references(child, bindings)?;
+    }
+    Ok(())
+}
+
 fn children(n: &Value) -> impl Iterator<Item = &Value> {
     n["inner"]
         .as_array()
@@ -239,21 +339,19 @@ pub(super) fn shape(n: &Value) -> Result<String> {
 }
 
 pub(super) fn lower(
-    root: &Path,
-    cfg: &GateMethodsCheckConfig,
+    policy_json: &str,
     gate: &Value,
     templates: &[Value],
     header: &Path,
     terms: &mut BTreeMap<String, String>,
 ) -> Result<Effects> {
-    let raw = read_regular_to_string(&strict_contained_path(root, &cfg.owner_shapes)?)?;
-    let policy: Policy = serde_json::from_str(&raw)?;
+    let policy: Policy = serde_json::from_str(policy_json)?;
     let holder = children(gate)
         .find(|n| n["name"] == policy.record && n["completeDefinition"] == true)
         .ok_or_else(|| fail("missing ownership record"))?;
     let debug =
         children(holder).any(|n| n["kind"] == "FieldDecl" && n["name"] == policy.debug_field);
-    let mut effects = Effects::new();
+    let mut selected = BTreeMap::new();
     let mut candidates = children(gate).chain(children(holder)).collect::<Vec<_>>();
     for node in templates {
         if node["loc"]["file"].as_str().map(Path::new) != Some(header) {
@@ -278,15 +376,23 @@ pub(super) fn lower(
                 "unsupported or ambiguous ownership AST at {line}"
             )));
         }
-        if let Some(rule) = req.rule {
+        if req.rule.is_none() != (node["kind"] == "FunctionTemplateDecl") {
+            return Err(fail(format!("invalid ownership rule at {line}")));
+        }
+        if selected.insert(line, (*node, req.rule)).is_some() {
+            return Err(fail("duplicate ownership requirement"));
+        }
+    }
+    policy.validate_bindings(gate, holder, templates, &selected, terms)?;
+    let mut effects = Effects::new();
+    for (line, (node, rule)) in selected {
+        if let Some(rule) = rule {
             let mut actions = vec![];
             if !policy.debug_hooks.iter().any(|name| node["name"] == *name) {
                 policy.visit(node, &mut actions)?;
             }
             terms.insert(format!("owner_{line}"), ownership::lower(&actions));
-            if effects.insert(line, (rule, actions)).is_some() {
-                return Err(fail("duplicate ownership requirement"));
-            }
+            effects.insert(line, (rule, actions));
         }
     }
     if effects.is_empty() {

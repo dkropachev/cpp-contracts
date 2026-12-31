@@ -1144,8 +1144,14 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .as_array_mut()
                 .unwrap()
                 .retain(|b| b["id"] != "ffi/c-ares");
-            let r1 = evaluate_coverage_gate(&make_req(dropped)).map_err(|e| format!("drop: {e}"))?;
-            if r1.exit_code != 1 {
+            let r1 =
+                evaluate_coverage_gate(&make_req(dropped)).map_err(|e| format!("drop: {e}"))?;
+            if r1.exit_code != 1
+                || !r1
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/dropped_boundary")
+            {
                 return Err("dropped boundary entry was not blocked".to_string());
             }
 
@@ -1157,7 +1163,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 }
             }
             let r2 = evaluate_coverage_gate(&make_req(weak)).map_err(|e| format!("weak: {e}"))?;
-            if r2.exit_code != 1 {
+            if r2.exit_code != 1
+                || !r2
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/missing_required_assumption")
+            {
                 return Err("weakened boundary assumption was not blocked".to_string());
             }
 
@@ -1165,7 +1176,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             let mut promo = base_brep.clone();
             promo["boundaries"][2]["verdict"] = json!("proved");
             let r3 = evaluate_coverage_gate(&make_req(promo)).map_err(|e| format!("promo: {e}"))?;
-            if r3.exit_code != 1 {
+            if r3.exit_code != 1
+                || !r3
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/forbidden_verdict")
+            {
                 return Err("promoted boundary entry was not blocked".to_string());
             }
 
@@ -1179,16 +1195,28 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 false,
             ));
             let r4 = evaluate_coverage_gate(&req_pt).map_err(|e| format!("promo_tgt: {e}"))?;
-            if r4.exit_code != 1 {
-                return Err("promoted boundary target seastar::gate::close was not blocked".to_string());
+            if r4.exit_code != 1
+                || !r4
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary-proved-promotion")
+            {
+                return Err(
+                    "promoted boundary target seastar::gate::close was not blocked".to_string(),
+                );
             }
 
             // 5. Annotation readiness (`ready`) conflated as boundary verdict
             let mut conflated = base_brep;
             conflated["boundaries"][2]["verdict"] = json!("ready");
-            let r5 =
-                evaluate_coverage_gate(&make_req(conflated)).map_err(|e| format!("conflate: {e}"))?;
-            if r5.exit_code != 1 {
+            let r5 = evaluate_coverage_gate(&make_req(conflated))
+                .map_err(|e| format!("conflate: {e}"))?;
+            if r5.exit_code != 1
+                || !r5
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/annotation_status_conflated_with_verdict")
+            {
                 return Err("conflated `ready` boundary verdict was not blocked".to_string());
             }
             Ok(())
@@ -1212,7 +1240,12 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_b.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req_b.boundary_report = Some(bad_brep);
             let rb = evaluate_coverage_gate(&req_b).map_err(|e| format!("brep prog: {e}"))?;
-            if rb.exit_code != 1 {
+            if rb.exit_code != 1
+                || !rb
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "boundary/progress_discharged_by_safety")
+            {
                 return Err("boundary_report progress leakage was not blocked".to_string());
             }
 

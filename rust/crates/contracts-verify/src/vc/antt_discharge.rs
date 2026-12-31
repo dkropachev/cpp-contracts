@@ -15,8 +15,8 @@ use crate::vc::VcResult;
 /// Classification of the constructive AnTT discharge emitted for one proved VC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnTTDischargeTier {
-    /// Independently kernel-verified universal theorem over `native.Int.ℤ` (`omega linear`).
-    KernelOmegaLinear,
+    /// Independently kernel-verified universal theorem over `native.Int.ℤ`.
+    KernelInteger,
 }
 
 /// Summary of generated AnTT theorems for a function's proved VCs.
@@ -106,7 +106,7 @@ pub(crate) fn emit_project(
             let digest = canonical_json_sha256(&(&fingerprint, &name, vc))?;
             body_decls.push_str(&format!("-- obligation SHA-256: {digest}\n{decl}"));
             digests.push(digest);
-            theorem_tiers.insert(name.clone(), AnTTDischargeTier::KernelOmegaLinear);
+            theorem_tiers.insert(name.clone(), AnTTDischargeTier::KernelInteger);
             project.show_theorem(name);
         }
     }
