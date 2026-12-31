@@ -851,6 +851,34 @@ fn audit_mir_safety_summary(
             ));
         }
     }
+    if let Some(pma) = summary
+        .get("proc_macro_audit")
+        .and_then(Value::as_object)
+    {
+        if let Some(unhygienic) = pma
+            .get("unhygienic_macro_calls")
+            .and_then(Value::as_array)
+        {
+            for u in unhygienic.iter().filter_map(Value::as_str) {
+                audit.violations.push(format!(
+                    "{label}: proc-macro hygiene violation: {u}"
+                ));
+            }
+        }
+        if let Some(hazards) = pma.get("raw_ident_hazards").and_then(Value::as_array) {
+            for h in hazards.iter().filter_map(Value::as_str) {
+                if allow_unwind_panics {
+                    audit
+                        .panic_sites
+                        .push(format!("{label}: proc-macro raw_ident hazard: {h}"));
+                } else {
+                    audit.violations.push(format!(
+                        "{label}: proc-macro raw-identifier panic hazard: {h}"
+                    ));
+                }
+            }
+        }
+    }
     if let Some(asserts) = summary.get("asserts").and_then(Value::as_array) {
         for a in asserts {
             let bb = a.get("block").and_then(Value::as_u64).unwrap_or(0);
@@ -2519,5 +2547,52 @@ mod tests {
             .unwrap()
             .expect("private fn with requires remains Proved");
         assert_eq!(v_priv.proof_status, ProofStatus::Proved);
+    }
+
+    #[test]
+    fn proc_macro_audit_rejects_unhygienic_macros_and_raw_ident_hazards() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut pm = dummy_fn();
+        pm.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 2,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": [],
+            "proc_macro_audit": {
+                "unhygienic_macro_calls": ["unqualified `assert!` inside `quote!` template"],
+                "raw_ident_hazards": []
+            }
+        });
+        let v_hyg = try_verify_structural_rust_function(&pm, "pm_hyg", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should evaluate proc_macro_audit");
+        assert_eq!(v_hyg.proof_status, ProofStatus::Violated);
+
+        // Even exits(unwind) must fail closed on compile-time hygiene violations
+        let mut unwind_meta = structural_meta();
+        unwind_meta.ensures.clear();
+        unwind_meta.exits = Some("unwind".into());
+        let v_hyg_unwind =
+            try_verify_structural_rust_function(&pm, "pm_hyg_unwind", &unwind_meta, &engine)
+                .unwrap()
+                .expect("should fail closed on hygiene even under exits(unwind)");
+        assert_eq!(v_hyg_unwind.proof_status, ProofStatus::Violated);
+
+        // Raw-ident panic hazard fails under ensures(true)
+        pm.mir_safety["proc_macro_audit"] = json!({
+            "unhygienic_macro_calls": [],
+            "raw_ident_hazards": ["format_ident! interpolates identifier without `.unraw()`"]
+        });
+        let v_raw = try_verify_structural_rust_function(&pm, "pm_raw", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should fail on raw_ident_hazards under ensures(true)");
+        assert_eq!(v_raw.proof_status, ProofStatus::Violated);
     }
 }

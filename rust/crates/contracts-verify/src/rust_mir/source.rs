@@ -853,6 +853,7 @@ mod tests {
                 ),
             ],
             events: Value::Null,
+            proc_macros: Vec::new(),
         };
 
         let raw_json = serde_json::to_string(&raw).unwrap();
@@ -1193,6 +1194,7 @@ mod tests {
                     None,
                 )],
                 events: Value::Null,
+                proc_macros: Vec::new(),
             };
             let raw_json = serde_json::to_string(&raw).unwrap();
             parse_driver_output(&raw_json, nonce, profile).unwrap()
@@ -1363,6 +1365,7 @@ mod tests {
             rustc_args: vec!["--crate-name".into(), "dep_demo".into()],
             functions: vec![safe_raw, unsafe_raw],
             events: Value::Null,
+            proc_macros: Vec::new(),
         };
         let raw_json = serde_json::to_string(&raw).unwrap();
         let report = parse_driver_output(&raw_json, nonce, "dev").unwrap();

@@ -22,6 +22,7 @@ pub mod report_cmd;
 pub mod scorecard_cmd;
 pub mod sidecar_cmd;
 pub mod verify_cmd;
+pub mod verify_macros_cmd;
 
 use clap::Parser;
 use contracts_schema::ExitCode;
@@ -187,6 +188,7 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             }
         }
         Commands::Verify(args) => verify_cmd::run(cli, args, out, err),
+        Commands::VerifyMacros(args) => verify_macros_cmd::run(cli, args, out, err),
         Commands::Mutate(args) => mutate_cmd::run(cli, args, out, err),
         // Wave 5 live incremental replay, PR CI, and complete-coverage gate (#296)
         Commands::Bundle(args) => bundle_cmd::run_bundle(cli, args, out, err),

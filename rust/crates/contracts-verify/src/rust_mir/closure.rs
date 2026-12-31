@@ -826,6 +826,7 @@ mod tests {
                 rustc_args: Vec::new(),
                 functions: fns,
                 events: serde_json::Value::Null,
+                proc_macros: Vec::new(),
             },
             units: Vec::new(),
         }
