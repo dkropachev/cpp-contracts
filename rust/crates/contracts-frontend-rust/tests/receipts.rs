@@ -1075,6 +1075,42 @@ fn real_cargo_wrapper() {
         assert!(!keep["verified_sysroot_callees"]
             .to_string()
             .contains("retain"));
+        for (name, key) in [("keep_panics", "closures"), ("nested", "coroutine_bodies")] {
+            let mut extraction = serde_json::to_value(&report.extraction).unwrap();
+            let owner = extraction["functions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|f| f["def_path"] == name)
+                .unwrap();
+            let child = &owner["mir_safety"][key][0];
+            assert_eq!(child["parent_hash"], owner["def_hash"]);
+            assert_ne!(child["def_hash"], owner["def_hash"]);
+            assert!(child["source"]["begin"]["file"].is_string());
+            let duplicate = child.clone();
+            owner["mir_safety"][key][0]["parent_hash"] = duplicate["def_hash"].clone();
+            let rejected = |raw: &Value| {
+                let error = parse_driver_output(&raw.to_string(), &report.extraction.nonce, "dev")
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("invalid nested MIR identity"),
+                    "{error}"
+                );
+            };
+            rejected(&extraction);
+            let mut repeated = serde_json::to_value(&report.extraction).unwrap();
+            let function = repeated["functions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|f| f["def_path"] == name)
+                .unwrap();
+            function["mir_safety"][key]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate);
+            rejected(&repeated);
+        }
         assert!(safety("keep_panics")["closures"]
             .to_string()
             .contains("panic_fmt"));
