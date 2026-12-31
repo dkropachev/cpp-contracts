@@ -266,7 +266,50 @@ fn discharge_constructive_boolean_proof<E: AnTTExecutor>(
     })
 }
 
-fn violated_verdict<E: AnTTExecutor>(
+/// These obligations apply even if a specialized proof or a cache hit
+/// bypasses the structural verifier. Inspect only fresh driver evidence.
+pub(super) fn explicit_mir_failures(summary: &Value, allow_unwind: bool) -> Vec<String> {
+    let mut failures = Vec::new();
+    visit_mir_summaries(summary, &mut |body| {
+        if let Some(issues) = body["invariant_exit_violations"].as_array() {
+            for issue in issues.iter().filter_map(Value::as_str) {
+                failures.push(format!("struct invariant violated on exit: {issue}"));
+            }
+        }
+        if !allow_unwind {
+            for callee in external_panic_calls(body) {
+                failures.push(format!(
+                    "extern_contract! panic-free contract calls may_panic API `{callee}`"
+                ));
+            }
+        }
+    });
+    failures
+}
+
+pub(super) fn visit_mir_summaries(summary: &Value, visit: &mut impl FnMut(&Value)) {
+    visit(summary);
+    for key in ["closures", "coroutine_bodies"] {
+        if let Some(children) = summary[key].as_array() {
+            for child in children {
+                if let Some(body) = child.get("mir_safety") {
+                    visit_mir_summaries(body, visit);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn external_panic_calls(summary: &Value) -> impl Iterator<Item = &str> {
+    summary["extern_boundaries"]["may_panic_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|callee| !callee.is_empty())
+}
+
+pub(super) fn violated_verdict<E: AnTTExecutor>(
     batch: &MirBatch<'_, E>,
     raw: &RawRustFunction,
     target_id: &str,
@@ -1206,7 +1249,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
     let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
     let mut extern_violations: Vec<String> = Vec::new();
     let mut extern_may_panic_calls: Vec<String> = Vec::new();
-    fn collect_extern_boundaries_recursive(
+    fn collect_extern_boundaries(
         summary: &Value,
         reg_entries: Option<&[contracts_boundaries::BoundaryEntry]>,
         matched_out: &mut Vec<(String, String)>,
@@ -1245,38 +1288,23 @@ fn verify_effects_exits<E: AnTTExecutor>(
                     }
                 }
             }
-            if let Some(may_panic) = eb.get("may_panic_calls").and_then(Value::as_array) {
-                for mp in may_panic.iter().filter_map(Value::as_str) {
-                    if !mp.is_empty() && !may_panic_out.iter().any(|e| e == mp) {
-                        may_panic_out.push(mp.to_string());
-                    }
-                }
-            }
-        }
-        for key in ["closures", "coroutine_bodies"] {
-            if let Some(children) = summary.get(key).and_then(Value::as_array) {
-                for ch in children {
-                    if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
-                        collect_extern_boundaries_recursive(
-                            csum,
-                            reg_entries,
-                            matched_out,
-                            violations_out,
-                            may_panic_out,
-                        );
-                    }
+            for mp in external_panic_calls(summary) {
+                if !may_panic_out.iter().any(|e| e == mp) {
+                    may_panic_out.push(mp.to_string());
                 }
             }
         }
     }
     let reg_entries = batch.engine.boundaries().map(|(reg, _)| reg.entries.as_slice());
-    collect_extern_boundaries_recursive(
-        &raw.mir_safety,
-        reg_entries,
-        &mut extern_matched_boundaries,
-        &mut extern_violations,
-        &mut extern_may_panic_calls,
-    );
+    visit_mir_summaries(&raw.mir_safety, &mut |body| {
+        collect_extern_boundaries(
+            body,
+            reg_entries,
+            &mut extern_matched_boundaries,
+            &mut extern_violations,
+            &mut extern_may_panic_calls,
+        );
+    });
     if !allow_unwind_panics && !extern_may_panic_calls.is_empty() {
         extern_violations.push(format!(
             "extern_contract! fail-closed: panic-free contract calls may_panic external API(s): {}",
