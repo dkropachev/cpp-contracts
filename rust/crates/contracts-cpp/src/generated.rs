@@ -39,7 +39,7 @@ use contracts_verify::{
     },
     cpp_fsm::{audit_cpp_fsm, build_cpp_fsm_project, CppFsmObligation},
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        build_cpp_functional_project, verify_live_cpp_functional, CppFunctionalAuditOutcome,
         CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
@@ -790,162 +790,173 @@ pub fn verify_profile(
                 .map(|p| p.premises.iter().cloned().collect())
                 .unwrap_or_default();
 
-            let (functional_obligation, functional_unverified) =
-                match audit_cpp_functional(t, &summary, true, &matched_set) {
-                    Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
-                    Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
-                    Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
-                    Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
-                        target_id,
-                        qualified_name,
-                    }) => {
-                        violations.push(format!(
+            let (functional_obligation, functional_unverified) = match verify_live_cpp_functional(
+                t,
+                &summary,
+                true,
+                &matched_set,
+                profile,
+                &resolved.generated_output_sha256,
+            ) {
+                Ok(CppFunctionalAuditOutcome::Audited(obl)) => (Some(obl), None),
+                Ok(CppFunctionalAuditOutcome::Unverified(unv)) => (None, Some(unv)),
+                Ok(CppFunctionalAuditOutcome::NotApplicable) => (None, None),
+                Err(CppFunctionalViolation::NullReturnUnderNonnullEnsures {
+                    target_id,
+                    qualified_name,
+                }) => {
+                    violations.push(format!(
                             "return nullptr contradicts `ensures result != nullptr`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
-                        target_id,
-                        qualified_name,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MutationUnderUnchangedSelf {
+                    target_id,
+                    qualified_name,
+                }) => {
+                    violations.push(format!(
                             "receiver mutation contradicts `ensures self == old(self)`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ReturnFieldMismatch {
-                        target_id,
-                        qualified_name,
-                        expected_field,
-                        observed_field,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ReturnFieldMismatch {
+                    target_id,
+                    qualified_name,
+                    expected_field,
+                    observed_field,
+                }) => {
+                    violations.push(format!(
                             "getter field mismatch ({observed_field} != {expected_field}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ReturnParamMismatch {
-                        target_id,
-                        qualified_name,
-                        expected_param,
-                        observed_param,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ReturnParamMismatch {
+                    target_id,
+                    qualified_name,
+                    expected_param,
+                    observed_param,
+                }) => {
+                    violations.push(format!(
                             "return param mismatch ({observed_param} != {expected_param}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::PreservedFieldMutated {
-                        target_id,
-                        qualified_name,
-                        field,
-                    }) => {
-                        violations.push(format!(
-                            "preserved field `{field}` mutated: {qualified_name} ({target_id})"
-                        ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::UnwrittenFieldEnsures {
-                        target_id,
-                        qualified_name,
-                        expected_field,
-                        observed_fields,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::PreservedFieldMutated {
+                    target_id,
+                    qualified_name,
+                    field,
+                }) => {
+                    violations.push(format!(
+                        "preserved field `{field}` mutated: {qualified_name} ({target_id})"
+                    ));
+                    continue;
+                }
+                Err(CppFunctionalViolation::UnwrittenFieldEnsures {
+                    target_id,
+                    qualified_name,
+                    expected_field,
+                    observed_fields,
+                }) => {
+                    violations.push(format!(
                             "ensures field `{expected_field}` not written (observed {observed_fields:?}): {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
-                        violations.push(detail);
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingBitmaskBounds {
-                        target_id,
-                        qualified_name,
-                        expected_mask,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::FsmSafetyViolation { detail, .. }) => {
+                    violations.push(detail);
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingBitmaskBounds {
+                    target_id,
+                    qualified_name,
+                    expected_mask,
+                }) => {
+                    violations.push(format!(
                             "missing bitwise mask bounds on `{expected_mask}` required by `bounded_by_mask({expected_mask})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingAcquireBarrier {
-                        target_id,
-                        qualified_name,
-                        expected_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingAcquireBarrier {
+                    target_id,
+                    qualified_name,
+                    expected_target,
+                }) => {
+                    violations.push(format!(
                             "missing acquire memory barrier on `{expected_target}` required by `acquire_load({expected_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingReleaseBarrier {
-                        target_id,
-                        qualified_name,
-                        expected_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingReleaseBarrier {
+                    target_id,
+                    qualified_name,
+                    expected_target,
+                }) => {
+                    violations.push(format!(
                             "missing release memory barrier on `{expected_target}` required by `release_store({expected_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingEmittedValue {
-                        target_id,
-                        qualified_name,
-                        target,
-                        expected_value,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingEmittedValue {
+                    target_id,
+                    qualified_name,
+                    target,
+                    expected_value,
+                }) => {
+                    violations.push(format!(
                             "missing emitted value `{expected_value}` on `{target}` required by `emits_value({target}, {expected_value})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ExcessiveSequentialCalls {
-                        target_id,
-                        qualified_name,
-                        callee,
-                        observed_max_calls,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ExcessiveSequentialCalls {
+                    target_id,
+                    qualified_name,
+                    callee,
+                    observed_max_calls,
+                }) => {
+                    violations.push(format!(
                             "callee `{callee}` invoked {observed_max_calls} times on a single path, violating `calls_at_most_once({callee})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::MissingRequiredCall {
-                        target_id,
-                        qualified_name,
-                        callee,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::MissingRequiredCall {
+                    target_id,
+                    qualified_name,
+                    callee,
+                }) => {
+                    violations.push(format!(
                             "required callee `{callee}` never invoked, violating `calls_at_least_once({callee})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::ForbiddenPostCallAccess {
-                        target_id,
-                        qualified_name,
-                        callee,
-                        accessed_target,
-                    }) => {
-                        violations.push(format!(
+                    continue;
+                }
+                Err(CppFunctionalViolation::ForbiddenPostCallAccess {
+                    target_id,
+                    qualified_name,
+                    callee,
+                    accessed_target,
+                }) => {
+                    violations.push(format!(
                             "forbidden post-call access to `{accessed_target}` after `{callee}`, violating `no_access_after({callee}, {accessed_target})`: {qualified_name} ({target_id})"
                         ));
-                        continue;
-                    }
-                    Err(CppFunctionalViolation::VcRefuted {
-                        target_id,
-                        qualified_name,
-                        counterexample,
-                    }) => {
-                        violations.push(format!(
-                            "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                            counterexample.explanation
-                        ));
-                        continue;
-                    }
-                };
+                    continue;
+                }
+                Err(CppFunctionalViolation::VcRefuted {
+                    target_id,
+                    qualified_name,
+                    counterexample,
+                }) => {
+                    violations.push(format!(
+                        "semantic VC refuted for {qualified_name} ({target_id}): {}",
+                        serde_json::to_string(&counterexample)?
+                    ));
+                    continue;
+                }
+            };
 
+            let mut proof_assumptions = assumptions.clone();
+            proof_assumptions.push(format!(
+                "functional-sha256:{}",
+                canonical_json_sha256(&functional_obligation)?
+            ));
             let cache_key = build_generated_cache_key(
                 resolved,
                 t,
@@ -953,7 +964,7 @@ pub fn verify_profile(
                 &deps_sha256,
                 &reg_sha,
                 &tk_sha,
-                &assumptions,
+                &proof_assumptions,
                 &progress_premises,
             )?;
 
@@ -1101,8 +1112,12 @@ pub fn verify_profile(
         .collect();
     let mut func_chunk_receipts = Vec::new();
     let mut func_receipt_sha_by_idx: BTreeMap<usize, String> = BTreeMap::new();
-    if need_live_proofs && !func_items.is_empty() {
-        for (chunk_idx, slice) in func_items.chunks(GENERATED_CHUNK_SIZE).enumerate() {
+    if !func_items.is_empty() {
+        for (chunk_idx, slice) in func_items
+            .chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength)
+            .flat_map(|group| group.chunks(GENERATED_CHUNK_SIZE))
+            .enumerate()
+        {
             let obligations: Vec<CppFunctionalObligation> =
                 slice.iter().map(|(_, o)| o.clone()).collect();
             let ev = json!({
@@ -1134,7 +1149,8 @@ pub fn verify_profile(
             for (item_idx, _) in slice {
                 func_receipt_sha_by_idx.insert(*item_idx, rsha.clone());
             }
-            func_chunk_receipts.push(serde_json::to_value(receipt)?);
+            func_chunk_receipts
+                .push(json!({"receipt":receipt,"inputs":ev,"obligations":obligations}));
         }
     }
 
@@ -1278,6 +1294,17 @@ pub fn verify_profile(
     let mut target_records = Vec::with_capacity(verified_items.len() + decl_items.len());
     for (idx, item) in verified_items.iter().enumerate() {
         let was_cached = cached_target_entries.contains_key(&item.target.bind.id);
+        if was_cached
+            && cached_target_entries[&item.target.bind.id]
+                .checks
+                .get("source_contract_kernel")
+                .and_then(|c| c.log_sha256.as_ref())
+                != func_receipt_sha_by_idx.get(&idx)
+        {
+            return Err(fail(
+                "cached functional theorem receipt differs from live extraction",
+            ));
+        }
         let outcome = if item.functional_unverified.is_some() {
             // Fail closed: any target with unlowered functional clauses MUST NOT claim
             // Conditional/Proved discharge or be cached as discharged.
@@ -1587,6 +1614,13 @@ pub(crate) fn replay(
     })?;
 
     let ev = &report["evidence"];
+    crate::exits::replay_functional_batches(
+        &report["antt_functional_receipts"],
+        &ev["functional_verified_count"],
+        &ev["functional_semantic_vc_proved_count"],
+        profile,
+    )?;
+
     if ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "generated source flags changed in {profile}, repeat extraction"

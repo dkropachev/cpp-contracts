@@ -112,6 +112,7 @@ impl ToolchainIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BundledFileRole {
+    Expectation,
     ProjectManifest,
     Source,
     Sidecar,
@@ -120,6 +121,52 @@ pub enum BundledFileRole {
     BoundaryRegistry,
     ToolchainLock,
     RunArtifact,
+}
+
+/// Keep review inputs in the clean and incremental snapshots. Approval
+/// decisions themselves must be recomputed by the gate against trusted CI.
+fn expectation_paths(root: &Path) -> Result<BTreeSet<String>, IncrementalError> {
+    use contracts_schema::expectations::{Binding, MANIFEST};
+    use contracts_sidecar::expectations::{inventory, review_files};
+    let mut paths = BTreeSet::new();
+    match fs::symlink_metadata(root.join(MANIFEST)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(source) => return Err(IncrementalError::Io { path: root.join(MANIFEST), source }),
+        Ok(_) => (),
+    }
+    paths.insert(MANIFEST.to_string());
+    for e in inventory(root).map_err(IncrementalError::Integrity)?.expectations {
+        paths.extend(review_files(&e).cloned());
+        if let Binding::Function { source, sidecar, .. } = e.binding {
+            paths.extend([source, sidecar]);
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn pin_expectations(
+    root: &Path,
+    files: &mut BTreeMap<String, BundledFileRecord>,
+    contents: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), IncrementalError> {
+    for path in expectation_paths(root)? {
+        let bytes = read_regular_bytes(&strict_contained_path(root, &path)?)?;
+        if let Some(old) = contents.get(&path) {
+            if old != &bytes || files[&path].role == BundledFileRole::RunArtifact {
+                return Err(IncrementalError::Integrity(format!("conflicting expectation input {path}")));
+            }
+            continue;
+        }
+        files.insert(path.clone(), BundledFileRecord {
+            relpath: path.clone(),
+            bundle_relpath: format!("files/{path}"),
+            role: BundledFileRole::Expectation,
+            sha256: sha256_bytes(&bytes),
+            size_bytes: bytes.len() as u64,
+        });
+        contents.insert(path, bytes);
+    }
+    Ok(())
 }
 
 /// Pinned file record inside `bundle.json`.
@@ -1155,6 +1202,7 @@ pub fn export_replay_bundle_from_run_with_options(
         );
     }
 
+    pin_expectations(&source_root, &mut files, &mut contents)?;
     let mut manifest = BundleManifest {
         schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
         kind: REPLAY_BUNDLE_KIND.to_string(),
@@ -1910,6 +1958,16 @@ pub fn replay_bundle_with_manifest(
             )));
         }
 
+        for path in expectation_paths(source_root)? {
+            let record = manifest.files.get(&path).ok_or_else(|| {
+                IncrementalError::Integrity(format!("missing expectation input {path}"))
+            })?;
+            if matches!(record.role, BundledFileRole::RunArtifact | BundledFileRole::InlineSpec)
+                || sha256_bytes(&read_regular_bytes(&strict_contained_path(source_root, &path)?)?) != record.sha256
+            {
+                return Err(IncrementalError::Integrity(format!("stale expectation input {path}")));
+            }
+        }
         let overlay_root = opts.contracts_dir.as_deref().unwrap_or(source_root.as_path());
         if overlay_root != source_root.as_path() {
             reject_symlink_ancestors(overlay_root, None)?;

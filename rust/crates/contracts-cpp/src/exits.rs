@@ -46,7 +46,7 @@ use contracts_verify::{
         CppExitViolation,
     },
     cpp_functional::{
-        audit_cpp_functional, build_cpp_functional_project, CppFunctionalAuditOutcome,
+        build_cpp_functional_project, verify_live_cpp_functional, CppFunctionalAuditOutcome,
         CppFunctionalObligation, CppFunctionalUnverified, CppFunctionalViolation,
     },
     cpp_progress::{
@@ -2019,11 +2019,13 @@ pub(crate) fn verify(
             continue;
         }
         let is_closed = closure.closed_acyclic_nodes.contains(&item.target.bind.id);
-        match audit_cpp_functional(
+        match verify_live_cpp_functional(
             item.target,
             &item.summary,
             is_closed,
             &item.obligation.matched_boundaries,
+            profile,
+            item.cross_tu_def.as_ref().map_or(&item.source_sha256, |d| &d.def_source_sha256),
         ) {
             Ok(CppFunctionalAuditOutcome::Audited(obl)) => {
                 *func_family_counts
@@ -2140,7 +2142,7 @@ pub(crate) fn verify(
                 counterexample,
             }) => func_violations.push(format!(
                 "semantic VC refuted for {qualified_name} ({target_id}): {}",
-                counterexample.explanation
+                serde_json::to_string(&counterexample)?
             )),
         }
     }
@@ -2151,14 +2153,14 @@ pub(crate) fn verify(
         )));
     }
 
-    let func_chunk_indices: Vec<(usize, usize, usize)> = func_items
-        .chunks(CHUNK_SIZE)
-        .enumerate()
-        .map(|(chunk_idx, slice)| {
-            let start = chunk_idx * CHUNK_SIZE;
-            (chunk_idx, start, start + slice.len())
-        })
-        .collect();
+    let mut func_chunk_indices = Vec::new();
+    let mut start = 0;
+    for group in func_items.chunk_by(|a, b| a.1.theorem_strength == b.1.theorem_strength) {
+        for chunk in group.chunks(CHUNK_SIZE) {
+            func_chunk_indices.push((func_chunk_indices.len(), start, start + chunk.len()));
+            start += chunk.len();
+        }
+    }
     let func_queue = Mutex::new(VecDeque::from(func_chunk_indices));
     let func_results: Mutex<Vec<ChunkProofResult>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -2203,7 +2205,7 @@ pub(crate) fn verify(
                         || receipt.tools.antt_sha256 != crate::ANTT_SHA256
                         || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
                         || receipt.dual_kernel.shown_theorems != project.shown_theorems
-                        || receipt.dual_kernel.axioms_none_count != obligations.len()
+                        || receipt.dual_kernel.axioms_none_count != project.shown_theorems.len()
                         || receipt.allow_axioms_used
                         || receipt.allow_holes_used
                     {
@@ -2211,13 +2213,13 @@ pub(crate) fn verify(
                             "C++ L3 functional dual-kernel AnTT chunk {chunk_idx} failed (verdict={:?}, axioms_none={}/{}): {:?}",
                             receipt.verdict,
                             receipt.dual_kernel.axioms_none_count,
-                            obligations.len(),
+                            project.shown_theorems.len(),
                             receipt.elaboration
                         )));
                     }
                     Ok((
                         chunk_idx,
-                        serde_json::to_value(receipt)?,
+                        json!({"receipt": receipt, "inputs": chunk_evidence, "obligations": obligations}),
                         project.shown_theorems,
                     ))
                 })();
@@ -2236,9 +2238,18 @@ pub(crate) fn verify(
         func_chunk_receipts.push(receipt);
         func_theorems.extend(theorems);
     }
-    let mut func_by_item_idx: BTreeMap<usize, (CppFunctionalObligation, String)> = BTreeMap::new();
-    for ((item_idx, obl), thm) in func_items.into_iter().zip(func_theorems) {
-        func_by_item_idx.insert(item_idx, (obl, thm));
+    let mut func_by_item_idx = BTreeMap::new();
+    let mut names = func_theorems.into_iter();
+    for (item_idx, obl) in func_items {
+        let count = obl.vc_results.len().max(1);
+        let theorems = names.by_ref().take(count).collect::<Vec<_>>();
+        if theorems.len() != count {
+            return Err(fail("incomplete functional theorem set"));
+        }
+        func_by_item_idx.insert(item_idx, (obl, theorems));
+    }
+    if names.next().is_some() {
+        return Err(fail("unexpected functional theorem"));
     }
     let structural_ast_audit_count = func_by_item_idx
         .values()
@@ -2832,11 +2843,11 @@ pub(crate) fn verify(
         }
         if let Some((f_obl, f_thm)) = func_by_item_idx.remove(&item_idx) {
             let mut f_claims = BTreeSet::from([
-                f_thm,
                 format!("functional-family:{}", f_obl.family.as_str()),
                 format!("theorem-strength:{}", f_obl.theorem_strength.as_str()),
                 format!("ast-sha256:{}", f_obl.ast_body_sha256),
             ]);
+            f_claims.extend(f_thm);
             if let Some(link) = &item.cross_tu_def {
                 f_claims.insert(format!(
                     "cross-tu-definition:{}:{}",
@@ -3210,6 +3221,13 @@ pub(crate) fn replay(
         return Err(fail("exits replay requires pinned Clang"));
     }
     let ev = &report["evidence"];
+    replay_functional_batches(
+        &report["functional_antt_chunk_receipts"],
+        &ev["functional_summary"]["verified_count"],
+        &ev["functional_summary"]["semantic_vc_proved_count"],
+        profile,
+    )?;
+
     if ev["flags"] != json!(batch.flags) {
         return Err(fail(format!(
             "exits flags changed in {profile}, repeat extraction"
@@ -3836,4 +3854,55 @@ mod tests {
             json!("0".repeat(64));
         assert!(replay(&root, &project, &batch, &tampered_def_tu, None).is_err());
     }
+}
+
+/// Recompute the exact proposition set from each sealed CFG before accepting
+/// cached theorem metadata. Input digests prevent same-name theorem substitution.
+pub(crate) fn replay_functional_batches(
+    batches: &Value,
+    total: &Value,
+    semantic: &Value,
+    profile: &str,
+) -> Result<(), CppError> {
+    let mut count = 0;
+    let mut proved = 0;
+    for batch in batches
+        .as_array()
+        .ok_or_else(|| fail("missing functional batches"))?
+    {
+        let receipt: contracts_antt::AnTTReceipt =
+            serde_json::from_value(batch["receipt"].clone())?;
+        receipt.verify_integrity()?;
+        let obligations: Vec<CppFunctionalObligation> =
+            serde_json::from_value(batch["obligations"].clone())?;
+        if batch["inputs"]["profile"] != profile {
+            return Err(fail("functional profile mismatch"));
+        }
+        let expected =
+            build_cpp_functional_project(&receipt.project_name, &batch["inputs"], &obligations)
+                .map_err(fail)?;
+        if receipt.verdict != DualKernelVerdict::Passed
+            || receipt.tools.antt_sha256 != crate::ANTT_SHA256
+            || receipt.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+            || receipt.allow_axioms_used
+            || receipt.allow_holes_used
+            || receipt.dual_kernel.shown_theorems != expected.shown_theorems
+            || receipt.dual_kernel.axioms_none_count != expected.shown_theorems.len()
+            || expected.files.iter().any(|(file, src)| {
+                receipt.input_digests.get(file)
+                    != Some(&contracts_schema::sha256_bytes(src.as_bytes()))
+            })
+        {
+            return Err(fail("functional kernel receipt does not match obligations"));
+        }
+        count += obligations.len();
+        proved += obligations
+            .iter()
+            .filter(|o| o.theorem_strength == TheoremStrength::SemanticVcProved)
+            .count();
+    }
+    if total != count || semantic != proved {
+        return Err(fail("functional theorem totals mismatch"));
+    }
+    Ok(())
 }

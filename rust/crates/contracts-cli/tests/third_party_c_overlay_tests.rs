@@ -566,13 +566,22 @@ fn end_to_end_readonly_gnu11_c_overlay_verify_validate_slice_and_all_five_negati
     );
     assert_eq!(
         code,
-        ExitCode::Pass,
-        "positive control failed!\nstdout={}\nstderr={}",
+        ExitCode::GateFailed,
+        "missing expectation evidence must block release!\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out),
         String::from_utf8_lossy(&err)
     );
     let report: serde_json::Value = serde_json::from_slice(&out).expect("valid report json");
-    assert_eq!(report["whole_project_complete"], json!(true));
+    assert_eq!(report["whole_project_complete"], json!(false));
+    assert_eq!(
+        report["gate_report"]["source_verdict"],
+        json!("conditional")
+    );
+    assert!(report["gate_report"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["code"] == "expectation-unsatisfied"));
     assert_eq!(report["source_revision"], json!(git_rev));
     assert_eq!(report["source_dirty"], json!(false));
     assert!(report["contracts_dir_sha256"].as_str().is_some());
@@ -672,14 +681,15 @@ fn end_to_end_readonly_gnu11_c_overlay_verify_validate_slice_and_all_five_negati
         );
         assert_eq!(
             slice_code,
-            ExitCode::Pass,
+            ExitCode::GateFailed,
             "validate-slice failed:\nstdout={}\nstderr={}",
             String::from_utf8_lossy(&out),
             String::from_utf8_lossy(&err)
         );
         let slice_receipt: ThirdPartyKernelSliceReceipt =
             serde_json::from_str(&fs::read_to_string(&slice_receipt_path).unwrap()).unwrap();
-        assert!(slice_receipt.passed);
+        assert!(!slice_receipt.passed);
+        assert!(String::from_utf8_lossy(&out).contains("slice/static-gate-incomplete"));
         assert!(verify_third_party_kernel_slice_fingerprint(&slice_receipt));
         assert_eq!(slice_receipt.dual_kernel_axioms_count, 0);
         assert_eq!(slice_receipt.dual_kernel_holes_count, 0);

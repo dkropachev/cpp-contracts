@@ -12,6 +12,7 @@ contracts-frontend-rust = { workspace = true }
 contracts-incremental = { workspace = true }
 contracts-schema = { workspace = true }
 contracts-sidecar = { workspace = true }
+contracts-verify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

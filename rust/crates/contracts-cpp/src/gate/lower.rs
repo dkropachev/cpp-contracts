@@ -153,7 +153,7 @@ pub(super) fn lower(
     pilot: &PilotSpec,
     ast: &[u8],
     header: &Path,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<(BTreeMap<String, String>, super::owner::Effects)> {
     let mut record = None;
     let mut templates = Vec::new();
     for item in serde_json::Deserializer::from_slice(ast).into_iter::<Value>() {
@@ -238,6 +238,6 @@ pub(super) fn lower(
             .ok_or_else(|| fail("empty gate method"))?;
         terms.insert(anchor.name.clone(), term);
     }
-    super::owner::lower(root, cfg, &gate, &templates, header, &mut terms)?;
-    Ok(terms)
+    let effects = super::owner::lower(root, cfg, &gate, &templates, header, &mut terms)?;
+    Ok((terms, effects))
 }

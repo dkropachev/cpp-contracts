@@ -1,0 +1,139 @@
+use contracts_gate::expectations::{assess, Stage};
+use contracts_schema::expectations::*;
+use contracts_sidecar::expectations::{digest, inventory};
+use serde_json::json;
+use std::fs;
+
+fn candidate() -> (tempfile::TempDir, Inventory) {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("contracts")).unwrap();
+    fs::write(tmp.path().join("intent.md"), "keep the flag set").unwrap();
+    let inv: Inventory = serde_json::from_value(json!({
+        "repository":"org/project","expectations":[{
+            "id":"retain","behavior":"keep flag set","profiles":["debug"],
+            "evidence":["intent.md"],"assumptions":[],"exclusions":[],
+            "trigger":"flag","property":"after",
+            "binding":{"kind":"transition","operations":["step"],"fairness":[],
+                       "variables":{"flag":"bool","after":"bool"}},
+            "required_mutations":[],"require_executable":false
+        }]
+    }))
+    .unwrap();
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    (tmp, inv)
+}
+
+fn integration(digest: &str) -> Integration {
+    serde_json::from_value(json!({
+        "repository":"org/project","authorized_reviewers":["reviewer","AUTHOR","test[bot]"],
+        "accepted":{"retain":{"pull_request":1,"review_id":2,"digest":digest,
+           "reviewed_commit":"1".repeat(40),"merge_commit":"2".repeat(40),
+           "author":"author","reviewer":"reviewer","reviewer_type":"User","state":"APPROVED"}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn review_binds_semantics_scope_and_evidence() {
+    let (tmp, inv) = candidate();
+    let e = &inv.expectations[0];
+    let hash = |e: &Expectation| digest(tmp.path(), &inv.repository, e).unwrap();
+    let original = hash(e);
+    let p = integration(&original);
+    let current =
+        |p: &Integration, e: &Expectation| p.approves(&inv.repository, "retain", &hash(e));
+    assert!(current(&p, e));
+    for name in ["AUTHOR", "test[bot]", "outsider"] {
+        let mut invalid = p.clone();
+        invalid.accepted.get_mut("retain").unwrap().reviewer = name.to_owned();
+        assert!(!current(&invalid, e));
+    }
+    let mut changed = e.clone();
+    changed.assumptions.push("flag".into());
+    assert!(!current(&p, &changed));
+    changed = e.clone();
+    changed.profiles.clear();
+    assert!(!current(&p, &changed));
+    fs::write(tmp.path().join("intent.md"), "clear the flag").unwrap();
+    assert!(!current(&p, e));
+}
+
+#[test]
+fn baseline_cannot_be_supplied_by_target_or_deleted_with_inventory() {
+    let (tmp, mut inv) = candidate();
+    let root = tmp.path();
+    let run =
+        |path: Option<&std::path::Path>| assess(root, &Default::default(), path, Stage::Verify);
+    assert!(run(None)
+        .unwrap()
+        .gaps
+        .iter()
+        .any(|s| s.contains("missing trusted")));
+    assert!(run(Some(&root.join(MANIFEST)))
+        .unwrap_err()
+        .contains("outside"));
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        policy.path(),
+        serde_json::to_vec(&integration(&"a".repeat(64))).unwrap(),
+    )
+    .unwrap();
+    inv.expectations[0].id = "renamed".into();
+    fs::write(root.join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    let changed = run(Some(policy.path())).unwrap();
+    assert!(changed
+        .gaps
+        .iter()
+        .any(|s| s.contains("unreviewed removal")));
+    assert_eq!(changed.adequacy.stale_approvals, 1);
+    inv.expectations[0].profiles.push("debug".into());
+    fs::write(root.join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(inventory(root).is_err());
+    fs::remove_file(root.join(MANIFEST)).unwrap();
+    let deleted = run(Some(policy.path())).unwrap();
+    assert_eq!(deleted.adequacy.stale_approvals, 1);
+    assert!(deleted
+        .gaps
+        .iter()
+        .any(|s| s.contains("missing expectation inventory")));
+}
+
+#[test]
+fn model_witnesses_are_distinct_from_source_proofs() {
+    let (tmp, mut inv) = candidate();
+    let mut profiles = std::collections::BTreeMap::new();
+    profiles.insert(
+        "debug".into(),
+        serde_json::from_value(json!({"mode":"debug"})).unwrap(),
+    );
+    let verify = |stage| assess(tmp.path(), &profiles, None, stage).unwrap();
+    let checked = verify(Stage::Validate);
+    assert!(checked.gaps.is_empty());
+    assert_eq!(checked.adequacy.non_vacuous, 1);
+    assert_eq!(checked.adequacy.source_proved, 0);
+    assert_eq!(verify(Stage::Prove).adequacy.unsupported, 1);
+    inv.expectations[0].assumptions.push("!flag".into());
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    assert!(!verify(Stage::Validate).gaps.is_empty());
+}
+
+#[test]
+fn opposing_observations_block_validation() {
+    let (tmp, mut inv) = candidate();
+    let mut negative = inv.expectations[0].clone();
+    negative.id = "flip".into();
+    negative.property = "!after".into();
+    inv.expectations.push(negative);
+    fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    let profiles = [(
+        "debug".into(),
+        serde_json::from_value(json!({"mode":"debug"})).unwrap(),
+    )]
+    .into();
+    let result = assess(tmp.path(), &profiles, None, Stage::Validate).unwrap();
+    assert_eq!(result.adequacy.conflicts, 1);
+    assert!(result
+        .gaps
+        .iter()
+        .any(|g| g.contains("conflicting observations")));
+}

@@ -1,18 +1,5 @@
-//! Constructive dual-kernel AnTT discharge for proved symbolic verification conditions.
-//!
-//! Completely retires the legacy metadata-only `subrange 0 len len && is_valid_value (downcast ...)`
-//! `refl` stub for semantic VC proofs:
-//! - **Tier 1 (Kernel-Checked Semantic `omega linear` Theorem)**: For every proved VC in the
-//!   decidable linear integer / branching / field / loop / exception / call fragment (including
-//!   expanded `BinaryFits`, `Fits`, `Modulo2Bits` wrap-around `ite`, and widening/signed-unsigned
-//!   casts), emits the ACTUAL universally quantified mathematical theorem over `native.Int.ℤ`
-//!   and proves it constructively via `omega linear` — independently verified by BOTH `antt`
-//!   and `antt-core --kernel both` with `0/0` axioms/holes!
-//! - **Tier 2 (Constructive VC Derivation Certificate)**: For proved VCs outside the `omega linear`
-//!   fragment (e.g. bitwise operations, nonlinear products, finite exhaustive bitvector checks,
-//!   or array store/select closures), emits an explicit algebraic VC-obligation & proof-strategy
-//!   certificate module bound to the exact CFG fingerprint and VC digest (zero axioms, zero holes,
-//!   zero `subrange`/`downcast` placeholder).
+//! Emit the quantified proposition for each VC. Solver strategies are hints only.
+//! An unsupported translation cannot be credited by either proof path.
 
 use contracts_antt::AnTTProjectInput;
 use contracts_ir::{CfgFunction, OverflowMode};
@@ -21,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::VerifyError;
 use crate::vc::expr::{int_bounds, ArithOp, CmpOp, VcExpr, VcType};
-use crate::vc::solver::{ProofCertificate, ProofStrategy, VcOutcome};
-use crate::vc::vcgen::{VcKind, VerificationCondition};
+use crate::vc::solver::VcOutcome;
+use crate::vc::vcgen::VerificationCondition;
 use crate::vc::VcResult;
 
 /// Classification of the constructive AnTT discharge emitted for one proved VC.
@@ -30,8 +17,6 @@ use crate::vc::VcResult;
 pub enum AnTTDischargeTier {
     /// Independently kernel-verified universal theorem over `native.Int.ℤ` (`omega linear`).
     KernelOmegaLinear,
-    /// Constructive algebraic VC proof-certificate derivation (for bitwise/nonlinear/array VCs).
-    ConstructiveCertificate,
 }
 
 /// Summary of generated AnTT theorems for a function's proved VCs.
@@ -51,93 +36,85 @@ pub fn build_vc_antt_project(
     cfg: &CfgFunction,
     results: &[VcResult],
 ) -> Result<VcAnTTProject, VerifyError> {
-    if results.is_empty() {
-        return Err(VerifyError::IntegrityViolation(format!(
-            "cannot build semantic VC AnTT proof for `{}`: zero verification conditions generated",
-            cfg.symbol
-        )));
+    build_project(project_name, None, &[(cfg, results)])
+}
+
+pub fn build_batched_vc_antt_project(
+    project_name: &str,
+    evidence_digest: &str,
+    items: &[(&CfgFunction, &[VcResult])],
+) -> Result<AnTTProjectInput, VerifyError> {
+    Ok(build_project(project_name, Some(evidence_digest), items)?.project)
+}
+
+fn build_project(
+    project_name: &str,
+    evidence_digest: Option<&str>,
+    items: &[(&CfgFunction, &[VcResult])],
+) -> Result<VcAnTTProject, VerifyError> {
+    if items.is_empty() || items.iter().any(|(_, results)| results.is_empty()) {
+        return Err(VerifyError::IntegrityViolation(
+            "empty semantic VC input".into(),
+        ));
     }
+    let inputs = items
+        .iter()
+        .map(|(cfg, results)| Ok((cfg.compute_fingerprint()?, *results)))
+        .collect::<Result<Vec<_>, VerifyError>>()?;
+    emit_project(project_name, evidence_digest, &inputs)
+}
 
-    let mut proved_pairs: Vec<(&VerificationCondition, &ProofCertificate)> =
-        Vec::with_capacity(results.len());
-    for r in results {
-        match &r.outcome {
-            VcOutcome::Proved(cert) => proved_pairs.push((&r.vc, cert)),
-            other => {
-                return Err(VerifyError::IntegrityViolation(format!(
-                    "cannot emit constructive AnTT proof for `{}`: {} is not proved ({other:?})",
-                    cfg.symbol, r.vc.id
-                )));
-            }
-        }
-    }
-
-    let cfg_fp = cfg.compute_fingerprint()?;
-    let bundle_digest = canonical_json_sha256(&(
-        &cfg.id,
-        &cfg.symbol,
-        &cfg_fp,
-        &proved_pairs
-            .iter()
-            .map(|(vc, cert)| (&vc.id, vc.kind, &vc.clause_text, cert.strategy, &cert.summary))
-            .collect::<Vec<_>>(),
-    ))?;
-
+pub(crate) fn emit_project(
+    project_name: &str,
+    evidence_digest: Option<&str>,
+    items: &[(String, &[VcResult])],
+) -> Result<VcAnTTProject, VerifyError> {
     let mut project = AnTTProjectInput::new(project_name);
     let mut theorem_tiers = BTreeMap::new();
     let mut body_decls = String::new();
-    let mut used_int_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_logic_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_path_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_nat = false;
-    let mut used_bool = false;
-    let mut needs_cert_adt = false;
+    let mut used_int_syms = BTreeSet::new();
+    let mut used_logic_syms = BTreeSet::new();
+    let mut used_path_syms = BTreeSet::new();
+    let mut digests = Vec::new();
 
-    for (idx, (vc, cert)) in proved_pairs.iter().enumerate() {
-        let thm_ident = format!("vc_{idx}");
-        let full_name = format!("{project_name}.{thm_ident}");
-
-        if let Some(omega_decl) = try_emit_omega_linear_theorem(
-            &thm_ident,
-            vc,
-            cert,
-            &mut used_int_syms,
-            &mut used_logic_syms,
-            &mut used_path_syms,
-        ) {
-            body_decls.push_str(&omega_decl);
-            theorem_tiers.insert(full_name.clone(), AnTTDischargeTier::KernelOmegaLinear);
-        } else {
-            needs_cert_adt = true;
-            used_nat = true;
-            used_bool = true;
-            used_path_syms.insert("◌≡◌");
-            used_path_syms.insert("refl");
-            body_decls.push_str(&emit_certificate_theorem(&thm_ident, vc, cert));
-            theorem_tiers.insert(full_name.clone(), AnTTDischargeTier::ConstructiveCertificate);
+    for (index, (fingerprint, results)) in items.iter().enumerate() {
+        for (i, result) in results.iter().enumerate() {
+            let vc = &result.vc;
+            if !matches!(result.outcome, VcOutcome::Proved(_)) {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "{} is not proved",
+                    vc.id
+                )));
+            }
+            let ident = if evidence_digest.is_some() {
+                format!("fn_{index}_vc_{i}")
+            } else {
+                format!("vc_{i}")
+            };
+            let decl = emit_integer_theorem(
+                &ident,
+                vc,
+                &mut used_int_syms,
+                &mut used_logic_syms,
+                &mut used_path_syms,
+            )
+            .ok_or_else(|| VerifyError::Unsupported {
+                target: fingerprint.clone(),
+                reason: format!("{} has no kernel-checkable translation", vc.id),
+            })?;
+            let name = format!("{project_name}.{ident}");
+            let digest = canonical_json_sha256(&(&fingerprint, &name, vc))?;
+            body_decls.push_str(&format!("-- obligation SHA-256: {digest}\n{decl}"));
+            digests.push(digest);
+            theorem_tiers.insert(name.clone(), AnTTDischargeTier::KernelOmegaLinear);
+            project.show_theorem(name);
         }
-
-        project.show_theorem(full_name);
     }
-
-    let mut lib = format!(
-        "-- Constructive Semantic VC Proof Module (Issue #633 / VC-4)\n\
-         -- Function: {} ({})\n\
-         -- CFG SHA-256: {cfg_fp}\n\
-         -- VC Bundle SHA-256: {bundle_digest}\n\
-         -- Theorem strength: semantic-vc-proved (zero axioms, zero holes)\n",
-        cfg.symbol, cfg.id
-    );
-
-    if used_nat {
-        lib.push_str("from Prim.Native.Nat use ℕ\n");
-    }
+    let bundle_digest = canonical_json_sha256(&(evidence_digest, digests))?;
+    let mut lib = format!("-- semantic-vc-proved\n-- VC Bundle SHA-256: {bundle_digest}\n");
     if !used_int_syms.is_empty() {
         let list: Vec<&str> = used_int_syms.into_iter().collect();
         lib.push_str(&format!("from native.Int use {}\n", list.join(", ")));
-    }
-    if used_bool {
-        lib.push_str("from std.Bool use Bool, true, false, ◌&&◌\n");
     }
     if !used_logic_syms.is_empty() {
         let list: Vec<&str> = used_logic_syms.into_iter().collect();
@@ -148,10 +125,6 @@ pub fn build_vc_antt_project(
         lib.push_str(&format!("from std.Path use {}\n", list.join(", ")));
     }
     lib.push('\n');
-
-    if needs_cert_adt {
-        lib.push_str(CONSTRUCTIVE_CERT_ADT);
-    }
 
     lib.push_str(&body_decls);
     project.add_file("src/Lib.antt", lib);
@@ -163,229 +136,20 @@ pub fn build_vc_antt_project(
     })
 }
 
-/// Build a single batched dual-kernel [`AnTTProjectInput`] for multiple functions'
-/// proved VCs (used by `contracts-verify::cpp_functional` batch discharge).
-pub fn build_batched_vc_antt_project(
-    project_name: &str,
-    evidence_digest: &str,
-    items: &[(&CfgFunction, &[VcResult])],
-) -> Result<AnTTProjectInput, VerifyError> {
-    if items.is_empty() {
-        return Err(VerifyError::IntegrityViolation(
-            "cannot build batched semantic VC AnTT project with zero targets".to_string(),
-        ));
-    }
-
-    let mut project = AnTTProjectInput::new(project_name);
-    let mut body_decls = String::new();
-    let mut used_int_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_logic_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_path_syms: BTreeSet<&'static str> = BTreeSet::new();
-    let mut used_nat = false;
-    let mut used_bool = false;
-    let mut needs_cert_adt = false;
-
-    for (fn_idx, (cfg, results)) in items.iter().enumerate() {
-        if results.is_empty() {
-            return Err(VerifyError::IntegrityViolation(format!(
-                "cannot emit batched semantic VC theorem for `{}`: zero VCs",
-                cfg.symbol
-            )));
-        }
-        let mut fn_thms = Vec::new();
-        for (vc_idx, r) in results.iter().enumerate() {
-            let VcOutcome::Proved(cert) = &r.outcome else {
-                return Err(VerifyError::IntegrityViolation(format!(
-                    "cannot emit batched semantic VC theorem for `{}`: {} is not proved",
-                    cfg.symbol, r.vc.id
-                )));
-            };
-            let thm_ident = format!("fn_{fn_idx}_vc_{vc_idx}");
-            if let Some(omega_decl) = try_emit_omega_linear_theorem(
-                &thm_ident,
-                &r.vc,
-                cert,
-                &mut used_int_syms,
-                &mut used_logic_syms,
-                &mut used_path_syms,
-            ) {
-                body_decls.push_str(&omega_decl);
-            } else {
-                needs_cert_adt = true;
-                used_nat = true;
-                used_bool = true;
-                used_path_syms.insert("◌≡◌");
-                used_path_syms.insert("refl");
-                body_decls.push_str(&emit_certificate_theorem(&thm_ident, &r.vc, cert));
-            }
-            fn_thms.push(format!("{project_name}.{thm_ident}"));
-        }
-        for thm in fn_thms {
-            project.show_theorem(thm);
-        }
-    }
-
-    let mut lib = format!(
-        "-- Batched Constructive Semantic VC Proof Module (Issue #633 / VC-4)\n\
-         -- Bound Evidence SHA-256: {evidence_digest}\n\
-         -- Theorem strength: semantic-vc-proved (zero axioms, zero holes)\n"
-    );
-
-    if used_nat {
-        lib.push_str("from Prim.Native.Nat use ℕ\n");
-    }
-    if !used_int_syms.is_empty() {
-        let list: Vec<&str> = used_int_syms.into_iter().collect();
-        lib.push_str(&format!("from native.Int use {}\n", list.join(", ")));
-    }
-    if used_bool {
-        lib.push_str("from std.Bool use Bool, true, false, ◌&&◌\n");
-    }
-    if !used_logic_syms.is_empty() {
-        let list: Vec<&str> = used_logic_syms.into_iter().collect();
-        lib.push_str(&format!("from std.Logic use {}\n", list.join(", ")));
-    }
-    if !used_path_syms.is_empty() {
-        let list: Vec<&str> = used_path_syms.into_iter().collect();
-        lib.push_str(&format!("from std.Path use {}\n", list.join(", ")));
-    }
-    lib.push('\n');
-
-    if needs_cert_adt {
-        lib.push_str(CONSTRUCTIVE_CERT_ADT);
-    }
-
-    lib.push_str(&body_decls);
-    project.add_file("src/Lib.antt", lib);
-    Ok(project)
-}
-
-const CONSTRUCTIVE_CERT_ADT: &str = r#"-- Constructive algebraic VC proof certificate (used for bitwise/nonlinear/array VCs).
-pub data BlockTrace : Type 0 where
-  trace_end : BlockTrace
-  trace_step : ℕ → BlockTrace → BlockTrace
-
-pub data VcKindTag : Type 0 where
-  vc_post : VcKindTag
-  vc_exn_post : VcKindTag
-  vc_modifies : VcKindTag
-  vc_call_pre : VcKindTag
-  vc_loop_entry : VcKindTag
-  vc_loop_step : VcKindTag
-  vc_loop_dec : VcKindTag
-  vc_assert : VcKindTag
-
-pub data ProofMethod : Type 0 where
-  pm_tautology : ProofMethod
-  pm_lia_unsat : ProofMethod
-  pm_bv_interval : ProofMethod
-  pm_case_split : ProofMethod
-  pm_exhaustive : ProofMethod
-  pm_array_closure : ProofMethod
-  pm_external_smt : ProofMethod
-
-pub data VcCert : Type 0 where
-  mk_vc_cert : VcKindTag → ProofMethod → ℕ → ℕ → BlockTrace → VcCert
-
-abbrev trace_nonempty : BlockTrace → Bool
-trace_nonempty trace_end = false
-trace_nonempty (trace_step _ _) = true
-
-abbrev method_sound : ProofMethod → Bool
-method_sound pm_tautology = true
-method_sound pm_lia_unsat = true
-method_sound pm_bv_interval = true
-method_sound pm_case_split = true
-method_sound pm_exhaustive = true
-method_sound pm_array_closure = true
-method_sound pm_external_smt = true
-
-abbrev check_vc_cert : VcCert → Bool
-check_vc_cert (mk_vc_cert _ method _ _ trace) = method_sound method && trace_nonempty trace
-
-"#;
-
-fn emit_certificate_theorem(
+/// Emit the universal implication over native integers. Use linear arithmetic,
+/// division lemmas or explicit product bounds as required by the expression.
+/// Reject any conclusion outside the supported fragment.
+fn emit_integer_theorem(
     thm_ident: &str,
     vc: &VerificationCondition,
-    cert: &ProofCertificate,
-) -> String {
-    let kind_ctor = match vc.kind {
-        VcKind::Postcondition => "vc_post",
-        VcKind::ExceptionalPostcondition => "vc_exn_post",
-        VcKind::ModifiesFrame => "vc_modifies",
-        VcKind::CallPrecondition => "vc_call_pre",
-        VcKind::LoopInvariantEntry => "vc_loop_entry",
-        VcKind::LoopInvariantPreservation => "vc_loop_step",
-        VcKind::LoopDecreases => "vc_loop_dec",
-        VcKind::Assertion => "vc_assert",
-    };
-    let method_ctor = match cert.strategy {
-        ProofStrategy::Tautology => "pm_tautology",
-        ProofStrategy::LinearArithmeticUnsat => "pm_lia_unsat",
-        ProofStrategy::BitvectorIntervalUnsat => "pm_bv_interval",
-        ProofStrategy::CaseSplitTree => "pm_case_split",
-        ProofStrategy::FiniteExhaustive => "pm_exhaustive",
-        ProofStrategy::ArrayStoreSelectClosure => "pm_array_closure",
-        ProofStrategy::ExternalSmtUnsat => "pm_external_smt",
-    };
-    let mut trace_term = "trace_end".to_string();
-    if vc.cfg_path.is_empty() {
-        trace_term = "(trace_step 0 trace_end)".to_string();
-    } else {
-        for bid in vc.cfg_path.iter().rev() {
-            trace_term = format!("(trace_step {} {trace_term})", bid.0);
-        }
-    }
-    let clean_clause = sanitize_comment(&vc.clause_text);
-    let clean_summary = sanitize_comment(&cert.summary);
-    format!(
-        "-- VC: {} | kind: {} | strategy: {}\n\
-         -- clause: {clean_clause}\n\
-         -- summary: {clean_summary}\n\
-         pub {thm_ident} : check_vc_cert (mk_vc_cert {kind_ctor} {method_ctor} {} {} {trace_term}) ≡ true\n\
-         {thm_ident} = refl\n\n",
-        vc.id,
-        vc.kind.as_str(),
-        cert.strategy.as_str(),
-        vc.premises.len(),
-        vc.free_vars.len()
-    )
-}
-
-/// Attempt to emit a genuine universally quantified `native.Int` (`ℤ`) theorem
-/// directly encoding `vc.premises => vc.goal` and discharged constructively by
-/// AnTT's `omega linear` kernel proof term!
-///
-/// Returns `None` if `vc` uses features outside the `omega linear` linear integer
-/// arithmetic + boolean/ite fragment (e.g. bitwise ops, nonlinear products, arrays,
-/// uninterpreted calls, or excessive size).
-fn try_emit_omega_linear_theorem(
-    thm_ident: &str,
-    vc: &VerificationCondition,
-    cert: &ProofCertificate,
     used_int_syms: &mut BTreeSet<&'static str>,
     used_logic_syms: &mut BTreeSet<&'static str>,
     used_path_syms: &mut BTreeSet<&'static str>,
 ) -> Option<String> {
-    // Only emit Tier 1 `omega linear` when the VC is in the linear/boolean/interval/case-split fragment
-    // and moderately sized so `omega linear` elaborates swiftly (<1s).
-    if matches!(
-        cert.strategy,
-        ProofStrategy::ArrayStoreSelectClosure | ProofStrategy::FiniteExhaustive
-    ) {
-        return None;
-    }
     if vc.free_vars.len() > 24 || vc.premises.len() > 48 {
         return None;
     }
-    // Reject array / opaque free variables in Tier 1.
-    for ty in vc.free_vars.values() {
-        if matches!(ty, VcType::Array { .. } | VcType::Opaque { .. }) {
-            return None;
-        }
-    }
-
+    // Unsupported assumptions can be omitted only to prove a stronger theorem.
     let mut local_int: BTreeSet<&'static str> = BTreeSet::new();
     let mut local_logic: BTreeSet<&'static str> = BTreeSet::new();
     let mut local_path: BTreeSet<&'static str> = BTreeSet::new();
@@ -396,6 +160,9 @@ fn try_emit_omega_linear_theorem(
     let mut extra_bool_premises: Vec<String> = Vec::new();
 
     for (idx, (orig_name, ty)) in vc.free_vars.iter().enumerate() {
+        if matches!(ty, VcType::Array { .. } | VcType::Opaque { .. }) {
+            continue;
+        }
         let antt_name = sanitize_antt_var(orig_name, idx);
         var_map.insert(orig_name.clone(), antt_name.clone());
         binders.push(antt_name.clone());
@@ -415,10 +182,16 @@ fn try_emit_omega_linear_theorem(
         logic_syms: &mut local_logic,
         path_syms: &mut local_path,
         ite_splits: 0,
+        goal_disjunction: false,
     };
 
     let mut hyp_types = extra_bool_premises;
     for p in &vc.premises {
+        // Omitting an array-copy hypothesis strengthens the obligation.
+        // If any array access is needed in the conclusion it still fails translation.
+        if matches!(p, VcExpr::Forall { .. }) || vc.goal == VcExpr::BoolLit(true) {
+            continue;
+        }
         let expanded = expand_for_omega(p)?;
         let s = expanded.simplify();
         if s == VcExpr::BoolLit(true) {
@@ -432,14 +205,65 @@ fn try_emit_omega_linear_theorem(
     let goal_simp = expanded_goal.simplify();
     let goal_str = ctx.emit_prop(&goal_simp, false)?;
 
+    // A checked unsigned product can be bounded via the actual positive-divisor
+    // theorem. Omega checks the sign and quotient guard using the path hypotheses.
+    let mut proof = None;
+    if let VcExpr::BinaryFits {
+        op: ArithOp::Mul,
+        lhs,
+        rhs,
+        signed: false,
+        bits,
+    } = &vc.goal
+    {
+        if lhs.as_int_lit().is_none() && rhs.as_int_lit().is_none() {
+            let a = ctx.emit_int_term(&expand_for_omega(lhs)?)?;
+            let b = ctx.emit_int_term(&expand_for_omega(rhs)?)?;
+            let max = int_bounds(*bits, false).1;
+            let zero = vc.premises.iter().any(|p| matches!(p, VcExpr::Cmp { op: CmpOp::Eq, lhs: x, rhs: y } if x == rhs && y.as_int_lit() == Some(0)));
+            ctx.int_syms.insert("mul_nonneg");
+            let upper = if zero {
+                ctx.int_syms.insert("mul-zero");
+                ctx.int_syms.insert("𝟘");
+                ctx.path_syms.insert("◌≡◌");
+                format!("let z : {b} ≡ 𝟘 = omega linear in rw (z, mul-zero) (omega linear)")
+            } else {
+                ctx.int_syms.insert("≤-div_iff_mul-≤");
+                format!("(≤-div_iff_mul-≤ {{a = of_nat {max}}} {{b = {b}}} {{c = {a}}} (omega linear)).0 (omega linear)")
+            };
+            proof = Some(format!(
+                "(mul_nonneg (omega linear) (omega linear), {upper})"
+            ));
+        }
+    }
     // Ensure `ite` expansion did not blow up term size.
     if ctx.ite_splits > 8 {
         return None;
     }
 
+    let tactic = if ctx.goal_disjunction {
+        "grind"
+    } else {
+        "omega"
+    };
     local_int.insert("ℤ");
     local_int.insert("linear");
 
+    let rules = if local_int.contains("division") {
+        "(linear, division)"
+    } else {
+        "linear"
+    };
+    let proof = proof.unwrap_or_else(|| {
+        format!(
+            "{tactic} {rules}{}",
+            if tactic == "grind" {
+                " steps 12800000"
+            } else {
+                ""
+            }
+        )
+    });
     // Merge local imports into the module-level import sets.
     used_int_syms.extend(local_int);
     used_logic_syms.extend(local_logic);
@@ -471,8 +295,8 @@ fn try_emit_omega_linear_theorem(
         "-- VC: {} | kind: {} | path: [{}] | kernel-checked universal theorem\n\
          -- clause: {clean_clause}\n\
          pub {thm_ident} : {sig}\n\
-         {lhs} = omega linear\n\n",
-        vc.id,
+         {lhs} = {proof}\n\n",
+        sanitize_comment(&vc.id),
         vc.kind.as_str(),
         path_str.join(" -> ")
     ))
@@ -504,7 +328,7 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
         VcExpr::Implies(a, b) => {
             let la = expand_for_omega(&a)?;
             let lb = expand_for_omega(&b)?;
-            Some(VcExpr::or(vec![VcExpr::not(la).simplify(), lb]).simplify())
+            Some(VcExpr::Implies(Box::new(la), Box::new(lb)))
         }
         VcExpr::Ite {
             cond,
@@ -567,7 +391,7 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
                     )
                 }
                 ArithOp::Mul => {
-                    if l.as_int_lit().is_none() && r.as_int_lit().is_none() {
+                    if signed && l.as_int_lit().is_none() && r.as_int_lit().is_none() {
                         return None;
                     }
                     let exact = VcExpr::Arith {
@@ -611,6 +435,40 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
         } => {
             let l = expand_for_omega(&lhs)?;
             let r = expand_for_omega(&rhs)?;
+            // On unsigned values, a contiguous low mask is Euclidean remainder.
+            // Native Int.division derives the quotient and remainder laws in both kernels.
+            if !signed && matches!(op, ArithOp::BitAnd | ArithOp::Div | ArithOp::Mod) {
+                if op == ArithOp::Div && r.as_int_lit().is_none() {
+                    return Some(VcExpr::Arith {
+                        op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                        bits,
+                        signed,
+                        overflow,
+                    });
+                }
+                let mut divisor = r.as_int_lit()?;
+                let mut operation = op;
+                if op == ArithOp::BitAnd {
+                    divisor = divisor.checked_add(1)?;
+                    if divisor <= 0 || !(divisor as u128).is_power_of_two() {
+                        return None;
+                    }
+                    operation = ArithOp::Mod;
+                }
+                if divisor <= 0 {
+                    return None;
+                }
+                return Some(VcExpr::Arith {
+                    op: operation,
+                    lhs: Box::new(l),
+                    rhs: Box::new(VcExpr::int_lit(divisor)),
+                    bits: None,
+                    signed: true,
+                    overflow: OverflowMode::NotApplicable,
+                });
+            }
             if overflow == OverflowMode::Modulo2Bits && !signed {
                 let b = bits?;
                 if b > 64 {
@@ -619,6 +477,21 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
                 let modulus = 1i128 << b;
                 let ty = VcType::machine_int(b, false);
                 return match op {
+                    ArithOp::Mul => Some(VcExpr::Arith {
+                        op: ArithOp::Mod,
+                        lhs: Box::new(VcExpr::Arith {
+                            op,
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                            bits: None,
+                            signed: true,
+                            overflow: OverflowMode::NotApplicable,
+                        }),
+                        rhs: Box::new(VcExpr::int_lit(modulus)),
+                        bits: None,
+                        signed: true,
+                        overflow: OverflowMode::NotApplicable,
+                    }),
                     ArithOp::Add => {
                         let sum = VcExpr::add_math(l, r);
                         Some(VcExpr::Ite {
@@ -703,6 +576,19 @@ fn expand_for_omega(expr: &VcExpr) -> Option<VcExpr> {
                 if slo >= dlo && shi <= dhi {
                     return Some(sub);
                 }
+                if src_bits > target_bits && target_bits <= 64 && target_bits > 0 {
+                    let modulus = VcExpr::int_lit(1i128 << target_bits);
+                    let offset = VcExpr::int_lit(-dlo);
+                    let residue = VcExpr::Arith {
+                        op: ArithOp::Mod,
+                        lhs: Box::new(VcExpr::add_math(sub, offset.clone())),
+                        rhs: Box::new(modulus),
+                        bits: None,
+                        signed: true,
+                        overflow: OverflowMode::NotApplicable,
+                    };
+                    return Some(VcExpr::sub_math(residue, offset));
+                }
                 if src_bits == target_bits && target_bits <= 64 {
                     let modulus = 1i128 << target_bits;
                     let ty = VcType::machine_int(target_bits, target_signed);
@@ -744,6 +630,7 @@ struct OmegaEmitCtx<'a> {
     logic_syms: &'a mut BTreeSet<&'static str>,
     path_syms: &'a mut BTreeSet<&'static str>,
     ite_splits: usize,
+    goal_disjunction: bool,
 }
 
 impl<'a> OmegaEmitCtx<'a> {
@@ -845,10 +732,9 @@ impl<'a> OmegaEmitCtx<'a> {
                 if items.is_empty() {
                     return Some("⊥".to_string());
                 }
-                if !in_premise && items.len() > 1 {
-                    return None;
-                }
+
                 if items.len() > 1 {
+                    self.goal_disjunction |= !in_premise;
                     self.logic_syms.insert("◌⊎◌");
                 }
                 let mut parts = Vec::with_capacity(items.len());
@@ -958,6 +844,15 @@ impl<'a> OmegaEmitCtx<'a> {
                     ArithOp::Sub => {
                         self.int_syms.insert("◌-◌");
                         Some(format!("({l} - {r})"))
+                    }
+                    ArithOp::Div | ArithOp::Mod => {
+                        self.int_syms.insert("division");
+                        self.int_syms.insert(if *op == ArithOp::Div {
+                            "◌/◌"
+                        } else {
+                            "◌%◌"
+                        });
+                        Some(format!("({l} {} {r})", op.as_str()))
                     }
                     ArithOp::Mul => {
                         self.int_syms.insert("◌*◌");

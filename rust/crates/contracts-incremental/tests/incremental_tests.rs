@@ -2613,3 +2613,34 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
     assert!(rep.passed);
     assert_eq!(rep.verified_targets, 3);
 }
+
+#[test]
+fn replay_pins_reviewed_inventory_and_evidence() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("contracts")).unwrap();
+    let inventory = repo.join(contracts_schema::expectations::MANIFEST);
+    fs::write(&inventory, json!({
+        "repository":"org/project","expectations":[{
+            "id":"stable","behavior":"retain the flag","profiles":["dev"],
+            "evidence":["intent.md"],"assumptions":[],"exclusions":[],
+            "trigger":"flag","property":"after",
+            "binding":{"kind":"transition","operations":["step"],"fairness":[],
+                       "variables":{"flag":"bool","after":"bool"}},
+            "required_mutations":[],"require_executable":false
+        }]
+    }).to_string()).unwrap();
+    fs::write(repo.join("intent.md"), "keep flag").unwrap();
+    let manifest = export_unproved_rows(repo);
+    assert_eq!(manifest.files["intent.md"].role, contracts_incremental::BundledFileRole::Expectation);
+    let replay = || replay_bundle(&repo.join("export"), &ReplayOptions {
+        verify_against_source: Some(repo.to_owned()),
+        ..Default::default()
+    });
+    replay().unwrap();
+    fs::write(repo.join("intent.md"), "flip flag").unwrap();
+    assert!(replay().unwrap_err().to_string().contains("stale expectation"));
+    fs::write(repo.join("intent.md"), "keep flag").unwrap();
+    fs::remove_file(inventory).unwrap();
+    assert!(replay().is_err());
+}

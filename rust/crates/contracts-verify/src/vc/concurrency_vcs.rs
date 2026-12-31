@@ -2127,7 +2127,8 @@ pub fn verify_concurrency_safety(
             VcOutcome::Unknown { reason } => {
                 unknown_reasons.push(format!("{} ({}): {reason}", vc.id, ckind.as_str()));
             }
-            VcOutcome::Proved(_) | VcOutcome::Unsupported { .. } => {}
+            VcOutcome::Unsupported { reason, .. } => unknown_reasons.push(reason.clone()),
+            VcOutcome::Proved(_) => {}
         }
         let res = VcResult { vc, outcome };
         vc_results.push(res.clone());
@@ -2161,6 +2162,10 @@ pub fn verify_concurrency_safety(
         });
     }
 
+    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &vc_results);
+    if let Err(VerifyError::Unsupported { reason, .. }) = &antt {
+        unknown_reasons.push(reason.clone());
+    }
     if !unknown_reasons.is_empty() {
         let diag = unknown_reasons.join("; ");
         return Ok(ConcurrencySafetyReport {
@@ -2181,7 +2186,7 @@ pub fn verify_concurrency_safety(
         });
     }
 
-    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &vc_results)?;
+    let antt = antt?;
     Ok(ConcurrencySafetyReport {
         function_id: gen.function_id,
         symbol: gen.symbol,
@@ -2192,7 +2197,7 @@ pub fn verify_concurrency_safety(
         counterexamples: Vec::new(),
         unsupported_constructs: Vec::new(),
         unknown_reasons: Vec::new(),
-        theorem_strength: Some(TheoremStrength::SemanticVcProved),
+        theorem_strength: None,
         antt_project: Some(antt.project),
         antt_theorem_tiers: antt.theorem_tiers,
         antt_receipt: None,
@@ -2346,8 +2351,36 @@ pub fn verify_concurrency_liveness(
             return Err(VerifyError::SafetyCannotDischargeProgress);
         }
 
-        let antt_project =
-            build_protocol_progress_antt_project(&options.antt_project_name, std::slice::from_ref(&verified))?;
+        // The generic temporal composition lemmas do not prove any transition
+        // predicate. Require a direct theorem for every CFG path as well.
+        let mut antt_project = build_protocol_progress_antt_project(
+            &options.antt_project_name,
+            std::slice::from_ref(&verified),
+        )?;
+        let transitions = build_vc_antt_project(
+            &format!("{}.Transitions", options.antt_project_name),
+            cfg,
+            &transition_vc_results,
+        );
+        let (status, progress, project, diagnostic) = match transitions {
+            Ok(input) => {
+                antt_project.add_file("src/Transitions.antt", input.project.files["src/Lib.antt"].clone());
+                antt_project.files.get_mut("src/Lib.antt")
+                    .ok_or_else(|| VerifyError::IntegrityViolation("missing temporal module".into()))?
+                    .insert_str(0, "pub mod Transitions\n");
+                for name in input.project.shown_theorems {
+                    antt_project.show_theorem(name);
+                }
+                (verified.status, verified.progress.clone(), Some(antt_project), None)
+            }
+            Err(error @ VerifyError::Unsupported { .. }) => (
+                ProofStatus::Unproved,
+                build_progress_record(ProofStatus::Unproved, Vec::new())?,
+                None,
+                Some(error.to_string()),
+            ),
+            Err(error) => return Err(error),
+        };
 
         Ok(ConcurrencyLivenessReport {
             kind,
@@ -2355,8 +2388,8 @@ pub fn verify_concurrency_liveness(
             symbol: cfg.symbol.clone(),
             source_file,
             cfg_fingerprint,
-            status: verified.status,
-            progress: verified.progress.clone(),
+            status,
+            progress,
             model: spec.model,
             fair_report: verified.positive_report.clone(),
             protocol_verification: Some(verified),
@@ -2364,9 +2397,9 @@ pub fn verify_concurrency_liveness(
             transition_vc_results,
             counterexamples: Vec::new(),
             unsupported_constructs: Vec::new(),
-            antt_project: Some(antt_project),
+            antt_project: project,
             antt_receipt: None,
-            diagnostic: None,
+            diagnostic,
         })
     } else {
         // Buggy (or unknown): run fair leads-to checker on the extracted model to obtain

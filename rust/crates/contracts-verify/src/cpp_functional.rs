@@ -1561,6 +1561,56 @@ pub fn audit_cpp_functional(
     ))
 }
 
+/// Prefer a checked semantic counterexample or a complete semantic obligation.
+/// A structural check can only retain its original, weaker classification.
+pub fn verify_live_cpp_functional(
+    target: &TargetBlock,
+    summary: &CppExitSummary,
+    closure_verified: bool,
+    boundaries: &BTreeSet<String>,
+    profile: &str,
+    source_digest: &str,
+) -> Result<CppFunctionalAuditOutcome, CppFunctionalViolation> {
+    let structural = audit_cpp_functional(target, summary, closure_verified, boundaries);
+    if target.spec_richness() != TargetSpecRichness::ConcreteFunctional
+        || !target.models().is_empty()
+        || (target.ensures().is_empty() && target.ensures_on_throw().is_empty())
+    {
+        return structural;
+    }
+    let semantic = match summary.lower_definition(target, profile, source_digest) {
+        Ok(cfg) => verify_cpp_functional_with_cfg(
+            target,
+            &cfg,
+            closure_verified,
+            boundaries,
+            None,
+            &VcVerifyOptions::default(),
+        )?,
+        Err(error) => CppFunctionalAuditOutcome::Unverified(CppFunctionalUnverified {
+            target_id: target.bind.id.clone(),
+            qualified_name: target.qualified_name.clone(),
+            proof_status: ProofStatus::Unsupported,
+            lowering_report: ClauseLoweringReport::default(),
+            unlowered_clause_count: 0,
+            diagnostic: error.to_string(),
+        }),
+    };
+    match (structural?, semantic) {
+        (_, proved @ CppFunctionalAuditOutcome::Audited(_)) => Ok(proved),
+        (
+            CppFunctionalAuditOutcome::Audited(mut audit),
+            CppFunctionalAuditOutcome::Unverified(reason),
+        ) if reason.proof_status == ProofStatus::Unsupported => {
+            audit
+                .premises
+                .insert(format!("semantic-unsupported:{}", reason.diagnostic));
+            Ok(CppFunctionalAuditOutcome::Audited(audit))
+        }
+        (_, result) => Ok(result),
+    }
+}
+
 /// Verify a C++ function semantically using VC-2's contract expression parser,
 /// VC-3's lowered [`contracts_ir::CfgFunction`], and VC-4's symbolic VC generator +
 /// decision procedure + concrete counterexample verifier.
@@ -1838,6 +1888,16 @@ pub fn build_cpp_functional_project(
                 return Err(VerifyError::IntegrityViolation(format!(
                     "SemanticVcProved obligation for `{}` ({}) has zero proved VCs",
                     obl.qualified_name, obl.target_id
+                )));
+            }
+            let fresh = crate::vc::generate_vcs(cfg, &Default::default())?;
+            if fresh.has_unsupported()
+                || fresh.cfg_fingerprint != obl.ast_body_sha256
+                || !fresh.vcs.iter().eq(obl.vc_results.iter().map(|r| &r.vc))
+            {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "semantic conditions do not match CFG for {}",
+                    obl.target_id
                 )));
             }
             vc_items.push((cfg.as_ref(), obl.vc_results.as_slice()));

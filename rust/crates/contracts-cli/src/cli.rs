@@ -172,7 +172,15 @@ pub enum Commands {
     /// Run whole-library complete-coverage gate and budget checks
     Gate(GateArgs),
 
-    /// Render the 5-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity)
+    /// Inspect, validate and prove behavioral expectations
+    Expectations {
+        #[arg(value_enum)]
+        stage: ExpectationStage,
+        #[arg(long)]
+        replay: Option<PathBuf>,
+    },
+
+    /// Render the 6-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity, Adequacy)
     Scorecard(ScorecardArgs),
 
     /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
@@ -1407,4 +1415,14 @@ pub struct VerifyMacrosArgs {
     /// Emit JSON output on stdout
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExpectationStage {
+    Inventory,
+    Validate,
+    Approvals,
+    Prove,
+    Verify,
+    Mutate,
 }

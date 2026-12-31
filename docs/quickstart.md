@@ -11,9 +11,9 @@ See [`docs/packaging.md`](packaging.md) for installing `contracts`, `cargo-contr
 
 ---
 
-## 1. C++ Project (CMake + Sidecars + 5-Axis Scorecard)
+## 1. C++ Project (CMake + Sidecars + 6-Axis Scorecard)
 
-Bootstrap a C++23/26 repository, extract a durable inventory, scaffold non-destructive adjacent `*.contracts.hpp` sidecars, run full multi-profile verification, and render the 5-axis scorecard.
+Bootstrap a C++23/26 repository, extract a durable inventory, scaffold non-destructive adjacent `*.contracts.hpp` sidecars, run full multi-profile verification, and render the 6-axis scorecard.
 
 ```bash
 # 1. Initialize contracts.toml, contracts/boundaries.toml, and starter CI workflow
@@ -46,7 +46,7 @@ contracts --root /path/to/my-cpp-repo cpp verify \
   --workers 4 \
   --json > /tmp/my-cpp-verify/verify-summary.json
 
-# 7. Render the 5-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity)
+# 7. Render the 6-axis verification coverage scorecard (Breadth, Depth L0–L4, Progress, Trust, Integrity, Specification Adequacy)
 contracts --root /path/to/my-cpp-repo scorecard \
   --verify /tmp/my-cpp-verify/verify-summary.json \
   --format markdown \
@@ -123,7 +123,7 @@ contracts \
 
 ## 3. Rust Workspace (MIR Extraction + Feature Plan + M2 Executable Assurance + Scorecard)
 
-Verify a Cargo workspace using inline `#[cpp_contracts_macros::contract(...)]` annotations, the pinned `cpp-contracts-rustc-driver` (`nightly-2026-08-20`), FIM-planned feature builds, M2 LLVM/ELF64/x86-64 executable assurance, and the 5-axis scorecard.
+Verify a Cargo workspace using inline `#[cpp_contracts_macros::contract(...)]` annotations, the pinned `cpp-contracts-rustc-driver` (`nightly-2026-08-20`), FIM-planned feature builds, M2 LLVM/ELF64/x86-64 executable assurance, and the 6-axis scorecard.
 
 ```bash
 # 1. Initialize declarative manifests in the Rust workspace
@@ -156,7 +156,7 @@ cargo contracts --root /path/to/my-rust-ws exec rust \
   --profiles rust-dev,rust-release \
   --json > /tmp/rust-verify/exec-rust.json
 
-# 6. Render the unified 5-axis scorecard combining source MIR verification + M2 executable receipts
+# 6. Render the unified 6-axis scorecard combining source MIR verification + M2 executable receipts
 cargo contracts --root /path/to/my-rust-ws scorecard \
   --verify /tmp/rust-verify/verify-summary.json \
   --matrix /tmp/rust-verify/exec-rust.json \

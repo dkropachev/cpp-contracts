@@ -1045,9 +1045,10 @@ library_elf_sha256 = "{resid_elf_sha}"
     }]);
 
     let gate_report = evaluate_coverage_gate(&gate_req).unwrap();
-    assert_eq!(gate_report.exit(), ExitCode::Pass);
-    assert!(gate_report.whole_project_complete);
-    assert_eq!(gate_report.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(gate_report.exit(), ExitCode::GateFailed);
+    assert!(!gate_report.whole_project_complete);
+    assert!(gate_report.blockers.iter().all(|b|b.code=="expectation-unsatisfied"));
+    assert_eq!(gate_report.source_verdict, ProofStatus::Conditional);
     assert!(
         !gate_report.unconditional_proved,
         "residual dependency boundary MUST keep unconditional_proved = false"

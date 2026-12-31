@@ -31,3 +31,4 @@ pub use scorecard::{
     IntegrityMetrics, ProgressMetrics, ScorecardComparison, TrustMetrics, VcRefutationSummary,
     VerificationScorecard, SCORECARD_KIND, SCORECARD_SCHEMA_VERSION,
 };
+pub mod expectations;

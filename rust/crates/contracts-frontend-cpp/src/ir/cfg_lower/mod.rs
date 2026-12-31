@@ -403,3 +403,32 @@ pub fn lower_cpp_file_to_cfg(
     let source_str = source_file.to_string_lossy();
     lower_clang_ast_json_to_cfg(&ast, &source_str, options)
 }
+
+/// The caller already resolved the definition by file, line, column and byte offset.
+/// Clang may elide its file name relative to the preceding streamed declaration.
+pub(crate) fn lower_definition(
+    node: &Value,
+    file: &str,
+    qualified: &str,
+    options: &CfgLowerOptions,
+) -> Result<CfgFunction, CppFrontendError> {
+    let locations = expand_ast_json_locations(node, file);
+    let mut definitions = collect_cfg_functions(node, "", &locations)?;
+    let [definition] = definitions.as_mut_slice() else {
+        return Err(CppFrontendError::Ir(
+            "expected one matched function definition".into(),
+        ));
+    };
+    definition.qualified_name = qualified.to_owned();
+    if definition.kind != "FunctionDecl" {
+        definition.owner_record = Some(
+            qualified
+                .rsplit_once("::")
+                .ok_or_else(|| CppFrontendError::Ir("missing receiver context".into()))?
+                .0
+                .to_owned(),
+        );
+    }
+    let types = TuTypeIndex::from_ast(node);
+    Ok(lower_collected_function(definition, file, &locations, &types, options)?.cfg)
+}

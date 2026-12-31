@@ -101,7 +101,7 @@ fn capture(
     pilot: &PilotSpec,
     compiler: &CompilerIdentity,
     args: &[String],
-) -> Result<(BTreeMap<String, String>, String)> {
+) -> Result<(BTreeMap<String, String>, owner::Effects, String)> {
     let header = strict_contained_path(root, &cfg.header_relpath)?;
     let tmp = tempfile::tempdir().map_err(|e| fail(e.to_string()))?;
     let probe = tmp.path().join("gate.cc");
@@ -132,18 +132,19 @@ fn capture(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let programs = lower::lower(root, cfg, pilot, &output.stdout, &header)?;
+    let (programs, effects) = lower::lower(root, cfg, pilot, &output.stdout, &header)?;
     let dependencies = dependencies(root, &probe, &depfile, "gate:")?;
     if !dependencies.contains_key(&cfg.header_relpath) {
         return Err(fail("gate header missing from dependency closure"));
     }
-    Ok((programs, canonical_json_sha256(&dependencies)?))
+    Ok((programs, effects, canonical_json_sha256(&dependencies)?))
 }
 
 fn project(
     root: &Path,
     cfg: &GateMethodsCheckConfig,
     programs: &BTreeMap<String, String>,
+    effects: &owner::Effects,
     binding: &str,
 ) -> Result<AnTTProjectInput> {
     let lifetime = contracts_antt::find_library("lifetime/Lifetime")
@@ -176,7 +177,7 @@ from native.Nat use mod-eq_of_lt, add-mod_right
         }
     }
     src.push_str(proofs);
-    owner::emit(programs, &mut project, &mut src)?;
+    owner::emit(effects, programs, &mut project, &mut src)?;
     finalizer::emit(programs, &mut project, &mut src)?;
     project.add_file("src/Lib.antt", src);
     Ok(project)
@@ -241,7 +242,6 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
     let text = read_regular_to_string(&strict_contained_path(root, &gate_cfg.sidecar_relpath)?)?;
     let sidecar =
         parse_sidecar_str(&gate_cfg.sidecar_relpath, &text, Some(&gate_cfg.header_relpath))?;
-    let ownership = owner::targets(&sidecar, profile)?;
     crate::library::verify_project_manifest(root)?;
     let compiler = probe_compiler_identity(&discover_compiler("clang++")?)?;
     if compiler.binary_sha256 != crate::CLANG_SHA256
@@ -250,7 +250,9 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         return Err(fail("gate extraction requires pinned Clang 22.1.8"));
     }
     let probe_inputs = crate::probes::inputs(root, &compiler, &args, &gate_cfg.probe)?;
-    let (mut programs, dependency_sha256) = capture(root, gate_cfg, pilot, &compiler, &args)?;
+    let (mut programs, effects, dependency_sha256) =
+        capture(root, gate_cfg, pilot, &compiler, &args)?;
+    let ownership = owner::targets(&sidecar, profile, &effects)?;
     if probe_inputs.dependencies_sha256 != dependency_sha256 {
         return Err(fail("gate probe dependencies changed during extraction"));
     }
@@ -273,7 +275,9 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         "programs": programs,
         "conditional_drain": drain_model(root, gate_cfg)?,
         "deleted_copy": copy,
+        "owner_policy_sha256": sha256_file(&strict_contained_path(root,&gate_cfg.owner_shapes)?)?,
         "ownership": ownership,
+        "ownership_effects": effects,
         "finalizer": finalizer,
         "ownership_premises": [
             "Each nonempty holder owns one registration. Copy has spare capacity even while closing.",
@@ -294,7 +298,7 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         evidence["observer"] = observation.clone();
     }
     let binding = canonical_json_sha256(&evidence)?;
-    let mut input = project(root, gate_cfg, &programs, &binding)?;
+    let mut input = project(root, gate_cfg, &programs, &effects, &binding)?;
     if observer.is_some() {
         let obs_cfg = project_cfg.matrix.gate_observer.as_ref().ok_or_else(|| {
             fail("contracts/cpp-project.toml does not configure [matrix.gate_observer]")
@@ -318,6 +322,9 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         return Err(fail("gate methods require the accepted AnTT binaries"));
     }
     if receipt.verdict != DualKernelVerdict::Passed
+        || receipt.allow_axioms_used
+        || receipt.allow_holes_used
+        || receipt.dual_kernel.axioms_none_count != input.shown_theorems.len()
         || receipt.dual_kernel.shown_theorems != input.shown_theorems
     {
         return Err(fail(format!(
@@ -465,6 +472,8 @@ mod tests {
         let err = crate::cli::execute(&root, &replay, &mut Vec::new()).unwrap_err();
         assert!(err.contains("differs from fresh replay"), "{err}");
 
+        let effects =
+            serde_json::from_value(reports[0]["evidence"]["ownership_effects"].clone()).unwrap();
         let mut programs: BTreeMap<String, String> =
             serde_json::from_value(reports[0]["evidence"]["programs"].clone()).unwrap();
         for (method, wrong) in [
@@ -475,7 +484,7 @@ mod tests {
         ] {
             let mut mutant = programs.clone();
             assert!(mutant.insert(method.into(), wrong.into()).is_some());
-            let proj = project(&root, gate_cfg, &mutant, "mutant").unwrap();
+            let proj = project(&root, gate_cfg, &mutant, &effects, "mutant").unwrap();
             let error = AnTTRunner::discover()
                 .unwrap()
                 .verify_project(&proj)
@@ -497,7 +506,7 @@ mod tests {
         programs.insert("try_enter".into(), mutant);
         let error = AnTTRunner::discover()
             .unwrap()
-            .verify_project(&project(&root, gate_cfg, &programs, "mutant").unwrap())
+            .verify_project(&project(&root, gate_cfg, &programs, &effects, "mutant").unwrap())
             .unwrap_err();
         assert!(matches!(
             error,

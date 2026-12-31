@@ -1491,12 +1491,12 @@ fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
         "--format",
         "json",
     ]);
-    assert_eq!(gc_ok, ExitCode::Pass, "out={gout_ok}\nerr={gerr_ok}");
+    assert_eq!(gc_ok, ExitCode::GateFailed, "out={gout_ok}\nerr={gerr_ok}");
     let g_ok: Value = serde_json::from_str(&gout_ok).unwrap();
-    assert_eq!(g_ok["status"], "passed");
-    assert_eq!(g_ok["overall_verdict"], "conditional");
+    assert_eq!(g_ok["status"], "incomplete");
+    assert_eq!(g_ok["source_verdict"], "conditional");
     assert_eq!(g_ok["unconditional_proved"], false);
-    assert_eq!(g_ok["whole_project_complete"], true);
+    assert_eq!(g_ok["whole_project_complete"], false);
     assert_eq!(g_ok["progress"]["discharged_by_safety"], false);
 
     // 6. Conflicting source_revision in profile_reports -> exit 2 (ToolOrIntegrityError)!

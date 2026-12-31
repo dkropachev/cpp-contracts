@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CppFunctionalAst {
+    // Only available during live extraction. Cached summaries cannot generate VCs.
+    #[serde(skip)]
+    definition: Option<std::sync::Arc<Value>>,
     #[serde(default)]
     pub return_kinds: BTreeSet<String>,
     #[serde(default)]
@@ -74,6 +77,8 @@ pub struct CppFunctionalAst {
 
 impl CppFunctionalAst {
     fn merge(&mut self, other: &Self) {
+        // A single instantiation cannot prove a merged template contract.
+        self.definition = None;
         self.return_kinds.extend(other.return_kinds.iter().cloned());
         self.written_fields
             .extend(other.written_fields.iter().cloned());
@@ -186,6 +191,29 @@ pub struct CppExitSummary {
 }
 
 impl CppExitSummary {
+    /// Lower the very declaration selected by the streaming location matcher.
+    pub fn lower_definition(
+        &self,
+        target: &TargetBlock,
+        profile: &str,
+        source_digest: &str,
+    ) -> Result<contracts_ir::CfgFunction, CppFrontendError> {
+        let node = self
+            .functional
+            .definition
+            .as_deref()
+            .ok_or_else(|| CppFrontendError::Ir("no unique live definition".into()))?;
+        let options = crate::CfgLowerOptions::new()
+            .with_profile(profile)
+            .with_source_sha256(source_digest);
+        crate::ir::cfg_lower::lower_definition(
+            node,
+            &self.owner_file,
+            &target.qualified_name,
+            &options,
+        )
+    }
+
     /// Merge another instantiation at the exact same source location conservatively.
     fn merge_instantiation(&mut self, other: &Self) -> Result<bool, CppFrontendError> {
         let names_compatible = normalize_decl_name(&self.name) == normalize_decl_name(&other.name)
@@ -2893,6 +2921,9 @@ fn build_summary(
         None
     };
 
+    if has_body && !is_defaulted && !is_deleted {
+        audit.functional.definition = Some(std::sync::Arc::new(node.clone()));
+    }
     let mut summary = CppExitSummary {
         kind,
         name,
@@ -3881,7 +3912,6 @@ fn walk_generated_decl(
     decl_ctx_names: &mut BTreeMap<String, String>,
     wanted_line_col: &BTreeMap<(u64, u64), Vec<&TargetBlock>>,
     wanted_qname_sig: &BTreeMap<(String, String), Vec<&TargetBlock>>,
-    wanted_qname_only: &BTreeMap<String, Vec<&TargetBlock>>,
     found: &mut BTreeMap<String, CppExitSummary>,
     target_mangled_names: &mut BTreeMap<String, String>,
     poisoned: &mut BTreeSet<String>,
@@ -3902,9 +3932,7 @@ fn walk_generated_decl(
                 if let Some(blocks) = wanted_line_col.get(&(*line, *col)) {
                     matched_blocks.extend(blocks.iter().copied());
                 }
-                if matched_blocks.is_empty()
-                    && (!wanted_qname_sig.is_empty() || !wanted_qname_only.is_empty())
-                {
+                if matched_blocks.is_empty() && !wanted_qname_sig.is_empty() {
                     let parent_id = node["parentDeclContextId"].as_str();
                     let parent_scope = match parent_id {
                         Some(pid) => decl_ctx_names
@@ -3925,9 +3953,7 @@ fn walk_generated_decl(
                         .or_else(|| node["type"]["qualType"].as_str())
                         .unwrap_or_default();
                     let norm_sig = normalize_signature_for_cross_tu(raw_sig);
-                    if let Some(blocks) = wanted_qname_sig.get(&(norm_q.clone(), norm_sig)) {
-                        matched_blocks.extend(blocks.iter().copied());
-                    } else if let Some(blocks) = wanted_qname_only.get(&norm_q) {
+                    if let Some(blocks) = wanted_qname_sig.get(&(norm_q, norm_sig)) {
                         matched_blocks.extend(blocks.iter().copied());
                     }
                 }
@@ -4040,7 +4066,6 @@ fn walk_generated_decl(
                 decl_ctx_names,
                 wanted_line_col,
                 wanted_qname_sig,
-                wanted_qname_only,
                 found,
                 target_mangled_names,
                 poisoned,
@@ -4070,7 +4095,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
 ) -> Result<ExtractionOutput, CppFrontendError> {
     let mut wanted_line_col: BTreeMap<(u64, u64), Vec<&TargetBlock>> = BTreeMap::new();
     let mut wanted_qname_sig: BTreeMap<(String, String), Vec<&TargetBlock>> = BTreeMap::new();
-    let mut wanted_qname_only: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
 
     for &t in targets {
         if t.bind.owner.file != gen_relpath {
@@ -4089,8 +4113,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
                     .entry((norm_q, norm_sig))
                     .or_default()
                     .push(t);
-            } else if !norm_q.is_empty() {
-                wanted_qname_only.entry(norm_q).or_default().push(t);
             }
         }
     }
@@ -4125,7 +4147,6 @@ pub fn extract_generated_from_reader<R: BufRead>(
             &mut decl_ctx_names,
             &wanted_line_col,
             &wanted_qname_sig,
-            &wanted_qname_only,
             &mut found,
             &mut target_mangled_names,
             &mut poisoned,

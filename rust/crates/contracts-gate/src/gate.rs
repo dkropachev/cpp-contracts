@@ -248,6 +248,7 @@ pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, Gate
 /// Request parameters for `evaluate_coverage_gate`.
 #[derive(Debug, Clone)]
 pub struct CoverageGateRequest {
+    pub expectation_baseline: Option<PathBuf>,
     pub repo_root: PathBuf,
     /// Optional external `--contracts-dir` overlay holding sidecars, `boundaries.toml`,
     /// and `contracts.toml` while `repo_root` remains unmodified and read-only.
@@ -295,6 +296,7 @@ pub struct CoverageGateRequest {
 impl CoverageGateRequest {
     pub fn for_repo(repo_root: PathBuf) -> Self {
         Self {
+            expectation_baseline: crate::expectations::baseline_path(),
             repo_root,
             contracts_dir: None,
             declared_profiles: BTreeMap::new(),
@@ -409,6 +411,9 @@ pub struct ProfileGateSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageGateReport {
+    /// Outcome of the existing checks before specification adequacy enforcement.
+    pub source_verdict: ProofStatus,
+    pub expectations: crate::expectations::Assessment,
     pub schema_version: u32,
     pub kind: String,
     pub status: String,
@@ -2301,6 +2306,32 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         ));
     }
 
+    let source_verdict = compute_gate_overall_verdict(
+        &all_verdicts,
+        unverified_tcb_boundaries > 0 || has_residual_dependency_boundaries,
+        any_assumptions,
+        !unexamined_profiles.is_empty(),
+        annotation_readiness.pending > 0,
+        !blockers.is_empty(),
+    );
+    let expectations = crate::expectations::assess(
+        &req.repo_root,
+        &req.declared_profiles,
+        req.expectation_baseline.as_deref(),
+        crate::expectations::Stage::Verify,
+    )
+    .map_err(GateError::InvalidInput)?;
+    if req.claimed_verdict == Some(ProofStatus::Proved) && expectations.conditional {
+        blockers.push(GateBlocker::policy(
+            "unconditional-proved-forbidden",
+            "expectation assumptions or exclusions require a conditional verdict",
+        ));
+    }
+    any_assumptions |= expectations.conditional;
+    for gap in &expectations.gaps {
+        blockers.push(GateBlocker::incomplete("expectation-unsatisfied", gap));
+    }
+
     // 11. Compute final verdict, completeness, status, and deterministic exit code.
     let overall_verdict = compute_gate_overall_verdict(
         &all_verdicts,
@@ -2365,6 +2396,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
 
     let mut report = CoverageGateReport {
+        expectations,
+        source_verdict,
         schema_version: GATE_SCHEMA_VERSION,
         kind: GATE_REPORT_KIND.to_string(),
         status,

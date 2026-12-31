@@ -2,7 +2,7 @@
 
 A single **“% verified”** number is misleading: proving that a function cleans up RAII locals or `Drop` values on error is fundamentally weaker than proving that its return value satisfies a full functional postcondition *and* that the compiled machine code refines that contract.
 
-All C++ and Rust repositories verified with `cpp-contracts` report verification quality along **five orthogonal axes**. Every metric below maps directly to source-linked, replayable JSON evidence emitted by `contracts` (`verify`, `matrix`, `gate`, `replay`, `boundaries validate`).
+All C++ and Rust repositories verified with `cpp-contracts` report verification quality along **six orthogonal axes**. Every metric below maps directly to source-linked, replayable JSON evidence emitted by `contracts` (`verify`, `matrix`, `gate`, `replay`, `boundaries validate`).
 
 ---
 
@@ -64,6 +64,22 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 | **Clean-vs-Incremental Replay Equivalence** | `equivalence.equivalent` (`mismatches == []`) and `--verify-against-source --strict` replay pass | Must be **100%** (`true`): warm incremental runs must produce semantically identical verdicts, assumptions, boundaries, and obligations to a clean cold run. |
 | **Warm Cache Hit Rate** | `gate_report.budget.summary.warm_cache_hit_rate` (`warm_cache_hits / total_targets`) | Fraction of full `Conditional`/`Proved` targets reused from the content-addressed proof cache on a warm pass (target threshold `>= 0.85`). Naturally remains low while most targets have only L1/L3 evidence without L4 preservation. |
 | **Cold / Warm Time & Peak RSS Budgets** | `clean_elapsed_ms`, `warm_elapsed_ms`, `gate_report.budget.checks` (`peak_memory_kib`) | Verifies that whole-library verification and replay stay within declared CI wall-clock and memory limits. |
+
+---
+
+## Axis 6 — Specification adequacy
+
+The C++ scorecard reads `expectations.adequacy` from the gate report. Compare the following counts separately. Zero counts in a report without expectation evidence convey no assurance.
+
+| Counts | Interpretation |
+| --- | --- |
+| `candidates`, `accepted`, `approvals`, `stale_approvals` | Current inventory, trusted baseline, verified independent reviews and invalidated reviews |
+| `independent_evidence`, `satisfiable`, `non_vacuous` | Entries with independently reviewed evidence files and checked specification witnesses |
+| `implication_proved`, `source_proved`, `executable_proved` | Entries with the corresponding evidence across every applicable profile |
+| `required_mutations`, `detected_mutations` | Required controls and those with checked behavioral counterexamples in every profile |
+| `conflicts`, `unsupported` | Detected conflicts and incomplete property checks |
+
+See [Behavioral expectations](expectations.md) for supported claims and current limits.
 
 ---
 
@@ -130,7 +146,7 @@ Every repository milestone, wave PR, or release status update should report the 
 
 ## Generating & Comparing Scorecards
 
-Generate and compare sealed 5-axis scorecards natively via [`contracts scorecard`](cli.md#scorecard--5-axis-verification-coverage-scorecard):
+Generate and compare sealed 6-axis scorecards natively via [`contracts scorecard`](cli.md#scorecard--6-axis-verification-coverage-scorecard):
 
 ```bash
 contracts scorecard --verify verify-summary.json [--matrix exec-rust.json] \

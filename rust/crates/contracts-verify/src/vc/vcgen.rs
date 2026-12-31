@@ -2719,7 +2719,7 @@ fn field_allowed_by_modifies(base: &str, field: &str, modifies: &[ModifiesTarget
     false
 }
 
-fn lower_literal(value: &Value, ty: &SharedType) -> VcExpr {
+pub(crate) fn lower_literal(value: &Value, ty: &SharedType) -> VcExpr {
     match value {
         Value::Bool(b) => VcExpr::BoolLit(*b),
         Value::Null => VcExpr::NullLit,
@@ -2870,4 +2870,120 @@ fn collect_shared_ident_order(expr: &SharedExpr, out: &mut Vec<String>) {
             collect_shared_ident_order(body, out);
         }
     }
+}
+
+/// Lower the specification in a fresh symbolic state. In particular, no facts
+/// about the implementation or its return expression enter the implication.
+pub fn expectation_conditions(
+    cfg: &CfgFunction,
+    e: &contracts_schema::expectations::Expectation,
+) -> Result<Vec<VerificationCondition>, String> {
+    let scalar = |ty: &SharedType| {
+        matches!(
+            ty,
+            SharedType::Bool { .. } | SharedType::Integer { bits: 1..=64, .. }
+        )
+    };
+    if cfg.contract.ensures.is_empty()
+        || !cfg.contract.invariants.is_empty()
+        || !cfg.contract.ensures_on_throw.is_empty()
+        || !cfg.contract.modifies.is_empty()
+        || !scalar(&cfg.return_type)
+        || !cfg.params.iter().all(|p| scalar(&p.ty))
+    {
+        return Err("requires a scalar contract with a normal result".into());
+    }
+    let env = build_contract_env_from_cfg(cfg);
+    let parse = |text: &str, phase| {
+        let expr = parse_contract_expr(text, phase, &env).map_err(|err| err.to_string())?;
+        if !matches!(expr.ty(), SharedType::Bool { .. }) {
+            return Err("predicate must be boolean".to_string());
+        }
+        Ok(expr)
+    };
+    let options = VcGenOptions::default();
+    let mut ctx = VcGenContext::new(cfg, &options);
+    let mut state = SymState {
+        ssa_env: Default::default(),
+        latest_var: Default::default(),
+        fields: Default::default(),
+        written_fields: Default::default(),
+        arrays: Default::default(),
+        written_arrays: Default::default(),
+        array_lens: Default::default(),
+        premises: vec![],
+        cfg_path: vec![cfg.entry_block],
+        loop_iters: Default::default(),
+        active_inductive_loops: Default::default(),
+        safety: Default::default(),
+    };
+    for p in &cfg.params {
+        let v = ctx.declare_var(p.name.clone(), VcType::from_shared(&p.ty));
+        ctx.entry_ssa.insert(p.name.clone(), v);
+    }
+    let result = ctx.declare_var("result".into(), VcType::from_shared(&cfg.return_type));
+    for a in e.assumptions.iter().chain([&e.trigger]) {
+        let expr = parse(a, ClausePhase::Requires)?;
+        let v = ctx.lower_expr(&expr, &mut state, true, false, None);
+        state.premises.push(v);
+    }
+    let requires = VcExpr::and(
+        cfg.contract
+            .requires
+            .iter()
+            .map(|x| ctx.lower_expr(x, &mut state, true, false, None))
+            .collect(),
+    );
+    let ensures = VcExpr::and(
+        cfg.contract
+            .ensures
+            .iter()
+            .map(|x| ctx.lower_expr(x, &mut state, true, false, Some(&result)))
+            .collect(),
+    );
+    let property = parse(&e.property, ClausePhase::Ensures)?;
+    let goal = ctx.lower_expr(&property, &mut state, true, false, Some(&result));
+    if !ctx.unsupported.is_empty() {
+        return Err("unsupported specification expression".into());
+    }
+    // A model refuting false witnesses a feasible trigger. A model refuting
+    // the property without the postcondition rules out tautological goals.
+    for (label, prop) in [
+        ("reachable", VcExpr::BoolLit(false)),
+        ("non-vacuous", goal.clone()),
+        ("domain", requires.clone()),
+    ] {
+        ctx.emit_vc(
+            VcKind::Assertion,
+            label.into(),
+            label.into(),
+            None,
+            &state,
+            &[],
+            prop,
+            None,
+        );
+    }
+    state.premises.extend([requires, ensures]);
+    ctx.emit_vc(
+        VcKind::Assertion,
+        "consistent".into(),
+        "consistent".into(),
+        None,
+        &state,
+        &[],
+        VcExpr::BoolLit(false),
+        None,
+    );
+    ctx.emit_vc(
+        VcKind::Postcondition,
+        "implication".into(),
+        e.property.clone(),
+        None,
+        &state,
+        &[],
+        goal,
+        None,
+    );
+    Ok(ctx.vcs)
 }

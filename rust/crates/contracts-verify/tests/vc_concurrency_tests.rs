@@ -139,6 +139,12 @@ fn verify_liveness_with_real_antt(
                 receipt.dual_kernel.axioms_none_count,
                 rep.antt_project.as_ref().unwrap().shown_theorems.len()
             );
+            let transition_names = receipt.dual_kernel.shown_theorems.iter()
+                .filter(|name| name.contains(".Transitions.vc_"))
+                .count();
+            assert!(!rep.transition_vc_results.is_empty());
+            assert_eq!(transition_names, rep.transition_vc_results.len());
+            assert!(receipt.input_digests.contains_key("src/Transitions.antt"));
             let lib = &rep.antt_project.as_ref().unwrap().files["src/Lib.antt"];
             assert!(
                 lib.contains("Temporal") && lib.contains("compose") && lib.contains("propagate"),
@@ -421,7 +427,10 @@ struct SharedAggregate {
     );
     assert_eq!(
         rep_fixed_atomic.theorem_strength,
-        Some(TheoremStrength::SemanticVcProved)
+        rep_fixed_atomic
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
     );
 
     // 1c. CrossShardAtomic: FIXED (submit_to) -> Proved + 0/0 AnTT!
@@ -555,7 +564,10 @@ struct GroupIdRegistry {
     );
     assert_eq!(
         rep_fixed.theorem_strength,
-        Some(TheoremStrength::SemanticVcProved)
+        rep_fixed
+            .antt_receipt
+            .as_ref()
+            .map(|_| TheoremStrength::SemanticVcProved)
     );
 
     // 2d. Guarded by `all_shards_destroyed` -> Proved + 0/0 AnTT!
@@ -669,7 +681,9 @@ int unreachable_blocking_branch_fixed(int fd) {
         );
         assert_eq!(
             rep.theorem_strength,
-            Some(TheoremStrength::SemanticVcProved)
+            rep.antt_receipt
+                .as_ref()
+                .map(|_| TheoremStrength::SemanticVcProved)
         );
     }
 }

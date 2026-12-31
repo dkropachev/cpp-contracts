@@ -708,10 +708,15 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req.clean_reference_bundle = Some(clean_dir);
             req.incremental_bundle = Some(inc_dir);
             let rep = evaluate_coverage_gate(&req).map_err(|e| format!("gate error: {e}"))?;
-            if rep.exit_code != 0
-                || rep.overall_verdict != ProofStatus::Conditional
+            if rep.exit_code != 1
+                || rep.blockers.is_empty()
+                || rep
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
+                || rep.source_verdict != ProofStatus::Conditional
                 || rep.unconditional_proved
-                || !rep.whole_project_complete
+                || rep.whole_project_complete
                 || rep.progress.discharged_by_safety
                 || rep.examined_profiles.len() != 6
                 || !rep.unexamined_profiles.is_empty()
@@ -720,7 +725,7 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             }
             let md = render_gate_markdown(&rep);
             let tbl = render_gate_table(&rep);
-            if !md.contains("Complete-Coverage CI Gate Report") || !tbl.contains("passed") {
+            if !md.contains("Complete-Coverage CI Gate Report") || !tbl.contains("incomplete") {
                 return Err("gate renderers missing expected content".to_string());
             }
             Ok(())
@@ -742,11 +747,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .iter()
                 .map(|p| p.verdict_counts.get("proved").copied().unwrap_or(0))
                 .sum();
-            if rep.exit_code != 0
+            if rep.exit_code != 1
+                || rep.blockers.is_empty()
+                || rep.blockers.iter().any(|b| b.code != "expectation-unsatisfied")
                 || total_proved != 12
-                || rep.overall_verdict != ProofStatus::Conditional
+                || rep.source_verdict != ProofStatus::Conditional
                 || rep.unconditional_proved
-                || !rep.whole_project_complete
+                || rep.whole_project_complete
                 || rep.progress.discharged_by_safety
             {
                 return Err(format!(
@@ -776,9 +783,14 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
                 .iter()
                 .map(|p| p.verdict_counts.get("proved").copied().unwrap_or(0))
                 .sum();
-            if rep_p.exit_code != 0
+            if rep_p.exit_code != 1
+                || rep_p.blockers.is_empty()
+                || rep_p
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
                 || rust_proved != 4
-                || rep_p.overall_verdict != ProofStatus::Conditional
+                || rep_p.source_verdict != ProofStatus::Conditional
                 || rep_p.unconditional_proved
                 || rep_p.examined_profiles != vec!["rust-dev", "rust-release"]
             {
@@ -791,8 +803,13 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
             req_c.source_roots = vec!["src".to_string()];
             req_c.profile_reports = Some(make_rust_profile_reports(&rev, true, false));
             let rep_c = evaluate_coverage_gate(&req_c).map_err(|e| format!("rust cond err: {e}"))?;
-            if rep_c.exit_code != 0
-                || rep_c.overall_verdict != ProofStatus::Conditional
+            if rep_c.exit_code != 1
+                || rep_c.blockers.is_empty()
+                || rep_c
+                    .blockers
+                    .iter()
+                    .any(|b| b.code != "expectation-unsatisfied")
+                || rep_c.source_verdict != ProofStatus::Conditional
                 || rep_c.unconditional_proved
                 || rep_c.progress.discharged_by_safety
             {

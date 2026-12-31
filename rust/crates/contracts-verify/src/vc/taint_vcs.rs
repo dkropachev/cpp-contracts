@@ -247,7 +247,14 @@ impl TaintVcReport {
             .unwrap_or_default();
 
         let (proof_status, theorem_strength) = match (self.overall_status, &self.antt_receipt) {
-            (ProofStatus::Proved, Some(r)) if r.verdict == DualKernelVerdict::Passed => {
+            (ProofStatus::Proved, Some(r))
+                if super::receipt_matches_vcs(
+                    self.antt_project.as_ref(),
+                    &self.cfg_fingerprint,
+                    &self.to_vc_results(),
+                    r,
+                ) =>
+            {
                 (ProofStatus::Proved, Some(TheoremStrength::SemanticVcProved))
             }
             (ProofStatus::Proved, _) => (ProofStatus::Unproved, None),
@@ -270,7 +277,10 @@ impl TaintVcReport {
                 premises: Vec::new(),
             },
             async_progress: None,
-            antt_receipt: self.antt_receipt.clone(),
+            antt_receipt: self
+                .antt_receipt
+                .clone()
+                .filter(|_| proof_status == ProofStatus::Proved),
             theorem_strength,
             unlowered_clause_count: 0,
             counterexamples: self.counterexamples.clone(),
@@ -3665,6 +3675,17 @@ pub fn verify_taint_vcs(
         });
     }
 
+    let plain_results: Vec<VcResult> = vc_results
+        .iter()
+        .map(|r| VcResult {
+            vc: r.vc.clone(),
+            outcome: r.outcome.clone(),
+        })
+        .collect();
+    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &plain_results);
+    if let Err(VerifyError::Unsupported { reason, .. }) = &antt {
+        unknown_reasons.push(reason.clone());
+    }
     if !unknown_reasons.is_empty() {
         let diag = unknown_reasons.join("; ");
         return Ok(TaintVcReport {
@@ -3687,14 +3708,7 @@ pub fn verify_taint_vcs(
         });
     }
 
-    let plain_results: Vec<VcResult> = vc_results
-        .iter()
-        .map(|r| VcResult {
-            vc: r.vc.clone(),
-            outcome: r.outcome.clone(),
-        })
-        .collect();
-    let antt = build_vc_antt_project(&options.antt_project_name, cfg, &plain_results)?;
+    let antt = antt?;
 
     Ok(TaintVcReport {
         function_id: gen.function_id,
@@ -3708,7 +3722,7 @@ pub fn verify_taint_vcs(
         counterexamples: Vec::new(),
         unsupported_constructs: Vec::new(),
         unknown_reasons: Vec::new(),
-        theorem_strength: Some(TheoremStrength::SemanticVcProved),
+        theorem_strength: None,
         antt_project: Some(antt.project),
         antt_theorem_tiers: antt.theorem_tiers,
         antt_receipt: None,
