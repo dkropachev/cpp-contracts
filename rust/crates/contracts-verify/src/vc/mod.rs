@@ -7,6 +7,7 @@ pub mod concurrency_vcs;
 pub mod expr;
 pub mod safety_vcs;
 pub mod solver;
+pub mod taint_vcs;
 pub mod vcgen;
 
 use contracts_antt::{AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
@@ -37,6 +38,11 @@ pub use expr::{
 pub use safety_vcs::{classify_safety_vc, ImplicitSafetyCategory, ImplicitSafetyOptions};
 pub use solver::{
     solve_vc, ConcreteCounterexample, ProofCertificate, ProofStrategy, SolverOptions, VcOutcome,
+};
+pub use taint_vcs::{
+    attach_sidecar_taint_policy, generate_taint_vcs, verify_taint_vcs, verify_taint_vcs_with_antt,
+    FdFlagBits, TaintFlowEdge, TaintVcGenerationResult, TaintVcKind, TaintVcObligation,
+    TaintVcOptions, TaintVcReport, TaintVcResult,
 };
 pub use vcgen::{
     build_contract_env_from_cfg, generate_vcs, parse_sidecar_contract_for_cfg,

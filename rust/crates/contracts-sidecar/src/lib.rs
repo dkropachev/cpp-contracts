@@ -39,7 +39,8 @@ pub use infer::{
 };
 pub use contracts_ir::ExecutionDomain;
 pub use parser::{
-    parse_cpp_stub, parse_progress_clause_text, parse_sidecar_str, qualified_name_from_selector,
+    parse_cpp_stub, parse_progress_clause_text, parse_resource_bound_clause_text,
+    parse_sidecar_str, parse_untrusted_clause_text, qualified_name_from_selector,
     summarize_spec_richness, verify_monotonic_preservation, verify_structural_preservation,
     AnTTDecl, BindQualifiers, BindRecord, ClauseKind, ContractClause, CppStub, OwnerLocation,
     ProfileScope, ProgressClauseSpec, SidecarFile, SidecarPreamble, SpecProvenance,
