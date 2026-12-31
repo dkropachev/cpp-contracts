@@ -2,6 +2,7 @@
 pub mod mutations;
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+pub mod sources;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
 use contracts_ir::{CfgFunction, CfgStmt, CfgTerminator};
 use contracts_schema::{
@@ -102,11 +103,8 @@ impl CompilationInputs {
                 "unsupported feature profile".into(),
             ));
         }
-        let (dialect, mode) = ProfileSpec::resolve_settings(
-            profile,
-            config.std.as_deref(),
-            config.mode.as_deref(),
-        );
+        let (dialect, mode) =
+            ProfileSpec::resolve_settings(profile, config.std.as_deref(), config.mode.as_deref());
         if !matches!(mode, "debug" | "dev" | "release" | "") {
             return Err(ScalarError::Unsupported(
                 "unsupported compilation mode".into(),
@@ -303,8 +301,56 @@ fn extract(
             ));
         }
     }
-    let before = sha256_file(&src).map_err(|err| err.to_string())?;
-    inputs.record(&src, &before)?;
+    let wanted: Vec<_> = targets.values().collect();
+    let (summaries, input_sha, input_digest) = ast(
+        Compile {
+            inputs,
+            root,
+            src: &src,
+            profile,
+            flags,
+            sidecar_sha: &sc.sha256,
+        },
+        mutation,
+        None,
+        |reader| {
+            contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(TranslationUnit {
+        summaries,
+        targets,
+        source_digest: input_sha,
+        input_digest,
+    })
+}
+
+struct Compile<'a> {
+    inputs: &'a mut CompilationInputs,
+    root: &'a Path,
+    src: &'a Path,
+    profile: &'a str,
+    flags: &'a [String],
+    sidecar_sha: &'a str,
+}
+
+fn ast<T>(
+    request: Compile<'_>,
+    mutation: Option<&str>,
+    record: Option<&str>,
+    read: impl FnOnce(BufReader<ChildStdout>) -> Result<T, String>,
+) -> Result<(T, String, String), ScalarError> {
+    let Compile {
+        inputs,
+        root,
+        src,
+        profile,
+        flags,
+        sidecar_sha,
+    } = request;
+    let before = sha256_file(src).map_err(|err| err.to_string())?;
+    inputs.record(src, &before)?;
     use contracts_exec::llvm_ir::extract::{
         compiler_command, discover_compiler, probe_compiler_identity,
     };
@@ -328,7 +374,7 @@ fn extract(
         std::fs::write(
             &overlay,
             json!({"version":0,"use-external-names":false,
-             "roots":[{"type":"file","name":src,"external-contents":changed}]})
+         "roots":[{"type":"file","name":src,"external-contents":changed}]})
             .to_string(),
         )
         .map_err(|e| e.to_string())?;
@@ -341,12 +387,12 @@ fn extract(
     // Dropping the reader before wait also unblocks Clang on a parse failure.
     let diagnostics = temp.path().join("diagnostics");
     cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
-        .arg(&src)
+        .arg(src)
         .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?);
-    let wanted: Vec<_> = targets.values().collect();
-    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, |reader| {
-        contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
-    })?;
+    if let Some(record) = record {
+        cmd.args(["-Xclang", &format!("-ast-dump-filter={record}")]);
+    }
+    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, read)?;
     if !status.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
         if status.code() != Some(1) || String::from_utf8_lossy(&stderr).contains("PLEASE submit a bug report") {
@@ -357,8 +403,8 @@ fn extract(
             String::from_utf8_lossy(&stderr)
         )));
     }
-    let summaries = summaries.map_err(|err| err.to_string())?;
-    if sha256_file(&src).map_err(|err| err.to_string())? != before {
+    let summaries = summaries?;
+    if sha256_file(src).map_err(|err| err.to_string())? != before {
         return Err(ScalarError::Invalid(
             "source changed during extraction".into(),
         ));
@@ -387,20 +433,10 @@ fn extract(
             "translation unit absent from dependency closure".into(),
         ));
     }
-    let input_digest = contracts_schema::canonical_json_sha256(&(
-        profile,
-        flags,
-        compiler,
-        closure,
-        contracts_schema::sha256_bytes(text.as_bytes()),
-    ))
-    .map_err(|e| e.to_string())?;
-    Ok(TranslationUnit {
-        summaries,
-        targets,
-        source_digest: input_sha,
-        input_digest,
-    })
+    let input_digest =
+        contracts_schema::canonical_json_sha256(&(profile, flags, compiler, closure, sidecar_sha))
+            .map_err(|e| e.to_string())?;
+    Ok((summaries, input_sha, input_digest))
 }
 
 impl TranslationUnit {

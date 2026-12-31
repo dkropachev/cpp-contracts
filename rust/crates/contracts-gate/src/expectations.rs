@@ -286,11 +286,14 @@ impl ReviewCache {
             {
                 return Ok(false);
             }
+            if reviewed.project != self.project {
+                return Ok(false);
+            }
             if matches!(e.binding, Binding::Function { .. }) {
                 let identity = reviewed.sidecars.function_identity(e, |sidecar| {
                     String::from_utf8(show(root, revision, sidecar)?).map_err(|err| err.to_string())
                 })?;
-                if Some(identity.as_str()) != live_binding || reviewed.project != self.project {
+                if Some(identity.as_str()) != live_binding {
                     return Ok(false);
                 }
             }
@@ -358,10 +361,17 @@ pub fn assess_with_databases(
     if stage == Stage::Inventory || (present && configured) {
         let text = live.read_input(root, "contracts.toml")?;
         let config = contracts_schema::parse_config_str(&text).map_err(|e| e.to_string())?;
-        if profiles.iter().any(|(id, cfg)| config.profiles.get(id) != Some(cfg)) {
+        if profiles
+            .iter()
+            .any(|(id, cfg)| config.profiles.get(id) != Some(cfg))
+        {
             return Err("effective profiles differ from live contracts.toml".into());
         }
-        for id in config.profiles.keys().filter(|id| !profiles.contains_key(*id)) {
+        for id in config
+            .profiles
+            .keys()
+            .filter(|id| !profiles.contains_key(*id))
+        {
             out.gaps.push(format!("missing declared profile {id}"));
         }
         if stage == Stage::Inventory {
@@ -471,6 +481,7 @@ pub fn assess_with_databases(
     let prove = matches!(stage, Stage::Verify | Stage::Prove | Stage::Mutate);
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut checks = BTreeMap::new();
+    let mut records = BTreeMap::new();
     if !matches!(stage, Stage::Inventory | Stage::Approvals) {
         for e in &inv.expectations {
             if let Binding::Function {
@@ -600,9 +611,31 @@ pub fn assess_with_databases(
                     unsupported = true;
                     continue;
                 };
-                if matches!(e.binding, Binding::Transition { .. }) {
+                if let Binding::Transition { implementation, .. } = &e.binding {
                     if prove {
-                        unsupported = true
+                        unsupported = true;
+                        if let Some(i) = implementation {
+                            let flags = profile_overrides
+                                .get(profile)
+                                .ok_or_else(|| format!("missing header flags for {profile}"))?;
+                            let record = records
+                                .entry((profile, &i.source, &i.sidecar, &i.record))
+                                .or_insert_with(|| {
+                                    inputs.record_methods(root, i, profile, flags, None)
+                                });
+                            match record
+                                .as_ref()
+                                .map_err(|err| err.to_string())
+                                .and_then(|r| r.evidence(i))
+                            {
+                                Ok(receipt) => {
+                                    receipts.insert(profile.as_str(), receipt);
+                                }
+                                Err(reason) => {
+                                    out.gaps.push(format!("{} {profile} {reason}", e.id))
+                                }
+                            }
+                        }
                     }
                     continue;
                 }

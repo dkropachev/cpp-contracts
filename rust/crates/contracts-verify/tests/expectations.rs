@@ -256,6 +256,7 @@ fn transition_search_retains_each_witness_independently() {
     e.binding = Binding::Transition {
         variables: [("flag".into(), Sort::Bool)].into(),
         operations: vec!["step".into()],
+        implementation: None,
         fairness: vec![],
     };
     e.trigger = "flag".into();
