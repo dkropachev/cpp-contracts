@@ -423,7 +423,15 @@ pub(super) fn coroutine_facts<'tcx>(
 }
 
 pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    graph(tcx, body, false, false)
+    graph(tcx, body, false, false, None)
+}
+
+pub(super) fn inspect_closure<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    flow: &Json,
+) -> Option<Json> {
+    graph(tcx, body, false, false, Some(flow))
 }
 
 /// Capture unwind edges, cleanup blocks and operand widths only on request.
@@ -437,7 +445,7 @@ pub(super) fn preservation<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option
 }
 
 fn extended_graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local_calls: bool) -> Option<Json> {
-    let Json::Obj(mut graph) = graph(tcx, body, true, local_calls)? else {
+    let Json::Obj(mut graph) = graph(tcx, body, true, local_calls, None)? else {
         return None;
     };
     graph.insert(
@@ -461,6 +469,7 @@ fn graph<'tcx>(
     body: &Body<'tcx>,
     extended: bool,
     local_calls: bool,
+    flow: Option<&Json>,
 ) -> Option<Json> {
     let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     // Keep observations small. Skip unrelated bodies and unsupported operations.
@@ -534,7 +543,7 @@ fn graph<'tcx>(
     {
         return None;
     }
-    let Json::Arr(mut blocks) = suspension::flow(tcx, body) else {
+    let Json::Arr(mut blocks) = flow.cloned().unwrap_or_else(|| suspension::flow(tcx, body)) else {
         return None;
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
