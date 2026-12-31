@@ -1,15 +1,25 @@
-//! Native C++ scalar verification IR v1 (`cpp-contracts.scalar-cpp23.v1`):
-//! - `schema`: strongly-typed IR v1 AST and fail-closed structural validator
-//! - `lower`: Clang AST JSON (`-ast-dump=json`) body lowerer & call-graph closure propagation
+//! Native C++ verification IR modules:
+//! - `schema`: strongly-typed scalar IR v1 AST and fail-closed structural validator
+//! - `lower`: Clang AST JSON (`-ast-dump=json`) scalar body lowerer & call-graph closure propagation
+//! - `cfg_lower`: Clang AST JSON -> `contracts_ir::CfgFunction` full C++ CFG/SSA lowerer (VC-3)
 //! - `execute`: bounded concrete reference `Machine` interpreter (C++23 / C++26)
 //! - `native`: compiler-builtin (`BuiltinAttr`) and compiler-instantiated destructor capture
 //! - `identity`: canonical IR implementation & per-function/per-report digests.
 
+pub mod cfg_lower;
 pub mod execute;
 pub mod identity;
 pub mod lower;
 pub mod native;
 pub mod schema;
+
+pub use cfg_lower::{
+    binary_expr_domain_and_outcomes, collect_unsupported_constructs, convert_rule_for_types,
+    is_narrowing_conversion, is_noexcept_signature, lower_clang_ast_json_to_cfg,
+    lower_cpp_file_to_cfg, normalize_rel_path, parse_cpp_type_to_shared, AtomicOpRecord,
+    CalleeContractSpec, CfgLowerOptions, CfgLoweredFunction, CoawaitSiteRecord, CppTuTypeIndex,
+    LambdaCaptureEntry, LambdaCaptureRecord, LoopAnnotation, UnsupportedConstructDiagnostic,
+};
 
 pub use execute::{
     execute_ir_function, ExecOutcomeKind, ExecutionOutcome, HeapObject, Machine, MachineValue,
