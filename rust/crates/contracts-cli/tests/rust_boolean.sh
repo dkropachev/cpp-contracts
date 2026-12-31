@@ -71,3 +71,35 @@ check_gap '.expectations[0].trigger = "false"' "unreachable"
 check_gap '.expectations[0].property = "true"' "vacuous"
 check_gap '.expectations[0].binding.targets["rust-dev"] = ("rustc:" + "0" * 64)' "exact Boolean"
 check_gap '.expectations[0].property = "result ==> a"' "outstanding behavioral mutations"
+
+# Rebuild after changing the source. A trait body is accounted for only
+# through its own verified definition. No public callback premise is present.
+cat >>src/lib.rs <<'R'
+pub trait External { fn run(&self); }
+trait Unused { fn absent(&self); }
+trait Local { fn local(&self); }
+trait Incomplete { fn unchecked(&self); }
+impl Local for bool {
+    #[cpp_contracts_macros::contract(ensures(true))]
+    fn local(&self) {}
+}
+impl Incomplete for bool { fn unchecked(&self) {} }
+R
+git add src/lib.rs
+git -c user.name=test -c user.email=test@example.invalid commit -qm traits
+"$contracts" --root "$work" --container never inventory --driver "$CPP_CONTRACTS_DRIVER_BIN" --workspace-coverage "$work/traits.json" >/dev/null
+rc=0
+"$contracts" --root "$work" --container never gate --rust-coverage "$work/traits.json" --rust-library-proofs "$work/proofs" --format json >gate.json || rc=$?
+test "$rc" = 1
+jq -e --slurpfile proof proofs/rust-dev.json '
+  .rust_interfaces["rust-dev"] as $slots |
+  ($slots | keys[0]) as $id |
+  ([.blockers[] | select(.code == "unchecked-covered-target") | .message]) as $missing |
+  ($slots | length) == 1 and
+  .rust_compiler_items["rust-dev"][$id].qualified_name == "policy::Local::local" and
+  ($slots[$id].implementations | length) == 1 and
+  any($proof[0].verdicts[]; .target_id == $slots[$id].implementations[0] and
+      .annotation_status == "ready" and .antt_receipt.dual_kernel.terminal_passed) and
+  all(["policy::Incomplete::unchecked", "policy::External::run", "policy::Unused::absent"][];
+      . as $name | any($missing[]; contains($name)))
+' gate.json
