@@ -8,6 +8,7 @@ pub struct Record {
     pub text: String,
     pub source_sha256: String,
     pub inputs: String,
+    pub compiled: BTreeMap<(String, mutations::Edit), Value>,
 }
 
 fn collect(record: &Value, scope: &str, out: &mut Vec<(String, Value)>) {
@@ -86,6 +87,7 @@ impl CompilationInputs {
             })
             .collect();
         Ok(Record {
+            compiled: BTreeMap::new(),
             targets,
             definitions,
             text: edit.map(str::to_owned).unwrap_or(text),
@@ -176,4 +178,96 @@ fn describe(node: &Value) -> Value {
         out["children"] = Value::Array(children.iter().map(describe).collect());
     }
     out
+}
+
+impl Record {
+    /// Compile distinct edits once per extraction, even when several
+    /// expectations observe the same operation. These are source receipts.
+    /// Only an independent postcondition check can establish a violation.
+    pub fn compile_sites(
+        &mut self,
+        inputs: &mut CompilationInputs,
+        root: &Path,
+        binding: &Implementation,
+        profile: &str,
+        flags: &[String],
+    ) -> Result<(), ScalarError> {
+        let mut work = vec![];
+        for method in binding.methods.values() {
+            let definition = self.definition(method)?;
+            for edit in mutations::Sites::discover(&self.text, definition).edits {
+                if !self
+                    .compiled
+                    .contains_key(&(method.symbol.clone(), edit.clone()))
+                {
+                    work.push((method, edit));
+                }
+            }
+        }
+        let width = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        let text = &self.text;
+        for batch in work.chunks(width) {
+            let results = std::thread::scope(|scope| {
+                let tasks = batch
+                    .iter()
+                    .map(|(method, edit)| {
+                        scope.spawn(move || -> Result<_, ScalarError> {
+                            let changed = edit.apply(text)?;
+                            let mut local = CompilationInputs::default();
+                            let digest = contracts_schema::sha256_bytes(changed.as_bytes());
+                            let mut receipt = json!({"source_sha256":digest});
+                            match local.record_methods(
+                                root,
+                                binding,
+                                profile,
+                                flags,
+                                Some(&changed),
+                            ) {
+                                Ok(record) => {
+                                    let node = record.definition(method)?;
+                                    receipt["ast_sha256"] = json!(
+                                        contracts_schema::canonical_json_sha256(&describe(node))
+                                            .map_err(|e| e.to_string())?
+                                    );
+                                    receipt["inputs"] = json!(record.inputs);
+                                    receipt["compiled"] = json!(true);
+                                }
+                                Err(ScalarError::Failed(reason)) => {
+                                    receipt["compiled"] = json!(false);
+                                    receipt["reason"] = json!(reason);
+                                }
+                                Err(ScalarError::Invalid(reason))
+                                    if reason == "Clang timed out" =>
+                                {
+                                    receipt["reason"] = json!(reason);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                            Ok((local, receipt))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        task.join()
+                            .map_err(|_| ScalarError::Invalid("compiler worker stopped".into()))?
+                    })
+                    .collect::<Result<Vec<_>, ScalarError>>()
+            })?;
+            for ((method, edit), (local, receipt)) in batch.iter().zip(results) {
+                for (path, (resolved, digest)) in local.files {
+                    if path.canonicalize().map_err(|e| e.to_string())? != resolved {
+                        return Err(ScalarError::Invalid("dependency path changed".into()));
+                    }
+                    inputs.record(&path, &digest)?;
+                }
+                self.compiled
+                    .insert((method.symbol.clone(), edit.clone()), receipt);
+            }
+        }
+        Ok(())
+    }
 }

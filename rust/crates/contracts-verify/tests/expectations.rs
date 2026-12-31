@@ -35,7 +35,6 @@ int c_limit(int x);
                 target_id: "clang:limit".into(),
             },
             require_executable: false,
-            required_mutations: vec![],
         },
     )
 }
@@ -116,33 +115,16 @@ fn independent_implication_and_domain_controls() {
 }
 
 #[test]
-fn mutation_requires_checked_behavioral_refutation() {
-    let (repo, e) = example();
-    fs::write(repo.path().join("edit.json"), "{").unwrap();
-    assert!(matches!(
-        CompilationInputs::default().mutate(repo.path(), &e, "dev", &[], "edit.json"),
-        Err(ScalarError::Invalid(_))
-    ));
-    let run = |after: &str| {
-        let edit = serde_json::json!({"before":"return x;","after":after});
-        fs::write(repo.path().join("edit.json"), edit.to_string()).unwrap();
-        CompilationInputs::default().mutate(repo.path(), &e, "dev", &[], "edit.json")
+fn stale_generated_ranges_are_rejected() {
+    use contracts_verify::expectations::mutations::Edit;
+    let edit = Edit {
+        offset: 0,
+        before: "x".into(),
+        after: "0".into(),
+        operator: "replace-return",
     };
-    let detected = run("return 0;").unwrap();
-    assert!(detected["counterexample"].is_object());
-    assert!(
-        matches!(run("return (x);"), Err(ScalarError::Failed(reason)) if reason.contains("survived"))
-    );
-    assert!(
-        matches!(run("return x;"), Err(ScalarError::Invalid(reason)) if reason.contains("stale"))
-    );
-    assert!(
-        matches!(run("return ;"), Err(ScalarError::Failed(reason)) if reason.contains("compilation failed"))
-    );
-    assert_eq!(
-        fs::read_to_string(repo.path().join("limit.cc")).unwrap(),
-        "int limit(int x) { return x; }\n"
-    );
+    assert!(edit.apply("y + x").is_err());
+    assert_eq!(edit.apply("x + x").unwrap(), "0 + x");
 }
 
 #[test]
@@ -327,22 +309,18 @@ fn assessment_rechecks_original_and_mutated_translation_unit_inputs() {
     let source = root.join("limit.cc");
     let db = root.join("compile_commands.json");
     let header = root.join("limit.h");
-    let mutant_header = root.join("mutant.h");
-    let edit = root.join("edit.json");
     fs::write(
         &source,
         "int limit(int x) { return x; }\n#include \"limit.h\"\n",
     )
     .unwrap();
     fs::write(&header, "#define OFFSET 3\n").unwrap();
-    fs::write(&mutant_header, "#define REPLACEMENT 0\n").unwrap();
     fs::write(
         &db,
         serde_json::json!([{"directory":root,"file":source,"arguments":["clang++","-c",source]}])
             .to_string(),
     )
     .unwrap();
-    fs::write(&edit,serde_json::json!({"before":"return x;", "after":"\n#include \"mutant.h\"\nreturn REPLACEMENT;"}).to_string()).unwrap();
     let config = serde_json::from_value(serde_json::json!({"std":"c++20","mode":"dev"})).unwrap();
     let mut inputs = CompilationInputs::default();
     let flags = inputs
@@ -350,9 +328,12 @@ fn assessment_rechecks_original_and_mutated_translation_unit_inputs() {
         .unwrap();
     let group = inputs.check_group(root, &[&e], "dev", &flags, false);
     assert!(group[&e.id].as_ref().unwrap().gaps.is_empty());
-    inputs.mutate(root, &e, "dev", &flags, "edit.json").unwrap();
+    if contracts_antt::AnTTRunner::discover().is_ok() {
+        let campaign = inputs.automatic_mutations(root, &e, "dev", &flags).unwrap();
+        assert_eq!(campaign.observations.len(), 1);
+    }
     inputs.verify_live().unwrap();
-    for path in [&source, &header, &db, &mutant_header, &edit] {
+    for path in [&source, &header, &db] {
         let saved = fs::read(path).unwrap();
         fs::write(path, "changed").unwrap();
         assert!(

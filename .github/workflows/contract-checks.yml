@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dkropachev/seastar
-          ref: 752e18ccc95b88ee72224e13618e3b988deef737
+          ref: bbbeb0fc3d38a8c60ece5423cbe8b269526c58f4
           path: build/seastar
           persist-credentials: false
       - name: Compute Rust toolchain cache key
@@ -160,7 +160,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dkropachev/seastar
-          ref: 752e18ccc95b88ee72224e13618e3b988deef737
+          ref: bbbeb0fc3d38a8c60ece5423cbe8b269526c58f4
           path: build/seastar
           persist-credentials: false
       - name: Compute Rust toolchain cache key

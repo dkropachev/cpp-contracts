@@ -76,7 +76,7 @@ The C++ scorecard reads `expectations.adequacy` from the gate report. Compare th
 | `candidates`, `accepted`, `approvals`, `stale_approvals` | Current inventory, trusted baseline, verified independent reviews and invalidated reviews |
 | `independent_evidence`, `satisfiable`, `non_vacuous` | Entries with independently reviewed evidence files and checked specification witnesses |
 | `implication_proved`, `source_proved`, `executable_proved` | Entries with the corresponding evidence across every applicable profile |
-| `required_mutations`, `detected_mutations` | Required controls and those with checked behavioral counterexamples in every profile |
+| `required_mutations`, `detected_mutations` | Generated non-equivalent or unresolved edits per expectation and profile, and the subset with checked behavioral counterexamples |
 | `conflicts`, `unsupported` | Detected conflicts and incomplete property checks |
 
 See [Behavioral expectations](expectations.md) for supported claims and current limits.

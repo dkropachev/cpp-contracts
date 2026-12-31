@@ -42,7 +42,6 @@ fn parse_inventory(data: &str) -> Result<Inventory, String> {
         for list in [
             &e.profiles,
             &e.evidence,
-            &e.required_mutations,
             &e.assumptions,
             &e.exclusions,
         ] {
@@ -311,11 +310,7 @@ pub fn review_files(e: &Expectation) -> impl Iterator<Item = &String> {
         } => vec![&i.source, &i.sidecar],
         _ => vec![],
     };
-    e.evidence.iter().chain(bindings).chain(
-        e.required_mutations
-            .iter()
-            .filter(|_| matches!(e.binding, Binding::Function { .. })),
-    )
+    e.evidence.iter().chain(bindings)
 }
 
 /// Discover independently attributed clauses before looking for a matching
@@ -422,7 +417,6 @@ int c_first(int x);
                 sidecar: sidecar.into(),
                 target_id: format!("clang:{id}"),
             },
-            required_mutations: vec![],
             require_executable: false,
         };
         let mut index = ReviewBindings::default();
@@ -452,7 +446,7 @@ int c_first(int x);
                 "id":"retain","behavior":"retain input","profiles":["dev"],"evidence":["spec.md"],
                 "assumptions":[],"exclusions":[],"trigger":"true","property":"result == x",
                 "binding":{"kind":"function","source":"sum.cc","sidecar":"sum.cc.contracts.hpp","target_id":"clang:first"},
-                "required_mutations":[],"require_executable":false
+                "require_executable":false
             }]
         }).to_string();
         std::fs::write(root.join(MANIFEST), &manifest).unwrap();

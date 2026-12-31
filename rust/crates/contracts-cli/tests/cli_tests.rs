@@ -2150,7 +2150,7 @@ int c_sample(int x);
     let inventory = json!({"repository":"demo/project","expectations":[{
         "id":"positive","behavior":"Preserve positivity","profiles":["cpp23-dev"],
         "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
-        "property":"result > 0","required_mutations":[],"require_executable":false,
+        "property":"result > 0","require_executable":false,
         "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",
                    "target_id":"clang:sample"}
     }]});
@@ -2167,6 +2167,30 @@ int c_sample(int x);
     assert_eq!(output.exit_code, Some(0), "{output:?}");
     let report: Value = serde_json::from_str(&output.stdout).unwrap();
     assert_eq!(report["assessment"]["adequacy"]["non_vacuous"], 1);
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        return;
+    }
+    let receipt = tmp.path().join("receipt.json");
+    let run = |replay| {
+        let mut args = vec!["contracts","--root",root.to_str().unwrap(),"--container","never",
+                            "expectations","mutate","--all-profiles"];
+        if replay {args.extend(["--replay",receipt.to_str().unwrap()]);}
+        run_args(&args)
+    };
+    let (code, output, err) = run(false);
+    assert_eq!(code,ExitCode::Pass,"{output} {err}");
+    let mut report: Value = serde_json::from_str(&output).unwrap();
+    let assessment = &mut report["assessment"];
+    assert_eq!(assessment["adequacy"]["required_mutations"],1);
+    assert_eq!(assessment["adequacy"]["detected_mutations"],1);
+    let evidence = &mut assessment["results"][0]["profiles"]["cpp23-dev"];
+    assert!(evidence["expectation"]["dual_kernel"].is_object());
+    assert_eq!(evidence["mutations"][0]["outcome"],"detected");
+    fs::write(&receipt,&output).unwrap();
+    assert_eq!(run(true).0,ExitCode::Pass);
+    evidence["mutations"][0]["offset"]=json!(0);
+    fs::write(&receipt,report.to_string()).unwrap();
+    assert_eq!(run(true).0,ExitCode::ToolOrIntegrityError);
 }
 
 #[test]
@@ -2181,7 +2205,7 @@ fn replay_requires_the_same_profile_scope_and_complete_inventory() {
     let inventory = json!({"repository":"demo/project","expectations":[{
         "id":"retain","behavior":"preserve flag","profiles":["cpp23-dev"],
         "evidence":["intent.md"],"assumptions":[],"exclusions":[],
-        "trigger":"flag","property":"after","required_mutations":[],"require_executable":false,
+        "trigger":"flag","property":"after","require_executable":false,
         "binding":{"kind":"transition","operations":["step"],"fairness":[],
                    "variables":{"flag":"bool","after":"bool"}}
     }]});

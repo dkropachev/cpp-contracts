@@ -23,7 +23,6 @@ pub struct Expectation {
     pub trigger: String,
     pub property: String,
     pub binding: Binding,
-    pub required_mutations: Vec<String>,
     pub require_executable: bool,
 }
 

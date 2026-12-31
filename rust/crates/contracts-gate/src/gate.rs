@@ -2682,7 +2682,7 @@ mod rust_source_tests {
         let inventory = serde_json::json!({"repository":"demo/project","expectations":[{
             "id":"check","behavior":"return positive","profiles":["dev"],
             "assumptions":[],"exclusions":[],"evidence":["spec.md"],"trigger":"x > 0",
-            "property":"result > 0","required_mutations":[],"require_executable":false,
+            "property":"result > 0","require_executable":false,
             "binding":{"kind":"function","source":"sample.cc","sidecar":"sample.cc.contracts.hpp",
                        "target_id":"clang:sample"}
         }]});

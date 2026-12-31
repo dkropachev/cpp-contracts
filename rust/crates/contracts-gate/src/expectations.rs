@@ -1,7 +1,10 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::ReviewBindings;
-use contracts_verify::expectations::{CompilationInputs, ScalarError};
+use contracts_verify::expectations::{
+    mutations::{Outcome, Sites, OPERATOR_VERSION},
+    CompilationInputs, ScalarError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -526,7 +529,8 @@ pub fn assess_with_databases(
         }
     }
     for (e, (hash, identity)) in inv.expectations.iter().zip(hashes) {
-        m.required_mutations += e.required_mutations.len();
+        let mut outstanding = false;
+        let mutate = matches!(stage, Stage::Verify | Stage::Mutate);
         out.conditional |= !e.assumptions.is_empty() || !e.exclusions.is_empty();
         let mut approved = false;
         if let Some(p) = &policy {
@@ -553,7 +557,6 @@ pub fn assess_with_databases(
         let mut receipts = BTreeMap::new();
         let mut unsupported = false;
         let mut scalar_checks = Vec::new();
-        let mut detections = BTreeMap::new();
         if stage != Stage::Inventory {
             if let Binding::Transition { fairness, .. } = &e.binding {
                 out.conditional |= !fairness.is_empty();
@@ -567,20 +570,28 @@ pub fn assess_with_databases(
                         let Ok(spec) = serde_json::from_str::<Protocol>(&data) else {
                             continue;
                         };
-                        let controls = check_model_controls(&spec).map_err(|err| err.to_string())?;
+                        let controls =
+                            check_model_controls(&spec).map_err(|err| err.to_string())?;
                         if !controls.baseline.passed {
-                            out.gaps.push(format!("{} failed protocol baseline {file}", e.id));
+                            out.gaps
+                                .push(format!("{} failed protocol baseline {file}", e.id));
                         }
                         for omitted in &controls.omissions {
                             if omitted.outcome != "model-counterexample" {
-                                out.gaps.push(format!("{} {} without service {} is {}",
-                                    e.id, omitted.response, omitted.omitted_service, omitted.outcome));
+                                out.gaps.push(format!(
+                                    "{} {} without service {} is {}",
+                                    e.id,
+                                    omitted.response,
+                                    omitted.omitted_service,
+                                    omitted.outcome
+                                ));
                             }
                         }
                         models.insert(file, controls);
                     }
                     if !fairness.is_empty() && !models.values().any(|r| !r.omissions.is_empty()) {
-                        out.gaps.push(format!("{} lacks a checked response model", e.id));
+                        out.gaps
+                            .push(format!("{} lacks a checked response model", e.id));
                     }
                     if !models.is_empty() {
                         receipts.insert("protocols", json!(models));
@@ -614,6 +625,7 @@ pub fn assess_with_databases(
                 if let Binding::Transition { implementation, .. } = &e.binding {
                     if prove {
                         unsupported = true;
+                        outstanding |= mutate;
                         if let Some(i) = implementation {
                             let flags = profile_overrides
                                 .get(profile)
@@ -623,12 +635,81 @@ pub fn assess_with_databases(
                                 .or_insert_with(|| {
                                     inputs.record_methods(root, i, profile, flags, None)
                                 });
+                            if stage == Stage::Mutate {
+                                if let Ok(r) = record.as_mut() {
+                                    r.compile_sites(&mut inputs, root, i, profile, flags)
+                                        .map_err(|err| format!("{} {profile} {err}", e.id))?;
+                                }
+                            }
                             match record
                                 .as_ref()
                                 .map_err(|err| err.to_string())
                                 .and_then(|r| r.evidence(i))
                             {
-                                Ok(receipt) => {
+                                Ok(mut receipt) => {
+                                    if mutate {
+                                        let record =
+                                            record.as_ref().map_err(|err| err.to_string())?;
+                                        let mut skipped = BTreeSet::new();
+                                        let mut observations = vec![];
+                                        for (op, method) in &i.methods {
+                                            let sites = Sites::discover(
+                                                &record.text,
+                                                record.definition(method)?,
+                                            );
+                                            if sites.edits.is_empty() {
+                                                skipped
+                                                    .insert(format!("{op} has no supported sites"));
+                                            }
+                                            skipped.extend(
+                                                sites
+                                                    .skipped
+                                                    .into_iter()
+                                                    .map(|s| format!("{op} {s}")),
+                                            );
+                                            for edit in sites.edits {
+                                                let id =
+                                                    contracts_schema::canonical_json_sha256(&(
+                                                        OPERATOR_VERSION,
+                                                        e,
+                                                        profile,
+                                                        &record.inputs,
+                                                        &record.source_sha256,
+                                                        op,
+                                                        &edit,
+                                                    ))
+                                                    .map_err(|err| err.to_string())?;
+                                                let mut observation = json!(edit);
+                                                observation["id"] = json!(id);
+                                                observation["operation"] = json!(op);
+                                                observation["outcome"] =
+                                                    json!(Outcome::Unsupported);
+                                                observation["reason"] = json!("transition baseline lacks a checked implementation proof");
+                                                if stage == Stage::Mutate {
+                                                    let compiled = &record.compiled
+                                                        [&(method.symbol.clone(), edit)];
+                                                    if compiled["compiled"] != true {
+                                                        observation["outcome"] = json!(if compiled
+                                                            ["compiled"]
+                                                            == false
+                                                        {
+                                                            Outcome::Invalid
+                                                        } else {
+                                                            Outcome::Inconclusive
+                                                        });
+                                                        observation["reason"] =
+                                                            compiled["reason"].clone();
+                                                    }
+                                                    observation["evidence"] = compiled.clone();
+                                                }
+                                                observations.push(observation);
+                                            }
+                                        }
+                                        m.required_mutations += observations.len();
+                                        receipt["operator_version"] = json!(OPERATOR_VERSION);
+                                        receipt["mutations"] = json!(observations);
+                                        receipt["skipped"] = json!(skipped);
+                                    }
                                     receipts.insert(profile.as_str(), receipt);
                                 }
                                 Err(reason) => {
@@ -662,24 +743,43 @@ pub fn assess_with_databases(
                         .iter()
                         .map(|reason| format!("{} {profile} {reason}", e.id)),
                 );
-                if r.gaps.is_empty() && matches!(stage, Stage::Verify | Stage::Mutate) {
-                    let mut mutations = vec![];
-                    for path in &e.required_mutations {
-                        match inputs.mutate(root, e, profile, &flags, path) {
-                            Ok(witness) => {
-                                *detections.entry(path).or_insert(0usize) += 1;
-                                mutations.push(witness);
+                if mutate && r.gaps.is_empty() {
+                    match inputs.automatic_mutations(root, e, profile, &flags) {
+                        Ok(mut campaign) => {
+                            if r.evidence["cfg"] != campaign.baseline_cfg {
+                                return Err(format!(
+                                    "{} {profile} changed mutation baseline",
+                                    e.id
+                                ));
                             }
-                            Err(ScalarError::Invalid(reason)) => {
-                                return Err(format!("{} {profile} {path}: {reason}", e.id))
+                            let observations = std::mem::take(&mut campaign.observations);
+                            outstanding |= observations.is_empty() || !campaign.skipped.is_empty();
+                            unsupported |= !campaign.skipped.is_empty();
+                            for observation in &observations {
+                                if observation.outcome != Outcome::Equivalent {
+                                    m.required_mutations += 1;
+                                    m.detected_mutations +=
+                                        usize::from(observation.outcome == Outcome::Detected);
+                                    outstanding |= observation.outcome != Outcome::Detected;
+                                    unsupported |= observation.outcome == Outcome::Unsupported;
+                                }
                             }
-                            Err(err) => {
-                                unsupported |= matches!(err, ScalarError::Unsupported(_));
-                                out.gaps.push(format!("{} {profile} {path}: {err}", e.id));
-                            }
+                            r.evidence["mutations"] = json!(observations);
+                            r.evidence["operator_version"] = json!(campaign.operator_version);
+                            r.evidence["skipped"] = json!(campaign.skipped);
+                            r.evidence["mutation_inputs"] = json!({
+                                "source":campaign.source, "baseline_sha256":campaign.baseline_sha256,
+                                "profile":campaign.profile,"flags":campaign.flags,"input_sha256":campaign.input_sha256
+                            });
+                        }
+                        Err(ScalarError::Invalid(reason)) => {
+                            return Err(format!("{} {profile} {reason}", e.id))
+                        }
+                        Err(err) => {
+                            unsupported |= matches!(err, ScalarError::Unsupported(_));
+                            out.gaps.push(format!("{} {profile} {err}", e.id));
                         }
                     }
-                    r.evidence["mutations"] = json!(mutations);
                 }
                 receipts.insert(profile.as_str(), r.evidence.take());
                 scalar_checks.push(r);
@@ -700,14 +800,7 @@ pub fn assess_with_databases(
                 out.gaps
                     .push(format!("{} missing executable preservation", e.id));
             }
-            let detected = detections
-                .values()
-                .filter(|count| **count == e.profiles.len())
-                .count();
-            m.detected_mutations += detected;
-            if matches!(stage, Stage::Verify | Stage::Mutate)
-                && detected != e.required_mutations.len()
-            {
+            if outstanding {
                 out.gaps
                     .push(format!("{} has outstanding behavioral mutations", e.id));
             }
