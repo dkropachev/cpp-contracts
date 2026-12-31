@@ -14,7 +14,6 @@ Store the inventory in `contracts/expectations.json` in the target repository. S
 | `assumptions`, `trigger`, `property` | Boolean expressions in the contract language. Assumptions form a conjunction. The trigger selects the required domain. |
 | `exclusions` | Human-reviewed scope limitations. They do not add logical premises. |
 | `binding` | Function or transition scope as described below |
-| `required_mutations` | Required negative controls. Use an empty list only if none apply. |
 | `require_executable` | Block release until executable preservation is established when true. |
 
 For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Use the exact source path and definition binding of a ready sidecar target. Keep scalar sidecars and project flags in the reviewed checkout. External contract overlays cannot establish this binding. The verifier resolves the configured compile database entry when present. Otherwise it applies the C++ project's common and mode flags when configured. It extracts the definition with Clang and lowers a fresh CFG. The supported fragment covers acyclic scalar functions with a normal result. Parameters must retain their entry values and cannot use the reserved name `result`. The internal gate uses the same per-profile compile databases as the enclosing verification run. The verifier rejects unsupported effects, ambiguous definitions and missing profiles.
@@ -51,7 +50,22 @@ Missing transition semantics continue to block release.
 
 For a scalar function the verifier seeks concrete witnesses for the triggered assumptions, contract consistency and a violation of the observation without the contract. It separately proves that the triggered domain implies the contract preconditions and that the postconditions imply the observation. The implication treats the result as an independent symbolic variable. The implementation must satisfy the contract on its own domain. Both AnTT kernels check the generated propositions with zero axioms and holes.
 
-For each scalar control, put a JSON object with string fields `before` and `after` in a file named by `required_mutations`. The first string must occur exactly once in the source. Run `contracts expectations mutate`. A temporary Clang filesystem overlay applies the edit to the full translation unit. Only a rechecked counterexample to the expectation earns credit. A surviving mutation, compiler error, stale edit or unsupported translation blocks the control. All applicable profiles must detect it.
+Run `contracts expectations mutate --all-profiles`. No edit files or
+mutation lists are accepted. The verifier selects expressions from the live
+Clang definition. For supported scalar code it proves the baseline, applies
+each edit in a temporary filesystem overlay and rechecks the same property.
+A replayable counterexample earns detection credit. Provably equivalent edits
+are recorded separately. Survivors, invalid edits, inconclusive results,
+unsupported sites and an empty inventory leave gaps. Transition methods
+without a checked baseline report candidate edits as unsupported.
+The mutate stage additionally compiles each distinct transition edit once
+per profile and records the changed source digest and fresh AST digest or
+compiler diagnostic. The release gate leaves unproved transitions blocked
+without repeating those diagnostic compilations.
+
+Use `--format table` to inspect the operators, offsets, outcomes and reasons.
+Save the default JSON and supply it via `--replay` with the same arguments to
+regenerate the inventory and all receipts from current inputs.
 
 Completed assessments write JSON. Invalid input and replay mismatches produce diagnostics on standard error and exit with code 2. Replay repeats the same stage with live inputs and compares the complete result.
 

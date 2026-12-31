@@ -15,7 +15,7 @@ fn candidate() -> (tempfile::TempDir, Inventory) {
             "trigger":"flag","property":"after",
             "binding":{"kind":"transition","operations":["step"],"fairness":[],
                        "variables":{"flag":"bool","after":"bool"}},
-            "required_mutations":[],"require_executable":false
+            "require_executable":false
         }]
     }))
     .unwrap();
@@ -31,6 +31,17 @@ fn integration(digest: &str) -> Integration {
            "author":"author","reviewer":"reviewer","reviewer_type":"User","state":"APPROVED"}}
     }))
     .unwrap()
+}
+
+#[test]
+fn inventory_cannot_select_or_suppress_mutations() {
+    let (repo, inv) = candidate();
+    let mut value = json!(inv);
+    for edits in [json!([]), json!(["edit.json"])] {
+        value["expectations"][0]["required_mutations"] = edits;
+        fs::write(repo.path().join(MANIFEST), value.to_string()).unwrap();
+        assert!(inventory(repo.path()).unwrap_err().contains("unknown field"));
+    }
 }
 
 #[test]

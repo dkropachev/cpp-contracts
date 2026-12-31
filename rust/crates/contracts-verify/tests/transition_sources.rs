@@ -34,7 +34,7 @@ int c_limit(int x);
             .record_methods(root, &binding, "dev", &[], edit)
             .unwrap()
     };
-    let record = extract(None);
+    let mut record = extract(None);
     let evidence = record.evidence(&binding).unwrap();
     assert_eq!(extract(None).evidence(&binding).unwrap(), evidence);
     for replacement in ["return -x;", "return 0;"] {
@@ -55,6 +55,28 @@ int c_limit(int x);
     wrong = method;
     wrong.signature.push_str(" const");
     assert!(record.definition(&wrong).is_err());
+    assert_eq!(fs::read_to_string(root.join("limit.cc")).unwrap(), source);
+    record
+        .compile_sites(&mut inputs, root, &binding, "dev", &[])
+        .unwrap();
+    assert_eq!(record.compiled.len(), 5);
+    for ((symbol, edit), receipt) in &record.compiled {
+        assert_eq!(symbol, &binding.methods["query"].symbol);
+        assert_eq!(receipt["compiled"], true);
+        assert_eq!(
+            receipt["source_sha256"],
+            contracts_schema::sha256_bytes(edit.apply(source).unwrap().as_bytes())
+        );
+        assert_ne!(
+            receipt["ast_sha256"],
+            evidence["methods"]["query"]["ast_sha256"]
+        );
+    }
+    let first = record.compiled.clone();
+    record
+        .compile_sites(&mut inputs, root, &binding, "dev", &[])
+        .unwrap();
+    assert_eq!(record.compiled, first);
     assert_eq!(fs::read_to_string(root.join("limit.cc")).unwrap(), source);
     inputs.verify_live().unwrap();
 }

@@ -3,7 +3,9 @@
 use super::*;
 use serde::Serialize;
 
-pub const OPERATOR_VERSION: u32 = 2;
+mod constructors;
+
+pub const OPERATOR_VERSION: u32 = 3;
 const EXECUTION_LIMIT: usize = 64;
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
