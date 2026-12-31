@@ -232,6 +232,7 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
         variables,
         operations,
         fairness,
+        implementation,
     } = &e.binding
     else {
         return Err("expected transition".into());
@@ -246,6 +247,36 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
             .any(|v| v.trim().is_empty())
     {
         return Err("missing transition scope".into());
+    }
+    if let Some(i) = implementation {
+        if i.source.trim().is_empty()
+            || i.sidecar.trim().is_empty()
+            || i.record.split("::").any(|part| {
+                part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            || i.methods.keys().collect::<BTreeSet<_>>() != operations.iter().collect()
+            || i.methods
+                .values()
+                .map(|m| &m.target_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != operations.len()
+            || i.methods
+                .values()
+                .map(|m| &m.symbol)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != operations.len()
+            || i.methods.values().any(|m| {
+                [&m.target_id, &m.symbol, &m.signature]
+                    .iter()
+                    .any(|v| v.trim().is_empty())
+            })
+            || e.evidence.contains(&i.source)
+            || e.evidence.contains(&i.sidecar)
+        {
+            return Err("incomplete or ambiguous transition implementation".into());
+        }
     }
     let mut env = ContractEnv::default();
     for (name, ty) in variables {
@@ -273,7 +304,14 @@ pub fn transition_env(e: &Expectation) -> Result<ContractEnv, String> {
 }
 
 pub fn review_files(e: &Expectation) -> impl Iterator<Item = &String> {
-    e.evidence.iter().chain(
+    let bindings = match &e.binding {
+        Binding::Transition {
+            implementation: Some(i),
+            ..
+        } => vec![&i.source, &i.sidecar],
+        _ => vec![],
+    };
+    e.evidence.iter().chain(bindings).chain(
         e.required_mutations
             .iter()
             .filter(|_| matches!(e.binding, Binding::Function { .. })),

@@ -46,3 +46,18 @@ contracts expectations validate --replay validation.json
 ```
 
 Exit code 0 means the requested stage passed. Exit code 1 indicates incomplete coverage or a failed obligation. Exit code 2 indicates malformed inputs, integrity errors or a replay mismatch. A successful replay of a blocked assessment preserves exit code 1.
+
+### Binding operations to C++ definitions
+
+A transition may supply an `implementation` with a project-relative `source`,
+its `sidecar`, the qualified `record` name and a `methods` map keyed by every
+operation. Each entry identifies one ready sidecar `target_id`, the exact
+Clang mangled `symbol` and the method type `signature` as spelled by Clang.
+All three are reviewed inputs. Use this for definitions inside the record
+or nested records in a self-contained header. Other forms remain unsupported.
+
+The verifier parses the header under each profile's project flags and checks
+the file, qualified declaration, location, type and symbol. The receipt retains
+the ordered AST, dependency digest and source digest. Neither an AST match nor
+a changed digest establishes a relation between pre-state and post-state.
+Missing transition semantics continue to block release.

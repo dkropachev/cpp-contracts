@@ -1,0 +1,175 @@
+//! Bind semantic operations to live in-class definitions. This inventory
+//! deliberately retains unmodeled calls and exceptional paths as proof gaps.
+use super::*;
+
+pub struct Record {
+    targets: Vec<TargetBlock>,
+    definitions: Vec<(String, Value)>,
+    pub text: String,
+    pub source_sha256: String,
+    pub inputs: String,
+}
+
+fn collect(record: &Value, scope: &str, out: &mut Vec<(String, Value)>) {
+    for member in record["inner"].as_array().into_iter().flatten() {
+        if member["isImplicit"] == true {
+            continue;
+        }
+        let Some(name) = member["name"].as_str() else {
+            continue;
+        };
+        let qualified = format!("{scope}::{name}");
+        if member["kind"] == "CXXRecordDecl" && member["completeDefinition"] == true {
+            collect(member, &qualified, out);
+        } else if member["mangledName"].is_string()
+            && member["inner"]
+                .as_array()
+                .is_some_and(|body| body.iter().any(|node| node["kind"] == "CompoundStmt"))
+        {
+            out.push((qualified, member.clone()));
+        }
+    }
+}
+
+impl CompilationInputs {
+    pub fn record_methods(
+        &mut self,
+        root: &Path,
+        binding: &Implementation,
+        profile: &str,
+        flags: &[String],
+        edit: Option<&str>,
+    ) -> Result<Record, ScalarError> {
+        contracts_frontend_cpp::exits::check_streamed_abi(flags)
+            .map_err(|e| ScalarError::Unsupported(e.to_string()))?;
+        let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+        let src = strict_contained_path(&root, &binding.source).map_err(|e| e.to_string())?;
+        let spec = strict_contained_path(&root, &binding.sidecar).map_err(|e| e.to_string())?;
+        let read = |path: &Path| read_regular_to_string(path).map_err(|e| e.to_string());
+        let sc = parse_sidecar_str(&binding.sidecar, &read(&spec)?, Some(&binding.source))
+            .map_err(|e| e.to_string())?;
+        self.record(&spec, &sc.sha256)?;
+        let text = read(&src)?;
+        self.record(&src, &contracts_schema::sha256_bytes(text.as_bytes()))?;
+        let (definitions, source_sha256, inputs) = Compile {
+            inputs: self,
+            root: &root,
+            src: &src,
+            profile,
+            flags,
+            sidecar_sha: &sc.sha256,
+        }
+        .ast(edit, Some(&binding.record), |reader| {
+            let mut definitions = vec![];
+            for node in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
+                let node = node.map_err(|e| e.to_string())?;
+                if node["kind"] == "CXXRecordDecl"
+                    && node["completeDefinition"] == true
+                    && node["loc"]["file"].as_str() == src.to_str()
+                    && node["name"].as_str() == binding.record.rsplit("::").next()
+                {
+                    collect(&node, &binding.record, &mut definitions);
+                }
+            }
+            Ok(definitions)
+        })?;
+        let targets = sc
+            .target_blocks
+            .into_iter()
+            .filter(|t| {
+                t.bind.owner.file == binding.source
+                    && t.effective_profiles.iter().any(|p| p == profile)
+            })
+            .collect();
+        Ok(Record {
+            targets,
+            definitions,
+            text: edit.map(str::to_owned).unwrap_or(text),
+            source_sha256,
+            inputs,
+        })
+    }
+}
+
+impl Record {
+    pub fn definition(&self, method: &Method) -> Result<&Value, String> {
+        let mut targets = self
+            .targets
+            .iter()
+            .filter(|t| t.bind.id == method.target_id);
+        let target = targets
+            .next()
+            .filter(|t| {
+                t.status == contracts_schema::AnnotationStatus::Ready && targets.next().is_none()
+            })
+            .ok_or_else(|| format!("missing or ambiguous ready target {}", method.target_id))?;
+        let owner = &target.bind.owner;
+        let offset = owner.offset.ok_or("missing owner offset")?;
+        let column = owner.column.ok_or("missing owner column")?;
+        let mut matches = self.definitions.iter().filter(|(qualified, node)| {
+            let loc = &node["loc"];
+            qualified == target.qualified_name.trim_start_matches("::")
+                && node["mangledName"] == method.symbol
+                && node["type"]["qualType"] == method.signature
+                && loc["offset"] == offset
+                && loc["line"] == owner.line
+                && loc["col"] == column
+                && loc.get("file").is_none()
+                && loc.get("includedFrom").is_none()
+                && self
+                    .text
+                    .get(offset as usize..)
+                    .is_some_and(|s| s.starts_with(node["name"].as_str().unwrap()))
+        });
+        matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .map(|(_, node)| node)
+            .ok_or_else(|| format!("missing or ambiguous live definition {}", method.target_id))
+    }
+
+    pub fn evidence(&self, binding: &Implementation) -> Result<Value, String> {
+        let mut methods = BTreeMap::new();
+        for (op, method) in &binding.methods {
+            let node = self.definition(method)?;
+            let ast = describe(node);
+            let digest =
+                contracts_schema::canonical_json_sha256(&ast).map_err(|e| e.to_string())?;
+            methods.insert(
+                op,
+                json!({"declaration":method,"ast_sha256":digest,"ast":ast}),
+            );
+        }
+        Ok(json!({"source_sha256":self.source_sha256,"inputs":self.inputs,"methods":methods}))
+    }
+}
+
+// Exclude process-local Clang IDs. Preserve ordered children, types, ranges,
+// operators, resolved names, guards and explicit exits including throws.
+fn describe(node: &Value) -> Value {
+    let mut out = json!({});
+    for key in [
+        "kind",
+        "name",
+        "opcode",
+        "value",
+        "castKind",
+        "isPostfix",
+        "hasElse",
+        "range",
+    ] {
+        if let Some(value) = node.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    if let Some(ty) = node["type"].get("qualType") {
+        out["type"] = ty.clone();
+    }
+    if let Some(name) = node["referencedDecl"].get("name") {
+        out["reference"] = name.clone();
+    }
+    if let Some(children) = node["inner"].as_array() {
+        out["children"] = Value::Array(children.iter().map(describe).collect());
+    }
+    out
+}

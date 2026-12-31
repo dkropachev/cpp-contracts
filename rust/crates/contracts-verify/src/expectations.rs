@@ -1,6 +1,7 @@
 //! Live expectation verification for total scalar functions.
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
+pub mod sources;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
 use contracts_ir::{CfgFunction, CfgStmt, CfgTerminator};
 use contracts_schema::{
@@ -101,11 +102,8 @@ impl CompilationInputs {
                 "unsupported feature profile".into(),
             ));
         }
-        let (dialect, mode) = ProfileSpec::resolve_settings(
-            profile,
-            config.std.as_deref(),
-            config.mode.as_deref(),
-        );
+        let (dialect, mode) =
+            ProfileSpec::resolve_settings(profile, config.std.as_deref(), config.mode.as_deref());
         if !matches!(mode, "debug" | "dev" | "release" | "") {
             return Err(ScalarError::Unsupported(
                 "unsupported compilation mode".into(),
@@ -302,101 +300,142 @@ fn extract(
             ));
         }
     }
-    let before = sha256_file(&src).map_err(|err| err.to_string())?;
-    inputs.record(&src, &before)?;
-    use contracts_exec::llvm_ir::extract::{
-        compiler_command, discover_compiler, probe_compiler_identity,
-    };
-    let compiler =
-        probe_compiler_identity(&discover_compiler("clang++").map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    inputs.record(Path::new(&compiler.binary_path), &compiler.binary_sha256)?;
-    let mut cmd = compiler_command(&compiler);
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let depfile = temp.path().join("depfile");
-    cmd.args(["-MD", "-MT", "expectation", "-MF"]).arg(&depfile);
-    cmd.current_dir(root).args(flags);
-    // Overlay the complete translation unit at its original path so includes
-    // and the definition selector still resolve in the target checkout.
-
-    let input_sha = if let Some(edit) = mutation {
-        let dir = &temp;
-        let changed = dir.path().join("source");
-        let overlay = dir.path().join("overlay.json");
-        std::fs::write(&changed, edit).map_err(|e| e.to_string())?;
-        std::fs::write(
-            &overlay,
-            json!({"version":0,"use-external-names":false,
-             "roots":[{"type":"file","name":src,"external-contents":changed}]})
-            .to_string(),
-        )
-        .map_err(|e| e.to_string())?;
-        cmd.arg("-ivfsoverlay").arg(overlay);
-        contracts_schema::sha256_bytes(edit.as_bytes())
-    } else {
-        before.clone()
-    };
-    // Keep the AST on a pipe and let Clang write diagnostics independently.
-    // Dropping the reader before wait also unblocks Clang on a parse failure.
-    let diagnostics = temp.path().join("diagnostics");
-    cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
-        .arg(&src)
-        .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?);
     let wanted: Vec<_> = targets.values().collect();
-    let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, |reader| {
-        contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
-    })?;
-    if !status.success() {
-        let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
-        return Err(ScalarError::Failed(format!(
-            "compilation failed: {}",
-            String::from_utf8_lossy(&stderr)
-        )));
-    }
-    let summaries = summaries.map_err(|err| err.to_string())?;
-    if sha256_file(&src).map_err(|err| err.to_string())? != before {
-        return Err(ScalarError::Invalid(
-            "source changed during extraction".into(),
-        ));
-    }
-    let deps = read_regular_to_string(&depfile).map_err(|e| e.to_string())?;
-    let mut closure = std::collections::BTreeMap::new();
-    let mut found = false;
-    for dep in contracts_frontend_cpp::native_replay::parse_make_depfile(&deps, "expectation:")
-        .map_err(|e| e.to_string())?
-    {
-        let path = Path::new(&dep);
-        if path == src {
-            found = true;
-            continue;
-        }
-        if !path.is_absolute() {
-            return Err(ScalarError::Invalid(format!("unresolved dependency {dep}")));
-        }
-        let resolved = path.canonicalize().map_err(|e| e.to_string())?;
-        let digest = sha256_file(&resolved).map_err(|e| e.to_string())?;
-        inputs.record(path, &digest)?;
-        closure.insert(dep, digest);
-    }
-    if !found {
-        return Err(ScalarError::Invalid(
-            "translation unit absent from dependency closure".into(),
-        ));
-    }
-    let input_digest = contracts_schema::canonical_json_sha256(&(
+    let (summaries, input_sha, input_digest) = Compile {
+        inputs,
+        root,
+        src: &src,
         profile,
         flags,
-        compiler,
-        closure,
-        contracts_schema::sha256_bytes(text.as_bytes()),
-    ))
-    .map_err(|e| e.to_string())?;
+        sidecar_sha: &sc.sha256,
+    }
+    .ast(mutation, None, |reader| {
+        contracts_frontend_cpp::exits::extract_from_reader(root, reader, &wanted)
+            .map_err(|e| e.to_string())
+    })?;
     Ok(TranslationUnit {
         summaries,
         targets,
         source_digest: input_sha,
         input_digest,
     })
+}
+
+struct Compile<'a> {
+    inputs: &'a mut CompilationInputs,
+    root: &'a Path,
+    src: &'a Path,
+    profile: &'a str,
+    flags: &'a [String],
+    sidecar_sha: &'a str,
+}
+
+impl Compile<'_> {
+    fn ast<T>(
+        self,
+        mutation: Option<&str>,
+        record: Option<&str>,
+        read: impl FnOnce(BufReader<ChildStdout>) -> Result<T, String>,
+    ) -> Result<(T, String, String), ScalarError> {
+        let Self {
+            inputs,
+            root,
+            src,
+            profile,
+            flags,
+            sidecar_sha,
+        } = self;
+        let before = sha256_file(src).map_err(|err| err.to_string())?;
+        inputs.record(src, &before)?;
+        use contracts_exec::llvm_ir::extract::{
+            compiler_command, discover_compiler, probe_compiler_identity,
+        };
+        let compiler =
+            probe_compiler_identity(&discover_compiler("clang++").map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        inputs.record(Path::new(&compiler.binary_path), &compiler.binary_sha256)?;
+        let mut cmd = compiler_command(&compiler);
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let depfile = temp.path().join("depfile");
+        cmd.args(["-MD", "-MT", "expectation", "-MF"]).arg(&depfile);
+        cmd.current_dir(root).args(flags);
+        // Overlay the complete translation unit at its original path so includes
+        // and the definition selector still resolve in the target checkout.
+
+        let input_sha = if let Some(edit) = mutation {
+            let dir = &temp;
+            let changed = dir.path().join("source");
+            let overlay = dir.path().join("overlay.json");
+            std::fs::write(&changed, edit).map_err(|e| e.to_string())?;
+            std::fs::write(
+                &overlay,
+                json!({"version":0,"use-external-names":false,
+             "roots":[{"type":"file","name":src,"external-contents":changed}]})
+                .to_string(),
+            )
+            .map_err(|e| e.to_string())?;
+            cmd.arg("-ivfsoverlay").arg(overlay);
+            contracts_schema::sha256_bytes(edit.as_bytes())
+        } else {
+            before.clone()
+        };
+        // Keep the AST on a pipe and let Clang write diagnostics independently.
+        // Dropping the reader before wait also unblocks Clang on a parse failure.
+        let diagnostics = temp.path().join("diagnostics");
+        cmd.args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
+            .arg(src)
+            .stderr(std::fs::File::create(&diagnostics).map_err(|e| e.to_string())?);
+        if let Some(record) = record {
+            cmd.args(["-Xclang", &format!("-ast-dump-filter={record}")]);
+        }
+        let (summaries, status) = stream_compiler(&mut cmd, CLANG_TIMEOUT, read)?;
+        if !status.success() {
+            let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
+            return Err(ScalarError::Failed(format!(
+                "compilation failed: {}",
+                String::from_utf8_lossy(&stderr)
+            )));
+        }
+        let summaries = summaries?;
+        if sha256_file(src).map_err(|err| err.to_string())? != before {
+            return Err(ScalarError::Invalid(
+                "source changed during extraction".into(),
+            ));
+        }
+        let deps = read_regular_to_string(&depfile).map_err(|e| e.to_string())?;
+        let mut closure = std::collections::BTreeMap::new();
+        let mut found = false;
+        for dep in contracts_frontend_cpp::native_replay::parse_make_depfile(&deps, "expectation:")
+            .map_err(|e| e.to_string())?
+        {
+            let path = Path::new(&dep);
+            if path == src {
+                found = true;
+                continue;
+            }
+            if !path.is_absolute() {
+                return Err(ScalarError::Invalid(format!("unresolved dependency {dep}")));
+            }
+            let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+            let digest = sha256_file(&resolved).map_err(|e| e.to_string())?;
+            inputs.record(path, &digest)?;
+            closure.insert(dep, digest);
+        }
+        if !found {
+            return Err(ScalarError::Invalid(
+                "translation unit absent from dependency closure".into(),
+            ));
+        }
+        let input_digest = contracts_schema::canonical_json_sha256(&(
+            profile,
+            flags,
+            compiler,
+            closure,
+            sidecar_sha,
+        ))
+        .map_err(|e| e.to_string())?;
+        Ok((summaries, input_sha, input_digest))
+    }
 }
 
 impl TranslationUnit {
