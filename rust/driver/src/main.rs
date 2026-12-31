@@ -4488,12 +4488,78 @@ fn resolve_hint_place<'tcx>(
     }
 }
 
+// Reanalyze a direct, argument-free local factory without assuming its
+// postconditions. Import only scalar field facts common to every return.
+// Nested summaries are disabled so recursion cannot justify itself.
+fn transfer_factory_return<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    callee: rustc_span::def_id::DefId,
+    dest: Local,
+    ty: Ty<'tcx>,
+    state: &mut IntervalState<'tcx>,
+) {
+    use rustc_hir::def::DefKind;
+    let TyKind::Adt(adt, args) = ty.kind() else {
+        return;
+    };
+    let Some(local) = callee.as_local() else {
+        return;
+    };
+    if !adt.is_struct()
+        || !adt.did().is_local()
+        || !matches!(tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
+        || tcx.generics_of(callee).count() != 0
+        || tcx.trait_of_assoc(callee).is_some()
+        || safety_analysis::extract_adt_invariant_exprs(tcx, *adt).is_empty()
+        || !tcx.is_mir_available(callee)
+    {
+        return;
+    }
+    let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+    if mir.is_stolen() {
+        return;
+    }
+    let body = mir.borrow();
+    if body.arg_count != 0 || body.return_ty() != ty {
+        return;
+    }
+    let mut violations = Vec::new();
+    let exits = analyze_mir_intervals(tcx, local, &body, &[], &mut violations, false);
+    if !violations.is_empty() {
+        return;
+    }
+    let mut common = None;
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        if !matches!(data.terminator().kind, TerminatorKind::Return) {
+            continue;
+        }
+        let Some(exit) = exits.get(&bb) else { return };
+        common = Some(match common {
+            None => exit.clone(),
+            Some(prev) => join_interval_states(&prev, exit, false),
+        });
+    }
+    let Some(facts) = common else { return };
+    for (idx, field) in adt.non_enum_variant().fields.iter_enumerated() {
+        if !is_scalar_clone_type(tcx, field.ty(tcx, args).skip_norm_wip()) {
+            continue;
+        }
+        let source = IntervalPlace::Field(mir::RETURN_PLACE, false, idx.as_u32());
+        let target = IntervalPlace::Field(dest, false, idx.as_u32());
+        if let Some(bound) = facts.get_bound(source) {
+            state.insert_bound(target, bound);
+        }
+        state.add_domain_flags(target, facts.get_domain_flags(source));
+    }
+}
+
 fn analyze_mir_intervals<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
     body: &Body<'tcx>,
     contract_docs: &[String],
     invariant_violations: &mut Vec<String>,
+    summarize_factories: bool,
 ) -> HashMap<BasicBlock, IntervalState<'tcx>> {
     use std::collections::VecDeque;
 
@@ -4836,6 +4902,15 @@ fn analyze_mir_intervals<'tcx>(
                 if let TyKind::FnDef(callee_id, _) = func.ty(body, tcx).kind() {
                     let krate = tcx.crate_name(callee_id.krate);
                     let path = tcx.def_path_str(*callee_id);
+                    if summarize_factories && args.is_empty() && destination.projection.is_empty() {
+                        transfer_factory_return(
+                            tcx,
+                            *callee_id,
+                            destination.local,
+                            dest_ty,
+                            &mut state,
+                        );
+                    }
                     if args.len() == 1
                         && destination.projection.is_empty()
                         && krate.as_str() == "core"
@@ -5565,6 +5640,7 @@ fn extract_mir_safety<'tcx>(
         body,
         contract_docs,
         &mut invariant_exit_violations,
+        true,
     );
     let is_acyclic = safety_analysis::cfg_is_acyclic(body);
 

@@ -772,6 +772,15 @@ fn real_cargo_wrapper() {
         #[doc = "cpp-contracts-invariant:v1:BOUNDED"]
         pub struct Bounded { value: u8 }
         impl Bounded {
+            pub fn good_source() -> Self { Self { value: 11 } }
+            pub fn bad_source() -> Self { Self { value: 12 } }
+            pub fn forward_good() -> Self { Self::good_source() }
+            pub fn forward_bad() -> Self { Self::bad_source() }
+            pub fn overwrite_good() -> Self {
+                let mut x = Self::good_source();
+                x.value = 13;
+                x
+            }
             pub fn valid_some(value: u8) -> Option<Self> {
                 if value >= 12 { return None; }
                 Some(Self { value })
@@ -855,6 +864,9 @@ fn real_cargo_wrapper() {
             );
         }
         for (name, valid) in [
+            ("forward_good", true),
+            ("forward_bad", false),
+            ("overwrite_good", false),
             ("valid_some", true),
             ("invalid_some", false),
             ("invalid_ok", false),
