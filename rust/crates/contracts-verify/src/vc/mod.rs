@@ -3,6 +3,7 @@
 //! constructive dual-kernel AnTT discharge (Issue #633 / VC-4).
 
 pub mod antt_discharge;
+pub mod concurrency_vcs;
 pub mod expr;
 pub mod solver;
 pub mod vcgen;
@@ -18,6 +19,14 @@ use crate::model::{DomainFamily, TargetVerdict, VerificationDomain};
 
 pub use antt_discharge::{
     build_batched_vc_antt_project, build_vc_antt_project, AnTTDischargeTier, VcAnTTProject,
+};
+pub use concurrency_vcs::{
+    attach_sidecar_domains_to_cfg, classify_blocking_reactor_callee, concurrency_liveness_digest,
+    generate_concurrency_safety_vcs, verify_concurrency_liveness,
+    verify_concurrency_liveness_with_antt, verify_concurrency_safety,
+    verify_concurrency_safety_with_antt, ConcurrencyLivenessKind, ConcurrencyLivenessReport,
+    ConcurrencySafetyReport, ConcurrencyVcEntry, ConcurrencyVcGeneration, ConcurrencyVcKind,
+    ConcurrencyVcOptions, POSIX_F_OFD_SETLKW, POSIX_F_SETFL, POSIX_F_SETLKW, POSIX_O_NONBLOCK,
 };
 pub use expr::{
     eval_binary_fits, eval_expr, eval_vc_under_model, expr_to_smt2, in_int_bounds, int_bounds,

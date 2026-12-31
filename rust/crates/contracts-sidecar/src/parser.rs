@@ -11,6 +11,7 @@
 //! - Duplicate `target_id`s fail closed on overlapping (or unscoped) profile sets,
 //!   while allowing disjoint profile-scoped blocks per `#229`.
 
+use contracts_ir::ExecutionDomain;
 use contracts_schema::{
     is_normalized_relpath, sha256_bytes, AnnotationStatus, ALL_PROGRESS_PREMISES,
 };
@@ -431,6 +432,8 @@ pub struct TypeBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_scope: Option<ProfileScope>,
     pub effective_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<ExecutionDomain>,
     pub antt_decls: Vec<AnTTDecl>,
     pub clauses: Vec<ContractClause>,
     pub stub: CppStub,
@@ -457,6 +460,10 @@ pub struct TargetBlock {
     pub provenance: Option<SpecProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<ExecutionDomain>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub object_domains: BTreeMap<String, ExecutionDomain>,
     pub antt_decls: Vec<AnTTDecl>,
     pub clauses: Vec<ContractClause>,
     pub stub: CppStub,
@@ -1113,6 +1120,112 @@ fn parse_owner_location(
     })
 }
 
+fn parse_domain_directive(
+    raw: &str,
+    file: &str,
+    line: usize,
+    allow_object_scope: bool,
+    domains: &mut Vec<ExecutionDomain>,
+    object_domains: &mut BTreeMap<String, ExecutionDomain>,
+) -> Result<(), SidecarError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(parse_err(
+            file,
+            line,
+            format!(
+                "empty //@ domain directive (expected one of: {})",
+                ExecutionDomain::ALL_NAMES.join(", ")
+            ),
+        ));
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        if !allow_object_scope {
+            return Err(parse_err(
+                file,
+                line,
+                "object-scoped //@ domain `<object>: <domain>` is only valid on //@ target blocks",
+            ));
+        }
+        let obj = lhs.trim();
+        let valid_obj = !obj.is_empty()
+            && obj.split('.').all(|seg| {
+                !seg.is_empty()
+                    && seg.chars().enumerate().all(|(i, c)| {
+                        if i == 0 {
+                            c.is_ascii_alphabetic() || c == '_'
+                        } else {
+                            c.is_ascii_alphanumeric() || c == '_'
+                        }
+                    })
+            });
+        if !valid_obj {
+            return Err(parse_err(
+                file,
+                line,
+                format!("invalid object identifier `{obj}` in //@ domain"),
+            ));
+        }
+        let parsed = ExecutionDomain::parse(rhs).ok_or_else(|| {
+            parse_err(
+                file,
+                line,
+                format!(
+                    "unknown execution domain `{}` in //@ domain (expected one of: {})",
+                    rhs.trim(),
+                    ExecutionDomain::ALL_NAMES.join(", ")
+                ),
+            )
+        })?;
+        let canon_obj = if obj == "this" { "self" } else { obj }.to_string();
+        if let Some(prev) = object_domains.insert(canon_obj.clone(), parsed) {
+            return Err(parse_err(
+                file,
+                line,
+                format!(
+                    "duplicate //@ domain for object `{canon_obj}` (already `{prev}`, got `{parsed}`)"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(parse_err(
+            file,
+            line,
+            format!(
+                "empty //@ domain directive (expected one of: {})",
+                ExecutionDomain::ALL_NAMES.join(", ")
+            ),
+        ));
+    }
+    for part in parts {
+        let parsed = ExecutionDomain::parse(part).ok_or_else(|| {
+            parse_err(
+                file,
+                line,
+                format!(
+                    "unknown execution domain `{part}` in //@ domain (expected one of: {})",
+                    ExecutionDomain::ALL_NAMES.join(", ")
+                ),
+            )
+        })?;
+        if domains.contains(&parsed) {
+            return Err(parse_err(
+                file,
+                line,
+                format!("duplicate execution domain `{parsed}` in //@ domain"),
+            ));
+        }
+        domains.push(parsed);
+    }
+    Ok(())
+}
+
 fn parse_profiles_directive(raw: &str, file: &str, line: usize) -> Result<ProfileScope, SidecarError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1753,8 +1866,8 @@ pub fn parse_sidecar_str(
                 ));
             }
             match key {
-                "type" | "target" | "profiles" | "bind" | "status" | "provenance" | "pure"
-                | "modifies" | "throws" | "requires" | "ensures" | "ensures_on_throw"
+                "type" | "target" | "profiles" | "bind" | "status" | "provenance" | "domain"
+                | "pure" | "modifies" | "throws" | "requires" | "ensures" | "ensures_on_throw"
                 | "ghost" | "antt" | "invariant" | "model" | "loop-invariant" | "decreases"
                 | "progress" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
@@ -1934,12 +2047,22 @@ pub fn parse_sidecar_str(
                 "type",
             )?;
 
+            let mut domains = Vec::new();
+            let mut unused_obj_domains = BTreeMap::new();
             let mut antt_decls = Vec::new();
             let mut clauses = Vec::new();
             for ann in &rb.annotations {
                 let (key, val) = split_directive(&ann.text);
                 match key {
                     "type" | "profiles" => {}
+                    "domain" => parse_domain_directive(
+                        val,
+                        relpath,
+                        ann.line,
+                        false,
+                        &mut domains,
+                        &mut unused_obj_domains,
+                    )?,
                     "antt" => antt_decls.push(parse_antt_decl(val, relpath, ann.line)?),
                     "model" => {
                         parse_model_syntax(val, relpath, ann.line)?;
@@ -1981,6 +2104,7 @@ pub fn parse_sidecar_str(
                 },
                 profile_scope,
                 effective_profiles,
+                domains,
                 antt_decls,
                 clauses,
                 stub,
@@ -2312,12 +2436,22 @@ pub fn parse_sidecar_str(
             }
         }
 
+        let mut domains = Vec::new();
+        let mut object_domains = BTreeMap::new();
         let mut antt_decls = Vec::new();
         let mut clauses = Vec::new();
         for ann in &rb.annotations {
             let (key, val) = split_directive(&ann.text);
             match key {
                 "target" | "bind" | "status" | "provenance" | "profiles" | "pure" => {}
+                "domain" => parse_domain_directive(
+                    val,
+                    relpath,
+                    ann.line,
+                    true,
+                    &mut domains,
+                    &mut object_domains,
+                )?,
                 "antt" => antt_decls.push(parse_antt_decl(val, relpath, ann.line)?),
                 "model" => {
                     parse_model_syntax(val, relpath, ann.line)?;
@@ -2420,6 +2554,8 @@ pub fn parse_sidecar_str(
             pure_line,
             provenance,
             provenance_line,
+            domains,
+            object_domains,
             antt_decls,
             clauses,
             stub,
