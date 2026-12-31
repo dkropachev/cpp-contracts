@@ -46,3 +46,7 @@ contracts expectations validate --replay validation.json
 ```
 
 Exit code 0 means the requested stage passed. Exit code 1 indicates incomplete coverage or a failed obligation. Exit code 2 indicates malformed inputs, integrity errors or a replay mismatch. A successful replay of a blocked assessment preserves exit code 1.
+
+### Checking fairness premises
+
+For transition expectations, the prove, mutate and verify stages check finite protocol models supplied among the reviewed JSON evidence. They report reachable states and edges separately from the response checks. After a passing baseline, the verifier removes one service from one response at a time. The remaining services and the transition graph stay fixed. Inspect the recorded trace for each model counterexample. Redundant or inconclusive controls leave gaps. Model results cannot satisfy source mutation or implementation proof requirements.

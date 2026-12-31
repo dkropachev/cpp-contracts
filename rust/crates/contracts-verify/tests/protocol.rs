@@ -460,3 +460,32 @@ fn finalization_keeps_ownership_until_each_exit_and_needs_progress_premises() {
     assert_eq!(report.claims["completion"].outcome, ProofStatus::Violated);
     assert_eq!(report.claims["lifetime"].outcome, ProofStatus::Conditional);
 }
+
+#[test]
+fn response_controls_keep_coverage_and_premises_separate() {
+    use contracts_verify::protocol::check_model_controls;
+    let mut input = drain();
+    let check = |data: &Value| {
+        check_model_controls(&serde_json::from_value(data.clone()).unwrap()).unwrap()
+    };
+    let original = check(&input);
+    assert!(original.baseline.passed);
+    assert_eq!(original.reachable.len(), 4);
+    assert_eq!(original.omissions.len(), 1);
+    let removed = &original.omissions[0];
+    assert_eq!(removed.omitted_service, "owner");
+    assert_eq!(removed.outcome, "model-counterexample");
+    assert!(removed.finding.traces[0].iter().any(|edge| edge.event == "wait"));
+    input["claims"][0]["services"] = json!(["owner", "executor"]);
+    let both = check(&input);
+    assert_eq!(both.omissions.len(), 2);
+    for omission in &both.omissions {
+        assert_eq!(omission.retained_services.len(), 1);
+        assert!(!omission.retained_services.contains(&omission.omitted_service));
+        assert_eq!(omission.outcome, "survived");
+    }
+    input["claims"].as_array_mut().unwrap().push(json!({"kind":"invariant","name":"invalid","forbidden":[0]}));
+    let rejected = check(&input);
+    assert!(!rejected.baseline.passed);
+    assert!(rejected.omissions.is_empty());
+}

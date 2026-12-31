@@ -137,3 +137,20 @@ fn opposing_observations_block_validation() {
         .iter()
         .any(|g| g.contains("conflicting observations")));
 }
+
+#[test]
+fn protocol_omissions_never_count_as_detected_source_mutations() {
+    let (repo, mut inv) = candidate();
+    let root = repo.path();
+    inv.expectations[0].evidence.push("response.json".into());
+    fs::write(root.join(MANIFEST), serde_json::to_vec(&inv).unwrap()).unwrap();
+    fs::write(root.join("response.json"), include_str!("../../../../examples/protocol/drain.json")).unwrap();
+    let profiles = [("debug".to_owned(), serde_json::from_value(json!({})).unwrap())].into();
+    let checked = assess(root, &profiles, None, Stage::Mutate).unwrap();
+    let control = &checked.results[0]["profiles"]["protocols"]["response.json"];
+    assert_eq!(control["baseline"]["scope"], "model-only");
+    assert_eq!(control["omissions"][0]["outcome"], "model-counterexample");
+    assert_eq!(checked.adequacy.detected_mutations, 0);
+    assert_eq!(checked.adequacy.source_proved, 0);
+    assert!(!checked.gaps.is_empty());
+}
