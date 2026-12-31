@@ -104,3 +104,20 @@ the required observation. Mutate and verify also flip the output on each
 triggered truth-table row independently. A surviving change blocks release.
 These controls cover the finite input and output relation. They do not
 exercise source edits, side effects, progress or machine code.
+
+### Transition control flow
+
+Each selected C++ method carries its live Clang tree and a control-flow graph
+under `methods.<operation>.flow`. The graph records the entry block, source
+ranges, branch successors, assignments and terminal exits. The digest binds
+the graph to the selected method, source bytes, effective flags, compiler,
+sidecar and dependency closure. A successfully compiled transition edit gets
+its own graph from the overlay.
+
+The frontend resolves accesses through the declaration ID of a field on the
+current receiver. It can lower directly initialized Boolean fields, pure
+Boolean guards, writes and returns in argument-free nonthrowing methods.
+An opaque edge records where extraction stopped understanding the operation.
+Its continuation gives the lexical successor only. A missing return, throw,
+unmodeled lifetime, call or other unsupported effect prevents complete
+correspondence. A graph or a changed digest alone earns no proof credit.
