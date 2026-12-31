@@ -10,6 +10,7 @@ pub(super) struct LiveProofs {
     registry: String,
     profiles: String,
     termination: BTreeMap<String, BTreeSet<String>>,
+    pub(super) observations: RustObservations,
     pub(super) nested: BTreeMap<String, BTreeMap<String, NestedBody>>,
 }
 
@@ -38,6 +39,7 @@ impl CoverageGateRequest {
         let registry_digest = canonical_json_sha256(&registry)?;
         let mut profiles = Vec::new();
         let mut termination = BTreeMap::new();
+        let mut observations = BTreeMap::new();
         let mut nested = BTreeMap::new();
         for proof in proofs {
             let receipt = proof.receipt();
@@ -111,6 +113,7 @@ impl CoverageGateRequest {
                 }
                 children.insert(id.clone(), child.clone());
             }
+            observations.insert(pid.clone(), proof.observations().clone());
             nested.insert(pid.clone(), children);
             termination.insert(pid.clone(), terminating);
             profiles.push(ProfileReportInput {
@@ -134,6 +137,7 @@ impl CoverageGateRequest {
             registry: registry_digest,
             profiles: canonical_json_sha256(&profiles)?,
             termination,
+            observations,
             nested,
         });
         self.rust_coverage_report = Some(inventory);

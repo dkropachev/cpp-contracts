@@ -418,10 +418,17 @@ pub struct ProfileGateSummary {
     pub verdict_counts: BTreeMap<String, usize>,
 }
 
+pub type RustObservations =
+    BTreeMap<String, BTreeMap<String, contracts_frontend_rust::CompilerItem>>;
+
 /// Complete fail-closed multi-profile coverage gate report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageGateReport {
+    /// Source-linked checks made during this exact library compilation.
+    /// These entries cannot supply function contracts or termination facts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rust_compiler_items: RustObservations,
     /// Exact compiler bodies checked by recursive exit proofs, separate
     /// from the count of independently annotated function targets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -897,6 +904,7 @@ fn expand_live_rust_targets_by_profile(
     declared_profiles: &[String],
     declared_map: &BTreeMap<String, ProfileConfig>,
     nested: &BTreeMap<String, BTreeMap<String, NestedBody>>,
+    observations: &RustObservations,
 ) -> Result<RustExpansion, GateError> {
     let mut per_profile: LiveTargetsByProfile = BTreeMap::new();
     let mut total_expanded = 0usize;
@@ -918,6 +926,7 @@ fn expand_live_rust_targets_by_profile(
                 );
             }
             Some(prof) => {
+                let mut items = observations.get(pid).cloned().unwrap_or_default();
                 let mut children = nested.get(pid).cloned().unwrap_or_default();
                 for (hash, def) in &prof.definitions {
                     let unit = prof.invocations.get(&def.unit).ok_or_else(|| {
@@ -929,6 +938,23 @@ fn expand_live_rust_targets_by_profile(
                         &def.name,
                     )
                     .map_err(|e| GateError::Integrity(e.to_string()))?;
+                    if let Some(item) = items.remove(&def_id) {
+                        if !item.observed()
+                            || item.def_hash != *hash
+                            || item.qualified_name != def.name
+                            || item.kind != def.kind
+                            || item.stage != def.stage
+                            || item.source.begin.file != def.source_file
+                            || def.annotation.is_some()
+                        {
+                            return Err(GateError::Integrity(format!(
+                                "compiler observation mismatch {pid}/{def_id}"
+                            )));
+                        }
+                        // Keep these checks separate from function verdicts.
+                        // Absent or inconclusive items stay in the pending set.
+                        continue;
+                    }
                     if let Some(child) = children.remove(&def_id) {
                         if !matches!(def.kind.as_str(), "Closure" | "SyntheticCoroutineBody")
                             || def.stage != "mir_drops_elaborated_and_const_checked"
@@ -973,6 +999,12 @@ fn expand_live_rust_targets_by_profile(
                         },
                     );
                     total_expanded += 1;
+                }
+                if !items.is_empty() {
+                    return Err(GateError::Integrity(format!(
+                        "Rust inventory missing {} compiler observations for {pid}",
+                        items.len()
+                    )));
                 }
                 if !children.is_empty() {
                     return Err(GateError::Integrity(format!(
@@ -1193,6 +1225,11 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let rust_coverage = load_rust_coverage_report(req)?;
     let mut rust_inventory_blockers = Vec::new();
     let mut using_rust_inventory = false;
+    let rust_compiler_items = req
+        .live_rust
+        .as_ref()
+        .map(|live| live.observations.clone())
+        .unwrap_or_default();
     let rust_nested_bodies = req
         .live_rust
         .as_ref()
@@ -1222,6 +1259,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     &declared_profiles,
                     declared_map,
                     &rust_nested_bodies,
+                    &rust_compiler_items,
                 )?;
             live_by_profile = rust_by_profile;
             expanded_entries = rust_expanded;
@@ -2521,6 +2559,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     let mut report = CoverageGateReport {
         rust_nested_bodies,
+        rust_compiler_items,
         expectations,
         source_verdict,
         schema_version: GATE_SCHEMA_VERSION,

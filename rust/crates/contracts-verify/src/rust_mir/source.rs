@@ -14,7 +14,8 @@ pub use nested::NestedBody;
 
 use contracts_boundaries::BoundaryMatcher;
 use contracts_frontend_rust::{
-    ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport, Translation,
+    CompilerItem, ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport,
+    Translation,
 };
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -678,6 +679,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 /// from a serialized report, even one with a valid content digest.
 #[derive(Debug, Clone)]
 pub struct LibraryReplay {
+    observations: std::collections::BTreeMap<String, CompilerItem>,
     nested: nested::NestedProofs,
     receipt: VerificationReceipt,
     registry_sha256: String,
@@ -690,8 +692,26 @@ impl LibraryReplay {
         profile: &str,
     ) -> Result<Self, VerifyError> {
         let mut verdicts = Vec::new();
+        let mut observations = std::collections::BTreeMap::new();
         let nested = Mutex::new(nested::NestedProofs::default());
         for unit in units {
+            for item in &unit.extraction.compiler_items {
+                if !item.observed() {
+                    continue;
+                }
+                let id = contracts_frontend_rust::rust_definition_id(
+                    &unit.extraction.crate_name,
+                    &item.def_hash,
+                    &item.qualified_name,
+                )
+                .map_err(|e| VerifyError::RustMir(e.to_string()))?;
+                if observations.insert(id, item.clone()).is_some() {
+                    return Err(VerifyError::RustMir(format!(
+                        "duplicate compiler item {}",
+                        item.def_hash
+                    )));
+                }
+            }
             let results = verify_definitions(unit, engine, None, None, false, Some(&nested))?;
             for result in &results {
                 validate_verdict_structure(result)?;
@@ -705,10 +725,15 @@ impl LibraryReplay {
             verdicts,
         )?;
         Ok(Self {
+            observations,
             nested: nested.into_inner().unwrap(),
             receipt,
             registry_sha256: engine.boundary_registry_sha256()?,
         })
+    }
+
+    pub fn observations(&self) -> &std::collections::BTreeMap<String, CompilerItem> {
+        &self.observations
     }
 
     pub fn nested_bodies(&self) -> &std::collections::BTreeMap<String, NestedBody> {
