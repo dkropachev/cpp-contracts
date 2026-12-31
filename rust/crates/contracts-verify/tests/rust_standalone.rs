@@ -54,6 +54,11 @@ pub fn plain(input: &mut &[u8], capacity: usize) -> Result<(), usize> {
     if !input.is_empty() { return Err(capacity - input.len()); }
     Ok(())
 }
+#[contract(ensures(result.is_ok() ==> input.is_empty()))]
+pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
+    if !input.is_empty() { return Err(input.len()); }
+    Ok(())
+}
 "#,
     )
     .unwrap();
@@ -95,8 +100,25 @@ pub fn plain(input: &mut &[u8], capacity: usize) -> Result<(), usize> {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 2);
+        assert_eq!(receipt.target_count, 3);
+        assert_eq!(receipt.violated_count, 2);
         for verdict in &receipt.verdicts {
+            if verdict.qualified_name == "nested_test::checked" {
+                assert!(
+                    matches!(
+                        verdict.proof_status,
+                        ProofStatus::Proved | ProofStatus::Conditional
+                    ),
+                    "{verdict:?}"
+                );
+                for theorem in ["stateful_delta_ok_exhausted_ok", "exits_panic_free_ok"] {
+                    assert!(
+                        verdict.theorem_names.iter().any(|n| n.ends_with(theorem)),
+                        "{verdict:?}"
+                    );
+                }
+                continue;
+            }
             assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");
             assert!(
                 verdict.diagnostic.as_deref().unwrap().contains("Overflow"),

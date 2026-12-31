@@ -1558,7 +1558,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                 VerificationDomain::Structured,
                 batch,
             );
-            if !delta.proof_status.is_discharged() {
+            if !matches!(delta.proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
                 return Ok(Some(delta));
             }
             // The state-delta theorem only concerns a specific return edge.
@@ -1568,6 +1568,9 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
             else {
                 return Ok(None);
             };
+            if !matches!(exits.proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
+                return Ok(Some(exits));
+            }
             return Ok(super::structural::merge_conjunctive_verdicts(vec![
                 delta, exits,
             ]));
@@ -2647,7 +2650,9 @@ mod tests {
 
         // Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
         // error-path receiver preservation, monotonic backoff growth).
-        let raw_f8_ok = mk_raw(json!({
+        // Delta facts alone have no exit evidence. The positive path
+        // runs against actual compiler MIR in rust_standalone.
+        let raw_f8_incomplete = mk_raw(json!({
             "functional_facts": {
                 "state_delta": {
                     "err_rolls_back_mut_buffers": { "out": true },
@@ -2668,13 +2673,26 @@ mod tests {
             }
         }));
 
+        let incomplete = |id: &str, clause: &str| {
+            let verdict = try_verify_functional_mir_rust_function(
+                &raw_f8_incomplete,
+                id,
+                &mk_meta(&[], &[clause], None),
+                &engine,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(verdict.proof_status, ProofStatus::Violated);
+            assert!(verdict
+                .diagnostic
+                .as_deref()
+                .unwrap()
+                .contains("empty MIR CFG"));
+        };
+
         // Parenthesized macro-expanded form: `(result.is_err() ==> (out.len() == old(out.len())))`
         let rollback_clause = "(result.is_err() ==> (out.len() == old(out.len())))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_rb_ok", &mk_meta(&[], &[rollback_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_rb_ok", rollback_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_rb_bad", &mk_meta(&[], &[rollback_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2683,11 +2701,7 @@ mod tests {
 
         // Exact input consumption (`buf.is_empty()` and `buf.len() == 0`)
         let exh_clause = "(result.is_ok() ==> buf.is_empty())";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_ex_ok", &mk_meta(&[], &[exh_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_ex_ok", exh_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_ex_bad", &mk_meta(&[], &["result.is_ok() ==> buf.len() == 0"], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2696,11 +2710,7 @@ mod tests {
 
         // Atomic error-path receiver field preservation
         let preserve_clause = "(result.is_err() ==> (self.remaining == old(self.remaining)))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_pr_ok", &mk_meta(&[], &[preserve_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_pr_ok", preserve_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_pr_bad", &mk_meta(&[], &[preserve_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2709,13 +2719,9 @@ mod tests {
 
         // Monotonic backoff growth (zero fixed-point detection)
         let backoff_clause = "((self.current_delay > old(self.current_delay)) || (self.current_delay == self.max_fill_backoff))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_bo_ok", &mk_meta(&[], &[backoff_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_bo_ok", backoff_clause);
         assert!(try_verify_functional_mir_rust_function(
-            &raw_f8_ok,
+            &raw_f8_incomplete,
             "extra_clause",
             &mk_meta(&[], &[backoff_clause, "false"], None),
             &engine
@@ -2725,7 +2731,7 @@ mod tests {
         let wrong_limit = backoff_clause.replace("max_fill_backoff", "other");
         assert_eq!(
             try_verify_functional_mir_rust_function(
-                &raw_f8_ok,
+                &raw_f8_incomplete,
                 "wrong_limit",
                 &mk_meta(&[], &[&wrong_limit], None),
                 &engine
