@@ -2789,6 +2789,25 @@ impl<'tcx> Visitor<'tcx> for UnsafeBlockFinder {
 }
 
 fn body_contains_unsafe(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
+    // rustc creates the by-move body from the async closure's HIR.
+    // Inspect the source coroutine, since the synthetic copy owns no HIR.
+    if matches!(
+        tcx.def_kind(local_def_id),
+        rustc_hir::def::DefKind::SyntheticCoroutineBody
+    ) {
+        let owner = tcx
+            .opt_local_parent(local_def_id)
+            .expect("synthetic coroutine owner");
+        let mut sources = tcx.hir_body_owners().filter(|&id| {
+            tcx.opt_local_parent(id) == Some(owner)
+                && matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Closure)
+                && tcx.coroutine_kind(id).is_some()
+        });
+        return match (sources.next(), sources.next()) {
+            (Some(source), None) => body_contains_unsafe(tcx, source),
+            _ => true,
+        };
+    }
     let body = tcx.hir_body_owned_by(local_def_id);
     let mut finder = UnsafeBlockFinder { found_unsafe: false };
     finder.visit_body(body);
@@ -5774,6 +5793,28 @@ fn check_value_invariants<'tcx>(
     }
 }
 
+/// MIR can hide a closure behind a promotion or an async closure shim.
+/// Index actual compiler ownership once, before optimization can erase the
+/// aggregate construction. Synthetic by-move bodies have their own MIR.
+type NestedBodies = HashMap<LocalDefId, Vec<LocalDefId>>;
+
+fn nested_bodies(tcx: TyCtxt<'_>) -> NestedBodies {
+    use rustc_hir::def::DefKind;
+    let mut children = NestedBodies::new();
+    for local in tcx.iter_local_def_id() {
+        if matches!(
+            tcx.def_kind(local),
+            DefKind::Closure | DefKind::SyntheticCoroutineBody
+        ) && tcx.mir_keys(()).contains(&local)
+        {
+            if let Some(owner) = tcx.opt_local_parent(local) {
+                children.entry(owner).or_default().push(local);
+            }
+        }
+    }
+    children
+}
+
 fn extract_mir_safety<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
@@ -5783,6 +5824,7 @@ fn extract_mir_safety<'tcx>(
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, safety_analysis::SysrootCalleeClass>,
     extern_contracts: &safety_analysis::ExternContractTable,
     is_coroutine_body: bool,
+    nested: &NestedBodies,
 ) -> Json {
     use std::collections::{BTreeSet, VecDeque};
 
@@ -5847,8 +5889,17 @@ fn extract_mir_safety<'tcx>(
     let mut has_external_drop = false;
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
-    let mut closures: Vec<LocalDefId> = Vec::new();
-    let mut coroutine_bodies: Vec<LocalDefId> = Vec::new();
+    let (coroutine_bodies, closures): (Vec<_>, Vec<_>) = nested
+        .get(&local_def_id)
+        .into_iter()
+        .flatten()
+        .copied()
+        .partition(|&id| {
+            matches!(
+                tcx.def_kind(id),
+                rustc_hir::def::DefKind::SyntheticCoroutineBody
+            ) || tcx.coroutine_kind(id).is_some()
+        });
     let mut coroutine_resume_guards: usize = 0;
     let mut call_sites: Vec<Json> = Vec::new();
 
@@ -5857,41 +5908,6 @@ fn extract_mir_safety<'tcx>(
             continue;
         }
         let data = &body.basic_blocks[bb];
-        for stmt in &data.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let maybe_child = match &assign.1 {
-                    Rvalue::Aggregate(kind, _) => match **kind {
-                        mir::AggregateKind::Closure(id, _) => Some((id, false)),
-                        mir::AggregateKind::Coroutine(id, _) => Some((id, true)),
-                        _ => None,
-                    },
-                    Rvalue::Use(Operand::Constant(c), _) => match c.const_.ty().kind() {
-                        TyKind::Ref(_, inner, _) => match inner.kind() {
-                            TyKind::Closure(id, _) => Some((*id, false)),
-                            TyKind::Coroutine(id, _) => Some((*id, true)),
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((id, is_coro)) = maybe_child {
-                    if let Some(local) = id.as_local() {
-                        if tcx.opt_parent(id) == Some(body.source.def_id()) {
-                            let target_list = if is_coro {
-                                &mut coroutine_bodies
-                            } else {
-                                &mut closures
-                            };
-                            if !target_list.contains(&local) {
-                                target_list.push(local);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         match &data.terminator().kind {
             TerminatorKind::Return => has_normal_return = true,
             TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. } => {}
@@ -6416,6 +6432,7 @@ fn extract_mir_safety<'tcx>(
             sysroot_cache,
             extern_contracts,
             child_is_coro,
+            nested,
         );
         Json::obj(vec![
             ("def_path", Json::Str(def_path)),
@@ -7010,6 +7027,7 @@ fn extract_function<'tcx>(
     trait_contracts: &safety_analysis::TraitContractTable,
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, safety_analysis::SysrootCalleeClass>,
     extern_contracts: &safety_analysis::ExternContractTable,
+    nested: &NestedBodies,
 ) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
@@ -7449,6 +7467,7 @@ fn extract_function<'tcx>(
                 sysroot_cache,
                 extern_contracts,
                 false,
+                nested,
             ),
         ),
         ("is_async", Json::Bool(is_async)),
@@ -7536,6 +7555,7 @@ impl Callbacks for ExtractCallbacks {
                 rustc_span::def_id::DefId,
                 safety_analysis::SysrootCalleeClass,
             > = HashMap::new();
+            let nested = nested_bodies(tcx);
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();
@@ -7546,6 +7566,7 @@ impl Callbacks for ExtractCallbacks {
                     &trait_contracts,
                     &mut sysroot_cache,
                     &extern_contracts,
+                    &nested,
                 ) {
                     if let Json::Obj(fields) = &mut fn_json {
                         if matches!(fields.get("preservation"), Some(Json::Obj(_))) {

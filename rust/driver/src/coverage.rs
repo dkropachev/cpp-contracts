@@ -165,6 +165,7 @@ fn definition(
     local: LocalDefId,
     trait_contracts: &OnceCell<TraitContractTable>,
     extern_contracts: &OnceCell<ExternContractTable>,
+    nested: &NestedBodies,
 ) -> Json {
     let def = local.to_def_id();
     let kind = tcx.def_kind(def);
@@ -227,6 +228,7 @@ fn definition(
             trait_contracts.get_or_init(|| TraitContractTable::collect(tcx)),
             &mut sysroot_cache,
             extern_contracts.get_or_init(|| ExternContractTable::collect(tcx)),
+            nested,
         )
         .unwrap()
         else {
@@ -411,6 +413,7 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
 
 pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
     let mut definitions = Vec::new();
+    let nested = nested_bodies(tcx);
     let mut coroutines = if cleanup::enabled() {
         suspension::collect(tcx)
     } else {
@@ -493,7 +496,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                     | DefKind::GlobalAsm
             )
         {
-            let mut row = definition(tcx, local, &trait_contracts, &extern_contracts);
+            let mut row = definition(tcx, local, &trait_contracts, &extern_contracts, &nested);
             if let Some(frames) = coroutines.remove(&local) {
                 let Json::Obj(fields) = &mut row else {
                     unreachable!()

@@ -758,6 +758,10 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        pub async fn async_callback(x: Option<u8>) -> u8 {
+            let callback = async move || x.unwrap();
+            callback().await
+        }
         pub enum Disabled {}
         pub struct Wrapper(pub Disabled);
         pub async fn config(x: &Option<Wrapper>) -> u32 {
@@ -1281,6 +1285,18 @@ fn real_cargo_wrapper() {
                     .to_string()
                     .contains("rotate_"),
                 "{name}: {facts}"
+            );
+        }
+        let callback =
+            &safety("async_callback")["coroutine_bodies"][0]["mir_safety"]["closures"][0];
+        let bodies = callback["mir_safety"]["coroutine_bodies"]
+            .as_array()
+            .unwrap();
+        assert!(!bodies.is_empty());
+        for body in bodies {
+            assert!(
+                body["mir_safety"]["callees"].to_string().contains("unwrap"),
+                "{body}"
             );
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
