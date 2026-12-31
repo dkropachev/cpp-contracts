@@ -263,12 +263,21 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                                 evidence["cfg"].as_str().unwrap_or("see JSON for profile evidence")
                             };
                             writeln!(out, "{id}    {profile}    {summary}").map_err(|e| e.to_string())?;
+                            if let Some(version) = evidence["operator_version"].as_u64() {
+                                writeln!(out, "    operator version {version}").map_err(|e|e.to_string())?;
+                            }
+                            for skip in evidence["skipped"].as_array().into_iter().flatten() {
+                                writeln!(out, "    skipped    {skip}").map_err(|e|e.to_string())?;
+                            }
                             if let Some(sites) = evidence["mutations"].as_array() {
+                                if sites.is_empty() {
+                                    writeln!(out, "    no supported mutation sites").map_err(|e|e.to_string())?;
+                                }
                                 for site in sites {
                                     let operator = site["operator"].as_str().unwrap_or("mutation");
                                     let outcome = site["outcome"].as_str().unwrap_or("see JSON");
                                     let reason = site["reason"].as_str().unwrap_or_default();
-                                    writeln!(out, "    {operator}    {outcome}    {reason}")
+                                    writeln!(out, "    {operator}    byte {}    {outcome}    {reason}",site["offset"])
                                         .map_err(|e| e.to_string())?;
                                 }
                             }

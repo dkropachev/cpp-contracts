@@ -8,6 +8,7 @@ pub struct Record {
     pub text: String,
     pub source_sha256: String,
     pub inputs: String,
+    pub compiled: BTreeMap<(String, mutations::Edit), Value>,
 }
 
 fn collect(record: &Value, scope: &str, out: &mut Vec<(String, Value)>) {
@@ -86,6 +87,7 @@ impl CompilationInputs {
             })
             .collect();
         Ok(Record {
+            compiled: BTreeMap::new(),
             targets,
             definitions,
             text: edit.map(str::to_owned).unwrap_or(text),
@@ -96,6 +98,13 @@ impl CompilationInputs {
 }
 
 impl Record {
+    pub fn sites(&self, method: &Method) -> Result<mutations::Sites, String> {
+        let definition = self.definition(method)?;
+        let mut sites = mutations::Sites::discover(&self.text, definition);
+        sites.constructors(&self.text, definition, &self.definitions);
+        Ok(sites)
+    }
+
     pub fn definition(&self, method: &Method) -> Result<&Value, String> {
         let mut targets = self
             .targets
@@ -176,4 +185,154 @@ fn describe(node: &Value) -> Value {
         out["children"] = Value::Array(children.iter().map(describe).collect());
     }
     out
+}
+
+impl Record {
+    /// Compile distinct edits once per extraction, even when several
+    /// expectations observe the same operation. These are source receipts.
+    /// Only an independent postcondition check can establish a violation.
+    pub fn compile_sites(
+        &mut self,
+        inputs: &mut CompilationInputs,
+        root: &Path,
+        binding: &Implementation,
+        profile: &str,
+        flags: &[String],
+    ) -> Result<(), ScalarError> {
+        let mut work = vec![];
+        for method in binding.methods.values() {
+            for edit in self.sites(method)?.edits {
+                if !self
+                    .compiled
+                    .contains_key(&(method.symbol.clone(), edit.clone()))
+                {
+                    work.push((method, edit));
+                }
+            }
+        }
+        let width = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        let text = &self.text;
+        for batch in work.chunks(width) {
+            let results = std::thread::scope(|scope| {
+                let tasks = batch
+                    .iter()
+                    .map(|(method, edit)| {
+                        scope.spawn(move || -> Result<_, ScalarError> {
+                            let changed = edit.apply(text)?;
+                            let mut local = CompilationInputs::default();
+                            let digest = contracts_schema::sha256_bytes(changed.as_bytes());
+                            let mut receipt = json!({"source_sha256":digest});
+                            match local.record_methods(
+                                root,
+                                binding,
+                                profile,
+                                flags,
+                                Some(&changed),
+                            ) {
+                                Ok(record) => {
+                                    let node = record.definition(method)?;
+                                    receipt["ast_sha256"] = json!(
+                                        contracts_schema::canonical_json_sha256(&describe(node))
+                                            .map_err(|e| e.to_string())?
+                                    );
+                                    receipt["inputs"] = json!(record.inputs);
+                                    receipt["compiled"] = json!(true);
+                                }
+                                Err(ScalarError::Failed(reason)) => {
+                                    receipt["compiled"] = json!(false);
+                                    receipt["reason"] = json!(reason);
+                                }
+                                Err(ScalarError::Invalid(reason))
+                                    if reason == "Clang timed out" =>
+                                {
+                                    receipt["reason"] = json!(reason);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                            Ok((local, receipt))
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        task.join()
+                            .map_err(|_| ScalarError::Invalid("compiler worker stopped".into()))?
+                    })
+                    .collect::<Result<Vec<_>, ScalarError>>()
+            })?;
+            for ((method, edit), (local, receipt)) in batch.iter().zip(results) {
+                for (path, (resolved, digest)) in local.files {
+                    if path.canonicalize().map_err(|e| e.to_string())? != resolved {
+                        return Err(ScalarError::Invalid("dependency path changed".into()));
+                    }
+                    inputs.record(&path, &digest)?;
+                }
+                self.compiled
+                    .insert((method.symbol.clone(), edit.clone()), receipt);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn constructor_edits_follow_the_copy_overload_and_const_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resource.cc");
+        let source = r#"struct Resource {
+    bool busy() const noexcept { return true; }
+    bool write() { return true; }
+    bool check(int) const { return true; }
+    struct Ref {
+        Resource *ptr;
+        Ref(const Ref& other) : ptr(other.ptr) {}
+        Ref(Ref&& previous) noexcept : ptr(previous.ptr) { previous.ptr = nullptr; }
+    };
+};"#;
+        fs::write(&file, source).unwrap();
+        let output = Command::new("clang++")
+            .args([
+                "-std=c++20",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=Resource",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let root = serde_json::from_slice(&output.stdout).unwrap();
+        let mut methods = vec![];
+        collect(&root, "Resource", &mut methods);
+        let mut sites = mutations::Sites::default();
+        for (_, method) in &methods {
+            sites.constructors(source, method, &methods);
+        }
+        assert_eq!(sites.edits.len(), 2, "{sites:?}");
+        for edit in sites.edits {
+            match edit.operator {
+                "guard-pointer-copy" => assert!(edit.after.contains("->busy()")),
+                "delegate-move-to-copy" => assert_eq!(edit.after, ": Ref(previous) {}"),
+                other => panic!("unexpected operator {other}"),
+            }
+            let changed = dir.path().join("mutant.cc");
+            fs::write(&changed, edit.apply(source).unwrap()).unwrap();
+            assert!(Command::new("clang++")
+                .args(["-std=c++20", "-fsyntax-only"])
+                .arg(changed)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
 }

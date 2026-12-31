@@ -2627,7 +2627,7 @@ fn replay_pins_reviewed_inventory_and_evidence() {
             "trigger":"flag","property":"after",
             "binding":{"kind":"transition","operations":["step"],"fairness":[],
                        "variables":{"flag":"bool","after":"bool"}},
-            "required_mutations":[],"require_executable":false
+            "require_executable":false
         }]
     }).to_string()).unwrap();
     fs::write(repo.join("intent.md"), "keep flag").unwrap();
