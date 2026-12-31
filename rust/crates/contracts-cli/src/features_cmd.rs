@@ -575,6 +575,8 @@ fn load_profile_coverage_from_receipt_dir(
                 definitions.insert(
                     id,
                     CoverageDefinition {
+                        source_file: contracts_frontend_rust::coverage::coverage_source_file(d)
+                            .map_err(|e| e.to_string())?,
                         unit: unit.clone(),
                         name,
                         kind: d

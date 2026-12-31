@@ -67,7 +67,15 @@ and build environment.
 ## Follow a public operation
 
 Each profile stores the graph once. Definition keys are rustc DefPathHash
-values. A monomorphized instance uses the emitting Cargo unit and a digest of
+values. For `contracts gate`, the frontend derives the same `rustc:` target
+ID used by verification from the invoking crate, the full DefPathHash and
+the definition path. The gate also compares the qualified name and source
+file. Function entries record the compiler's full body span file, including
+the expansion site for generated functions. Use the same Cargo configuration
+for both jobs. If Cargo changes crate identities, the gate reports missing
+and unknown targets even when their display paths coincide.
+
+A monomorphized instance uses the emitting Cargo unit and a digest of
 its retained symbol, since multiple crates can emit the same symbol.
 `DependencyGraph.closure` follows cycles to a fixed point.
 

@@ -1115,8 +1115,9 @@ note = "Safety never discharges progress"
             );
             let mut defs = BTreeMap::new();
             defs.insert(
-                "rustc:def_add1".to_string(),
+                "1111-1".to_string(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: unit.clone(),
                     name: "demo_crate::add1".to_string(),
                     kind: "Fn".to_string(),
@@ -1133,8 +1134,9 @@ note = "Safety never discharges progress"
                 },
             );
             defs.insert(
-                "rustc:def_add2".to_string(),
+                "1111-2".to_string(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: unit.clone(),
                     name: "demo_crate::add2".to_string(),
                     kind: "Fn".to_string(),
@@ -1345,8 +1347,24 @@ note = "Safety never discharges progress"
     };
 
     let both_targets = vec![
-        make_target("rustc:def_add1", "demo_crate::add1"),
-        make_target("rustc:def_add2", "demo_crate::add2"),
+        make_target(
+            &contracts_frontend_rust::rust_definition_id(
+                "demo_crate",
+                "1111-1",
+                "demo_crate::add1",
+            )
+            .unwrap(),
+            "demo_crate::add1",
+        ),
+        make_target(
+            &contracts_frontend_rust::rust_definition_id(
+                "demo_crate",
+                "1111-2",
+                "demo_crate::add2",
+            )
+            .unwrap(),
+            "demo_crate::add2",
+        ),
     ];
     let (clean_ok, inc_ok) = build_rust_bundles("ok", &both_targets, None, true);
 
@@ -1368,6 +1386,19 @@ note = "Safety never discharges progress"
     assert_eq!(rep_ok.annotation_readiness.total_targets, 2);
     assert_eq!(rep_ok.annotation_readiness.ready, 2);
     assert_eq!(rep_ok.annotation_readiness.pending, 0);
+
+    let mut wrong_file = req_ok.clone();
+    let mut inventory = make_cov(true);
+    inventory.profiles[0]
+        .definitions
+        .get_mut("1111-1")
+        .unwrap()
+        .source_file = "src/other.rs".into();
+    inventory.fingerprint = inventory.compute_fingerprint().unwrap();
+    wrong_file.rust_coverage_report = Some(inventory);
+    assert!(
+        matches!(evaluate_coverage_gate(&wrong_file), Err(GateError::Integrity(msg)) if msg.contains("identity mismatch"))
+    );
 
     // 2. Negative: omitting WorkspaceCoverageReport when `.rs` files exist MUST fail closed!
     let mut req_no_inv = req_ok.clone();

@@ -479,6 +479,8 @@ pub struct CoverageExpansion {
 /// One definition entry in a profile's coverage inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageDefinition {
+    /// Same compiler span as the proof extractor, including macro expansion sites.
+    pub source_file: String,
     pub unit: String,
     pub name: String,
     pub kind: String,
@@ -1423,6 +1425,20 @@ pub fn inventory_workspace_coverage(
     Ok(report)
 }
 
+/// Prefer the full body span for functions. The graph also inventories
+/// declarations and compiler-generated nodes with only a definition span.
+pub fn coverage_source_file(definition: &Value) -> Result<String, RustFrontendError> {
+    let source = match definition.get("scalar").filter(|s| !s.is_null()) {
+        Some(scalar) => &scalar["source"],
+        None => &definition["source"],
+    };
+    source["begin"]["file"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| RustFrontendError::Coverage("missing definition source file".into()))
+}
+
 fn coverage_annotation(definition: &Value) -> Result<Option<String>, RustFrontendError> {
     let Some(scalar) = definition.get("scalar").filter(|s| !s.is_null()) else {
         return Ok(None);
@@ -1904,6 +1920,7 @@ fn run_single_coverage_profile(
                 definitions.insert(
                     id,
                     CoverageDefinition {
+                        source_file: coverage_source_file(d)?,
                         unit: unit.clone(),
                         name: d
                             .get("name")
