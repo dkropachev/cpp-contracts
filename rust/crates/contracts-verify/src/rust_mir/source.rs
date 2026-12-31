@@ -515,9 +515,21 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
-    // (promotes pure acyclic caller chains from Conditional to Proved).
+    // WS-2: Fail-closed inter-procedural exits(unwind) propagation before closure promotion.
     if target_filter.is_none() {
+        let dep_names: std::collections::BTreeSet<String> = if is_dep_crate {
+            report
+                .extraction
+                .functions
+                .iter()
+                .map(|f| f.qualified_name.clone())
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        crate::rust_mir::closure::propagate_unwind_exits(&mut verdicts, &[report], &dep_names);
+        // B-2 (#500): Run sound bottom-up intra-crate SCC/topological call-graph & drop closure
+        // (promotes pure acyclic caller chains from Conditional to Proved).
         crate::rust_mir::closure::apply_workspace_call_graph_closure(&mut verdicts, &[report]);
     }
 

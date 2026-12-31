@@ -874,6 +874,7 @@ fn verify_rust_manifest(
         })?;
         let mut cell_verdicts = Vec::new();
         let mut cell_extractions = Vec::new();
+        let mut cell_dep_qnames = BTreeSet::new();
         // Merge profile-configured `cfgs`/`rustflags` from `contracts.toml` with CLI `--cfg` (#530 G-4).
         let mut cell_cfgs: Vec<String> = loaded_cfg
             .and_then(|c| c.profiles.get(prof_label))
@@ -1003,6 +1004,9 @@ fn verify_rust_manifest(
                     .map_err(|e| format!("dep verification failed for `{dep_crate}`: {e}"))?;
                     cell_verdicts.extend(dep_verdicts);
                     if args.target.is_none() {
+                        for f in &dep_report.extraction.functions {
+                            cell_dep_qnames.insert(f.qualified_name.clone());
+                        }
                         cell_extractions.push(dep_report);
                     }
                 }
@@ -1011,6 +1015,11 @@ fn verify_rust_manifest(
 
         if cell_extractions.len() > 1 && args.target.is_none() {
             let refs: Vec<&_> = cell_extractions.iter().collect();
+            contracts_verify::rust_mir::closure::propagate_unwind_exits(
+                &mut cell_verdicts,
+                &refs,
+                &cell_dep_qnames,
+            );
             contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
                 &mut cell_verdicts,
                 &refs,

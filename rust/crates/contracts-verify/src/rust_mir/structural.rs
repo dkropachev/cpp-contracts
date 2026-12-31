@@ -898,6 +898,23 @@ fn audit_mir_safety_summary(
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    if let Some(kp) = summary
+        .get("known_panicking_sysroot_callees")
+        .and_then(Value::as_array)
+    {
+        for c in kp.iter().filter_map(Value::as_str) {
+            if c.is_empty() || verified_sysroot.contains(c) {
+                continue;
+            }
+            if allow_unwind_panics {
+                audit.panic_sites.push(format!("{label}: sysroot_may_panic(`{c}`)"));
+            } else {
+                audit.violations.push(format!(
+                    "{label}: known panicking sysroot callee `{c}` violates panic-freedom"
+                ));
+            }
+        }
+    }
     let mut saw_mem_forget = false;
     if let Some(callees) = summary.get("callees").and_then(Value::as_array) {
         for c in callees.iter().filter_map(Value::as_str) {
@@ -1146,11 +1163,13 @@ fn verify_effects_exits<E: AnTTExecutor>(
     // Collect extern_boundaries from top-level AND nested closures/coroutine bodies.
     let mut extern_matched_boundaries: Vec<(String, String)> = Vec::new();
     let mut extern_violations: Vec<String> = Vec::new();
+    let mut extern_may_panic_calls: Vec<String> = Vec::new();
     fn collect_extern_boundaries_recursive(
         summary: &Value,
         reg_entries: Option<&[contracts_boundaries::BoundaryEntry]>,
         matched_out: &mut Vec<(String, String)>,
         violations_out: &mut Vec<String>,
+        may_panic_out: &mut Vec<String>,
     ) {
         if let Some(eb) = summary.get("extern_boundaries").and_then(Value::as_object) {
             let enforced = eb.get("enforced").and_then(Value::as_bool).unwrap_or(false);
@@ -1184,6 +1203,13 @@ fn verify_effects_exits<E: AnTTExecutor>(
                     }
                 }
             }
+            if let Some(may_panic) = eb.get("may_panic_calls").and_then(Value::as_array) {
+                for mp in may_panic.iter().filter_map(Value::as_str) {
+                    if !mp.is_empty() && !may_panic_out.iter().any(|e| e == mp) {
+                        may_panic_out.push(mp.to_string());
+                    }
+                }
+            }
         }
         for key in ["closures", "coroutine_bodies"] {
             if let Some(children) = summary.get(key).and_then(Value::as_array) {
@@ -1194,6 +1220,7 @@ fn verify_effects_exits<E: AnTTExecutor>(
                             reg_entries,
                             matched_out,
                             violations_out,
+                            may_panic_out,
                         );
                     }
                 }
@@ -1206,7 +1233,14 @@ fn verify_effects_exits<E: AnTTExecutor>(
         reg_entries,
         &mut extern_matched_boundaries,
         &mut extern_violations,
+        &mut extern_may_panic_calls,
     );
+    if !allow_unwind_panics && !extern_may_panic_calls.is_empty() {
+        extern_violations.push(format!(
+            "extern_contract! fail-closed: panic-free contract calls may_panic external API(s): {}",
+            extern_may_panic_calls.join(", ")
+        ));
+    }
     if !extern_violations.is_empty() {
         return Ok(Some(violated_verdict(
             batch,
@@ -1236,6 +1270,13 @@ fn verify_effects_exits<E: AnTTExecutor>(
     }
 
     let mut audit = MirSafetyAudit::default();
+    if allow_unwind_panics {
+        for mp in &extern_may_panic_calls {
+            audit
+                .panic_sites
+                .push(format!("{}: extern_may_panic(`{mp}`)", raw.def_path));
+        }
+    }
     if use_mir_safety {
         audit_mir_safety_summary(
             &raw.mir_safety,
@@ -2350,5 +2391,68 @@ mod tests {
                 .unwrap()
                 .expect("should still check coroutine lock guards under exits(unwind)");
         assert_eq!(v_unwind_guard.proof_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn sysroot_known_may_panic_and_extern_may_panic_fail_under_ensures_true() {
+        let engine = VerificationEngine::new(AuditOnlyExecutor);
+        let mut base = dummy_fn();
+        base.mir_safety = json!({
+            "has_unsafe_block": false,
+            "block_count": 2,
+            "has_normal_return": true,
+            "asserts": [],
+            "non_exhaustive_unreachables": [],
+            "callees": [],
+            "known_panicking_sysroot_callees": ["core::slice::<impl [u8]>::windows"],
+            "normal_drops": [],
+            "inline_asm_blocks": [],
+            "other_terminators": [],
+            "closures": [],
+            "coroutine_bodies": []
+        });
+
+        let v_bad = try_verify_structural_rust_function(&base, "sysroot_panic", &structural_meta(), &engine)
+            .unwrap()
+            .expect("should evaluate known_panicking_sysroot_callees");
+        assert_eq!(v_bad.proof_status, ProofStatus::Violated);
+        assert!(v_bad
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("windows"));
+
+        let mut unwind_meta = structural_meta();
+        unwind_meta.ensures.clear();
+        unwind_meta.exits = Some("unwind".into());
+        let v_unwind = try_verify_structural_rust_function(&base, "sysroot_unwind", &unwind_meta, &engine)
+            .unwrap()
+            .expect("exits(unwind) permits known panicking sysroot calls as Conditional");
+        assert_eq!(v_unwind.proof_status, ProofStatus::Conditional);
+
+        let mut ext_mp = base.clone();
+        ext_mp.mir_safety["known_panicking_sysroot_callees"] = json!([]);
+        ext_mp.mir_safety["extern_boundaries"] = json!({
+            "enforced": true,
+            "matched": [{"id": "runtime/tokio", "safety": "Tokio runtime"}],
+            "undeclared": [],
+            "may_panic_calls": ["tokio::task::spawn"]
+        });
+        let v_ext_bad =
+            try_verify_structural_rust_function(&ext_mp, "ext_may_panic", &structural_meta(), &engine)
+                .unwrap()
+                .expect("should reject extern_contract! may_panic under ensures(true)");
+        assert_eq!(v_ext_bad.proof_status, ProofStatus::Violated);
+        assert!(v_ext_bad
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("tokio::task::spawn"));
+
+        let v_ext_unwind =
+            try_verify_structural_rust_function(&ext_mp, "ext_may_panic_unwind", &unwind_meta, &engine)
+                .unwrap()
+                .expect("exits(unwind) permits extern may_panic as Conditional");
+        assert_eq!(v_ext_unwind.proof_status, ProofStatus::Conditional);
     }
 }

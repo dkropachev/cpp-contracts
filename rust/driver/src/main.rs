@@ -4634,7 +4634,7 @@ fn extract_mir_safety<'tcx>(
     body: &Body<'tcx>,
     facts: BodyFacts,
     contract_docs: &[String],
-    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
+    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, safety_analysis::SysrootCalleeClass>,
     extern_contracts: &safety_analysis::ExternContractTable,
     is_coroutine_body: bool,
 ) -> Json {
@@ -4674,9 +4674,11 @@ fn extract_mir_safety<'tcx>(
     let mut callees: BTreeSet<String> = BTreeSet::new();
     let mut callee_qualified_names: BTreeSet<String> = BTreeSet::new();
     let mut verified_sysroot_callees: BTreeSet<String> = BTreeSet::new();
+    let mut known_panicking_sysroot_callees: BTreeSet<String> = BTreeSet::new();
     let mut verified_uninhabited_unwraps: BTreeSet<String> = BTreeSet::new();
     let mut matched_extern_boundaries: BTreeMap<String, String> = BTreeMap::new();
     let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
+    let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
     let mut local_drop_callees: Vec<String> = Vec::new();
     let mut has_external_drop = false;
@@ -4815,7 +4817,9 @@ fn extract_mir_safety<'tcx>(
                             *callee_id,
                             callee_args_ref,
                         );
-                        // B-3 (#501): Relational bounds discharge for `split_at` / `split_at_mut`
+                        // B-3 (#501) + WS-2: Relational/interval precondition discharge for
+                        // `split_at`/`split_at_mut` (`mid <= slice.len`) and non-zero chunk/window
+                        // slice iterators (`windows`, `chunks*`, `rchunks*` with `size >= 1`).
                         let rel_discharged_slice_op = exit_states.get(&bb).is_some_and(|st| {
                             if (display_path.ends_with("::split_at")
                                 || display_path.ends_with("::split_at_mut"))
@@ -4834,30 +4838,58 @@ fn extract_mir_safety<'tcx>(
                                     }
                                 }
                             }
+                            if (display_path.ends_with("::windows")
+                                || display_path.ends_with("::chunks")
+                                || display_path.ends_with("::chunks_exact")
+                                || display_path.ends_with("::chunks_mut")
+                                || display_path.ends_with("::chunks_exact_mut")
+                                || display_path.ends_with("::rchunks")
+                                || display_path.ends_with("::rchunks_exact")
+                                || display_path.ends_with("::rchunks_mut")
+                                || display_path.ends_with("::rchunks_exact_mut"))
+                                && args.len() == 2
+                            {
+                                return eval_operand_interval(tcx, body, st, &args[1].node)
+                                    .is_some_and(|iv| iv.lo >= 1);
+                            }
                             false
                         });
                         if rel_discharged_slice_op {
                             verified_sysroot_callees.insert(display_path.clone());
+                            verified_sysroot_callees.insert(qname.clone());
                         } else {
                             callees.insert(display_path.clone());
                             callee_qualified_names.insert(qname.clone());
-                            if safety_analysis::verify_sysroot_callee_mir(
+                            match safety_analysis::classify_sysroot_callee_mir(
                                 tcx,
                                 *callee_id,
                                 sysroot_cache,
                                 0,
                             ) {
-                                verified_sysroot_callees.insert(display_path);
-                                verified_sysroot_callees.insert(qname);
-                            } else if !callee_id.is_local() {
-                                let krate_name = tcx.crate_name(callee_id.krate);
-                                let ks = krate_name.as_str();
-                                if !matches!(ks, "core" | "alloc" | "std" | "proc_macro") {
-                                    if let Some(eb) = extern_contracts.match_callee(ks, &qname) {
-                                        matched_extern_boundaries
-                                            .insert(eb.id.clone(), eb.safety.clone());
-                                    } else if !extern_contracts.is_empty() {
-                                        undeclared_extern_callees.insert(qname);
+                                safety_analysis::SysrootCalleeClass::PanicFree => {
+                                    verified_sysroot_callees.insert(display_path);
+                                    verified_sysroot_callees.insert(qname);
+                                }
+                                safety_analysis::SysrootCalleeClass::KnownMayPanic => {
+                                    known_panicking_sysroot_callees.insert(display_path);
+                                }
+                                safety_analysis::SysrootCalleeClass::Opaque => {
+                                    if !callee_id.is_local() {
+                                        let krate_name = tcx.crate_name(callee_id.krate);
+                                        let ks = krate_name.as_str();
+                                        if !matches!(ks, "core" | "alloc" | "std" | "proc_macro") {
+                                            if let Some(eb) =
+                                                extern_contracts.match_callee(ks, &qname)
+                                            {
+                                                matched_extern_boundaries
+                                                    .insert(eb.id.clone(), eb.safety.clone());
+                                                if eb.matches_may_panic(&display_path, &qname) {
+                                                    may_panic_extern_callees.insert(qname);
+                                                }
+                                            } else if !extern_contracts.is_empty() {
+                                                undeclared_extern_callees.insert(qname);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4907,7 +4939,10 @@ fn extract_mir_safety<'tcx>(
 
     let extract_child = |local: LocalDefId,
                          child_is_coro: bool,
-                         sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>| {
+                         sysroot_cache: &mut HashMap<
+        rustc_span::def_id::DefId,
+        safety_analysis::SysrootCalleeClass,
+    >| {
         let def_path = tcx.def_path_str(local.to_def_id());
         let mir = tcx.mir_drops_elaborated_and_const_checked(local);
         if mir.is_stolen() {
@@ -4998,6 +5033,15 @@ fn extract_mir_safety<'tcx>(
             Json::Arr(verified_sysroot_callees.into_iter().map(Json::Str).collect()),
         ),
         (
+            "known_panicking_sysroot_callees",
+            Json::Arr(
+                known_panicking_sysroot_callees
+                    .into_iter()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ),
+        (
             "verified_uninhabited_unwraps",
             Json::Arr(verified_uninhabited_unwraps.into_iter().map(Json::Str).collect()),
         ),
@@ -5022,6 +5066,10 @@ fn extract_mir_safety<'tcx>(
                 (
                     "undeclared",
                     Json::Arr(undeclared_extern_callees.into_iter().map(Json::Str).collect()),
+                ),
+                (
+                    "may_panic_calls",
+                    Json::Arr(may_panic_extern_callees.into_iter().map(Json::Str).collect()),
                 ),
             ]),
         ),
@@ -5368,7 +5416,7 @@ fn extract_function<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
     trait_contracts: &safety_analysis::TraitContractTable,
-    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
+    sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, safety_analysis::SysrootCalleeClass>,
     extern_contracts: &safety_analysis::ExternContractTable,
 ) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
@@ -5892,7 +5940,10 @@ impl Callbacks for ExtractCallbacks {
         } else {
             let trait_contracts = safety_analysis::TraitContractTable::collect(tcx);
             let extern_contracts = safety_analysis::ExternContractTable::collect(tcx);
-            let mut sysroot_cache: HashMap<rustc_span::def_id::DefId, bool> = HashMap::new();
+            let mut sysroot_cache: HashMap<
+                rustc_span::def_id::DefId,
+                safety_analysis::SysrootCalleeClass,
+            > = HashMap::new();
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
             let mut selected = Vec::new();

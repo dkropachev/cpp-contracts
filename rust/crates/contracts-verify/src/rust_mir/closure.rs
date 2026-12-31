@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::model::TargetVerdict;
 
 const DELEGATED_BOUNDARY_ID: &str = "mir-exits-delegated-callees";
+const UNWIND_BOUNDARY_ID: &str = "mir-exits-unwind-cleanup-only";
 
 #[derive(Debug, Default)]
 struct FunctionClosureInfo<'a> {
@@ -167,6 +168,122 @@ fn is_candidate(v: &TargetVerdict) -> bool {
     v.proof_status == ProofStatus::Conditional
         && v.active_boundaries.len() == 1
         && v.active_boundaries[0].boundary_id == DELEGATED_BOUNDARY_ID
+}
+
+fn is_unwind_verdict(v: &TargetVerdict) -> bool {
+    v.active_boundaries
+        .iter()
+        .any(|b| b.boundary_id == UNWIND_BOUNDARY_ID)
+}
+
+/// Inter-procedural `exits(unwind)` propagation across one or more verified Rust crates
+/// (and optional `--verify-dep` crates).
+///
+/// Any workspace function claiming panic-freedom (verified as `Proved` or `Conditional`
+/// without `mir-exits-unwind-cleanup-only`) that directly or transitively calls an
+/// `exits(unwind)` callee (local, workspace-sibling, or `--verify-dep`) or a panicking
+/// local `Drop::drop` fails closed as `ProofStatus::Violated`.
+///
+/// Dependency functions in `dep_qualified_names` carry no user-declared panic-freedom
+/// claim: if a dep function calls an `exits(unwind)` dep function, it is downgraded to
+/// `mir-exits-unwind-cleanup-only` (`Conditional`) so its unwind propagates to workspace
+/// callers without spuriously marking the upstream dependency crate `Violated`.
+///
+/// Returns the number of workspace verdicts downgraded to `ProofStatus::Violated`.
+pub fn propagate_unwind_exits(
+    verdicts: &mut [TargetVerdict],
+    extractions: &[&RustExtractionReport],
+    dep_qualified_names: &BTreeSet<String>,
+) -> usize {
+    let mut graph = Graph::new();
+    for report in extractions {
+        for raw in &report.extraction.functions {
+            if !raw.mir_safety.is_object() {
+                continue;
+            }
+            let mut info = FunctionClosureInfo {
+                is_acyclic: true,
+                ..Default::default()
+            };
+            collect_closure_info(&raw.mir_safety, &mut info);
+            graph.insert(&raw.qualified_name, info);
+        }
+    }
+
+    let mut unwind_set: BTreeSet<String> = BTreeSet::new();
+    let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, v) in verdicts.iter().enumerate() {
+        verdict_indices
+            .entry(v.qualified_name.clone())
+            .or_default()
+            .push(idx);
+        if is_unwind_verdict(v) {
+            unwind_set.insert(v.qualified_name.clone());
+        }
+    }
+
+    if unwind_set.is_empty() {
+        return 0;
+    }
+
+    let mut violated_count = 0usize;
+    loop {
+        let mut newly_added: Vec<(String, String)> = Vec::new();
+        for (&caller, info) in &graph {
+            if unwind_set.contains(caller) {
+                continue;
+            }
+            if let Some(bad_callee) = info.dependencies().find(|dep| unwind_set.contains(*dep)) {
+                newly_added.push((caller.to_owned(), bad_callee.to_owned()));
+            }
+        }
+        if newly_added.is_empty() {
+            break;
+        }
+        for (caller, bad_callee) in newly_added {
+            unwind_set.insert(caller.clone());
+            let Some(indices) = verdict_indices.get(&caller) else {
+                continue;
+            };
+            let is_dep = dep_qualified_names.contains(&caller);
+            for &idx in indices {
+                let v = &mut verdicts[idx];
+                if !matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+                    || is_unwind_verdict(v)
+                {
+                    continue;
+                }
+                if is_dep {
+                    v.proof_status = ProofStatus::Conditional;
+                    v.active_boundaries.push(crate::model::ActiveBoundary {
+                        boundary_id: UNWIND_BOUNDARY_ID.to_string(),
+                        category: "third_party".to_string(),
+                        reason: "unwind-safety-not-panic-freedom".to_string(),
+                        assumption_text: format!(
+                            "--verify-dep function transitively calls exits(unwind) callee `{bad_callee}`; panic-freedom remains unproved"
+                        ),
+                    });
+                } else {
+                    v.proof_status = ProofStatus::Violated;
+                    v.theorem_names.clear();
+                    v.antt_receipt = None;
+                    let msg = format!(
+                        "inter-procedural unwind violation: panic-free contract calls exits(unwind) callee `{bad_callee}`"
+                    );
+                    match v.diagnostic {
+                        Some(ref mut d) if !d.is_empty() => {
+                            d.push_str("; ");
+                            d.push_str(&msg);
+                        }
+                        _ => v.diagnostic = Some(msg),
+                    }
+                    violated_count += 1;
+                }
+            }
+        }
+    }
+
+    violated_count
 }
 
 /// Apply sound bottom-up SCC/topological call-graph & drop closure across one or more
@@ -574,5 +691,123 @@ mod tests {
         assert_eq!(verdicts[3].proof_status, ProofStatus::Conditional);
         assert_eq!(verdicts[4].proof_status, ProofStatus::Conditional);
         assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
+    }
+
+    #[test]
+    fn propagate_unwind_exits_fails_panic_free_callers_across_workspace_and_deps() {
+        let rep_ws = mk_report(
+            "app",
+            vec![
+                mk_raw_fn(
+                    "app::direct_caller",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": ["app::panicking_leaf"],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+                mk_raw_fn(
+                    "app::transitive_caller",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": ["app::direct_caller"],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+                mk_raw_fn(
+                    "app::honest_unwind_caller",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": ["app::panicking_leaf"],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+                mk_raw_fn(
+                    "app::dep_caller",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": ["dep::wrapper"],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+            ],
+        );
+        let rep_dep = mk_report(
+            "dep",
+            vec![
+                mk_raw_fn(
+                    "dep::wrapper",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": ["dep::panics"],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+                mk_raw_fn(
+                    "dep::panics",
+                    json!({
+                        "is_acyclic": true,
+                        "callee_qualified_names": [],
+                        "verified_sysroot_callees": [],
+                        "drop_glue_info": {"local_drops": [], "has_external_drop": false}
+                    }),
+                ),
+            ],
+        );
+
+        let mut verdicts = vec![
+            mk_verdict(
+                "app::panicking_leaf",
+                ProofStatus::Conditional,
+                Some(UNWIND_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "app::direct_caller",
+                ProofStatus::Conditional,
+                Some(DELEGATED_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "app::transitive_caller",
+                ProofStatus::Conditional,
+                Some(DELEGATED_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "app::honest_unwind_caller",
+                ProofStatus::Conditional,
+                Some(UNWIND_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "app::dep_caller",
+                ProofStatus::Conditional,
+                Some(DELEGATED_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "dep::wrapper",
+                ProofStatus::Conditional,
+                Some(DELEGATED_BOUNDARY_ID),
+            ),
+            mk_verdict(
+                "dep::panics",
+                ProofStatus::Conditional,
+                Some(UNWIND_BOUNDARY_ID),
+            ),
+        ];
+
+        let deps = BTreeSet::from(["dep::wrapper".to_string(), "dep::panics".to_string()]);
+        let violated = propagate_unwind_exits(&mut verdicts, &[&rep_ws, &rep_dep], &deps);
+        assert_eq!(violated, 3);
+        assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        assert_eq!(verdicts[2].proof_status, ProofStatus::Violated);
+        // Honest exits(unwind) caller remains Conditional
+        assert_eq!(verdicts[3].proof_status, ProofStatus::Conditional);
+        // Dep wrapper downgraded to unwind-Conditional (not Violated), while workspace caller is Violated
+        assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
+        assert!(is_unwind_verdict(&verdicts[5]));
+        assert_eq!(verdicts[4].proof_status, ProofStatus::Violated);
     }
 }

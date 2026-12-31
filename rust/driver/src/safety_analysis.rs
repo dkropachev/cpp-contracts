@@ -1596,9 +1596,18 @@ fn is_pure_safe_intrinsic(path: &str) -> bool {
     PURE_SAFE_INTRINSICS.contains(&name)
 }
 
-fn is_forbidden_sysroot_callee(path: &str) -> bool {
-    is_panicking_callee_path(path)
-        || is_mem_forget_callee(path)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysrootCalleeClass {
+    /// Recursively verified acyclic, assert-free, panic-free, and allocation-free.
+    PanicFree,
+    /// Reachable sysroot MIR directly contains a panic call or runtime assert.
+    KnownMayPanic,
+    /// Allocator/OOM, FFI/syscall, formatting, indirect call, cyclic, or unavailable MIR.
+    Opaque,
+}
+
+fn is_opaque_sysroot_callee(path: &str) -> bool {
+    is_mem_forget_callee(path)
         || path.contains("::alloc::")
         || path.contains("RawVec")
         || path.contains("__rust_alloc")
@@ -1658,45 +1667,52 @@ pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
     true
 }
 
-/// Verify from real pinned Rust sysroot MIR (`tcx.optimized_mir`) that a `core`/`alloc`
-/// callee is pure, acyclic, allocation-free, assert-free, and panic-free (#500 B-2).
-pub(crate) fn verify_sysroot_callee_mir<'tcx>(
+/// Classify a pinned Rust sysroot (`core`/`alloc`/`std`) callee from its real
+/// `tcx.optimized_mir` into `PanicFree`, `KnownMayPanic`, or `Opaque`.
+///
+/// Allocator/OOM, FFI, IO, and formatting remain `Opaque` (handled by the
+/// `runtime/std-alloc-and-termination` boundary), whereas logic panics in sysroot
+/// MIR (e.g. `slice::windows(0)`, `Duration::mul_f64`, `slice::copy_within`,
+/// `RefCell::borrow`, `unwrap`/`expect`/`Index::index`) are detected as `KnownMayPanic`.
+pub(crate) fn classify_sysroot_callee_mir<'tcx>(
     tcx: TyCtxt<'tcx>,
     callee_id: DefId,
-    cache: &mut HashMap<DefId, bool>,
+    cache: &mut HashMap<DefId, SysrootCalleeClass>,
     depth: usize,
-) -> bool {
+) -> SysrootCalleeClass {
     if let Some(&cached) = cache.get(&callee_id) {
         return cached;
     }
     if depth > 6 {
-        return false;
+        return SysrootCalleeClass::Opaque;
     }
     let krate = tcx.crate_name(callee_id.krate);
     let krate_str = krate.as_str();
-    if krate_str != "core" && krate_str != "alloc" {
-        return false;
+    if !matches!(krate_str, "core" | "alloc" | "std") {
+        return SysrootCalleeClass::Opaque;
     }
     let path = tcx.def_path_str(callee_id);
     if is_pure_safe_intrinsic(&path) {
-        cache.insert(callee_id, true);
-        return true;
+        cache.insert(callee_id, SysrootCalleeClass::PanicFree);
+        return SysrootCalleeClass::PanicFree;
     }
-    if is_forbidden_sysroot_callee(&path) {
-        cache.insert(callee_id, false);
-        return false;
+    if is_panicking_callee_path(&path) {
+        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+        return SysrootCalleeClass::KnownMayPanic;
+    }
+    if is_opaque_sysroot_callee(&path) {
+        cache.insert(callee_id, SysrootCalleeClass::Opaque);
+        return SysrootCalleeClass::Opaque;
     }
     if !tcx.is_mir_available(callee_id) {
-        cache.insert(callee_id, false);
-        return false;
+        cache.insert(callee_id, SysrootCalleeClass::Opaque);
+        return SysrootCalleeClass::Opaque;
     }
     // Prevent cycle during recursive checking (fail-closed on recursive sysroot fns).
-    cache.insert(callee_id, false);
+    cache.insert(callee_id, SysrootCalleeClass::Opaque);
 
     let body = tcx.optimized_mir(callee_id);
-    if !cfg_is_acyclic(body) {
-        return false;
-    }
+    let acyclic = cfg_is_acyclic(body);
     let typing_env = body.typing_env(tcx);
     let mut reachable = HashSet::new();
     let mut queue = VecDeque::new();
@@ -1713,6 +1729,7 @@ pub(crate) fn verify_sysroot_callee_mir<'tcx>(
     }
 
     let mut has_return = false;
+    let mut saw_opaque = !acyclic || krate_str == "std";
     for bb in body.basic_blocks.indices() {
         if !reachable.contains(&bb) {
             continue;
@@ -1721,7 +1738,7 @@ pub(crate) fn verify_sysroot_callee_mir<'tcx>(
         for stmt in &data.statements {
             if let StatementKind::Assign(assign) = &stmt.kind {
                 if matches!(assign.1, Rvalue::BinaryOp(BinOp::Offset, _)) {
-                    return false;
+                    saw_opaque = true;
                 }
             }
         }
@@ -1731,37 +1748,51 @@ pub(crate) fn verify_sysroot_callee_mir<'tcx>(
             | TerminatorKind::SwitchInt { .. }
             | TerminatorKind::FalseEdge { .. }
             | TerminatorKind::FalseUnwind { .. } => {}
-            TerminatorKind::Assert { .. }
-            | TerminatorKind::InlineAsm { .. }
+            TerminatorKind::Assert { .. } => {
+                cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                return SysrootCalleeClass::KnownMayPanic;
+            }
+            TerminatorKind::InlineAsm { .. }
             | TerminatorKind::Unreachable
             | TerminatorKind::Yield { .. }
             | TerminatorKind::CoroutineDrop
             | TerminatorKind::TailCall { .. }
             | TerminatorKind::UnwindResume
             | TerminatorKind::UnwindTerminate(_) => {
-                return false;
+                saw_opaque = true;
             }
             TerminatorKind::Drop { place, .. } => {
                 let dty = place.ty(body, tcx).ty;
-                // Only accept trivially non-dropping values inside verified pure sysroot helpers.
                 if dty.needs_drop(tcx, typing_env) {
-                    return false;
+                    saw_opaque = true;
                 }
             }
             TerminatorKind::Call { func, .. } => {
                 let TyKind::FnDef(sub_id, _) = func.ty(body, tcx).kind() else {
-                    return false;
+                    saw_opaque = true;
+                    continue;
                 };
-                if !verify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
-                    return false;
+                match classify_sysroot_callee_mir(tcx, *sub_id, cache, depth + 1) {
+                    SysrootCalleeClass::PanicFree => {}
+                    SysrootCalleeClass::KnownMayPanic => {
+                        cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
+                        return SysrootCalleeClass::KnownMayPanic;
+                    }
+                    SysrootCalleeClass::Opaque => {
+                        saw_opaque = true;
+                    }
                 }
             }
         }
     }
 
-    let ok = has_return;
-    cache.insert(callee_id, ok);
-    ok
+    let class = if !saw_opaque && has_return {
+        SysrootCalleeClass::PanicFree
+    } else {
+        SysrootCalleeClass::Opaque
+    };
+    cache.insert(callee_id, class);
+    class
 }
 
 /// Resolve a callee `DefId` + generic args to its concrete implementation qualified name
@@ -2089,6 +2120,19 @@ pub(crate) struct ExternBoundaryEntry {
     pub(crate) target: String, // e.g. "openssl" or "openssl::ssl::Ssl::new"
     pub(crate) id: String,
     pub(crate) safety: String,
+    pub(crate) may_panic: Vec<String>,
+}
+
+impl ExternBoundaryEntry {
+    pub(crate) fn matches_may_panic(&self, display_path: &str, qualified_path: &str) -> bool {
+        self.may_panic.iter().any(|pat| {
+            qualified_path == pat
+                || display_path == pat
+                || qualified_path.starts_with(&format!("{pat}::"))
+                || display_path.starts_with(&format!("{pat}::"))
+                || qualified_path.ends_with(&format!("::{pat}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2139,11 +2183,22 @@ impl ExternContractTable {
                     ) else {
                         continue;
                     };
+                    let may_panic = obj
+                        .get("may_panic")
+                        .and_then(MiniJson::as_arr)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(MiniJson::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     entries.push(ExternBoundaryEntry {
                         kind: kind.to_string(),
                         target: target.to_string(),
                         id: id.to_string(),
                         safety: safety.to_string(),
+                        may_panic,
                     });
                 }
             }

@@ -1677,22 +1677,199 @@ pub fn trait_contract(input: TokenStream) -> TokenStream {
 }
 
 /// Declare an explicit `#340` external crate or FFI boundary specification bound
-/// to a validated entry in `contracts/boundaries.toml` (#503 C-2).
+struct ParsedExternBoundary {
+    id: String,
+    safety: String,
+    may_panic: Vec<String>,
+}
+
+fn parse_string_array(group: &Group, key: &str) -> Result<Vec<String>, Error> {
+    let trees = flatten_none_groups(&group.stream());
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < trees.len() {
+        match &trees[i] {
+            TokenTree::Literal(lit) => {
+                let s = unquote_string_literal(&lit.to_string(), lit.span())?;
+                if s.trim().is_empty() {
+                    return Err(Error::new(
+                        lit.span(),
+                        format!("entries in `{key}` must be non-empty string literals"),
+                    ));
+                }
+                items.push(s);
+                i += 1;
+            }
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    format!("expected string literal inside `{key} = [...]`"),
+                ));
+            }
+        }
+        if let Some(tok) = trees.get(i) {
+            match tok {
+                TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
+                other => {
+                    return Err(Error::new(
+                        other.span(),
+                        format!("expected `,` between entries in `{key} = [...]`"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn parse_extern_boundary_clause(group: &Group) -> Result<ParsedExternBoundary, Error> {
+    let trees = flatten_none_groups(&group.stream());
+    let mut id: Option<String> = None;
+    let mut safety: Option<String> = None;
+    let mut may_panic: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < trees.len() {
+        let (key, key_span) = match &trees[i] {
+            TokenTree::Ident(ident) => (ident.to_string(), ident.span()),
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "expected `id = \"...\"`, `safety = \"...\"`, or `may_panic = [...]` inside `#[boundary(...)]`",
+                ));
+            }
+        };
+        i += 1;
+        match trees.get(i) {
+            Some(TokenTree::Punct(p)) if p.as_char() == '=' => i += 1,
+            Some(other) => {
+                return Err(Error::new(
+                    other.span(),
+                    format!("expected `=` after `{key}` in `#[boundary(...)]`"),
+                ));
+            }
+            None => {
+                return Err(Error::new(
+                    key_span,
+                    format!("expected `=` after `{key}` in `#[boundary(...)]`"),
+                ));
+            }
+        }
+        match key.as_str() {
+            "id" | "safety" => {
+                let val = match trees.get(i) {
+                    Some(TokenTree::Literal(lit)) => {
+                        let s = unquote_string_literal(&lit.to_string(), lit.span())?;
+                        if s.trim().is_empty() {
+                            return Err(Error::new(
+                                lit.span(),
+                                format!("`{key}` in `#[boundary(...)]` must be non-empty"),
+                            ));
+                        }
+                        i += 1;
+                        s
+                    }
+                    Some(other) => {
+                        return Err(Error::new(
+                            other.span(),
+                            format!("expected string literal for `{key}` in `#[boundary(...)]`"),
+                        ));
+                    }
+                    None => {
+                        return Err(Error::new(
+                            key_span,
+                            format!("expected string literal for `{key}` in `#[boundary(...)]`"),
+                        ));
+                    }
+                };
+                if key == "id" {
+                    if id.replace(val).is_some() {
+                        return Err(Error::new(key_span, "duplicate `id` in `#[boundary(...)]`"));
+                    }
+                } else if safety.replace(val).is_some() {
+                    return Err(Error::new(
+                        key_span,
+                        "duplicate `safety` in `#[boundary(...)]`",
+                    ));
+                }
+            }
+            "may_panic" => {
+                let list = match trees.get(i) {
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {
+                        i += 1;
+                        parse_string_array(g, "may_panic")?
+                    }
+                    Some(other) => {
+                        return Err(Error::new(
+                            other.span(),
+                            "expected `[...]` string list for `may_panic` in `#[boundary(...)]`",
+                        ));
+                    }
+                    None => {
+                        return Err(Error::new(
+                            key_span,
+                            "expected `[...]` string list for `may_panic` in `#[boundary(...)]`",
+                        ));
+                    }
+                };
+                if may_panic.replace(list).is_some() {
+                    return Err(Error::new(
+                        key_span,
+                        "duplicate `may_panic` in `#[boundary(...)]`",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::new(
+                    key_span,
+                    format!("unknown key `{key}` in `#[boundary(...)]` (expected `id`, `safety`, or `may_panic`)"),
+                ));
+            }
+        }
+        if let Some(tok) = trees.get(i) {
+            match tok {
+                TokenTree::Punct(p) if p.as_char() == ',' => i += 1,
+                other => {
+                    return Err(Error::new(
+                        other.span(),
+                        "expected `,` between fields in `#[boundary(...)]`",
+                    ));
+                }
+            }
+        }
+    }
+    let id = id.ok_or_else(|| Error::new(group.span(), "`#[boundary(...)]` requires `id = \"...\"`"))?;
+    let safety = safety.ok_or_else(|| {
+        Error::new(group.span(), "`#[boundary(...)]` requires `safety = \"...\"`")
+    })?;
+    Ok(ParsedExternBoundary {
+        id,
+        safety,
+        may_panic: may_panic.unwrap_or_default(),
+    })
+}
+
+/// Declare crate-level or function-level external boundaries for third-party crates,
+/// mapping each external crate or function path to a validated entry in
+/// `contracts/boundaries.toml` (#503 C-2).
 ///
 /// Example:
 /// ```ignore
 /// cpp_contracts_macros::extern_contract! {
-///     #[boundary(id = "ffi/tls-openssl-and-rustls", safety = "OpenSSL C FFI")]
+///     #[boundary(
+///         id = "ffi/tls-openssl-and-rustls",
+///         safety = "OpenSSL C FFI",
+///         may_panic = ["openssl::ssl::SslConnector::builder"]
+///     )]
 ///     extern crate openssl;
 /// }
 /// ```
 #[proc_macro]
 pub fn extern_contract(input: TokenStream) -> TokenStream {
     let trees = flatten_none_groups(&input);
-    let mut entries: Vec<(String, String, String, String)> = Vec::new(); // (kind, target, id, safety)
+    let mut entries: Vec<(String, String, ParsedExternBoundary)> = Vec::new();
     let mut i = 0;
     while i < trees.len() {
-        let mut boundary: Option<ParsedUnsafeBoundary> = None;
+        let mut boundary: Option<ParsedExternBoundary> = None;
         while i < trees.len() {
             if let TokenTree::Punct(p) = &trees[i] {
                 if p.as_char() == '#' {
@@ -1718,7 +1895,7 @@ pub fn extern_contract(input: TokenStream) -> TokenStream {
                                     )
                                     .into_compile_error();
                                 };
-                                match parse_unsafe_boundary_clause(arg_g) {
+                                match parse_extern_boundary_clause(arg_g) {
                                     Ok(parsed) => {
                                         if boundary.replace(parsed).is_some() {
                                             return Error::new(
@@ -1808,7 +1985,7 @@ pub fn extern_contract(input: TokenStream) -> TokenStream {
             return Error::new(target_span, "empty target in `extern_contract!`")
                 .into_compile_error();
         }
-        entries.push((kind.to_string(), target, ub.id, ub.safety));
+        entries.push((kind.to_string(), target, ub));
     }
     if entries.is_empty() {
         return Error::new(
@@ -1819,12 +1996,18 @@ pub fn extern_contract(input: TokenStream) -> TokenStream {
     }
     let items_json = entries
         .iter()
-        .map(|(k, t, id, safety)| {
+        .map(|(k, t, ub)| {
+            let may_panic_json = ub
+                .may_panic
+                .iter()
+                .map(|p| json_escape(p))
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
-                r#"{{"id":{},"kind":{},"safety":{},"target":{}}}"#,
-                json_escape(id),
+                r#"{{"id":{},"kind":{},"may_panic":[{may_panic_json}],"safety":{},"target":{}}}"#,
+                json_escape(&ub.id),
                 json_escape(k),
-                json_escape(safety),
+                json_escape(&ub.safety),
                 json_escape(t)
             )
         })
