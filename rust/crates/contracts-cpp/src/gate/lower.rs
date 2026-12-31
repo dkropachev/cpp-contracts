@@ -438,5 +438,111 @@ pub(super) fn lower(
         terms.insert(anchor.name.clone(), term);
     }
     let effects = super::owner::lower(policy_json, &gate, &templates, header, &roles, &mut terms)?;
+    #[cfg(test)]
+    check_integrity(policy_json, &gate, &templates, header, &roles, &effects);
     Ok((terms, effects))
+}
+
+// Negative checks on the actual extracted inputs. Only the unmodified
+// extraction can supply proof evidence. No target source or policy is written.
+#[cfg(test)]
+fn check_integrity(
+    policy_json: &str,
+    record: &Value,
+    templates: &[Value],
+    header: &Path,
+    roles: &BTreeMap<&str, (Provider, Vec<String>)>,
+    effects: &super::owner::Effects,
+) {
+    use contracts_verify::ownership::Rule;
+    use serde_json::json;
+    let policy: Value = serde_json::from_str(policy_json).unwrap();
+    let rejected =
+        |candidate: &Value, ast: &Value, providers: &BTreeMap<&str, (Provider, Vec<String>)>| {
+            super::owner::lower(
+                &candidate.to_string(),
+                ast,
+                templates,
+                header,
+                providers,
+                &mut BTreeMap::new(),
+            )
+            .is_err()
+        };
+    assert!(!rejected(&policy, record, roles));
+    let mut checks = 0;
+    for (line, (rule, _)) in effects {
+        let mut omitted = policy.clone();
+        omitted["requirements"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["line"] != *line);
+        assert!(
+            rejected(&omitted, record, roles),
+            "omitted ownership operation {line}"
+        );
+        for wrong in [
+            Value::Null,
+            json!(if *rule == Rule::Empty {
+                Rule::Copy
+            } else {
+                Rule::Empty
+            }),
+        ] {
+            let mut changed = policy.clone();
+            for r in changed["requirements"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter(|r| r["line"] == *line)
+            {
+                r["rule"] = wrong.clone();
+            }
+            assert!(
+                rejected(&changed, record, roles),
+                "incorrect ownership rule {line}"
+            );
+        }
+        let mut changed = record.clone();
+        assert_eq!(toggle_exception(&mut changed, *line), 1);
+        assert!(
+            rejected(&policy, &changed, roles),
+            "changed exception specification {line}"
+        );
+        checks += 4;
+    }
+    for (key, (role, _)) in roles {
+        let mut altered = roles.clone();
+        altered.get_mut(key).unwrap().0 = if *role == Provider::Counter {
+            Provider::Leave
+        } else {
+            Provider::Counter
+        };
+        assert!(
+            rejected(&policy, record, &altered),
+            "substituted ownership provider"
+        );
+        checks += 1;
+    }
+    eprintln!("checked {checks} ownership integrity controls");
+}
+
+#[cfg(test)]
+fn toggle_exception(node: &mut Value, line: usize) -> usize {
+    if node["loc"]["line"] == line && node["isImplicit"] != true && node["mangledName"].is_string()
+    {
+        let ty = &mut node["type"]["qualType"];
+        let old = ty.as_str().unwrap();
+        *ty = Value::String(
+            old.strip_suffix(" noexcept")
+                .map_or_else(|| format!("{old} noexcept"), str::to_owned),
+        );
+        return 1;
+    }
+    node.get_mut("inner")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .map(|child| toggle_exception(child, line))
+        .sum()
 }
