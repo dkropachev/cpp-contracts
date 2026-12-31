@@ -3569,9 +3569,14 @@ fn flip_cmp(op: BinOp) -> Option<BinOp> {
 
 fn refine_place_with_cmp(state: &mut IntervalState<'_>, key: IntervalPlace, op: BinOp, rhs: i128) {
     let apply_one = |state: &mut IntervalState, target: IntervalPlace| {
-        let cur = state
-            .get_bound(target)
-            .unwrap_or(Interval { lo: i128::MIN, hi: i128::MAX });
+        let cur = state.get_bound(target).unwrap_or(Interval {
+            lo: if matches!(target, IntervalPlace::Len(_)) {
+                0
+            } else {
+                i128::MIN
+            },
+            hi: i128::MAX,
+        });
         let constraint = match op {
             BinOp::Lt => rhs.checked_sub(1).map(|h| Interval { lo: i128::MIN, hi: h }),
             BinOp::Le => Some(Interval { lo: i128::MIN, hi: rhs }),
@@ -5032,6 +5037,37 @@ fn analyze_mir_intervals<'tcx>(
                                 }
                             }
                         }
+                    } else if krate.as_str() == "core"
+                        && tcx
+                            .opt_item_name(*callee_id)
+                            .is_some_and(|n| n.as_str() == "is_empty")
+                        && tcx.trait_of_assoc(*callee_id).is_none()
+                        && args.len() == 1
+                        && dest_ty == tcx.types.bool
+                        && destination.projection.is_empty()
+                        && matches!(
+                            args[0].node.ty(body, tcx).peel_refs().kind(),
+                            TyKind::Slice(_)
+                        )
+                    {
+                        if let Some(local) = args[0].node.place().and_then(|p| p.as_local()) {
+                            let root = state
+                                .get_ref_origin(IntervalPlace::Local(local))
+                                .unwrap_or(local);
+                            if matches!(
+                                body.local_decls[root].ty.peel_refs().kind(),
+                                TyKind::Slice(_)
+                            ) {
+                                state.insert_cmp(
+                                    destination.local,
+                                    CmpFact {
+                                        key: IntervalPlace::Len(root),
+                                        op: BinOp::Eq,
+                                        rhs: 0,
+                                    },
+                                );
+                            }
+                        }
                     } else if matches!(krate.as_str(), "core" | "alloc" | "bytes")
                         && path.ends_with("::len")
                         && args.len() == 1
@@ -6066,26 +6102,30 @@ fn extract_mir_safety<'tcx>(
                                     TyKind::Slice(_)
                                 )
                             {
-                                if let (
-                                    Operand::Copy(sp) | Operand::Move(sp),
-                                    Operand::Copy(mp) | Operand::Move(mp),
-                                ) = (&args[0].node, &args[1].node)
-                                {
-                                    let root = st
-                                        .get_ref_origin(IntervalPlace::Local(sp.local))
-                                        .unwrap_or(sp.local);
-                                    if let Some(mk) = place_key(*mp) {
-                                        if !sp.projection.is_empty()
-                                            || !matches!(
-                                                body.local_decls[root].ty.peel_refs().kind(),
-                                                TyKind::Slice(_)
-                                            )
-                                        {
-                                            return false;
-                                        }
-                                        return rel_proves_le(st, mk, IntervalPlace::Len(root), 0);
+                                let Some(slice) = args[0].node.place().and_then(|p| p.as_local())
+                                else {
+                                    return false;
+                                };
+                                let root = st
+                                    .get_ref_origin(IntervalPlace::Local(slice))
+                                    .unwrap_or(slice);
+                                if !matches!(
+                                    body.local_decls[root].ty.peel_refs().kind(),
+                                    TyKind::Slice(_)
+                                ) {
+                                    return false;
+                                }
+                                let len = IntervalPlace::Len(root);
+                                if let Some(key) = args[1].node.place().and_then(place_key) {
+                                    if rel_proves_le(st, key, len, 0) {
+                                        return true;
                                     }
                                 }
+                                // Constants have no MIR place. A live lower bound
+                                // on this slice also suffices for a bounded offset.
+                                let minimum = st.get_bound(len).map_or(0, |iv| iv.lo.max(0));
+                                return eval_operand_interval(tcx, body, st, &args[1].node)
+                                    .is_some_and(|iv| iv.lo >= 0 && iv.hi <= minimum);
                             }
                             if let Some(positive) = const_width {
                                 return positive;
