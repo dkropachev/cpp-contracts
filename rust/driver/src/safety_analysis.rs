@@ -1669,8 +1669,8 @@ pub(crate) fn cfg_is_acyclic(body: &Body<'_>) -> bool {
 
 /// A compiler UB check can abort on an invalid unsafe precondition, but it
 /// cannot unwind. Keep this dependency on the sysroot termination boundary.
-/// Require the actual compiler switch, the exclusive enabled edge, and a
-/// returning nounwind helper. In particular, an ordinary assertion, a call to
+/// Require an exclusive enabled edge or its optimized compiler assumption
+/// plus a returning nounwind helper. An ordinary assertion, a call to
 /// abort, or just a similarly named function is insufficient.
 fn sysroot_precondition_check(
     tcx: TyCtxt<'_>,
@@ -1678,18 +1678,25 @@ fn sysroot_precondition_check(
     bb: BasicBlock,
     sub_id: DefId,
 ) -> bool {
-    let [pred] = &body.basic_blocks.predecessors()[bb][..] else {
-        return false;
+    let enabled = match &body.basic_blocks.predecessors()[bb][..] {
+        [pred] => matches!(
+            &body.basic_blocks[*pred].terminator().kind,
+            TerminatorKind::SwitchInt {
+                discr: mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks),
+                targets,
+            } if targets.target_for_value(1) == bb && targets.target_for_value(0) != bb
+        ),
+        _ => false,
     };
-    let TerminatorKind::SwitchInt {
-        discr: mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks),
-        targets,
-    } = &body.basic_blocks[*pred].terminator().kind
-    else {
-        return false;
-    };
-    targets.target_for_value(1) == bb
-        && targets.target_for_value(0) != bb
+    // rustc folds the switch into an assumption when the disabled arm
+    // would enter an unreachable block.
+    let assumed = body.basic_blocks[bb].statements.last().is_some_and(|stmt| {
+        matches!(&stmt.kind, StatementKind::Intrinsic(op)
+        if matches!(**op, mir::NonDivergingIntrinsic::Assume(
+            mir::Operand::RuntimeChecks(mir::RuntimeChecks::UbChecks)
+        )))
+    });
+    (enabled || assumed)
         && matches!(
             tcx.crate_name(sub_id.krate).as_str(),
             "core" | "alloc" | "std"
