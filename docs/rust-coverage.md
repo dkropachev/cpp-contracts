@@ -487,3 +487,17 @@ evaluation or transfer evidence. They contribute no annotated functions,
 AnTT theorems or progress claims. For example, evaluating a generic associated
 constant may require a concrete instantiation. In that case the unexamined
 definition remains in the gate's pending set.
+
+Only a private `macro_rules!` definition with a compiler-owned HIR node,
+a nonempty token stream and a digest of the declaration is recorded as a
+macro declaration. Each generated item still needs its own evidence. The
+check says nothing about arbitrary downstream expansions.
+
+A required trait method or associated constant must have a bodyless HIR
+declaration with the corresponding compiler signature. The gate records
+the checked local implementation IDs and any required callback premises
+in `rust_interfaces`. A private slot requires a local implementation.
+For publicly reachable slots the callback registry must list the exact
+qualified item and require a caller contract. A broad pattern alone cannot
+supply that premise. A failing local implementation leaves the slot open.
+The gate does not infer safety or progress for downstream implementations.

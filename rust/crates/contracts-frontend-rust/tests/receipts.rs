@@ -1531,6 +1531,9 @@ fn joint_compiler_items(root: &std::path::Path, bin: &std::path::Path) {
         root.join("src/lib.rs"),
         r#"
         pub enum State { Ready, Pair(u32, u32) }
+        pub trait Request { const CODE: u32; fn read(&self) -> u32; }
+        macro_rules! count { () => { 2 }; }
+        const _: u32 = count!();
         pub const N: u32 = 1 + 2;
         pub static TABLE: [u32; 2] = [N, N];
         pub fn get() -> u32 { N }
@@ -1556,6 +1559,9 @@ fn joint_compiler_items(root: &std::path::Path, bin: &std::path::Path) {
     for kind in [
         "constructor",
         "unit-constructor",
+        "trait-method",
+        "trait-constant",
+        "macro-rules",
         "constant",
         "immutable-static",
         "literal",
@@ -1572,6 +1578,12 @@ fn joint_compiler_items(root: &std::path::Path, bin: &std::path::Path) {
             .unwrap()
             .clone()
     };
+    let mut decl = find("trait-method");
+    decl.details["owner"]["id"] = json!(find("constant").def_hash);
+    assert!(!decl.observed());
+    let mut rule = find("macro-rules");
+    rule.details["visibility"] = json!("Direct");
+    assert!(!rule.observed());
     let mut ctor = find("constructor");
     ctor.details["transfer"]["body"]["moves"] = json!([2, 1]);
     assert!(!ctor.observed());

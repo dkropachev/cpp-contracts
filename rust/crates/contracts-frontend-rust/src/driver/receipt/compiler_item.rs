@@ -62,6 +62,20 @@ impl CompilerItem {
                 .all(|(i, arg)| arg.as_u64() == Some(i as u64 + 1))
     }
 
+    fn hir_declaration(&self) -> bool {
+        let owner = &self.details["owner"];
+        self.stage == "declaration"
+            && owner["id"] == self.def_hash
+            && owner["hir"].as_str().is_some_and(valid_hash)
+            && self.details["source_sha256"]
+                .as_str()
+                .is_some_and(is_valid_sha256_hex)
+            && self
+                .details
+                .get("visibility")
+                .is_some_and(|v| v.is_null() || v.as_str().is_some_and(valid_name))
+    }
+
     /// Only meaningful on a fresh, validated joint compiler receipt.
     /// No function verdict or progress claim follows from this check.
     pub fn observed(&self) -> bool {
@@ -91,6 +105,20 @@ impl CompilerItem {
             (CONSTANT | ASSOC | "AnonConst", "trivial_const", "literal") => {
                 self.details["type"].as_str().is_some_and(valid_name)
                     && self.details["value"].as_str().is_some_and(valid_name)
+            }
+            ("Macro(MacroKinds(1))", "declaration", "macro-rules") => {
+                self.hir_declaration()
+                    && self.details["visibility"].is_null()
+                    && self.details["tokens"].as_u64().is_some_and(|n| n > 0)
+            }
+            ("AssocFn", "declaration", "trait-method")
+            | (ASSOC, "declaration", "trait-constant") => {
+                self.hir_declaration()
+                    && self.local(&self.details["trait_hash"])
+                    && self.details["trait_hash"] != self.def_hash
+                    && self.details["trait_path"].as_str().is_some_and(valid_name)
+                    && self.details["signature"].as_str().is_some_and(valid_name)
+                    && (self.kind == ASSOC || self.details["unsafe"] == false)
             }
             _ => false,
         }

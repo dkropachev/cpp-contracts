@@ -418,8 +418,16 @@ pub struct ProfileGateSummary {
     pub verdict_counts: BTreeMap<String, usize>,
 }
 
-pub type RustObservations =
-    BTreeMap<String, BTreeMap<String, contracts_frontend_rust::CompilerItem>>;
+type ProfileItems = BTreeMap<String, contracts_frontend_rust::CompilerItem>;
+type ProfileInterfaces = BTreeMap<String, RustInterface>;
+pub type RustObservations = BTreeMap<String, ProfileItems>;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustInterface {
+    pub implementations: Vec<String>,
+    pub boundaries: BTreeMap<String, Vec<String>>,
+}
 
 /// Complete fail-closed multi-profile coverage gate report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -429,6 +437,9 @@ pub struct CoverageGateReport {
     /// These entries cannot supply function contracts or termination facts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rust_compiler_items: RustObservations,
+    /// Concrete implementation checks and explicit open-world premises.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rust_interfaces: BTreeMap<String, ProfileInterfaces>,
     /// Exact compiler bodies checked by recursive exit proofs, separate
     /// from the count of independently annotated function targets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -943,6 +954,8 @@ fn expand_live_rust_targets_by_profile(
                             || item.def_hash != *hash
                             || item.qualified_name != def.name
                             || item.kind != def.kind
+                            || (item.stage == "declaration"
+                                && item.details["visibility"].as_str() != def.visibility.as_deref())
                             || item.stage != def.stage
                             || item.source.begin.file != def.source_file
                             || def.annotation.is_some()
@@ -2560,6 +2573,11 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let mut report = CoverageGateReport {
         rust_nested_bodies,
         rust_compiler_items,
+        rust_interfaces: req
+            .live_rust
+            .as_ref()
+            .map(|live| live.interfaces.clone())
+            .unwrap_or_default(),
         expectations,
         source_verdict,
         schema_version: GATE_SCHEMA_VERSION,
