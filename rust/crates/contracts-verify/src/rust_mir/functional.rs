@@ -1552,12 +1552,25 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                 },
                 engine,
             )?;
-            return Ok(Some(functional_verdict_to_target(
+            let delta = functional_verdict_to_target(
                 fv,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            if !delta.proof_status.is_discharged() {
+                return Ok(Some(delta));
+            }
+            // The state-delta theorem only concerns a specific return edge.
+            // Check all other paths, including failures in a body with no closures.
+            let Some(exits) =
+                super::structural::verify_effects_exits(raw, target_id, meta, false, batch)?
+            else {
+                return Ok(None);
+            };
+            return Ok(super::structural::merge_conjunctive_verdicts(vec![
+                delta, exits,
+            ]));
         }
     }
 

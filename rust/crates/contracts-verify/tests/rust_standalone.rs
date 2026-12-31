@@ -49,6 +49,11 @@ pub fn finish(input: &mut &[u8], value: Option<u8>, capacity: usize) -> Result<u
     }
     Ok(value)
 }
+#[contract(ensures(result.is_ok() ==> input.is_empty()))]
+pub fn plain(input: &mut &[u8], capacity: usize) -> Result<(), usize> {
+    if !input.is_empty() { return Err(capacity - input.len()); }
+    Ok(())
+}
 "#,
     )
     .unwrap();
@@ -90,13 +95,13 @@ pub fn finish(input: &mut &[u8], value: Option<u8>, capacity: usize) -> Result<u
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        let [verdict] = receipt.verdicts.as_slice() else {
-            panic!("expected one function")
-        };
-        assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");
-        assert!(
-            verdict.diagnostic.as_deref().unwrap().contains("Overflow"),
-            "{verdict:?}"
-        );
+        assert_eq!(receipt.target_count, 2);
+        for verdict in &receipt.verdicts {
+            assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");
+            assert!(
+                verdict.diagnostic.as_deref().unwrap().contains("Overflow"),
+                "{verdict:?}"
+            );
+        }
     }
 }
