@@ -22,6 +22,7 @@ mod events;
 mod ownership;
 mod loans;
 mod origins;
+mod proc_macro_audit;
 mod safety_analysis;
 
 extern crate rustc_abi;
@@ -5301,11 +5302,22 @@ fn extract_mir_safety<'tcx>(
         )
         && tcx.effective_visibilities(()).is_exported(local_def_id);
 
+    let is_proc_macro_crate = tcx
+        .crate_types()
+        .iter()
+        .any(|ct| matches!(ct, rustc_session::config::CrateType::ProcMacro));
+    let proc_macro_audit = if is_proc_macro_crate && !is_coroutine_body {
+        proc_macro_audit::audit_proc_macro_function(tcx, local_def_id)
+    } else {
+        Json::Null
+    };
+
     Json::obj(vec![
         ("has_unsafe_block", Json::Bool(has_unsafe_block)),
         ("is_public_api", Json::Bool(is_public_api)),
         ("param_names", Json::Arr(param_names)),
         ("call_sites", Json::Arr(call_sites)),
+        ("proc_macro_audit", proc_macro_audit),
         (
             "invariant_exit_violations",
             Json::Arr(invariant_exit_violations.into_iter().map(Json::Str).collect()),
@@ -6278,6 +6290,17 @@ impl Callbacks for ExtractCallbacks {
             ("functions", Json::Arr(functions))
         };
 
+        let proc_macros = if !self.coverage
+            && tcx
+                .crate_types()
+                .iter()
+                .any(|ct| matches!(ct, rustc_session::config::CrateType::ProcMacro))
+        {
+            proc_macro_audit::collect_exported_proc_macros(tcx)
+        } else {
+            Vec::new()
+        };
+
         let payload = Json::obj(vec![
             ("schema_version", Json::Int(1)),
             ("kind", Json::Str("rust-mir-extraction".into())),
@@ -6287,6 +6310,7 @@ impl Callbacks for ExtractCallbacks {
             ("crate_name", Json::Str(crate_name)),
             ("target_triple", Json::Str(target_triple)),
             ("opt_level", Json::Str(opt_level)),
+            ("proc_macros", Json::Arr(proc_macros)),
             ("panic", Json::Str(if tcx.sess.panic_strategy().unwinds() { "unwind" } else { "abort" }.into())),
             ("cfg", Json::Arr(cfg.into_iter().map(|(key, value)| {
                 Json::Arr(vec![Json::Str(key), value.map_or(Json::Null, Json::Str)])

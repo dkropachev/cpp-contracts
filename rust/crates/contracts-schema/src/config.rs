@@ -54,6 +54,60 @@ pub struct ContractsConfig {
     pub exec: Option<ExecConfig>,
     #[serde(default)]
     pub progress: Option<ProgressConfig>,
+    #[serde(default)]
+    pub proc_macros: Option<ProcMacrosConfig>,
+}
+
+/// Declarative `[proc_macros]` configuration for generic adversarial macro-expansion
+/// probing and expanded-MIR verification (WS-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcMacrosConfig {
+    /// Workspace proc-macro or derive-exporting crates under test.
+    #[serde(default)]
+    pub crates: Vec<String>,
+    /// Map from Cargo dependency name to relative workspace crate path needed to compile
+    /// macro-expanded probe modules (e.g. `my_crate = "my-crate"`).
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+    /// Generic value field types used in synthesized struct probes (default: `["i32", "String"]`).
+    #[serde(default)]
+    pub sample_value_types: Vec<String>,
+    /// Generic borrowed field types using lifetime `'a` (default: `["&'a str", "std::borrow::Cow<'a, str>", "std::borrow::Cow<'a, [u8]>"]`).
+    #[serde(default)]
+    pub sample_borrowed_types: Vec<String>,
+    /// Per-derive probe specifications keyed by a short probe identifier.
+    #[serde(default)]
+    pub derives: BTreeMap<String, DeriveProbeConfig>,
+}
+
+/// Per-derive adversarial expansion probe configuration (WS-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeriveProbeConfig {
+    /// Fully qualified derive macro path (e.g. `my_crate::MyDerive`).
+    pub derive_path: String,
+    /// Optional fully qualified trait path implemented by the derive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trait_path: Option<String>,
+    /// Optional container-level attributes to test in pairwise combinations.
+    #[serde(default)]
+    pub container_attrs: Vec<String>,
+    /// Optional field-level attributes to test in pairwise combinations.
+    #[serde(default)]
+    pub field_attrs: Vec<String>,
+    /// Optional field-level skip attribute (e.g. `#[my_attr(skip)]`) for all-skipped struct probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_attr: Option<String>,
+    /// Enable borrowed-lifetime & `Cow<'a, str>` / `Cow<'a, [u8]>` probes (default: `true`).
+    #[serde(default = "default_true")]
+    pub enable_borrowed_probes: bool,
+    /// Enable `Self`-in-field-type & generic-parameter collision probes (default: `true`).
+    #[serde(default = "default_true")]
+    pub enable_self_probes: bool,
+    /// Enable pairwise `container_attrs x field_attrs` matrix probes (default: `true`).
+    #[serde(default = "default_true")]
+    pub enable_attr_matrix: bool,
 }
 
 /// Three-tier liveness & progress configuration (`#504` C-3).
@@ -582,6 +636,34 @@ impl ContractsConfig {
                             "progress.defaults.boundary_id must be non-empty when set".to_string(),
                         ));
                     }
+                }
+            }
+        }
+
+        // [proc_macros] (WS-4)
+        if let Some(ref pm) = self.proc_macros {
+            if pm.crates.iter().any(|c| c.trim().is_empty()) {
+                return Err(SchemaError::ConfigValidation(
+                    "proc_macros.crates must not contain empty crate names".to_string(),
+                ));
+            }
+            for (dep_name, rel_path) in &pm.dependencies {
+                if dep_name.trim().is_empty() {
+                    return Err(SchemaError::ConfigValidation(
+                        "proc_macros.dependencies keys must be non-empty".to_string(),
+                    ));
+                }
+                if !is_normalized_relpath(rel_path) {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "proc_macros.dependencies.`{dep_name}` path `{rel_path}` must be a normalized relative POSIX path"
+                    )));
+                }
+            }
+            for (name, spec) in &pm.derives {
+                if name.trim().is_empty() || spec.derive_path.trim().is_empty() {
+                    return Err(SchemaError::ConfigValidation(format!(
+                        "proc_macros.derives.`{name}` requires a non-empty derive_path"
+                    )));
                 }
             }
         }

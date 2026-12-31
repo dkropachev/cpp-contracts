@@ -114,6 +114,9 @@ pub enum Commands {
     /// Run dual-kernel AnTT verification against extracted source models (Wave 4, #295)
     Verify(VerifyArgs),
 
+    /// Run generic adversarial expansion probes & expanded-MIR audit on workspace proc-macros (WS-4)
+    VerifyMacros(VerifyMacrosArgs),
+
     /// Verify scalar getters and setters or a nullable bitfield getter in a CMake object and linked x86-64 executable.
     Projection {
         #[arg(long)]
@@ -1344,4 +1347,40 @@ pub enum ExecCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Arguments for `contracts verify-macros` (WS-4 generic proc-macro verification).
+#[derive(Debug, Args)]
+pub struct VerifyMacrosArgs {
+    /// Additional derive macro path to probe (repeatable; merges with `[proc_macros]` in contracts.toml)
+    #[arg(long = "derive", value_name = "PATH")]
+    pub derives: Vec<String>,
+
+    /// Workspace crate dependency mapping `crate_name=relative/path` (repeatable)
+    #[arg(long = "dep", value_name = "NAME=PATH")]
+    pub deps: Vec<String>,
+
+    /// Disable borrowed-lifetime & `Cow<'a, str>` probes for CLI-specified `--derive` targets
+    #[arg(long)]
+    pub no_borrowed_probes: bool,
+
+    /// Disable `Self`-in-field-type & generic-collision probes for CLI-specified `--derive` targets
+    #[arg(long)]
+    pub no_self_probes: bool,
+
+    /// Also extract and verify MIR of the macro-expanded probe crate via `cpp-contracts-rustc-driver`
+    #[arg(long)]
+    pub verify_expanded_mir: bool,
+
+    /// Explicit path to `cpp-contracts-rustc-driver` (used with `--verify-expanded-mir`)
+    #[arg(long)]
+    pub driver_bin: Option<PathBuf>,
+
+    /// Optional output path to write the sealed JSON report
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Emit JSON output on stdout
+    #[arg(long)]
+    pub json: bool,
 }
