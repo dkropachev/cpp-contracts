@@ -490,6 +490,18 @@ fn real_cargo_wrapper() {
         let cfg = DriverConfig { mode, ..cfg.clone() };
         let plan = build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
         let report = execute_driver_plan(&plan, "dev").unwrap();
+        let item = |path: &str| {
+            report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path == path)
+                .unwrap()
+        };
+        assert_eq!(
+            item("caller1").mir_safety["delegated_def_hashes"],
+            serde_json::json!([item("identity").def_hash]),
+        );
         check_live_receipt(&report);
     }
 

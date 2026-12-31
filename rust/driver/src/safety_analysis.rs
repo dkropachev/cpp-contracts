@@ -2253,7 +2253,7 @@ pub(crate) fn collect_drop_glue_info<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     ty: Ty<'tcx>,
-    local_drops: &mut Vec<String>,
+    local_drops: &mut Vec<(String, String)>,
     has_external_drop: &mut bool,
     visited: &mut HashSet<DefId>,
 ) {
@@ -2272,8 +2272,9 @@ pub(crate) fn collect_drop_glue_info<'tcx>(
                         tcx.crate_name(dtor.did.krate),
                         tcx.def_path_str(dtor.did)
                     );
-                    if !local_drops.contains(&qname) {
-                        local_drops.push(qname);
+                    let edge = (qname, tcx.def_path_hash(dtor.did).0.to_string());
+                    if !local_drops.contains(&edge) {
+                        local_drops.push(edge);
                     }
                 } else {
                     // External crate / stdlib / alloc destructor (e.g. Vec, Box, String, Arc)

@@ -5841,7 +5841,9 @@ fn extract_mir_safety<'tcx>(
     let mut undeclared_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut may_panic_extern_callees: BTreeSet<String> = BTreeSet::new();
     let mut normal_drops: BTreeSet<String> = BTreeSet::new();
-    let mut local_drop_callees: Vec<String> = Vec::new();
+    let mut local_drop_callees = Vec::new();
+    let mut delegated_def_hashes = BTreeSet::new();
+    let mut open_dispatch = false;
     let mut has_external_drop = false;
     let mut inline_asm_blocks = Vec::new();
     let mut other_terminators = Vec::new();
@@ -6280,6 +6282,26 @@ fn extract_mir_safety<'tcx>(
                             } else {
                                 class
                             };
+                            // A display path can denote multiple implementations or
+                            // crate versions. Only a concrete item can close an edge.
+                            if class != safety_analysis::SysrootCalleeClass::PanicFree
+                                || pin_calls.contains_key(&bb)
+                            {
+                                match ty::Instance::try_resolve(
+                                    tcx,
+                                    typing_env,
+                                    *callee_id,
+                                    callee_args_ref,
+                                ) {
+                                    Ok(Some(inst))
+                                        if matches!(inst.def, ty::InstanceKind::Item(_)) =>
+                                    {
+                                        delegated_def_hashes
+                                            .insert(tcx.def_path_hash(inst.def_id()).0.to_string());
+                                    }
+                                    _ => open_dispatch = true,
+                                }
+                            }
                             match class {
                                 // Keep the sysroot safety assumption visible to call-graph closure.
                                 safety_analysis::SysrootCalleeClass::PanicFree
@@ -6319,6 +6341,7 @@ fn extract_mir_safety<'tcx>(
                 } else {
                     callees.insert("<indirect-call>".into());
                     callee_qualified_names.insert("<indirect-call>".into());
+                    open_dispatch = true;
                 }
             }
             TerminatorKind::Drop { place, .. } => {
@@ -6595,11 +6618,33 @@ fn extract_mir_safety<'tcx>(
             Json::Arr(normal_drops.into_iter().map(Json::Str).collect()),
         ),
         (
+            "delegated_def_hashes",
+            if open_dispatch {
+                Json::Null
+            } else {
+                Json::Arr(delegated_def_hashes.into_iter().map(Json::Str).collect())
+            },
+        ),
+        (
             "drop_glue_info",
             Json::obj(vec![
                 (
+                    "local_drop_hashes",
+                    Json::Arr(
+                        local_drop_callees
+                            .iter()
+                            .map(|(_, hash)| Json::Str(hash.clone()))
+                            .collect(),
+                    ),
+                ),
+                (
                     "local_drops",
-                    Json::Arr(local_drop_callees.into_iter().map(Json::Str).collect()),
+                    Json::Arr(
+                        local_drop_callees
+                            .into_iter()
+                            .map(|(name, _)| Json::Str(name))
+                            .collect(),
+                    ),
                 ),
                 ("has_external_drop", Json::Bool(has_external_drop)),
             ]),
