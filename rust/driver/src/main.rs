@@ -3697,6 +3697,57 @@ fn is_scalar_clone_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     }
 }
 
+/// A direct mutable borrow of one struct field cannot reach disjoint
+/// scalar siblings. Drop all relations and aliases for the aggregate first,
+/// then restore only the independent scalar bounds. Unions, raw pointers,
+/// nested projections and whole-value borrows have no such frame rule here.
+fn borrow_mutably<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    state: &mut IntervalState<'tcx>,
+    target: Place<'tcx>,
+) {
+    let root = target.local;
+    let Some(IntervalPlace::Field(_, deref, borrowed)) = place_key(target) else {
+        return havoc_root(state, root);
+    };
+    let mut ty = body.local_decls[root].ty;
+    if deref {
+        let TyKind::Ref(_, referent, mutability) = ty.kind() else {
+            return havoc_root(state, root);
+        };
+        if !mutability.is_mut() {
+            return havoc_root(state, root);
+        }
+        ty = *referent;
+    }
+    let TyKind::Adt(def, args) = ty.kind() else {
+        return havoc_root(state, root);
+    };
+    if !def.is_struct() {
+        return havoc_root(state, root);
+    }
+    let mut saved = Vec::new();
+    for (idx, field) in def.non_enum_variant().fields.iter_enumerated() {
+        let key = IntervalPlace::Field(root, deref, idx.as_u32());
+        let bound = state.get_bound(key);
+        let flags = state.get_domain_flags(key);
+        if idx.as_u32() != borrowed
+            && (bound.is_some() || flags != 0)
+            && is_scalar_clone_type(tcx, field.ty(tcx, args).skip_norm_wip())
+        {
+            saved.push((key, bound, flags));
+        }
+    }
+    havoc_root(state, root);
+    for (key, bound, flags) in saved {
+        if let Some(iv) = bound {
+            state.insert_bound(key, iv);
+        }
+        state.add_domain_flags(key, flags);
+    }
+}
+
 fn transfer_statement<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -3717,8 +3768,11 @@ fn transfer_statement<'tcx>(
 
     // Creating a mutable reference or raw mutable pointer may mutate the target later.
     match rval {
-        Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, target)
-        | Rvalue::RawPtr(mir::RawPtrKind::Mut, target) => {
+        Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, target) => {
+            borrow_mutably(tcx, body, state, *target);
+            return;
+        }
+        Rvalue::RawPtr(mir::RawPtrKind::Mut, target) => {
             havoc_root(state, target.local);
             return;
         }
