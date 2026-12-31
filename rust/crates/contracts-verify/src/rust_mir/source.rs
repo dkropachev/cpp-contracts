@@ -269,7 +269,14 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
             .get("has_unsafe_block")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-    if has_unsafe || !raw.mir_safety.is_object() {
+    let u2_covariant_verified = has_unsafe
+        && raw
+            .mir_safety
+            .get("covariant_lifetime_erasure")
+            .and_then(|v| v.get("verified"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    if (has_unsafe && !u2_covariant_verified) || !raw.mir_safety.is_object() {
         let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
         let verdict = TargetVerdict {
             target_id: def.id.clone(),

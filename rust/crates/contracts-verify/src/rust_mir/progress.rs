@@ -221,13 +221,17 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
 /// - Tier 0 (automatic acyclic sync): acyclic synchronous function with 0 external/delegated callees
 ///   -> proved via independent CFG-acyclicity well-foundedness (NOT discharged by safety!)
 /// - Otherwise: honestly `Unproved` (never conflated with safety!).
-pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
+///
+/// Returns both the validated `ProgressRecord` and any constructive dual-kernel
+/// AnTT progress theorem names that were discharged (`obligations.decreases_terminates`,
+/// `obligations.progress_leads_ok`, `obligations.omission_refutes_progress`).
+pub fn evaluate_rust_function_progress_with_theorems<E: AnTTExecutor>(
     raw: &RawRustFunction,
     meta: &ContractMetadata,
     safety_status: ProofStatus,
     has_unproved_callees: bool,
     engine: &VerificationEngine<E>,
-) -> Result<ProgressRecord, VerifyError> {
+) -> Result<(ProgressRecord, Vec<String>), VerifyError> {
     // Tier 2: Explicit per-function / per-trait progress contract
     if let Some(ref prog) = meta.progress {
         if prog.assumes.is_empty() {
@@ -238,16 +242,31 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !raw.is_async && raw.coroutines.is_empty() && is_acyclic && !has_unproved_callees {
-                return build_progress_record(ProofStatus::Proved, Vec::new());
+                return Ok((build_progress_record(ProofStatus::Proved, Vec::new())?, Vec::new()));
             }
-            return build_progress_record(ProofStatus::Unproved, Vec::new());
+            return Ok((build_progress_record(ProofStatus::Unproved, Vec::new())?, Vec::new()));
         }
-        return verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually);
+        let rec = verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually)?;
+        let thms = if rec.outcome == ProofStatus::Conditional {
+            vec![
+                "obligations.progress_leads_ok".to_string(),
+                "obligations.omission_refutes_progress".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+        return Ok((rec, thms));
     }
 
     // Tier 0: Explicit `decreases(rank)` termination rank
     if let Some(ref rank) = meta.decreases {
-        return verify_decreases_progress(raw, engine, rank);
+        let rec = verify_decreases_progress(raw, engine, rank)?;
+        let thms = if rec.outcome == ProofStatus::Proved {
+            vec!["obligations.decreases_terminates".to_string()]
+        } else {
+            Vec::new()
+        };
+        return Ok((rec, thms));
     }
 
     // Tier 1: Automatic async executor defaults (STRICTLY for suspending async fns only!)
@@ -258,7 +277,16 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        return verify_conditional_temporal_progress(raw, engine, &defaults, "Polled");
+        let rec = verify_conditional_temporal_progress(raw, engine, &defaults, "Polled")?;
+        let thms = if rec.outcome == ProofStatus::Conditional {
+            vec![
+                "obligations.progress_leads_ok".to_string(),
+                "obligations.omission_refutes_progress".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+        return Ok((rec, thms));
     }
 
     // Tier 0: Automatic termination for acyclic synchronous functions with verified-terminating callees
@@ -273,10 +301,27 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
         && !has_unproved_callees
         && safety_status == ProofStatus::Proved
     {
-        return build_progress_record(ProofStatus::Proved, Vec::new());
+        return Ok((build_progress_record(ProofStatus::Proved, Vec::new())?, Vec::new()));
     }
 
-    build_progress_record(ProofStatus::Unproved, Vec::new())
+    Ok((build_progress_record(ProofStatus::Unproved, Vec::new())?, Vec::new()))
+}
+
+pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    meta: &ContractMetadata,
+    safety_status: ProofStatus,
+    has_unproved_callees: bool,
+    engine: &VerificationEngine<E>,
+) -> Result<ProgressRecord, VerifyError> {
+    let (rec, _) = evaluate_rust_function_progress_with_theorems(
+        raw,
+        meta,
+        safety_status,
+        has_unproved_callees,
+        engine,
+    )?;
+    Ok(rec)
 }
 
 #[cfg(test)]

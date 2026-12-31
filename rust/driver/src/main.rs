@@ -42,7 +42,7 @@ use rustc_middle::mir::{
     self, AssertKind, BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind,
     TerminatorKind, UnOp,
 };
-use rustc_middle::ty::{self, IntTy, Ty, TyCtxt, TyKind, UintTy};
+use rustc_middle::ty::{self, IntTy, Ty, TyCtxt, TyKind, TypeVisitableExt, UintTy};
 use rustc_span::{def_id::LocalDefId, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -920,7 +920,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
 
     fn eval_const(&mut self, c: &mir::Const<'tcx>, span: Span) -> Result<Json, String> {
         let ty = c.ty();
-        let val = c.try_eval_bits(self.tcx, ty::TypingEnv::fully_monomorphized());
+        let val = if c.has_non_region_param() || c.has_aliases() {
+            None
+        } else {
+            c.try_eval_bits(self.tcx, self.body.typing_env(self.tcx))
+        };
         match (ty.kind(), val) {
             (TyKind::Bool, Some(bits)) => Ok(Json::obj(vec![
                 ("id", Json::Str(self.fresh_id())),
@@ -3036,9 +3040,13 @@ fn eval_operand_interval<'tcx>(
         }
         Operand::Constant(c) => {
             let ty = c.const_.ty();
-            let bits = c
-                .const_
-                .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?;
+            if ty != tcx.types.bool && !matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+                return None;
+            }
+            if c.const_.has_non_region_param() || c.const_.has_aliases() {
+                return None;
+            }
+            let bits = c.const_.try_eval_bits(tcx, body.typing_env(tcx))?;
             if ty == tcx.types.bool {
                 return Some(Interval::constant(if bits != 0 { 1 } else { 0 }));
             }
@@ -4709,8 +4717,18 @@ fn projected_inputs<'tcx>(
             for (index, variant) in def.variants().iter_enumerated() {
                 let bits = def.discriminant_for_variant(tcx, index).val;
                 if variant.fields.iter().any(|f| {
-                    let fty = tcx.erase_and_anonymize_regions(f.ty(tcx, args).skip_norm_wip());
-                    !fty.is_opsem_inhabited(tcx, typing_env)
+                    let raw_fty = f.ty(tcx, args);
+                    let Ok(fty) = tcx.try_normalize_erasing_regions(typing_env, raw_fty) else {
+                        return true;
+                    };
+                    if fty.has_non_region_param()
+                        || fty.has_aliases()
+                        || fty.has_escaping_bound_vars()
+                    {
+                        ty_is_trivially_uninhabited(tcx, fty)
+                    } else {
+                        !fty.is_opsem_inhabited(tcx, typing_env)
+                    }
                 }) {
                     return None;
                 }
@@ -4880,8 +4898,11 @@ fn slice_offsets<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<u128> {
         for statement in &block.statements {
             if let StatementKind::Assign(assign) = &statement.kind {
                 if let Rvalue::Use(Operand::Constant(c), _) = &assign.1 {
-                    if c.const_.ty() == tcx.types.usize {
-                        if let Some(i) = c.const_.try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized()) {
+                    if c.const_.ty() == tcx.types.usize
+                        && !c.const_.has_non_region_param()
+                        && !c.const_.has_aliases()
+                    {
+                        if let Some(i) = c.const_.try_eval_bits(tcx, body.typing_env(tcx)) {
                             offsets.push(i);
                         }
                     }

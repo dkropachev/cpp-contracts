@@ -126,15 +126,15 @@ fn fields<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, body: &Body<'tcx>) -> Option<Js
         return None;
     }
     let env = ty::TypingEnv::fully_monomorphized();
-    let fields = adt
-        .non_enum_variant()
-        .fields
-        .iter_enumerated()
-        .filter_map(|(i, field)| {
-            let field_ty = tcx.normalize_erasing_regions(env, field.ty(tcx, args));
-            field_ty.needs_drop(tcx, env).then(|| index(i.index()))
-        })
-        .collect();
+    let mut fields = Vec::new();
+    for (i, field) in adt.non_enum_variant().fields.iter_enumerated() {
+        let field_ty = tcx
+            .try_normalize_erasing_regions(env, field.ty(tcx, args))
+            .ok()?;
+        if field_ty.needs_drop(tcx, env) {
+            fields.push(index(i.index()));
+        }
+    }
     Some(Json::Arr(fields))
 }
 

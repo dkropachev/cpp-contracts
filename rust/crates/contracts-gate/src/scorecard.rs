@@ -242,8 +242,12 @@ pub fn build_scorecard_from_reports(
         ));
     }
 
-    // Native Rust `VerificationReceipt` (`kind == "contracts-verification-report"`).
-    if verify.get("kind").and_then(Value::as_str) == Some("contracts-verification-report") {
+    // Native Rust `VerificationReceipt` (`contracts-verification-report`) or
+    // multi-profile / dep / budget `rust-verification-bundle`.
+    if matches!(
+        verify.get("kind").and_then(Value::as_str),
+        Some("contracts-verification-report" | "rust-verification-bundle")
+    ) {
         return build_rust_verification_scorecard(
             verify,
             matrix,
@@ -866,6 +870,9 @@ fn parse_rust_m2_matrix(
     let mut lsda_tables = 0usize;
     let mut x86_fns = 0usize;
     let mut unproved_341 = 0usize;
+    let mut unwind_leaves = 0usize;
+    let mut bounded_loops = 0usize;
+    let mut coroutine_frames = 0usize;
     let mut crates = 0usize;
 
     for r in receipts {
@@ -903,6 +910,9 @@ fn parse_rust_m2_matrix(
                 if let Some(ec) = usize_at(p, &["executable_conditional"]) {
                     crate_min_leaves = Some(crate_min_leaves.map_or(ec, |m| m.min(ec)));
                 }
+                unwind_leaves += usize_at(p, &["eligible_acyclic_unwind_leaves"]).unwrap_or(0);
+                bounded_loops += usize_at(p, &["eligible_bounded_loops"]).unwrap_or(0);
+                coroutine_frames += usize_at(p, &["eligible_coroutine_frames"]).unwrap_or(0);
             }
         }
         leaf_conditional_per_profile_min +=
@@ -925,25 +935,52 @@ fn parse_rust_m2_matrix(
         leaf_conditional_total,
     );
     extra.insert("rust_m2_unproved_341".to_string(), unproved_341);
+    if unwind_leaves > 0 {
+        extra.insert("rust_m2_acyclic_unwind_leaves".to_string(), unwind_leaves);
+    }
+    if bounded_loops > 0 {
+        extra.insert("rust_m2_bounded_loops".to_string(), bounded_loops);
+    }
+    if coroutine_frames > 0 {
+        extra.insert("rust_m2_coroutine_frames".to_string(), coroutine_frames);
+    }
     Ok((leaf_conditional_per_profile_min, passing_receipts, extra))
 }
 
-fn build_rust_verification_scorecard(
-    verify: &Value,
-    matrix: Option<&Value>,
-    spec_richness: Option<SpecRichnessSummary>,
-    project_name: Option<String>,
-    language: Option<String>,
-) -> Result<VerificationScorecard, GateError> {
-    let target_count = usize_at(verify, &["target_count"]).ok_or_else(|| {
+struct SingleRustReportStats {
+    profile: Option<String>,
+    suite: Option<String>,
+    source_revision: Option<String>,
+    overall_status: String,
+    target_count: usize,
+    proved_count: usize,
+    conditional_count: usize,
+    l1_exits: usize,
+    l1_ownership: usize,
+    l1_source_safety: usize,
+    l3_source_contracts: usize,
+    tier0_proved: usize,
+    tier1_conditional: usize,
+    tier2_explicit: usize,
+    tier2_omission_lassos: usize,
+    tier2_antt_theorems: usize,
+    progress_violated: usize,
+}
+
+fn inspect_single_rust_report(
+    report: &Value,
+    boundary_classes: &BTreeMap<String, String>,
+    boundary_ids: &mut BTreeMap<String, bool>,
+) -> Result<SingleRustReportStats, GateError> {
+    let target_count = usize_at(report, &["target_count"]).ok_or_else(|| {
         GateError::InvalidInput("contracts-verification-report missing `target_count`".into())
     })?;
-    let proved_count = usize_at(verify, &["proved_count"]).unwrap_or(0);
-    let conditional_count = usize_at(verify, &["conditional_count"]).unwrap_or(0);
-    let unsupported_count = usize_at(verify, &["unsupported_count"]).unwrap_or(0);
-    let unproved_count = usize_at(verify, &["unproved_count"]).unwrap_or(0);
-    let violated_count = usize_at(verify, &["violated_count"]).unwrap_or(0);
-    let tool_error_count = usize_at(verify, &["tool_error_count"]).unwrap_or(0);
+    let proved_count = usize_at(report, &["proved_count"]).unwrap_or(0);
+    let conditional_count = usize_at(report, &["conditional_count"]).unwrap_or(0);
+    let unsupported_count = usize_at(report, &["unsupported_count"]).unwrap_or(0);
+    let unproved_count = usize_at(report, &["unproved_count"]).unwrap_or(0);
+    let violated_count = usize_at(report, &["violated_count"]).unwrap_or(0);
+    let tool_error_count = usize_at(report, &["tool_error_count"]).unwrap_or(0);
 
     let sum_counts = proved_count
         + conditional_count
@@ -957,7 +994,7 @@ fn build_rust_verification_scorecard(
         )));
     }
 
-    let verdicts = verify
+    let verdicts = report
         .get("verdicts")
         .and_then(Value::as_array)
         .ok_or_else(|| {
@@ -977,8 +1014,9 @@ fn build_rust_verification_scorecard(
     let mut tier0_proved = 0usize;
     let mut tier1_conditional = 0usize;
     let mut tier2_explicit = 0usize;
+    let mut tier2_omission_lassos = 0usize;
+    let mut tier2_antt_theorems = 0usize;
     let mut progress_violated = 0usize;
-    let mut boundary_ids: BTreeMap<String, bool> = BTreeMap::new(); // boundary_id -> is_spec_premise
 
     for v in verdicts {
         let status = v.get("proof_status").and_then(Value::as_str).unwrap_or("");
@@ -997,10 +1035,17 @@ fn build_rust_verification_scorecard(
 
         for b in active_bounds {
             if let Some(bid) = b.get("boundary_id").and_then(Value::as_str) {
-                let is_spec = matches!(
-                    b.get("category").and_then(Value::as_str),
-                    Some("specification_premise" | "specification-premise")
-                );
+                let is_spec = boundary_classes
+                    .get(bid)
+                    .map(|c| matches!(c.as_str(), "specification_premise" | "specification-premise"))
+                    .unwrap_or_else(|| {
+                        matches!(
+                            b.get("boundary_class")
+                                .or_else(|| b.get("category"))
+                                .and_then(Value::as_str),
+                            Some("specification_premise" | "specification-premise")
+                        )
+                    });
                 boundary_ids
                     .entry(bid.to_string())
                     .and_modify(|v| *v &= is_spec)
@@ -1008,16 +1053,16 @@ fn build_rust_verification_scorecard(
             }
         }
 
+        let theorems: Vec<&str> = v
+            .get("theorem_names")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
         let is_checked = matches!(status, "proved" | "conditional");
         if is_checked {
             let domain = v.get("domain").and_then(Value::as_str).unwrap_or("");
-            let has_source_contract_thm = v
-                .get("theorem_names")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|t| t.as_str() == Some("obligations.source_contract"))
-                });
+            let has_source_contract_thm = theorems.contains(&"obligations.source_contract");
             if has_source_contract_thm
                 || matches!(
                     domain,
@@ -1050,6 +1095,21 @@ fn build_rust_verification_scorecard(
                         tier1_conditional += 1;
                     } else if !premises.is_empty() {
                         tier2_explicit += 1;
+                        let prog_thm_count = theorems
+                            .iter()
+                            .filter(|t| {
+                                matches!(
+                                    **t,
+                                    "obligations.progress_leads_ok"
+                                        | "obligations.omission_refutes_progress"
+                                        | "obligations.async_protocol_refinement_ok"
+                                )
+                            })
+                            .count();
+                        tier2_antt_theorems += prog_thm_count;
+                        if theorems.contains(&"obligations.omission_refutes_progress") {
+                            tier2_omission_lassos += 1;
+                        }
                     } else {
                         tier1_conditional += 1;
                     }
@@ -1060,13 +1120,292 @@ fn build_rust_verification_scorecard(
         }
     }
 
-    let mut profile_names = BTreeSet::new();
-    if let Some(prof) = verify.get("profile").and_then(Value::as_str) {
-        let base = prof.split(':').next().unwrap_or(prof).trim();
-        if !base.is_empty() {
-            profile_names.insert(base.to_string());
+    let profile = report
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(|p| p.split(':').next().unwrap_or(p).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(SingleRustReportStats {
+        profile,
+        suite: report
+            .get("suite")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        source_revision: report
+            .get("source_revision")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        overall_status: report
+            .get("overall_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unproved")
+            .to_string(),
+        target_count,
+        proved_count,
+        conditional_count,
+        l1_exits,
+        l1_ownership,
+        l1_source_safety,
+        l3_source_contracts,
+        tier0_proved,
+        tier1_conditional,
+        tier2_explicit,
+        tier2_omission_lassos,
+        tier2_antt_theorems,
+        progress_violated,
+    })
+}
+
+fn parse_rust_dep_reports(
+    dep_reports: &[Value],
+) -> Result<(usize, Vec<String>), GateError> {
+    let mut crate_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // crate -> (verified, unverified_or_unsup)
+    for rpt in dep_reports {
+        if rpt.get("kind").and_then(Value::as_str) != Some("contracts-verification-report") {
+            return Err(GateError::InvalidInput(
+                "dep-verify report must have kind `contracts-verification-report`".into(),
+            ));
+        }
+        let violated = usize_at(rpt, &["violated_count"]).unwrap_or(0);
+        let unproved = usize_at(rpt, &["unproved_count"]).unwrap_or(0);
+        let tool_err = usize_at(rpt, &["tool_error_count"]).unwrap_or(0);
+        if violated > 0 || unproved > 0 || tool_err > 0 {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: --dep-verify report has violated={violated}, unproved={unproved}, tool_error={tool_err}"
+            )));
+        }
+        let suite = rpt.get("suite").and_then(Value::as_str).unwrap_or("");
+        let primary_crate = suite
+            .strip_prefix("rust-source:")
+            .and_then(|s| s.split(':').next())
+            .map(|s| s.replace('-', "_"));
+        if let Some(verdicts) = rpt.get("verdicts").and_then(Value::as_array) {
+            for v in verdicts {
+                let qn = v.get("qualified_name").and_then(Value::as_str).unwrap_or("");
+                let Some(krate) = qn.split("::").next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if primary_crate.as_deref() == Some(krate) {
+                    continue;
+                }
+                let status = v.get("proof_status").and_then(Value::as_str).unwrap_or("");
+                let entry = crate_stats.entry(krate.to_string()).or_insert((0, 0));
+                if matches!(status, "proved" | "conditional") {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
         }
     }
+    let mut imported_verified = 0usize;
+    let mut residual = Vec::new();
+    for (krate, (verified, unverified)) in crate_stats {
+        if verified > 0 && unverified == 0 {
+            imported_verified += 1;
+        } else if unverified > 0 {
+            residual.push(format!("{krate} ({unverified} unsupported)"));
+        }
+    }
+    Ok((imported_verified, residual))
+}
+
+fn parse_rust_budget_reports(budgets: &[Value]) -> IntegrityMetrics {
+    let mut hit_rate_sum = 0.0f64;
+    let mut hit_rate_cnt = 0usize;
+    let mut max_cold_ms: Option<f64> = None;
+    let mut max_warm_ms: Option<f64> = None;
+    let mut max_cold_kib: Option<u64> = None;
+    let mut max_warm_kib: Option<u64> = None;
+    let mut saw_tm = false;
+    let mut all_tm_ok = true;
+
+    for b in budgets {
+        if let Some(summary) = b.get("summary") {
+            if let Some(r) = summary
+                .get("warm_cache_hit_rate")
+                .or_else(|| summary.get("incremental_cache_hit_rate"))
+                .and_then(Value::as_f64)
+            {
+                hit_rate_sum += r;
+                hit_rate_cnt += 1;
+            }
+            if let Some(ms) = summary.get("cold_elapsed_ms").and_then(Value::as_f64) {
+                max_cold_ms = Some(max_cold_ms.map_or(ms, |cur| cur.max(ms)));
+            }
+            if let Some(ms) = summary
+                .get("warm_elapsed_ms")
+                .or_else(|| summary.get("incremental_elapsed_ms"))
+                .and_then(Value::as_f64)
+            {
+                max_warm_ms = Some(max_warm_ms.map_or(ms, |cur| cur.max(ms)));
+            }
+            if let Some(kib) = summary.get("cold_peak_memory_kib").and_then(Value::as_u64) {
+                max_cold_kib = Some(max_cold_kib.map_or(kib, |cur| cur.max(kib)));
+            }
+            if let Some(kib) = summary
+                .get("warm_peak_memory_kib")
+                .or_else(|| summary.get("incremental_peak_memory_kib"))
+                .and_then(Value::as_u64)
+            {
+                max_warm_kib = Some(max_warm_kib.map_or(kib, |cur| cur.max(kib)));
+            }
+        }
+        if let Some(checks) = b.get("checks").and_then(Value::as_array) {
+            for c in checks {
+                let phase = c.get("phase").and_then(Value::as_str).unwrap_or_default();
+                let metric = c.get("metric").and_then(Value::as_str).unwrap_or_default();
+                let passed = c.get("passed").and_then(Value::as_bool).unwrap_or(false);
+                if matches!(metric, "elapsed_ms" | "peak_memory_kib") {
+                    saw_tm = true;
+                    all_tm_ok &= passed;
+                }
+                if metric == "peak_memory_kib" {
+                    if let Some(obs) = c
+                        .get("observed")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        if phase == "cold" {
+                            max_cold_kib = Some(max_cold_kib.map_or(obs, |cur| cur.max(obs)));
+                        } else {
+                            max_warm_kib = Some(max_warm_kib.map_or(obs, |cur| cur.max(obs)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    IntegrityMetrics {
+        replay_equivalent: None,
+        warm_cache_hit_rate: (hit_rate_cnt > 0).then(|| {
+            ((hit_rate_sum / hit_rate_cnt as f64) * 1000.0).round() / 1000.0
+        }),
+        cold_elapsed_ms: max_cold_ms,
+        warm_elapsed_ms: max_warm_ms,
+        cold_peak_memory_kib: max_cold_kib,
+        warm_peak_memory_kib: max_warm_kib,
+        all_timing_and_memory_budgets_passed: saw_tm.then_some(all_tm_ok),
+    }
+}
+
+fn build_rust_verification_scorecard(
+    verify: &Value,
+    matrix: Option<&Value>,
+    spec_richness: Option<SpecRichnessSummary>,
+    project_name: Option<String>,
+    language: Option<String>,
+) -> Result<VerificationScorecard, GateError> {
+    let (reports, dep_reports, budgets, boundary_classes): (
+        Vec<&Value>,
+        &[Value],
+        &[Value],
+        BTreeMap<String, String>,
+    ) = if verify.get("kind").and_then(Value::as_str) == Some("rust-verification-bundle") {
+        let rpts: Vec<&Value> = verify
+            .get("reports")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                GateError::InvalidInput("rust-verification-bundle missing `reports` array".into())
+            })?
+            .iter()
+            .collect();
+        if rpts.is_empty() {
+            return Err(GateError::InvalidInput(
+                "rust-verification-bundle `reports` must not be empty".into(),
+            ));
+        }
+        let deps = verify
+            .get("dep_reports")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let buds = verify
+            .get("budgets")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut bclasses = BTreeMap::new();
+        if let Some(obj) = verify.get("boundary_classes").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    bclasses.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        (rpts, deps, buds, bclasses)
+    } else {
+        (vec![verify], &[][..], &[][..], BTreeMap::new())
+    };
+
+    let mut boundary_ids: BTreeMap<String, bool> = BTreeMap::new();
+    let mut stats_list = Vec::with_capacity(reports.len());
+    for rpt in &reports {
+        stats_list.push(inspect_single_rust_report(
+            rpt,
+            &boundary_classes,
+            &mut boundary_ids,
+        )?);
+    }
+
+    let mut profile_names = BTreeSet::new();
+    for s in &stats_list {
+        if let Some(ref p) = s.profile {
+            profile_names.insert(p.clone());
+        }
+    }
+
+    // Conservative per-profile minimums across all supplied workspace profiles so
+    // any regression in EITHER `rust-dev` or `rust-release` surfaces immediately.
+    let target_count = stats_list.iter().map(|s| s.target_count).min().unwrap_or(0);
+    let proved_count = stats_list.iter().map(|s| s.proved_count).min().unwrap_or(0);
+    let checked_targets = stats_list
+        .iter()
+        .map(|s| s.proved_count + s.conditional_count)
+        .min()
+        .unwrap_or(0);
+    let conditional_count = checked_targets.saturating_sub(proved_count);
+    let missing_targets = stats_list
+        .iter()
+        .map(|s| s.target_count.saturating_sub(s.proved_count + s.conditional_count))
+        .max()
+        .unwrap_or(0);
+    let l1_exits = stats_list.iter().map(|s| s.l1_exits).min().unwrap_or(0);
+    let l1_ownership = stats_list.iter().map(|s| s.l1_ownership).min().unwrap_or(0);
+    let l1_source_safety = stats_list
+        .iter()
+        .map(|s| s.l1_source_safety)
+        .min()
+        .unwrap_or(0);
+    let l3_source_contracts = stats_list
+        .iter()
+        .map(|s| s.l3_source_contracts)
+        .min()
+        .unwrap_or(0);
+    let tier0_proved = stats_list.iter().map(|s| s.tier0_proved).min().unwrap_or(0);
+    let tier1_conditional = stats_list
+        .iter()
+        .map(|s| s.tier1_conditional)
+        .min()
+        .unwrap_or(0);
+    let tier2_explicit = stats_list
+        .iter()
+        .map(|s| s.tier2_explicit)
+        .min()
+        .unwrap_or(0);
+    let tier2_omission_lassos = stats_list
+        .iter()
+        .map(|s| s.tier2_omission_lassos)
+        .min()
+        .unwrap_or(0);
+    let tier2_antt_theorems = stats_list
+        .iter()
+        .map(|s| s.tier2_antt_theorems)
+        .min()
+        .unwrap_or(0);
+    let progress_violated: usize = stats_list.iter().map(|s| s.progress_violated).sum();
 
     let (l4_source_and_preservation, l4_matrix_replayed_receipts, l4_matrix_extra_checks) =
         if let Some(m) = matrix {
@@ -1075,49 +1414,54 @@ fn build_rust_verification_scorecard(
             (0, 0, BTreeMap::new())
         };
 
+    let (imported_verified_dependencies, residual_dependency_boundaries) =
+        parse_rust_dep_reports(dep_reports)?;
+    let integrity = parse_rust_budget_reports(budgets);
+
     let declared_profiles = profile_names.len().max(1);
-    let checked_targets = proved_count + conditional_count;
-    let missing_targets = target_count.saturating_sub(checked_targets);
     let boundary_entry_count = boundary_ids.len();
     let specification_premises = boundary_ids.values().filter(|&&is_spec| is_spec).count();
     let unverified_tcb_boundaries = boundary_entry_count.saturating_sub(specification_premises);
 
-    let raw_overall = verify
-        .get("overall_status")
-        .and_then(Value::as_str)
-        .unwrap_or("unproved");
-    let overall_verdict = if progress_violated > 0 {
+    let overall_verdict = if progress_violated > 0
+        || stats_list.iter().any(|s| s.overall_status == "violated")
+    {
         "violated".to_string()
+    } else if stats_list.iter().any(|s| s.overall_status == "tool-error") {
+        "tool-error".to_string()
+    } else if stats_list.iter().any(|s| s.overall_status == "unproved") {
+        "unproved".to_string()
+    } else if stats_list.iter().any(|s| s.overall_status == "unsupported") {
+        "unsupported".to_string()
+    } else if stats_list.iter().any(|s| s.overall_status == "conditional") {
+        "conditional".to_string()
     } else {
-        raw_overall.to_string()
+        stats_list
+            .first()
+            .map(|s| s.overall_status.clone())
+            .unwrap_or_else(|| "unproved".to_string())
     };
     let whole_project_complete =
         target_count > 0 && missing_targets == 0 && progress_violated == 0;
-    let unconditional_proved =
-        whole_project_complete && conditional_count == 0 && boundary_entry_count == 0;
+    let unconditional_proved = whole_project_complete
+        && conditional_count == 0
+        && unverified_tcb_boundaries == 0
+        && residual_dependency_boundaries.is_empty();
 
+    let first_suite = stats_list.first().and_then(|s| s.suite.as_deref());
     let inferred_lang = language.unwrap_or_else(|| {
-        if verify
-            .get("suite")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with("rust-"))
-        {
+        if first_suite.is_some_and(|s| s.starts_with("rust-")) {
             "rust".to_string()
         } else {
             "unknown".to_string()
         }
     });
     let inferred_name = project_name.unwrap_or_else(|| {
-        verify
-            .get("suite")
-            .and_then(Value::as_str)
-            .unwrap_or("rust")
-            .to_string()
+        first_suite.unwrap_or("rust").to_string()
     });
-    let source_revision = verify
-        .get("source_revision")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let source_revision = stats_list
+        .iter()
+        .find_map(|s| s.source_revision.clone());
 
     let mut card = VerificationScorecard {
         schema_version: SCORECARD_SCHEMA_VERSION,
@@ -1161,8 +1505,8 @@ fn build_rust_verification_scorecard(
             tier0_per_profile_min: Some(tier0_proved),
             tier1_per_profile_min: Some(tier1_conditional),
             tier2_protocols: tier2_explicit,
-            tier2_omission_lassos: 0,
-            tier2_antt_theorems: 0,
+            tier2_omission_lassos,
+            tier2_antt_theorems,
         },
         trust: TrustMetrics {
             allow_axioms_used: false,
@@ -1175,23 +1519,15 @@ fn build_rust_verification_scorecard(
             unverified_tcb_boundaries,
             specification_premises,
             boundary_violation_count: 0,
-            imported_verified_dependencies: 0,
-            residual_dependency_boundaries: Vec::new(),
+            imported_verified_dependencies,
+            residual_dependency_boundaries,
             proved_pure_targets: proved_count,
             conditional_tcb_targets: conditional_count,
             unconditional_proved,
             overall_verdict,
             whole_project_complete,
         },
-        integrity: IntegrityMetrics {
-            replay_equivalent: None,
-            warm_cache_hit_rate: None,
-            cold_elapsed_ms: None,
-            warm_elapsed_ms: None,
-            cold_peak_memory_kib: None,
-            warm_peak_memory_kib: None,
-            all_timing_and_memory_budgets_passed: None,
-        },
+        integrity,
         fingerprint: String::new(),
     };
     card.fingerprint = canonical_json_sha256(&card)?;
@@ -2263,5 +2599,115 @@ mod tests {
         let mut bad_m2 = m2_bundle.clone();
         bad_m2["receipts"][0]["antt_receipt"]["verdict"] = json!("failed");
         assert!(build_scorecard_from_reports(&rust_verify, Some(&bad_m2), None, None, None).is_err());
+    }
+
+    #[test]
+    fn rust_verification_bundle_aggregates_profiles_deps_budgets_ws0_and_tier2_theorems() {
+        let mk_report = |profile: &str| {
+            json!({
+                "schema_version": 1,
+                "kind": "contracts-verification-report",
+                "suite": "rust-source:demo",
+                "profile": profile,
+                "overall_status": "conditional",
+                "target_count": 2,
+                "proved_count": 1,
+                "conditional_count": 1,
+                "unsupported_count": 0,
+                "unproved_count": 0,
+                "violated_count": 0,
+                "tool_error_count": 0,
+                "verdicts": [
+                    {
+                        "qualified_name": "demo::pure_fn",
+                        "domain": "scalar",
+                        "proof_status": "proved",
+                        "active_boundaries": [],
+                        "theorem_names": ["obligations.source_contract"],
+                        "progress": { "outcome": "proved", "discharged_by_safety": false, "premises": [] }
+                    },
+                    {
+                        "qualified_name": "demo::async_req",
+                        "domain": "exits",
+                        "proof_status": "conditional",
+                        "active_boundaries": [
+                            { "boundary_id": "progress/request", "category": "impossibility" },
+                            { "boundary_id": "ffi/tls", "category": "ffi" }
+                        ],
+                        "theorem_names": [
+                            "obligations.exits_panic_free_ok",
+                            "obligations.progress_leads_ok",
+                            "obligations.omission_refutes_progress"
+                        ],
+                        "progress": {
+                            "outcome": "conditional",
+                            "discharged_by_safety": false,
+                            "premises": ["runnable_eventually_polled", "peer_response_or_error"]
+                        }
+                    }
+                ]
+            })
+        };
+        let dep_report = json!({
+            "schema_version": 1,
+            "kind": "contracts-verification-report",
+            "suite": "rust-source:demo",
+            "profile": "rust-dev",
+            "overall_status": "conditional",
+            "target_count": 3,
+            "proved_count": 2,
+            "conditional_count": 1,
+            "unsupported_count": 0,
+            "unproved_count": 0,
+            "violated_count": 0,
+            "tool_error_count": 0,
+            "verdicts": [
+                { "qualified_name": "demo::entry", "proof_status": "conditional" },
+                { "qualified_name": "pure_dep::f1", "proof_status": "proved" },
+                { "qualified_name": "pure_dep::f2", "proof_status": "proved" }
+            ]
+        });
+        let budget = json!({
+            "summary": {
+                "incremental_elapsed_ms": 12000.0,
+                "incremental_peak_memory_kib": 524288,
+                "incremental_cache_hit_rate": 0.92
+            },
+            "checks": [
+                { "phase": "incremental", "metric": "elapsed_ms", "observed": "12000", "passed": true },
+                { "phase": "incremental", "metric": "peak_memory_kib", "observed": "524288", "passed": true }
+            ]
+        });
+        let bundle = json!({
+            "kind": "rust-verification-bundle",
+            "reports": [mk_report("rust-dev:cargo-check"), mk_report("rust-release:cargo-check")],
+            "dep_reports": [dep_report],
+            "budgets": [budget],
+            "boundary_classes": {
+                "progress/request": "specification-premise",
+                "ffi/tls": "unverified-tcb"
+            }
+        });
+        let card = build_scorecard_from_reports(
+            &bundle,
+            None,
+            None,
+            Some("demo".into()),
+            Some("rust".into()),
+        )
+        .unwrap();
+        assert_eq!(card.breadth.declared_profiles, 2);
+        assert_eq!(card.breadth.examined_profiles, 2);
+        assert_eq!(card.trust.boundary_entry_count, 2);
+        assert_eq!(card.trust.specification_premises, 1);
+        assert_eq!(card.trust.unverified_tcb_boundaries, 1);
+        assert_eq!(card.trust.imported_verified_dependencies, 1);
+        assert_eq!(card.progress.tier2_protocols, 1);
+        assert_eq!(card.progress.tier2_omission_lassos, 1);
+        assert_eq!(card.progress.tier2_antt_theorems, 2);
+        assert_eq!(card.integrity.warm_cache_hit_rate, Some(0.92));
+        assert_eq!(card.integrity.warm_elapsed_ms, Some(12000.0));
+        assert_eq!(card.integrity.warm_peak_memory_kib, Some(524288));
+        assert_eq!(card.integrity.all_timing_and_memory_budgets_passed, Some(true));
     }
 }

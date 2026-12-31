@@ -1154,13 +1154,20 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         None => Vec::new(),
     };
     let proof_status = classify_with_boundaries(frame_res.proof_status, &active_boundaries);
-    let progress = crate::rust_mir::progress::evaluate_rust_function_progress(
-        raw,
-        meta,
-        proof_status,
-        false,
-        engine,
-    )?;
+    let (progress, prog_theorems) =
+        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+            raw,
+            meta,
+            proof_status,
+            false,
+            engine,
+        )?;
+    let mut theorem_names: Vec<String> = frame_res.theorem_name.into_iter().collect();
+    for thm in prog_theorems {
+        if !theorem_names.contains(&thm) {
+            theorem_names.push(thm);
+        }
+    }
 
     Ok(Some(TargetVerdict {
         target_id: target_id.to_string(),
@@ -1170,7 +1177,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         family: DomainFamily::Verification,
         annotation_status: AnnotationStatus::Ready,
         proof_status,
-        theorem_names: frame_res.theorem_name.into_iter().collect(),
+        theorem_names,
         active_boundaries,
         progress,
         async_progress: None,
