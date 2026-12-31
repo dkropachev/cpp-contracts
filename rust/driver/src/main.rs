@@ -12,6 +12,7 @@ mod cursor;
 mod counted;
 mod suspension;
 mod frame;
+mod guarded_call;
 mod cleanup;
 mod sync;
 mod take;
