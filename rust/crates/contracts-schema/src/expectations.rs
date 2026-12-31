@@ -29,6 +29,12 @@ pub struct Expectation {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Binding {
+    RustBoolean {
+        source: String,
+        qualified_name: String,
+        parameters: Vec<String>,
+        targets: BTreeMap<String, String>,
+    },
     Function {
         source: String,
         sidecar: String,

@@ -176,6 +176,9 @@ pub enum Commands {
     Expectations {
         #[arg(value_enum)]
         stage: ExpectationStage,
+        /// Rebuild the exact rustc library units from this workspace inventory
+        #[arg(long)]
+        rust_coverage: Option<PathBuf>,
         /// Require the inventory to cover every configured profile
         #[arg(long)]
         all_profiles: bool,

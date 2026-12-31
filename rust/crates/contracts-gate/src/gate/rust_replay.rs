@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveProofs {
+    pub(super) scalars: crate::expectations::rust_boolean::Units,
     inventory: String,
     registry: String,
     profiles: String,
@@ -16,6 +17,32 @@ pub(super) struct LiveProofs {
 }
 
 impl CoverageGateRequest {
+    pub fn assess_rust_expectations(
+        &self,
+        stage: crate::expectations::Stage,
+    ) -> Result<crate::expectations::Assessment, String> {
+        let live = self
+            .live_rust
+            .as_ref()
+            .ok_or("requires fresh Rust library replay")?;
+        let path =
+            resolve_boundary_registry_path(&self.repo_root, self.boundary_registry_path.as_deref())
+                .map_err(|e| e.to_string())?;
+        let (registry, _) = load_registry(&path, &self.repo_root, self.validate_boundary_paths)
+            .map_err(|e| e.to_string())?;
+        live.check(self, &registry, self.rust_coverage_report.as_ref())
+            .map_err(|e| e.to_string())?;
+        crate::expectations::assess_inputs(
+            &self.repo_root,
+            &self.declared_profiles,
+            self.expectation_baseline.as_deref(),
+            stage,
+            &self.expectation_databases,
+            &self.expectation_flags,
+            Some(&live.scalars),
+        )
+    }
+
     /// Install the result of a fresh in-process verification. No deserialized
     /// gate input or receipt can construct a LibraryReplay.
     pub fn install_rust_replays(
@@ -39,6 +66,7 @@ impl CoverageGateRequest {
         let (registry, _) = load_registry(&path, &self.repo_root, self.validate_boundary_paths)?;
         let registry_digest = canonical_json_sha256(&registry)?;
         let mut profiles = Vec::new();
+        let mut scalars = BTreeMap::new();
         let mut termination = BTreeMap::new();
         let mut observations = BTreeMap::new();
         let mut interfaces = BTreeMap::new();
@@ -61,6 +89,7 @@ impl CoverageGateRequest {
                     "invalid Rust replay for {pid}"
                 )));
             }
+            let mut scalar_units = BTreeMap::new();
             let mut functions = Vec::new();
             let mut terminating = BTreeSet::new();
             for verdict in &receipt.verdicts {
@@ -83,6 +112,27 @@ impl CoverageGateRequest {
                     )
                 {
                     terminating.insert(verdict.target_id.clone());
+                }
+                if verdict.annotation_status == AnnotationStatus::Ready
+                    && matches!(
+                        verdict.proof_status,
+                        ProofStatus::Proved | ProofStatus::Conditional
+                    )
+                    && verdict.unlowered_clause_count == 0
+                {
+                    if let Some(unit) = proof.boolean_units().get(&verdict.target_id) {
+                        if unit.qualified_name != verdict.qualified_name
+                            || unit.source.begin.file != verdict.source_file
+                        {
+                            return Err(GateError::Integrity(
+                                "Rust scalar identity mismatch".into(),
+                            ));
+                        }
+                        scalar_units.insert(
+                            verdict.target_id.clone(),
+                            (unit.clone(), verdict.proof_status),
+                        );
+                    }
                 }
                 functions.push(project(verdict, &registry));
             }
@@ -120,6 +170,7 @@ impl CoverageGateRequest {
             let (items, slots) = declarations(coverage, &registry, &owners, &proof)?;
             observations.insert(pid.clone(), items);
             interfaces.insert(pid.clone(), slots);
+            scalars.insert(pid.clone(), scalar_units);
             nested.insert(pid.clone(), children);
             termination.insert(pid.clone(), terminating);
             profiles.push(ProfileReportInput {
@@ -139,6 +190,7 @@ impl CoverageGateRequest {
             return Err(GateError::Integrity("incomplete Rust replay".into()));
         }
         self.live_rust = Some(LiveProofs {
+            scalars,
             inventory: inventory.fingerprint.clone(),
             registry: registry_digest,
             profiles: canonical_json_sha256(&profiles)?,

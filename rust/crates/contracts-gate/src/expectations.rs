@@ -1,4 +1,5 @@
 //! Evaluate expectation inputs from the live checkout and the integration service.
+pub(crate) mod rust_boolean;
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::ReviewBindings;
 use contracts_verify::expectations::{
@@ -350,6 +351,26 @@ pub fn assess_with_databases(
     stage: Stage,
     databases: &BTreeMap<String, PathBuf>,
     profile_overrides: &BTreeMap<String, Vec<String>>,
+) -> Result<Assessment, String> {
+    assess_inputs(
+        root,
+        profiles,
+        baseline,
+        stage,
+        databases,
+        profile_overrides,
+        None,
+    )
+}
+
+pub(crate) fn assess_inputs(
+    root: &Path,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    baseline: Option<&Path>,
+    stage: Stage,
+    databases: &BTreeMap<String, PathBuf>,
+    profile_overrides: &BTreeMap<String, Vec<String>>,
+    rust: Option<&rust_boolean::Units>,
 ) -> Result<Assessment, String> {
     let mut reviews = ReviewCache::default();
     let mut live = ReviewBindings::default();
@@ -755,6 +776,23 @@ pub fn assess_with_databases(
                     continue;
                 }
                 if stage == Stage::Approvals {
+                    continue;
+                }
+                if matches!(e.binding, Binding::RustBoolean { .. }) {
+                    match rust_boolean::check(rust, e, profile, prove, mutate) {
+                        Ok((mut checked, conditional, required, detected)) => {
+                            out.conditional |= conditional;
+                            m.required_mutations += required;
+                            m.detected_mutations += detected;
+                            outstanding |= mutate && (required == 0 || required != detected);
+                            receipts.insert(profile.as_str(), checked.evidence.take());
+                            scalar_checks.push(checked);
+                        }
+                        Err(err) => {
+                            unsupported = true;
+                            out.gaps.push(format!("{} {profile} {err}", e.id));
+                        }
+                    }
                     continue;
                 }
                 let checked = checks
