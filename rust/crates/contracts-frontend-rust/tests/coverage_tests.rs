@@ -671,6 +671,8 @@ version = "0.1.0"
 edition = "2021"
 [lib]
 path = "lib.rs"
+[lints.rust]
+unexpected_cfgs = {{ level = "deny", check-cfg = ["cfg(coverage_dev_only)", "cfg(coverage_release_only)"] }}
 [dependencies]
 cpp-contracts-macros = {{ path = {macros:?} }}
 "#
@@ -680,6 +682,10 @@ cpp-contracts-macros = {{ path = {macros:?} }}
     fs::write(
         dir.join("lib.rs"),
         r#"
+#[cfg(coverage_dev_only)]
+pub fn dev_only() {}
+#[cfg(coverage_release_only)]
+pub fn release_only() {}
 pub trait Identity { fn identity(x: u32) -> u32; }
 impl Identity for u8 { fn identity(x: u32) -> u32 { x } }
 pub fn identity(x: u32) -> u32 { x }
@@ -739,8 +745,28 @@ cpp_contracts_macros::extern_contract! {
         vec!["coverage-tables".into()],
     );
     config.driver_binary = Some(driver.path.clone());
+    config
+        .set_profile_flags("dev", &["coverage_dev_only".into()], &[])
+        .unwrap();
+    config
+        .set_profile_flags("release", &[], &["--cfg=coverage_release_only".into()])
+        .unwrap();
+    assert!(config.set_profile_flags("release", &[], &[]).is_err());
     let report = inventory_workspace_coverage(&config).unwrap();
     for profile in &report.profiles {
+        let names: Vec<_> = profile
+            .definitions
+            .values()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(
+            names.contains(&"coverage_tables::dev_only"),
+            profile.id == "dev"
+        );
+        assert_eq!(
+            names.contains(&"coverage_tables::release_only"),
+            profile.id == "release"
+        );
         let mut annotated = 0;
         for row in profile.definitions.values() {
             if row.implements.is_some() {

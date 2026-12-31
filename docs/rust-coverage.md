@@ -42,6 +42,11 @@ credit. Only the effective targets, build profiles, feature sets and dependency
 versions in the compiler receipts were inventoried. All other targets and
 profiles remain unexamined.
 
+The native `contracts inventory --workspace-coverage` command applies the
+declared `cfgs` and `rustflags` for each Cargo profile to both the unit graph
+and the build. Two profiles that request different flags for the same Cargo
+profile need separate inventories. A conflicting request fails before compilation.
+
 Each invocation performs fresh locked dev and release library builds with
 incremental compilation disabled. Keep the workspace, verifier, toolchain,
 Cargo home, configuration and paths fixed for replay. Some imported artifacts

@@ -689,6 +689,20 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         let mut cov_cfg = WorkspaceCoverageConfig::new(&manifest_path, verifier_root, packages);
         cov_cfg.toolchain = PINNED_NIGHTLY.to_string();
         cov_cfg.driver_binary = Some(dpath.clone());
+        if let Some(config) = cfg {
+            for (id, profile) in &config.profiles {
+                let cargo = profile
+                    .cargo_profile
+                    .as_deref()
+                    .or(profile.mode.as_deref())
+                    .unwrap_or_else(|| id.strip_prefix("rust-").unwrap_or(id));
+                if let Err(e) = cov_cfg.set_profile_flags(cargo, &profile.cfgs, &profile.rustflags)
+                {
+                    let _ = writeln!(err, "contracts inventory: profile {id}: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
         let report = match inventory_workspace_coverage(&cov_cfg) {
             Ok(r) => r,
             Err(e) => {
