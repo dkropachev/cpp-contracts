@@ -150,7 +150,14 @@ fn model_witnesses_are_distinct_from_source_proofs() {
 #[test]
 fn opposing_observations_block_validation() {
     let (tmp, mut inv) = candidate();
-    let mut negative = inv.expectations[0].clone();
+    let entry = &mut inv.expectations[0];
+    entry.assumptions = vec!["flag".into(), "true".into()];
+    let Binding::Transition { operations, .. } = &mut entry.binding else { unreachable!() };
+    operations.push("other".into());
+    let mut negative = entry.clone();
+    negative.assumptions.reverse();
+    let Binding::Transition { operations, .. } = &mut negative.binding else { unreachable!() };
+    operations.reverse();
     negative.id = "flip".into();
     negative.property = "!after".into();
     inv.expectations.push(negative);
