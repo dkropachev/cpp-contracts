@@ -94,6 +94,12 @@ impl Path {
                 }
                 Interval { lo, hi }
             }
+            // A nonnegative remainder is strictly below every positive
+            // divisor on this path. The cast still has to preserve the range.
+            BinOp::Rem if a.lo >= 0 && b.lo > 0 => Interval {
+                lo: 0,
+                hi: a.hi.min(b.hi.checked_sub(1)?),
+            },
             BinOp::Mul if a.lo >= 0 && b.lo >= 0 => Interval {
                 lo: 0,
                 hi: a.hi.checked_mul(b.hi)?,
@@ -321,6 +327,18 @@ pub(super) fn selects_fast_arm<'tcx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remainder_needs_a_positive_divisor_and_nonnegative_dividend() {
+        let mut p = Path::default();
+        let x = p.fresh(Some(Interval { lo: 0, hi: 100 }));
+        let y = p.fresh(Some(Interval { lo: 1, hi: 9 }));
+        let zero = p.fresh(Some(Interval { lo: 0, hi: 9 }));
+        let signed = p.fresh(Some(Interval { lo: -1, hi: 10 }));
+        assert_eq!(p.arithmetic(x, BinOp::Rem, y).unwrap().hi, 8);
+        assert!(p.arithmetic(x, BinOp::Rem, zero).is_none());
+        assert!(p.arithmetic(signed, BinOp::Rem, y).is_none());
+    }
 
     #[test]
     fn borrow_bound_requires_the_same_operands() {

@@ -1123,6 +1123,12 @@ fn real_cargo_wrapper() {
             .contains("insert"));
         let bad = safety("initialize_panic");
         assert!(bad["closures"].to_string().contains("panic_fmt"), "{bad}");
+        let growth = safety("grow_valid");
+        assert_eq!(
+            growth["known_panicking_sysroot_callees"],
+            json!([]),
+            "{growth}"
+        );
         for (name, expected) in [
             ("grow_valid", Some("limit")),
             ("grow_other_cap", Some("other")),
