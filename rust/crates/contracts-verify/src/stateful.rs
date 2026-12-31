@@ -1074,6 +1074,29 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
+fn collect_and_conjuncts<'a>(expr: &'a str, out: &mut Vec<&'a str>) {
+    let s = strip_outer_parens(expr);
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'&' if depth == 0 && bytes[i + 1] == b'&' => {
+                collect_and_conjuncts(&s[..i], out);
+                collect_and_conjuncts(&s[i + 2..], out);
+                return;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !s.is_empty() {
+        out.push(s);
+    }
+}
+
 /// B-1 (#499): Verify functional builder/getter field-equality postconditions
 /// (e.g. `ensures(result.field == value)` or `ensures(result == self.field)`) on
 /// general Rust structs with arbitrary opaque fields via `mir_safety.builder_field_equalities`
@@ -1095,9 +1118,12 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         return Ok(None);
     }
 
-    let expr = meta.ensures[0].trim();
+    let mut conjuncts = Vec::new();
+    for ens in &meta.ensures {
+        collect_and_conjuncts(ens, &mut conjuncts);
+    }
     let mut expected_equalities = Vec::new();
-    for part in strip_outer_parens(expr).split("&&") {
+    for part in conjuncts {
         let p = strip_outer_parens(part);
         let Some((lhs, rhs)) = p.split_once("==") else {
             return Ok(None);
@@ -1154,13 +1180,20 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         None => Vec::new(),
     };
     let proof_status = classify_with_boundaries(frame_res.proof_status, &active_boundaries);
-    let progress = crate::rust_mir::progress::evaluate_rust_function_progress(
-        raw,
-        meta,
-        proof_status,
-        false,
-        engine,
-    )?;
+    let (progress, prog_theorems) =
+        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+            raw,
+            meta,
+            proof_status,
+            false,
+            engine,
+        )?;
+    let mut theorem_names: Vec<String> = frame_res.theorem_name.into_iter().collect();
+    for thm in prog_theorems {
+        if !theorem_names.contains(&thm) {
+            theorem_names.push(thm);
+        }
+    }
 
     Ok(Some(TargetVerdict {
         target_id: target_id.to_string(),
@@ -1170,7 +1203,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         family: DomainFamily::Verification,
         annotation_status: AnnotationStatus::Ready,
         proof_status,
-        theorem_names: frame_res.theorem_name.into_iter().collect(),
+        theorem_names,
         active_boundaries,
         progress,
         async_progress: None,

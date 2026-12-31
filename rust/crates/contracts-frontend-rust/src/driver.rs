@@ -918,7 +918,10 @@ pub fn read_coverage_directory(
 
         let raw_json = read_regular_to_string(&path)?;
         let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
-        let payload: Value = serde_json::from_str(&raw_json)?;
+        let mut de = serde_json::Deserializer::from_str(&raw_json);
+        de.disable_recursion_limit();
+        let payload = <Value as serde::Deserialize>::deserialize(&mut de)?;
+        de.end()?;
 
         if payload.get("nonce").and_then(Value::as_str) != Some(expected_nonce) {
             return Err(RustFrontendError::Driver(format!(

@@ -1036,13 +1036,21 @@ pub struct InferSpecsArgs {
 
 #[derive(Debug, Args)]
 pub struct ScorecardArgs {
-    /// Path to verification JSON report (`verify-summary.json`, `cpp-full-verification-report.json`, or `gate.json`)
-    #[arg(long)]
-    pub verify: PathBuf,
+    /// Path(s) to verification JSON report (`verify-summary.json`, `cpp-full-verification-report.json`, `gate.json`, or Rust `contracts-verification-report`; may be repeated for multi-profile aggregation)
+    #[arg(long, required = true)]
+    pub verify: Vec<PathBuf>,
 
     /// Optional path(s) to executable matrix JSON report (`matrix-summary.json` or Rust M2 `exec rust` receipt(s); may be repeated)
     #[arg(long)]
     pub matrix: Vec<PathBuf>,
+
+    /// Optional path(s) to offline `--verify-dep` dependency verification JSON report(s) (may be repeated)
+    #[arg(long = "dep-verify")]
+    pub dep_verify: Vec<PathBuf>,
+
+    /// Optional path(s) to sealed incremental `--budget-report` JSON artifact(s) (may be repeated)
+    #[arg(long = "budget")]
+    pub budget: Vec<PathBuf>,
 
     /// Optional path to a prior baseline scorecard JSON for delta comparison
     #[arg(long)]

@@ -16,7 +16,9 @@ fn constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
         .skip_norm_wip()
         .no_bound_vars()?;
     let env = ty::TypingEnv::post_analysis(tcx, ctor);
-    let sig = tcx.normalize_erasing_regions(env, Unnormalized::new_wip(sig));
+    let sig = tcx
+        .try_normalize_erasing_regions(env, Unnormalized::new_wip(sig))
+        .ok()?;
     let TyKind::Adt(def, args) = sig.output().kind() else {
         return None;
     };
@@ -30,9 +32,10 @@ fn constructor<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
         return None;
     }
     for ((local, arg), field) in body.args_iter().zip(sig.inputs()).zip(&variant.fields) {
-        if body.local_decls[local].ty != *arg
-            || *arg != tcx.normalize_erasing_regions(env, field.ty(tcx, args))
-        {
+        let field_ty = tcx
+            .try_normalize_erasing_regions(env, field.ty(tcx, args))
+            .ok()?;
+        if body.local_decls[local].ty != *arg || *arg != field_ty {
             return None;
         }
     }

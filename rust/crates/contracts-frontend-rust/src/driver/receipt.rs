@@ -585,7 +585,10 @@ pub fn parse_driver_output(
     expected_nonce: &str,
     profile: &str,
 ) -> Result<RustExtractionReport> {
-    let extraction: RawDriverExtraction = serde_json::from_str(raw_json)?;
+    let mut de = serde_json::Deserializer::from_str(raw_json);
+    de.disable_recursion_limit();
+    let extraction = <RawDriverExtraction as serde::Deserialize>::deserialize(&mut de)?;
+    de.end()?;
     check_envelope(&extraction, expected_nonce, profile)?;
     let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
     let mut seen_hashes = BTreeSet::new();

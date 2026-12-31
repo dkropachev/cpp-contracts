@@ -9,7 +9,7 @@ use rustc_hir::{ItemKind, Node};
 use rustc_middle::mir::{
     self, BasicBlock, BinOp, Body, CastKind, Rvalue, StatementKind, TerminatorKind,
 };
-use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TyKind, Variance};
+use rustc_middle::ty::{self, GenericArgKind, Ty, TyCtxt, TyKind, TypeVisitableExt, Variance};
 use rustc_span::def_id::{DefId, LocalDefId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -1697,7 +1697,7 @@ pub(crate) fn verify_sysroot_callee_mir<'tcx>(
     if !cfg_is_acyclic(body) {
         return false;
     }
-    let typing_env = ty::TypingEnv::fully_monomorphized();
+    let typing_env = body.typing_env(tcx);
     let mut reachable = HashSet::new();
     let mut queue = VecDeque::new();
     if !body.basic_blocks.is_empty() && !body.basic_blocks[mir::START_BLOCK].is_cleanup {
@@ -2481,14 +2481,16 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
                     Rvalue::BinaryOp(op, ops) => {
                         if matches!(op, mir::BinOp::Lt | mir::BinOp::Le) {
                             if let mir::Operand::Constant(c) = &ops.1 {
-                                if let Some(val) = c.const_.try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized()) {
-                                    let ub = if matches!(op, mir::BinOp::Le) {
-                                        val.saturating_add(1)
-                                    } else {
-                                        val
-                                    };
-                                    if ub <= u64::MAX as u128 {
-                                        guard_upper_bound = Some(ub as u64);
+                                if !c.const_.has_non_region_param() && !c.const_.has_aliases() {
+                                    if let Some(val) = c.const_.try_eval_bits(tcx, body.typing_env(tcx)) {
+                                        let ub = if matches!(op, mir::BinOp::Le) {
+                                            val.saturating_add(1)
+                                        } else {
+                                            val
+                                        };
+                                        if ub <= u64::MAX as u128 {
+                                            guard_upper_bound = Some(ub as u64);
+                                        }
                                     }
                                 }
                             }
@@ -2497,9 +2499,11 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
                             mir::BinOp::Add | mir::BinOp::AddUnchecked | mir::BinOp::AddWithOverflow
                         ) {
                             if let mir::Operand::Constant(c) = &ops.1 {
-                                if let Some(val) = c.const_.try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized()) {
-                                    if val <= u64::MAX as u128 {
-                                        add_delta = Some(val as u64);
+                                if !c.const_.has_non_region_param() && !c.const_.has_aliases() {
+                                    if let Some(val) = c.const_.try_eval_bits(tcx, body.typing_env(tcx)) {
+                                        if val <= u64::MAX as u128 {
+                                            add_delta = Some(val as u64);
+                                        }
                                     }
                                 }
                             }
@@ -2862,10 +2866,13 @@ pub(crate) fn extract_loop_progress_facts<'tcx>(
                 Rvalue::BinaryOp(op, ops) => {
                     let is_pos_const = |o: &mir::Operand<'tcx>| -> bool {
                         match o {
-                            mir::Operand::Constant(c) => c
-                                .const_
-                                .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())
-                                .is_some_and(|v| v > 0),
+                            mir::Operand::Constant(c)
+                                if !c.const_.has_non_region_param() && !c.const_.has_aliases() =>
+                            {
+                                c.const_
+                                    .try_eval_bits(tcx, body.typing_env(tcx))
+                                    .is_some_and(|v| v > 0)
+                            }
                             _ => false,
                         }
                     };

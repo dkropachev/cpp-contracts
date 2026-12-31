@@ -1409,13 +1409,20 @@ fn verify_effects_exits<E: AnTTExecutor>(
     }
     // C-3 (#504): Attach three-tier liveness & progress record (strictly discharged_by_safety == false)
     let has_unproved_callees = !callees.is_empty() || !normal_drops.is_empty();
-    verdict.progress = crate::rust_mir::progress::evaluate_rust_function_progress(
-        raw,
-        meta,
-        verdict.proof_status,
-        has_unproved_callees,
-        batch.engine,
-    )?;
+    let (progress, prog_theorems) =
+        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+            raw,
+            meta,
+            verdict.proof_status,
+            has_unproved_callees,
+            batch.engine,
+        )?;
+    verdict.progress = progress;
+    for thm in prog_theorems {
+        if !verdict.theorem_names.contains(&thm) {
+            verdict.theorem_names.push(thm);
+        }
+    }
 
     Ok(Some(verdict))
 }
@@ -1480,13 +1487,20 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     };
     if let Some(mut v) = verdict_opt {
         if v.progress.outcome == ProofStatus::Unproved {
-            v.progress = crate::rust_mir::progress::evaluate_rust_function_progress(
-                raw,
-                meta,
-                v.proof_status,
-                v.proof_status != ProofStatus::Proved,
-                batch.engine,
-            )?;
+            let (progress, prog_theorems) =
+                crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+                    raw,
+                    meta,
+                    v.proof_status,
+                    v.proof_status != ProofStatus::Proved,
+                    batch.engine,
+                )?;
+            v.progress = progress;
+            for thm in prog_theorems {
+                if !v.theorem_names.contains(&thm) {
+                    v.theorem_names.push(thm);
+                }
+            }
         }
         return Ok(Some(v));
     }

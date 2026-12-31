@@ -1590,6 +1590,12 @@ struct RustM2ProfileEvidence {
     cargo_profile: String,
     total_mir_functions: usize,
     eligible_acyclic_leaves: usize,
+    #[serde(default)]
+    eligible_acyclic_unwind_leaves: usize,
+    #[serde(default)]
+    eligible_bounded_loops: usize,
+    #[serde(default)]
+    eligible_coroutine_frames: usize,
     llvm_ir_files: usize,
     llvm_defined_functions: usize,
     rlib_path: Option<String>,
@@ -1603,6 +1609,15 @@ struct RustM2ProfileEvidence {
     events_captured: bool,
     executable_conditional: usize,
     executable_unproved_341: usize,
+}
+
+impl RustM2ProfileEvidence {
+    fn total_eligible(&self) -> usize {
+        self.eligible_acyclic_leaves
+            .saturating_add(self.eligible_acyclic_unwind_leaves)
+            .saturating_add(self.eligible_bounded_loops)
+            .saturating_add(self.eligible_coroutine_frames)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1644,10 +1659,23 @@ fn validate_rust_m2_receipt(receipt: &RustM2ExecutableReceipt) -> Result<(), Str
     let mut sum_cond = 0usize;
     let mut sum_unproved = 0usize;
     for p in &receipt.profiles {
-        if p.executable_conditional > p.eligible_acyclic_leaves {
+        let eligible_total = p.total_eligible();
+        if p.executable_conditional > eligible_total {
             return Err(format!(
-                "profile `{}` promoted {} > {} eligible acyclic leaves (#341 violation)",
-                p.profile, p.executable_conditional, p.eligible_acyclic_leaves
+                "profile `{}` promoted {} > {} eligible M2 targets (#341 violation)",
+                p.profile, p.executable_conditional, eligible_total
+            ));
+        }
+        if p.eligible_acyclic_unwind_leaves > 0 && p.lsda_tables_observed == 0 {
+            return Err(format!(
+                "profile `{}` claimed {} LSDA unwind leaves with 0 observed LSDA tables",
+                p.profile, p.eligible_acyclic_unwind_leaves
+            ));
+        }
+        if p.eligible_coroutine_frames > 0 && !p.events_captured {
+            return Err(format!(
+                "profile `{}` claimed {} coroutine frames without captured coroutine events",
+                p.profile, p.eligible_coroutine_frames
             ));
         }
         if p.executable_conditional.saturating_add(p.executable_unproved_341) != p.total_mir_functions
@@ -1711,9 +1739,18 @@ fn replay_rust_m2_antt_certificate(
     let profile_count = profiles.len();
     conjuncts.push(format!("(leb 1 {profile_count})"));
     for p in profiles {
+        let eligible_total = p.total_eligible();
         conjuncts.push(format!(
             "(leb {} {})",
-            p.executable_conditional, p.eligible_acyclic_leaves
+            p.executable_conditional, eligible_total
+        ));
+        conjuncts.push(format!(
+            "(eqb ({} + {} + {} + {}) {})",
+            p.eligible_acyclic_leaves,
+            p.eligible_acyclic_unwind_leaves,
+            p.eligible_bounded_loops,
+            p.eligible_coroutine_frames,
+            eligible_total
         ));
         conjuncts.push(format!(
             "(eqb ({} + {}) {})",
@@ -1723,6 +1760,9 @@ fn replay_rust_m2_antt_certificate(
             "(leb {} {})",
             p.elf64_envelopes_verified, p.rlib_object_members
         ));
+        if p.eligible_acyclic_unwind_leaves > 0 {
+            conjuncts.push(format!("(leb 1 {})", p.lsda_tables_observed));
+        }
     }
     let expr = conjuncts.join(" && ");
     let lib_source = format!(
@@ -1939,12 +1979,28 @@ fn run_rust_m2_pipeline(
             .map_err(|e| format!("M2 extraction failed ({prof_label}): {e}"))?;
 
         let total_mir_functions = extraction.extraction.functions.len();
+        let is_safe_mir_fn = |f: &contracts_frontend_rust::RawRustFunction| -> bool {
+            !f.is_unsafe
+                && !f
+                    .mir_safety
+                    .get("has_unsafe_block")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                && f.mir_safety
+                    .get("inline_asm_blocks")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|a| a.is_empty())
+                && f.mir_safety
+                    .get("other_terminators")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|a| a.is_empty())
+        };
         let eligible_acyclic_leaves = extraction
             .extraction
             .functions
             .iter()
             .filter(|f| {
-                !f.is_unsafe
+                is_safe_mir_fn(f)
                     && !f.is_async
                     && f.mir_safety
                         .get("is_acyclic")
@@ -1954,6 +2010,86 @@ fn run_rust_m2_pipeline(
                         .get("asserts")
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| a.is_empty())
+            })
+            .count();
+        let candidate_acyclic_unwind_leaves = extraction
+            .extraction
+            .functions
+            .iter()
+            .filter(|f| {
+                is_safe_mir_fn(f)
+                    && !f.is_async
+                    && f.mir_safety
+                        .get("is_acyclic")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    && f.mir_safety
+                        .get("asserts")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+            })
+            .count();
+        let candidate_bounded_loops = extraction
+            .extraction
+            .functions
+            .iter()
+            .filter(|f| {
+                is_safe_mir_fn(f)
+                    && !f.is_async
+                    && !f
+                        .mir_safety
+                        .get("is_acyclic")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    && f.mir_safety
+                        .get("loop_progress")
+                        .and_then(|lp| lp.as_object())
+                        .is_some_and(|lp| {
+                            !lp.get("has_unbounded_backedge")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                                && lp
+                                    .get("strictly_decreasing_vars")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|a| !a.is_empty())
+                        })
+            })
+            .count();
+        const LOCK_GUARDS: &[&str] = &[
+            "std::sync::MutexGuard",
+            "std::sync::RwLockReadGuard",
+            "std::sync::RwLockWriteGuard",
+            "parking_lot::MutexGuard",
+            "parking_lot::RwLockReadGuard",
+            "parking_lot::RwLockWriteGuard",
+            "lock_api::MutexGuard",
+            "lock_api::RwLockReadGuard",
+            "lock_api::RwLockWriteGuard",
+        ];
+        let candidate_coroutine_frames = extraction
+            .extraction
+            .functions
+            .iter()
+            .filter(|f| {
+                is_safe_mir_fn(f)
+                    && f.is_async
+                    && !f.coroutines.is_empty()
+                    && f.coroutines.iter().all(|c| {
+                        c.get("poll_blocks")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| !a.is_empty())
+                            && c.get("saved")
+                                .and_then(|v| v.as_array())
+                                .is_none_or(|saved| {
+                                    saved.iter().all(|sf| {
+                                        let ty = sf
+                                            .get("type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        !LOCK_GUARDS.iter().any(|g| ty.contains(g))
+                                    })
+                                })
+                    })
             })
             .count();
 
@@ -1995,10 +2131,35 @@ fn run_rust_m2_pipeline(
             .map(|path| inspect_rust_archive(path))
             .unwrap_or_default();
         let machine_checksum_sha256 = sha256_bytes(checksums.as_bytes());
-
-        let executable_conditional = eligible_acyclic_leaves.min(x86_decoded_functions.max(llvm_defined_functions));
-        let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
         let events_captured = extraction.extraction.events.is_object();
+
+        // C4-3 honest gating: only admit LSDA unwind leaves when real LSDA tables are observed,
+        // bounded loops when x86-64 + LLVM IR definitions are observed, and coroutine frames
+        // when real coroutine event tables + x86-64 machine code are observed.
+        let eligible_acyclic_unwind_leaves = if lsda_tables_observed > 0 && x86_decoded_functions > 0
+        {
+            candidate_acyclic_unwind_leaves
+        } else {
+            0
+        };
+        let eligible_bounded_loops = if x86_decoded_functions > 0 && llvm_defined_functions > 0 {
+            candidate_bounded_loops
+        } else {
+            0
+        };
+        let eligible_coroutine_frames = if events_captured && x86_decoded_functions > 0 {
+            candidate_coroutine_frames
+        } else {
+            0
+        };
+        let eligible_total = eligible_acyclic_leaves
+            .saturating_add(eligible_acyclic_unwind_leaves)
+            .saturating_add(eligible_bounded_loops)
+            .saturating_add(eligible_coroutine_frames);
+
+        let executable_conditional =
+            eligible_total.min(x86_decoded_functions.max(llvm_defined_functions));
+        let executable_unproved_341 = total_mir_functions.saturating_sub(executable_conditional);
 
         total_rlib_members += rlib_object_members;
         total_llvm_ir_files += ll_files.len();
@@ -2012,6 +2173,9 @@ fn run_rust_m2_pipeline(
             cargo_profile: cargo_profile.to_string(),
             total_mir_functions,
             eligible_acyclic_leaves,
+            eligible_acyclic_unwind_leaves,
+            eligible_bounded_loops,
+            eligible_coroutine_frames,
             llvm_ir_files: ll_files.len(),
             llvm_defined_functions,
             rlib_path: rlib_path_str,
@@ -2147,6 +2311,9 @@ bad: .byte 6
             cargo_profile: "release".to_string(),
             total_mir_functions: 100,
             eligible_acyclic_leaves: 80,
+            eligible_acyclic_unwind_leaves: 0,
+            eligible_bounded_loops: 0,
+            eligible_coroutine_frames: 0,
             llvm_ir_files: 4,
             llvm_defined_functions: 95,
             rlib_path: Some("libdemo.rlib".to_string()),
@@ -2216,5 +2383,22 @@ bad: .byte 6
         let c1 = rattle_checksum(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
         let c2 = rattle_checksum(&[0x55, 0x48, 0x89, 0xe5, 0x90, 0xc3]);
         assert_ne!(c1, c2);
+
+        // Mutant 5: claiming LSDA unwind leaves with 0 observed LSDA tables -> killed
+        let mut bad_lsda = valid.clone();
+        bad_lsda.profiles[0].eligible_acyclic_unwind_leaves = 5;
+        bad_lsda.profiles[0].lsda_tables_observed = 0;
+        bad_lsda.total_lsda_tables = 0;
+        bad_lsda.receipt_sha256 = String::new();
+        bad_lsda.receipt_sha256 = canonical_json_sha256(&bad_lsda).unwrap();
+        assert!(validate_rust_m2_receipt(&bad_lsda).is_err());
+
+        // Mutant 6: claiming coroutine frames without captured events -> killed
+        let mut bad_coro = valid.clone();
+        bad_coro.profiles[0].eligible_coroutine_frames = 3;
+        bad_coro.profiles[0].events_captured = false;
+        bad_coro.receipt_sha256 = String::new();
+        bad_coro.receipt_sha256 = canonical_json_sha256(&bad_coro).unwrap();
+        assert!(validate_rust_m2_receipt(&bad_coro).is_err());
     }
 }

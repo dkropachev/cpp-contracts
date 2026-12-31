@@ -1,6 +1,7 @@
 //! Live CLI handler for `contracts scorecard` (5-axis verification coverage
 //! scorecard, `docs/verification-metrics.md`).
 
+use contracts_boundaries::load_registry;
 use contracts_gate::{
     build_scorecard_from_reports, compare_scorecards, render_scorecard_json,
     render_scorecard_markdown, render_scorecard_table, VerificationScorecard,
@@ -13,6 +14,7 @@ use contracts_sidecar::{
     scanner::scan_files, summarize_spec_richness, ScanOptions, SpecRichnessSummary,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -173,27 +175,81 @@ fn scan_repo_spec_richness(
     Ok(Some(summarize_spec_richness(&sidecars)))
 }
 
+fn load_boundary_classes(
+    root: &Path,
+    contracts_dir: Option<&Path>,
+    cfg: Option<&ContractsConfig>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(c) = cfg else {
+        return map;
+    };
+    let reg_raw = &c.boundaries.registry;
+    if reg_raw.trim().is_empty() {
+        return map;
+    }
+    let base = contracts_dir.unwrap_or(root);
+    let reg_path = if Path::new(reg_raw).is_absolute() {
+        Path::new(reg_raw).to_path_buf()
+    } else {
+        let candidate = base.join(reg_raw);
+        if candidate.exists() {
+            candidate
+        } else {
+            root.join(reg_raw)
+        }
+    };
+    if let Ok((reg, _)) = load_registry(&reg_path, root, false) {
+        for entry in &reg.entries {
+            map.insert(
+                entry.id.clone(),
+                entry.effective_boundary_class().as_str().to_string(),
+            );
+        }
+    }
+    map
+}
+
+fn read_json_vec(paths: &[std::path::PathBuf], label: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = read_regular_to_string(path)
+            .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid {label} JSON in `{}`: {e}", path.display()))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
 pub fn run<W1: Write, W2: Write>(
     cli: &Cli,
     args: &ScorecardArgs,
     out: &mut W1,
     err: &mut W2,
 ) -> ExitCode {
-    let verify_raw = match read_regular_to_string(&args.verify) {
-        Ok(s) => s,
+    if args.verify.is_empty() {
+        let _ = writeln!(err, "contracts scorecard: at least one --verify report is required");
+        return ExitCode::ToolOrIntegrityError;
+    }
+    let verify_vals = match read_json_vec(&args.verify, "verify report") {
+        Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(
-                err,
-                "contracts scorecard: failed to read verify report `{}`: {e}",
-                args.verify.display()
-            );
+            let _ = writeln!(err, "contracts scorecard: {e}");
             return ExitCode::ToolOrIntegrityError;
         }
     };
-    let verify_val: Value = match serde_json::from_str(&verify_raw) {
+    let dep_verify_vals = match read_json_vec(&args.dep_verify, "dep-verify report") {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(err, "contracts scorecard: invalid verify JSON: {e}");
+            let _ = writeln!(err, "contracts scorecard: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
+    let budget_vals = match read_json_vec(&args.budget, "budget report") {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(err, "contracts scorecard: {e}");
             return ExitCode::ToolOrIntegrityError;
         }
     };
@@ -221,32 +277,13 @@ pub fn run<W1: Write, W2: Write>(
             }
         }
     } else {
-        let mut receipts = Vec::with_capacity(args.matrix.len());
-        for path in &args.matrix {
-            let raw = match read_regular_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = writeln!(
-                        err,
-                        "contracts scorecard: failed to read matrix report `{}`: {e}",
-                        path.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            let v: Value = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = writeln!(
-                        err,
-                        "contracts scorecard: invalid matrix JSON in `{}`: {e}",
-                        path.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            receipts.push(v);
-        }
+        let receipts = match read_json_vec(&args.matrix, "matrix report") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(err, "contracts scorecard: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
         Some(json!({
             "kind": "rust-m2-matrix-bundle",
             "receipts": receipts,
@@ -256,11 +293,14 @@ pub fn run<W1: Write, W2: Write>(
     let mut project_name = args.project.clone();
     let mut language = args.lang.clone();
     let mut spec_richness = None;
+    let mut boundary_classes = BTreeMap::new();
 
-    if !args.no_sidecar_scan {
-        if let Ok(root) = resolve_root(cli) {
-            match try_load_optional_config(cli, &root) {
-                Ok(Some(cfg)) => {
+    if let Ok(root) = resolve_root(cli) {
+        match try_load_optional_config(cli, &root) {
+            Ok(Some(cfg)) => {
+                boundary_classes =
+                    load_boundary_classes(&root, cli.contracts_dir.as_deref(), Some(&cfg));
+                if !args.no_sidecar_scan {
                     if project_name.is_none() {
                         project_name = Some(cfg.project.name.clone());
                     }
@@ -275,14 +315,42 @@ pub fn run<W1: Write, W2: Write>(
                         }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if !args.no_sidecar_scan {
                     let _ = writeln!(err, "contracts scorecard: {e}");
                     return ExitCode::ToolOrIntegrityError;
                 }
             }
         }
     }
+
+    let is_rust_reports = verify_vals
+        .iter()
+        .all(|v| v.get("kind").and_then(Value::as_str) == Some("contracts-verification-report"));
+    let verify_val: Value = if is_rust_reports
+        && (verify_vals.len() > 1
+            || !dep_verify_vals.is_empty()
+            || !budget_vals.is_empty()
+            || !boundary_classes.is_empty())
+    {
+        json!({
+            "kind": "rust-verification-bundle",
+            "reports": verify_vals,
+            "dep_reports": dep_verify_vals,
+            "budgets": budget_vals,
+            "boundary_classes": boundary_classes,
+        })
+    } else if verify_vals.len() == 1 {
+        verify_vals.into_iter().next().unwrap()
+    } else {
+        let _ = writeln!(
+            err,
+            "contracts scorecard: multiple --verify reports are only supported for Rust `contracts-verification-report` inputs"
+        );
+        return ExitCode::ToolOrIntegrityError;
+    };
 
     let card = match build_scorecard_from_reports(
         &verify_val,
