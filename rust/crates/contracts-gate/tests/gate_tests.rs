@@ -385,6 +385,24 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     assert!(!pass_rep.progress.discharged_by_safety);
     assert!(pass_rep.equivalence.as_ref().unwrap().equivalent);
 
+    // Generated targets have no ordinary function rows. An explicit report
+    // must preserve a recorded violation even without the replay bundles.
+    let mut explicit = req.clone();
+    explicit.clean_reference_bundle = None;
+    explicit.incremental_bundle = None;
+    let first = &mut explicit.profile_reports.as_mut().unwrap()[0];
+    let configuration = first.configuration.as_mut().unwrap();
+    configuration["generated_functional_refutations"] = json!({
+        "generated": {
+            "vc_id":"post-1", "vc_kind":"postcondition", "inputs":{}, "cfg_path":[],
+            "violated_clause":"result > 0", "explanation":"zero was returned"
+        }
+    });
+    first.configuration_fingerprint = Some(canonical_json_sha256(configuration).unwrap());
+    let violated = evaluate_coverage_gate(&explicit).unwrap();
+    assert_eq!(violated.source_verdict, ProofStatus::Violated);
+    assert!(violated.blockers.iter().any(|b| b.code == "generated-functional-refutation"));
+
     let mut promoted = req.clone();
     promoted.profile_reports.as_mut().unwrap()[0].functions[0].proof_status = ProofStatus::Proved;
     let mismatch = evaluate_coverage_gate(&promoted).unwrap();

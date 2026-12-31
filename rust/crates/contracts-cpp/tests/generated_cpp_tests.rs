@@ -816,3 +816,34 @@ fn generated_replay_binds_flags_and_reports_checked_counterexamples() {
     wrong_contract["evidence"]["targets"][0]["contract_sha256"] = "b".repeat(64).into();
     assert!(replay(&wrong_contract).is_err());
 }
+
+#[test]
+fn streamed_abi_guards_only_block_dependent_declarations() {
+    if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let build = tmp.path().join("build");
+    stage_synthetic_repo(
+        &repo,
+        &build,
+        &SYNTHETIC_GOOD_PARSER_HH.replace("_fsm_cs = 1;", "_fsm_cs = static_cast<char>(1);"),
+    );
+    fs::write(
+        repo.join("contracts/cpp-project.toml"),
+        SYNTHETIC_CPP_PROJECT_TOML.replace(
+            r#"common = ["-O1"]"#,
+            r#"common = ["-O1", "-funsigned-char"]"#,
+        ),
+    )
+    .unwrap();
+    let runner = contracts_antt::AnTTRunner::discover().unwrap();
+    let profile = "c++23-dev";
+    let result = run_generated_verification(&repo, &runner, &build, Some(profile), None).unwrap();
+    let report = &result.profiles[profile];
+    let targets = &report["evidence"]["targets"];
+    assert_ne!(targets[0]["theorem_strength"], "semantic-vc-proved");
+    assert_eq!(targets[2]["theorem_strength"], "semantic-vc-proved");
+    assert!(report.to_string().contains("ABI-dependent type"));
+}

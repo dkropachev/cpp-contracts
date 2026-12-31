@@ -514,7 +514,8 @@ fn run_source_tu_exits(
             &pass_targets,
             collect_defs_rel,
         )
-        .map_err(fail)?;
+        .map_err(fail)?
+        .with_streamed_abi(flags);
         let status = child.wait().map_err(fail)?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -545,6 +546,17 @@ fn run_source_tu_exits(
         cross_tu_defs,
         compile_db_args: None,
     })
+}
+
+fn unique_tu_command<'a>(
+    source: &str,
+    entries: Option<&[&'a CompileCommandEntry]>,
+) -> Result<Option<&'a CompileCommandEntry>, CppError> {
+    match entries {
+        None => Ok(None),
+        Some([command]) => Ok(Some(*command)),
+        Some(_) => Err(fail(format!("ambiguous compilation commands for {source}"))),
+    }
 }
 
 /// Extract AST exit & functional summaries directly for a C / `compile_commands.json`
@@ -638,7 +650,8 @@ fn run_compile_db_tu_exits(
             &pass_targets,
             collect_defs_rel,
         )
-        .map_err(fail)?;
+        .map_err(fail)?
+        .with_streamed_abi(&tu_args);
         let status = child.wait().map_err(fail)?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -807,15 +820,14 @@ pub(crate) fn verify(
     if profile_spec.target_triple.is_empty() {
         profile_spec.target_triple = "x86_64-unknown-linux-gnu".to_string();
     }
-    let cdb_entries_by_rel: BTreeMap<String, &CompileCommandEntry> = loaded_compile_db
-        .as_ref()
-        .map(|db| {
-            db.entries
-                .iter()
-                .filter_map(|e| e.rel_path.as_ref().map(|r| (r.clone(), e)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut cdb_entries_by_rel = BTreeMap::<&str, Vec<&CompileCommandEntry>>::new();
+    if let Some(db) = &loaded_compile_db {
+        for command in db.selected_entries(false) {
+            if let Some(rel) = command.rel_path.as_deref() {
+                cdb_entries_by_rel.entry(rel).or_default().push(command);
+            }
+        }
+    }
     // Skip only declaration-only targets (`Kind::Declaration`); targets that
     // already carry implementation facts (`MemberEquation`, `SourceContract`,
     // `FiniteDecision`, `Ownership`, etc.) still need `Kind::Exit`, `Kind::Progress`,
@@ -834,7 +846,7 @@ pub(crate) fn verify(
     let mut header_includes = batch.headers(project);
     let mut header_targets: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
     let mut tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
-    let mut c_tu_tasks: Vec<(&str, Vec<&TargetBlock>)> = Vec::new();
+    let mut c_tu_tasks = Vec::new();
     let mut tu_target_index: BTreeMap<String, (&TargetBlock, &SidecarFile)> = BTreeMap::new();
 
     for sc in sidecars {
@@ -859,7 +871,9 @@ pub(crate) fn verify(
                 }
             }
             if !list.is_empty() {
-                c_tu_tasks.push((rel, list));
+                let command =
+                    unique_tu_command(rel, cdb_entries_by_rel.get(rel).map(Vec::as_slice))?;
+                c_tu_tasks.push((rel, list, command));
             }
             continue;
         }
@@ -1022,7 +1036,8 @@ pub(crate) fn verify(
                 .ok_or_else(|| fail("failed to capture header exits Clang AST stdout"))?;
             let pass_out =
                 extract_exits_with_defs(root, BufReader::new(stdout), &pass_targets, None)
-                    .map_err(fail)?;
+                    .map_err(fail)?
+                    .with_streamed_abi(&flags);
             let status = child.wait().map_err(fail)?;
             if !status.success() {
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -1135,9 +1150,8 @@ pub(crate) fn verify(
                     continue;
                 }
                 let next_c = c_queue.lock().expect("C exits TU queue").pop_front();
-                if let Some((rel, targets)) = next_c {
+                if let Some((rel, targets, cdb_entry)) = next_c {
                     let cc = c_compiler.as_ref().unwrap_or(&compiler);
-                    let cdb_entry = cdb_entries_by_rel.get(rel).copied();
                     let res = run_compile_db_tu_exits(
                         root,
                         project,
@@ -3721,6 +3735,33 @@ pub(crate) fn replay_functional_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_target_cannot_choose_between_distinct_compile_commands() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::write(root.join("sample.cc"), "int sample() { return VALUE; }").unwrap();
+        let db_file = root.join("compile_commands.json");
+        let entries = [1, 2].map(|value| {
+            json!({
+                "directory": root,
+                "file": "sample.cc",
+                "arguments": ["clang++", format!("-DVALUE={value}"), "-c", "sample.cc"],
+            })
+        });
+        std::fs::write(&db_file, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let scope = ScopeFilter::new(root, vec![".".to_owned()], vec![]).unwrap();
+        let db = load_compile_commands(&db_file, &scope).unwrap();
+        let mut selected = db.selected_entries(false);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            unique_tu_command("sample.cc", Some(&selected[..1])).unwrap(),
+            Some(selected[0])
+        );
+        assert!(unique_tu_command("sample.cc", Some(&selected)).is_err());
+        selected.reverse();
+        assert!(unique_tu_command("sample.cc", Some(&selected)).is_err());
+    }
 
     #[test]
     fn streamed_target_digest_matches_canonical_arrays() {

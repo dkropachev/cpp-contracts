@@ -1,6 +1,6 @@
 //! Reviewed structural translation of the holder operations. Debug hooks
 //! have no ownership effect under the explicit intrusive-list premise.
-use super::{fail, Result};
+use super::{fail, lower::Provider, Result};
 use contracts_verify::ownership::{self, Action, Rule};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -156,6 +156,44 @@ fn returned(n: &Value) -> Result<&Value> {
     Ok(peel(&n["inner"][0]))
 }
 
+fn check_throw(gate: &Value, name: &str) -> Result<()> {
+    let method = super::lower::unique(gate, "CXXMethodDecl", name)?;
+    let [body, attr] = children(method).collect::<Vec<_>>()[..] else {
+        return Err(fail("missing non-returning exception provider"));
+    };
+    let rethrow = peel(&body["inner"][0]);
+    let call = peel(&rethrow["inner"][1]);
+    let member = &call["inner"][0];
+    let factory_name = member["name"]
+        .as_str()
+        .ok_or_else(|| fail("missing exception factory"))?;
+    let factory = super::lower::unique(gate, "CXXMethodDecl", factory_name)?;
+    if method["type"]["qualType"] != "void () const"
+        || attr["kind"] != "CXX11NoReturnAttr"
+        || body["kind"] != "CompoundStmt"
+        || inner(body).len() != 1
+        || !standard_call(rethrow, "rethrow_exception", 1)
+        || !this_call(call, factory_name)
+        || member["referencedMemberDecl"] != factory["id"]
+        || factory["type"]["qualType"] != "std::exception_ptr () const"
+    {
+        return Err(fail("unsupported ownership exception provider"));
+    }
+    let block = &factory["inner"][0];
+    if block["kind"] != "CompoundStmt" || inner(block).len() != 1 {
+        return Err(fail("unsupported exception factory body"));
+    }
+    let make = returned(&block["inner"][0])?;
+    let exception = peel(&make["inner"][1]);
+    if !standard_call(make, "make_exception_ptr", 1)
+        || exception["kind"] != "CXXTemporaryObjectExpr"
+        || !inner(exception).is_empty()
+    {
+        return Err(fail("unsupported exception construction"));
+    }
+    Ok(())
+}
+
 impl Policy {
     // A policy may select the shape of a helper, but cannot remove its proof or
     // redirect a call to a different declaration with the same spelling.
@@ -165,7 +203,7 @@ impl Policy {
         holder: &Value,
         templates: &[Value],
         selected: &BTreeMap<usize, (&Value, Option<Rule>)>,
-        terms: &BTreeMap<String, String>,
+        roles: &BTreeMap<&str, Provider>,
     ) -> Result<()> {
         let mut bindings = BTreeMap::new();
         let mut bind = |record: &Value, kind: &str, name: &str, expected: Option<Rule>| {
@@ -187,7 +225,6 @@ impl Policy {
             Ok(())
         };
         bind(holder, "FieldDecl", &self.pointer, None)?;
-        bind(gate, "FieldDecl", &self.counter, None)?;
         bind(gate, "CXXMethodDecl", &self.acquire, Some(Rule::Acquire))?;
         bind(holder, "CXXMethodDecl", &self.detach, Some(Rule::Detach))?;
         bind(holder, "CXXMethodDecl", &self.release, Some(Rule::Release))?;
@@ -195,12 +232,25 @@ impl Policy {
             bind(holder, "CXXMethodDecl", hook, Some(Rule::Preserve))?;
         }
         bind(gate, "CXXMethodDecl", &self.throw_closed, None)?;
-        for name in [&self.attempt, &self.leave, &self.closed] {
-            bind(gate, "CXXMethodDecl", name, None)?;
-            if !terms.contains_key(name) {
-                return Err(fail(format!("missing provider proof for {name}")));
+        let providers = [
+            ("FieldDecl", &self.counter, Provider::Counter),
+            ("CXXMethodDecl", &self.attempt, Provider::Attempt),
+            ("CXXMethodDecl", &self.leave, Provider::Leave),
+            ("CXXMethodDecl", &self.closed, Provider::Closed),
+        ];
+        for (kind, name, _) in providers {
+            bind(gate, kind, name, None)?;
+        }
+        for (_, name, role) in providers {
+            if roles.get(bindings[name].as_str()) != Some(&role) {
+                return Err(fail(format!("incorrect ownership provider for {name}")));
             }
         }
+        let acquire = super::lower::unique(gate, "CXXMethodDecl", &self.acquire)?;
+        if acquire["type"]["qualType"] != "void ()" {
+            return Err(fail("unsupported acquisition signature"));
+        }
+        check_throw(gate, &self.throw_closed)?;
 
         // Derive the coverage obligation from explicit owner operations and
         // factories in the live AST, including the constructor used by factories.
@@ -277,10 +327,14 @@ impl Policy {
 
     fn transfer(&self, expr: &Value, peer: &Value, actions: &mut Vec<Action>) -> Result<bool> {
         let rhs = peel(expr);
-        if member(rhs, &self.pointer) && refers_to(&rhs["inner"][0], peer) {
+        if peer["type"]["qualType"] == format!("const {} &", self.record)
+            && member(rhs, &self.pointer)
+            && refers_to(&rhs["inner"][0], peer)
+        {
             actions.push(Action::CopyPeer);
             Ok(false)
-        } else if call(rhs, &self.detach)
+        } else if peer["type"]["qualType"] == format!("{} &&", self.record)
+            && call(rhs, &self.detach)
             && standard_call(receiver(rhs), "move", 1)
             && refers_to(&receiver(rhs)["inner"][1], peer)
         {
@@ -407,6 +461,9 @@ impl Policy {
                 (None, []) if rhs["kind"] == "CXXNullPtrLiteralExpr" => actions.push(Clear),
                 (Some(p), [acquire, hook])
                     if unary(rhs, "&")
+                        && p["type"]["qualType"]
+                            .as_str()
+                            .is_some_and(|ty| ty.ends_with(" &"))
                         && refers_to(&rhs["inner"][0], p)
                         && call(acquire, &self.acquire)
                         && self.own_pointer(receiver(acquire))
@@ -582,6 +639,7 @@ pub(super) fn lower(
     gate: &Value,
     templates: &[Value],
     header: &Path,
+    roles: &BTreeMap<&str, Provider>,
     terms: &mut BTreeMap<String, String>,
 ) -> Result<Effects> {
     let policy: Policy = serde_json::from_str(policy_json)?;
@@ -622,7 +680,7 @@ pub(super) fn lower(
             return Err(fail("duplicate ownership requirement"));
         }
     }
-    policy.validate_bindings(gate, holder, templates, &selected, terms)?;
+    policy.validate_bindings(gate, holder, templates, &selected, roles)?;
     let mut effects = Effects::new();
     for (line, (node, rule)) in selected {
         if let Some(rule) = rule {

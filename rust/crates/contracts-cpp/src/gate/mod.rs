@@ -288,7 +288,7 @@ fn verify_source(root: &Path, profile: &str, observer: Option<&Value>) -> Result
         "ownership_premises": [
             "Each nonempty holder owns one registration. Copy has spare capacity even while closing.",
             "Intrusive debug hooks preserve the represented pointer and count.",
-            "Exchange clears its source. Enter rejects closed admission and reports the gate exception.",
+            "Exchange clears its source. The exception factory and any override supply the gate exception without changing ownership or the count.",
             "Optional construction and moves transfer the represented registration without loss."
         ],
         "assumptions": [

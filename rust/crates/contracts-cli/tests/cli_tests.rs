@@ -2155,11 +2155,16 @@ int c_sample(int x);
                    "target_id":"clang:sample"}
     }]});
     fs::write(root.join("contracts/expectations.json"), inventory.to_string()).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_contracts"))
-        .current_dir(tmp.path())
-        .args(["--root", "project", "--container", "never", "expectations", "validate"])
-        .output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let output = contracts_antt::run_command_isolated(
+        Path::new(env!("CARGO_BIN_EXE_contracts")),
+        &["--root", "project", "--container", "never", "expectations", "validate"].map(String::from),
+        tmp.path(),
+        &[],
+        false,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(output.exit_code, Some(0), "{output:?}");
+    let report: Value = serde_json::from_str(&output.stdout).unwrap();
     assert_eq!(report["assessment"]["adequacy"]["non_vacuous"], 1);
 }

@@ -628,7 +628,10 @@ fn extract_live_profile<'a>(
             &active_targets,
         );
         let status = child.wait().map_err(fail)?;
-        let mut summaries = extraction.map_err(fail)?.summaries;
+        let mut summaries = extraction
+            .map_err(fail)?
+            .with_streamed_abi(&batch.flags)
+            .summaries;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             return Err(fail(format!(

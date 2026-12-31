@@ -14,6 +14,8 @@ namespace contracts_gate_providers {
     using ::std::make_optional;
     using ::std::move;
     using ::std::nullopt;
+    using ::std::rethrow_exception;
+    using ::std::make_exception_ptr;
 }
 "#;
 
@@ -28,10 +30,10 @@ fn check_standard_calls(gate: &Value, providers: &Value) -> Result<()> {
                 let Some((name, id)) = target["name"].as_str().zip(target["id"].as_str()) else {
                     return Err(fail("unresolved standard using declaration"));
                 };
-                let kind = if name == "nullopt" {
-                    "VarDecl"
-                } else {
-                    "FunctionTemplateDecl"
+                let kind = match name {
+                    "nullopt" => "VarDecl",
+                    "rethrow_exception" => "FunctionDecl",
+                    _ => "FunctionTemplateDecl",
                 };
                 if target["kind"] != kind
                     || using.and_then(|n| n.strip_prefix("::std::")) != Some(name)
@@ -46,14 +48,17 @@ fn check_standard_calls(gate: &Value, providers: &Value) -> Result<()> {
     fn check(node: &Value, bindings: &BTreeSet<(&str, &str)>) -> Result<()> {
         if node["kind"] == "DeclRefExpr" {
             let decl = &node["referencedDecl"];
-            if decl["name"] == "nullopt"
-                && !decl["id"]
+            if let Some(name @ ("nullopt" | "rethrow_exception")) = decl["name"].as_str() {
+                if !decl["id"]
                     .as_str()
-                    .is_some_and(|id| bindings.contains(&("nullopt", id)))
-            {
-                return Err(fail("unverified std::nullopt declaration"));
+                    .is_some_and(|id| bindings.contains(&(name, id)))
+                {
+                    return Err(fail(format!("unverified std::{name} declaration")));
+                }
             }
-            if let Some(name @ ("exchange" | "make_optional" | "move")) = decl["name"].as_str() {
+            if let Some(name @ ("exchange" | "make_optional" | "move" | "make_exception_ptr")) =
+                decl["name"].as_str()
+            {
                 let found = &node["foundReferencedDecl"];
                 if decl["kind"] != "FunctionDecl"
                     || found["kind"] != "FunctionTemplateDecl"
@@ -192,15 +197,44 @@ const COUNT: &str = "(cell (literal 16))";
 const TAG: &str = "(cell (literal 56))";
 const EMPTY: &str = "(negate (nonzero (cell (literal 16))))";
 
+const READ_CLOSED: &str = "return(call(engaged(stopped(this))))";
+const OPENED: &str = "declare(local(not(call(engaged(stopped(this))))))";
+const ENTER_IF_OPEN: &str = "if(opened,block(inc(count(this))))";
+const RETURN_OPENED: &str = "return(opened)";
+const DECREMENT: &str = "dec(count(this))";
+const SIGNAL_IF_DRAINED: &str = "if(and(not(nonzero(count(this))),call(engaged(stopped(this)))),block(call(signal(op(arrow,stopped(this))))))";
+
+// Match the full program of a checked method. A policy's spelling cannot
+// turn an observer into a provider of a state-changing operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Provider {
+    Counter,
+    Attempt,
+    Closed,
+    Leave,
+}
+
+impl Provider {
+    fn classify(statements: &[String]) -> Option<Self> {
+        let statements = statements.iter().map(String::as_str).collect::<Vec<_>>();
+        match statements.as_slice() {
+            [READ_CLOSED] => Some(Self::Closed),
+            [OPENED, ENTER_IF_OPEN, RETURN_OPENED] => Some(Self::Attempt),
+            [DECREMENT, SIGNAL_IF_DRAINED] => Some(Self::Leave),
+            _ => None,
+        }
+    }
+}
+
 fn translate(shape: &str) -> Result<String> {
     let code = match shape {
         "return(count(this))" => format!("finish 1 {COUNT} (literal 0)"),
-        "return(call(engaged(stopped(this))))" => format!("finish 1 {TAG} (literal 0)"),
-        "declare(local(not(call(engaged(stopped(this))))))" => format!("write (literal 4) (negate {TAG})"),
-        "if(opened,block(inc(count(this))))" => format!("branch (cell (literal 4)) (write (literal 16) (add 18446744073709551616 {COUNT} (literal 1))) skip"),
-        "return(opened)" => "finish 1 (cell (literal 4)) (literal 0)".into(),
-        "dec(count(this))" => format!("write (literal 16) (subtract 18446744073709551616 {COUNT} (literal 1))"),
-        "if(and(not(nonzero(count(this))),call(engaged(stopped(this)))),block(call(signal(op(arrow,stopped(this))))))" =>
+        READ_CLOSED => format!("finish 1 {TAG} (literal 0)"),
+        OPENED => format!("write (literal 4) (negate {TAG})"),
+        ENTER_IF_OPEN => format!("branch (cell (literal 4)) (write (literal 16) (add 18446744073709551616 {COUNT} (literal 1))) skip"),
+        RETURN_OPENED => "finish 1 (cell (literal 4)) (literal 0)".into(),
+        DECREMENT => format!("write (literal 16) (subtract 18446744073709551616 {COUNT} (literal 1))"),
+        SIGNAL_IF_DRAINED =>
             format!("branch (select {EMPTY} {TAG} (literal 0)) ({SIGNAL}) skip"),
         ASSERT_OPEN => format!("assertion (negate {TAG})"),
         "op(assign,stopped(this),CallExpr(optional,promise))" =>
@@ -275,6 +309,11 @@ pub(super) fn lower(
         return Err(fail("unexpected gate field types"));
     }
     let mut terms = BTreeMap::new();
+    let mut roles = BTreeMap::new();
+    let count_id = count["id"]
+        .as_str()
+        .ok_or_else(|| fail("missing counter declaration ID"))?;
+    roles.insert(count_id, Provider::Counter);
     for anchor in &pilot.required_anchors {
         let method = unique(&gate, "CXXMethodDecl", &anchor.name)?;
         let signature = match anchor.name.as_str() {
@@ -302,10 +341,27 @@ pub(super) fn lower(
             stopped,
             opened,
         };
-        let mut statements = children(body)
+        let shapes = children(body)
             .iter()
-            .map(|s| translate(&env.shape(s)?))
+            .map(|s| env.shape(s))
             .collect::<Result<Vec<_>>>()?;
+        let mut statements = shapes
+            .iter()
+            .map(|s| translate(s))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(role) = Provider::classify(&shapes) {
+            if !cfg
+                .contracts
+                .iter()
+                .any(|c| c.name == anchor.name && !c.theorems.is_empty())
+            {
+                return Err(fail("missing provider theorems"));
+            }
+            let id = method["id"]
+                .as_str()
+                .ok_or_else(|| fail("missing provider declaration ID"))?;
+            roles.insert(id, role);
+        }
         if anchor.name == "leave" {
             statements.push("finish 1 (literal 0) (literal 0)".into());
         }
@@ -316,6 +372,6 @@ pub(super) fn lower(
             .ok_or_else(|| fail("empty gate method"))?;
         terms.insert(anchor.name.clone(), term);
     }
-    let effects = super::owner::lower(policy_json, &gate, &templates, header, &mut terms)?;
+    let effects = super::owner::lower(policy_json, &gate, &templates, header, &roles, &mut terms)?;
     Ok((terms, effects))
 }

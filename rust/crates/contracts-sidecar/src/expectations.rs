@@ -11,9 +11,11 @@ use std::{
 };
 
 pub fn inventory(root: &Path) -> Result<Inventory, String> {
-    let path = strict_contained_path(root, MANIFEST).map_err(|e| e.to_string())?;
-    let data = read_regular_to_string(&path).map_err(|e| e.to_string())?;
-    let inv: Inventory = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+    ReviewBindings::default().inventory(root)
+}
+
+fn parse_inventory(data: &str) -> Result<Inventory, String> {
+    let inv: Inventory = serde_json::from_str(data).map_err(|e| e.to_string())?;
     let mut ids = BTreeSet::new();
     if inv.expectations.is_empty()
         || inv.repository.split('/').count() != 2
@@ -59,7 +61,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
 #[derive(Default)]
 pub struct ReviewBindings {
     sidecars: BTreeMap<String, SidecarBindings>,
-    evidence: BTreeMap<String, String>,
+    inputs: BTreeMap<String, String>,
 }
 
 struct SidecarBindings {
@@ -112,6 +114,27 @@ impl SidecarBindings {
 }
 
 impl ReviewBindings {
+    pub fn inventory(&mut self, root: &Path) -> Result<Inventory, String> {
+        parse_inventory(&self.read_input(root, MANIFEST)?)
+    }
+
+    /// Pin the same bytes the caller parses, and compare them with the
+    /// checkout again after proof and review.
+    pub fn read_input(&mut self, root: &Path, file: &str) -> Result<String, String> {
+        let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
+        let text = read_regular_to_string(&path).map_err(|err| err.to_string())?;
+        self.record(file, contracts_schema::sha256_bytes(text.as_bytes()))?;
+        Ok(text)
+    }
+
+    pub fn record(&mut self, file: &str, hash: String) -> Result<(), String> {
+        if self.inputs.get(file).is_some_and(|prior| *prior != hash) {
+            return Err(format!("{file} changed during assessment"));
+        }
+        self.inputs.insert(file.to_owned(), hash);
+        Ok(())
+    }
+
     pub fn function_identity(
         &mut self,
         e: &Expectation,
@@ -160,7 +183,7 @@ impl ReviewBindings {
                 return Err(format!("{} requires independent evidence", e.id));
             }
             use std::collections::btree_map::Entry;
-            let hash = match self.evidence.entry(file.clone()) {
+            let hash = match self.inputs.entry(file.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
@@ -188,7 +211,7 @@ impl ReviewBindings {
             .sidecars
             .iter()
             .map(|(file, parsed)| (file, &parsed.sha256));
-        for (file, hash) in bindings.chain(&self.evidence) {
+        for (file, hash) in bindings.chain(&self.inputs) {
             let path = strict_contained_path(root, file).map_err(|err| err.to_string())?;
             if sha256_file(&path).map_err(|err| err.to_string())? != *hash {
                 return Err(format!("{file} changed during assessment"));
@@ -379,5 +402,31 @@ int c_first(int x);
         .unwrap();
         assert!(index.verify_live(root).is_err());
         assert_ne!(digest(root, "org/project", &first).unwrap(), hash);
+    }
+    #[test]
+    fn manifest_and_config_are_rechecked_after_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("contracts")).unwrap();
+        let config = "contracts.toml";
+        let manifest = serde_json::json!({
+            "repository":"org/project","expectations":[{
+                "id":"retain","behavior":"retain input","profiles":["dev"],"evidence":["spec.md"],
+                "assumptions":[],"exclusions":[],"trigger":"true","property":"result == x",
+                "binding":{"kind":"function","source":"sum.cc","sidecar":"sum.cc.contracts.hpp","target_id":"clang:first"},
+                "required_mutations":[],"require_executable":false
+            }]
+        }).to_string();
+        std::fs::write(root.join(MANIFEST), &manifest).unwrap();
+        std::fs::write(root.join(config), "schema_version=1").unwrap();
+        let mut live = ReviewBindings::default();
+        live.inventory(root).unwrap();
+        live.read_input(root, config).unwrap();
+        live.verify_live(root).unwrap();
+        std::fs::write(root.join(MANIFEST), format!("{manifest} ")).unwrap();
+        assert!(live.verify_live(root).is_err());
+        std::fs::write(root.join(MANIFEST), manifest).unwrap();
+        std::fs::write(root.join(config), "schema_version=2").unwrap();
+        assert!(live.verify_live(root).is_err());
     }
 }

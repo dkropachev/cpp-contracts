@@ -26,6 +26,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
+/// Streamed JSON omits Clang's TargetInfo. Limit the fixed-width model to
+/// LP64 Linux targets with 32-bit int. Do not infer widths from a profile ID.
+pub fn check_streamed_abi(flags: &[String]) -> Result<(), CppFrontendError> {
+    let mut args = flags.iter().map(String::as_str);
+    while let Some(flag) = args.next() {
+        let triple = if matches!(flag, "-target" | "--target") {
+            Some(args.next().unwrap_or_default())
+        } else {
+            flag.strip_prefix("--target=")
+                .or_else(|| flag.strip_prefix("-target="))
+        };
+        if let Some(triple) = triple {
+            let supported = triple.split_once('-').is_some_and(|(arch, platform)| {
+                matches!(arch, "x86_64" | "aarch64")
+                    && matches!(
+                        platform,
+                        "unknown-linux-gnu"
+                            | "pc-linux-gnu"
+                            | "linux-gnu"
+                            | "unknown-linux-musl"
+                            | "linux-musl"
+                    )
+            });
+            if !supported {
+                return Err(CppFrontendError::Ir(format!(
+                    "unsupported streamed target ABI: {triple}"
+                )));
+            }
+        } else if matches!(
+            flag,
+            "-m16" | "-m32" | "-mx32" | "-arch" | "-triple" | "-cc1" | "--config"
+        ) || flag.starts_with("-mabi=")
+            || flag.starts_with("--config=")
+            || flag.starts_with('@')
+            || flag.starts_with("-Xclang=-triple")
+        {
+            return Err(CppFrontendError::Ir(format!(
+                "unmodeled streamed ABI option: {flag}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // The cross-TU index and sidecar matches can refer to the same declaration.
 // Share compact bytes only for bodies which can be lowered without TU context.
 #[derive(Debug, PartialEq, Eq)]
@@ -3274,6 +3318,31 @@ pub struct ExtractionOutput {
     pub cross_tu_defs: CrossTuDefIndex,
 }
 
+impl ExtractionOutput {
+    /// Keep structural exit facts on unsupported ABIs, but never pass their
+    /// bodies to semantic lowering, including through a cross-TU link.
+    pub fn with_streamed_abi(mut self, flags: &[String]) -> Self {
+        if let Err(error) = check_streamed_abi(flags) {
+            let definitions = self
+                .cross_tu_defs
+                .by_mangled
+                .values_mut()
+                .chain(self.cross_tu_defs.by_qname_sig.values_mut())
+                .flatten()
+                .map(|d| &mut d.summary);
+            for summary in self.summaries.values_mut().chain(definitions) {
+                if let Some(live) = &mut summary.functional.definition {
+                    *live = std::sync::Arc::new(LiveDefinition {
+                        qualified_name: live.qualified_name.clone(),
+                        body: Err(error.to_string()),
+                    });
+                }
+            }
+        }
+        self
+    }
+}
+
 fn advance_loc_and_collect_candidates(
     loc: &Value,
     cur_file: &mut String,
@@ -4325,6 +4394,25 @@ pub fn extract_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_integer_model_refuses_unknown_target_widths() {
+        for flags in [
+            vec!["--target=msp430-unknown-elf"],
+            vec!["-target", "avr"],
+            vec!["--target=x86_64-unknown-linux-gnu", "-m32"],
+            vec!["-mx32"],
+            vec!["-Xclang", "-triple", "-Xclang", "avr"],
+            vec!["@compiler.rsp"],
+        ] {
+            assert!(
+                check_streamed_abi(&flags.into_iter().map(String::from).collect::<Vec<_>>())
+                    .is_err()
+            );
+        }
+        assert!(check_streamed_abi(&["--target=aarch64-unknown-linux-gnu".into()]).is_ok());
+        assert!(check_streamed_abi(&["-target".into(), "x86_64-linux-gnu".into()]).is_ok());
+    }
 
     fn target_block(
         name: &str,

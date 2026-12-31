@@ -2415,15 +2415,19 @@ int c_pick(int x, int y);
         .unwrap()
         .target_blocks
         .remove(0);
-        let ast = std::process::Command::new("clang++")
-            .args(["-fsyntax-only", "-Xclang", "-ast-dump=json"])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(ast.status.success());
+        let ast = contracts_antt::run_command_isolated(
+            std::path::Path::new("clang++"),
+            &["-fsyntax-only".into(), "-Xclang".into(), "-ast-dump=json".into(), "pick.cc".into()],
+            root.path(),
+            &[],
+            false,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(ast.exit_code, Some(0), "{ast:?}");
         let summary = contracts_frontend_cpp::exits::extract_from_reader(
             root.path(),
-            &ast.stdout[..],
+            ast.stdout.as_bytes(),
             &[&target],
         )
         .unwrap()

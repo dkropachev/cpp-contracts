@@ -218,6 +218,24 @@ pub fn run_gate<W1: Write, W2: Write>(
     if let Some(ref c) = cfg {
         req.require_seastar_registry = c.project.name == "seastar";
         req.declared_profiles = c.profiles.clone();
+        for pid in c.profiles.keys() {
+            let path = if let Some(dir) = &args.cmake_build_dir {
+                contracts_schema::strict_contained_path(dir, &format!("{pid}/compile_commands.json"))
+            } else if let Some(db) = &args.compile_commands {
+                contracts_schema::reject_symlink_ancestors(db, None).map(|_| db.clone())
+            } else {
+                break;
+            };
+            match path.map_err(|e| e.to_string())
+                .and_then(|p| p.canonicalize().map_err(|e| e.to_string()))
+            {
+                Ok(path) => { req.expectation_databases.insert(pid.clone(), path); }
+                Err(e) => {
+                    let _ = writeln!(err, "contracts gate: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
         req.source_roots = c.project.source_roots.clone();
         req.exclude_prefixes = c.project.exclude_prefixes.clone();
         req.boundary_registry_path = Some(contracts_root.join(&c.boundaries.registry));

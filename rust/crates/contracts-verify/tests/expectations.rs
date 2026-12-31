@@ -1,5 +1,5 @@
 use contracts_schema::expectations::{Binding, Expectation};
-use contracts_verify::expectations::{check, mutate, CompilationInputs, ScalarError};
+use contracts_verify::expectations::{check, CompilationInputs, ScalarError};
 use std::fs;
 
 fn example() -> (tempfile::TempDir, Expectation) {
@@ -120,13 +120,13 @@ fn mutation_requires_checked_behavioral_refutation() {
     let (repo, e) = example();
     fs::write(repo.path().join("edit.json"), "{").unwrap();
     assert!(matches!(
-        mutate(repo.path(), &e, "dev", &[], "edit.json"),
+        CompilationInputs::default().mutate(repo.path(), &e, "dev", &[], "edit.json"),
         Err(ScalarError::Invalid(_))
     ));
     let run = |after: &str| {
         let edit = serde_json::json!({"before":"return x;","after":after});
         fs::write(repo.path().join("edit.json"), edit.to_string()).unwrap();
-        mutate(repo.path(), &e, "dev", &[], "edit.json")
+        CompilationInputs::default().mutate(repo.path(), &e, "dev", &[], "edit.json")
     };
     let detected = run("return 0;").unwrap();
     assert!(detected["counterexample"].is_object());
@@ -301,10 +301,55 @@ fn grouped_extraction_keeps_distinct_goals() {
     tautology.id = "tautological".into();
     tautology.property = "x > 0".into();
     let results =
-        contracts_verify::expectations::check_group(root, &[&e, &tautology], "dev", &[], false);
+        CompilationInputs::default().check_group(root, &[&e, &tautology], "dev", &[], false);
     let first = results[&e.id].as_ref().unwrap();
     let second = results[&tautology.id].as_ref().unwrap();
     assert!(first.gaps.is_empty());
     assert!(first.non_vacuous && !second.non_vacuous);
     assert_ne!(first.evidence["cfg"], second.evidence["cfg"]);
+}
+
+#[test]
+fn assessment_rechecks_original_and_mutated_translation_unit_inputs() {
+    let (repo, e) = example();
+    let root = repo.path();
+    let source = root.join("limit.cc");
+    let db = root.join("compile_commands.json");
+    let header = root.join("limit.h");
+    let mutant_header = root.join("mutant.h");
+    let edit = root.join("edit.json");
+    fs::write(
+        &source,
+        "int limit(int x) { return x; }\n#include \"limit.h\"\n",
+    )
+    .unwrap();
+    fs::write(&header, "#define OFFSET 3\n").unwrap();
+    fs::write(&mutant_header, "#define REPLACEMENT 0\n").unwrap();
+    fs::write(
+        &db,
+        serde_json::json!([{"directory":root,"file":source,"arguments":["clang++","-c",source]}])
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(&edit,serde_json::json!({"before":"return x;", "after":"\n#include \"mutant.h\"\nreturn REPLACEMENT;"}).to_string()).unwrap();
+    let config = serde_json::from_value(serde_json::json!({"std":"c++20","mode":"dev"})).unwrap();
+    let mut inputs = CompilationInputs::default();
+    let flags = inputs
+        .profile_flags(root, &e, "dev", &config, Some(&db), None)
+        .unwrap();
+    let group = inputs.check_group(root, &[&e], "dev", &flags, false);
+    assert!(group[&e.id].as_ref().unwrap().gaps.is_empty());
+    inputs.mutate(root, &e, "dev", &flags, "edit.json").unwrap();
+    inputs.verify_live().unwrap();
+    for path in [&source, &header, &db, &mutant_header, &edit] {
+        let saved = fs::read(path).unwrap();
+        fs::write(path, "changed").unwrap();
+        assert!(
+            inputs.verify_live().is_err(),
+            "missed drift in {}",
+            path.display()
+        );
+        fs::write(path, saved).unwrap();
+    }
+    inputs.verify_live().unwrap();
 }

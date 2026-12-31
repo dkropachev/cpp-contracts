@@ -34,9 +34,47 @@ impl From<String> for ScalarError {
 #[derive(Default)]
 pub struct CompilationInputs {
     databases: BTreeMap<PathBuf, CompileDatabase>,
+    files: BTreeMap<PathBuf, (PathBuf, String)>,
 }
 
 impl CompilationInputs {
+    /// Record the exact bytes consumed by this assessment. System headers
+    /// may be symlinks, so retain both their spelling and resolved location.
+    pub fn record(&mut self, path: &Path, hash: &str) -> Result<(), String> {
+        use std::collections::btree_map::Entry;
+        let absolute = std::path::absolute(path).map_err(|err| err.to_string())?;
+        let resolved = absolute.canonicalize().map_err(|err| err.to_string())?;
+        match self.files.entry(absolute) {
+            Entry::Occupied(entry) => {
+                let (previous, digest) = entry.get();
+                if previous != &resolved || digest != hash {
+                    return Err(format!("{} changed during assessment", path.display()));
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((resolved, hash.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run after the last proof and mutation, including those on other TUs.
+    pub fn verify_live(&self) -> Result<(), String> {
+        for (path, (resolved, hash)) in &self.files {
+            if path.canonicalize().map_err(|err| err.to_string())? != *resolved
+                || sha256_file(resolved).map_err(|err| err.to_string())? != *hash
+            {
+                return Err(format!("{} changed during assessment", path.display()));
+            }
+        }
+        for (path, db) in &self.databases {
+            if sha256_file(path).map_err(|err| err.to_string())? != db.sha256 {
+                return Err(format!("{} changed during assessment", path.display()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn profile_flags(
         &mut self,
         root: &Path,
@@ -61,7 +99,10 @@ impl CompilationInputs {
                 "unsupported feature profile".into(),
             ));
         }
-        let mode = config.mode.as_deref().unwrap_or_default();
+        let mode = config
+            .mode
+            .as_deref()
+            .unwrap_or_else(|| profile.rsplit_once('-').map_or("dev", |(_, mode)| mode));
         if !matches!(mode, "debug" | "dev" | "release" | "") {
             return Err(ScalarError::Unsupported(
                 "unsupported compilation mode".into(),
@@ -134,12 +175,15 @@ struct TranslationUnit {
 }
 
 fn extract(
+    inputs: &mut CompilationInputs,
     root: &Path,
     group: &[&Expectation],
     profile: &str,
     flags: &[String],
     mutation: Option<&str>,
 ) -> Result<TranslationUnit, ScalarError> {
+    contracts_frontend_cpp::exits::check_streamed_abi(flags)
+        .map_err(|e| ScalarError::Unsupported(e.to_string()))?;
     let root = std::path::absolute(root).map_err(|err| err.to_string())?;
     let root = root.as_path();
     let Some(Expectation {
@@ -155,6 +199,7 @@ fn extract(
     let spec = strict_contained_path(root, sidecar).map_err(|err| err.to_string())?;
     let text = read_regular_to_string(&spec).map_err(|err| err.to_string())?;
     let sc = parse_sidecar_str(sidecar, &text, Some(source)).map_err(|err| err.to_string())?;
+    inputs.record(&spec, &sc.sha256)?;
     let mut ids = BTreeSet::new();
     for e in group {
         match &e.binding {
@@ -181,12 +226,14 @@ fn extract(
         }
     }
     let before = sha256_file(&src).map_err(|err| err.to_string())?;
+    inputs.record(&src, &before)?;
     use contracts_exec::llvm_ir::extract::{
         compiler_command, discover_compiler, probe_compiler_identity,
     };
     let compiler =
         probe_compiler_identity(&discover_compiler("clang++").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    inputs.record(Path::new(&compiler.binary_path), &compiler.binary_sha256)?;
     let mut cmd = compiler_command(&compiler);
     let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let depfile = temp.path().join("depfile");
@@ -253,7 +300,9 @@ fn extract(
             return Err(ScalarError::Invalid(format!("unresolved dependency {dep}")));
         }
         let resolved = path.canonicalize().map_err(|e| e.to_string())?;
-        closure.insert(dep, sha256_file(&resolved).map_err(|e| e.to_string())?);
+        let digest = sha256_file(&resolved).map_err(|e| e.to_string())?;
+        inputs.record(path, &digest)?;
+        closure.insert(dep, digest);
     }
     if !found {
         return Err(ScalarError::Invalid(
@@ -387,31 +436,37 @@ pub fn check(
     flags: &[String],
     prove: bool,
 ) -> Result<ScalarCheck, ScalarError> {
-    let unit = extract(root, &[e], profile, flags, None)?;
-    check_cfg(unit.lower(e, profile)?, e, prove)
+    let mut inputs = CompilationInputs::default();
+    let unit = extract(&mut inputs, root, &[e], profile, flags, None)?;
+    let result = check_cfg(unit.lower(e, profile)?, e, prove)?;
+    inputs.verify_live()?;
+    Ok(result)
 }
 
-/// Extract each unchanged translation unit once. The distinct expectation
-/// inputs still receive separate sealed CFGs, conditions and kernel receipts.
-pub fn check_group(
-    root: &Path,
-    group: &[&Expectation],
-    profile: &str,
-    flags: &[String],
-    prove: bool,
-) -> BTreeMap<String, Result<ScalarCheck, ScalarError>> {
-    let unit = extract(root, group, profile, flags, None);
-    group
-        .iter()
-        .map(|e| {
-            let checked = unit
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|unit| unit.lower(e, profile))
-                .and_then(|cfg| check_cfg(cfg, e, prove));
-            (e.id.clone(), checked)
-        })
-        .collect()
+impl CompilationInputs {
+    /// Extract each unchanged translation unit once. The distinct expectation
+    /// inputs still receive separate sealed CFGs, conditions and kernel receipts.
+    pub fn check_group(
+        &mut self,
+        root: &Path,
+        group: &[&Expectation],
+        profile: &str,
+        flags: &[String],
+        prove: bool,
+    ) -> BTreeMap<String, Result<ScalarCheck, ScalarError>> {
+        let unit = extract(self, root, group, profile, flags, None);
+        group
+            .iter()
+            .map(|e| {
+                let checked = unit
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|unit| unit.lower(e, profile))
+                    .and_then(|cfg| check_cfg(cfg, e, prove));
+                (e.id.clone(), checked)
+            })
+            .collect()
+    }
 }
 
 fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarCheck, ScalarError> {
@@ -535,83 +590,91 @@ fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarChe
     Ok(report)
 }
 
-/// Run after the unchanged source and contract have passed. An implementation
-/// mutant must falsify the expectation itself, not merely an auxiliary clause.
-pub fn mutate(
-    root: &Path,
-    e: &Expectation,
-    profile: &str,
-    flags: &[String],
-    path: &str,
-) -> Result<Value, ScalarError> {
-    use contracts_sidecar::{parse_contract_expr, ClausePhase};
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Edit {
-        before: String,
-        after: String,
-    }
-    let Binding::Function { source, .. } = &e.binding else {
-        return Err(ScalarError::Unsupported(
-            "unsupported transition mutation".into(),
-        ));
-    };
-    let read = |name: &str| {
-        strict_contained_path(root, name)
-            .and_then(|p| read_regular_to_string(&p))
-            .map_err(|e| e.to_string())
-    };
-    let edit: Edit = serde_json::from_str(&read(path)?).map_err(|e| e.to_string())?;
-    let original = read(source)?;
-    if edit.before.is_empty()
-        || edit.before == edit.after
-        || original.matches(&edit.before).count() != 1
-    {
-        return Err(ScalarError::Invalid("stale or ambiguous mutation".into()));
-    }
-    let changed = original.replacen(&edit.before, &edit.after, 1);
-    let mut cfg = extract(root, &[e], profile, flags, Some(&changed))?.lower(e, profile)?;
-    if !total(&cfg) {
-        return Err(ScalarError::Unsupported(
-            "unsupported mutant control flow".into(),
-        ));
-    }
-    let env = build_contract_env_from_cfg(&cfg);
-    cfg.contract.requires = e
-        .assumptions
-        .iter()
-        .chain([&e.trigger])
-        .map(|p| parse_contract_expr(p, ClausePhase::Requires, &env).map_err(|err| err.to_string()))
-        .collect::<Result<_, _>>()?;
-    cfg.contract.ensures =
-        vec![parse_contract_expr(&e.property, ClausePhase::Ensures, &env)
-            .map_err(|e| e.to_string())?];
-    let cfg = cfg.seal().map_err(|e| e.to_string())?;
-    let report =
-        verify_cfg_function(&cfg, &VcVerifyOptions::default()).map_err(|e| e.to_string())?;
-    if !report.unsupported_constructs.is_empty() || !report.unknown_reasons.is_empty() {
-        return Err(ScalarError::Unsupported(
-            "unsupported mutant verification".into(),
-        ));
-    }
-    for r in &report.vc_results {
-        if r.vc.kind != VcKind::Postcondition && !r.outcome.is_proved() {
-            return Err(ScalarError::Failed(
-                "mutant safety obligations incomplete".into(),
+impl CompilationInputs {
+    /// Run after the unchanged source and contract have passed. An implementation
+    /// mutant must falsify the expectation itself, not merely an auxiliary clause.
+    pub fn mutate(
+        &mut self,
+        root: &Path,
+        e: &Expectation,
+        profile: &str,
+        flags: &[String],
+        path: &str,
+    ) -> Result<Value, ScalarError> {
+        use contracts_sidecar::{parse_contract_expr, ClausePhase};
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Edit {
+            before: String,
+            after: String,
+        }
+        let Binding::Function { source, .. } = &e.binding else {
+            return Err(ScalarError::Unsupported(
+                "unsupported transition mutation".into(),
+            ));
+        };
+        let mut read = |name: &str| -> Result<String, String> {
+            let file = strict_contained_path(root, name).map_err(|e| e.to_string())?;
+            let text = read_regular_to_string(&file).map_err(|e| e.to_string())?;
+            self.record(&file, &contracts_schema::sha256_bytes(text.as_bytes()))?;
+            Ok(text)
+        };
+        let edit: Edit = serde_json::from_str(&read(path)?).map_err(|e| e.to_string())?;
+        let original = read(source)?;
+        if edit.before.is_empty()
+            || edit.before == edit.after
+            || original.matches(&edit.before).count() != 1
+        {
+            return Err(ScalarError::Invalid("stale or ambiguous mutation".into()));
+        }
+        let changed = original.replacen(&edit.before, &edit.after, 1);
+        let mut cfg =
+            extract(self, root, &[e], profile, flags, Some(&changed))?.lower(e, profile)?;
+        if !total(&cfg) {
+            return Err(ScalarError::Unsupported(
+                "unsupported mutant control flow".into(),
             ));
         }
-    }
-    for r in &report.vc_results {
-        if let VcOutcome::Refuted(cex) = &r.outcome {
-            if r.vc.kind == VcKind::Postcondition && verify_counterexample_against_vc(&r.vc, cex) {
-                return Ok(
-                    json!({"mutant":path,"source_sha256":contracts_schema::sha256_bytes(changed.as_bytes()),
-                    "cfg":report.cfg_fingerprint,"obligation":r.vc,"counterexample":cex}),
-                );
+        let env = build_contract_env_from_cfg(&cfg);
+        cfg.contract.requires = e
+            .assumptions
+            .iter()
+            .chain([&e.trigger])
+            .map(|p| {
+                parse_contract_expr(p, ClausePhase::Requires, &env).map_err(|err| err.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        cfg.contract.ensures = vec![parse_contract_expr(&e.property, ClausePhase::Ensures, &env)
+            .map_err(|e| e.to_string())?];
+        let cfg = cfg.seal().map_err(|e| e.to_string())?;
+        let report =
+            verify_cfg_function(&cfg, &VcVerifyOptions::default()).map_err(|e| e.to_string())?;
+        if !report.unsupported_constructs.is_empty() || !report.unknown_reasons.is_empty() {
+            return Err(ScalarError::Unsupported(
+                "unsupported mutant verification".into(),
+            ));
+        }
+        for r in &report.vc_results {
+            if r.vc.kind != VcKind::Postcondition && !r.outcome.is_proved() {
+                return Err(ScalarError::Failed(
+                    "mutant safety obligations incomplete".into(),
+                ));
             }
         }
+        for r in &report.vc_results {
+            if let VcOutcome::Refuted(cex) = &r.outcome {
+                if r.vc.kind == VcKind::Postcondition
+                    && verify_counterexample_against_vc(&r.vc, cex)
+                {
+                    return Ok(
+                        json!({"mutant":path,"source_sha256":contracts_schema::sha256_bytes(changed.as_bytes()),
+                    "cfg":report.cfg_fingerprint,"obligation":r.vc,"counterexample":cex}),
+                    );
+                }
+            }
+        }
+        Err(ScalarError::Failed("mutation survived".into()))
     }
-    Err(ScalarError::Failed("mutation survived".into()))
 }
 
 #[derive(Debug, serde::Serialize)]

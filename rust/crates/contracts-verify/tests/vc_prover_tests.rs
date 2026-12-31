@@ -122,6 +122,36 @@ fn attach_clauses(
     *cfg = cfg.clone().seal().expect("cfg seal succeeded");
 }
 
+#[test]
+fn vcgen_limits_inlined_ssa_growth_on_a_single_path() {
+    let source = format!(
+        "unsigned twice(unsigned x) {{ unsigned v = x; {} return v; }}\n",
+        "v = v + v; ".repeat(24)
+    );
+    let lowered = lower_cpp_snippet(&source, CfgLowerOptions::new());
+    let mut cfg = find_cfg(&lowered, "twice");
+    attach_clauses(&mut cfg, &[], &["result == x"], &[], &[], &[]);
+    let options = VcVerifyOptions::default();
+    let generated = contracts_verify::vc::generate_vcs(&cfg, &options.vcgen).unwrap();
+    assert!(generated.vcs.is_empty());
+    assert!(generated
+        .unsupported
+        .iter()
+        .any(|u| u.construct == "symbolic_binding_budget_exceeded"));
+    let report = verify_cfg_function(&cfg, &options).unwrap();
+    assert_eq!(report.overall_status, ProofStatus::Unsupported);
+    assert!(report.antt_project.is_none());
+    assert!(report.counterexamples.is_empty());
+
+    // The same CFG shape with small values still verifies normally.
+    let small = source.replace("v = v + v;", "v = v;");
+    let lowered = lower_cpp_snippet(&small, CfgLowerOptions::new());
+    let mut cfg = find_cfg(&lowered, "twice");
+    attach_clauses(&mut cfg, &[], &["result == x"], &[], &[], &[]);
+    let report = verify_cfg_function(&cfg, &options).unwrap();
+    assert_eq!(report.overall_status, ProofStatus::Proved, "{report:?}");
+}
+
 fn verify_and_optionally_check_antt(
     cfg: &CfgFunction,
     project_name: &str,

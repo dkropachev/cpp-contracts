@@ -1001,6 +1001,14 @@ pub struct CiArgs {
 
 #[derive(Debug, Args)]
 pub struct GateArgs {
+    /// Compilation database used by the source verification being re-gated
+    #[arg(long, conflicts_with = "cmake_build_dir")]
+    pub compile_commands: Option<PathBuf>,
+
+    /// Build tree containing the original <profile>/compile_commands.json files
+    #[arg(long)]
+    pub cmake_build_dir: Option<PathBuf>,
+
     /// Require all declared profiles (default: true; partial profiles can NEVER pass exit 0)
     #[arg(long)]
     pub all_profiles: bool,

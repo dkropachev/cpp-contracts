@@ -97,6 +97,8 @@ pub struct UnsupportedVcDiagnostic {
 pub struct VcGenOptions {
     /// Maximum symbolic CFG paths explored before failing closed.
     pub max_paths: usize,
+    /// Cumulative expression nodes in symbolic bindings across all CFG paths.
+    pub max_binding_nodes: usize,
     /// Maximum constant-guard iterations for exact unrolling of an unannotated loop.
     pub max_loop_unroll: usize,
     /// Whether to emit explicit `ModifiesFrame` VCs when `cfg.contract.modifies` is non-empty.
@@ -110,6 +112,7 @@ impl Default for VcGenOptions {
     fn default() -> Self {
         Self {
             max_paths: 256,
+            max_binding_nodes: 65_536,
             max_loop_unroll: 32,
             check_modifies_frame: true,
             implicit_safety: ImplicitSafetyOptions::default(),
@@ -188,6 +191,7 @@ struct VcGenContext<'a> {
     next_vc_idx: usize,
     next_fresh_idx: usize,
     paths_explored: usize,
+    remaining_binding_nodes: Option<usize>,
 }
 
 impl<'a> VcGenContext<'a> {
@@ -210,6 +214,7 @@ impl<'a> VcGenContext<'a> {
             next_vc_idx: 0,
             next_fresh_idx: 0,
             paths_explored: 0,
+            remaining_binding_nodes: Some(options.max_binding_nodes),
         }
     }
 
@@ -323,6 +328,9 @@ impl<'a> VcGenContext<'a> {
         goal: VcExpr,
         result_expr: Option<&VcExpr>,
     ) {
+        if self.remaining_binding_nodes.is_none() {
+            return;
+        }
         let idx = self.next_vc_idx;
         self.next_vc_idx += 1;
 
@@ -905,9 +913,87 @@ impl<'a> VcGenContext<'a> {
         }
     }
 
-    fn apply_phis(&mut self, bb: &BasicBlock, prev_block: Option<BlockId>, state: &mut SymState) {
+    // SSA substitution turns a small DAG into a tree. Charge each binding
+    // before retaining or duplicating it, including values carried by phis
+    // and memory. Count occurrences, not distinct variable names.
+    fn reserve_binding(&mut self, block: BlockId, value: &VcExpr) -> bool {
+        let Some(remaining) = &mut self.remaining_binding_nodes else {
+            return false;
+        };
+        let mut pending = vec![value];
+        while let Some(node) = pending.pop() {
+            if *remaining == 0 {
+                self.remaining_binding_nodes = None;
+                self.vcs.clear();
+                self.unsupported.push(UnsupportedVcDiagnostic {
+                    block,
+                    construct: "symbolic_binding_budget_exceeded".into(),
+                    reason: format!(
+                        "symbolic bindings exceed {} expression nodes in `{}`",
+                        self.options.max_binding_nodes, self.cfg.symbol
+                    ),
+                    span: None,
+                });
+                return false;
+            }
+            *remaining -= 1;
+            use VcExpr::*;
+            match node {
+                BoolLit(_) | IntLit { .. } | NullLit | Var { .. } => {}
+                Not(e)
+                | Neg { expr: e, .. }
+                | BitNot { expr: e, .. }
+                | Cast { expr: e, .. }
+                | Fits { expr: e, .. }
+                | ArrayLen { array: e } => pending.push(e),
+                And(items) | Or(items) | UninterpretedCall { args: items, .. } => {
+                    pending.extend(items);
+                }
+                Implies(a, b)
+                | Cmp { lhs: a, rhs: b, .. }
+                | Arith { lhs: a, rhs: b, .. }
+                | BinaryFits { lhs: a, rhs: b, .. }
+                | Select {
+                    array: a, index: b, ..
+                } => pending.extend([&**a, &**b]),
+                Ite {
+                    cond: a,
+                    then_e: b,
+                    else_e: c,
+                    ..
+                }
+                | Store {
+                    array: a,
+                    index: b,
+                    value: c,
+                }
+                | Forall {
+                    lower: a,
+                    upper: b,
+                    body: c,
+                    ..
+                }
+                | Exists {
+                    lower: a,
+                    upper: b,
+                    body: c,
+                    ..
+                } => {
+                    pending.extend([&**a, &**b, &**c]);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_phis(
+        &mut self,
+        bb: &BasicBlock,
+        prev_block: Option<BlockId>,
+        state: &mut SymState,
+    ) -> bool {
         let Some(pred) = prev_block else {
-            return;
+            return true;
         };
         let mut updates = Vec::new();
         for phi in &bb.phis {
@@ -926,6 +1012,9 @@ impl<'a> VcGenContext<'a> {
                     _ => None,
                 };
                 let val = self.lower_expr(&inc.value, state, false, false, None);
+                if !self.reserve_binding(bb.id, &val) {
+                    return false;
+                }
                 updates.push((
                     phi.target.ssa_name(),
                     phi.target.name.clone(),
@@ -948,9 +1037,13 @@ impl<'a> VcGenContext<'a> {
                 state.safety.invalidated_refs.insert(ssa_name, reason);
             }
         }
+        true
     }
 
     fn explore_block(&mut self, block_id: BlockId, prev_block: Option<BlockId>, mut state: SymState) {
+        if self.remaining_binding_nodes.is_none() {
+            return;
+        }
         if self.paths_explored >= self.options.max_paths {
             self.unsupported.push(UnsupportedVcDiagnostic {
                 block: block_id,
@@ -970,7 +1063,9 @@ impl<'a> VcGenContext<'a> {
 
         // Check if we arrived via a back-edge to an active inductive loop header.
         if let Some(active) = state.active_inductive_loops.get(&block_id).cloned() {
-            self.apply_phis(bb, prev_block, &mut state);
+            if !self.apply_phis(bb, prev_block, &mut state) {
+                return;
+            }
             state.cfg_path.push(block_id);
             for (idx, inv) in active.invariants.iter().enumerate() {
                 let inv_post = self.lower_expr(inv, &mut state, true, false, None);
@@ -1019,7 +1114,9 @@ impl<'a> VcGenContext<'a> {
         }
 
         // Ordinary basic block: apply phi nodes, execute statements, follow terminator.
-        self.apply_phis(bb, prev_block, &mut state);
+        if !self.apply_phis(bb, prev_block, &mut state) {
+            return;
+        }
         state.cfg_path.push(block_id);
         self.execute_block_body_and_terminator(bb, state);
     }
@@ -1037,7 +1134,9 @@ impl<'a> VcGenContext<'a> {
         if !lh.invariants.is_empty() && !is_back_edge {
             // 1. Entry check: apply header phis from pre-header, prove invariants hold on entry.
             let mut entry_check_state = state.clone();
-            self.apply_phis(bb, prev_block, &mut entry_check_state);
+            if !self.apply_phis(bb, prev_block, &mut entry_check_state) {
+                return;
+            }
             entry_check_state.cfg_path.push(bb.id);
 
             for (idx, inv) in lh.invariants.iter().enumerate() {
@@ -1219,7 +1318,9 @@ impl<'a> VcGenContext<'a> {
             return;
         }
         state.loop_iters.insert(bb.id, iter_count + 1);
-        self.apply_phis(bb, prev_block, &mut state);
+        if !self.apply_phis(bb, prev_block, &mut state) {
+            return;
+        }
         state.cfg_path.push(bb.id);
 
         if !self.execute_statements(bb, &mut state) {
@@ -1367,6 +1468,9 @@ impl<'a> VcGenContext<'a> {
                     let ssa_name = target.ssa_name();
                     if let Some(uninit_var) = meta.uninit_ssa_to_var.get(&ssa_name) {
                         let v = self.lower_expr(value, state, false, false, None).simplify();
+                        if !self.reserve_binding(bb.id, &v) {
+                            return false;
+                        }
                         state.ssa_env.insert(ssa_name.clone(), v.clone());
                         state.latest_var.insert(target.name.clone(), v);
                         state.safety.uninit_vars.insert(uninit_var.clone());
@@ -1375,6 +1479,9 @@ impl<'a> VcGenContext<'a> {
                     }
                     self.check_expr_safety(value, span.as_ref(), bb.id, state);
                     let v = self.lower_expr(value, state, false, false, None).simplify();
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
+                    }
                     state.ssa_env.insert(ssa_name.clone(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1440,6 +1547,9 @@ impl<'a> VcGenContext<'a> {
                     }
                     let ty = VcType::from_shared(&target.ty);
                     let v = self.read_field(state, &canon, field, ty);
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
+                    }
                     state.ssa_env.insert(target.ssa_name(), v.clone());
                     state.latest_var.insert(target.name.clone(), v);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1489,6 +1599,9 @@ impl<'a> VcGenContext<'a> {
                             &mut pending,
                         );
                         self.emit_pending_safety_vcs(state, pending, None);
+                    }
+                    if !self.reserve_binding(bb.id, &v) {
+                        return false;
                     }
                     state.fields.insert((canon.clone(), field.clone()), v);
                     state.written_fields.insert((canon, field.clone()));
@@ -1544,6 +1657,9 @@ impl<'a> VcGenContext<'a> {
                         elem_ty,
                     }
                     .simplify();
+                    if !self.reserve_binding(bb.id, &sel) {
+                        return false;
+                    }
                     state.ssa_env.insert(target.ssa_name(), sel.clone());
                     state.latest_var.insert(target.name.clone(), sel);
                     state.safety.uninit_vars.remove(&target.name);
@@ -1597,6 +1713,9 @@ impl<'a> VcGenContext<'a> {
                         index: Box::new(idx),
                         value: Box::new(val),
                     };
+                    if !self.reserve_binding(bb.id, &updated) {
+                        return false;
+                    }
                     state.arrays.insert(canon.clone(), updated);
                     state.written_arrays.insert(canon);
                 }
@@ -1702,6 +1821,9 @@ impl<'a> VcGenContext<'a> {
                                     ),
                                     value: Box::new(val),
                                 };
+                            }
+                            if !self.reserve_binding(bb.id, &cur) {
+                                return false;
                             }
                             state.arrays.insert(dst_name.clone(), cur);
                             state.written_arrays.insert(dst_name);

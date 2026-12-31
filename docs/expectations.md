@@ -21,6 +21,8 @@ For a `function` binding, supply `kind`, `source`, `sidecar` and `target_id`. Us
 
 For a `transition` binding, supply `kind`, `variables` mapping names to `bool` or `integer`, `operations` and `fairness`. Validation searches for concrete valuations that satisfy and falsify the observation under the assumptions, fairness predicates and trigger. Failure to find either witness within the search budget blocks validation. These valuations describe the specification alone. Transition correspondence, temporal progress and executable preservation remain unsupported in the expectation gate. A requested proof of any of them blocks release.
 
+When running `contracts gate` on saved reports, supply the original `--compile-commands` file or `--cmake-build-dir` tree if the database is outside the configured profile path. For scalar checks the gate verifies the database digest from each source report before and after assessment.
+
 ## Review and acceptance
 
 1. Run `contracts expectations inventory` to inspect each entry and its review digest. Discovery scans independently attributed, RFC and regression postconditions separately from the manifest. Matching source, sidecar and binding IDs identify review leads. Inferred clauses earn no discovery credit.
