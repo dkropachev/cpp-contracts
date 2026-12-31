@@ -3660,21 +3660,25 @@ mod tests {
             .iter()
             .filter(|(id, _)| !covered_ids.contains(id.as_str()))
             .collect();
+        let func_summary = &report["evidence"]["functional_summary"];
         eprintln!(
-            "exits c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses, {cross_tu_linked} cross-TU linked), missing={}/{}, classes={}, closure={}, progress={}, functional={}, m2={}",
+            "exits c++23-dev: {count} verified + {decl_count} decl ({} decl witnesses, {cross_tu_linked} cross-TU linked), missing={}/{}, classes={}, closure={}, progress={}, functional={{verified={}, structural_ast_audit={}, semantic_vc_proved={}, unverified_targets={}, unlowered_clauses={}}}, m2={}",
             declaration_witnesses.len(),
             missing.len(),
             expected_ids.len(),
             report["evidence"]["class_counts"],
             report["evidence"]["closure_summary"],
             report["evidence"]["progress_summary"],
-            report["evidence"]["functional_summary"],
+            func_summary["verified_count"],
+            func_summary["structural_ast_audit_count"],
+            func_summary["semantic_vc_proved_count"],
+            func_summary["unverified_target_count"],
+            func_summary["unlowered_clause_count"],
             report["evidence"]["m2_summary"]
         );
         assert_eq!(declaration_witnesses.len() as u64, decl_count);
-        let func_verified = report["evidence"]["functional_summary"]["verified_count"]
-            .as_u64()
-            .unwrap();
+        let func_verified = func_summary["verified_count"].as_u64().unwrap();
+        let func_unlowered = func_summary["unlowered_clause_count"].as_u64().unwrap();
         if !missing.is_empty() {
             for (id, (file, name)) in missing.iter().take(60) {
                 eprintln!("  MISSING: {file} :: {name} ({id})");
@@ -3718,9 +3722,24 @@ mod tests {
                 missing.len()
             );
         }
+        // Under VC-1 fail-closed lowering, only targets whose contract clauses lower
+        // cleanly with zero unlowered clauses earn L3 structural-ast-audit discharge,
+        // while targets with opaque `@antt` / unsupported clauses stay honestly unverified.
         assert!(
-            func_verified >= 4,
-            "expected >=4 verified L3 functional targets in sample slice, got {func_verified}"
+            func_verified >= 1,
+            "expected >=1 verified L3 functional target in sample slice, got {func_verified}"
+        );
+        assert_eq!(
+            func_summary["structural_ast_audit_count"].as_u64().unwrap(),
+            func_verified
+        );
+        assert_eq!(
+            func_summary["semantic_vc_proved_count"].as_u64().unwrap(),
+            0
+        );
+        assert!(
+            func_unlowered > 0,
+            "expected unlowered clauses in Seastar sample slice to be explicitly flagged rather than silently dropped"
         );
         assert_eq!(
             m2_witnesses.len() as u64,
