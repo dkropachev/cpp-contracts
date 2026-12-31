@@ -509,6 +509,30 @@ fn real_cargo_wrapper() {
                 Some(Err(()))
             }
         }
+        pub fn must_consume(input: &mut &[u8], error: bool) -> Result<u8, ()> {
+            if error { return Err(()); }
+            if !input.is_empty() { return Err(()); }
+            Ok(3)
+        }
+        pub fn len_guard(input: &[u8]) -> Result<(), ()> {
+            if input.len() != 0 { return Err(()); }
+            Ok(())
+        }
+        pub fn bypass(input: &[u8], bypass: bool) -> Result<(), ()> {
+            if bypass || input.is_empty() { return Ok(()); }
+            Err(())
+        }
+        pub fn stale_check(input: &mut &[u8]) -> Result<(), ()> {
+            if !input.is_empty() { return Err(()); }
+            *input = &[1];
+            Ok(())
+        }
+        pub fn wrong_slice(input: &[u8], other: &[u8]) -> Result<(), ()> {
+            if other.is_empty() { Ok(()) } else { Err(()) }
+        }
+        pub fn reversed_len(input: &[u8]) -> Result<(), ()> {
+            if 0 <= input.len() { Ok(()) } else { Err(()) }
+        }
         pub fn maybe_write(value: &mut u8, input: Result<u8, ()>) -> Result<(), ()> {
             *value = input?;
             Ok(())
@@ -569,6 +593,20 @@ fn real_cargo_wrapper() {
         for (name, expected) in [("commit", true), ("dirty", false)] {
             let facts = &safety(name)["functional_facts"]["state_delta"];
             assert_eq!(facts["err_rolls_back_mut_buffers"]["out"], expected, "{facts}");
+        }
+        for (name, expected) in [
+            ("must_consume", true),
+            ("len_guard", true),
+            ("bypass", false),
+            ("stale_check", false),
+            ("wrong_slice", false),
+            ("reversed_len", false),
+        ] {
+            let facts = &safety(name)["functional_facts"]["state_delta"];
+            assert_eq!(
+                facts["ok_checks_input_exhausted"]["input"], expected,
+                "{name}: {facts}"
+            );
         }
         let child = &safety("nested")["coroutine_bodies"][0]["mir_safety"];
         assert!(child["callees"].to_string().contains("unwrap"), "{child}");
