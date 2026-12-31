@@ -56,6 +56,7 @@ const DT_SONAME: i64 = 14;
 
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STB_GNU_UNIQUE: u8 = 10;
 const STT_GNU_IFUNC: u8 = 10;
 
 const R_X86_64_GLOB_DAT: u32 = 6;
@@ -616,7 +617,7 @@ pub fn inspect_linked_elf64_binary(data: &[u8]) -> Result<LinkedElf64BinaryInspe
                 continue;
             }
             if shndx == SHN_UNDEF {
-                if bind == STB_GLOBAL {
+                if matches!(bind, STB_GLOBAL | STB_GNU_UNIQUE) {
                     undefined_global_dynamic_symbols.insert(name);
                 } else if bind == STB_WEAK {
                     undefined_weak_dynamic_symbols.insert(name);
@@ -843,7 +844,7 @@ pub fn inspect_shared_library_elf64(data: &[u8]) -> Result<SharedLibraryInspecti
             let info = data[off + 4];
             let shndx = rd_u16(data, off + 6)?;
             let bind = info >> 4;
-            if shndx != SHN_UNDEF && matches!(bind, STB_GLOBAL | STB_WEAK) {
+            if shndx != SHN_UNDEF && matches!(bind, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE) {
                 let name = rd_cstr(dynstr, n_off)?;
                 if !name.is_empty() {
                     exported_dynsyms.insert(name);
