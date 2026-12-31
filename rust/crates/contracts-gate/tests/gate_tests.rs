@@ -1405,6 +1405,21 @@ note = "Safety never discharges progress"
         .iter()
         .any(|b| b.code == "unchecked-covered-target"));
 
+    // An unrelated ID with the exact live display path is still unrelated.
+    let mut renamed = both_targets.clone();
+    renamed[1].id = "rustc:other_definition".to_string();
+    let (clean_other, inc_other) = build_rust_bundles("same_name", &renamed, None, true);
+    let mut req_other = req_ok.clone();
+    req_other.clean_reference_bundle = Some(clean_other);
+    req_other.incremental_bundle = Some(inc_other);
+    let rep_other = evaluate_coverage_gate(&req_other).unwrap();
+    for code in [
+        "unchecked-covered-target",
+        "unknown-target-not-in-live-inventory",
+    ] {
+        assert!(rep_other.blockers.iter().any(|b| b.code == code), "{code}");
+    }
+
     // 5. Negative: synthetic target ID absent from live Rust inventory MUST fail closed!
     let mut with_fake = both_targets.clone();
     with_fake.push(make_target("demo:antt:FakeModel", "demo_crate::fake_model"));
