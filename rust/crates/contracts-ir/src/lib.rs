@@ -14,7 +14,8 @@ pub mod shared_ir;
 pub use cfg::{
     BasicBlock, BlockId, CfgContract, CfgFunction, CfgMetadata, CfgStmt, CfgTerminator,
     ExecutionDomain, LoopHeader, ModifiesTarget, PhiIncoming, PhiNode, SsaVar, SwitchCase,
-    UnwindEdge, CFG_IR_SCHEMA_VERSION, CFG_IR_SEMANTICS,
+    TaintPolicy, UnwindEdge, CFG_ATTR_MAX_ALLOC, CFG_ATTR_MAX_BODY_SIZE, CFG_ATTR_MAX_ENTRIES,
+    CFG_ATTR_TAINT_POLICY, CFG_ATTR_UNTRUSTED_PARAMS, CFG_IR_SCHEMA_VERSION, CFG_IR_SEMANTICS,
 };
 pub use error::IrError;
 pub use shared_ir::{

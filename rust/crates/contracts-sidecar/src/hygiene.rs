@@ -29,8 +29,8 @@ use std::sync::OnceLock;
 
 use crate::error::SidecarError;
 use crate::parser::{
-    find_param_list_parens, parse_progress_clause_text, ClauseKind, SidecarFile, TargetBlock,
-    TypeBlock,
+    find_param_list_parens, parse_progress_clause_text, parse_resource_bound_clause_text,
+    parse_untrusted_clause_text, ClauseKind, SidecarFile, TargetBlock, TypeBlock,
 };
 
 /// Diagnostic severity level (aligned with SARIF v2.1.0 `level`).
@@ -1181,6 +1181,46 @@ fn lint_sidecar_with_matcher(
                         tgt.selector
                     ),
                 });
+            }
+        }
+
+        // 11c. Validate `//@ untrusted` and resource-bound clauses fail-closed (#637).
+        for untrusted in tgt.untrusted_clauses() {
+            if let Err(reason) = parse_untrusted_clause_text(&untrusted.text) {
+                diags.push(LintDiagnostic {
+                    severity: LintSeverity::Error,
+                    rule_id: "hygiene/invalid-untrusted-clause".to_string(),
+                    file: file.clone(),
+                    line: untrusted.line,
+                    target_id: tid.clone(),
+                    target_selector: sel.clone(),
+                    message: format!(
+                        "invalid //@ untrusted clause on `{}`: {reason}",
+                        tgt.selector
+                    ),
+                });
+            }
+        }
+        for (directive, clauses) in [
+            ("max_alloc", tgt.max_alloc_clauses()),
+            ("max_entries", tgt.max_entries_clauses()),
+            ("max_body_size", tgt.max_body_size_clauses()),
+        ] {
+            for clause in clauses {
+                if let Err(reason) = parse_resource_bound_clause_text(directive, &clause.text) {
+                    diags.push(LintDiagnostic {
+                        severity: LintSeverity::Error,
+                        rule_id: "hygiene/invalid-resource-bound-clause".to_string(),
+                        file: file.clone(),
+                        line: clause.line,
+                        target_id: tid.clone(),
+                        target_selector: sel.clone(),
+                        message: format!(
+                            "invalid //@ {directive} clause on `{}`: {reason}",
+                            tgt.selector
+                        ),
+                    });
+                }
             }
         }
 

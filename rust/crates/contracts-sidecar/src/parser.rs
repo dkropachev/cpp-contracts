@@ -38,6 +38,10 @@ pub enum ClauseKind {
     LoopInvariant,
     Decreases,
     Progress,
+    Untrusted,
+    MaxAlloc,
+    MaxEntries,
+    MaxBodySize,
     Proof,
 }
 
@@ -55,6 +59,10 @@ impl ClauseKind {
             Self::LoopInvariant => "loop-invariant",
             Self::Decreases => "decreases",
             Self::Progress => "progress",
+            Self::Untrusted => "untrusted",
+            Self::MaxAlloc => "max_alloc",
+            Self::MaxEntries => "max_entries",
+            Self::MaxBodySize => "max_body_size",
             Self::Proof => "proof",
         }
     }
@@ -307,6 +315,84 @@ pub fn parse_progress_clause_text(raw: &str) -> Result<ProgressClauseSpec, Strin
     })
 }
 
+fn is_valid_taint_source_spec(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_progress_ident(first) {
+        return false;
+    }
+    if matches!(first, "true" | "false" | "null" | "nullptr" | "result" | "old") {
+        return false;
+    }
+    for seg in parts {
+        if !is_valid_progress_ident(seg)
+            || matches!(seg, "true" | "false" | "null" | "nullptr" | "result" | "old")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse and strictly validate a `//@ untrusted <param1, param2, ...>` taint source clause (#637).
+///
+/// Fails closed if the list is empty, has empty comma-separated entries, contains an
+/// invalid identifier/member path or reserved keyword, or lists duplicate entries.
+pub fn parse_untrusted_clause_text(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "empty //@ untrusted clause; expected comma-separated parameter or field names (e.g. `//@ untrusted wire_len, payload`)"
+                .to_string(),
+        );
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "empty entry in //@ untrusted `{trimmed}`; expected comma-separated parameter names"
+            ));
+        }
+        if !is_valid_taint_source_spec(entry) {
+            return Err(format!(
+                "invalid untrusted source `{entry}` in //@ untrusted `{trimmed}`; expected a C++ parameter or member path"
+            ));
+        }
+        if !seen.insert(entry.to_string()) {
+            return Err(format!(
+                "duplicate untrusted source `{entry}` in //@ untrusted `{trimmed}`"
+            ));
+        }
+        out.push(entry.to_string());
+    }
+    Ok(out)
+}
+
+/// Parse and validate a resource-bound directive (`//@ max_alloc <expr>`,
+/// `//@ max_entries <expr>`, `//@ max_body_size <expr>`).
+///
+/// Fails closed on empty text or non-positive integer literals.
+pub fn parse_resource_bound_clause_text(directive: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "empty //@ {directive} clause; expected a positive integer bound or expression"
+        ));
+    }
+    if let Ok(val) = trimmed.parse::<i128>() {
+        if val <= 0 {
+            return Err(format!(
+                "//@ {directive} bound must be strictly positive, got {val}"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Symbolic C++ type alias in the sidecar preamble:
 /// `// symbolic C++ type: <cpp_type>` followed by `struct <alias>;`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +611,37 @@ impl TargetBlock {
             .into_iter()
             .map(|c| parse_progress_clause_text(&c.text))
             .collect()
+    }
+
+    pub fn untrusted_clauses(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::Untrusted).collect()
+    }
+
+    /// Return the deduplicated list of untrusted parameter/field names declared across
+    /// all `//@ untrusted` directives on this target block.
+    pub fn parsed_untrusted_params(&self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for clause in self.untrusted_clauses() {
+            for name in parse_untrusted_clause_text(&clause.text)? {
+                if seen.insert(name.clone()) {
+                    out.push(name);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn max_alloc_clauses(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::MaxAlloc).collect()
+    }
+
+    pub fn max_entries_clauses(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::MaxEntries).collect()
+    }
+
+    pub fn max_body_size_clauses(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::MaxBodySize).collect()
     }
 
     /// Whether this target block is an explicit compile-time non-callable declaration
@@ -1873,7 +1990,8 @@ pub fn parse_sidecar_str(
                 "type" | "target" | "profiles" | "bind" | "status" | "provenance" | "domain"
                 | "pure" | "allows_wrap" | "modifies" | "throws" | "requires" | "ensures"
                 | "ensures_on_throw" | "ghost" | "antt" | "invariant" | "model"
-                | "loop-invariant" | "decreases" | "progress" | "proof" => {
+                | "loop-invariant" | "decreases" | "progress" | "untrusted" | "max_alloc"
+                | "max_entries" | "max_body_size" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1913,6 +2031,10 @@ pub fn parse_sidecar_str(
                 "loop-invariant",
                 "decreases",
                 "progress",
+                "untrusted",
+                "max_alloc",
+                "max_entries",
+                "max_body_size",
             ] {
                 if let Some(entries) = grouped.get(forbidden) {
                     return Err(parse_err(
@@ -2539,6 +2661,42 @@ pub fn parse_sidecar_str(
                         .map_err(|msg| parse_err(relpath, ann.line, msg))?;
                     clauses.push(ContractClause {
                         kind: ClauseKind::Progress,
+                        text: val.to_string(),
+                        line: ann.line,
+                    });
+                }
+                "untrusted" => {
+                    parse_untrusted_clause_text(val)
+                        .map_err(|msg| parse_err(relpath, ann.line, msg))?;
+                    clauses.push(ContractClause {
+                        kind: ClauseKind::Untrusted,
+                        text: val.to_string(),
+                        line: ann.line,
+                    });
+                }
+                "max_alloc" => {
+                    parse_resource_bound_clause_text("max_alloc", val)
+                        .map_err(|msg| parse_err(relpath, ann.line, msg))?;
+                    clauses.push(ContractClause {
+                        kind: ClauseKind::MaxAlloc,
+                        text: val.to_string(),
+                        line: ann.line,
+                    });
+                }
+                "max_entries" => {
+                    parse_resource_bound_clause_text("max_entries", val)
+                        .map_err(|msg| parse_err(relpath, ann.line, msg))?;
+                    clauses.push(ContractClause {
+                        kind: ClauseKind::MaxEntries,
+                        text: val.to_string(),
+                        line: ann.line,
+                    });
+                }
+                "max_body_size" => {
+                    parse_resource_bound_clause_text("max_body_size", val)
+                        .map_err(|msg| parse_err(relpath, ann.line, msg))?;
+                    clauses.push(ContractClause {
+                        kind: ClauseKind::MaxBodySize,
                         text: val.to_string(),
                         line: ann.line,
                     });

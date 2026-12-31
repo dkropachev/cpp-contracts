@@ -544,6 +544,133 @@ pub struct CfgMetadata {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Canonical `CfgMetadata.attributes` key storing JSON-encoded `//@ untrusted` source names.
+pub const CFG_ATTR_UNTRUSTED_PARAMS: &str = "contracts.taint.untrusted_params";
+/// Canonical `CfgMetadata.attributes` key storing the explicit `//@ max_alloc` bound.
+pub const CFG_ATTR_MAX_ALLOC: &str = "contracts.taint.max_alloc";
+/// Canonical `CfgMetadata.attributes` key storing the explicit `//@ max_entries` bound.
+pub const CFG_ATTR_MAX_ENTRIES: &str = "contracts.taint.max_entries";
+/// Canonical `CfgMetadata.attributes` key storing the explicit `//@ max_body_size` bound.
+pub const CFG_ATTR_MAX_BODY_SIZE: &str = "contracts.taint.max_body_size";
+/// Canonical `CfgMetadata.attributes` key storing the JSON-encoded [`TaintPolicy`] payload.
+pub const CFG_ATTR_TAINT_POLICY: &str = "contracts.taint.policy";
+
+/// First-class taint and resource-bound policy attached to a [`CfgFunction`] (#637 / VC-7).
+///
+/// Stored deterministically inside `CfgMetadata.attributes` so canonical CFG SHA-256
+/// fingerprints cryptographically bind taint sources and resource caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaintPolicy {
+    /// Parameter or member-path names marked `//@ untrusted`.
+    #[serde(default)]
+    pub untrusted_params: BTreeSet<String>,
+    /// Explicit maximum allocation size in bytes/elements (`//@ max_alloc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_alloc: Option<i128>,
+    /// Explicit maximum parser collection / wire-cache entries (`//@ max_entries`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<i128>,
+    /// Explicit maximum cumulative framed/chunked payload size (`//@ max_body_size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_size: Option<i128>,
+    /// Explicit maximum input length permitted into regex matching sinks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regex_input: Option<i128>,
+    /// Explicit sanitizer callee names whose return values clear taint.
+    #[serde(default)]
+    pub sanitizers: BTreeSet<String>,
+    /// Optional explicit upper-bound parameter/field or constant for indexed arrays/tables
+    /// (e.g. `"table" -> "num_shards"` or `"slots" -> "64"`).
+    #[serde(default)]
+    pub index_bounds: BTreeMap<String, String>,
+    /// Require `O_CLOEXEC` / `SOCK_CLOEXEC` on FD creation calls.
+    #[serde(default = "default_true")]
+    pub require_fd_cloexec: bool,
+    /// Require `O_NOFOLLOW` on file open calls (`open` / `openat`).
+    #[serde(default = "default_true")]
+    pub require_fd_nofollow: bool,
+    /// Require `O_EXCL` whenever `O_CREAT` is used on file open calls.
+    #[serde(default = "default_true")]
+    pub require_fd_excl_for_create: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for TaintPolicy {
+    fn default() -> Self {
+        Self {
+            untrusted_params: BTreeSet::new(),
+            max_alloc: None,
+            max_entries: None,
+            max_body_size: None,
+            max_regex_input: None,
+            sanitizers: BTreeSet::new(),
+            index_bounds: BTreeMap::new(),
+            require_fd_cloexec: true,
+            require_fd_nofollow: true,
+            require_fd_excl_for_create: true,
+        }
+    }
+}
+
+impl TaintPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_untrusted<I, S>(mut self, params: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for p in params {
+            let s = p.into();
+            if !s.trim().is_empty() {
+                self.untrusted_params.insert(s);
+            }
+        }
+        self
+    }
+
+    pub fn with_max_alloc(mut self, limit: i128) -> Self {
+        self.max_alloc = Some(limit);
+        self
+    }
+
+    pub fn with_max_entries(mut self, limit: i128) -> Self {
+        self.max_entries = Some(limit);
+        self
+    }
+
+    pub fn with_max_body_size(mut self, limit: i128) -> Self {
+        self.max_body_size = Some(limit);
+        self
+    }
+
+    pub fn with_max_regex_input(mut self, limit: i128) -> Self {
+        self.max_regex_input = Some(limit);
+        self
+    }
+
+    pub fn with_sanitizer(mut self, callee: impl Into<String>) -> Self {
+        self.sanitizers.insert(callee.into());
+        self
+    }
+
+    pub fn with_index_bound(
+        mut self,
+        array_or_sink: impl Into<String>,
+        bound_expr: impl Into<String>,
+    ) -> Self {
+        self.index_bounds
+            .insert(array_or_sink.into(), bound_expr.into());
+        self
+    }
+}
+
 /// Canonical, language-agnostic CFG/SSA verification IR for a function.
 ///
 /// Deserialization validates all structural, SSA, control-flow, contract, and
@@ -697,6 +824,118 @@ impl CfgFunction {
     /// Attach an object/parameter-scoped [`ExecutionDomain`] (e.g. `"self"` -> `CrossShardAtomic`).
     pub fn add_object_domain(&mut self, object: impl Into<String>, domain: ExecutionDomain) {
         self.metadata.object_domains.insert(object.into(), domain);
+    }
+
+    /// Return the set of untrusted parameter/field names attached to this CFG function.
+    pub fn untrusted_params(&self) -> BTreeSet<String> {
+        if let Ok(policy) = self.taint_policy() {
+            return policy.untrusted_params;
+        }
+        BTreeSet::new()
+    }
+
+    /// Read the typed [`TaintPolicy`] stored in `self.metadata.attributes` (falling back
+    /// cleanly to individual attribute keys or an empty default policy).
+    pub fn taint_policy(&self) -> Result<TaintPolicy, IrError> {
+        let mut policy = if let Some(raw) = self.metadata.attributes.get(CFG_ATTR_TAINT_POLICY) {
+            serde_json::from_str::<TaintPolicy>(raw).map_err(|e| {
+                IrError::InvalidIr(format!(
+                    "malformed `{CFG_ATTR_TAINT_POLICY}` metadata attribute on `{}`: {e}",
+                    self.symbol
+                ))
+            })?
+        } else {
+            TaintPolicy::default()
+        };
+
+        if let Some(raw_untrusted) = self.metadata.attributes.get(CFG_ATTR_UNTRUSTED_PARAMS) {
+            let trimmed = raw_untrusted.trim();
+            if trimmed.starts_with('[') {
+                let list: Vec<String> = serde_json::from_str(trimmed).map_err(|e| {
+                    IrError::InvalidIr(format!(
+                        "malformed `{CFG_ATTR_UNTRUSTED_PARAMS}` JSON array on `{}`: {e}",
+                        self.symbol
+                    ))
+                })?;
+                policy.untrusted_params.extend(list);
+            } else if !trimmed.is_empty() {
+                for item in trimmed.split(',') {
+                    let s = item.trim();
+                    if !s.is_empty() {
+                        policy.untrusted_params.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(v) = self.metadata.attributes.get(CFG_ATTR_MAX_ALLOC) {
+            let parsed = v.trim().parse::<i128>().map_err(|e| {
+                IrError::InvalidIr(format!("invalid `{CFG_ATTR_MAX_ALLOC}` value `{v}`: {e}"))
+            })?;
+            policy.max_alloc = Some(parsed);
+        }
+        if let Some(v) = self.metadata.attributes.get(CFG_ATTR_MAX_ENTRIES) {
+            let parsed = v.trim().parse::<i128>().map_err(|e| {
+                IrError::InvalidIr(format!("invalid `{CFG_ATTR_MAX_ENTRIES}` value `{v}`: {e}"))
+            })?;
+            policy.max_entries = Some(parsed);
+        }
+        if let Some(v) = self.metadata.attributes.get(CFG_ATTR_MAX_BODY_SIZE) {
+            let parsed = v.trim().parse::<i128>().map_err(|e| {
+                IrError::InvalidIr(format!(
+                    "invalid `{CFG_ATTR_MAX_BODY_SIZE}` value `{v}`: {e}"
+                ))
+            })?;
+            policy.max_body_size = Some(parsed);
+        }
+        Ok(policy)
+    }
+
+    /// Persist a typed [`TaintPolicy`] into `self.metadata.attributes`.
+    pub fn set_taint_policy(&mut self, policy: &TaintPolicy) -> Result<(), IrError> {
+        let serialized = serde_json::to_string(policy)
+            .map_err(|e| IrError::InvalidIr(format!("failed to serialize taint policy: {e}")))?;
+        self.metadata
+            .attributes
+            .insert(CFG_ATTR_TAINT_POLICY.to_string(), serialized);
+        if !policy.untrusted_params.is_empty() {
+            let list: Vec<&String> = policy.untrusted_params.iter().collect();
+            let list_json = serde_json::to_string(&list).map_err(|e| {
+                IrError::InvalidIr(format!("failed to serialize untrusted params: {e}"))
+            })?;
+            self.metadata
+                .attributes
+                .insert(CFG_ATTR_UNTRUSTED_PARAMS.to_string(), list_json);
+        } else {
+            self.metadata.attributes.remove(CFG_ATTR_UNTRUSTED_PARAMS);
+        }
+        if let Some(v) = policy.max_alloc {
+            self.metadata
+                .attributes
+                .insert(CFG_ATTR_MAX_ALLOC.to_string(), v.to_string());
+        } else {
+            self.metadata.attributes.remove(CFG_ATTR_MAX_ALLOC);
+        }
+        if let Some(v) = policy.max_entries {
+            self.metadata
+                .attributes
+                .insert(CFG_ATTR_MAX_ENTRIES.to_string(), v.to_string());
+        } else {
+            self.metadata.attributes.remove(CFG_ATTR_MAX_ENTRIES);
+        }
+        if let Some(v) = policy.max_body_size {
+            self.metadata
+                .attributes
+                .insert(CFG_ATTR_MAX_BODY_SIZE.to_string(), v.to_string());
+        } else {
+            self.metadata.attributes.remove(CFG_ATTR_MAX_BODY_SIZE);
+        }
+        Ok(())
+    }
+
+    /// Attach a [`TaintPolicy`] and re-seal the canonical SHA-256 fingerprint.
+    pub fn with_taint_policy(mut self, policy: &TaintPolicy) -> Result<Self, IrError> {
+        self.set_taint_policy(policy)?;
+        self.seal()
     }
 
     /// Validate all CFG, SSA, loop, unwind, contract, and fingerprint invariants fail-closed.
