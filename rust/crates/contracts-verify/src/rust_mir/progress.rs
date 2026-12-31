@@ -26,6 +26,17 @@ use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
 pub use crate::temporal::premise_temporal_formula;
 
+/// One temporal check. Automatic acyclic termination uses the compiler CFG
+/// directly and has no separate kernel project.
+pub type CheckedProgress = (ProgressRecord, Option<contracts_antt::AnTTReceipt>);
+
+fn without_kernel(
+    status: ProofStatus,
+    premises: Vec<String>,
+) -> Result<CheckedProgress, VerifyError> {
+    Ok((build_progress_record(status, premises)?, None))
+}
+
 /// Verify a Tier 0 `decreases(rank)` obligation through `asynchronous/Temporal.antt::descend`
 /// under BOTH AnTT kernels (zero axioms, zero holes), enforcing source-linked MIR
 /// loop-rank decrease (#529 G-3).
@@ -38,10 +49,10 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
     raw: &RawRustFunction,
     engine: &VerificationEngine<E>,
     rank_expr: &str,
-) -> Result<ProgressRecord, VerifyError> {
+) -> Result<CheckedProgress, VerifyError> {
     let normalized_rank = rank_expr.trim();
     if normalized_rank.is_empty() {
-        return build_progress_record(ProofStatus::Violated, Vec::new());
+        return without_kernel(ProofStatus::Violated, Vec::new());
     }
     let is_acyclic = raw
         .mir_safety
@@ -54,7 +65,7 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
             .get("loop_progress")
             .and_then(Value::as_object)
         else {
-            return build_progress_record(ProofStatus::Violated, Vec::new());
+            return without_kernel(ProofStatus::Violated, Vec::new());
         };
         let unbounded = lp
             .get("has_unbounded_backedge")
@@ -66,7 +77,7 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if unbounded || !decreasing.contains(&normalized_rank) {
-            return build_progress_record(ProofStatus::Violated, Vec::new());
+            return without_kernel(ProofStatus::Violated, Vec::new());
         }
     }
 
@@ -88,13 +99,21 @@ pub fn verify_decreases_progress<E: AnTTExecutor>(
     match engine.executor().execute(&project) {
         Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
             receipt.verify_integrity()?;
-            build_progress_record(ProofStatus::Proved, Vec::new())
+            if receipt.dual_kernel.shown_theorems != project.shown_theorems {
+                return Err(VerifyError::IntegrityViolation(
+                    "missing temporal theorem".into(),
+                ));
+            }
+            Ok((
+                build_progress_record(ProofStatus::Proved, Vec::new())?,
+                Some(receipt),
+            ))
         }
         Ok(_)
         | Err(AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. }) => {
-            build_progress_record(ProofStatus::Violated, Vec::new())
+            without_kernel(ProofStatus::Violated, Vec::new())
         }
-        Err(_) => build_progress_record(ProofStatus::ToolError, Vec::new()),
+        Err(_) => without_kernel(ProofStatus::ToolError, Vec::new()),
     }
 }
 
@@ -158,9 +177,9 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
     engine: &VerificationEngine<E>,
     premises: &[String],
     target_state: &str,
-) -> Result<ProgressRecord, VerifyError> {
+) -> Result<CheckedProgress, VerifyError> {
     if premises.is_empty() {
-        return build_progress_record(ProofStatus::Unproved, Vec::new());
+        return without_kernel(ProofStatus::Unproved, Vec::new());
     }
     for p in premises {
         if premise_temporal_formula(p).is_none() {
@@ -170,7 +189,7 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
         }
     }
     if !coroutine_graph_reaches_goal(raw) {
-        return build_progress_record(ProofStatus::Violated, premises.to_vec());
+        return without_kernel(ProofStatus::Violated, premises.to_vec());
     }
 
     // Build a constructive Temporal.antt certificate for positive progress + omission counterexample.
@@ -203,13 +222,21 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
     match engine.executor().execute(&project) {
         Ok(receipt) if receipt.verdict == DualKernelVerdict::Passed => {
             receipt.verify_integrity()?;
-            build_progress_record(ProofStatus::Conditional, premises.to_vec())
+            if receipt.dual_kernel.shown_theorems != project.shown_theorems {
+                return Err(VerifyError::IntegrityViolation(
+                    "missing temporal theorem".into(),
+                ));
+            }
+            Ok((
+                build_progress_record(ProofStatus::Conditional, premises.to_vec())?,
+                Some(receipt),
+            ))
         }
         Ok(_)
         | Err(AnTTError::ElaborationFailed { .. } | AnTTError::DualKernelFailed { .. }) => {
-            build_progress_record(ProofStatus::Violated, premises.to_vec())
+            without_kernel(ProofStatus::Violated, premises.to_vec())
         }
-        Err(_) => build_progress_record(ProofStatus::ToolError, premises.to_vec()),
+        Err(_) => without_kernel(ProofStatus::ToolError, premises.to_vec()),
     }
 }
 
@@ -222,16 +249,14 @@ pub fn verify_conditional_temporal_progress<E: AnTTExecutor>(
 ///   -> proved via independent CFG-acyclicity well-foundedness (NOT discharged by safety!)
 /// - Otherwise: honestly `Unproved` (never conflated with safety!).
 ///
-/// Returns both the validated `ProgressRecord` and any constructive dual-kernel
-/// AnTT progress theorem names that were discharged (`obligations.decreases_terminates`,
-/// `obligations.progress_leads_ok`, `obligations.omission_refutes_progress`).
-pub fn evaluate_rust_function_progress_with_theorems<E: AnTTExecutor>(
+/// Returns the validated progress record and the kernel receipt when applicable.
+pub fn check_rust_function_progress<E: AnTTExecutor>(
     raw: &RawRustFunction,
     meta: &ContractMetadata,
     safety_status: ProofStatus,
     has_unproved_callees: bool,
     engine: &VerificationEngine<E>,
-) -> Result<(ProgressRecord, Vec<String>), VerifyError> {
+) -> Result<CheckedProgress, VerifyError> {
     // Tier 2: Explicit per-function / per-trait progress contract
     if let Some(ref prog) = meta.progress {
         if prog.assumes.is_empty() {
@@ -242,31 +267,16 @@ pub fn evaluate_rust_function_progress_with_theorems<E: AnTTExecutor>(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !raw.is_async && raw.coroutines.is_empty() && is_acyclic && !has_unproved_callees {
-                return Ok((build_progress_record(ProofStatus::Proved, Vec::new())?, Vec::new()));
+                return without_kernel(ProofStatus::Proved, Vec::new());
             }
-            return Ok((build_progress_record(ProofStatus::Unproved, Vec::new())?, Vec::new()));
+            return without_kernel(ProofStatus::Unproved, Vec::new());
         }
-        let rec = verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually)?;
-        let thms = if rec.outcome == ProofStatus::Conditional {
-            vec![
-                "obligations.progress_leads_ok".to_string(),
-                "obligations.omission_refutes_progress".to_string(),
-            ]
-        } else {
-            Vec::new()
-        };
-        return Ok((rec, thms));
+        return verify_conditional_temporal_progress(raw, engine, &prog.assumes, &prog.eventually);
     }
 
     // Tier 0: Explicit `decreases(rank)` termination rank
     if let Some(ref rank) = meta.decreases {
-        let rec = verify_decreases_progress(raw, engine, rank)?;
-        let thms = if rec.outcome == ProofStatus::Proved {
-            vec!["obligations.decreases_terminates".to_string()]
-        } else {
-            Vec::new()
-        };
-        return Ok((rec, thms));
+        return verify_decreases_progress(raw, engine, rank);
     }
 
     // Tier 1: Automatic async executor defaults (STRICTLY for suspending async fns only!)
@@ -277,16 +287,7 @@ pub fn evaluate_rust_function_progress_with_theorems<E: AnTTExecutor>(
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let rec = verify_conditional_temporal_progress(raw, engine, &defaults, "Polled")?;
-        let thms = if rec.outcome == ProofStatus::Conditional {
-            vec![
-                "obligations.progress_leads_ok".to_string(),
-                "obligations.omission_refutes_progress".to_string(),
-            ]
-        } else {
-            Vec::new()
-        };
-        return Ok((rec, thms));
+        return verify_conditional_temporal_progress(raw, engine, &defaults, "Polled");
     }
 
     // Tier 0: Automatic termination for acyclic synchronous functions with verified-terminating callees
@@ -301,10 +302,10 @@ pub fn evaluate_rust_function_progress_with_theorems<E: AnTTExecutor>(
         && !has_unproved_callees
         && safety_status == ProofStatus::Proved
     {
-        return Ok((build_progress_record(ProofStatus::Proved, Vec::new())?, Vec::new()));
+        return without_kernel(ProofStatus::Proved, Vec::new());
     }
 
-    Ok((build_progress_record(ProofStatus::Unproved, Vec::new())?, Vec::new()))
+    without_kernel(ProofStatus::Unproved, Vec::new())
 }
 
 pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
@@ -314,7 +315,7 @@ pub fn evaluate_rust_function_progress<E: AnTTExecutor>(
     has_unproved_callees: bool,
     engine: &VerificationEngine<E>,
 ) -> Result<ProgressRecord, VerifyError> {
-    let (rec, _) = evaluate_rust_function_progress_with_theorems(
+    let (rec, _) = check_rust_function_progress(
         raw,
         meta,
         safety_status,

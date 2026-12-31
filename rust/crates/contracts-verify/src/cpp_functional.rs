@@ -205,6 +205,7 @@ impl CppFunctionalUnverified {
                 premises: Vec::new(),
             },
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: self.unlowered_clause_count,

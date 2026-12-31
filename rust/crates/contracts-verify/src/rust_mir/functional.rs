@@ -1414,6 +1414,7 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
         active_boundaries,
         progress: fv.progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: fv.antt_receipt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1552,12 +1553,13 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                 },
                 engine,
             )?;
-            return Ok(Some(functional_verdict_to_target(
+            let delta = functional_verdict_to_target(
                 fv,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            return super::structural::check_return_exits(raw, meta, batch, delta);
         }
     }
 
@@ -1568,12 +1570,13 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
             facts.get("guarded_ctor").filter(|v| v.is_object()),
         ) {
             let verdict = verify_guarded_tag(target_id, guard, fact, engine)?;
-            return Ok(Some(functional_verdict_to_target(
+            let tag = functional_verdict_to_target(
                 verdict,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            return super::structural::check_return_exits(raw, meta, batch, tag);
         }
     }
     for ens in &compact_ensures {
@@ -1619,12 +1622,13 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     ),
                 )?,
             };
-            return Ok(Some(functional_verdict_to_target(
+            let tag = functional_verdict_to_target(
                 fv,
                 raw,
                 VerificationDomain::Structured,
                 batch,
-            )));
+            );
+            return super::structural::check_return_exits(raw, meta, batch, tag);
         }
     }
 
@@ -2497,7 +2501,7 @@ mod tests {
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f2, "f2_ok", &mk_meta(&[], &["result.is_ok()"], None), &engine)
                 .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
+            ProofStatus::Violated // no CFG for the exit check
         );
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f2, "f2_bad", &mk_meta(&[], &["result.is_err()"], None), &engine)
@@ -2615,7 +2619,7 @@ mod tests {
             "argument": "n", "bound": 17, "below": "OptionSome", "otherwise": "OptionNone"
         }}}));
         for (clause, expected) in [
-            ("(result.is_some() == (n < 17))", ProofStatus::Proved),
+            ("(result.is_some() == (n < 17))", ProofStatus::Violated), // missing CFG
             ("result.is_none() == (n < 17)", ProofStatus::Violated),
             ("result.is_some() == (n < 18)", ProofStatus::Violated),
             ("result.is_some() == (m < 17)", ProofStatus::Violated),
@@ -2634,7 +2638,9 @@ mod tests {
 
         // Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
         // error-path receiver preservation, monotonic backoff growth).
-        let raw_f8_ok = mk_raw(json!({
+        // Delta facts alone have no exit evidence. The positive path
+        // runs against actual compiler MIR in rust_standalone.
+        let raw_f8_incomplete = mk_raw(json!({
             "functional_facts": {
                 "state_delta": {
                     "err_rolls_back_mut_buffers": { "out": true },
@@ -2655,13 +2661,26 @@ mod tests {
             }
         }));
 
+        let incomplete = |id: &str, clause: &str| {
+            let verdict = try_verify_functional_mir_rust_function(
+                &raw_f8_incomplete,
+                id,
+                &mk_meta(&[], &[clause], None),
+                &engine,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(verdict.proof_status, ProofStatus::Violated);
+            assert!(verdict
+                .diagnostic
+                .as_deref()
+                .unwrap()
+                .contains("empty MIR CFG"));
+        };
+
         // Parenthesized macro-expanded form: `(result.is_err() ==> (out.len() == old(out.len())))`
         let rollback_clause = "(result.is_err() ==> (out.len() == old(out.len())))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_rb_ok", &mk_meta(&[], &[rollback_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_rb_ok", rollback_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_rb_bad", &mk_meta(&[], &[rollback_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2670,11 +2689,7 @@ mod tests {
 
         // Exact input consumption (`buf.is_empty()` and `buf.len() == 0`)
         let exh_clause = "(result.is_ok() ==> buf.is_empty())";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_ex_ok", &mk_meta(&[], &[exh_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_ex_ok", exh_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_ex_bad", &mk_meta(&[], &["result.is_ok() ==> buf.len() == 0"], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2683,11 +2698,7 @@ mod tests {
 
         // Atomic error-path receiver field preservation
         let preserve_clause = "(result.is_err() ==> (self.remaining == old(self.remaining)))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_pr_ok", &mk_meta(&[], &[preserve_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_pr_ok", preserve_clause);
         assert_eq!(
             try_verify_functional_mir_rust_function(&raw_f8_bad, "f8_pr_bad", &mk_meta(&[], &[preserve_clause], None), &engine)
                 .unwrap().unwrap().proof_status,
@@ -2696,13 +2707,9 @@ mod tests {
 
         // Monotonic backoff growth (zero fixed-point detection)
         let backoff_clause = "((self.current_delay > old(self.current_delay)) || (self.current_delay == self.max_fill_backoff))";
-        assert_eq!(
-            try_verify_functional_mir_rust_function(&raw_f8_ok, "f8_bo_ok", &mk_meta(&[], &[backoff_clause], None), &engine)
-                .unwrap().unwrap().proof_status,
-            ProofStatus::Proved
-        );
+        incomplete("f8_bo_ok", backoff_clause);
         assert!(try_verify_functional_mir_rust_function(
-            &raw_f8_ok,
+            &raw_f8_incomplete,
             "extra_clause",
             &mk_meta(&[], &[backoff_clause, "false"], None),
             &engine
@@ -2712,7 +2719,7 @@ mod tests {
         let wrong_limit = backoff_clause.replace("max_fill_backoff", "other");
         assert_eq!(
             try_verify_functional_mir_rust_function(
-                &raw_f8_ok,
+                &raw_f8_incomplete,
                 "wrong_limit",
                 &mk_meta(&[], &[&wrong_limit], None),
                 &engine

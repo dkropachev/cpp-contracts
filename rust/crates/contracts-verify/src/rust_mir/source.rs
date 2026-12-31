@@ -122,6 +122,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             active_boundaries: Vec::new(),
             progress,
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
@@ -141,19 +142,33 @@ fn verify_one_definition<E: AnTTExecutor>(
     match &def.translation {
         Translation::Unsupported { reason } => {
             if let Some(meta) = def.annotation.as_ref() {
-                if let Some(verdict) = crate::stateful::try_verify_stateful_rust_function(
+                // A scalar payload exposes result.tag and result.<variant>
+                // to the stateful parser. Handle pure discriminant predicates
+                // with the constructor analysis before that parser sees them.
+                let functional = || super::functional::try_verify_in_batch(raw, &def.id, meta, batch);
+                let stateful = || crate::stateful::try_verify_stateful_rust_function(
                     raw,
                     &def.id,
                     meta,
                     report.extraction.pointer_width,
                     batch.engine,
-                )? {
-                    validate_target_verdict(&verdict)?;
-                    return Ok(verdict);
-                }
-                if let Some(verdict) =
-                    super::functional::try_verify_in_batch(raw, &def.id, meta, batch)?
+                );
+                let specialized = if raw.result_variants.is_array()
+                    && raw.mutable_parameters.is_empty()
+                    && meta.modifies.is_empty()
+                    && meta.ordering.is_none()
                 {
+                    match functional()? {
+                        Some(v) => Some(v),
+                        None => stateful()?,
+                    }
+                } else {
+                    match stateful()? {
+                        Some(v) => Some(v),
+                        None => functional()?,
+                    }
+                };
+                if let Some(verdict) = specialized {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
                 }
@@ -177,6 +192,7 @@ fn verify_one_definition<E: AnTTExecutor>(
                 active_boundaries: Vec::new(),
                 progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -213,6 +229,7 @@ fn verify_one_definition<E: AnTTExecutor>(
                 active_boundaries: shared.active_boundaries,
                 progress: shared.progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: shared.antt_receipt,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -431,6 +448,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
             active_boundaries: Vec::new(),
             progress,
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
@@ -485,6 +503,7 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
         active_boundaries: Vec::new(),
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -677,6 +696,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
                 active_boundaries: Vec::new(),
                 progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -691,6 +711,28 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         }
     }
 
+    // Check both fresh and cached MIR verdicts before sealing. A theorem
+    // label by itself carries no evidence of execution.
+    for v in &verdicts {
+        if matches!(
+            v.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) {
+            for theorem in &v.theorem_names {
+                if !v
+                    .antt_receipt
+                    .iter()
+                    .chain(&v.conjunct_receipts)
+                    .any(|r| r.dual_kernel.shown_theorems.contains(theorem))
+                {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "missing kernel evidence for {theorem} in {}",
+                        v.target_id
+                    )));
+                }
+            }
+        }
+    }
     Ok(verdicts)
 }
 

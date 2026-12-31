@@ -184,6 +184,7 @@ impl FunctionVcReport {
                 premises: Vec::new(),
             },
             async_progress: None,
+            conjunct_receipts: Vec::new(),
             antt_receipt: self
                 .antt_receipt
                 .clone()

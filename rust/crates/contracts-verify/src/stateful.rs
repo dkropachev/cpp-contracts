@@ -520,6 +520,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                 active_boundaries,
                 progress,
                 async_progress: None,
+                conjunct_receipts: Vec::new(),
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
@@ -558,6 +559,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                     active_boundaries,
                     progress,
                     async_progress: None,
+                    conjunct_receipts: Vec::new(),
                     antt_receipt: None,
                     theorem_strength: None,
                     unlowered_clause_count: 0,
@@ -883,6 +885,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
@@ -1189,20 +1192,10 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         None => Vec::new(),
     };
     let proof_status = classify_with_boundaries(frame_res.proof_status, &active_boundaries);
-    let (progress, prog_theorems) =
-        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
-            raw,
-            meta,
-            proof_status,
-            false,
-            engine,
-        )?;
-    let mut theorem_names: Vec<String> = frame_res.theorem_name.into_iter().collect();
-    for thm in prog_theorems {
-        if !theorem_names.contains(&thm) {
-            theorem_names.push(thm);
-        }
-    }
+    // The independent exit check owns progress analysis. A field
+    // equality by itself says nothing about termination of the body.
+    let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
+    let theorem_names = frame_res.theorem_name.into_iter().collect();
 
     Ok(Some(TargetVerdict {
         target_id: target_id.to_string(),
@@ -1216,6 +1209,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         active_boundaries,
         progress,
         async_progress: None,
+        conjunct_receipts: Vec::new(),
         antt_receipt: frame_res.antt_receipt,
         theorem_strength: None,
         unlowered_clause_count: 0,

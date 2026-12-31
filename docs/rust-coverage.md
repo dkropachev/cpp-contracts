@@ -462,6 +462,15 @@ reports or replay bundles. It still checks all remaining inventory entries,
 policy restrictions and independent expectation approvals. Run the separate
 all-target verification for examples, benchmarks and binaries.
 
+Postconditions about state changes, constructor tags and builder fields
+describe particular return paths. The verifier also checks MIR exits on
+all paths, including errors in functions that have no closures. When several checks must pass together, the target stores the
+first kernel receipt in `antt_receipt` and the rest in `conjunct_receipts`.
+This includes temporal proofs of decreasing ranks and conditional progress.
+The verifier checks the receipts on read and requires kernel evidence for
+each theorem listed by a passing MIR verdict. Automatic termination from
+an acyclic call-free graph remains a separate compiler check.
+
 For each profile, `rust_nested_bodies` records closures and compiler-generated
 coroutine bodies checked inside an annotated owner. Each entry carries the
 compiler definition and parent hashes, source location, MIR stage, summary

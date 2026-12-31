@@ -49,6 +49,38 @@ pub fn finish(input: &mut &[u8], value: Option<u8>, capacity: usize) -> Result<u
     }
     Ok(value)
 }
+#[contract(ensures(result.is_ok() ==> input.is_empty()))]
+pub fn plain(input: &mut &[u8], capacity: usize) -> Result<(), usize> {
+    if !input.is_empty() { return Err(capacity - input.len()); }
+    Ok(())
+}
+#[contract(ensures(result.is_ok() ==> input.is_empty()))]
+pub fn checked(input: &mut &[u8]) -> Result<(), usize> {
+    if !input.is_empty() { return Err(input.len()); }
+    Ok(())
+}
+#[contract(ensures(result.is_some()))]
+pub fn overflow(n: usize) -> Option<usize> {
+    Some(n + 1)
+}
+#[contract(ensures(result.is_some()))]
+pub fn wrapped(n: usize) -> Option<usize> {
+    Some(n)
+}
+#[contract(ensures(result.is_some() == (n < 17)))]
+pub fn guarded(n: usize) -> Option<usize> {
+    if n < 17 { Some(n) } else { None }
+}
+#[contract(ensures(true))]
+pub async fn delayed(f: impl std::future::Future<Output = usize>) -> usize { f.await }
+pub struct Config { pub flag: bool, pub name: String }
+impl Config {
+    #[contract(ensures(result.flag == flag))]
+    pub fn update(mut self, flag: bool) -> Self {
+        self.flag = flag;
+        self
+    }
+}
 "#,
     )
     .unwrap();
@@ -90,13 +122,76 @@ pub fn finish(input: &mut &[u8], value: Option<u8>, capacity: usize) -> Result<u
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        let [verdict] = receipt.verdicts.as_slice() else {
-            panic!("expected one function")
-        };
-        assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");
-        assert!(
-            verdict.diagnostic.as_deref().unwrap().contains("Overflow"),
-            "{verdict:?}"
+        assert_eq!(receipt.target_count, 8);
+        assert_eq!(
+            receipt.violated_count,
+            3,
+            "{:?}",
+            receipt
+                .verdicts
+                .iter()
+                .map(|v| (&v.qualified_name, &v.diagnostic))
+                .collect::<Vec<_>>()
         );
+        for verdict in &receipt.verdicts {
+            if verdict.qualified_name == "nested_test::delayed" {
+                assert_eq!(verdict.progress.outcome, ProofStatus::Conditional);
+                assert!(!verdict.progress.discharged_by_safety);
+                assert!(verdict.conjunct_receipts.iter().any(|r| {
+                    r.dual_kernel.shown_theorems
+                        == [
+                            "obligations.progress_leads_ok",
+                            "obligations.omission_refutes_progress",
+                        ]
+                }));
+                continue;
+            }
+            let expected = match verdict.qualified_name.as_str() {
+                "nested_test::checked" => Some("stateful_delta_ok_exhausted_ok"),
+                "nested_test::wrapped" => Some("tagged_ctor_ok"),
+                "nested_test::guarded" => Some("guarded_tag"),
+                name if name.ends_with("::update") => Some("opaque_field_frame_slot_1"),
+                _ => None,
+            };
+            if let Some(primary) = expected {
+                assert!(
+                    matches!(
+                        verdict.proof_status,
+                        ProofStatus::Proved | ProofStatus::Conditional
+                    ),
+                    "{verdict:?}"
+                );
+                assert_eq!(verdict.conjunct_receipts.len(), 1);
+                let checks = verdict
+                    .antt_receipt
+                    .iter()
+                    .chain(&verdict.conjunct_receipts);
+                for (theorem, check) in [primary, "exits_panic_free_ok"]
+                    .into_iter()
+                    .zip(checks)
+                {
+                    check.verify_integrity().unwrap();
+                    assert!(check.dual_kernel.terminal_passed);
+                    assert!(check
+                        .dual_kernel
+                        .shown_theorems
+                        .iter()
+                        .any(|n| n.ends_with(theorem)));
+                    assert!(
+                        verdict.theorem_names.iter().any(|n| n.ends_with(theorem)),
+                        "{verdict:?}"
+                    );
+                }
+                let mut corrupted = verdict.clone();
+                corrupted.conjunct_receipts[0].receipt_sha256.clear();
+                assert!(contracts_verify::validate_target_verdict(&corrupted).is_err());
+                continue;
+            }
+            assert_eq!(verdict.proof_status, ProofStatus::Violated, "{verdict:?}");
+            assert!(
+                verdict.diagnostic.as_deref().unwrap().contains("Overflow"),
+                "{verdict:?}"
+            );
+        }
     }
 }

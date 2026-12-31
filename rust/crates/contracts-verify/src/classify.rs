@@ -281,7 +281,11 @@ pub fn validate_async_progress_report(ap: &AsyncProgressReport) -> Result<(), Ve
 ///    with `r.verdict == DualKernelVerdict::Passed` and valid cryptographic integrity
 pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyError> {
     validate_verdict_structure(verdict)?;
-    if let Some(receipt) = &verdict.antt_receipt {
+    for receipt in verdict
+        .antt_receipt
+        .iter()
+        .chain(&verdict.conjunct_receipts)
+    {
         receipt.verify_integrity()?;
     }
     Ok(())
@@ -369,7 +373,23 @@ pub(crate) fn validate_verdict_structure(verdict: &TargetVerdict) -> Result<(), 
         }
     }
 
-    // 5. Require a passing AnTT receipt for any discharged verdict.
+    // 5. A failed conjunction retains no positive evidence. Its successful
+    // counterpart requires passing receipts for every additional check.
+    for check in &verdict.conjunct_receipts {
+        if !matches!(
+            verdict.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) || check.verdict != DualKernelVerdict::Passed
+            || !check.dual_kernel.terminal_passed
+            || check.allow_holes_used
+            || check.allow_axioms_used
+        {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "invalid conjunct receipt for {}",
+                verdict.target_id
+            )));
+        }
+    }
     if verdict.proof_status.is_discharged() {
         let receipt = verdict.antt_receipt.as_ref().ok_or_else(|| {
             VerifyError::IntegrityViolation(format!(
