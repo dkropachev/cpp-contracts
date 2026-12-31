@@ -639,6 +639,13 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        fn limits(_a: u32, _b: u8, _c: i8, _d: u8) {}
+        pub fn unsigned_bounds(x: usize, y: u8, z: i8) {
+            limits((x % 64) as u32, y & 15, z % 4, 7 & y);
+        }
+        pub fn maybe_zero(x: usize, divisor: usize) -> usize {
+            x % divisor
+        }
         pub fn tagged_guard(n: u8) -> Option<u8> {
             if n >= 17 { return None; }
             Some(n)
@@ -831,6 +838,14 @@ fn real_cargo_wrapper() {
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false
         );
+        let bounds = &safety("unsigned_bounds")["call_sites"][0]["args"];
+        assert_eq!(bounds[0]["interval"], json!(["0", "63"]), "{bounds}");
+        assert_eq!(bounds[1]["interval"], json!(["0", "15"]));
+        assert_eq!(bounds[2]["interval"], json!(["-128", "127"]));
+        assert_eq!(bounds[3]["interval"], json!(["0", "7"]));
+        assert!(safety("maybe_zero")["asserts"]
+            .to_string()
+            .contains("RemainderByZero"));
         for (name, below, other) in [
             ("tagged_guard", "OptionSome", "OptionNone"),
             ("tagged_reverse", "OptionNone", "OptionSome"),

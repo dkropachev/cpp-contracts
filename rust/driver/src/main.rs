@@ -4115,6 +4115,20 @@ fn transfer_statement<'tcx>(
                         }
                     }
                 }
+                BinOp::BitAnd | BinOp::Rem if matches!(lhs_ty.kind(), TyKind::Uint(_)) => {
+                    if let (Some(a), Some(b)) = (lhs_iv, rhs_iv) {
+                        // Clearing bits cannot increase either unsigned operand.
+                        // Keep a possibly zero divisor's panic obligation separate.
+                        let hi = match op {
+                            BinOp::BitAnd => Some(a.hi.min(b.hi)),
+                            BinOp::Rem if b.lo > 0 => Some(a.hi.min(b.hi - 1)),
+                            _ => None,
+                        };
+                        if let Some(hi) = hi {
+                            state.insert_bound(dk, Interval { lo: 0, hi });
+                        }
+                    }
+                }
                 BinOp::Add | BinOp::AddUnchecked => {
                     if let (Some(a), Some(b), Some(t)) = (lhs_iv, rhs_iv, tb) {
                         if let (Some(lo), Some(hi)) = (a.lo.checked_add(b.lo), a.hi.checked_add(b.hi)) {
