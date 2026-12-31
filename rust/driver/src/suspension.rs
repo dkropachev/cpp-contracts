@@ -331,14 +331,15 @@ fn flow_with_frame<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, lowered: bool) ->
                     fields.push(("tested_result", test));
                 }
                 if let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() {
-                    fields.push(("callee", Json::Str(tcx.def_path_str(id))));
+                    let callee = tcx.def_path_str(id);
+                    let is_pin_new_unchecked = tcx.crate_name(id.krate).as_str() == "core"
+                        && callee == "std::pin::Pin::<Ptr>::new_unchecked";
+                    fields.push(("callee", Json::Str(callee)));
                     fields.push((
                         "def_hash",
                         Json::Str(format!("{}", tcx.def_path_hash(id).0)),
                     ));
-                    if tcx.crate_name(id.krate).as_str() == "core"
-                        && tcx.def_path_str(id) == "std::pin::Pin::<Ptr>::new_unchecked"
-                    {
+                    if is_pin_new_unchecked {
                         if let Some(pin) = saved_pin(tcx, body, bb) {
                             fields.push(("saved_pin", pin));
                         }
@@ -425,7 +426,10 @@ fn flow_with_frame<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, lowered: bool) ->
 }
 
 fn with_facts<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
-    let mut graph = flow(tcx, body);
+    add_facts(tcx, body, flow(tcx, body))
+}
+
+fn add_facts<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, mut graph: Json) -> Json {
     if let Json::Arr(blocks) = &mut graph {
         for (bb, data) in body.basic_blocks.iter_enumerated() {
             if data.is_cleanup {
@@ -474,11 +478,12 @@ fn closures(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
         ];
         if !mir.is_stolen() {
             let body = mir.borrow();
-            fields.push(("blocks", with_facts(tcx, &body)));
-            fields.push((
-                "effects",
-                effects::inspect(tcx, &body).unwrap_or(Json::Null),
-            ));
+            // Both observations annotate the same flow independently. Share
+            // the unannotated graph before adding coroutine facts.
+            let graph = flow(tcx, &body);
+            let effects = effects::inspect_closure(tcx, &body, &graph);
+            fields.push(("blocks", add_facts(tcx, &body, graph)));
+            fields.push(("effects", effects.unwrap_or(Json::Null)));
         }
         result.entry(parent).or_default().push(Json::obj(fields));
     }
