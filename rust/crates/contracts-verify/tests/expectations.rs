@@ -78,11 +78,18 @@ fn independent_implication_and_domain_controls() {
     }
     e.trigger = "x >= -1".into();
     e.property = "result == x".into();
-    assert!(verify(&e, true)
-        .unwrap()
-        .gaps
-        .iter()
-        .any(|gap| gap.contains("domain refuted")));
+    let domain = verify(&e, true).unwrap();
+    assert!(domain.gaps.iter().any(|gap| gap.contains("domain refuted")));
+    let replay = |receipt: &serde_json::Value, role: &str| {
+        use contracts_verify::vc::{verify_counterexample_against_vc, VcOutcome, VcResult};
+        let result: VcResult =
+            serde_json::from_value(receipt["obligations"][role].clone()).unwrap();
+        let VcOutcome::Refuted(example) = result.outcome else {
+            panic!("missing checked counterexample")
+        };
+        assert!(verify_counterexample_against_vc(&result.vc, &example));
+    };
+    replay(&domain.evidence, "domain");
     e.trigger = "x > 0".into();
     let p = repo.path().join("limit.cc.contracts.hpp");
     fs::write(
@@ -97,6 +104,7 @@ fn independent_implication_and_domain_controls() {
         .gaps
         .iter()
         .any(|gap| gap.contains("implication refuted")));
+    replay(&result.evidence, "implication");
     assert!(result.satisfiable && result.non_vacuous);
     assert!(result.source_proved && !result.implication_proved && !result.unsupported);
     fs::write(
@@ -113,6 +121,11 @@ fn independent_implication_and_domain_controls() {
     .unwrap();
     let result = verify(&e, true).unwrap();
     assert!(result.implication_proved && !result.source_proved && !result.unsupported);
+    assert!(result.evidence["implementation_conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["outcome"]["status"] == "refuted"));
 }
 
 #[test]

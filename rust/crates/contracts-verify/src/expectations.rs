@@ -595,12 +595,16 @@ fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarChe
     let mut witnesses = BTreeMap::new();
     use vcgen::ExpectationRole::*;
     let mut proofs = BTreeMap::new();
+    let mut obligations = BTreeMap::new();
     for (role, vc) in vcs {
         let witness = role.is_witness();
         if !witness && !prove {
             continue;
         }
         let outcome = solve_vc(&vc, &Default::default());
+        // Retain the original premises and countermodels even when there
+        // is no pair of successful conditions to send to the kernels.
+        obligations.insert(role, json!({"vc":vc,"outcome":outcome}));
         match outcome {
             VcOutcome::Refuted(cex) => {
                 if !verify_counterexample_against_vc(&vc, &cex) {
@@ -635,13 +639,14 @@ fn check_cfg(cfg: CfgFunction, e: &Expectation, prove: bool) -> Result<ScalarChe
     }
     report.satisfiable = witnesses.contains_key(&Reachable) && witnesses.contains_key(&Consistent);
     report.non_vacuous = witnesses.contains_key(&NonVacuous);
-    report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses});
+    report.evidence = json!({"cfg":cfg.fingerprint,"witnesses":witnesses,"obligations":obligations});
     if !prove {
         return Ok(report);
     }
     let runner = AnTTRunner::discover().map_err(|err| err.to_string())?;
     let implementation = verify_cfg_function_with_antt(&cfg, &Default::default(), &runner)
         .map_err(|err| err.to_string())?;
+    report.evidence["implementation_conditions"] = json!(implementation.vc_results);
     let status = implementation.overall_status;
     if status == ProofStatus::ToolError
         || (status == ProofStatus::Proved
