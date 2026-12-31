@@ -1854,7 +1854,7 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     // B-1 (#499): Dispatch functional builder/getter field-equality postconditions
     // (`result.field == x` / `result == self.field`) on structs with opaque sibling fields
     // through unified `contracts_verify::stateful::try_verify_builder_field_postcondition`
-    // (`Loans.antt::frame`).
+    // (`Loans.antt::store`).
     if meta.exits.is_none()
         && meta.modifies.is_empty()
         && meta.ordering.is_none()
