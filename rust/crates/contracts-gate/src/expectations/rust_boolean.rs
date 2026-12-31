@@ -51,6 +51,7 @@ fn boolean_body(expr: &SharedExpr) -> bool {
 }
 
 pub(super) fn check(
+    root: &Path,
     units: Option<&Units>,
     e: &Expectation,
     profile: &str,
@@ -93,6 +94,16 @@ pub(super) fn check(
         || unit.contract.ensures.is_empty()
     {
         return Err("unsupported Rust scalar or mismatched signature, source or target".into());
+    }
+    // Reject stale or macro-remapped spans even if an ID remains stable.
+    let path = contracts_schema::strict_contained_path(root, source).map_err(|e| e.to_string())?;
+    let bytes = contracts_schema::read_regular_bytes(&path).map_err(|e| e.to_string())?;
+    let span = unit.source.begin.offset as usize..unit.source.end.offset as usize;
+    if !bytes
+        .get(span)
+        .is_some_and(|text| contracts_schema::sha256_bytes(text) == unit.source_sha256)
+    {
+        return Err("Rust source bytes changed or declaration span is not direct".into());
     }
     let types = ContractTypeEnv::from_shared_signature(&unit.parameters, &unit.return_type, None)
         .map_err(|err| err.to_string())?;

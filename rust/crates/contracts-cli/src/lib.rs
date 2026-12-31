@@ -237,12 +237,12 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
                     req.assess_rust_expectations(stage)?
                 } else {
                     assess_with_databases(
-                    &root,
-                    &cfg.profiles,
-                    baseline_path().as_deref(),
-                    stage,
-                    &Default::default(),
-                    &flags,
+                        &root,
+                        &cfg.profiles,
+                        baseline_path().as_deref(),
+                        stage,
+                        &Default::default(),
+                        &flags,
                     )?
                 };
                 if *all_profiles && !matches!(stage, Stage::Approvals | Stage::Verify) {

@@ -261,6 +261,8 @@ jobs:
 
               cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
               CLI=/workspace/rust/target-container/debug/contracts
+              bash rust/crates/contracts-cli/tests/rust_boolean.sh "$CLI" \
+                /workspace/rust/driver/target/debug/cpp-contracts-rustc-driver
 
               "$CLI" --container never verify --suite all --json > build/ci/proof/verify.json
               "$CLI" --container never mutate --suite all --json > build/ci/proof/mutate.json

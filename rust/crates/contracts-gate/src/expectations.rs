@@ -779,7 +779,7 @@ pub(crate) fn assess_inputs(
                     continue;
                 }
                 if matches!(e.binding, Binding::RustBoolean { .. }) {
-                    match rust_boolean::check(rust, e, profile, prove, mutate) {
+                    match rust_boolean::check(root, rust, e, profile, prove, mutate) {
                         Ok((mut checked, conditional, required, detected)) => {
                             out.conditional |= conditional;
                             m.required_mutations += required;
