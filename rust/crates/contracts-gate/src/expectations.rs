@@ -546,6 +546,35 @@ pub fn assess_with_databases(
         if stage != Stage::Inventory {
             if let Binding::Transition { fairness, .. } = &e.binding {
                 out.conditional |= !fairness.is_empty();
+                if matches!(stage, Stage::Prove | Stage::Mutate | Stage::Verify) {
+                    use contracts_verify::protocol::{check_model_controls, Protocol};
+                    let mut models = BTreeMap::new();
+                    for file in e.evidence.iter().filter(|f| f.ends_with(".json")) {
+                        let data = live.read_input(root, file)?;
+                        // Evidence can also contain non-protocol JSON such as
+                        // source selectors. Only a full protocol is executable.
+                        let Ok(spec) = serde_json::from_str::<Protocol>(&data) else {
+                            continue;
+                        };
+                        let controls = check_model_controls(&spec).map_err(|err| err.to_string())?;
+                        if !controls.baseline.passed {
+                            out.gaps.push(format!("{} failed protocol baseline {file}", e.id));
+                        }
+                        for omitted in &controls.omissions {
+                            if omitted.outcome != "model-counterexample" {
+                                out.gaps.push(format!("{} {} without service {} is {}",
+                                    e.id, omitted.response, omitted.omitted_service, omitted.outcome));
+                            }
+                        }
+                        models.insert(file, controls);
+                    }
+                    if !fairness.is_empty() && !models.values().any(|r| !r.omissions.is_empty()) {
+                        out.gaps.push(format!("{} lacks a checked response model", e.id));
+                    }
+                    if !models.is_empty() {
+                        receipts.insert("protocols", json!(models));
+                    }
+                }
                 match contracts_verify::expectations::transition_witnesses(e) {
                     Ok(witnesses) => {
                         m.satisfiable += usize::from(witnesses.satisfying.is_some());
