@@ -1,9 +1,11 @@
 //! Bind semantic operations to live in-class definitions. This inventory
 //! deliberately retains unmodeled calls and exceptional paths as proof gaps.
 use super::*;
+use contracts_frontend_cpp::transitions::{Flow, Receiver};
 
 pub struct Record {
     targets: Vec<TargetBlock>,
+    flows: BTreeMap<String, Flow>,
     definitions: Vec<(String, Value)>,
     pub text: String,
     pub source_sha256: String,
@@ -11,7 +13,13 @@ pub struct Record {
     pub compiled: BTreeMap<(String, mutations::Edit), Value>,
 }
 
-fn collect(record: &Value, scope: &str, out: &mut Vec<(String, Value)>) {
+fn collect(
+    record: &Value,
+    scope: &str,
+    out: &mut Vec<(String, Value)>,
+    flows: &mut BTreeMap<String, Flow>,
+) {
+    let receiver = Receiver::extract(record);
     for member in record["inner"].as_array().into_iter().flatten() {
         if member["isImplicit"] == true {
             continue;
@@ -21,12 +29,15 @@ fn collect(record: &Value, scope: &str, out: &mut Vec<(String, Value)>) {
         };
         let qualified = format!("{scope}::{name}");
         if member["kind"] == "CXXRecordDecl" && member["completeDefinition"] == true {
-            collect(member, &qualified, out);
+            collect(member, &qualified, out, flows);
         } else if member["mangledName"].is_string()
             && member["inner"]
                 .as_array()
                 .is_some_and(|body| body.iter().any(|node| node["kind"] == "CompoundStmt"))
         {
+            if let Some(id) = member["id"].as_str() {
+                flows.insert(id.to_owned(), receiver.lower(member));
+            }
             out.push((qualified, member.clone()));
         }
     }
@@ -52,7 +63,7 @@ impl CompilationInputs {
         self.record(&spec, &sc.sha256)?;
         let text = read(&src)?;
         self.record(&src, &contracts_schema::sha256_bytes(text.as_bytes()))?;
-        let (definitions, source_sha256, inputs) = ast(
+        let ((definitions, flows), source_sha256, inputs) = ast(
             Compile {
                 inputs: self,
                 root: &root,
@@ -65,6 +76,7 @@ impl CompilationInputs {
             Some(&binding.record),
             |reader| {
                 let mut definitions = vec![];
+                let mut flows = BTreeMap::new();
                 for node in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
                     let node = node.map_err(|e| e.to_string())?;
                     if node["kind"] == "CXXRecordDecl"
@@ -72,10 +84,10 @@ impl CompilationInputs {
                         && node["loc"]["file"].as_str() == src.to_str()
                         && node["name"].as_str() == binding.record.rsplit("::").next()
                     {
-                        collect(&node, &binding.record, &mut definitions);
+                        collect(&node, &binding.record, &mut definitions, &mut flows);
                     }
                 }
-                Ok(definitions)
+                Ok((definitions, flows))
             },
         )?;
         let targets = sc
@@ -89,6 +101,7 @@ impl CompilationInputs {
         Ok(Record {
             compiled: BTreeMap::new(),
             targets,
+            flows,
             definitions,
             text: edit.map(str::to_owned).unwrap_or(text),
             source_sha256,
@@ -141,6 +154,26 @@ impl Record {
             .ok_or_else(|| format!("missing or ambiguous live definition {}", method.target_id))
     }
 
+    pub fn flow(&self, method: &Method) -> Result<&Flow, String> {
+        let node = self.definition(method)?;
+        node["id"]
+            .as_str()
+            .and_then(|id| self.flows.get(id))
+            .ok_or_else(|| format!("missing control flow for {}", method.target_id))
+    }
+
+    fn flow_receipt(&self, method: &Method) -> Result<Value, String> {
+        let flow = self.flow(method)?;
+        let digest = contracts_schema::canonical_json_sha256(&(
+            &self.inputs,
+            &self.source_sha256,
+            method,
+            flow,
+        ))
+        .map_err(|err| err.to_string())?;
+        Ok(json!({"cfg_sha256":digest,"graph":flow}))
+    }
+
     pub fn evidence(&self, binding: &Implementation) -> Result<Value, String> {
         let mut methods = BTreeMap::new();
         for (op, method) in &binding.methods {
@@ -150,7 +183,7 @@ impl Record {
                 contracts_schema::canonical_json_sha256(&ast).map_err(|e| e.to_string())?;
             methods.insert(
                 op,
-                json!({"declaration":method,"ast_sha256":digest,"ast":ast}),
+                json!({"declaration":method,"ast_sha256":digest,"ast":ast,"flow":self.flow_receipt(method)?}),
             );
         }
         Ok(json!({"source_sha256":self.source_sha256,"inputs":self.inputs,"methods":methods}))
@@ -237,6 +270,7 @@ impl Record {
                                         contracts_schema::canonical_json_sha256(&describe(node))
                                             .map_err(|e| e.to_string())?
                                     );
+                                    receipt["flow"] = record.flow_receipt(method)?;
                                     receipt["inputs"] = json!(record.inputs);
                                     receipt["compiled"] = json!(true);
                                 }
@@ -313,7 +347,7 @@ mod tests {
         assert!(output.status.success());
         let root = serde_json::from_slice(&output.stdout).unwrap();
         let mut methods = vec![];
-        collect(&root, "Resource", &mut methods);
+        collect(&root, "Resource", &mut methods, &mut BTreeMap::new());
         let mut sites = mutations::Sites::default();
         for (_, method) in &methods {
             sites.constructors(source, method, &methods);

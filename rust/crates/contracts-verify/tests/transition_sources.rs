@@ -80,3 +80,98 @@ int c_limit(int x);
     assert_eq!(fs::read_to_string(root.join("limit.cc")).unwrap(), source);
     inputs.verify_live().unwrap();
 }
+
+#[test]
+fn receiver_flow_retains_early_exits_effects_and_exception_gaps() {
+    use contracts_frontend_cpp::transitions::{Edge, Predicate};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "struct Bit {\n  bool on = false;\n  bool set() noexcept { if(on) return false; on=true; return true; }\n};\n";
+    fs::write(root.join("bit.cc"), source).unwrap();
+    fs::write(root.join("bit.cc.contracts.hpp"),r#"
+//@ target Bit::set()
+//@ bind {"canonical_signature":"bool () noexcept","id":"clang:set","owner":{"column":8,"file":"bit.cc","line":3,"offset":39},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ ensures next_on && (returned == !on)
+//@ throws false
+//@ modifies on
+bool c_set() noexcept;
+"#).unwrap();
+    let method = Method {
+        target_id: "clang:set".into(),
+        symbol: "_ZN3Bit3setEv".into(),
+        signature: "bool () noexcept".into(),
+    };
+    let binding = Implementation {
+        source: "bit.cc".into(),
+        sidecar: "bit.cc.contracts.hpp".into(),
+        record: "Bit".into(),
+        methods: [("activate".into(), method.clone())].into(),
+    };
+    let mut inputs = CompilationInputs::default();
+    let mut baseline = inputs
+        .record_methods(root, &binding, "dev", &[], None)
+        .unwrap();
+    let flow = baseline.flow(&method).unwrap();
+    assert!(flow.gaps.is_empty(), "{flow:?}");
+    assert_eq!(flow.initial.get("on"), Some(&false));
+    let Edge::Branch {
+        guard: Some(Predicate::Field(field)),
+        yes,
+        no,
+    } = &flow.blocks[flow.entry].edge
+    else {
+        panic!("{flow:?}")
+    };
+    assert_eq!(field, "on");
+    assert!(matches!(
+        flow.blocks[*yes].edge,
+        Edge::Return {
+            value: Some(Predicate::Constant(false))
+        }
+    ));
+    assert!(matches!(
+        flow.blocks[*no].edge,
+        Edge::Write {
+            value: Predicate::Constant(true),
+            ..
+        }
+    ));
+    let digest = &baseline.evidence(&binding).unwrap()["methods"]["activate"]["flow"]["cfg_sha256"];
+    for change in [
+        "on=false;",
+        "return false;",
+        "throw 1;",
+        "set();",
+        "while(on) {}",
+    ] {
+        let modified = source.replace("on=true;", change);
+        let record = inputs
+            .record_methods(root, &binding, "dev", &[], Some(&modified))
+            .unwrap();
+        let changed = record.flow(&method).unwrap();
+        assert_eq!(
+            changed.gaps.is_empty(),
+            matches!(change, "on=false;" | "return false;"),
+            "{changed:?}"
+        );
+        if change == "throw 1;" {
+            assert!(changed.blocks.iter().any(|b| matches!(b.edge, Edge::Throw)));
+        }
+        assert_ne!(
+            digest,
+            &record.evidence(&binding).unwrap()["methods"]["activate"]["flow"]["cfg_sha256"]
+        );
+    }
+    baseline
+        .compile_sites(&mut inputs, root, &binding, "dev", &[])
+        .unwrap();
+    assert!(!baseline.compiled.is_empty());
+    for receipt in baseline.compiled.values() {
+        assert_eq!(receipt["compiled"], true);
+        assert!(receipt["flow"]["graph"]["blocks"].is_array());
+        assert_ne!(digest, &receipt["flow"]["cfg_sha256"]);
+    }
+    inputs.verify_live().unwrap();
+}
