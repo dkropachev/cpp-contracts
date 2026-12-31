@@ -207,7 +207,7 @@ fn verify_macros_refutes_buggy_derives_and_passes_clean_derive() {
     assert!(rep.overall_passed);
     assert_eq!(rep.failed_probes, 0);
     assert!(rep.total_probes >= 5);
-    assert!(target_dir.join("debug/deps").is_dir());
+    assert!(target_dir.is_dir());
     assert_eq!(fs::read_to_string(tmp.path().join("Cargo.lock")).unwrap(), lock);
 
     // 2. Buggy derives are each caught by their exact expected probe

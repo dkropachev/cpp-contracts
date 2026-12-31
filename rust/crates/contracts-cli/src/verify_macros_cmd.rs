@@ -376,7 +376,8 @@ edition = "2021"
         .arg("--manifest-path")
         .arg(crate_dir.join("Cargo.toml"))
         .arg("--offline")
-        .env("CARGO_TARGET_DIR", shared_target_dir)
+        .arg("--target-dir")
+        .arg(shared_target_dir)
         .output()
     {
         Ok(out) => out,
