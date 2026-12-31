@@ -505,6 +505,16 @@ fn real_cargo_wrapper() {
             pub fn fixed(&self) -> bool { false }
             pub fn depends(&self) -> usize { std::mem::size_of::<T>() }
         }
+        pub struct Count(i32);
+        pub struct Record { pub count: Count }
+        pub fn assign_count(record: &mut Record, input: Count) {
+            record.count = input;
+        }
+        pub struct Pair { pub x: i32, pub y: i32 }
+        pub struct Wide { pub pair: Pair }
+        pub fn assign_pair(record: &mut Wide, input: Pair) {
+            record.pair = input;
+        }
         pub fn const_param<const B: bool>() -> bool { B }
         pub struct Stalled(pub u8);
         impl Iterator for Stalled {
@@ -722,6 +732,18 @@ fn real_cargo_wrapper() {
         let plan =
             build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
         let report = execute_driver_plan(&plan, "dev").unwrap();
+        let assignment = |name: &str| {
+            report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(name))
+                .unwrap()
+        };
+        let narrow = assignment("assign_count");
+        assert_eq!(narrow.extraction_status, "extracted", "{narrow:?}");
+        assert!(narrow.body.to_string().contains("p1_0"), "{}", narrow.body);
+        assert_eq!(assignment("assign_pair").extraction_status, "unsupported");
         for (part, expected) in [
             ("::fixed", "extracted"),
             ("::depends", "unsupported"),
