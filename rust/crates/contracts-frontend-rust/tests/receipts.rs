@@ -1476,6 +1476,7 @@ fn real_cargo_wrapper() {
             );
         }
     }
+    joint_compiler_items(root, &bin);
 }
 
 fn check_live_receipt(report: &RustExtractionReport) {
@@ -1515,4 +1516,69 @@ fn check_live_receipt(report: &RustExtractionReport) {
             (path, other) => panic!("unexpected {path}: {other:?}"),
         }
     }
+}
+
+fn joint_compiler_items(root: &std::path::Path, bin: &std::path::Path) {
+    let out = root.join("observations");
+    fs::create_dir(&out).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+        pub enum State { Ready, Pair(u32, u32) }
+        pub const N: u32 = 1 + 2;
+        pub static TABLE: [u32; 2] = [N, N];
+        pub fn get() -> u32 { N }
+    "#,
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .args(["+nightly-2026-08-20", "check", "--lib", "--offline"])
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("joint-target"))
+        .env("RUSTC_WRAPPER", bin)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_OUT", &out)
+        .env("CPP_CONTRACTS_RUST_EXTRACT_NONCE", NONCE)
+        .env("CPP_CONTRACTS_RUST_LIBRARY_UNITS", "1")
+        .status()
+        .unwrap()
+        .success());
+    let path = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+    let raw = fs::read_to_string(path).unwrap();
+    let report = parse(&raw);
+    assert_eq!(report.proof_status, ProofStatus::Unproved);
+    let items = &report.extraction.compiler_items;
+    for kind in [
+        "constructor",
+        "unit-constructor",
+        "constant",
+        "immutable-static",
+        "literal",
+    ] {
+        assert!(
+            items.iter().any(|x| x.observation == kind && x.observed()),
+            "{kind}: {items:?}"
+        );
+    }
+    let find = |name| {
+        items
+            .iter()
+            .find(|x| x.observation == name)
+            .unwrap()
+            .clone()
+    };
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["body"]["moves"] = json!([2, 1]);
+    assert!(!ctor.observed());
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["body"]["aggregate"]["index"] = json!(0);
+    assert!(!ctor.observed());
+    let mut ctor = find("constructor");
+    ctor.details["transfer"]["id"] = json!(find("constant").def_hash);
+    assert!(!ctor.observed());
+    let mut constant = find("constant");
+    constant.details["evaluated"] = json!(false);
+    assert!(!constant.observed());
+    let mut receipt: Value = serde_json::from_str(&raw).unwrap();
+    receipt["compiler_items"][0]["def_hash"] = receipt["functions"][0]["def_hash"].clone();
+    assert!(parse_driver_output(&receipt.to_string(), NONCE, "dev").is_err());
 }

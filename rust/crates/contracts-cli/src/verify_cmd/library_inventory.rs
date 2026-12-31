@@ -127,6 +127,19 @@ fn validate_unit(
     {
         return Err(format!("configuration mismatch for {key}"));
     }
+    for item in &compiler.compiler_items {
+        let Some(def) = profile.definitions.get(&item.def_hash) else {
+            return Err(format!("unrecognized compiler item {}", item.def_hash));
+        };
+        if def.unit != key
+            || def.name != item.qualified_name
+            || def.kind != item.kind
+            || def.stage != item.stage
+            || def.source_file != item.source.begin.file
+        {
+            return Err(format!("compiler item mismatch for {}", item.def_hash));
+        }
+    }
     let mut bodies: BTreeMap<_, _> = profile
         .definitions
         .iter()
