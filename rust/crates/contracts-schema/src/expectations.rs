@@ -36,12 +36,46 @@ pub enum Binding {
         target_id: String,
     },
     Transition {
+        #[serde(deserialize_with = "unique_bindings")]
         variables: BTreeMap<String, Sort>,
         operations: Vec<String>,
         fairness: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         implementation: Option<Box<Implementation>>,
     },
+}
+
+/// The default map deserializer silently keeps the last occurrence. Reject
+/// duplicates before hashing the parsed property or resolving any operation.
+fn unique_bindings<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Bindings<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Bindings<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique, nonempty identifiers")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut bindings = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key.trim().is_empty() || bindings.contains_key(&key) {
+                    return Err(A::Error::custom(format!(
+                        "empty or duplicate binding {key:?}"
+                    )));
+                }
+                bindings.insert(key, map.next_value()?);
+            }
+            Ok(bindings)
+        }
+    }
+    deserializer.deserialize_map(Bindings(std::marker::PhantomData))
 }
 
 /// A reviewed map from semantic operations to definitions in one C++ record.
@@ -51,6 +85,7 @@ pub struct Implementation {
     pub source: String,
     pub sidecar: String,
     pub record: String,
+    #[serde(deserialize_with = "unique_bindings")]
     pub methods: BTreeMap<String, Method>,
 }
 
@@ -136,4 +171,34 @@ pub struct Adequacy {
     pub executable_proved: usize,
     pub conflicts: usize,
     pub unsupported: usize,
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn transition_identifiers_are_unique_before_canonicalization() {
+        let valid =
+            r#"{"kind":"transition","variables":{"x":"bool"},"operations":["op"],"fairness":[]}"#;
+        let parsed: Binding = serde_json::from_str(valid).unwrap();
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        let roundtrip: Binding = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, roundtrip);
+        for bad in [r#""x":"integer","x""#, r#""x":"bool","\u0078""#, r#"" ""#] {
+            let input = valid.replace(r#""x""#, bad);
+            let err = serde_json::from_str::<Binding>(&input).unwrap_err();
+            assert!(err.to_string().contains("duplicate binding"), "{err}");
+        }
+    }
+
+    #[test]
+    fn repeated_method_cannot_replace_an_operation() {
+        let input = r#"{"source":"a","sidecar":"b","record":"R","methods":{
+            "op":{"target_id":"1","symbol":"s","signature":"sig"},
+            "op":{"target_id":"2","symbol":"t","signature":"sig"}
+        }}"#;
+        let err = serde_json::from_str::<Implementation>(input).unwrap_err();
+        assert!(err.to_string().contains("duplicate binding"), "{err}");
+    }
 }
