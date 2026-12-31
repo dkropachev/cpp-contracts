@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -31,15 +31,36 @@ pub const ANTT_RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Receipt kind identifier.
 pub const ANTT_RECEIPT_KIND: &str = "antt-dual-kernel-receipt";
 
+#[derive(Debug, Clone)]
+struct CachedToolIdentity {
+    antt_bin: PathBuf,
+    antt_core_bin: PathBuf,
+    identity: AnTTToolIdentity,
+}
+
 /// Resolved host or container AnTT toolchain binaries and standard library root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnTTToolchain {
     pub antt_bin: PathBuf,
     pub antt_core_bin: PathBuf,
     pub antt_root: PathBuf,
     pub jobs: usize,
     pub timeout_secs: u64,
+    #[serde(skip, default)]
+    probed_identity: Arc<OnceLock<CachedToolIdentity>>,
 }
+
+impl PartialEq for AnTTToolchain {
+    fn eq(&self, other: &Self) -> bool {
+        self.antt_bin == other.antt_bin
+            && self.antt_core_bin == other.antt_core_bin
+            && self.antt_root == other.antt_root
+            && self.jobs == other.jobs
+            && self.timeout_secs == other.timeout_secs
+    }
+}
+
+impl Eq for AnTTToolchain {}
 
 fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -103,6 +124,7 @@ impl AnTTToolchain {
             antt_root,
             jobs: 1,
             timeout_secs: 300,
+            probed_identity: Arc::new(OnceLock::new()),
         })
     }
 
@@ -114,7 +136,49 @@ impl AnTTToolchain {
             antt_root,
             jobs: 1,
             timeout_secs: 300,
+            probed_identity: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Hash `antt` and `antt-core` and probe `antt --version`, caching the validated
+    /// identity once per `AnTTToolchain` instance while verifying the binary paths
+    /// have not been mutated since probing.
+    pub fn probe_tool_identity(&self) -> Result<AnTTToolIdentity, AnTTError> {
+        if let Some(cached) = self.probed_identity.get() {
+            if cached.antt_bin == self.antt_bin && cached.antt_core_bin == self.antt_core_bin {
+                return Ok(cached.identity.clone());
+            }
+        }
+
+        let antt_sha256 = sha256_file(&self.antt_bin)?;
+        let antt_core_sha256 = sha256_file(&self.antt_core_bin)?;
+
+        let out = Command::new(&self.antt_bin)
+            .arg("--version")
+            .env("TERM", "dumb")
+            .output()
+            .map_err(|source| AnTTError::Io {
+                path: self.antt_bin.clone(),
+                source,
+            })?;
+        let ver_text = String::from_utf8_lossy(&out.stdout);
+        let antt_version = ver_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let identity = AnTTToolIdentity {
+            antt_version,
+            antt_sha256,
+            antt_core_sha256,
+        };
+        let _ = self.probed_identity.set(CachedToolIdentity {
+            antt_bin: self.antt_bin.clone(),
+            antt_core_bin: self.antt_core_bin.clone(),
+            identity: identity.clone(),
+        });
+        Ok(identity)
     }
 
     /// Return the path to `<antt_root>/lib`.
@@ -554,6 +618,195 @@ fn decode_output(bytes: Vec<u8>) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitState {
+    Running,
+    Exited,
+    TimedOut,
+}
+
+enum WaitOutcome {
+    Exited(Option<i32>),
+    TimedOut,
+}
+
+#[cfg(target_os = "linux")]
+fn try_wait_pidfd(
+    child: &mut std::process::Child,
+    program: &Path,
+    timeout: Duration,
+) -> Option<Result<WaitOutcome, AnTTError>> {
+    let pid = child.id() as libc::pid_t;
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: `pidfd_open(pid, 0)` is a Linux syscall returning a new fd or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) } as libc::c_int;
+    if fd < 0 {
+        return None;
+    }
+    struct OwnedFd(libc::c_int);
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned file descriptor returned by `pidfd_open`.
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+    let _fd_guard = OwnedFd(fd);
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms: libc::c_int = if remaining.is_zero() {
+            0
+        } else {
+            remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Some(match child.wait() {
+                Ok(status) => Ok(WaitOutcome::Exited(status.code())),
+                Err(source) => {
+                    terminate_process_group(child);
+                    let _ = child.wait();
+                    Err(AnTTError::Io {
+                        path: program.to_path_buf(),
+                        source,
+                    })
+                }
+            });
+        }
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                terminate_process_group(child);
+                let _ = child.wait();
+                return Some(Ok(WaitOutcome::TimedOut));
+            }
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(unix)]
+fn wait_with_watchdog(
+    child: &mut std::process::Child,
+    program: &Path,
+    timeout: Duration,
+) -> Result<WaitOutcome, AnTTError> {
+    let pid = child.id() as libc::pid_t;
+    let state = Arc::new((Mutex::new(WaitState::Running), Condvar::new()));
+    let watchdog_state = Arc::clone(&state);
+    let deadline = Instant::now() + timeout;
+
+    let watchdog = std::thread::spawn(move || {
+        let (lock, cvar) = &*watchdog_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == WaitState::Running {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                *guard = WaitState::TimedOut;
+                if pid > 0 {
+                    // SAFETY: Child was placed into its own session/process group via
+                    // `setsid()`, so `pgid == pid`.
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGKILL);
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                break;
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    });
+
+    let wait_res = child.wait();
+    let timed_out = {
+        let (lock, cvar) = &*state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_timed_out = *guard == WaitState::TimedOut;
+        if *guard == WaitState::Running {
+            *guard = WaitState::Exited;
+            cvar.notify_one();
+        }
+        was_timed_out
+    };
+    let _ = watchdog.join();
+
+    if timed_out {
+        terminate_process_group(child);
+        return Ok(WaitOutcome::TimedOut);
+    }
+    match wait_res {
+        Ok(status) => Ok(WaitOutcome::Exited(status.code())),
+        Err(source) => {
+            terminate_process_group(child);
+            let _ = child.wait();
+            Err(AnTTError::Io {
+                path: program.to_path_buf(),
+                source,
+            })
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_with_watchdog(
+    child: &mut std::process::Child,
+    program: &Path,
+    timeout: Duration,
+) -> Result<WaitOutcome, AnTTError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(WaitOutcome::Exited(status.code())),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_process_group(child);
+                    let _ = child.wait();
+                    return Ok(WaitOutcome::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(source) => {
+                terminate_process_group(child);
+                let _ = child.wait();
+                return Err(AnTTError::Io {
+                    path: program.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    program: &Path,
+    timeout: Duration,
+) -> Result<WaitOutcome, AnTTError> {
+    #[cfg(target_os = "linux")]
+    if let Some(res) = try_wait_pidfd(child, program, timeout) {
+        return res;
+    }
+    wait_with_watchdog(child, program, timeout)
+}
+
 /// Execute an external command without a shell inside its own Unix session /
 /// process group (`setsid`), enforcing a strict timeout and killing the entire
 /// process group (`SIGKILL`) on timeout, error, or post-exit orphan cleanup.
@@ -621,34 +874,10 @@ pub fn run_command_isolated(
         buf
     });
 
-    let start = Instant::now();
-    let mut exit_code = None;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_code = status.code();
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    terminate_process_group(&mut child);
-                    let _ = child.wait();
-                    timed_out = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(source) => {
-                terminate_process_group(&mut child);
-                let _ = child.wait();
-                return Err(AnTTError::Io {
-                    path: program.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
+    let (exit_code, timed_out) = match wait_child_with_timeout(&mut child, program, timeout)? {
+        WaitOutcome::Exited(code) => (code, false),
+        WaitOutcome::TimedOut => (None, true),
+    };
 
     // Best-effort cleanup of any surviving descendant processes in the child's
     // session/process group so background helpers cannot leak or keep pipes open.
@@ -1154,7 +1383,7 @@ fn validate_project_name(name: &str) -> Result<(), AnTTError> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_output;
+    use super::*;
 
     #[test]
     fn output_reuses_valid_bytes_and_decodes_the_entire_invalid_stream() {
@@ -1170,5 +1399,154 @@ mod tests {
             String::from_utf8_lossy(invalid)
         );
         assert_eq!(decode_output(Vec::new()), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_tool_identity_caches_per_toolchain_and_reprobes_on_path_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let trace = root.join("version.trace");
+        let antt_a = root.join("antt-a");
+        let antt_b = root.join("antt-b");
+        let antt_core = root.join("antt-core");
+
+        fs::write(
+            &antt_a,
+            format!(
+                "#!/bin/sh\necho hit-a >> \"{}\"\necho \"antt 0.1.0-alpha\"\n",
+                trace.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &antt_b,
+            format!(
+                "#!/bin/sh\necho hit-b >> \"{}\"\necho \"antt 0.2.0-beta\"\n",
+                trace.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&antt_core, "#!/bin/sh\nexit 0\n").unwrap();
+        for bin in [&antt_a, &antt_b, &antt_core] {
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let probe_no_etxtbsy = |tc: &AnTTToolchain| -> AnTTToolIdentity {
+            for _ in 0..5 {
+                match tc.probe_tool_identity() {
+                    Ok(id) => return id,
+                    Err(AnTTError::Io { source, .. })
+                        if source.raw_os_error() == Some(libc::ETXTBSY) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("unexpected probe_tool_identity error: {e}"),
+                }
+            }
+            tc.probe_tool_identity().unwrap()
+        };
+
+        // Transient error (missing binary) must NOT be cached.
+        // Hard-link the already-closed executable and retry transient ETXTBSY from
+        // sibling test threads forking simultaneously.
+        let missing = root.join("missing-antt");
+        let tc_missing = AnTTToolchain::explicit(missing.clone(), antt_core.clone(), root.to_path_buf());
+        assert!(tc_missing.probe_tool_identity().is_err());
+        fs::hard_link(&antt_a, &missing).unwrap();
+        let recovered = probe_no_etxtbsy(&tc_missing);
+        assert_eq!(recovered.antt_version, "antt 0.1.0-alpha");
+        let _ = fs::remove_file(&trace);
+
+        let mut tc = AnTTToolchain::explicit(antt_a.clone(), antt_core.clone(), root.to_path_buf());
+        let first = probe_no_etxtbsy(&tc);
+        assert_eq!(first.antt_version, "antt 0.1.0-alpha");
+        assert_eq!(first.antt_sha256, sha256_file(&antt_a).unwrap());
+        assert_eq!(first.antt_core_sha256, sha256_file(&antt_core).unwrap());
+
+        // Subsequent probes on the same instance and clones reuse the cached identity
+        // without re-spawning `antt --version`.
+        let tc_clone = tc.clone();
+        assert_eq!(tc, tc_clone);
+        let runner = AnTTRunner::new(tc_clone);
+        for _ in 0..4 {
+            assert_eq!(tc.probe_tool_identity().unwrap(), first);
+            assert_eq!(runner.toolchain().probe_tool_identity().unwrap(), first);
+        }
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "hit-a\n");
+
+        // Mutating `antt_bin` invalidates the cached path check and re-probes.
+        tc.antt_bin = antt_b.clone();
+        let second = probe_no_etxtbsy(&tc);
+        assert_eq!(second.antt_version, "antt 0.2.0-beta");
+        assert_eq!(second.antt_sha256, sha256_file(&antt_b).unwrap());
+        assert_ne!(second.antt_sha256, first.antt_sha256);
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "hit-a\nhit-b\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_isolated_and_watchdog_wait_directly_and_enforce_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let out = run_command_isolated(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "echo hello; echo warn >&2".to_string()],
+            tmp.path(),
+            &[],
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "hello\n");
+        assert_eq!(out.stderr, "warn\n");
+
+        let t0 = Instant::now();
+        let timed = run_command_isolated(
+            Path::new("/bin/sh"),
+            &["-c".to_string(), "sleep 30".to_string()],
+            tmp.path(),
+            &[],
+            false,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, None);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "timeout kill took unexpectedly long: {:?}",
+            t0.elapsed()
+        );
+
+        // Directly verify the condvar watchdog fallback path on both fast exit and timeout.
+        let mut fast_child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        match wait_with_watchdog(&mut fast_child, Path::new("/bin/sh"), Duration::from_secs(5))
+            .unwrap()
+        {
+            WaitOutcome::Exited(code) => assert_eq!(code, Some(7)),
+            WaitOutcome::TimedOut => panic!("fast child unexpectedly timed out"),
+        }
+
+        let mut slow_child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        match wait_with_watchdog(
+            &mut slow_child,
+            Path::new("/bin/sh"),
+            Duration::from_millis(60),
+        )
+        .unwrap()
+        {
+            WaitOutcome::TimedOut => {}
+            WaitOutcome::Exited(code) => panic!("slow child unexpectedly exited: {code:?}"),
+        }
     }
 }

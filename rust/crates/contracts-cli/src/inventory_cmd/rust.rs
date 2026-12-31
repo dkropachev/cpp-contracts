@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -176,6 +177,45 @@ pub(super) fn select_coverage_packages(
     Ok(selected)
 }
 
+fn shared_probe_target_dir(run_dir: &Path, profile_index: usize) -> PathBuf {
+    run_dir.join(format!("driver-target-{profile_index}"))
+}
+
+/// Remove only the target library package's artifacts inside a shared Cargo target
+/// directory so `RUSTC_WRAPPER` is guaranteed to re-run for `package` with the fresh
+/// nonce even if an earlier library in the workspace compiled it as a dependency,
+/// while preserving all compiled third-party dependencies.
+fn clean_package_in_shared_target(
+    channel: &str,
+    manifest: &Path,
+    target_dir: &Path,
+    profile: &str,
+    package: &str,
+) {
+    if !target_dir.exists() {
+        return;
+    }
+    let tag_path = target_dir.join("CACHEDIR.TAG");
+    if !tag_path.exists() {
+        let _ = fs::write(
+            &tag_path,
+            "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by contracts-cli.\n",
+        );
+    }
+    let _ = Command::new("cargo")
+        .arg(format!("+{channel}"))
+        .arg("clean")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .arg("--profile")
+        .arg(profile)
+        .arg("-p")
+        .arg(package)
+        .output();
+}
+
 impl Selection {
     pub fn extract(
         &self,
@@ -192,9 +232,19 @@ impl Selection {
         let channel = toolchain["toolchain"]["channel"]
             .as_str()
             .ok_or("missing pinned driver toolchain")?;
+        let shared_target_dir = shared_probe_target_dir(manager.directory(), profile_index);
         let mut rows = BTreeMap::new();
         let mut count = 0;
         for (index, name) in self.libraries.iter().enumerate() {
+            if index > 0 {
+                clean_package_in_shared_target(
+                    channel,
+                    manifest,
+                    &shared_target_dir,
+                    profile,
+                    name,
+                );
+            }
             let tag = format!("{profile_index}-{index}");
             let cfg = DriverConfig {
                 manifest_path: manifest.to_owned(),
@@ -203,7 +253,7 @@ impl Selection {
                 features: features.to_vec(),
                 no_default_features: false,
                 toolchain: Some(channel.into()),
-                target_dir: manager.directory().join(format!("driver-target-{tag}")),
+                target_dir: shared_target_dir.clone(),
                 mode: DriverMode::Build,
                 target_kind: contracts_frontend_rust::RustTargetKind::Lib,
                 extra_cfgs: Vec::new(),
@@ -362,5 +412,26 @@ resolver = "2"
         // Bin-only selection with no library or proc-macro must fail closed.
         let bins_only = ["cli-tool", "samples"].map(String::from);
         assert!(select_coverage_packages(root, Some(&bins_only), &[]).is_err());
+    }
+
+    #[test]
+    fn shared_probe_target_dir_is_scoped_per_profile_and_clean_helper_is_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path();
+        let p0_a = shared_probe_target_dir(run_dir, 0);
+        let p0_b = shared_probe_target_dir(run_dir, 0);
+        let p1 = shared_probe_target_dir(run_dir, 1);
+        assert_eq!(p0_a, p0_b);
+        assert_ne!(p0_a, p1);
+        assert_eq!(p0_a, run_dir.join("driver-target-0"));
+
+        // Non-existent target dir is a no-op and does not create directories.
+        clean_package_in_shared_target("nightly", &run_dir.join("Cargo.toml"), &p0_a, "dev", "a");
+        assert!(!p0_a.exists());
+
+        // Existing target dir gets CACHEDIR.TAG before invoking cargo clean.
+        fs::create_dir_all(&p0_a).unwrap();
+        clean_package_in_shared_target("nightly", &run_dir.join("Cargo.toml"), &p0_a, "dev", "a");
+        assert!(p0_a.join("CACHEDIR.TAG").is_file());
     }
 }

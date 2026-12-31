@@ -48,7 +48,7 @@ pub use driver::{
 pub use error::RustFrontendError;
 pub use features::{
     build_equivalence_justification, check_artifacts, enumerate_feature_aliases,
-    enumerate_requests, library_command, normalize_package_id, normalize_path,
+    enumerate_requests, feature_probe, library_command, normalize_package_id, normalize_path,
     partition_feature_space, probe_features, project_unit_graph, resolve_units,
     validate_equivalence_justification, validate_unit_graph_indices, CargoArtifactRecord,
     CargoUnit, CargoUnitDependency, CargoUnitGraph, CargoUnitProfile, CargoUnitTarget,

@@ -43,10 +43,10 @@ pub use scaffold::{
     ScaffoldReport,
 };
 pub use scanner::{
-    aggregate_backlog, discover_and_parse_parallel, discover_lint_inputs, discover_sidecars, is_excluded_relpath,
-    scan_and_parse, scan_repository, subsystem_for_relpath, BacklogReport, FileBacklog,
-    ParsedSidecarOutcome, PendingTarget, ScanOptions, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
-    DEFAULT_SOURCE_ROOTS,
+    aggregate_backlog, discover_and_parse_parallel, discover_lint_inputs, discover_sidecars,
+    is_excluded_relpath, parse_lint_inputs_from_discovered, scan_and_parse, scan_repository,
+    subsystem_for_relpath, BacklogReport, FileBacklog, ParsedSidecarOutcome, PendingTarget,
+    ScanOptions, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES, DEFAULT_SOURCE_ROOTS,
 };
 pub use source::{
     canonical_record_identity, extract_parameter_names, strip_top_level_cv,

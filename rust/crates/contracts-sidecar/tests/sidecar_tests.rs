@@ -2000,3 +2000,93 @@ fn parser_and_lint_validate_c3_progress_clauses_fail_closed() {
         .iter()
         .any(|d| d.rule_id == "hygiene/invalid-progress-clause" && d.severity == LintSeverity::Error));
 }
+
+#[test]
+fn parse_lint_inputs_from_discovered_reuses_discovery_and_fails_on_missing() {
+    use contracts_sidecar::{
+        discover_lint_inputs, discover_sidecars, lint_with_context,
+        parse_lint_inputs_from_discovered, ParsedSidecarOutcome,
+    };
+    use std::collections::BTreeSet;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    for path in ["include/demo/gate.hh", "src/demo/gate.cc"] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), "").unwrap();
+    }
+    let header = wrap_sidecar(
+        "",
+        r#"//@ type {"cpp":"demo::gate","id":"abcd1234abcd1234abcd1234","location":{"column":7,"file":"include/demo/gate.hh","line":10,"offset":20}}
+//@ antt gate_valid(self) -> bool
+//@ invariant gate_valid(self)
+struct record_abcd1234abcd1234abcd;"#,
+    );
+    let bind = sample_bind_json(
+        &format!("clang:{}", "2".repeat(64)),
+        "src/demo/gate.cc",
+        4,
+        "int () const noexcept",
+        true,
+        4,
+        &["c++23-dev"],
+    );
+    let body = wrap_sidecar(
+        "// symbolic C++ type: demo::gate\nstruct type_0123456789abcdef;",
+        &format!(
+            "//@ target demo::gate::count() const noexcept\n\
+             //@ bind {bind}\n\
+             //@ status ready\n\
+             //@ requires gate_valid(self)\n\
+             //@ ensures result >= 0\n\
+             //@ throws false\n\
+             //@ modifies nothing\n\
+             int contract_11111111111111111111(const type_0123456789abcdef& self) noexcept;"
+        ),
+    );
+    fs::write(root.join("include/demo/gate.hh.contracts.hpp"), header).unwrap();
+    fs::write(root.join("src/demo/gate.cc.contracts.hpp"), body).unwrap();
+
+    let full_scan = ScanOptions {
+        source_roots: vec!["include".into(), "src".into()],
+        ..ScanOptions::default()
+    };
+    let discovered = discover_sidecars(root, &full_scan).unwrap();
+    let selected: BTreeSet<String> = ["src/demo/gate.cc.contracts.hpp".to_string()]
+        .into_iter()
+        .collect();
+
+    let (mut outcomes_fast, context_fast) =
+        parse_lint_inputs_from_discovered(&discovered, &selected).unwrap();
+    let (mut outcomes_walk, context_walk) = discover_lint_inputs(
+        root,
+        &ScanOptions {
+            paths: vec!["src/demo/gate.cc.contracts.hpp".into()],
+            ..full_scan
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcomes_fast.len(), 1);
+    assert_eq!(outcomes_walk.len(), 1);
+    assert_eq!(context_fast.len(), context_walk.len());
+    assert_eq!(context_fast[0].relpath, context_walk[0].relpath);
+    assert!(context_fast[0].target_blocks.is_empty());
+
+    let ParsedSidecarOutcome::Parsed(sc_fast) = outcomes_fast.remove(0) else {
+        panic!("expected parsed sidecar");
+    };
+    let ParsedSidecarOutcome::Parsed(sc_walk) = outcomes_walk.remove(0) else {
+        panic!("expected parsed sidecar");
+    };
+    let rep_fast = lint_with_context(&[sc_fast], &context_fast, vec![], None, &LintOptions::default());
+    let rep_walk = lint_with_context(&[sc_walk], &context_walk, vec![], None, &LintOptions::default());
+    assert_eq!(rep_fast, rep_walk);
+    assert!(rep_fast.passed());
+
+    // Fail closed if a requested sidecar is missing from the pre-discovered list.
+    let missing: BTreeSet<String> = ["src/demo/absent.cc.contracts.hpp".to_string()]
+        .into_iter()
+        .collect();
+    assert!(parse_lint_inputs_from_discovered(&discovered, &missing).is_err());
+}

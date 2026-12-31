@@ -2438,3 +2438,169 @@ int unreg_extern();\n"
         );
     }
 }
+
+#[test]
+fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
+    use serde_json::Value;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_demo_repo(&repo);
+
+    let cache_dir = tmp.path().join("cache");
+    let bundle_dir = tmp.path().join("bundle");
+    let cfg = IncrementalPassConfig {
+        repo_root: repo.clone(),
+        contracts_dir: None,
+        cache_dir,
+        bundle_out_dir: bundle_dir.clone(),
+        selected_sources: vec![
+            "include/demo/base.hh".to_string(),
+            "include/demo/consumer.hh".to_string(),
+        ],
+        include_dirs: vec!["include".to_string()],
+        profiles: BTreeMap::from([
+            (
+                "c++23-dev".to_string(),
+                json!({"profile_id": "c++23-dev", "std": "c++23", "mode": "dev"}),
+            ),
+            (
+                "c++26-release".to_string(),
+                json!({"profile_id": "c++26-release", "std": "c++26", "mode": "release"}),
+            ),
+        ]),
+        boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+        validate_boundary_paths: true,
+        strategy: "async".to_string(),
+        proof_scope: ProofScope::SourceContracts,
+        toolchain: demo_toolchain(),
+        source_revision: Some("a".repeat(40)),
+        source_dirty: false,
+        progress_premises: DEFAULT_PROGRESS_PREMISES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+
+    let res = run_incremental_pass(&cfg, |closure, prepared| {
+        let mut out = default_source_contract_check(closure, prepared)?;
+        // Attach a sizeable payload to verify streaming inspect skips it cleanly.
+        out.generated_inputs.insert(
+            "large_evidence_blob".to_string(),
+            json!({"nested": vec!["payload"; 256], "depth": 3}),
+        );
+        Ok(out)
+    })
+    .unwrap();
+
+    let info = inspect_replay_bundle(&bundle_dir).unwrap();
+    let (_, _, full) = load_replay_bundle(&bundle_dir).unwrap();
+    assert_eq!(info.schema_version, full.schema_version);
+    assert_eq!(info.kind, full.kind);
+    assert_eq!(info.created_at, full.created_at);
+    assert_eq!(info.source_revision, full.source_revision);
+    assert_eq!(info.proof_scope, full.proof_scope);
+    assert_eq!(info.strategy, full.strategy);
+    assert_eq!(info.overall_verdict, full.overall_verdict);
+    assert_eq!(
+        info.progress_discharged_by_safety,
+        full.progress.discharged_by_safety
+    );
+    assert_eq!(
+        info.profile_ids,
+        full.profiles.keys().cloned().collect::<Vec<_>>()
+    );
+    assert_eq!(info.target_count, full.targets.len());
+    assert_eq!(info.pinned_file_count, full.files.len());
+    assert_eq!(info.boundary_entry_count, full.boundary_entry_count);
+    assert_eq!(info.boundary_registry_sha256, full.boundary_registry_sha256);
+    assert_eq!(info.bundle_sha256, res.manifest.bundle_sha256);
+    assert_eq!(info.cache_hits, 0);
+    assert_eq!(info.cache_misses, full.targets.len());
+    assert_eq!(info.abi_export_count, 0);
+    assert_eq!(info.library_artifact_count, 0);
+
+    // Unknown top-level field must still be rejected fail-closed.
+    let bad_unknown = tmp.path().join("bad-unknown.json");
+    let mut raw_val: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("bundle.json")).unwrap()).unwrap();
+    raw_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_extra_field".to_string(), json!(123));
+    fs::write(&bad_unknown, serde_json::to_string(&raw_val).unwrap()).unwrap();
+    assert!(inspect_replay_bundle(&bad_unknown).is_err());
+
+    // Wrong schema_version must still be rejected fail-closed.
+    let bad_ver = tmp.path().join("bad-ver.json");
+    let mut raw_ver: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("bundle.json")).unwrap()).unwrap();
+    raw_ver["schema_version"] = json!(99);
+    fs::write(&bad_ver, serde_json::to_string(&raw_ver).unwrap()).unwrap();
+    assert!(inspect_replay_bundle(&bad_ver).is_err());
+
+    // Export from a sealed run whose verification-report.json has multiple verdicts
+    // sharing the same source + sidecar files must pin each shared source cleanly.
+    let run_dir = repo.join("build/sealed-run");
+    let mut mgr = contracts_schema::RunManager::create_at(&run_dir, &repo, "test-export").unwrap();
+    let v1 = contracts_verify::TargetVerdict {
+        target_id: "clang:t1".to_string(),
+        qualified_name: "demo::gate::enter".to_string(),
+        source_file: "include/demo/base.hh".to_string(),
+        domain: contracts_verify::VerificationDomain::Scalar,
+        family: contracts_verify::VerificationDomain::Scalar.family(),
+        annotation_status: contracts_schema::AnnotationStatus::Ready,
+        proof_status: ProofStatus::Unproved,
+        theorem_names: vec!["thm_1".to_string()],
+        active_boundaries: Vec::new(),
+        progress: contracts_schema::ProgressRecord {
+            outcome: ProofStatus::Unproved,
+            discharged_by_safety: false,
+            premises: Vec::new(),
+        },
+        async_progress: None,
+        antt_receipt: None,
+        diagnostic: None,
+    };
+    let mut v2 = v1.clone();
+    v2.target_id = "clang:t2".to_string();
+    v2.qualified_name = "demo::gate::leave".to_string();
+    let mut v3 = v1.clone();
+    v3.target_id = "clang:t3".to_string();
+    v3.qualified_name = "demo::with_gate".to_string();
+    let receipt = contracts_verify::VerificationReceipt {
+        schema_version: 1,
+        kind: "contracts-verification-receipt".to_string(),
+        profile: "c++23-dev".to_string(),
+        suite: "scalar".to_string(),
+        overall_status: ProofStatus::Unproved,
+        library_manifest_sha256: "b".repeat(64),
+        target_count: 3,
+        proved_count: 0,
+        conditional_count: 0,
+        violated_count: 0,
+        unproved_count: 3,
+        unsupported_count: 0,
+        tool_error_count: 0,
+        verdicts: vec![v1, v2, v3],
+        receipt_sha256: "a".repeat(64),
+    };
+    mgr.add_artifact("verification-report.json", &receipt)
+        .unwrap();
+    mgr.finish(contracts_schema::ExitCode::Pass).unwrap();
+
+    let exported_dir = tmp.path().join("exported-from-run");
+    let exported = export_replay_bundle_from_run(&run_dir, &exported_dir, Some(&repo)).unwrap();
+    assert_eq!(exported.targets.len(), 3);
+    assert_eq!(exported.targets[0].source_sha256, exported.targets[1].source_sha256);
+    assert_eq!(exported.targets[1].source_sha256, exported.targets[2].source_sha256);
+    assert_eq!(
+        exported.targets[0].sidecar_sha256,
+        exported.targets[2].sidecar_sha256
+    );
+    let rep = replay_bundle(&exported_dir, &ReplayOptions::default()).unwrap();
+    assert!(rep.passed);
+    assert_eq!(rep.verified_targets, 3);
+}

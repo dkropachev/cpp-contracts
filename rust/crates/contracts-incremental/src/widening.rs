@@ -643,13 +643,15 @@ impl<'a> ProfileDependencyBuilder<'a> {
         })
     }
 
-    /// Compute a single profile's dependency graph while lazily reusing
-    /// per-file class inheritance maps across profiles of this snapshot.
-    pub(crate) fn build_profile(
+    /// Compute only per-target dependency closures for a single profile while
+    /// lazily reusing per-file class inheritance maps across profiles of this
+    /// snapshot, without building forward/reverse adjacency maps that callers
+    /// like the incremental runner never read.
+    pub(crate) fn build_profile_targets(
         &mut self,
         pid: &str,
         incomplete_closure_targets: &BTreeSet<String>,
-    ) -> Result<ProfileDependencyGraph, IncrementalError> {
+    ) -> Result<BTreeMap<String, TargetDependencyClosure>, IncrementalError> {
         if pid.trim().is_empty() {
             return Err(IncrementalError::Validation(
                 "profile_id must be non-empty".to_string(),
@@ -679,8 +681,6 @@ impl<'a> ProfileDependencyBuilder<'a> {
             active_by_file.push((rel.as_str(), unit, active));
         }
 
-        let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut closures: BTreeMap<String, TargetDependencyClosure> = BTreeMap::new();
 
         debug_assert_eq!(active_by_file.len(), self.inheritance_cache.len());
@@ -904,25 +904,11 @@ impl<'a> ProfileDependencyBuilder<'a> {
                         transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
                     })?;
 
-                let fwd_ids: Vec<String> = deps_list
-                    .iter()
-                    .filter(|e| !e.target_id.is_empty())
-                    .map(|e| e.target_id.clone())
-                    .collect();
-                for callee_id in &fwd_ids {
-                    reverse
-                        .entry(callee_id.clone())
-                        .or_default()
-                        .insert(tid.clone());
-                }
-                reverse.entry(tid.clone()).or_default();
-
                 if closures.contains_key(tid) {
                     return Err(IncrementalError::Integrity(format!(
                         "duplicate active target_id `{tid}` in profile `{pid}`"
                     )));
                 }
-                forward.insert(tid.clone(), fwd_ids);
                 closures.insert(
                     tid.clone(),
                     TargetDependencyClosure {
@@ -946,6 +932,37 @@ impl<'a> ProfileDependencyBuilder<'a> {
             }
         }
 
+        Ok(closures)
+    }
+
+    /// Compute a single profile's dependency graph (including forward/reverse
+    /// adjacency maps) while lazily reusing per-file class inheritance maps.
+    pub(crate) fn build_profile(
+        &mut self,
+        pid: &str,
+        incomplete_closure_targets: &BTreeSet<String>,
+    ) -> Result<ProfileDependencyGraph, IncrementalError> {
+        let targets = self.build_profile_targets(pid, incomplete_closure_targets)?;
+        let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for (tid, closure) in &targets {
+            let fwd_ids: Vec<String> = closure
+                .dependencies
+                .iter()
+                .filter(|e| !e.target_id.is_empty())
+                .map(|e| e.target_id.clone())
+                .collect();
+            for callee_id in &fwd_ids {
+                reverse
+                    .entry(callee_id.clone())
+                    .or_default()
+                    .insert(tid.clone());
+            }
+            reverse.entry(tid.clone()).or_default();
+            forward.insert(tid.clone(), fwd_ids);
+        }
+
         let reverse_vec: BTreeMap<String, Vec<String>> = reverse
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect()))
@@ -955,7 +972,7 @@ impl<'a> ProfileDependencyBuilder<'a> {
             profile_id: pid.to_string(),
             forward,
             reverse: reverse_vec,
-            targets: closures,
+            targets,
         })
     }
 }
@@ -1418,5 +1435,11 @@ mod tests {
             .get("GatedSub")
             .unwrap() as *const BTreeSet<String>;
         assert_eq!(gated_bases_ptr, gated_bases_ptr_p3);
+
+        // `build_profile_targets` must produce the exact same closures as `build_profile().targets`
+        // without allocating forward/reverse adjacency indexes.
+        let targets_only = builder.build_profile_targets("p2", &empty).unwrap();
+        assert_eq!(targets_only, g2.targets);
+        assert!(g2.reverse[gbase_tid].contains(&gsub_tid.to_string()));
     }
 }

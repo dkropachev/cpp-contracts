@@ -1360,9 +1360,48 @@ fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
     let ci_json: Value = serde_json::from_str(&ciout).unwrap();
     assert_eq!(ci_json["status"], "passed");
     assert_eq!(ci_json["widened_sources"], json!(["include/demo/math.hh"]));
+    let cold_misses = ci_json["incremental_telemetry"]["cache_misses"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(ci_json["incremental_telemetry"]["cache_hits"], json!(0));
+    assert!(cold_misses > 0);
     assert!(sarif_out.is_file());
     let ci_sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_out).unwrap()).unwrap();
     assert_eq!(ci_sarif["version"], "2.1.0");
+
+    // Re-running `contracts ci` without an explicit --cache-dir must reuse the persistent cache.
+    let (cic_warm, ciout_warm, cierr_warm) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "ci",
+        "--base",
+        "HEAD",
+        "--budget-check",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(cic_warm, ExitCode::Pass, "ci warm out={ciout_warm}\nerr={cierr_warm}");
+    let ci_warm_json: Value = serde_json::from_str(&ciout_warm).unwrap();
+    assert_eq!(ci_warm_json["incremental_telemetry"]["cache_hits"], json!(cold_misses));
+    assert_eq!(ci_warm_json["incremental_telemetry"]["cache_misses"], json!(0));
+
+    // Explicit `--no-cache` bypasses the persistent cache.
+    let (cic_nocache, ciout_nocache, cierr_nocache) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "ci",
+        "--base",
+        "HEAD",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(cic_nocache, ExitCode::Pass, "ci no-cache out={ciout_nocache}\nerr={cierr_nocache}");
+    let ci_nocache_json: Value = serde_json::from_str(&ciout_nocache).unwrap();
+    assert_eq!(ci_nocache_json["incremental_telemetry"]["cache_hits"], json!(0));
+    assert_eq!(ci_nocache_json["incremental_telemetry"]["cache_misses"], json!(cold_misses));
 
     // Replay against modified repo must now fail closed with exit 2 (live source drift on contracts.toml or files)
     fs::write(repo.join("contracts.toml"), fs::read_to_string(repo.join("contracts.toml")).unwrap() + "\n# drift\n").unwrap();

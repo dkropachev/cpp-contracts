@@ -2134,3 +2134,42 @@ note = "Safety never discharges progress."
         .iter()
         .any(|b| b.code == "unverified-tcb-proved-promotion"));
 }
+
+#[test]
+fn pr_ci_persists_default_cache_across_invocations_and_honors_no_cache() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_synthetic_repo(&repo, false);
+
+    // Leave cache_dir = None (same as default CLI invocation): first pass is cold,
+    // second pass MUST reuse the persistent repo-keyed cache without dirtying `repo`.
+    let mut req = PrCiRequest::for_repo(repo.clone());
+    req.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
+    assert!(req.cache_dir.is_none());
+    assert!(!req.no_cache);
+
+    let cold_report = run_pr_ci(&req).unwrap();
+    assert_eq!(cold_report.exit_code, 0, "findings: {:?}", cold_report.findings);
+    let cold = cold_report.incremental_telemetry.as_ref().unwrap();
+    assert_eq!(cold.cache_hits, 0);
+    assert!(cold.cache_misses > 0);
+
+    // Repo root must remain untouched (no cache artifacts created inside repo_root).
+    assert!(!repo.join("cache").exists());
+    assert!(!repo.join(".contracts-cache").exists());
+
+    let warm_report = run_pr_ci(&req).unwrap();
+    assert_eq!(warm_report.exit_code, 0, "findings: {:?}", warm_report.findings);
+    let warm = warm_report.incremental_telemetry.as_ref().unwrap();
+    assert_eq!(warm.cache_hits, cold.cache_misses);
+    assert_eq!(warm.cache_misses, 0);
+
+    // Explicit `no_cache = true` must bypass persistent cache reuse.
+    let mut no_cache_req = req.clone();
+    no_cache_req.no_cache = true;
+    let isolated_report = run_pr_ci(&no_cache_req).unwrap();
+    let isolated = isolated_report.incremental_telemetry.as_ref().unwrap();
+    assert_eq!(isolated.cache_hits, 0);
+    assert_eq!(isolated.cache_misses, cold.cache_misses);
+}
