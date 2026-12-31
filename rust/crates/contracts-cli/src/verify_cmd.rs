@@ -1020,6 +1020,10 @@ fn verify_rust_manifest(
                 &refs,
                 &cell_dep_qnames,
             );
+            contracts_verify::rust_mir::closure::verify_call_site_preconditions(
+                &mut cell_verdicts,
+                &refs,
+            );
             contracts_verify::rust_mir::closure::apply_workspace_call_graph_closure(
                 &mut cell_verdicts,
                 &refs,

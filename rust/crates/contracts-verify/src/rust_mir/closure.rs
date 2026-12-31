@@ -286,6 +286,379 @@ pub fn propagate_unwind_exits(
     violated_count
 }
 
+#[derive(Debug, Clone)]
+enum RequiresConjunct {
+    ConstCmp {
+        raw_expr: String,
+        target: String, // e.g. "n" or "self.msb_ignore"
+        op: &'static str,
+        val: i128,
+    },
+    ParamCmp {
+        raw_expr: String,
+        lhs: String,
+        op: &'static str,
+        rhs: String,
+    },
+}
+
+fn parse_requires_conjuncts(expr: &str, out: &mut Vec<RequiresConjunct>) {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == "true" {
+        return;
+    }
+    let inner = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < trimmed.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let mut depth = 0i32;
+    let bytes = inner.as_bytes();
+    let mut start = 0;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'&' if depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
+                parts.push(&inner[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !parts.is_empty() {
+        parts.push(&inner[start..]);
+        for p in parts {
+            parse_requires_conjuncts(p, out);
+        }
+        return;
+    }
+
+    for op in ["<=", ">=", "==", "!=", "<", ">"] {
+        if let Some((lhs_raw, rhs_raw)) = inner.split_once(op) {
+            let lhs = lhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            let rhs = rhs_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            if lhs.is_empty() || rhs.is_empty() {
+                return;
+            }
+            if let Ok(v) = rhs.replace('_', "").parse::<i128>() {
+                out.push(RequiresConjunct::ConstCmp {
+                    raw_expr: inner.trim().to_string(),
+                    target: lhs.to_string(),
+                    op,
+                    val: v,
+                });
+                return;
+            }
+            if let Ok(v) = lhs.replace('_', "").parse::<i128>() {
+                let flipped = match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    "==" => "==",
+                    "!=" => "!=",
+                    _ => return,
+                };
+                out.push(RequiresConjunct::ConstCmp {
+                    raw_expr: inner.trim().to_string(),
+                    target: rhs.to_string(),
+                    op: flipped,
+                    val: v,
+                });
+                return;
+            }
+            out.push(RequiresConjunct::ParamCmp {
+                raw_expr: inner.trim().to_string(),
+                lhs: lhs.to_string(),
+                op,
+                rhs: rhs.to_string(),
+            });
+            return;
+        }
+    }
+}
+
+fn parse_interval_json(v: &Value) -> Option<(i128, i128)> {
+    let arr = v.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let parse_num = |x: &Value| -> Option<i128> {
+        x.as_str()
+            .and_then(|s| s.parse::<i128>().ok())
+            .or_else(|| x.as_i64().map(i128::from))
+            .or_else(|| x.as_u64().map(i128::from))
+    };
+    Some((parse_num(&arr[0])?, parse_num(&arr[1])?))
+}
+
+fn interval_implies_op(lo: i128, hi: i128, op: &str, val: i128) -> bool {
+    match op {
+        "<" => hi < val,
+        "<=" => hi <= val,
+        ">" => lo > val,
+        ">=" => lo >= val,
+        "==" => lo == val && hi == val,
+        "!=" => hi < val || lo > val,
+        _ => false,
+    }
+}
+
+fn collect_call_sites_recursive<'a>(mir_safety: &'a Value, out: &mut Vec<&'a Value>) {
+    if let Some(sites) = mir_safety.get("call_sites").and_then(Value::as_array) {
+        out.extend(sites.iter());
+    }
+    for key in ["closures", "coroutine_bodies"] {
+        if let Some(children) = mir_safety.get(key).and_then(Value::as_array) {
+            for ch in children {
+                if let Some(csum) = ch.get("mir_safety").filter(|v| v.is_object()) {
+                    collect_call_sites_recursive(csum, out);
+                }
+            }
+        }
+    }
+}
+
+/// WS-3: Verify call-site preconditions (`requires(...)`) across all verified workspace
+/// functions. Any caller invoking a callee with non-trivial `requires(P)` without
+/// establishing `P` from call-site intervals, struct-field bounds, or relational facts
+/// fails closed as `ProofStatus::Violated`.
+pub fn verify_call_site_preconditions(
+    verdicts: &mut [TargetVerdict],
+    extractions: &[&RustExtractionReport],
+) -> usize {
+    // 1. Collect callee preconditions and parameter names across all extracted crates.
+    let mut callee_specs: BTreeMap<String, (Vec<String>, Vec<RequiresConjunct>)> = BTreeMap::new();
+    for report in extractions {
+        for def in &report.units {
+            let Some(meta) = def.annotation.as_ref() else {
+                continue;
+            };
+            let mut conjuncts = Vec::new();
+            for req in &meta.requires {
+                parse_requires_conjuncts(req, &mut conjuncts);
+            }
+            if conjuncts.is_empty() {
+                continue;
+            }
+            let Some(raw) = report.extraction.functions.get(def.function_index) else {
+                continue;
+            };
+            let param_names: Vec<String> = raw
+                .mir_safety
+                .get("param_names")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| raw.parameters.iter().map(|p| p.name.clone()).collect());
+            callee_specs.insert(raw.qualified_name.clone(), (param_names, conjuncts));
+        }
+    }
+
+    if callee_specs.is_empty() {
+        return 0;
+    }
+
+    let mut verdict_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, v) in verdicts.iter().enumerate() {
+        verdict_indices
+            .entry(v.qualified_name.clone())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut violated_count = 0usize;
+    for report in extractions {
+        for raw in &report.extraction.functions {
+            if !raw.mir_safety.is_object() {
+                continue;
+            }
+            let mut sites = Vec::new();
+            collect_call_sites_recursive(&raw.mir_safety, &mut sites);
+            if sites.is_empty() {
+                continue;
+            }
+            let mut site_errors: Vec<String> = Vec::new();
+            for site in sites {
+                let Some(callee) = site.get("callee").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some((param_names, conjuncts)) = callee_specs.get(callee) else {
+                    continue;
+                };
+                let bb = site.get("block").and_then(Value::as_u64).unwrap_or(0);
+                let args = site
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let arg_rels = site
+                    .get("arg_rels")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let resolve_param_idx = |name: &str| -> Option<usize> {
+                    param_names.iter().position(|p| p == name).or_else(|| {
+                        if name == "self" && !args.is_empty() {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                for conj in conjuncts {
+                    match conj {
+                        RequiresConjunct::ConstCmp {
+                            raw_expr,
+                            target,
+                            op,
+                            val,
+                        } => {
+                            let (base, field_opt) = match target.split_once('.') {
+                                Some((b, f)) => (b, Some(f)),
+                                None => (target.as_str(), None),
+                            };
+                            let Some(arg_idx) = resolve_param_idx(base) else {
+                                continue;
+                            };
+                            let iv_opt = args.get(arg_idx).and_then(|a| match field_opt {
+                                None => a.get("interval").and_then(parse_interval_json),
+                                Some(fname) => a
+                                    .get("fields")
+                                    .and_then(|f| f.get(fname))
+                                    .and_then(parse_interval_json),
+                            });
+                            let satisfied = iv_opt
+                                .is_some_and(|(lo, hi)| interval_implies_op(lo, hi, op, *val));
+                            if !satisfied {
+                                let obs = iv_opt
+                                    .map(|(lo, hi)| format!("[{lo}, {hi}]"))
+                                    .unwrap_or_else(|| "unknown".into());
+                                site_errors.push(format!(
+                                    "call-site precondition violation: call to `{callee}` at bb{bb} fails to establish `requires({raw_expr})` (observed `{target}` interval: {obs})"
+                                ));
+                            }
+                        }
+                        RequiresConjunct::ParamCmp {
+                            raw_expr,
+                            lhs,
+                            op,
+                            rhs,
+                        } => {
+                            let (Some(li), Some(ri)) =
+                                (resolve_param_idx(lhs), resolve_param_idx(rhs))
+                            else {
+                                continue;
+                            };
+                            let has_rel = |a: usize, b: usize, min_off: i64| -> bool {
+                                arg_rels.iter().any(|r| {
+                                    r.as_array().is_some_and(|arr| {
+                                        arr.len() == 3
+                                            && arr[0].as_u64() == Some(a as u64)
+                                            && arr[1].as_u64() == Some(b as u64)
+                                            && arr[2].as_i64().is_some_and(|o| o >= min_off)
+                                    })
+                                })
+                            };
+                            let iv_l = args
+                                .get(li)
+                                .and_then(|a| a.get("interval"))
+                                .and_then(parse_interval_json);
+                            let iv_r = args
+                                .get(ri)
+                                .and_then(|a| a.get("interval"))
+                                .and_then(parse_interval_json);
+                            let satisfied = match *op {
+                                "<" => {
+                                    has_rel(li, ri, 1)
+                                        || iv_l.zip(iv_r).is_some_and(|((_, lhi), (rlo, _))| lhi < rlo)
+                                }
+                                "<=" => {
+                                    has_rel(li, ri, 0)
+                                        || iv_l.zip(iv_r).is_some_and(|((_, lhi), (rlo, _))| lhi <= rlo)
+                                }
+                                ">" => {
+                                    has_rel(ri, li, 1)
+                                        || iv_l.zip(iv_r).is_some_and(|((llo, _), (_, rhi))| llo > rhi)
+                                }
+                                ">=" => {
+                                    has_rel(ri, li, 0)
+                                        || iv_l.zip(iv_r).is_some_and(|((llo, _), (_, rhi))| llo >= rhi)
+                                }
+                                _ => false,
+                            };
+                            if !satisfied {
+                                site_errors.push(format!(
+                                    "call-site precondition violation: call to `{callee}` at bb{bb} fails to establish `requires({raw_expr})`"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !site_errors.is_empty() {
+                if let Some(indices) = verdict_indices.get(&raw.qualified_name) {
+                    let msg = site_errors.join("; ");
+                    for &idx in indices {
+                        let v = &mut verdicts[idx];
+                        if !matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+                        {
+                            continue;
+                        }
+                        v.proof_status = ProofStatus::Violated;
+                        v.theorem_names.clear();
+                        v.antt_receipt = None;
+                        match v.diagnostic {
+                            Some(ref mut d) if !d.is_empty() => {
+                                d.push_str("; ");
+                                d.push_str(&msg);
+                            }
+                            _ => v.diagnostic = Some(msg.clone()),
+                        }
+                        violated_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    violated_count
+}
+
 /// Apply sound bottom-up SCC/topological call-graph & drop closure across one or more
 /// verified Rust crates. Returns the number of `Conditional` verdicts promoted to `Proved`.
 pub fn apply_workspace_call_graph_closure(
@@ -809,5 +1182,148 @@ mod tests {
         assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
         assert!(is_unwind_verdict(&verdicts[5]));
         assert_eq!(verdicts[4].proof_status, ProofStatus::Violated);
+    }
+
+    #[test]
+    fn verify_call_site_preconditions_catches_unvalidated_field_and_relational_calls() {
+        use contracts_frontend_rust::{ContractMetadata, RustDefinition, Translation};
+
+        fn mk_unit(idx: usize, id: &str, reqs: Vec<&str>) -> RustDefinition {
+            RustDefinition {
+                id: id.into(),
+                function_index: idx,
+                source_sha256: None,
+                annotation: Some(ContractMetadata {
+                    schema_version: 1,
+                    macro_version: "0.1.0".into(),
+                    requires: reqs.into_iter().map(String::from).collect(),
+                    ensures: vec!["true".into()],
+                    modifies: Vec::new(),
+                    ordering: None,
+                    exits: None,
+                    decreases: None,
+                    progress: None,
+                    unsafe_boundary: None,
+                    excluded_derives: Vec::new(),
+                }),
+                translation: Translation::Unsupported {
+                    reason: "structural".into(),
+                },
+            }
+        }
+
+        let mut rep = mk_report(
+            "routing",
+            vec![
+                mk_raw_fn(
+                    "routing::Sharder::shard_of",
+                    json!({
+                        "param_names": ["self", "token"],
+                        "call_sites": []
+                    }),
+                ),
+                mk_raw_fn(
+                    "routing::unvalidated_caller",
+                    json!({
+                        "param_names": ["sharder", "token"],
+                        "call_sites": [{
+                            "block": 2,
+                            "callee": "routing::Sharder::shard_of",
+                            "args": [
+                                {"interval": null, "fields": {"msb_ignore": ["0", "255"]}},
+                                {"interval": null}
+                            ],
+                            "arg_rels": []
+                        }]
+                    }),
+                ),
+                mk_raw_fn(
+                    "routing::validated_caller",
+                    json!({
+                        "param_names": ["sharder", "token"],
+                        "call_sites": [{
+                            "block": 3,
+                            "callee": "routing::Sharder::shard_of",
+                            "args": [
+                                {"interval": null, "fields": {"msb_ignore": ["0", "63"]}},
+                                {"interval": null}
+                            ],
+                            "arg_rels": []
+                        }]
+                    }),
+                ),
+                mk_raw_fn(
+                    "routing::first_candidate",
+                    json!({
+                        "param_names": ["shard", "count"],
+                        "call_sites": []
+                    }),
+                ),
+                mk_raw_fn(
+                    "routing::rel_bad_caller",
+                    json!({
+                        "param_names": ["s", "c"],
+                        "call_sites": [{
+                            "block": 1,
+                            "callee": "routing::first_candidate",
+                            "args": [
+                                {"interval": ["0", "65535"]},
+                                {"interval": ["1", "65535"]}
+                            ],
+                            "arg_rels": []
+                        }]
+                    }),
+                ),
+                mk_raw_fn(
+                    "routing::rel_good_caller",
+                    json!({
+                        "param_names": ["s", "c"],
+                        "call_sites": [{
+                            "block": 1,
+                            "callee": "routing::first_candidate",
+                            "args": [
+                                {"interval": ["0", "65535"]},
+                                {"interval": ["1", "65535"]}
+                            ],
+                            "arg_rels": [[0, 1, 1]]
+                        }]
+                    }),
+                ),
+            ],
+        );
+        rep.units = vec![
+            mk_unit(0, "rustc:shard_of", vec!["self.msb_ignore < 64"]),
+            mk_unit(1, "rustc:unval", vec![]),
+            mk_unit(2, "rustc:val", vec![]),
+            mk_unit(3, "rustc:first_cand", vec!["count > 0 && shard < count"]),
+            mk_unit(4, "rustc:rel_bad", vec![]),
+            mk_unit(5, "rustc:rel_good", vec![]),
+        ];
+
+        let mut verdicts = vec![
+            mk_verdict("routing::Sharder::shard_of", ProofStatus::Conditional, None),
+            mk_verdict("routing::unvalidated_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+            mk_verdict("routing::validated_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+            mk_verdict("routing::first_candidate", ProofStatus::Proved, None),
+            mk_verdict("routing::rel_bad_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+            mk_verdict("routing::rel_good_caller", ProofStatus::Conditional, Some(DELEGATED_BOUNDARY_ID)),
+        ];
+
+        let violated = verify_call_site_preconditions(&mut verdicts, &[&rep]);
+        assert_eq!(violated, 2);
+        assert_eq!(verdicts[1].proof_status, ProofStatus::Violated);
+        assert!(verdicts[1]
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("self.msb_ignore < 64"));
+        assert_eq!(verdicts[2].proof_status, ProofStatus::Conditional);
+        assert_eq!(verdicts[4].proof_status, ProofStatus::Violated);
+        assert!(verdicts[4]
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("shard < count"));
+        assert_eq!(verdicts[5].proof_status, ProofStatus::Conditional);
     }
 }
