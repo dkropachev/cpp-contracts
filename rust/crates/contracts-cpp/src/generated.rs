@@ -933,6 +933,17 @@ pub fn verify_profile(
                         ));
                         continue;
                     }
+                    Err(CppFunctionalViolation::VcRefuted {
+                        target_id,
+                        qualified_name,
+                        counterexample,
+                    }) => {
+                        violations.push(format!(
+                            "semantic VC refuted for {qualified_name} ({target_id}): {}",
+                            counterexample.explanation
+                        ));
+                        continue;
+                    }
                 };
 
             let cache_key = build_generated_cache_key(

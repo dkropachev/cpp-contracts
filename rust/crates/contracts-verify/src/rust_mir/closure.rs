@@ -368,6 +368,7 @@ mod tests {
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: 0,
+            counterexamples: Vec::new(),
             diagnostic: Some("ok".into()),
         }
     }

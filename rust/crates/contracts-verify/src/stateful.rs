@@ -523,6 +523,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
                 diagnostic: Some(format!(
                     "function mutates `{}` without declaring `{root_name}` in `modifies(...)`",
                     p.name
@@ -560,6 +561,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
                     antt_receipt: None,
                     theorem_strength: None,
                     unlowered_clause_count: 0,
+                    counterexamples: Vec::new(),
                     diagnostic: Some(format!(
                         "atomic ordering violation: required `{req_ord:?}`, observed `{other:?}`"
                     )),
@@ -884,6 +886,7 @@ pub fn try_verify_stateful_rust_function<E: AnTTExecutor>(
         antt_receipt: receipt_opt,
         theorem_strength: None,
         unlowered_clause_count: 0,
+        counterexamples: Vec::new(),
         diagnostic,
     };
     Ok(Some(verdict))
@@ -1216,6 +1219,7 @@ pub fn try_verify_builder_field_postcondition<E: AnTTExecutor>(
         antt_receipt: frame_res.antt_receipt,
         theorem_strength: None,
         unlowered_clause_count: 0,
+        counterexamples: Vec::new(),
         diagnostic: Some(frame_res.diagnostic),
     }))
 }

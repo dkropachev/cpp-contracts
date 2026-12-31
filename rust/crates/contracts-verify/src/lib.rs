@@ -32,6 +32,7 @@ pub mod shared_scalar;
 pub mod stateful;
 pub mod suite;
 pub mod temporal;
+pub mod vc;
 
 pub use classify::{
     aggregate_proof_status, attach_registry_boundaries, build_async_progress_report,
@@ -84,4 +85,12 @@ pub use temporal::{
     FairLeadsToReport, FairnessPremise, FiniteModel, InvariantOutcome, LassoWitness,
     MultiProfileOrchestrator, MultiProfileReport, OmissionWitnessReport, ProfileVerificationSpec,
     StateId, TraceCertificate, Transition,
+};
+pub use vc::{
+    build_batched_vc_antt_project, build_contract_env_from_cfg, build_vc_antt_project,
+    generate_vcs, parse_sidecar_contract_for_cfg, solve_vc, verify_cfg_function,
+    verify_cfg_function_with_antt, AnTTDischargeTier, ConcreteCounterexample, ConcreteModel,
+    ConcreteValue, FunctionVcReport, ProofCertificate, ProofStrategy, SolverOptions,
+    UnsupportedVcDiagnostic, VcAnTTProject, VcExpr, VcGenOptions, VcGenerationResult, VcKind,
+    VcOutcome, VcResult, VcType, VcVerifyOptions, VerificationCondition,
 };
