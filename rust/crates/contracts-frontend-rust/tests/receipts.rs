@@ -1292,8 +1292,13 @@ fn real_cargo_wrapper() {
         let bodies = callback["mir_safety"]["coroutine_bodies"]
             .as_array()
             .unwrap();
-        assert!(!bodies.is_empty());
+        assert_eq!(bodies.len(), 2);
         for body in bodies {
+            assert_eq!(
+                body["mir_safety"]["non_exhaustive_unreachables"],
+                json!([]),
+                "{body}"
+            );
             assert!(
                 body["mir_safety"]["callees"].to_string().contains("unwrap"),
                 "{body}"

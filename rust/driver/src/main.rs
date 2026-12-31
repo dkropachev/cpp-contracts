@@ -2802,6 +2802,8 @@ fn body_contains_unsafe(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
             tcx.opt_local_parent(id) == Some(owner)
                 && matches!(tcx.def_kind(id), rustc_hir::def::DefKind::Closure)
                 && tcx.coroutine_kind(id).is_some()
+                && tcx.needs_coroutine_by_move_body_def_id(id.to_def_id())
+                && tcx.coroutine_by_move_body_def_id(id) == local_def_id.to_def_id()
         });
         return match (sources.next(), sources.next()) {
             (Some(source), None) => body_contains_unsafe(tcx, source),
@@ -5504,7 +5506,15 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
                         || variant_is_trivially_uninhabited(tcx, *adt_def, args, variant_idx)
                 })
             }
-            TyKind::Coroutine(id, _) if *id == body.source.def_id() => {
+            // Match rustc's MIR validator. A by-move shim has its own
+            // definition but a FnOnce instantiation of the source coroutine.
+            TyKind::Coroutine(id, args)
+                if *id == body.source.def_id()
+                    || (tcx.needs_coroutine_by_move_body_def_id(*id)
+                        && args.as_coroutine().kind_ty().to_opt_closure_kind()
+                            == Some(ty::ClosureKind::FnOnce)
+                        && tcx.coroutine_by_move_body_def_id(*id) == body.source.def_id()) =>
+            {
                 use rustc_middle::ty::CoroutineArgsExt;
                 // `rustc`'s coroutine state-machine transform emits an exhaustive
                 // `SwitchInt` on `Rvalue::Discriminant(coro)` covering every state
