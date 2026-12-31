@@ -568,6 +568,9 @@ fn real_cargo_wrapper() {
             *x.get_or_insert_with(|| panic!("initialization failed"))
         }
         pub fn insert_unique(x: &mut std::collections::BTreeSet<u8>) -> bool { x.insert(1) }
+        pub fn keep_positive(x: &mut Vec<u8>) { x.retain(|v| *v > 0); }
+        pub fn keep_panics(x: &mut Vec<u8>) { x.retain(|_| panic!("bad predicate")); }
+        pub fn bad_insert(x: &mut Vec<u8>, i: usize) { x.insert(i, 0); }
         pub fn stale_check(input: &mut &[u8]) -> Result<(), ()> {
             if !input.is_empty() { return Err(()); }
             *input = &[1];
@@ -896,6 +899,18 @@ fn real_cargo_wrapper() {
         // The pinned tree insertion path also has a separate ordinary
         // panic in a descendant. It must survive precondition handling.
         assert!(safety("insert_unique")["known_panicking_sysroot_callees"]
+            .to_string()
+            .contains("insert"));
+        let keep = safety("keep_positive");
+        assert_eq!(keep["known_panicking_sysroot_callees"], json!([]), "{keep}");
+        assert!(keep["callees"].to_string().contains("retain"), "{keep}");
+        assert!(!keep["verified_sysroot_callees"]
+            .to_string()
+            .contains("retain"));
+        assert!(safety("keep_panics")["closures"]
+            .to_string()
+            .contains("panic_fmt"));
+        assert!(safety("bad_insert")["known_panicking_sysroot_callees"]
             .to_string()
             .contains("insert"));
         let bad = safety("initialize_panic");
