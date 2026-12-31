@@ -1185,6 +1185,86 @@ fn strip_outer_parens(mut s: &str) -> &str {
     }
 }
 
+/// Match both result constructors against a comparison on the same entry
+/// argument. The two tags are extracted independently on the two MIR edges.
+fn guarded_tag_clause(clause: &str) -> Option<(&str, u64, &'static str, &'static str)> {
+    let (predicate, condition) = strip_outer_parens(clause).split_once("==")?;
+    let (yes, no) = match strip_outer_parens(predicate) {
+        "result.is_some()" => ("OptionSome", "OptionNone"),
+        "result.is_none()" => ("OptionNone", "OptionSome"),
+        "result.is_ok()" => ("ResultOk", "ResultErr"),
+        "result.is_err()" => ("ResultErr", "ResultOk"),
+        _ => return None,
+    };
+    let (arg, value) = strip_outer_parens(condition).split_once('<')?;
+    let arg = strip_outer_parens(arg);
+    if arg.is_empty() || !arg.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+        return None;
+    }
+    Some((arg, strip_outer_parens(value).parse().ok()?, yes, no))
+}
+
+fn verify_guarded_tag<E: AnTTExecutor>(
+    target: &str,
+    guard: (&str, u64, &str, &str),
+    evidence: &Value,
+    engine: &VerificationEngine<E>,
+) -> Result<FunctionalVerdict, VerifyError> {
+    let (arg, limit, yes, no) = guard;
+    let family = FunctionalFamily::StructsAndOpaqueBuilders;
+    let Some(actual_limit) = evidence.get("bound").and_then(Value::as_u64) else {
+        return violated_functional(family, target, "missing MIR comparison bound");
+    };
+    let below = evidence.get("below").and_then(Value::as_str);
+    let otherwise = evidence.get("otherwise").and_then(Value::as_str);
+    if evidence.get("argument").and_then(Value::as_str) != Some(arg)
+        || actual_limit != limit
+        || below != Some(yes)
+        || otherwise != Some(no)
+    {
+        return violated_functional(
+            family,
+            target,
+            format!("MIR does not establish {yes} when {arg} < {limit} and {no} otherwise"),
+        );
+    }
+    let mut project = AnTTProjectInput::new("obligations");
+    let left = below == Some(yes);
+    let right = otherwise == Some(yes);
+    project.add_file(
+        "src/Lib.antt",
+        format!(
+            concat!(
+                "from Prim.Native.Nat use ℕ\n",
+                "from std.Bool use Bool, true, false, cond\n",
+                "from native.Bool use ltb\n",
+                "from std.Path use refl, ◌≡◌\n\n",
+                "tag_cases : (b : Bool) → cond b {left} {right} ≡ b\n",
+                "tag_cases true = refl\n",
+                "tag_cases false = refl\n\n",
+                "pub guarded_tag : (x : ℕ) → cond (ltb x {actual}) {left} {right} ≡ ltb x {expected}\n",
+                "guarded_tag x = tag_cases (ltb x {actual})\n",
+            ),
+            left = left,
+            right = right,
+            actual = actual_limit,
+            expected = limit
+        ),
+    );
+    let theorem = "obligations.guarded_tag".to_string();
+    project.show_theorem(theorem.clone());
+    execute_functional_project(
+        family,
+        target,
+        &project,
+        theorem,
+        Vec::new(),
+        build_progress_record(ProofStatus::Proved, Vec::new())?,
+        format!("verified {yes} when {arg} < {limit} and {no} otherwise on every MIR return path"),
+        engine,
+    )
+}
+
 fn parse_stateful_delta_clause(compact: &str) -> Option<StatefulDeltaKind> {
     let s = strip_outer_parens(compact);
     if let Some((lhs_raw, rhs_raw)) = s.split_once("==>") {
@@ -1482,6 +1562,20 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
     }
 
     // 2. Family 2: Tagged Option/Result constructor postconditions (`result.is_some()`, etc.).
+    if let [clause] = compact_ensures.as_slice() {
+        if let (Some(guard), Some(fact)) = (
+            guarded_tag_clause(clause),
+            facts.get("guarded_ctor").filter(|v| v.is_object()),
+        ) {
+            let verdict = verify_guarded_tag(target_id, guard, fact, engine)?;
+            return Ok(Some(functional_verdict_to_target(
+                verdict,
+                raw,
+                VerificationDomain::Structured,
+                batch,
+            )));
+        }
+    }
     for ens in &compact_ensures {
         let expected_ctor = match ens.as_str() {
             "result.is_some()" => Some(TaggedCtorKind::OptionSome),
@@ -1491,6 +1585,9 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
             _ => None,
         };
         if let Some(expected) = expected_ctor {
+            if compact_ensures.len() != 1 {
+                return Ok(None);
+            }
             let actual = facts
                 .get("tagged_ctor")
                 .and_then(Value::as_str)
@@ -2513,6 +2610,27 @@ mod tests {
                 .unwrap().unwrap().proof_status,
             ProofStatus::Violated
         );
+
+        let guarded = mk_raw(json!({"functional_facts": {"guarded_ctor": {
+            "argument": "n", "bound": 17, "below": "OptionSome", "otherwise": "OptionNone"
+        }}}));
+        for (clause, expected) in [
+            ("(result.is_some() == (n < 17))", ProofStatus::Proved),
+            ("result.is_none() == (n < 17)", ProofStatus::Violated),
+            ("result.is_some() == (n < 18)", ProofStatus::Violated),
+            ("result.is_some() == (m < 17)", ProofStatus::Violated),
+            ("result.is_ok() == (n < 17)", ProofStatus::Violated),
+        ] {
+            let verdict = try_verify_functional_mir_rust_function(
+                &guarded,
+                "guarded",
+                &mk_meta(&[], &[clause], None),
+                &engine,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(verdict.proof_status, expected, "{clause}");
+        }
 
         // Family 8 (WS-5): Stateful delta postconditions (rollback, exact consumption,
         // error-path receiver preservation, monotonic backoff growth).

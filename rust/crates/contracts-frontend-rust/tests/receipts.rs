@@ -606,6 +606,28 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        pub fn tagged_guard(n: u8) -> Option<u8> {
+            if n >= 17 { return None; }
+            Some(n)
+        }
+        pub fn tagged_reverse(n: u8) -> Option<u8> {
+            if n < 17 { None } else { Some(n) }
+        }
+        pub fn tagged_mixed(n: u8, skip: bool) -> Option<u8> {
+            if n >= 17 || skip { None } else { Some(n) }
+        }
+        pub fn tagged_mutated() -> Option<u8> {
+            let mut v = Some(2);
+            let _ = v.take();
+            v
+        }
+        pub fn tagged_result(n: u8) -> Result<u8, ()> {
+            if n < 17 { Ok(n) } else { Err(()) }
+        }
+        pub mod custom {
+            pub enum Option { Some, None }
+            pub fn tagged_impostor() -> Option { Option::Some }
+        }
         pub fn bad_window(x: &[u8]) -> usize {
             let _ = x.windows(2);
             x.windows(0).count()
@@ -764,6 +786,28 @@ fn real_cargo_wrapper() {
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false
         );
+        for (name, below, other) in [
+            ("tagged_guard", "OptionSome", "OptionNone"),
+            ("tagged_reverse", "OptionNone", "OptionSome"),
+            ("tagged_result", "ResultOk", "ResultErr"),
+        ] {
+            let facts = &safety(name)["functional_facts"];
+            assert!(facts["tagged_ctor"].is_null(), "{name}: {facts}");
+            assert_eq!(
+                facts["guarded_ctor"],
+                serde_json::json!({
+                    "argument": "n", "bound": 17, "below": below, "otherwise": other
+                }),
+                "{name}: {facts}"
+            );
+        }
+        for name in ["tagged_mixed", "tagged_mutated", "tagged_impostor"] {
+            let facts = &safety(name)["functional_facts"];
+            assert!(
+                facts["tagged_ctor"].is_null() && facts["guarded_ctor"].is_null(),
+                "{name}: {facts}"
+            );
+        }
         assert_eq!(
             safety("maybe_write")["iterator_progress"]["any_err_preserves_receiver"],
             true

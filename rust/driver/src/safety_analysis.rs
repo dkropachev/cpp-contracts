@@ -2574,76 +2574,7 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     contract_docs: &[String],
 ) -> Json {
     // 1. Family 2: Unambiguous Option/Result tagged constructor across ALL returning blocks.
-    let mut ctor_writes: HashMap<mir::Local, String> = HashMap::new();
-    let mut return_ctors: Vec<Option<String>> = Vec::new();
-    for bb_data in body.basic_blocks.iter() {
-        if bb_data.is_cleanup {
-            continue;
-        }
-        for stmt in &bb_data.statements {
-            let StatementKind::Assign(assign) = &stmt.kind else {
-                continue;
-            };
-            let (dest, rval) = assign.as_ref();
-            if !dest.projection.is_empty() {
-                continue;
-            }
-            match rval {
-                Rvalue::Aggregate(kind, _) => {
-                    if let mir::AggregateKind::Adt(adt_did, vidx, _, _, _) = **kind {
-                        let adt_def = tcx.adt_def(adt_did);
-                        let path = tcx.def_path_str(adt_did);
-                        let vname = adt_def.variant(vidx).name.as_str();
-                        let tag = if path.ends_with("::Option") || path == "Option" {
-                            match vname {
-                                "Some" => Some("OptionSome"),
-                                "None" => Some("OptionNone"),
-                                _ => None,
-                            }
-                        } else if path.ends_with("::Result") || path == "Result" {
-                            match vname {
-                                "Ok" => Some("ResultOk"),
-                                "Err" => Some("ResultErr"),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(t) = tag {
-                            ctor_writes.insert(dest.local, t.to_string());
-                        } else {
-                            ctor_writes.remove(&dest.local);
-                        }
-                    }
-                }
-                Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _)
-                    if src.projection.is_empty() =>
-                {
-                    if let Some(t) = ctor_writes.get(&src.local).cloned() {
-                        ctor_writes.insert(dest.local, t);
-                    } else {
-                        ctor_writes.remove(&dest.local);
-                    }
-                }
-                _ => {
-                    ctor_writes.remove(&dest.local);
-                }
-            }
-        }
-        if matches!(bb_data.terminator().kind, TerminatorKind::Return) {
-            return_ctors.push(ctor_writes.get(&mir::RETURN_PLACE).cloned());
-        }
-    }
-    let tagged_ctor = if !return_ctors.is_empty() && return_ctors.iter().all(|c| c.is_some()) {
-        let first = return_ctors[0].clone().unwrap();
-        if return_ctors.iter().all(|c| c.as_deref() == Some(first.as_str())) {
-            Json::Str(first)
-        } else {
-            Json::Null
-        }
-    } else {
-        Json::Null
-    };
+    let (tagged_ctor, guarded_ctor) = constructor_facts(tcx, local_def_id, body);
 
     // 2. Family 1: Collection / byte-buffer MIR observations (slice/Vec/Bytes/str len & bounds).
     let mut collection_kind: Option<&'static str> = None;
@@ -2960,6 +2891,7 @@ pub(crate) fn extract_functional_mir_facts<'tcx>(
     Json::obj(vec![
         ("collection_buffer", collection_buffer),
         ("tagged_ctor", tagged_ctor),
+        ("guarded_ctor", guarded_ctor),
         ("precondition_guarded", precondition_guarded),
         ("generic_specialization", generic_specialization),
         ("codec_roundtrip", codec_roundtrip),
@@ -3082,6 +3014,26 @@ impl RetTagSet {
     const OPTION_SOME_OK: u8 = 1 << 4;
     const OPTION_SOME_RESULT_UNKNOWN: u8 = 1 << 5;
     const UNKNOWN: u8 = 1 << 6;
+    const OPTION_SOME: u8 = 1 << 7;
+
+    fn constructor(self) -> Option<&'static str> {
+        match self.0 {
+            Self::RESULT_OK => Some("ResultOk"),
+            Self::RESULT_ERR => Some("ResultErr"),
+            Self::OPTION_NONE => Some("OptionNone"),
+            bits if bits != 0
+                && bits
+                    & !(Self::OPTION_SOME
+                        | Self::OPTION_SOME_OK
+                        | Self::OPTION_SOME_ERR
+                        | Self::OPTION_SOME_RESULT_UNKNOWN)
+                    == 0 =>
+            {
+                Some("OptionSome")
+            }
+            _ => None,
+        }
+    }
 
     fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -3296,6 +3248,160 @@ fn buffer_rollback_on_error<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, arg: mir
         })
 }
 
+/// Normalize an entry comparison on an unsigned parameter to `arg < bound`.
+/// Restrict the prefix to simple copies so the compared value really is
+/// the argument at entry and no side effects can change the guard.
+fn unsigned_entry_guard<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    body: &Body<'tcx>,
+) -> Option<(String, u64, BasicBlock)> {
+    if !matches!(
+        tcx.def_kind(def),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) {
+        return None;
+    }
+    let entry = &body.basic_blocks[mir::START_BLOCK];
+    let TerminatorKind::SwitchInt { discr, targets } = &entry.terminator().kind else {
+        return None;
+    };
+    let (mir::Operand::Copy(condition) | mir::Operand::Move(condition)) = discr else {
+        return None;
+    };
+    if !condition.projection.is_empty()
+        || targets.target_for_value(0) == targets.target_for_value(1)
+    {
+        return None;
+    }
+    let mut origins: HashMap<_, _> = body.args_iter().map(|arg| (arg, arg)).collect();
+    let mut guard = None;
+    for stmt in &entry.statements {
+        match &stmt.kind {
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
+                continue
+            }
+            StatementKind::Assign(assign) => {
+                let (dest, rv) = assign.as_ref();
+                if !dest.projection.is_empty()
+                    || dest.local.index() <= body.arg_count
+                    || guard.is_some()
+                {
+                    return None;
+                }
+                if let Rvalue::Use(mir::Operand::Copy(src) | mir::Operand::Move(src), _) = rv {
+                    if !src.projection.is_empty() {
+                        return None;
+                    }
+                    origins.insert(dest.local, *origins.get(&src.local)?);
+                    continue;
+                }
+                let Rvalue::BinaryOp(op, ops) = rv else {
+                    return None;
+                };
+                if dest != condition || !matches!(op, BinOp::Lt | BinOp::Ge) {
+                    return None;
+                }
+                let (mir::Operand::Copy(src) | mir::Operand::Move(src), mir::Operand::Constant(k)) =
+                    &**ops
+                else {
+                    return None;
+                };
+                if !src.projection.is_empty()
+                    || !matches!(src.ty(body, tcx).ty.kind(), TyKind::Uint(_))
+                    || k.const_.has_non_region_param()
+                    || k.const_.has_aliases()
+                {
+                    return None;
+                }
+                let arg = origins.get(&src.local)?;
+                let name = tcx
+                    .fn_arg_idents(def)
+                    .get(arg.index().checked_sub(1)?)?
+                    .as_ref()?
+                    .name
+                    .to_string();
+                let bound =
+                    u64::try_from(k.const_.try_eval_bits(tcx, body.typing_env(tcx))?).ok()?;
+                let below = targets.target_for_value(u128::from(*op == BinOp::Lt));
+                guard = Some((name, bound, below));
+            }
+            _ => return None,
+        }
+    }
+    guard
+}
+
+fn constructor_facts<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, body: &Body<'tcx>) -> (Json, Json) {
+    let none = || (Json::Null, Json::Null);
+    let TyKind::Adt(adt, _) = body.return_ty().kind() else {
+        return none();
+    };
+    if body.basic_blocks.is_empty()
+        || (Some(adt.did()) != tcx.lang_items().option_type()
+            && !is_result_ty(tcx, body.return_ty()))
+    {
+        return none();
+    }
+    // The tag environment represents moves and copies, not alias writes.
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::Assign(assign) => {
+                    if let Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) | Rvalue::RawPtr(_, p) =
+                        &assign.1
+                    {
+                        if body.local_decls[p.local].ty == body.return_ty() {
+                            return none();
+                        }
+                    }
+                }
+                StatementKind::SetDiscriminant { .. } => return none(),
+                _ => {}
+            }
+        }
+    }
+    let guard = unsigned_entry_guard(tcx, def, body);
+    let paths = classify_return_edges(
+        tcx,
+        body,
+        None,
+        |state, _| state,
+        |state, src, dst| {
+            if src == mir::START_BLOCK {
+                guard.as_ref().map(|(_, _, below)| dst == *below)
+            } else {
+                state
+            }
+        },
+    );
+    let mut joined = RetTagSet::default();
+    let mut below = RetTagSet::default();
+    let mut above = RetTagSet::default();
+    for ((_, branch), tags) in paths {
+        joined.0 |= tags.0;
+        match branch {
+            Some(true) => below.0 |= tags.0,
+            Some(false) => above.0 |= tags.0,
+            None => {}
+        }
+    }
+    let unconditional = joined
+        .constructor()
+        .map(|tag| Json::Str(tag.into()))
+        .unwrap_or(Json::Null);
+    let guarded = match (guard, below.constructor(), above.constructor()) {
+        (Some((arg, bound, _)), Some(yes), Some(no)) => Json::obj(vec![
+            ("argument", Json::Str(arg)),
+            ("bound", Json::Uint(bound.into())),
+            ("below", Json::Str(yes.into())),
+            ("otherwise", Json::Str(no.into())),
+        ]),
+        _ => Json::Null,
+    };
+    (unconditional, guarded)
+}
+
 fn classify_return_blocks<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -3369,7 +3475,7 @@ fn classify_return_edges<'tcx, S: Copy + Eq + std::hash::Hash>(
                                 .next()
                                 .filter(|op| is_result_ty(tcx, op.ty(body, tcx)))
                                 .map(|op| read(op).wrapped())
-                                .unwrap_or(unknown)
+                                .unwrap_or(RetTagSet(RetTagSet::OPTION_SOME))
                         } else {
                             unknown
                         }
