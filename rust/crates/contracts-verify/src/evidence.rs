@@ -330,6 +330,9 @@ impl VerificationReceipt {
             if let Some(ref diag) = v.diagnostic {
                 s.push_str(&format!("      diagnostic: {diag}\n"));
             }
+            for cex in &v.counterexamples {
+                s.push_str(&format!("      counterexample: {}\n", cex.explanation));
+            }
         }
         s
     }
@@ -412,6 +415,7 @@ impl VerificationReceipt {
                     "properties": {
                         "unlowered_clause_count": v.unlowered_clause_count,
                         "theorem_strength": v.theorem_strength.map(TheoremStrength::as_str),
+                        "counterexamples": v.counterexamples,
                     }
                 })
             })

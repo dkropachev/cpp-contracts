@@ -784,6 +784,7 @@ impl MutationSuite {
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
                 diagnostic: None,
             };
             let (outcome, reason) = match validate_target_verdict(&forged) {
@@ -846,6 +847,7 @@ impl MutationSuite {
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
                 diagnostic: None,
             };
             let (outcome, reason) = match validate_target_verdict(&forged) {

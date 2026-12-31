@@ -1944,6 +1944,7 @@ fn export_unproved_rows(repo: &Path) -> contracts_incremental::BundleManifest {
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
+        counterexamples: Vec::new(),
         diagnostic: None,
     })
     .collect();
@@ -2566,6 +2567,7 @@ fn streaming_bundle_inspect_matches_full_manifest_and_rejects_malformed() {
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
+        counterexamples: Vec::new(),
         diagnostic: None,
     };
     let mut v2 = v1.clone();

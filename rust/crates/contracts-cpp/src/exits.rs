@@ -2134,6 +2134,14 @@ pub(crate) fn verify(
             }) => func_violations.push(format!(
                 "forbidden post-call access to `{accessed_target}` after `{callee}`, violating `no_access_after({callee}, {accessed_target})`: {qualified_name} ({target_id})"
             )),
+            Err(CppFunctionalViolation::VcRefuted {
+                target_id,
+                qualified_name,
+                counterexample,
+            }) => func_violations.push(format!(
+                "semantic VC refuted for {qualified_name} ({target_id}): {}",
+                counterexample.explanation
+            )),
         }
     }
     if !func_violations.is_empty() {

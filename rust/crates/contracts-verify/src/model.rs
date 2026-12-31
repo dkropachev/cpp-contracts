@@ -12,6 +12,8 @@ use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus, TheoremStr
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::vc::ConcreteCounterexample;
+
 /// The four top-level verification domain families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -610,6 +612,8 @@ pub struct TargetVerdict {
     pub theorem_strength: Option<TheoremStrength>,
     #[serde(default)]
     pub unlowered_clause_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterexamples: Vec<ConcreteCounterexample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
 }
@@ -636,6 +640,8 @@ struct TargetVerdictWire {
     #[serde(default)]
     unlowered_clause_count: usize,
     #[serde(default)]
+    counterexamples: Vec<ConcreteCounterexample>,
+    #[serde(default)]
     diagnostic: Option<String>,
 }
 
@@ -660,6 +666,7 @@ impl<'de> Deserialize<'de> for TargetVerdict {
             antt_receipt: raw.antt_receipt,
             theorem_strength: raw.theorem_strength,
             unlowered_clause_count: raw.unlowered_clause_count,
+            counterexamples: raw.counterexamples,
             diagnostic: raw.diagnostic,
         };
         crate::classify::validate_target_verdict(&verdict).map_err(serde::de::Error::custom)?;

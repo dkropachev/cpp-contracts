@@ -24,18 +24,22 @@
 use contracts_antt::AnTTProjectInput;
 use contracts_frontend_cpp::exits::CppExitSummary;
 use contracts_ir::{
-    ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedExpr, SharedType,
+    ArithmeticDomain, CfgFunction, ExprDomain, OutcomeKind, OverflowMode, SharedExpr, SharedType,
 };
 use contracts_schema::{
     canonical_json_sha256, AnnotationStatus, ProgressRecord, ProofStatus, TheoremStrength,
 };
-use contracts_sidecar::{TargetBlock, TargetSpecRichness};
+use contracts_sidecar::{ContractEnv, TargetBlock, TargetSpecRichness};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 use crate::error::VerifyError;
 use crate::model::{DomainFamily, TargetVerdict, VerificationDomain};
+use crate::vc::{
+    build_batched_vc_antt_project, parse_sidecar_contract_for_cfg, verify_cfg_function,
+    ConcreteCounterexample, VcResult, VcVerifyOptions,
+};
 
 const MAX_TRACKED_CELLS: usize = 8;
 
@@ -204,6 +208,7 @@ impl CppFunctionalUnverified {
             antt_receipt: None,
             theorem_strength: None,
             unlowered_clause_count: self.unlowered_clause_count,
+            counterexamples: Vec::new(),
             diagnostic: Some(self.diagnostic.clone()),
         }
     }
@@ -299,6 +304,12 @@ pub enum CppFunctionalViolation {
         callee: String,
         accessed_target: String,
     },
+    /// Real symbolic VC refutation backed by a concretely verified counterexample (VC-4).
+    VcRefuted {
+        target_id: String,
+        qualified_name: String,
+        counterexample: Box<ConcreteCounterexample>,
+    },
 }
 
 /// Verified per-target L3 functional obligation ready for batched dual-kernel AnTT discharge.
@@ -317,6 +328,12 @@ pub struct CppFunctionalObligation {
     pub shared_ir_clauses: Vec<LoweredFunctionalClause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_ir_sha256: Option<String>,
+    /// Lowered CFG/SSA function with attached typed contract (present for `SemanticVcProved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_cfg: Option<Box<CfgFunction>>,
+    /// Proved VC outcomes backing `TheoremStrength::SemanticVcProved`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vc_results: Vec<VcResult>,
     pub matched_boundaries: BTreeSet<String>,
     pub premises: BTreeSet<String>,
 }
@@ -1536,10 +1553,198 @@ pub fn audit_cpp_functional(
             block_sha256: target.block_sha256.clone(),
             shared_ir_clauses,
             shared_ir_sha256,
+            vc_cfg: None,
+            vc_results: Vec::new(),
             matched_boundaries: matched_boundaries.clone(),
             premises,
         },
     ))
+}
+
+/// Verify a C++ function semantically using VC-2's contract expression parser,
+/// VC-3's lowered [`contracts_ir::CfgFunction`], and VC-4's symbolic VC generator +
+/// decision procedure + concrete counterexample verifier.
+///
+/// Outcomes:
+/// - **Proved**: returns `Ok(CppFunctionalAuditOutcome::Audited(obl))` carrying
+///   `TheoremStrength::SemanticVcProved`, `unlowered_clause_count == 0`, and
+///   genuine constructive VC proof obligations (ZERO metadata-only `refl` stub!).
+/// - **Refuted**: fails closed with `Err(CppFunctionalViolation::VcRefuted { counterexample, .. })`.
+/// - **Unsupported / Unknown / Parse error**: fails closed with
+///   `Ok(CppFunctionalAuditOutcome::Unverified(...))` (never silently promoted to proved!).
+pub fn verify_cpp_functional_with_cfg(
+    target: &TargetBlock,
+    cfg: &CfgFunction,
+    closure_verified: bool,
+    matched_boundaries: &BTreeSet<String>,
+    extra_env: Option<ContractEnv>,
+    options: &VcVerifyOptions,
+) -> Result<CppFunctionalAuditOutcome, CppFunctionalViolation> {
+    if target.spec_richness() != TargetSpecRichness::ConcreteFunctional {
+        return Ok(CppFunctionalAuditOutcome::NotApplicable);
+    }
+
+    let mut cfg_with_contract = cfg.clone();
+    // Parse sidecar clauses if `cfg` does not already carry a pre-parsed contract.
+    if cfg_with_contract.contract.requires.is_empty()
+        && cfg_with_contract.contract.ensures.is_empty()
+        && cfg_with_contract.contract.ensures_on_throw.is_empty()
+        && cfg_with_contract.contract.invariants.is_empty()
+        && cfg_with_contract.contract.modifies.is_empty()
+    {
+        match parse_sidecar_contract_for_cfg(&cfg_with_contract, target, extra_env) {
+            Ok(contract) => {
+                cfg_with_contract.contract = contract;
+            }
+            Err(parse_errors) => {
+                let mut report = ClauseLoweringReport::default();
+                for err in &parse_errors {
+                    let unl = UnloweredClause {
+                        kind: FunctionalClauseKind::Ensures,
+                        line: target.line,
+                        source_text: err.clone(),
+                        reason: err.clone(),
+                    };
+                    report.total_clauses += 1;
+                    report.unlowered.push(unl.clone());
+                    report
+                        .outcomes
+                        .push(ClauseLoweringOutcome::UnloweredUnverified(unl));
+                }
+                let count = report.unlowered.len();
+                return Ok(CppFunctionalAuditOutcome::Unverified(
+                    CppFunctionalUnverified {
+                        target_id: target.bind.id.clone(),
+                        qualified_name: target.qualified_name.clone(),
+                        proof_status: ProofStatus::Unsupported,
+                        lowering_report: report,
+                        unlowered_clause_count: count,
+                        diagnostic: format!(
+                            "VC-2 contract parsing failed for `{}` ({}): {}",
+                            target.qualified_name,
+                            target.bind.id,
+                            parse_errors.join("; ")
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+
+    let sealed_cfg = match cfg_with_contract.seal() {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok(CppFunctionalAuditOutcome::Unverified(
+                CppFunctionalUnverified {
+                    target_id: target.bind.id.clone(),
+                    qualified_name: target.qualified_name.clone(),
+                    proof_status: ProofStatus::Unsupported,
+                    lowering_report: ClauseLoweringReport::default(),
+                    unlowered_clause_count: 1,
+                    diagnostic: format!(
+                        "CFG/SSA validation failed for `{}` ({}): {err}",
+                        target.qualified_name, target.bind.id
+                    ),
+                },
+            ));
+        }
+    };
+
+    let vc_report = match verify_cfg_function(&sealed_cfg, options) {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(CppFunctionalAuditOutcome::Unverified(
+                CppFunctionalUnverified {
+                    target_id: target.bind.id.clone(),
+                    qualified_name: target.qualified_name.clone(),
+                    proof_status: ProofStatus::ToolError,
+                    lowering_report: ClauseLoweringReport::default(),
+                    unlowered_clause_count: 0,
+                    diagnostic: format!(
+                        "VC verification error for `{}` ({}): {err}",
+                        target.qualified_name, target.bind.id
+                    ),
+                },
+            ));
+        }
+    };
+
+    match vc_report.overall_status {
+        ProofStatus::Violated => {
+            let cex = vc_report
+                .counterexamples
+                .into_iter()
+                .next()
+                .expect("Violated FunctionVcReport carries at least one ConcreteCounterexample");
+            Err(CppFunctionalViolation::VcRefuted {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                counterexample: Box::new(cex),
+            })
+        }
+        ProofStatus::Proved => {
+            let theorem_strength = TheoremStrength::SemanticVcProved;
+            let mut premises = BTreeSet::new();
+            premises.insert(format!("theorem-strength:{}", theorem_strength.as_str()));
+            premises.insert("vc-4:symbolic-vc-proved".to_string());
+            premises.insert(format!("cfg-sha256:{}", vc_report.cfg_fingerprint));
+            if !closure_verified {
+                premises.insert("modular-callee-contracts-assumed".to_string());
+            }
+            for bid in matched_boundaries {
+                premises.insert(format!("boundary:{bid}"));
+            }
+
+            let family = if sealed_cfg.blocks.iter().any(|bb| {
+                bb.statements
+                    .iter()
+                    .any(|s| matches!(s, contracts_ir::CfgStmt::FieldStore { .. }))
+            }) {
+                CppFunctionalFamily::StatefulFieldMutation
+            } else if !sealed_cfg.contract.requires.is_empty() {
+                CppFunctionalFamily::PreconditionGuardedBranch
+            } else {
+                CppFunctionalFamily::ScalarAndValueEquation
+            };
+
+            let vc_count = vc_report.vc_results.len();
+            let shared_ir_sha256 = canonical_json_sha256(&sealed_cfg.contract).ok();
+            Ok(CppFunctionalAuditOutcome::Audited(
+                CppFunctionalObligation {
+                    target_id: target.bind.id.clone(),
+                    qualified_name: target.qualified_name.clone(),
+                    family,
+                    theorem_strength,
+                    tracked_cells: sealed_cfg.params.len().min(MAX_TRACKED_CELLS),
+                    tracked_clauses: vc_count.clamp(1, MAX_TRACKED_CELLS),
+                    unlowered_clause_count: 0,
+                    ast_body_sha256: vc_report.cfg_fingerprint,
+                    block_sha256: target.block_sha256.clone(),
+                    shared_ir_clauses: Vec::new(),
+                    shared_ir_sha256,
+                    vc_cfg: Some(Box::new(sealed_cfg)),
+                    vc_results: vc_report.vc_results,
+                    matched_boundaries: matched_boundaries.clone(),
+                    premises,
+                },
+            ))
+        }
+        other_status => Ok(CppFunctionalAuditOutcome::Unverified(
+            CppFunctionalUnverified {
+                target_id: target.bind.id.clone(),
+                qualified_name: target.qualified_name.clone(),
+                proof_status: other_status,
+                lowering_report: ClauseLoweringReport::default(),
+                unlowered_clause_count: 0,
+                diagnostic: vc_report.diagnostic.unwrap_or_else(|| {
+                    format!(
+                        "fail-closed VC verification returned `{other_status}` for `{}` ({})",
+                        target.qualified_name, target.bind.id
+                    )
+                }),
+            },
+        )),
+    }
 }
 
 fn cells_term(count: usize) -> String {
@@ -1577,17 +1782,74 @@ pub fn emit_functional_theorem(obligation: &CppFunctionalObligation, idx: usize)
 }
 
 /// Build a self-contained dual-kernel `AnTTProjectInput` for a batch of L3
-/// `CppFunctionalObligation`s, binding `evidence` and all lowered `contracts-ir`
-/// obligation digests via SHA-256 and staging packaged `verification/Structured`
-/// and `verification/Bounds`.
+/// `CppFunctionalObligation`s.
 ///
-/// Fails closed if any obligation carries `unlowered_clause_count > 0` or zero
-/// lowered `shared_ir_clauses`.
+/// - For `TheoremStrength::SemanticVcProved` obligations (backed by VC-4 symbolic
+///   VCs), emits genuine constructive VC AnTT theorems via
+///   [`crate::vc::build_batched_vc_antt_project`] — completely retiring the legacy
+///   metadata-only `subrange`/`downcast` `refl` stub!
+/// - For legacy `TheoremStrength::StructuralAstAudit` obligations (without a lowered
+///   CFG body), binds `evidence` and all lowered `contracts-ir` obligation digests via
+///   SHA-256 and stages packaged `verification/Structured` and `verification/Bounds`.
+///
+/// Fails closed if any obligation carries `unlowered_clause_count > 0`, if a
+/// `SemanticVcProved` obligation lacks proved VC results, or if a legacy
+/// `StructuralAstAudit` obligation has zero lowered `shared_ir_clauses`.
 pub fn build_cpp_functional_project(
     project_name: &str,
     evidence: &Value,
     obligations: &[CppFunctionalObligation],
 ) -> Result<AnTTProjectInput, VerifyError> {
+    if obligations.is_empty() {
+        return Err(VerifyError::IntegrityViolation(
+            "cannot build functional AnTT project with zero obligations".to_string(),
+        ));
+    }
+
+    let any_semantic = obligations
+        .iter()
+        .any(|o| o.theorem_strength == TheoremStrength::SemanticVcProved);
+    let all_semantic = obligations
+        .iter()
+        .all(|o| o.theorem_strength == TheoremStrength::SemanticVcProved);
+
+    if any_semantic {
+        if !all_semantic {
+            return Err(VerifyError::IntegrityViolation(
+                "cannot mix SemanticVcProved and legacy StructuralAstAudit obligations in the same AnTT batch"
+                    .to_string(),
+            ));
+        }
+        let mut vc_items: Vec<(&CfgFunction, &[VcResult])> = Vec::with_capacity(obligations.len());
+        for obl in obligations {
+            if obl.unlowered_clause_count > 0 {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "cannot emit semantic VC AnTT theorem for `{}` ({}): unlowered_clause_count={}",
+                    obl.qualified_name, obl.target_id, obl.unlowered_clause_count
+                )));
+            }
+            let Some(ref cfg) = obl.vc_cfg else {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "SemanticVcProved obligation for `{}` ({}) is missing its lowered CfgFunction",
+                    obl.qualified_name, obl.target_id
+                )));
+            };
+            if obl.vc_results.is_empty() {
+                return Err(VerifyError::IntegrityViolation(format!(
+                    "SemanticVcProved obligation for `{}` ({}) has zero proved VCs",
+                    obl.qualified_name, obl.target_id
+                )));
+            }
+            vc_items.push((cfg.as_ref(), obl.vc_results.as_slice()));
+        }
+        let shared_ir_digests: Vec<(&str, Option<&str>)> = obligations
+            .iter()
+            .map(|o| (o.theorem_strength.as_str(), o.shared_ir_sha256.as_deref()))
+            .collect();
+        let digest = canonical_json_sha256(&(evidence, &shared_ir_digests))?;
+        return build_batched_vc_antt_project(project_name, &digest, &vc_items);
+    }
+
     for obl in obligations {
         if obl.unlowered_clause_count > 0 || obl.shared_ir_clauses.is_empty() {
             return Err(VerifyError::IntegrityViolation(format!(

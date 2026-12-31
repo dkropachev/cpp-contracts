@@ -401,6 +401,7 @@ fn enforces_annotation_proof_separation_internal_axioms_and_async_progress_invar
         antt_receipt: None,
         theorem_strength: None,
         unlowered_clause_count: 0,
+        counterexamples: Vec::new(),
         diagnostic: None,
     };
     assert!(matches!(

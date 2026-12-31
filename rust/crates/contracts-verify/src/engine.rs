@@ -116,6 +116,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
                 diagnostic: Some(
                     "annotation_status is pending; readiness is strictly distinct from proof outcomes"
                         .to_string(),
@@ -148,6 +149,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
                 antt_receipt: None,
                 theorem_strength: None,
                 unlowered_clause_count: 0,
+                counterexamples: Vec::new(),
                 diagnostic: Some(format!(
                     "internal dependency `{}` is not verified (cannot treat as axiom)",
                     unverified.target_id
@@ -311,6 +313,7 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
             antt_receipt: receipt_opt,
             theorem_strength: None,
             unlowered_clause_count: 0,
+            counterexamples: Vec::new(),
             diagnostic,
         };
 
