@@ -2800,11 +2800,16 @@ fn variant_is_trivially_uninhabited<'tcx>(
 ) -> bool {
     adt_def.variant(variant_idx).fields.iter().any(|field| {
         let fty = field.ty(tcx, args).skip_norm_wip();
+        // A disabled implementation can be wrapped in one or more
+        // aggregates. Use rustc's actual layout for concrete fields only.
         fty.is_never()
-            || matches!(
-                fty.kind(),
-                TyKind::Adt(inner, _) if inner.is_enum() && inner.variants().is_empty()
-            )
+            || matches!(fty.kind(), TyKind::Adt(inner, _) if inner.is_enum() && inner.variants().is_empty())
+            || (matches!(fty.kind(), TyKind::Adt(..) | TyKind::Tuple(..))
+                && !fty.has_non_region_param()
+                && !fty.has_aliases()
+                && !fty.has_bound_vars()
+                && tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(fty))
+                    .is_ok_and(|layout| layout.is_uninhabited()))
     })
 }
 

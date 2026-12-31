@@ -683,6 +683,15 @@ fn real_cargo_wrapper() {
             std::future::ready(()).await;
             x.unwrap()
         }
+        pub enum Disabled {}
+        pub struct Wrapper(pub Disabled);
+        pub async fn config(x: &Option<Wrapper>) -> u32 {
+            if let Some(w) = x { match w.0 {} }
+            std::future::ready(0).await
+        }
+        pub fn configured(x: &Option<u8>) -> u8 {
+            match x { None => 0, Some(_) => panic!("active") }
+        }
         fn limits(_a: u32, _b: u8, _c: i8, _d: u8) {}
         pub fn unsigned_bounds(x: usize, y: u8, z: i8) {
             limits((x % 64) as u32, y & 15, z % 4, 7 & y);
@@ -916,6 +925,11 @@ fn real_cargo_wrapper() {
             safety("Advancing")["iterator_progress"]["stalls_on_err"],
             false
         );
+        let config = &safety("config")["coroutine_bodies"][0]["mir_safety"];
+        assert_eq!(config["non_exhaustive_unreachables"], json!([]), "{config}");
+        assert!(safety("configured")["callees"]
+            .to_string()
+            .contains("panic"));
         let bounds = &safety("unsigned_bounds")["call_sites"][0]["args"];
         assert_eq!(bounds[0]["interval"], json!(["0", "63"]), "{bounds}");
         assert_eq!(bounds[1]["interval"], json!(["0", "15"]));
