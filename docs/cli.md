@@ -393,12 +393,13 @@ Validates `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-
 
 ```bash
 contracts scorecard --verify <PATH> [--matrix <PATH>]... \
+  [--vc-benchmark <PATH>] \
   [--baseline <PATH>] [--fail-on-regression] [--no-sidecar-scan] \
   [--project <NAME>] [--lang <cpp|rust>] [--output <PATH>] \
   [--format <markdown|json|table|human>]
 ```
 
-Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 5 axes (Breadth, Depth L0–L4 including `independent_spec_ratio`, `l2_provenance`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, and `unlowered_clause_count`, Liveness/Progress, Trust/Closure, and Integrity/Budgets) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, discharged targets with `unlowered_clause_count > 0`, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, unlowered-clause, progress, closure, replay, or budget regression is detected.
+Builds a sealed `VerificationScorecard` (`kind = "verification-coverage-scorecard"`) across all 5 axes (Breadth, Depth L0–L4 including `independent_spec_ratio`, `l2_provenance`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, and `unlowered_clause_count`, Liveness/Progress, Trust/Closure, and Integrity/Budgets including `vc_bug_refutation_rate` via `--vc-benchmark`) from C++ (`cpp-full-verification-report.json`, `gate.json`) or native Rust (`contracts-verification-report`, plus repeatable `--matrix` `exec rust` receipts). Fails closed on any `discharged_by_safety == true`, non-zero axioms/holes, forged benchmark rates, discharged targets with `unlowered_clause_count > 0`, or `unconditional_proved == true` under active `unverified-tcb` boundaries. With `--baseline <PATH> --fail-on-regression`, exits `1` if any coverage, unlowered-clause, `vc_bug_refutation_rate`, progress, closure, replay, or budget regression is detected.
 
 ---
 

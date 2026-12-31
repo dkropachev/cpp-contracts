@@ -1583,6 +1583,15 @@ fn eval_expr_interval(
             (hi.and_then(i128::checked_neg), lo.and_then(i128::checked_neg))
         }
         VcExpr::Arith {
+            bits: Some(b),
+            signed,
+            overflow: OverflowMode::Modulo2Bits,
+            ..
+        } if *b < 128 => {
+            let (lo, hi) = int_bounds(*b, *signed);
+            (Some(lo), Some(hi))
+        }
+        VcExpr::Arith {
             op,
             lhs,
             rhs,
@@ -1861,6 +1870,109 @@ fn check_nonlinear_sound_unsat(
             return Some(BranchResult::Unsat {
                 strategy: ProofStrategy::LinearArithmeticUnsat,
                 witness: format!("division progress equivalence: {msg}"),
+            });
+        }
+    }
+
+    // 4. Sound uninterpreted subterm abstraction for linear arithmetic:
+    //    Replace syntactically identical nonlinear / modular subterms with fresh
+    //    integer variables carrying their sound interval bounds `[lo, hi]`.
+    //    If the abstracted linear system is UNSAT over all integers, the original
+    //    conjunction is soundly UNSAT by congruence.
+    fn abstract_nl_term(expr: &VcExpr, map: &mut Vec<(VcExpr, String)>) -> VcExpr {
+        match expr {
+            VcExpr::IntLit { .. } | VcExpr::NullLit | VcExpr::Var { .. } => expr.clone(),
+            VcExpr::Neg {
+                expr: inner,
+                bits,
+                signed,
+                overflow,
+            } if *overflow != OverflowMode::Modulo2Bits => VcExpr::Neg {
+                expr: Box::new(abstract_nl_term(inner, map)),
+                bits: *bits,
+                signed: *signed,
+                overflow: *overflow,
+            },
+            VcExpr::Arith {
+                op: op @ (ArithOp::Add | ArithOp::Sub),
+                lhs,
+                rhs,
+                bits,
+                signed,
+                overflow,
+            } if *overflow != OverflowMode::Modulo2Bits => VcExpr::Arith {
+                op: *op,
+                lhs: Box::new(abstract_nl_term(lhs, map)),
+                rhs: Box::new(abstract_nl_term(rhs, map)),
+                bits: *bits,
+                signed: *signed,
+                overflow: *overflow,
+            },
+            VcExpr::Arith {
+                op: ArithOp::Mul,
+                lhs,
+                rhs,
+                bits,
+                signed,
+                overflow,
+            } if *overflow != OverflowMode::Modulo2Bits
+                && (lhs.as_int_lit().is_some() || rhs.as_int_lit().is_some()) =>
+            {
+                VcExpr::Arith {
+                    op: ArithOp::Mul,
+                    lhs: Box::new(abstract_nl_term(lhs, map)),
+                    rhs: Box::new(abstract_nl_term(rhs, map)),
+                    bits: *bits,
+                    signed: *signed,
+                    overflow: *overflow,
+                }
+            }
+            _ => {
+                if let Some((_, existing)) = map.iter().find(|(e, _)| e == expr) {
+                    return VcExpr::var(existing.clone(), VcType::math_int());
+                }
+                let name = format!("__nl_abs_{}", map.len());
+                map.push((expr.clone(), name.clone()));
+                VcExpr::var(name, VcType::math_int())
+            }
+        }
+    }
+
+    let mut nl_map: Vec<(VcExpr, String)> = Vec::new();
+    let mut abs_ineqs = Vec::new();
+    for atom in nonlinear {
+        if let VcExpr::Cmp { op, lhs, rhs } = atom {
+            if *op != CmpOp::Ne {
+                let abs_atom = VcExpr::cmp(
+                    *op,
+                    abstract_nl_term(lhs, &mut nl_map),
+                    abstract_nl_term(rhs, &mut nl_map),
+                );
+                if let Ok(list) = extract_atom_ineqs(&abs_atom) {
+                    abs_ineqs.extend(list);
+                }
+            }
+        }
+    }
+    if !abs_ineqs.is_empty() && !nl_map.is_empty() {
+        let mut combined = base_ineqs.to_vec();
+        combined.extend(abs_ineqs);
+        let mut local_bounds = bounds.clone();
+        for (orig, var_name) in &nl_map {
+            local_bounds.insert(var_name.clone(), eval_expr_interval(orig, bounds));
+        }
+        if !propagate_intervals(&combined, &mut local_bounds) {
+            return Some(BranchResult::Unsat {
+                strategy: ProofStrategy::LinearArithmeticUnsat,
+                witness: "nonlinear subterm abstraction derived empty interval".to_string(),
+            });
+        }
+        if let FmOutcome::Unsat(msg) =
+            fourier_motzkin(&combined, &local_bounds, options.max_fm_inequalities)
+        {
+            return Some(BranchResult::Unsat {
+                strategy: ProofStrategy::LinearArithmeticUnsat,
+                witness: format!("nonlinear subterm abstraction: {msg}"),
             });
         }
     }

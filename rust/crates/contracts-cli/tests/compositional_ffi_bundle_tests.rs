@@ -1074,6 +1074,7 @@ library_elf_sha256 = "{resid_elf_sha}"
         &gate_json,
         None,
         None,
+        None,
         Some("cpp-caller".into()),
         Some("cpp".into()),
     )
@@ -1088,7 +1089,7 @@ library_elf_sha256 = "{resid_elf_sha}"
     let mut forged_gate_json = gate_json;
     forged_gate_json["unconditional_proved"] = json!(true);
     assert!(
-        build_scorecard_from_reports(&forged_gate_json, None, None, None, None).is_err(),
+        build_scorecard_from_reports(&forged_gate_json, None, None, None, None, None).is_err(),
         "scorecard MUST reject unconditional_proved=true when residual_dependency_boundaries is non-empty"
     );
 }

@@ -1060,6 +1060,10 @@ pub struct ScorecardArgs {
     #[arg(long = "budget")]
     pub budget: Vec<PathBuf>,
 
+    /// Optional path to a sealed VC refutation benchmark JSON report (`vc-refutation-benchmark-report`)
+    #[arg(long = "vc-benchmark")]
+    pub vc_benchmark: Option<PathBuf>,
+
     /// Optional path to a prior baseline scorecard JSON for delta comparison
     #[arg(long)]
     pub baseline: Option<PathBuf>,

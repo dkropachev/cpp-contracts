@@ -28,6 +28,6 @@ pub use render::{
 pub use scorecard::{
     build_scorecard_from_reports, compare_scorecards, render_scorecard_json,
     render_scorecard_markdown, render_scorecard_table, BreadthMetrics, DepthMetrics,
-    IntegrityMetrics, ProgressMetrics, ScorecardComparison, TrustMetrics, VerificationScorecard,
-    SCORECARD_KIND, SCORECARD_SCHEMA_VERSION,
+    IntegrityMetrics, ProgressMetrics, ScorecardComparison, TrustMetrics, VcRefutationSummary,
+    VerificationScorecard, SCORECARD_KIND, SCORECARD_SCHEMA_VERSION,
 };
