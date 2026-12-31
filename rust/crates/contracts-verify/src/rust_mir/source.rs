@@ -477,12 +477,13 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         if is_dep_crate {
             verify_one_dep_definition(def, report, &batch)
         } else {
-            let verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
+            let mut verdict = verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)?;
             if verdict.proof_status.is_discharged() {
                 let raw = &report.extraction.functions[def.function_index];
                 let unwind =
                     def.annotation.as_ref().and_then(|a| a.exits.as_deref()) == Some("unwind");
-                let failures = super::structural::explicit_mir_failures(&raw.mir_safety, unwind);
+                let failures =
+                    super::structural::explicit_mir_failures(&batch, raw, unwind, &mut verdict);
                 if !failures.is_empty() {
                     return super::structural::violated_verdict(
                         &batch,
@@ -937,6 +938,12 @@ mod tests {
                 }}}]}),
                 "runtime::start",
             ),
+            (
+                json!({"coroutine_bodies": [{"mir_safety": {"extern_boundaries": {
+                    "enforced": true, "undeclared": ["codec::compress"]
+                }}}]}),
+                "undeclared external crate call(s): codec::compress",
+            ),
         ] {
             report.extraction.functions[0].mir_safety = summary;
             let result =
@@ -948,6 +955,21 @@ mod tests {
             assert!(verdict.antt_receipt.is_none());
             assert!(verdict.theorem_names.is_empty());
         }
+    }
+
+    #[test]
+    fn scalar_proof_keeps_external_assumptions() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        report.extraction.functions[0].mir_safety = json!({"extern_boundaries": {
+            "enforced": true, "matched": [{"id": "ffi/codec", "safety": "valid output"}]
+        }});
+        let result =
+            verify_rust_extraction_report(&report, &engine, "rust-dev", Some("good_inc")).unwrap();
+        let verdict = &result.verdicts[0];
+        assert_eq!(verdict.proof_status, ProofStatus::Conditional);
+        assert_eq!(verdict.active_boundaries.len(), 1);
+        assert_eq!(verdict.active_boundaries[0].boundary_id, "ffi/codec");
     }
 
     #[test]
