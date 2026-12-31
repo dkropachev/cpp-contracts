@@ -17,6 +17,7 @@ mod cleanup;
 mod sync;
 mod take;
 mod reader;
+mod shrink;
 mod effects;
 mod preservation;
 mod lowering;
