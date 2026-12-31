@@ -3791,6 +3791,18 @@ fn transfer_statement<'tcx>(
     // Creating a mutable reference or raw mutable pointer may mutate the target later.
     match rval {
         Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, target) => {
+            // Reborrowing the unsized slice permits element mutations, but
+            // cannot replace the reference or change its length metadata.
+            if matches!(dest_key, Some(IntervalPlace::Local(_)))
+                && matches!(target.projection.as_slice(), [mir::ProjectionElem::Deref])
+                && matches!(body.local_decls[target.local].ty.kind(),
+                    TyKind::Ref(_, slice, mutbl) if mutbl.is_mut() && matches!(slice.kind(), TyKind::Slice(_)))
+            {
+                let key = IntervalPlace::Local(target.local);
+                let root = state.get_ref_origin(key).unwrap_or(target.local);
+                state.insert_ref_origin(IntervalPlace::Local(dest.local), root);
+                return;
+            }
             borrow_mutably(tcx, body, state, *target);
             return;
         }
@@ -5954,7 +5966,11 @@ fn extract_mir_safety<'tcx>(
                             }
                             // A byte bound alone does not prove a UTF-8 boundary for str.
                             if core_binary
-                                && matches!(method, "split_at" | "split_at_mut")
+                                && matches!(
+                                    method,
+                                    "split_at" | "split_at_mut" | "rotate_left" | "rotate_right"
+                                )
+                                && tcx.trait_of_assoc(*callee_id).is_none()
                                 && matches!(
                                     args[0].node.ty(body, tcx).peel_refs().kind(),
                                     TyKind::Slice(_)
@@ -5969,6 +5985,14 @@ fn extract_mir_safety<'tcx>(
                                         .get_ref_origin(IntervalPlace::Local(sp.local))
                                         .unwrap_or(sp.local);
                                     if let Some(mk) = place_key(*mp) {
+                                        if !sp.projection.is_empty()
+                                            || !matches!(
+                                                body.local_decls[root].ty.peel_refs().kind(),
+                                                TyKind::Slice(_)
+                                            )
+                                        {
+                                            return false;
+                                        }
                                         return rel_proves_le(st, mk, IntervalPlace::Len(root), 0);
                                     }
                                 }
