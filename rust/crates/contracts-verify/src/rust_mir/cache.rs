@@ -35,8 +35,8 @@ use crate::error::VerifyError;
 use crate::model::TargetVerdict;
 
 /// Schema version for on-disk Rust MIR proof cache entries.
-// Earlier entries can lack independent exit checks and their kernel receipts.
-pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 4;
+// Earlier entries can lack kernel receipts for exit and progress checks.
+pub const RUST_MIR_CACHE_SCHEMA_VERSION: u32 = 5;
 
 /// Prefix for Rust MIR proof cache keys.
 pub const RUST_MIR_CACHE_KEY_PREFIX: &str = "rmc:v1:";

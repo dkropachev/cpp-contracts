@@ -1716,8 +1716,8 @@ pub(super) fn verify_effects_exits<E: AnTTExecutor>(
 
     // C-3 (#504): Attach three-tier liveness & progress record (strictly discharged_by_safety == false)
     let has_unproved_callees = !callees.is_empty() || !normal_drops.is_empty();
-    let (progress, prog_theorems) =
-        crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+    let (progress, progress_receipt) =
+        crate::rust_mir::progress::check_rust_function_progress(
             raw,
             meta,
             verdict.proof_status,
@@ -1725,10 +1725,11 @@ pub(super) fn verify_effects_exits<E: AnTTExecutor>(
             batch.engine,
         )?;
     verdict.progress = progress;
-    for thm in prog_theorems {
-        if !verdict.theorem_names.contains(&thm) {
-            verdict.theorem_names.push(thm);
-        }
+    if let Some(receipt) = progress_receipt {
+        verdict
+            .theorem_names
+            .extend(receipt.dual_kernel.shown_theorems.iter().cloned());
+        verdict.conjunct_receipts.push(receipt);
     }
 
     if !allow_unwind_panics && super::source::nested::has_children(raw) {
@@ -1906,8 +1907,8 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
         if v.progress.outcome == ProofStatus::Unproved
             && matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
         {
-            let (progress, prog_theorems) =
-                crate::rust_mir::progress::evaluate_rust_function_progress_with_theorems(
+            let (progress, progress_receipt) =
+                crate::rust_mir::progress::check_rust_function_progress(
                     raw,
                     meta,
                     v.proof_status,
@@ -1915,10 +1916,10 @@ pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
                     batch.engine,
                 )?;
             v.progress = progress;
-            for thm in prog_theorems {
-                if !v.theorem_names.contains(&thm) {
-                    v.theorem_names.push(thm);
-                }
+            if let Some(receipt) = progress_receipt {
+                v.theorem_names
+                    .extend(receipt.dual_kernel.shown_theorems.iter().cloned());
+                v.conjunct_receipts.push(receipt);
             }
         }
         return Ok(Some(v));

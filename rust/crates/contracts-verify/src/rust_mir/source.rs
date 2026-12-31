@@ -711,6 +711,28 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         }
     }
 
+    // Check both fresh and cached MIR verdicts before sealing. A theorem
+    // label by itself carries no evidence of execution.
+    for v in &verdicts {
+        if matches!(
+            v.proof_status,
+            ProofStatus::Proved | ProofStatus::Conditional
+        ) {
+            for theorem in &v.theorem_names {
+                if !v
+                    .antt_receipt
+                    .iter()
+                    .chain(&v.conjunct_receipts)
+                    .any(|r| r.dual_kernel.shown_theorems.contains(theorem))
+                {
+                    return Err(VerifyError::IntegrityViolation(format!(
+                        "missing kernel evidence for {theorem} in {}",
+                        v.target_id
+                    )));
+                }
+            }
+        }
+    }
     Ok(verdicts)
 }
 

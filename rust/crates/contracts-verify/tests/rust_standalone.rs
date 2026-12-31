@@ -71,6 +71,8 @@ pub fn wrapped(n: usize) -> Option<usize> {
 pub fn guarded(n: usize) -> Option<usize> {
     if n < 17 { Some(n) } else { None }
 }
+#[contract(ensures(true))]
+pub async fn delayed(f: impl std::future::Future<Output = usize>) -> usize { f.await }
 pub struct Config { pub flag: bool, pub name: String }
 impl Config {
     #[contract(ensures(result.flag == flag))]
@@ -120,9 +122,30 @@ impl Config {
         let receipt =
             verify_rust_extraction_report_with_cache(&report, &engine, "rust-dev", None, storage)
                 .unwrap();
-        assert_eq!(receipt.target_count, 7);
-        assert_eq!(receipt.violated_count, 3);
+        assert_eq!(receipt.target_count, 8);
+        assert_eq!(
+            receipt.violated_count,
+            3,
+            "{:?}",
+            receipt
+                .verdicts
+                .iter()
+                .map(|v| (&v.qualified_name, &v.diagnostic))
+                .collect::<Vec<_>>()
+        );
         for verdict in &receipt.verdicts {
+            if verdict.qualified_name == "nested_test::delayed" {
+                assert_eq!(verdict.progress.outcome, ProofStatus::Conditional);
+                assert!(!verdict.progress.discharged_by_safety);
+                assert!(verdict.conjunct_receipts.iter().any(|r| {
+                    r.dual_kernel.shown_theorems
+                        == [
+                            "obligations.progress_leads_ok",
+                            "obligations.omission_refutes_progress",
+                        ]
+                }));
+                continue;
+            }
             let expected = match verdict.qualified_name.as_str() {
                 "nested_test::checked" => Some("stateful_delta_ok_exhausted_ok"),
                 "nested_test::wrapped" => Some("tagged_ctor_ok"),
