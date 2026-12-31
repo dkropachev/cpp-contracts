@@ -340,14 +340,37 @@ pub fn discover(
             if !t.provenance.is_some_and(|p| p.is_independent()) || t.ensures().is_empty() {
                 continue;
             }
-            candidates.push(serde_json::json!({
+            let mut lead = serde_json::json!({
                 "provenance":t.provenance,"source":file.source_relpath,"sidecar":file.relpath,
                 "sidecar_sha256":file.sha256,"binding":t.bind,"profiles":t.effective_profiles,
                 "requires":t.requires(),"ensures":t.ensures(),
-            }));
+            });
+            // The revision covers the full independent clause and its input
+            // digest. Updating the manifest cannot change the discovery ID.
+            let revision = canonical_json_sha256(&lead).map_err(|err| err.to_string())?;
+            lead["revision"] = serde_json::json!(revision);
+            lead["related_expectations"] = serde_json::json!([]);
+            lead["unmatched_profiles"] = serde_json::json!(t.effective_profiles);
+            candidates.push(lead);
         }
     }
     Ok(candidates)
+}
+
+/// Order has no significance for a set of applicable operations, services
+/// or assumptions. Compare the actual implementations and sorts as well.
+fn transition_scope(e: &Expectation) -> Binding {
+    let mut scope = e.binding.clone();
+    if let Binding::Transition {
+        operations,
+        fairness,
+        ..
+    } = &mut scope
+    {
+        operations.sort();
+        fairness.sort();
+    }
+    scope
 }
 
 /// Flag directly contradictory observations over the same transition scope.
@@ -365,11 +388,13 @@ pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<String>, String> {
         let property = parse_contract_expr(&e.property, ClausePhase::Ensures, &env)
             .map_err(|err| err.to_string())?;
         let opposite = |a: &SharedExpr, b: &SharedExpr| matches!(a,SharedExpr::Unary{operator,operand,..} if operator=="!" && operand.as_ref()==b);
-        for &(prior, ref observation) in &seen {
+        let scope = transition_scope(e);
+        let assumptions = e.assumptions.iter().collect::<BTreeSet<_>>();
+        for &(prior, ref previous_scope, ref previous_assumptions, ref observation) in &seen {
             let prior: &Expectation = prior;
-            if prior.binding == e.binding
+            if previous_scope == &scope
                 && prior.trigger == e.trigger
-                && prior.assumptions == e.assumptions
+                && previous_assumptions == &assumptions
                 && prior.profiles.iter().any(|p| e.profiles.contains(p))
                 && (opposite(&property, observation) || opposite(observation, &property))
             {
@@ -379,7 +404,7 @@ pub fn conflicting_transitions(inv: &Inventory) -> Result<Vec<String>, String> {
                 ));
             }
         }
-        seen.push((e, property));
+        seen.push((e, scope, assumptions, property));
     }
     Ok(results)
 }

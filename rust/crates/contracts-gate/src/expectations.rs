@@ -450,6 +450,9 @@ pub fn assess_with_databases(
         }
     }
     for item in &mut out.discovered {
+        let declared: BTreeSet<String> =
+            serde_json::from_value(item["profiles"].clone()).map_err(|err| err.to_string())?;
+        let mut unmatched = declared.clone();
         let related = inv
             .expectations
             .iter()
@@ -465,18 +468,23 @@ pub fn assess_with_databases(
                 item["source"] == *source
                     && item["sidecar"] == *sidecar
                     && item["binding"]["id"] == *target_id
+                    && e.profiles.iter().any(|p| declared.contains(p))
             })
-            .map(|e| &e.id)
+            .map(|e| {
+                for profile in &e.profiles {
+                    unmatched.remove(profile);
+                }
+                &e.id
+            })
             .collect::<Vec<_>>();
         item["related_expectations"] = json!(related);
+        item["unmatched_profiles"] = json!(unmatched);
     }
     let m = &mut out.adequacy;
     m.candidates = inv.expectations.len();
-    if stage != Stage::Inventory {
-        let conflicts = contracts_sidecar::expectations::conflicting_transitions(&inv)?;
-        m.conflicts = conflicts.len();
-        out.gaps.extend(conflicts);
-    }
+    let conflicts = contracts_sidecar::expectations::conflicting_transitions(&inv)?;
+    m.conflicts = conflicts.len();
+    out.gaps.extend(conflicts);
     if let Some(p) = &policy {
         for id in p.accepted.keys() {
             if !inv.expectations.iter().any(|e| &e.id == id) {
