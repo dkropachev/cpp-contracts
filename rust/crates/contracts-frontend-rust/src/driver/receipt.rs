@@ -454,6 +454,32 @@ fn observations(value: &Value, files: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Use the same compiler identity in the coverage graph and the proof report.
+/// A display path by itself cannot distinguish two impls of the same trait.
+pub fn rust_definition_id(
+    crate_name: &str,
+    def_hash: &str,
+    qualified_name: &str,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct DefinitionIdentity<'a> {
+        crate_name: &'a str,
+        def_hash: &'a str,
+        def_path: &'a str,
+    }
+    let def_path = qualified_name
+        .strip_prefix(crate_name)
+        .and_then(|rest| rest.strip_prefix("::"))
+        .filter(|path| valid_name(path) && valid_name(crate_name) && valid_hash(def_hash))
+        .ok_or_else(|| Error::Driver(format!("invalid rustc identity for {qualified_name}")))?;
+    let identity = DefinitionIdentity {
+        crate_name,
+        def_hash,
+        def_path,
+    };
+    Ok(format!("rustc:{}", canonical_json_sha256(&identity)?))
+}
+
 fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> {
     let bad = || Error::Driver(format!("malformed definition {}", f.qualified_name));
     if f.crate_name != raw.crate_name
@@ -631,18 +657,7 @@ pub fn parse_driver_output(
                 f.qualified_name
             )));
         }
-        #[derive(Serialize)]
-        struct DefinitionIdentity<'a> {
-            crate_name: &'a str,
-            def_hash: &'a str,
-            def_path: &'a str,
-        }
-        let identity = DefinitionIdentity {
-            crate_name: &f.crate_name,
-            def_hash: &f.def_hash,
-            def_path: &f.def_path,
-        };
-        let id = format!("rustc:{}", canonical_json_sha256(&identity)?);
+        let id = rust_definition_id(&f.crate_name, &f.def_hash, &f.qualified_name)?;
         let annotation = metadata(&f.contract_docs)?;
         let source_sha256 = f
             .source_text

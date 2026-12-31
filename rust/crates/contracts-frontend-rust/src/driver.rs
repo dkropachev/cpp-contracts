@@ -32,7 +32,7 @@ mod receipt;
 
 pub(crate) use receipt::metadata;
 pub use receipt::{
-    parse_driver_output, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
+    parse_driver_output, rust_definition_id, ContractMetadata, Dependency, ExcludedDeriveSpec, Parameter,
     ProgressClauseSpec, RawDriverExtraction, RawRustFunction, RustDefinition,
     RustExtractionReport, RustInventoryArtifact, Translation, UnsafeBoundarySpec,
 };

@@ -161,6 +161,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-pub".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::api".into(),
                     kind: "Fn".into(),
@@ -186,6 +187,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-trait".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::Trait::op".into(),
                     kind: "AssocFn".into(),
@@ -204,6 +206,7 @@ fn sample_profile_coverage(id: &str) -> ProfileCoverage {
             (
                 "def-impl".into(),
                 CoverageDefinition {
+                    source_file: "src/lib.rs".into(),
                     unit: "member_a-00112233".into(),
                     name: "member_a::Impl::op".into(),
                     kind: "AssocFn".into(),
@@ -742,8 +745,13 @@ cpp_contracts_macros::extern_contract! {
     let report = inventory_workspace_coverage(&config).unwrap();
     for profile in &report.profiles {
         let mut annotated = 0;
-        for row in profile.definitions.values() {
+        for (hash, row) in &profile.definitions {
+            let unit = &profile.invocations[&row.unit];
+            let id = contracts_frontend_rust::rust_definition_id(&unit.crate_name, hash, &row.name)
+                .unwrap();
+            assert!(id.starts_with("rustc:"));
             if row.implements.is_some() {
+                assert_eq!(row.source_file, "lib.rs");
                 assert_eq!(row.annotation.as_ref().unwrap().len(), 64);
                 annotated += 1;
             } else {
