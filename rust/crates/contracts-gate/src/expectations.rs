@@ -246,11 +246,7 @@ impl ReviewCache {
             .current
             .as_ref()
             .ok_or("missing reviewed contracts.toml configuration")?;
-        let extra_files = if matches!(e.binding, Binding::Function { .. }) {
-            flag_files(self.project.as_ref(), current, &e.profiles)
-        } else {
-            BTreeSet::new()
-        };
+        let extra_files = flag_files(self.project.as_ref(), current, &e.profiles);
         for revision in [&approval.reviewed_commit, &approval.merge_commit] {
             let reviewed = match self.revisions.entry(revision.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -414,14 +410,30 @@ pub fn assess_with_databases(
         return Ok(out);
     }
     let inv = live.inventory(root)?;
+    // Enforce scope at the common release boundary, including callers
+    // that do not use the standalone CLI's --all-profiles option.
+    if release {
+        let covered: BTreeSet<_> = inv.expectations.iter()
+            .flat_map(|e| &e.profiles)
+            .collect();
+        for id in profiles.keys().filter(|id| !covered.contains(id)) {
+            out.gaps.push(format!("no expectations cover profile {id}"));
+        }
+        if let Some(p) = &policy {
+            if p.repository != inv.repository {
+                return Err("trusted expectation baseline names a different repository".into());
+            }
+            if p.accepted.is_empty() {
+                out.gaps.push("trusted baseline has no accepted expectations".into());
+            }
+        }
+    }
     let project = current_project(root)?;
     if let Some(path) = project {
         reviews.project = Some(project_flags(&live.read_input(root, path)?)?);
         let mut files = BTreeSet::new();
         for e in &inv.expectations {
-            if matches!(e.binding, Binding::Function { .. }) {
-                files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
-            }
+            files.extend(flag_files(reviews.project.as_ref(), profiles, &e.profiles));
         }
         for file in files {
             live.read_input(root, file)?;
