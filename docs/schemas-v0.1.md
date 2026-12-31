@@ -233,14 +233,26 @@ This document is the canonical frozen schema specification for `cpp-contracts` `
   - `depth` (`DepthMetrics`): `l0_declaration_only`, `l1_exits`, `l1_ownership`, `l1_source_safety`, optional `l2_spec_richness`, `l2_concrete_implementable_pct`, `l2_provenance` (`SpecProvenanceSummary`: `inferred`, `independent`, `rfc`, `bug_regression`, `unspecified`), and `independent_spec_ratio`, `l3_source_contracts`, `l3_structural_ast_audits`, `l3_semantic_vc_proved`, `unlowered_clause_count`, `l3_member_equations`, `l3_finite_decisions`, `l4_source_and_preservation`, `l4_preservation_only`, `l4_production_projections`, `l4_matrix_pilots`, `l4_matrix_replayed_receipts`, optional `l4_matrix_extra_checks`.
   - `progress` (`ProgressMetrics`): `discharged_by_safety`, `tier0_and_tier1_progress_facts`, optional `tier0_per_profile_min`/`tier1_per_profile_min`, `tier2_protocols`, `tier2_omission_lassos`, `tier2_antt_theorems`.
   - `trust` (`TrustMetrics`): `allow_axioms_used`, `allow_holes_used`, optional `closure_closed_acyclic_min`/`closure_closed_well_founded_min`/`closure_closed_concurrent_protocol_min`/`closure_ratio_pct`, `boundary_entry_count`, `unverified_tcb_boundaries`, `specification_premises`, `boundary_violation_count`, `imported_verified_dependencies`, optional `residual_dependency_boundaries`, `proved_pure_targets`, `conditional_tcb_targets`, `unconditional_proved`, `overall_verdict`, `whole_project_complete`.
-  - `integrity` (`IntegrityMetrics`): optional `replay_equivalent`, `warm_cache_hit_rate`, `cold_elapsed_ms`, `warm_elapsed_ms`, `cold_peak_memory_kib`, `warm_peak_memory_kib`, `all_timing_and_memory_budgets_passed`.
+  - `integrity` (`IntegrityMetrics`): optional `replay_equivalent`, `warm_cache_hit_rate`, `cold_elapsed_ms`, `warm_elapsed_ms`, `cold_peak_memory_kib`, `warm_peak_memory_kib`, `all_timing_and_memory_budgets_passed`, `vc_bug_refutation_rate`, `vc_benchmark_cases_refuted`, `vc_benchmark_cases_total`, and `vc_refutation_summary` (`VcRefutationSummary`: `suite_name`, `total`, `buggy_refuted`, `fixed_verified`, `vc_bug_refutation_rate`, `fixed_pass_rate`, `dual_kernel_verified_cases`, optional `report_fingerprint`).
 - **Fail-closed invariants**:
-  - Scans every input verify and matrix JSON tree recursively; rejects the entire scorecard if any `discharged_by_safety == true`, `progress_discharged_by_safety == true`, `allow_axioms_used == true`, or `allow_holes_used == true` appears anywhere.
+  - Scans every input verify, matrix, and `--vc-benchmark` JSON tree recursively; rejects the entire scorecard if any `discharged_by_safety == true`, `progress_discharged_by_safety == true`, `allow_axioms_used == true`, or `allow_holes_used == true` appears anywhere.
+  - Validates `--vc-benchmark` (`vc-refutation-benchmark-report`) totals, case counts, `buggy_model_verified == true` for every claimed refutation, and exact `buggy_refuted / total` / `fixed_verified / total` ratios; rejects forged or inconsistent benchmark summaries fail-closed.
   - Keeps `l0_declaration_only` strictly disjoint from executable L1/L3/L4 counts.
   - Rejects `unconditional_proved == true` whenever `unverified_tcb_boundaries > 0`.
   - Supports both C++ (`cpp-full-verification-report` / `coverage-gate-report`) and native Rust (`contracts-verification-report` + `exec rust` M2 receipts).
 
-### 6.2 `EbpfVerificationWitness` (`contracts exec ebpf`)
+### 6.2 `VcBenchmarkReport` (`vc-refutation-benchmark-report`)
+
+- **Format**: Canonical JSON (`#[serde(deny_unknown_fields)]`)
+- **Version / Kind**: `schema_version = 1`, `kind = "vc-refutation-benchmark-report"`
+- **Source**: `rust/crates/contracts-verify/src/vc/benchmark.rs`
+- **Required fields**: `schema_version`, `kind`, `suite_name`, `total`, `buggy_refuted`, `fixed_verified`, `vc_bug_refutation_rate`, `fixed_pass_rate`, `dual_kernel_verified_cases`, `allow_axioms_used` (`false`), `allow_holes_used` (`false`), `progress_discharged_by_safety` (`false`), `cases` (`VcBenchmarkCaseOutcome[]` with `id`, `family`, `engine`, `spec_provenance`, `buggy_symbol`, `fixed_symbol`, `buggy_status`, `buggy_refuted`, `buggy_model_verified`, `buggy_counterexamples`, `buggy_lasso_present`, `fixed_status`, `fixed_verified`, `fixed_theorem_strength`, `fixed_progress_discharged_by_safety`, `fixed_antt_receipt_sha256`, `fixed_antt_axioms_none_count`, `fixed_antt_theorem_count`, `fixed_antt_dual_kernel_passed`, optional `diagnostic`), `fingerprint`.
+- **Fail-closed invariants**:
+  - Every `buggy_refuted == true` case MUST carry concrete counterexamples verified by `eval_vc_under_model == ModelEvalOutcome::ViolatesGoal` (`buggy_model_verified == true`) and non-empty failing CFG paths.
+  - Every `fixed_verified == true` case MUST verify with `TheoremStrength::SemanticVcProved` and `0/0` dual-kernel AnTT (`fixed_antt_axioms_none_count == fixed_antt_theorem_count`, `fixed_antt_dual_kernel_passed == true`), and liveness fixtures enforce `fixed_progress_discharged_by_safety == Some(false)`.
+  - Sealed with canonical SHA-256 `fingerprint` and consumable directly by `contracts scorecard --vc-benchmark <path>`.
+
+### 6.3 `EbpfVerificationWitness` (`contracts exec ebpf`)
 
 - **Format**: Canonical JSON
 - **Version / Kind**: `schema_version = 1`, `kind = "ebpf-verification-witness"`
@@ -259,4 +271,5 @@ This document is the canonical frozen schema specification for `cpp-contracts` `
 - [Quickstarts](quickstart.md)
 - [CLI Reference](cli.md)
 - [Verification Coverage Metrics](verification-metrics.md)
+- [Bug-Slip Limits & Closed-Loop Refutation Workflow](bug-slip-limits.md)
 - [`v0.1.0` Release Checklist](release-checklist.md)

@@ -60,6 +60,7 @@ Progress is always tracked **independently from safety** (`progress.discharged_b
 | Metric | Source Field | Interpretation |
 | --- | --- | --- |
 | **Mutation Kill Rate** | Mutation suite report (`killed / total_mutants`) + CI tamper controls (`altered_source`, `altered_matrix`) | Fraction of deliberately injected code/contract bugs and forged receipts rejected fail-closed. Guardrail against vacuous verifiers. |
+| **VC Bug Refutation Rate** | `integrity.vc_bug_refutation_rate` (`buggy_refuted / total`, plus `vc_refutation_summary` via `--vc-benchmark <path>`) | Fraction of paired `(buggy, fixed)` real-C++ VC benchmark fixtures whose buggy variant fails with a concretely verified counterexample (`eval_vc_under_model == ViolatesGoal`) while the fixed variant passes with `SemanticVcProved` and `0/0` dual-kernel AnTT. Regressions fail `--fail-on-regression`. See [`docs/bug-slip-limits.md`](bug-slip-limits.md). |
 | **Clean-vs-Incremental Replay Equivalence** | `equivalence.equivalent` (`mismatches == []`) and `--verify-against-source --strict` replay pass | Must be **100%** (`true`): warm incremental runs must produce semantically identical verdicts, assumptions, boundaries, and obligations to a clean cold run. |
 | **Warm Cache Hit Rate** | `gate_report.budget.summary.warm_cache_hit_rate` (`warm_cache_hits / total_targets`) | Fraction of full `Conditional`/`Proved` targets reused from the content-addressed proof cache on a warm pass (target threshold `>= 0.85`). Naturally remains low while most targets have only L1/L3 evidence without L4 preservation. |
 | **Cold / Warm Time & Peak RSS Budgets** | `clean_elapsed_ms`, `warm_elapsed_ms`, `gate_report.budget.checks` (`peak_memory_kib`) | Verifies that whole-library verification and replay stay within declared CI wall-clock and memory limits. |
@@ -114,6 +115,7 @@ Every repository milestone, wave PR, or release status update should report the 
 | **4. Trust** | `#219` Boundaries & Verdict Cap | `B` total (`T` `unverified-tcb`, `P` `specification-premise`), `0` violations | Whole-repo `unconditional_proved == false` while `T > 0` |
 | **4. Trust** | Per-Target Verdicts | `X` `proved` (pure) \| `Y` `conditional` (TCB/assumptions) | Pure L3+L4 targets vs. TCB/assumption-bound targets |
 | **5. Integrity** | Replay Equivalence & CI Budgets | `equivalent == true`, RSS/time | Warm cache hit rate: `%` |
+| **5. Integrity** | VC Bug Refutation Rate (`vc_bug_refutation_rate`) | `100.0%` (`N/N` buggy refuted, `N/N` fixed verified) | `0/0` dual-kernel AnTT, verified concrete counterexamples |
 ```
 
 ## Reporting Rules
@@ -132,8 +134,9 @@ Generate and compare sealed 5-axis scorecards natively via [`contracts scorecard
 
 ```bash
 contracts scorecard --verify verify-summary.json [--matrix exec-rust.json] \
+  [--vc-benchmark vc-benchmark.json] \
   [--baseline prev-scorecard.json --fail-on-regression] \
   --format markdown --output scorecard.md
 ```
 
-See [`docs/schemas-v0.1.md`](schemas-v0.1.md#61-verificationscorecard-contracts-scorecard) for the frozen JSON schema and [`docs/quickstart.md`](quickstart.md) for full end-to-end C++ and Rust workflows.
+See [`docs/schemas-v0.1.md`](schemas-v0.1.md#61-verificationscorecard-contracts-scorecard) for the frozen JSON schema, [`docs/bug-slip-limits.md`](bug-slip-limits.md) for automatic VC coverage vs. independent specifications, and [`docs/quickstart.md`](quickstart.md) for full end-to-end C++ and Rust workflows.

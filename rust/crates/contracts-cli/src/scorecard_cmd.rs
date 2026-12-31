@@ -259,6 +259,29 @@ pub fn run<W1: Write, W2: Write>(
             return ExitCode::ToolOrIntegrityError;
         }
     };
+    let vc_benchmark_val: Option<Value> = match &args.vc_benchmark {
+        Some(path) => {
+            let raw = match read_regular_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts scorecard: failed to read vc-benchmark report `{}`: {e}",
+                        path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            match serde_json::from_str(&raw) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let _ = writeln!(err, "contracts scorecard: invalid vc-benchmark JSON: {e}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
+        None => None,
+    };
 
     let matrix_val: Option<Value> = if args.matrix.is_empty() {
         None
@@ -361,6 +384,7 @@ pub fn run<W1: Write, W2: Write>(
     let card = match build_scorecard_from_reports(
         &verify_val,
         matrix_val.as_ref(),
+        vc_benchmark_val.as_ref(),
         spec_richness,
         project_name,
         language,
@@ -491,5 +515,122 @@ fn f4(n: usize) -> usize { n }
         assert_eq!(summary.concrete_functional, 2);
         assert_eq!(summary.opaque_placeholder, 1);
         assert_eq!(summary.throws_or_decl_only, 1);
+    }
+
+    #[test]
+    fn scorecard_cli_ingests_vc_benchmark_and_gates_refutation_rate_regression() {
+        use clap::Parser;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let verify_path = tmp.path().join("verify.json");
+        let bench_ok_path = tmp.path().join("bench-ok.json");
+        let bench_drop_path = tmp.path().join("bench-drop.json");
+        let base_path = tmp.path().join("baseline-scorecard.json");
+
+        fs::write(
+            &verify_path,
+            serde_json::to_string_pretty(&json!({
+                "overall_verdict": "conditional",
+                "unconditional_proved": false,
+                "whole_project_complete": true,
+                "progress": { "discharged_by_safety": false, "outcome": "unproved", "premises": [] },
+                "profiles": { "c++23-dev": {} },
+                "targets": [{ "outcome": "conditional" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            &bench_ok_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "kind": "vc-refutation-benchmark-report",
+                "suite_name": "systems-cpp-paired-vc-refutation",
+                "total": 16,
+                "buggy_refuted": 16,
+                "fixed_verified": 16,
+                "vc_bug_refutation_rate": 1.0,
+                "fixed_pass_rate": 1.0,
+                "dual_kernel_verified_cases": 16,
+                "allow_axioms_used": false,
+                "allow_holes_used": false,
+                "progress_discharged_by_safety": false,
+                "fingerprint": "b".repeat(64)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            &bench_drop_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "kind": "vc-refutation-benchmark-report",
+                "suite_name": "systems-cpp-paired-vc-refutation",
+                "total": 16,
+                "buggy_refuted": 14,
+                "fixed_verified": 16,
+                "vc_bug_refutation_rate": 0.875,
+                "fixed_pass_rate": 1.0,
+                "dual_kernel_verified_cases": 16,
+                "allow_axioms_used": false,
+                "allow_holes_used": false,
+                "progress_discharged_by_safety": false,
+                "fingerprint": "c".repeat(64)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cli_base = Cli::parse_from([
+            "contracts",
+            "--format",
+            "json",
+            "scorecard",
+            "--verify",
+            verify_path.to_str().unwrap(),
+            "--vc-benchmark",
+            bench_ok_path.to_str().unwrap(),
+            "--no-sidecar-scan",
+            "--output",
+            base_path.to_str().unwrap(),
+        ]);
+        let crate::cli::Commands::Scorecard(ref args_base) = cli_base.command else {
+            panic!("expected Scorecard command");
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&cli_base, args_base, &mut out, &mut err), ExitCode::Pass);
+        let base_text = String::from_utf8(out).unwrap();
+        assert!(base_text.contains("\"vc_bug_refutation_rate\": 1.0"));
+
+        let cli_reg = Cli::parse_from([
+            "contracts",
+            "--format",
+            "markdown",
+            "scorecard",
+            "--verify",
+            verify_path.to_str().unwrap(),
+            "--vc-benchmark",
+            bench_drop_path.to_str().unwrap(),
+            "--baseline",
+            base_path.to_str().unwrap(),
+            "--fail-on-regression",
+            "--no-sidecar-scan",
+        ]);
+        let crate::cli::Commands::Scorecard(ref args_reg) = cli_reg.command else {
+            panic!("expected Scorecard command");
+        };
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        assert_eq!(
+            run(&cli_reg, args_reg, &mut out2, &mut err2),
+            ExitCode::GateFailed
+        );
+        let md_text = String::from_utf8(out2).unwrap();
+        assert!(md_text.contains("VC Bug Refutation Rate (`vc_bug_refutation_rate`)"));
+        assert!(md_text.contains("vc_bug_refutation_rate regressed"));
     }
 }

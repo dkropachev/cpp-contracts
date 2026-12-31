@@ -110,6 +110,22 @@ pub struct TrustMetrics {
     pub whole_project_complete: bool,
 }
 
+/// Summary of a paired `(buggy, fixed)` VC refutation benchmark (`Issue #635`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VcRefutationSummary {
+    pub suite_name: String,
+    pub total: usize,
+    pub buggy_refuted: usize,
+    pub fixed_verified: usize,
+    pub vc_bug_refutation_rate: f64,
+    pub fixed_pass_rate: f64,
+    #[serde(default)]
+    pub dual_kernel_verified_cases: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_fingerprint: Option<String>,
+}
+
 /// Axis 5 — Integrity & CI Sustainability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +144,14 @@ pub struct IntegrityMetrics {
     pub warm_peak_memory_kib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_timing_and_memory_budgets_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_bug_refutation_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_benchmark_cases_refuted: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_benchmark_cases_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_refutation_summary: Option<VcRefutationSummary>,
 }
 
 /// Sealed 5-axis verification coverage scorecard.
@@ -149,7 +173,7 @@ pub struct VerificationScorecard {
 }
 
 /// Signed delta comparison against a baseline scorecard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScorecardComparison {
     pub baseline_fingerprint: String,
@@ -171,6 +195,8 @@ pub struct ScorecardComparison {
     pub closure_closed_well_founded_min_delta: Option<isize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_closed_concurrent_protocol_min_delta: Option<isize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_bug_refutation_rate_delta: Option<f64>,
     pub regressions: Vec<String>,
     pub passed: bool,
 }
@@ -215,13 +241,154 @@ fn scan_progress_discharged_by_safety(v: &Value, axioms_or_holes: &mut bool) -> 
     }
 }
 
+fn parse_vc_benchmark_summary(vc_benchmark: &Value) -> Result<VcRefutationSummary, GateError> {
+    if !vc_benchmark.is_object() {
+        return Err(GateError::InvalidInput(
+            "vc-benchmark report must be a JSON object".into(),
+        ));
+    }
+    let mut axioms_or_holes = false;
+    if scan_progress_discharged_by_safety(vc_benchmark, &mut axioms_or_holes) {
+        return Err(GateError::Integrity(
+            "scorecard rejected: vc-benchmark report violated progress_discharged_by_safety == false"
+                .into(),
+        ));
+    }
+    if axioms_or_holes {
+        return Err(GateError::Integrity(
+            "scorecard rejected: vc-benchmark report used axioms or holes (must be 0/0)".into(),
+        ));
+    }
+
+    let total = usize_at(vc_benchmark, &["total"]).ok_or_else(|| {
+        GateError::InvalidInput("vc-benchmark report missing integer `total`".into())
+    })?;
+    if total == 0 {
+        return Err(GateError::Integrity(
+            "scorecard rejected: vc-benchmark report `total` must be >= 1".into(),
+        ));
+    }
+    let buggy_refuted = usize_at(vc_benchmark, &["buggy_refuted"]).ok_or_else(|| {
+        GateError::InvalidInput("vc-benchmark report missing integer `buggy_refuted`".into())
+    })?;
+    let fixed_verified = usize_at(vc_benchmark, &["fixed_verified"]).ok_or_else(|| {
+        GateError::InvalidInput("vc-benchmark report missing integer `fixed_verified`".into())
+    })?;
+    if buggy_refuted > total || fixed_verified > total {
+        return Err(GateError::Integrity(format!(
+            "scorecard rejected: vc-benchmark counts out of bounds (buggy_refuted={buggy_refuted}, fixed_verified={fixed_verified}, total={total})"
+        )));
+    }
+
+    if let Some(cases) = vc_benchmark.get("cases").and_then(Value::as_array) {
+        if cases.len() != total {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: vc-benchmark cases.len() ({}) != total ({total})",
+                cases.len()
+            )));
+        }
+        let actual_refuted = cases
+            .iter()
+            .filter(|c| c.get("buggy_refuted").and_then(Value::as_bool) == Some(true))
+            .count();
+        let actual_fixed = cases
+            .iter()
+            .filter(|c| c.get("fixed_verified").and_then(Value::as_bool) == Some(true))
+            .count();
+        if actual_refuted != buggy_refuted {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: vc-benchmark buggy_refuted ({buggy_refuted}) disagrees with cases count ({actual_refuted})"
+            )));
+        }
+        if actual_fixed != fixed_verified {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: vc-benchmark fixed_verified ({fixed_verified}) disagrees with cases count ({actual_fixed})"
+            )));
+        }
+        // Every claimed refuted case in a full report must have a verified concrete model!
+        for c in cases {
+            if c.get("buggy_refuted").and_then(Value::as_bool) == Some(true)
+                && c.get("buggy_model_verified").and_then(Value::as_bool) == Some(false)
+            {
+                return Err(GateError::Integrity(
+                    "scorecard rejected: vc-benchmark case claims buggy_refuted=true without buggy_model_verified=true".into(),
+                ));
+            }
+        }
+    }
+
+    let expected_refute_rate = buggy_refuted as f64 / total as f64;
+    let expected_fixed_rate = fixed_verified as f64 / total as f64;
+    if let Some(claimed) = vc_benchmark
+        .get("vc_bug_refutation_rate")
+        .and_then(Value::as_f64)
+    {
+        if !claimed.is_finite()
+            || !(0.0..=1.0).contains(&claimed)
+            || (claimed - expected_refute_rate).abs() > 1e-6
+        {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: forged vc_bug_refutation_rate ({claimed}) disagrees with buggy_refuted/total ({expected_refute_rate})"
+            )));
+        }
+    }
+    if let Some(claimed) = vc_benchmark.get("fixed_pass_rate").and_then(Value::as_f64) {
+        if !claimed.is_finite()
+            || !(0.0..=1.0).contains(&claimed)
+            || (claimed - expected_fixed_rate).abs() > 1e-6
+        {
+            return Err(GateError::Integrity(format!(
+                "scorecard rejected: forged fixed_pass_rate ({claimed}) disagrees with fixed_verified/total ({expected_fixed_rate})"
+            )));
+        }
+    }
+
+    let suite_name = vc_benchmark
+        .get("suite_name")
+        .and_then(Value::as_str)
+        .unwrap_or("vc-refutation-benchmark")
+        .to_string();
+    let dual_kernel_verified_cases =
+        usize_at(vc_benchmark, &["dual_kernel_verified_cases"]).unwrap_or(0);
+    let report_fingerprint = vc_benchmark
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    Ok(VcRefutationSummary {
+        suite_name,
+        total,
+        buggy_refuted,
+        fixed_verified,
+        vc_bug_refutation_rate: (expected_refute_rate * 10_000.0).round() / 10_000.0,
+        fixed_pass_rate: (expected_fixed_rate * 10_000.0).round() / 10_000.0,
+        dual_kernel_verified_cases,
+        report_fingerprint,
+    })
+}
+
+fn attach_vc_refutation_summary(
+    integrity: &mut IntegrityMetrics,
+    summary: Option<VcRefutationSummary>,
+) {
+    if let Some(s) = summary {
+        integrity.vc_bug_refutation_rate = Some(s.vc_bug_refutation_rate);
+        integrity.vc_benchmark_cases_refuted = Some(s.buggy_refuted);
+        integrity.vc_benchmark_cases_total = Some(s.total);
+        integrity.vc_refutation_summary = Some(s);
+    }
+}
+
 /// Build a canonical 5-axis `VerificationScorecard` from a verification JSON
 /// report (`cpp-full-verification-report`, `coverage-gate-report`,
-/// or generic/Rust verification report), optional M2 matrix JSON report, and
-/// optional live L2 `SpecRichnessSummary`.
+/// or generic/Rust verification report), optional M2 matrix JSON report,
+/// optional VC refutation benchmark JSON report (`vc-refutation-benchmark-report`),
+/// and optional live L2 `SpecRichnessSummary`.
 pub fn build_scorecard_from_reports(
     verify: &Value,
     matrix: Option<&Value>,
+    vc_benchmark: Option<&Value>,
     spec_richness: Option<SpecRichnessSummary>,
     project_name: Option<String>,
     language: Option<String>,
@@ -239,10 +406,12 @@ pub fn build_scorecard_from_reports(
         }
     }
 
-    // Fail-closed soundness checks across BOTH verify and matrix reports.
+    // Fail-closed soundness checks across verify, matrix, and vc_benchmark reports.
     let mut axioms_or_holes = false;
     if scan_progress_discharged_by_safety(verify, &mut axioms_or_holes)
         || matrix.is_some_and(|m| scan_progress_discharged_by_safety(m, &mut axioms_or_holes))
+        || vc_benchmark
+            .is_some_and(|b| scan_progress_discharged_by_safety(b, &mut axioms_or_holes))
     {
         return Err(GateError::Integrity(
             "scorecard rejected: report violated progress.discharged_by_safety == false".into(),
@@ -254,6 +423,12 @@ pub fn build_scorecard_from_reports(
         ));
     }
 
+    let effective_vc_benchmark = vc_benchmark.or_else(|| verify.get("vc_benchmark"));
+    let vc_refutation_summary = match effective_vc_benchmark {
+        Some(b) => Some(parse_vc_benchmark_summary(b)?),
+        None => None,
+    };
+
     // Native Rust `VerificationReceipt` (`contracts-verification-report`) or
     // multi-profile / dep / budget `rust-verification-bundle`.
     if matches!(
@@ -263,6 +438,7 @@ pub fn build_scorecard_from_reports(
         return build_rust_verification_scorecard(
             verify,
             matrix,
+            vc_refutation_summary,
             spec_richness,
             project_name,
             language,
@@ -924,14 +1100,22 @@ pub fn build_scorecard_from_reports(
             overall_verdict,
             whole_project_complete,
         },
-        integrity: IntegrityMetrics {
-            replay_equivalent,
-            warm_cache_hit_rate,
-            cold_elapsed_ms,
-            warm_elapsed_ms,
-            cold_peak_memory_kib,
-            warm_peak_memory_kib,
-            all_timing_and_memory_budgets_passed: all_tm_ok,
+        integrity: {
+            let mut im = IntegrityMetrics {
+                replay_equivalent,
+                warm_cache_hit_rate,
+                cold_elapsed_ms,
+                warm_elapsed_ms,
+                cold_peak_memory_kib,
+                warm_peak_memory_kib,
+                all_timing_and_memory_budgets_passed: all_tm_ok,
+                vc_bug_refutation_rate: None,
+                vc_benchmark_cases_refuted: None,
+                vc_benchmark_cases_total: None,
+                vc_refutation_summary: None,
+            };
+            attach_vc_refutation_summary(&mut im, vc_refutation_summary);
+            im
         },
         fingerprint: String::new(),
     };
@@ -1422,12 +1606,17 @@ fn parse_rust_budget_reports(budgets: &[Value]) -> IntegrityMetrics {
         cold_peak_memory_kib: max_cold_kib,
         warm_peak_memory_kib: max_warm_kib,
         all_timing_and_memory_budgets_passed: saw_tm.then_some(all_tm_ok),
+        vc_bug_refutation_rate: None,
+        vc_benchmark_cases_refuted: None,
+        vc_benchmark_cases_total: None,
+        vc_refutation_summary: None,
     }
 }
 
 fn build_rust_verification_scorecard(
     verify: &Value,
     matrix: Option<&Value>,
+    vc_refutation_summary: Option<VcRefutationSummary>,
     spec_richness: Option<SpecRichnessSummary>,
     project_name: Option<String>,
     language: Option<String>,
@@ -1565,7 +1754,8 @@ fn build_rust_verification_scorecard(
 
     let (imported_verified_dependencies, residual_dependency_boundaries) =
         parse_rust_dep_reports(dep_reports)?;
-    let integrity = parse_rust_budget_reports(budgets);
+    let mut integrity = parse_rust_budget_reports(budgets);
+    attach_vc_refutation_summary(&mut integrity, vc_refutation_summary);
 
     let declared_profiles = profile_names.len().max(1);
     let boundary_entry_count = boundary_ids.len();
@@ -1849,6 +2039,43 @@ pub fn compare_scorecards(
     {
         regressions.push("integrity.all_timing_and_memory_budgets_passed regressed from true".into());
     }
+    let vc_bug_refutation_rate_delta = match (
+        current.integrity.vc_bug_refutation_rate,
+        baseline.integrity.vc_bug_refutation_rate,
+    ) {
+        (Some(cur), Some(base)) => {
+            let delta = ((cur - base) * 10_000.0).round() / 10_000.0;
+            if cur + 1e-9 < base {
+                regressions.push(format!(
+                    "integrity.vc_bug_refutation_rate regressed from {:.1}% to {:.1}% ({:+.1}%)",
+                    base * 100.0,
+                    cur * 100.0,
+                    delta * 100.0,
+                ));
+            }
+            Some(delta)
+        }
+        (None, Some(base)) => {
+            regressions.push(format!(
+                "integrity.vc_bug_refutation_rate regressed: missing in current scorecard (baseline was {:.1}%)",
+                base * 100.0,
+            ));
+            Some(-base)
+        }
+        _ => None,
+    };
+    if let (Some(cur_sum), Some(base_sum)) = (
+        &current.integrity.vc_refutation_summary,
+        &baseline.integrity.vc_refutation_summary,
+    ) {
+        if cur_sum.fixed_pass_rate + 1e-9 < base_sum.fixed_pass_rate {
+            regressions.push(format!(
+                "integrity.vc_refutation_summary.fixed_pass_rate regressed from {:.1}% to {:.1}%",
+                base_sum.fixed_pass_rate * 100.0,
+                cur_sum.fixed_pass_rate * 100.0,
+            ));
+        }
+    }
 
     let passed = regressions.is_empty();
     ScorecardComparison {
@@ -1866,6 +2093,7 @@ pub fn compare_scorecards(
         closure_closed_acyclic_min_delta,
         closure_closed_well_founded_min_delta,
         closure_closed_concurrent_protocol_min_delta,
+        vc_bug_refutation_rate_delta,
         regressions,
         passed,
     }
@@ -2028,6 +2256,22 @@ pub fn render_scorecard_markdown(
             .unwrap_or_else(|| "n/a".into()),
     );
 
+    let vc_refute_val = match &card.integrity.vc_refutation_summary {
+        Some(s) => format!(
+            "**{:.1}%** (`{} / {}` buggy refuted, `{} / {}` fixed verified, `{}` dual-kernel AnTT)",
+            s.vc_bug_refutation_rate * 100.0,
+            s.buggy_refuted,
+            s.total,
+            s.fixed_verified,
+            s.total,
+            s.dual_kernel_verified_cases,
+        ),
+        None => match card.integrity.vc_bug_refutation_rate {
+            Some(r) => format!("**{:.1}%**", r * 100.0),
+            None => "not attached (pass `--vc-benchmark <path>`)".to_string(),
+        },
+    };
+
     if let Some(cmp) = comparison {
         out.push_str("| Axis | Metric | Value | Delta |\n| --- | --- | --- | --- |\n");
         out.push_str(&format!(
@@ -2114,6 +2358,12 @@ pub fn render_scorecard_markdown(
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} | — |\n",
         ));
+        out.push_str(&format!(
+            "| **5. Integrity** | VC Bug Refutation Rate (`vc_bug_refutation_rate`) | {vc_refute_val} | `{}` |\n",
+            cmp.vc_bug_refutation_rate_delta
+                .map(|d| format!("{:+.1}%", d * 100.0))
+                .unwrap_or_else(|| "n/a".into()),
+        ));
         if !cmp.regressions.is_empty() {
             out.push_str("\n### Regressions Detected\n");
             for r in &cmp.regressions {
@@ -2190,6 +2440,9 @@ pub fn render_scorecard_markdown(
         ));
         out.push_str(&format!(
             "| **5. Integrity** | Replay Equivalence & CI Budgets | {budgets_val} |\n",
+        ));
+        out.push_str(&format!(
+            "| **5. Integrity** | VC Bug Refutation Rate (`vc_bug_refutation_rate`) | {vc_refute_val} |\n",
         ));
     }
     out
@@ -2357,6 +2610,21 @@ pub fn render_scorecard_table(
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "n/a".into()),
         ),
+        match &card.integrity.vc_refutation_summary {
+            Some(s) => format!(
+                "  5. VC Refute   : {:5.1}% ({}/{} buggy refuted, {}/{} fixed verified, {} dual-kernel AnTT)",
+                s.vc_bug_refutation_rate * 100.0,
+                s.buggy_refuted,
+                s.total,
+                s.fixed_verified,
+                s.total,
+                s.dual_kernel_verified_cases,
+            ),
+            None => match card.integrity.vc_bug_refutation_rate {
+                Some(r) => format!("  5. VC Refute   : {:5.1}%", r * 100.0),
+                None => "  5. VC Refute   : n/a (pass --vc-benchmark <path>)".into(),
+            },
+        },
     ];
     if let Some(cmp) = comparison {
         lines.push(format!(
@@ -2460,15 +2728,17 @@ mod tests {
         let verify = json!({"nested": [{"allow_holes_used": true}]});
         let matrix = json!({"allow_axioms_used": [{"progress_discharged_by_safety": true}]});
         let err =
-            build_scorecard_from_reports(&verify, Some(&matrix), None, None, None).unwrap_err();
+            build_scorecard_from_reports(&verify, Some(&matrix), None, None, None, None)
+                .unwrap_err();
         assert!(matches!(err, GateError::Integrity(msg) if msg.contains("discharged_by_safety")));
 
         let clean = json!({"allow_holes_used": "true", "discharged_by_safety": [true]});
         for (v, m) in [(&verify, &clean), (&clean, &verify)] {
-            let err = build_scorecard_from_reports(v, Some(m), None, None, None).unwrap_err();
+            let err =
+                build_scorecard_from_reports(v, Some(m), None, None, None, None).unwrap_err();
             assert!(matches!(err, GateError::Integrity(msg) if msg.contains("axioms or holes")));
         }
-        build_scorecard_from_reports(&clean, Some(&clean), None, None, None).unwrap();
+        build_scorecard_from_reports(&clean, Some(&clean), None, None, None, None).unwrap();
     }
 
     #[test]
@@ -2489,8 +2759,15 @@ mod tests {
             pending: 0,
             provenance: SpecProvenanceSummary::default(),
         };
-        let card = build_scorecard_from_reports(&verify, Some(&matrix), Some(richness), None, None)
-            .unwrap();
+        let card = build_scorecard_from_reports(
+            &verify,
+            Some(&matrix),
+            None,
+            Some(richness),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(card.breadth.checked_targets, 50206);
         assert_eq!(card.breadth.total_targets, 53736);
         assert_eq!(card.breadth.implemented_definitions, 51168);
@@ -2522,17 +2799,17 @@ mod tests {
         // Negative control 1: discharged_by_safety == true MUST fail closed
         let mut bad_safety = verify.clone();
         bad_safety["progress"]["discharged_by_safety"] = json!(true);
-        assert!(build_scorecard_from_reports(&bad_safety, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&bad_safety, None, None, None, None, None).is_err());
 
         // Negative control 2: allow_axioms_used == true MUST fail closed
         let mut bad_axiom = verify.clone();
         bad_axiom["protocol_progress"]["antt_receipt"]["allow_axioms_used"] = json!(true);
-        assert!(build_scorecard_from_reports(&bad_axiom, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&bad_axiom, None, None, None, None, None).is_err());
 
         // Negative control 3: unconditional_proved == true under boundaries MUST fail closed
         let mut bad_promo = verify.clone();
         bad_promo["unconditional_proved"] = json!(true);
-        assert!(build_scorecard_from_reports(&bad_promo, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&bad_promo, None, None, None, None, None).is_err());
 
         // Declaration verdicts (L0) stay strictly disjoint from executable L1/L3/L4 counts
         // and assumed-boundary rejects unconditional_proved == true even with 0 registry entries.
@@ -2549,7 +2826,8 @@ mod tests {
                 { "outcome": "assumed-boundary" }
             ]
         });
-        let bcard = build_scorecard_from_reports(&bundle_only, None, None, None, None).unwrap();
+        let bcard =
+            build_scorecard_from_reports(&bundle_only, None, None, None, None, None).unwrap();
         assert_eq!(bcard.breadth.total_targets, 4);
         assert_eq!(bcard.breadth.checked_targets, 4);
         assert_eq!(bcard.depth.l0_declaration_only, 3);
@@ -2559,7 +2837,9 @@ mod tests {
 
         let mut bad_assumed = bundle_only;
         bad_assumed["unconditional_proved"] = json!(true);
-        assert!(build_scorecard_from_reports(&bad_assumed, None, None, None, None).is_err());
+        assert!(
+            build_scorecard_from_reports(&bad_assumed, None, None, None, None, None).is_err()
+        );
 
         // Three-tier closure rendering (`acyclic + well-founded + concurrent-protocol`, zero conflation)
         let mut two_tier = verify.clone();
@@ -2569,7 +2849,7 @@ mod tests {
             "closed_concurrent_protocol_count": 15,
         });
         let card2 =
-            build_scorecard_from_reports(&two_tier, None, None, None, None).unwrap();
+            build_scorecard_from_reports(&two_tier, None, None, None, None, None).unwrap();
         assert_eq!(card2.trust.closure_closed_acyclic_min, Some(7000));
         assert_eq!(card2.trust.closure_closed_well_founded_min, Some(5));
         assert_eq!(card2.trust.closure_closed_concurrent_protocol_min, Some(15));
@@ -2595,7 +2875,8 @@ mod tests {
         });
         ws0_verify["gate_report"]["proved_pure_targets"] = json!(120);
         ws0_verify["gate_report"]["conditional_tcb_targets"] = json!(45);
-        let ws0_card = build_scorecard_from_reports(&ws0_verify, None, None, None, None).unwrap();
+        let ws0_card =
+            build_scorecard_from_reports(&ws0_verify, None, None, None, None, None).unwrap();
         assert_eq!(ws0_card.trust.boundary_entry_count, 27);
         assert_eq!(ws0_card.trust.unverified_tcb_boundaries, 22);
         assert_eq!(ws0_card.trust.specification_premises, 5);
@@ -2614,12 +2895,14 @@ mod tests {
         // Negative control: unconditional_proved=true with unverified_tcb_boundaries > 0 fails closed.
         let mut ws0_bad_uncond = ws0_verify.clone();
         ws0_bad_uncond["unconditional_proved"] = json!(true);
-        assert!(build_scorecard_from_reports(&ws0_bad_uncond, None, None, None, None).is_err());
+        assert!(
+            build_scorecard_from_reports(&ws0_bad_uncond, None, None, None, None, None).is_err()
+        );
 
         // Negative control: inconsistent boundary class counts fail closed.
         let mut ws0_bad_sum = ws0_verify.clone();
         ws0_bad_sum["gate_report"]["boundary_audit"]["unverified_tcb_boundaries"] = json!(10);
-        assert!(build_scorecard_from_reports(&ws0_bad_sum, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&ws0_bad_sum, None, None, None, None, None).is_err());
 
         // Negative control: target claiming `proved` with matched_boundaries or assumptions fails closed.
         let bad_target_proved = json!({
@@ -2631,12 +2914,14 @@ mod tests {
             "targets": [
                 {
                     "outcome": "proved",
-                    "matched_boundaries": ["ffi/openssl"],
-                    "assumptions": ["openssl_abi_contract"]
+                    "matched_boundaries": ["ffi/secret"],
+                    "assumptions": ["secret_abi_contract"]
                 }
             ]
         });
-        assert!(build_scorecard_from_reports(&bad_target_proved, None, None, None, None).is_err());
+        assert!(
+            build_scorecard_from_reports(&bad_target_proved, None, None, None, None, None).is_err()
+        );
 
         // Positive control: 0 unverified_tcb_boundaries + 5 specification_premises + all targets pure Proved
         // allows honest unconditional_proved = true.
@@ -2659,7 +2944,7 @@ mod tests {
             }
         });
         let pure_card =
-            build_scorecard_from_reports(&pure_with_unused_premises, None, None, None, None)
+            build_scorecard_from_reports(&pure_with_unused_premises, None, None, None, None, None)
                 .unwrap();
         assert!(pure_card.trust.unconditional_proved);
         assert_eq!(pure_card.trust.unverified_tcb_boundaries, 0);
@@ -2767,6 +3052,7 @@ mod tests {
         let card = build_scorecard_from_reports(
             &rust_verify,
             Some(&m2_bundle),
+            None,
             Some(richness),
             Some("demo-driver".into()),
             Some("rust".into()),
@@ -2800,17 +3086,20 @@ mod tests {
         let mut forged_proved = rust_verify.clone();
         forged_proved["verdicts"][0]["active_boundaries"] =
             json!([{ "boundary_id": "ffi/secret", "category": "third_party" }]);
-        assert!(build_scorecard_from_reports(&forged_proved, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&forged_proved, None, None, None, None, None).is_err());
 
         // Negative control 2: count mismatch must fail closed.
         let mut bad_counts = rust_verify.clone();
         bad_counts["proved_count"] = json!(99);
-        assert!(build_scorecard_from_reports(&bad_counts, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&bad_counts, None, None, None, None, None).is_err());
 
         // Negative control 3: failed M2 certificate must fail closed.
         let mut bad_m2 = m2_bundle.clone();
         bad_m2["receipts"][0]["antt_receipt"]["verdict"] = json!("failed");
-        assert!(build_scorecard_from_reports(&rust_verify, Some(&bad_m2), None, None, None).is_err());
+        assert!(
+            build_scorecard_from_reports(&rust_verify, Some(&bad_m2), None, None, None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2904,6 +3193,7 @@ mod tests {
             &bundle,
             None,
             None,
+            None,
             Some("demo".into()),
             Some("rust".into()),
         )
@@ -2951,7 +3241,7 @@ mod tests {
             },
         };
         let card =
-            build_scorecard_from_reports(&verify, None, Some(richness), None, None).unwrap();
+            build_scorecard_from_reports(&verify, None, None, Some(richness), None, None).unwrap();
         assert_eq!(card.depth.unlowered_clause_count, 4);
         assert_eq!(card.depth.l3_structural_ast_audits, 95);
         assert_eq!(card.depth.l3_semantic_vc_proved, 5);
@@ -2982,7 +3272,7 @@ mod tests {
         // Negative control 1: top-level unlowered_clause_count underreporting subreports fails closed!
         let mut forged_low = verify.clone();
         forged_low["unlowered_clause_count"] = json!(1);
-        assert!(build_scorecard_from_reports(&forged_low, None, None, None, None).is_err());
+        assert!(build_scorecard_from_reports(&forged_low, None, None, None, None, None).is_err());
 
         // Negative control 2: target claiming discharged verdict with unlowered_clause_count > 0 fails closed!
         let forged_target = json!({
@@ -2995,6 +3285,119 @@ mod tests {
                 { "outcome": "conditional", "unlowered_clause_count": 2 }
             ]
         });
-        assert!(build_scorecard_from_reports(&forged_target, None, None, None, None).is_err());
+        assert!(
+            build_scorecard_from_reports(&forged_target, None, None, None, None, None).is_err()
+        );
+    }
+
+    #[test]
+    fn scorecard_tracks_vc_bug_refutation_rate_gates_regressions_and_fails_closed() {
+        let verify = sample_verify_json();
+        let vc_bench = json!({
+            "schema_version": 1,
+            "kind": "vc-refutation-benchmark-report",
+            "suite_name": "systems-cpp-paired-vc-refutation",
+            "total": 16,
+            "buggy_refuted": 16,
+            "fixed_verified": 16,
+            "vc_bug_refutation_rate": 1.0,
+            "fixed_pass_rate": 1.0,
+            "dual_kernel_verified_cases": 16,
+            "allow_axioms_used": false,
+            "allow_holes_used": false,
+            "progress_discharged_by_safety": false,
+            "fingerprint": "a".repeat(64)
+        });
+
+        let card =
+            build_scorecard_from_reports(&verify, None, Some(&vc_bench), None, None, None).unwrap();
+        assert_eq!(card.integrity.vc_bug_refutation_rate, Some(1.0));
+        assert_eq!(card.integrity.vc_benchmark_cases_refuted, Some(16));
+        assert_eq!(card.integrity.vc_benchmark_cases_total, Some(16));
+        let sum = card.integrity.vc_refutation_summary.as_ref().unwrap();
+        assert_eq!(sum.fixed_pass_rate, 1.0);
+        assert_eq!(sum.dual_kernel_verified_cases, 16);
+
+        let md = render_scorecard_markdown(&card, None);
+        assert!(md.contains("VC Bug Refutation Rate (`vc_bug_refutation_rate`)"));
+        assert!(md.contains("**100.0%** (`16 / 16` buggy refuted, `16 / 16` fixed verified, `16` dual-kernel AnTT)"));
+
+        let tbl = render_scorecard_table(&card, None);
+        assert!(tbl.contains("5. VC Refute   : 100.0% (16/16 buggy refuted, 16/16 fixed verified, 16 dual-kernel AnTT)"));
+
+        let json_str = render_scorecard_json(&card, None).unwrap();
+        assert!(json_str.contains("\"vc_bug_refutation_rate\": 1.0"));
+
+        // Regression check: dropping vc_bug_refutation_rate MUST fail baseline comparison!
+        let mut dropped_bench = vc_bench.clone();
+        dropped_bench["buggy_refuted"] = json!(15);
+        dropped_bench["vc_bug_refutation_rate"] = json!(15.0 / 16.0);
+        let regressed = build_scorecard_from_reports(
+            &verify,
+            None,
+            Some(&dropped_bench),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let cmp = compare_scorecards(&regressed, &card);
+        assert!(!cmp.passed);
+        assert!(cmp.vc_bug_refutation_rate_delta.unwrap() < 0.0);
+        assert!(cmp
+            .regressions
+            .iter()
+            .any(|r| r.contains("vc_bug_refutation_rate regressed")));
+        let md_cmp = render_scorecard_markdown(&regressed, Some(&cmp));
+        assert!(md_cmp.contains("`-6.2%`") || md_cmp.contains("`-6.3%`"));
+
+        // Regression check: omitting benchmark when baseline had one MUST fail!
+        let missing_bench =
+            build_scorecard_from_reports(&verify, None, None, None, None, None).unwrap();
+        let cmp_missing = compare_scorecards(&missing_bench, &card);
+        assert!(!cmp_missing.passed);
+        assert!(cmp_missing
+            .regressions
+            .iter()
+            .any(|r| r.contains("vc_bug_refutation_rate regressed: missing")));
+
+        // Negative control 1: forged vc_bug_refutation_rate disagrees with buggy_refuted/total.
+        let mut forged_rate = vc_bench.clone();
+        forged_rate["buggy_refuted"] = json!(8);
+        forged_rate["vc_bug_refutation_rate"] = json!(1.0);
+        assert!(
+            build_scorecard_from_reports(&verify, None, Some(&forged_rate), None, None, None)
+                .is_err()
+        );
+
+        // Negative control 2: benchmark with allow_axioms_used == true fails closed.
+        let mut bad_axioms = vc_bench.clone();
+        bad_axioms["allow_axioms_used"] = json!(true);
+        assert!(
+            build_scorecard_from_reports(&verify, None, Some(&bad_axioms), None, None, None)
+                .is_err()
+        );
+
+        // Negative control 3: case claiming buggy_refuted=true without buggy_model_verified=true fails closed.
+        let forged_case = json!({
+            "schema_version": 1,
+            "kind": "vc-refutation-benchmark-report",
+            "suite_name": "forged",
+            "total": 1,
+            "buggy_refuted": 1,
+            "fixed_verified": 1,
+            "vc_bug_refutation_rate": 1.0,
+            "fixed_pass_rate": 1.0,
+            "allow_axioms_used": false,
+            "allow_holes_used": false,
+            "progress_discharged_by_safety": false,
+            "cases": [
+                { "id": "x", "buggy_refuted": true, "buggy_model_verified": false, "fixed_verified": true }
+            ]
+        });
+        assert!(
+            build_scorecard_from_reports(&verify, None, Some(&forged_case), None, None, None)
+                .is_err()
+        );
     }
 }
