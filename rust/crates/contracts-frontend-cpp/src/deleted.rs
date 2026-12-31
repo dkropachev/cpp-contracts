@@ -195,6 +195,65 @@ fn inspect_chunk(
     Ok(())
 }
 
+/// Incremental top-level AST chunk extractor for explicitly deleted C++ declarations.
+/// Allows callers to share a single Clang `-ast-dump=json` stream across multiple extractors.
+pub struct DeletedExtractor<'a> {
+    root: &'a Path,
+    wanted: BTreeMap<(std::path::PathBuf, u64, u64, u64), Option<&'a TargetBlock>>,
+    files: BTreeMap<std::path::PathBuf, Vec<String>>,
+    found: BTreeMap<String, DeletedDeclaration>,
+    poisoned: BTreeSet<String>,
+}
+
+impl<'a> DeletedExtractor<'a> {
+    pub fn new(root: &'a Path, targets: &[&'a TargetBlock]) -> Self {
+        let mut wanted: BTreeMap<(std::path::PathBuf, u64, u64, u64), Option<&'a TargetBlock>> =
+            BTreeMap::new();
+        for t in targets {
+            let loc = &t.bind.owner;
+            if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
+                wanted
+                    .entry((root.join(&loc.file), loc.line as u64, col, offset))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(*t));
+            }
+        }
+
+        let mut files: BTreeMap<std::path::PathBuf, Vec<String>> = BTreeMap::new();
+        for ((path, _, _, offset), slot) in &wanted {
+            if slot.is_some() {
+                files
+                    .entry(path.clone())
+                    .or_default()
+                    .push(format!("\"offset\": {offset}"));
+            }
+        }
+
+        Self {
+            root,
+            wanted,
+            files,
+            found: BTreeMap::new(),
+            poisoned: BTreeSet::new(),
+        }
+    }
+
+    pub fn feed_chunk(&mut self, part: &str) -> Result<(), CppFrontendError> {
+        inspect_chunk(
+            self.root,
+            part,
+            &self.files,
+            &self.wanted,
+            &mut self.found,
+            &mut self.poisoned,
+        )
+    }
+
+    pub fn finish(self) -> BTreeMap<String, DeletedDeclaration> {
+        self.found
+    }
+}
+
 /// Stream Clang `-ast-dump=json` output one top-level declaration at a time
 /// without retaining the full dump in memory.
 pub fn extract_from_reader<R: BufRead>(
@@ -202,51 +261,27 @@ pub fn extract_from_reader<R: BufRead>(
     mut reader: R,
     targets: &[&TargetBlock],
 ) -> Result<BTreeMap<String, DeletedDeclaration>, CppFrontendError> {
-    let mut wanted: BTreeMap<(std::path::PathBuf, u64, u64, u64), Option<&TargetBlock>> =
-        BTreeMap::new();
-    for t in targets {
-        let loc = &t.bind.owner;
-        if let (Some(col), Some(offset)) = (loc.column, loc.offset) {
-            wanted
-                .entry((root.join(&loc.file), loc.line as u64, col, offset))
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(*t));
-        }
-    }
-
-    let mut files: BTreeMap<std::path::PathBuf, Vec<String>> = BTreeMap::new();
-    for ((path, _, _, offset), slot) in &wanted {
-        if slot.is_some() {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push(format!("\"offset\": {offset}"));
-        }
-    }
-
-    let mut found = BTreeMap::new();
-    let mut poisoned = BTreeSet::new();
+    let mut extractor = DeletedExtractor::new(root, targets);
     let mut chunk = String::new();
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| {
+        let start = chunk.len();
+        let n = reader.read_line(&mut chunk).map_err(|e| {
             CppFrontendError::NativeReplay(format!("failed reading Clang JSON AST stream: {e}"))
         })?;
         if n == 0 {
             break;
         }
-        chunk.push_str(&line);
+        let line = &chunk[start..];
         if line == "}\n" || line == "}" {
-            inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut poisoned)?;
+            extractor.feed_chunk(&chunk)?;
             chunk.clear();
         }
     }
     if !chunk.trim().is_empty() {
-        inspect_chunk(root, &chunk, &files, &wanted, &mut found, &mut poisoned)?;
+        extractor.feed_chunk(&chunk)?;
     }
 
-    Ok(found)
+    Ok(extractor.finish())
 }
 
 /// Convenience wrapper over an in-memory Clang JSON AST string.

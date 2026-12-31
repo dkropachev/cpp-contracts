@@ -126,23 +126,90 @@ pub struct SourceLoc {
     pub offset: u32,
 }
 
-impl SourceLoc {
-    fn normalized(mut self, scope: &ScopeFilter) -> Self {
-        if let Some(relative) = scope.relative_posix(Path::new(&self.file)) {
-            self.file = relative;
+/// Per-TU cache from `CXFile` pointer (and raw path fallback) to normalized path + scope status.
+/// Avoids calling `clang_getFileName` and `std::fs::canonicalize` repeatedly on every AST location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedFilePath {
+    rel_posix: Option<String>,
+    display_path: String,
+    in_scope: bool,
+}
+
+#[derive(Default)]
+struct TuFileCache {
+    by_cx_file: HashMap<usize, Option<CachedFilePath>>,
+    by_raw_path: HashMap<String, CachedFilePath>,
+    #[cfg(test)]
+    canonicalize_calls: usize,
+}
+
+impl TuFileCache {
+    fn resolve_raw_path(&mut self, raw: &str, scope: &ScopeFilter) -> &CachedFilePath {
+        if !self.by_raw_path.contains_key(raw) {
+            #[cfg(test)]
+            {
+                self.canonicalize_calls += 1;
+            }
+            let rel_posix = scope.relative_posix(Path::new(raw));
+            let display_path = rel_posix.clone().unwrap_or_else(|| raw.to_string());
+            let in_scope = scope.is_rel_in_scope(&display_path);
+            self.by_raw_path.insert(
+                raw.to_string(),
+                CachedFilePath {
+                    rel_posix,
+                    display_path,
+                    in_scope,
+                },
+            );
         }
-        self
+        &self.by_raw_path[raw]
+    }
+
+    fn resolve_cx_file(
+        &mut self,
+        vt: &ClangVtable,
+        file: CXFile,
+        scope: &ScopeFilter,
+    ) -> Option<&CachedFilePath> {
+        if file.is_null() {
+            return None;
+        }
+        let key = file as usize;
+        if !self.by_cx_file.contains_key(&key) {
+            let raw_file = unsafe { cx_string_to_rust(vt, (vt.clang_getFileName)(file)) };
+            let entry = if raw_file.is_empty() {
+                None
+            } else {
+                Some(self.resolve_raw_path(&raw_file, scope).clone())
+            };
+            self.by_cx_file.insert(key, entry);
+        }
+        self.by_cx_file[&key].as_ref()
     }
 }
 
-// Reuse path resolution only within this expansion. Different spellings can
+// Reuse path resolution within the TU via `TuFileCache`. Different spellings can
 // still refer to one file, so compare those after normalization.
-fn macro_range(start: SourceLoc, end: SourceLoc, scope: &ScopeFilter) -> Option<(SourceLoc, u32)> {
+#[cfg(test)]
+fn macro_range(
+    start: SourceLoc,
+    end: SourceLoc,
+    scope: &ScopeFilter,
+    cache: &mut TuFileCache,
+) -> Option<(SourceLoc, u32)> {
     let same_path = start.file == end.file;
-    let start = start.normalized(scope);
+    let start_file = cache.resolve_raw_path(&start.file, scope).display_path.clone();
     let end_offset = end.offset;
-    if same_path || start.file == end.normalized(scope).file {
-        Some((start, end_offset))
+    let matches = same_path
+        || start_file == cache.resolve_raw_path(&end.file, scope).display_path;
+    if matches {
+        Some((
+            SourceLoc {
+                file: start_file,
+                ..start
+            },
+            end_offset,
+        ))
     } else {
         None
     }
@@ -360,6 +427,14 @@ pub struct ExtractedDiagnostic {
 pub struct IncludedFile {
     pub path: String,
     pub sha256: String,
+}
+
+/// Lightweight parse-only diagnostic check outcome for a single translation unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuDiagnosticsResult {
+    pub file: String,
+    pub diagnostics: Vec<ExtractedDiagnostic>,
 }
 
 /// Extraction outcome for a single translation unit.
@@ -758,6 +833,103 @@ impl LibClang {
         &self.identity
     }
 
+    /// Parse a single translation unit and collect diagnostics without building
+    /// a declaration/record inventory, macro map, or hashing included file buffers.
+    /// Enforces fail-closed symlink/containment checks on in-scope included files.
+    pub fn check_translation_unit_diagnostics(
+        &self,
+        entry: &CompileCommandEntry,
+        profile: &ProfileSpec,
+        scope: &ScopeFilter,
+    ) -> Result<TuDiagnosticsResult, CppFrontendError> {
+        let rel_display = entry
+            .rel_path
+            .clone()
+            .unwrap_or_else(|| entry.file.to_string_lossy().into_owned());
+
+        if entry.exclusion_reason.is_some() {
+            return Ok(TuDiagnosticsResult {
+                file: rel_display,
+                diagnostics: Vec::new(),
+            });
+        }
+
+        let args = entry.arguments_for_profile(profile, self.identity.resource_dir.as_deref());
+        let c_file = CString::new(entry.file.to_string_lossy().as_bytes()).map_err(|_| {
+            CppFrontendError::Extraction("source path contains NUL byte".to_string())
+        })?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| {
+                CString::new(a.as_bytes()).map_err(|_| {
+                    CppFrontendError::Extraction("compiler argument contains NUL byte".to_string())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let c_arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+
+        let index = unsafe { (self.vt.clang_createIndex)(0, 0) };
+        if index.is_null() {
+            return Err(CppFrontendError::Extraction(
+                "libclang clang_createIndex returned NULL".to_string(),
+            ));
+        }
+
+        let mut tu: CXTranslationUnit = ptr::null_mut();
+        let err_code = unsafe {
+            (self.vt.clang_parseTranslationUnit2)(
+                index,
+                c_file.as_ptr(),
+                c_arg_ptrs.as_ptr(),
+                c_arg_ptrs.len() as c_int,
+                ptr::null_mut(),
+                0,
+                0,
+                &mut tu,
+            )
+        };
+
+        struct TuGuard<'a> {
+            vt: &'a ClangVtable,
+            index: CXIndex,
+            tu: CXTranslationUnit,
+        }
+        impl Drop for TuGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.tu.is_null() {
+                        (self.vt.clang_disposeTranslationUnit)(self.tu);
+                    }
+                    if !self.index.is_null() {
+                        (self.vt.clang_disposeIndex)(self.index);
+                    }
+                }
+            }
+        }
+        let _guard = TuGuard {
+            vt: &self.vt,
+            index,
+            tu,
+        };
+
+        if err_code != 0 || tu.is_null() {
+            return Err(CppFrontendError::LibClangParse {
+                file: entry.file.clone(),
+                code: err_code,
+                message: "clang_parseTranslationUnit2 failed".to_string(),
+            });
+        }
+
+        let mut file_cache = TuFileCache::default();
+        let diagnostics = self.collect_diagnostics(tu, scope, &mut file_cache);
+        self.verify_in_scope_inclusions(tu, &entry.file, scope, &mut file_cache)?;
+
+        Ok(TuDiagnosticsResult {
+            file: rel_display,
+            diagnostics,
+        })
+    }
+
     /// Parse and extract a single translation unit in isolation (allocating and disposing
     /// its own `CXIndex` and `CXTranslationUnit`).
     pub fn extract_translation_unit(
@@ -890,12 +1062,14 @@ impl LibClang {
             });
         }
 
+        let mut file_cache = TuFileCache::default();
+
         // 1. Collect diagnostics.
-        let diagnostics = self.collect_diagnostics(tu, scope);
+        let diagnostics = self.collect_diagnostics(tu, scope, &mut file_cache);
         let has_errors = diagnostics.iter().any(|d| d.severity >= 3);
 
         // 2. Collect included files + parsed buffer SHA-256 digests (fail closed on symlinked/unreadable in-scope deps).
-        let dependencies = self.collect_dependencies(tu, &entry.file, scope)?;
+        let dependencies = self.collect_dependencies(tu, &entry.file, scope, &mut file_cache)?;
         let dep_hashes: BTreeMap<String, String> = dependencies
             .iter()
             .map(|d| (d.path.clone(), d.sha256.clone()))
@@ -926,29 +1100,39 @@ impl LibClang {
         for &child in &top_children {
             if self.cursor_kind_spelling(child) == "macro expansion" {
                 let extent = unsafe { (self.vt.clang_getCursorExtent)(child) };
-                let Some(start) = self.raw_location(
+                let Some((start_file, start_line, start_col, start_offset)) = self.cx_location(
                     unsafe { (self.vt.clang_getRangeStart)(extent) },
                     false,
                 ) else {
                     continue;
                 };
-                let Some(end) = self.raw_location(
+                let Some((end_file, _, _, end_offset)) = self.cx_location(
                     unsafe { (self.vt.clang_getRangeEnd)(extent) },
                     false,
                 ) else {
                     continue;
                 };
-                if let Some((start, end_offset)) = macro_range(start, end, scope) {
+                let Some(start_norm) = file_cache
+                    .resolve_cx_file(&self.vt, start_file, scope)
+                    .map(|c| c.display_path.clone())
+                else {
+                    continue;
+                };
+                let same_file = start_file == end_file
+                    || file_cache
+                        .resolve_cx_file(&self.vt, end_file, scope)
+                        .is_some_and(|c| c.display_path == start_norm);
+                if same_file {
                     macros_by_file
-                        .entry(start.file.clone())
+                        .entry(start_norm.clone())
                         .or_default()
                         .ranges
                         .push(MacroOwner {
                             name: self.cursor_spelling(child),
-                            file: start.file,
-                            line: start.line,
-                            column: start.column,
-                            begin_offset: start.offset,
+                            file: start_norm,
+                            line: start_line,
+                            column: start_col,
+                            begin_offset: start_offset,
                             end_offset,
                         });
                 }
@@ -960,7 +1144,10 @@ impl LibClang {
         let mut records_map: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
         let mut canonical_identities: BTreeMap<String, CXCursor> = BTreeMap::new();
         let mut verified_exchange: BTreeMap<String, BTreeSet<(String, u64)>> = BTreeMap::new();
-        let mut walk = WalkState::default();
+        let mut walk = WalkState {
+            file_cache,
+            ..WalkState::default()
+        };
 
         for &child in &top_children {
             let kind = self.cursor_kind_spelling(child);
@@ -1211,16 +1398,11 @@ impl LibClang {
         children
     }
 
-    fn location_info(
+    fn cx_location(
         &self,
         loc: CXSourceLocation,
         spelling: bool,
-        scope: &ScopeFilter,
-    ) -> Option<SourceLoc> {
-        self.raw_location(loc, spelling).map(|l| l.normalized(scope))
-    }
-
-    fn raw_location(&self, loc: CXSourceLocation, spelling: bool) -> Option<SourceLoc> {
+    ) -> Option<(CXFile, u32, u32, u32)> {
         let mut file: CXFile = ptr::null_mut();
         let mut line: c_uint = 0;
         let mut column: c_uint = 0;
@@ -1235,22 +1417,45 @@ impl LibClang {
         if file.is_null() {
             return None;
         }
-        let raw_file = unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getFileName)(file)) };
-        if raw_file.is_empty() {
-            return None;
-        }
-        Some(SourceLoc {
-            file: raw_file,
-            line,
-            column,
-            offset,
-        })
+        Some((file, line, column, offset))
+    }
+
+    fn location_info_with_scope(
+        &self,
+        loc: CXSourceLocation,
+        spelling: bool,
+        scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
+    ) -> Option<(SourceLoc, bool)> {
+        let (file, line, column, offset) = self.cx_location(loc, spelling)?;
+        let cached = file_cache.resolve_cx_file(&self.vt, file, scope)?;
+        Some((
+            SourceLoc {
+                file: cached.display_path.clone(),
+                line,
+                column,
+                offset,
+            },
+            cached.in_scope,
+        ))
+    }
+
+    fn location_info(
+        &self,
+        loc: CXSourceLocation,
+        spelling: bool,
+        scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
+    ) -> Option<SourceLoc> {
+        self.location_info_with_scope(loc, spelling, scope, file_cache)
+            .map(|(l, _)| l)
     }
 
     fn collect_diagnostics(
         &self,
         tu: CXTranslationUnit,
         scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
     ) -> Vec<ExtractedDiagnostic> {
         let count = unsafe { (self.vt.clang_getNumDiagnostics)(tu) };
         let mut out = Vec::with_capacity(count as usize);
@@ -1263,7 +1468,7 @@ impl LibClang {
             let message =
                 unsafe { cx_string_to_rust(&self.vt, (self.vt.clang_getDiagnosticSpelling)(diag)) };
             let loc = unsafe { (self.vt.clang_getDiagnosticLocation)(diag) };
-            let location = self.location_info(loc, false, scope);
+            let location = self.location_info(loc, false, scope, file_cache);
             unsafe {
                 (self.vt.clang_disposeDiagnostic)(diag);
             }
@@ -1276,12 +1481,7 @@ impl LibClang {
         out
     }
 
-    fn collect_dependencies(
-        &self,
-        tu: CXTranslationUnit,
-        tu_file: &Path,
-        scope: &ScopeFilter,
-    ) -> Result<Vec<IncludedFile>, CppFrontendError> {
+    fn collect_included_raw_paths(&self, tu: CXTranslationUnit, tu_file: &Path) -> BTreeSet<String> {
         struct IncCtx<'a> {
             vt: &'a ClangVtable,
             files: BTreeSet<String>,
@@ -1310,15 +1510,83 @@ impl LibClang {
         unsafe {
             (self.vt.clang_getInclusions)(tu, inc_visitor, (&mut ctx as *mut IncCtx<'_>).cast());
         }
+        ctx.files
+    }
+
+    fn lexical_rel_in_scope(raw_p: &Path, scope: &ScopeFilter) -> Option<String> {
+        let abs = if raw_p.is_absolute() {
+            raw_p.to_path_buf()
+        } else {
+            scope.source_root.join(raw_p)
+        };
+        let mut norm = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    norm.pop();
+                }
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        let rel = norm.strip_prefix(&scope.source_root).ok()?;
+        let posix = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if !posix.is_empty() && scope.is_rel_in_scope(&posix) {
+            Some(posix)
+        } else {
+            None
+        }
+    }
+
+    fn verify_in_scope_inclusions(
+        &self,
+        tu: CXTranslationUnit,
+        tu_file: &Path,
+        scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
+    ) -> Result<(), CppFrontendError> {
+        for raw_path in self.collect_included_raw_paths(tu, tu_file) {
+            let raw_p = Path::new(&raw_path);
+            if let Some(lex_rel) = Self::lexical_rel_in_scope(raw_p, scope) {
+                let _ = strict_contained_path(&scope.source_root, &lex_rel)?;
+            }
+            let cached = file_cache.resolve_raw_path(&raw_path, scope);
+            if let Some(ref rel) = cached.rel_posix {
+                if cached.in_scope {
+                    let _ = strict_contained_path(&scope.source_root, rel)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_dependencies(
+        &self,
+        tu: CXTranslationUnit,
+        tu_file: &Path,
+        scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
+    ) -> Result<Vec<IncludedFile>, CppFrontendError> {
+        let raw_files = self.collect_included_raw_paths(tu, tu_file);
 
         let mut out = BTreeMap::new();
-        for raw_path in ctx.files {
+        for raw_path in raw_files {
             let raw_p = Path::new(&raw_path);
-            let rel_in_repo = scope.relative_posix(raw_p);
-            let is_in_scope = rel_in_repo
-                .as_deref()
-                .map(|r| scope.is_rel_in_scope(r))
-                .unwrap_or(false);
+            // Fail closed on symlinked in-scope dependencies even when the symlink points
+            // outside `source_root` (where canonicalization would yield `rel_in_repo == None`).
+            if let Some(lex_rel) = Self::lexical_rel_in_scope(raw_p, scope) {
+                let _ = strict_contained_path(&scope.source_root, &lex_rel)?;
+            }
+            let cached = file_cache.resolve_raw_path(&raw_path, scope).clone();
+            let rel_in_repo = cached.rel_posix;
+            let is_in_scope = rel_in_repo.is_some() && cached.in_scope;
 
             // Fail closed on symlinked in-scope dependencies!
             if let Some(ref rel) = rel_in_repo {
@@ -1374,6 +1642,7 @@ impl LibClang {
         cursor: CXCursor,
         scope: &ScopeFilter,
         parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
+        file_cache: &mut TuFileCache,
     ) -> Result<Vec<ContextEntry>, CppFrontendError> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
@@ -1395,8 +1664,8 @@ impl LibClang {
                 break;
             }
             let raw_name = self.cursor_spelling(parent);
-            let name = normalize_anonymous_locations(&raw_name, scope);
-            let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope);
+            let name = normalize_anonymous_locations(&raw_name, scope, file_cache);
+            let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope, file_cache);
             let constraints = if is_template_kind(&kind) {
                 let canon_parent = unsafe { (self.vt.clang_getCanonicalCursor)(parent) };
                 // Siblings may revisit a whole chain of enclosing templates.
@@ -1418,8 +1687,8 @@ impl LibClang {
                 || raw_name.contains("(anonymous ");
             let (anonymous_anchor, spelling_anchor) = if is_anon {
                 let ploc = unsafe { (self.vt.clang_getCursorLocation)(parent) };
-                let exp = self.location_info(ploc, false, scope);
-                let sp = self.location_info(ploc, true, scope);
+                let exp = self.location_info(ploc, false, scope, file_cache);
+                let sp = self.location_info(ploc, true, scope, file_cache);
                 let sp_diff = if sp != exp { sp } else { None };
                 (exp, sp_diff)
             } else {
@@ -1643,11 +1912,11 @@ impl LibClang {
         // applies to every kind before descending into its children.
         let candidate = inventory_kind(kind);
         let owner = if system || candidate.is_some() {
-            self.location_info(loc, false, scope)
+            self.location_info_with_scope(loc, false, scope, &mut walk.file_cache)
+                .and_then(|(l, in_scope)| in_scope.then_some(l))
         } else {
             None
         };
-        let owner = owner.filter(|l| scope.is_rel_in_scope(&l.file));
         if system && !owner.as_ref().is_some_and(|l| {
             selected.contains(l.file.as_str()) && dep_hashes.contains_key(&l.file)
         }) {
@@ -1664,6 +1933,7 @@ impl LibClang {
                     is_lambda,
                     scope,
                     &mut walk.parent_constraints,
+                    &mut walk.file_cache,
                     context_id,
                     macros_by_file,
                     dep_hashes,
@@ -1686,6 +1956,7 @@ impl LibClang {
                         self.collect_std_exchange_sites(
                             cursor,
                             scope,
+                            &mut walk.file_cache,
                             verified_exchange.entry(func.id.clone()).or_default(),
                         );
                     }
@@ -1700,7 +1971,12 @@ impl LibClang {
         } else if candidate == Some(InventoryKind::Record) {
             if let (true, Some(owner)) = (walk.visited_records.insert(cursor), owner) {
                 if let Some(rec) = self.extract_record(
-                    cursor, owner, kind, scope, &mut walk.parent_constraints,
+                    cursor,
+                    owner,
+                    kind,
+                    scope,
+                    &mut walk.parent_constraints,
+                    &mut walk.file_cache,
                 )? {
                     records_map.entry(rec.id.clone()).or_insert(rec);
                 }
@@ -1838,11 +2114,13 @@ impl LibClang {
         &self,
         func_cursor: CXCursor,
         scope: &ScopeFilter,
+        file_cache: &mut TuFileCache,
         out: &mut BTreeSet<(String, u64)>,
     ) {
         struct Ctx<'a> {
             lib: &'a LibClang,
             scope: &'a ScopeFilter,
+            file_cache: &'a mut TuFileCache,
             out: &'a mut BTreeSet<(String, u64)>,
         }
         extern "C" fn visitor(
@@ -1855,8 +2133,8 @@ impl LibClang {
             if ctx.lib.is_system_std_exchange(cur) {
                 let loc = unsafe { (ctx.lib.vt.clang_getCursorLocation)(cur) };
                 if let (Some(spell), Some(exp)) = (
-                    ctx.lib.location_info(loc, true, ctx.scope),
-                    ctx.lib.location_info(loc, false, ctx.scope),
+                    ctx.lib.location_info(loc, true, ctx.scope, ctx.file_cache),
+                    ctx.lib.location_info(loc, false, ctx.scope, ctx.file_cache),
                 ) {
                     if spell.file == exp.file && spell.offset == exp.offset {
                         ctx.out.insert((spell.file, spell.offset as u64));
@@ -1868,6 +2146,7 @@ impl LibClang {
         let mut ctx = Ctx {
             lib: self,
             scope,
+            file_cache,
             out,
         };
         unsafe {
@@ -1885,22 +2164,23 @@ impl LibClang {
         is_lambda: bool,
         scope: &ScopeFilter,
         parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
+        file_cache: &mut TuFileCache,
         context_id: &str,
         macros_by_file: &BTreeMap<String, MacroExpansions>,
         dep_hashes: &BTreeMap<String, String>,
         dep_fingerprint: &str,
     ) -> Result<Option<(ExtractedFunction, CXCursor, bool)>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
-        let usr = normalize_anonymous_locations(&self.cursor_usr(canonical), scope);
+        let usr = normalize_anonymous_locations(&self.cursor_usr(canonical), scope, file_cache);
         if usr.is_empty() {
             return Ok(None);
         }
 
         let spelling_location = self
-            .location_info(loc, true, scope)
+            .location_info(loc, true, scope, file_cache)
             .unwrap_or_else(|| owner.clone());
 
-        let contexts = self.semantic_contexts(canonical, scope, parent_constraints)?;
+        let contexts = self.semantic_contexts(canonical, scope, parent_constraints, file_cache)?;
         let template_context: Vec<ContextEntry> = contexts
             .iter()
             .filter(|c| is_template_kind(&c.kind))
@@ -1908,7 +2188,8 @@ impl LibClang {
             .collect();
 
         let name = self.cursor_spelling(cursor);
-        let display_name = normalize_anonymous_locations(&self.cursor_display_name(cursor), scope);
+        let display_name =
+            normalize_anonymous_locations(&self.cursor_display_name(cursor), scope, file_cache);
         let mut qparts: Vec<String> = contexts
             .iter()
             .map(|c| {
@@ -1920,19 +2201,19 @@ impl LibClang {
             })
             .collect();
         qparts.push(name);
-        let qualified_name = normalize_anonymous_locations(&qparts.join("::"), scope);
+        let qualified_name = normalize_anonymous_locations(&qparts.join("::"), scope, file_cache);
 
         let cx_type = unsafe { (self.vt.clang_getCursorType)(cursor) };
         let canon_type = unsafe { (self.vt.clang_getCanonicalType)(cx_type) };
-        let signature = normalize_anonymous_locations(&self.type_spelling(cx_type), scope);
+        let signature = normalize_anonymous_locations(&self.type_spelling(cx_type), scope, file_cache);
         let canonical_signature =
-            normalize_anonymous_locations(&self.type_spelling(canon_type), scope);
+            normalize_anonymous_locations(&self.type_spelling(canon_type), scope, file_cache);
 
         let res_ty = unsafe { (self.vt.clang_getCursorResultType)(cursor) };
         let canon_res_ty = unsafe { (self.vt.clang_getCanonicalType)(res_ty) };
-        let result_type = normalize_anonymous_locations(&self.type_spelling(res_ty), scope);
+        let result_type = normalize_anonymous_locations(&self.type_spelling(res_ty), scope, file_cache);
         let canonical_result_type =
-            normalize_anonymous_locations(&self.type_spelling(canon_res_ty), scope);
+            normalize_anonymous_locations(&self.type_spelling(canon_res_ty), scope, file_cache);
 
         let mut parameters = Vec::new();
         let mut template_parameters = Vec::new();
@@ -1943,10 +2224,15 @@ impl LibClang {
                 let pcanon = unsafe { (self.vt.clang_getCanonicalType)(pty) };
                 parameters.push(FunctionParam {
                     name: self.cursor_spelling(child),
-                    cpp_type: normalize_anonymous_locations(&self.type_spelling(pty), scope),
+                    cpp_type: normalize_anonymous_locations(
+                        &self.type_spelling(pty),
+                        scope,
+                        file_cache,
+                    ),
                     canonical_type: normalize_anonymous_locations(
                         &self.type_spelling(pcanon),
                         scope,
+                        file_cache,
                     ),
                 });
             } else if matches!(
@@ -2030,7 +2316,7 @@ impl LibClang {
         let linkage = unsafe { (self.vt.clang_getCursorLinkage)(canonical) };
         let internal_source = if linkage == 1 || linkage == 2 {
             let canon_loc = unsafe { (self.vt.clang_getCursorLocation)(canonical) };
-            self.location_info(canon_loc, false, scope)
+            self.location_info(canon_loc, false, scope, file_cache)
                 .map(|l| l.file)
                 .or_else(|| Some(owner.file.clone()))
         } else {
@@ -2127,6 +2413,7 @@ impl LibClang {
         kind: &str,
         scope: &ScopeFilter,
         parent_constraints: &mut HashMap<CXCursor, Vec<Constraint>>,
+        file_cache: &mut TuFileCache,
     ) -> Result<Option<ExtractedRecord>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
         let usr = self.cursor_usr(canonical);
@@ -2134,7 +2421,7 @@ impl LibClang {
             return Ok(None);
         }
 
-        let contexts = self.semantic_contexts(cursor, scope, parent_constraints)?;
+        let contexts = self.semantic_contexts(cursor, scope, parent_constraints, file_cache)?;
         let name = self.cursor_spelling(cursor);
         let mut qparts: Vec<String> = contexts
             .iter()
@@ -2246,13 +2533,14 @@ unsafe fn cx_string_to_rust(vt: &ClangVtable, s: CXString) -> String {
     out
 }
 
-/// All cursor identities here expire with the current translation unit.
+/// All cursor and file identities here expire with the current translation unit.
 #[derive(Default)]
 struct WalkState {
     visited_functions: HashSet<CXCursor>,
     visited_records: HashSet<CXCursor>,
     visited_lambdas: HashSet<CXCursor>,
     parent_constraints: HashMap<CXCursor, Vec<Constraint>>,
+    file_cache: TuFileCache,
 }
 
 #[derive(PartialEq, Eq)]
@@ -2318,7 +2606,11 @@ fn is_record_kind(kind: &str) -> bool {
 
 /// Normalize Clang's `(lambda at /abs/repo/path:line:col)` and `(unnamed ... at ...)`
 /// decorations to repository-relative POSIX paths.
-fn normalize_anonymous_locations(raw: &str, scope: &ScopeFilter) -> String {
+fn normalize_anonymous_locations(
+    raw: &str,
+    scope: &ScopeFilter,
+    file_cache: &mut TuFileCache,
+) -> String {
     const PREFIXES: &[&str] = &[
         "(lambda at ",
         "(unnamed struct at ",
@@ -2348,7 +2640,11 @@ fn normalize_anonymous_locations(raw: &str, scope: &ScopeFilter) -> String {
                     && line.bytes().all(|b| b.is_ascii_digit())
                     && col.bytes().all(|b| b.is_ascii_digit())
                 {
-                    if let Some(rel_posix) = scope.relative_posix(Path::new(file_str)) {
+                    if let Some(rel_posix) = file_cache
+                        .resolve_raw_path(file_str, scope)
+                        .rel_posix
+                        .as_deref()
+                    {
                         let replacement = format!("{prefix}{rel_posix}:{line}:{col})");
                         out.replace_range(start..=end, &replacement);
                         search_from = start + replacement.len();
@@ -2518,13 +2814,161 @@ mod tests {
         };
         let file = root.path().join("input.cc");
         let path = file.to_str().unwrap();
+        let mut cache = TuFileCache::default();
         for end in [path, "input.cc", "./input.cc"] {
             assert_eq!(
-                macro_range(at(path, 7), at(end, 29), &scope),
+                macro_range(at(path, 7), at(end, 29), &scope, &mut cache),
                 Some((at("input.cc", 7), 29))
             );
         }
-        assert_eq!(macro_range(at(path, 7), at("other.cc", 29), &scope), None);
+        assert_eq!(
+            macro_range(at(path, 7), at("other.cc", 29), &scope, &mut cache),
+            None
+        );
+        // 4 distinct raw path spellings (`path`, `"input.cc"`, `"./input.cc"`, `"other.cc"`),
+        // even though `path` was queried 4 times.
+        assert_eq!(cache.canonicalize_calls, 4);
+    }
+
+    #[test]
+    fn tu_file_cache_canonicalizes_each_distinct_path_once_and_caches_in_scope() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("include/demo")).unwrap();
+        std::fs::create_dir_all(root.path().join("tests")).unwrap();
+        let hdr = root.path().join("include/demo/a.hh");
+        let test_src = root.path().join("tests/t.cc");
+        std::fs::write(&hdr, "int a();\n").unwrap();
+        std::fs::write(&test_src, "int main() {}\n").unwrap();
+
+        let scope =
+            ScopeFilter::new(root.path(), vec!["include".into()], vec![]).unwrap();
+        let mut cache = TuFileCache::default();
+
+        let hdr_s = hdr.to_str().unwrap();
+        let test_s = test_src.to_str().unwrap();
+        for _ in 0..50 {
+            let entry = cache.resolve_raw_path(hdr_s, &scope);
+            assert_eq!(entry.display_path, "include/demo/a.hh");
+            assert_eq!(entry.rel_posix.as_deref(), Some("include/demo/a.hh"));
+            assert!(entry.in_scope);
+
+            let out = cache.resolve_raw_path(test_s, &scope);
+            assert_eq!(out.display_path, "tests/t.cc");
+            assert!(!out.in_scope);
+
+            let anon = normalize_anonymous_locations(
+                &format!("(lambda at {hdr_s}:10:4)"),
+                &scope,
+                &mut cache,
+            );
+            assert_eq!(anon, "(lambda at include/demo/a.hh:10:4)");
+        }
+        // Only 2 distinct raw paths ever hit `scope.relative_posix` / `fs::canonicalize`.
+        assert_eq!(cache.canonicalize_calls, 2);
+    }
+
+    #[test]
+    fn check_translation_unit_diagnostics_reports_errors_and_rejects_symlink_deps() {
+        let Some(lib_path) = LibClang::find_library_path(None) else {
+            return;
+        };
+        let clang = LibClang::load(Some(&lib_path)).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("include/demo")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("include/demo/ok.hh"),
+            "#pragma once\nnamespace demo { inline int id(int x) noexcept { return x; } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/clean.cc"),
+            "#include \"demo/ok.hh\"\nint f() noexcept { return demo::id(1); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/broken.cc"),
+            "int broken() { return undeclared_symbol; }\n",
+        )
+        .unwrap();
+
+        let scope = ScopeFilter::new(
+            root,
+            vec!["include".into(), "src".into()],
+            vec![],
+        )
+        .unwrap();
+        let cc_path = root.join("compile_commands.json");
+        std::fs::write(
+            &cc_path,
+            serde_json::to_string(&serde_json::json!([
+                {
+                    "directory": root.to_str().unwrap(),
+                    "file": "src/clean.cc",
+                    "arguments": ["/usr/local/bin/clang++", "-Iinclude", "-std=c++23", "-c", "src/clean.cc"]
+                },
+                {
+                    "directory": root.to_str().unwrap(),
+                    "file": "src/broken.cc",
+                    "arguments": ["/usr/local/bin/clang++", "-Iinclude", "-std=c++23", "-c", "src/broken.cc"]
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let db = crate::compile_commands::load_compile_commands(&cc_path, &scope).unwrap();
+        let profile = ProfileSpec::new(
+            "c++23-dev",
+            "c++23",
+            "dev",
+            ProfileSpec::default_mode_flags("dev"),
+        );
+
+        let clean = clang
+            .check_translation_unit_diagnostics(&db.entries[0], &profile, &scope)
+            .unwrap();
+        assert_eq!(clean.file, "src/clean.cc");
+        assert!(clean.diagnostics.iter().all(|d| d.severity < 3));
+
+        let broken = clang
+            .check_translation_unit_diagnostics(&db.entries[1], &profile, &scope)
+            .unwrap();
+        assert_eq!(broken.file, "src/broken.cc");
+        assert!(broken.diagnostics.iter().any(|d| d.severity >= 3));
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.hh");
+            std::fs::write(&secret, "inline int secret() { return 0; }\n").unwrap();
+            std::os::unix::fs::symlink(&secret, root.join("include/demo/sym.hh")).unwrap();
+            std::fs::write(
+                root.join("src/sym_user.cc"),
+                "#include \"demo/sym.hh\"\nint g() { return secret(); }\n",
+            )
+            .unwrap();
+            let sym_cc = root.join("sym_cc.json");
+            std::fs::write(
+                &sym_cc,
+                serde_json::to_string(&serde_json::json!([{
+                    "directory": root.to_str().unwrap(),
+                    "file": "src/sym_user.cc",
+                    "arguments": ["/usr/local/bin/clang++", "-Iinclude", "-std=c++23", "-c", "src/sym_user.cc"]
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+            let sym_db = crate::compile_commands::load_compile_commands(&sym_cc, &scope).unwrap();
+            let err = clang
+                .check_translation_unit_diagnostics(&sym_db.entries[0], &profile, &scope)
+                .unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("symlink"),
+                "expected fail-closed symlink error, got: {err}"
+            );
+        }
     }
 
     #[test]

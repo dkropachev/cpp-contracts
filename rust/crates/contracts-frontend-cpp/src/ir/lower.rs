@@ -1190,81 +1190,240 @@ struct CollectedFn<'a> {
     node: &'a Value,
 }
 
-fn collect_functions<'a>(
-    node: &'a Value,
-    ns: &[String],
-    default_file: &str,
-    locations: &ExpandedAstLocations,
-    out: &mut Vec<CollectedFn<'a>>,
-) -> Result<(), CppFrontendError> {
-    let Some(obj) = node.as_object() else {
-        return Ok(());
-    };
-    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
-    if kind == "NamespaceDecl" {
-        let mut next_ns = ns.to_vec();
-        if let Some(name) = obj.get("name").and_then(Value::as_str) {
-            if !name.is_empty() {
-                next_ns.push(name.to_string());
-            }
-        }
-        if let Some(inner) = obj.get("inner").and_then(Value::as_array) {
-            for child in inner {
-                collect_functions(child, &next_ns, default_file, locations, out)?;
-            }
-        }
-        return Ok(());
+/// Single-pass traversal that tracks Clang JSON's stream-global `(file, line)`
+/// elision across the full TU while only indexing `IrSourceSpan` entries for
+/// non-implicit `FunctionDecl` nodes matching `source_file` (avoiding indexing
+/// entire included header bodies before file filtering).
+fn collect_target_functions_and_locations<'a>(
+    ast: &'a Value,
+    source_file: &str,
+) -> Result<(ExpandedAstLocations, Vec<CollectedFn<'a>>), CppFrontendError> {
+    struct WalkCtx<'s, 'a> {
+        source_file: &'s str,
+        file: String,
+        line: u32,
+        spans: BTreeMap<String, IrSourceSpan>,
+        collected: Vec<CollectedFn<'a>>,
     }
-    if kind == "FunctionDecl" {
-        // Skip implicit/builtin/system header declarations outside the target file.
-        if obj.get("isImplicit").and_then(Value::as_bool) == Some(true) {
-            return Ok(());
-        }
-        let jid = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let file_matches = locations
-            .spans
-            .get(&jid)
-            .is_some_and(|sp| sp.begin.file == default_file);
-        if !file_matches && !default_file.is_empty() {
-            return Ok(());
-        }
-        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-        if name.is_empty() {
-            return Ok(());
-        }
-        let qualified_name = if ns.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}::{name}", ns.join("::"))
+
+    fn advance_bare(val: &Value, ctx: &mut WalkCtx<'_, '_>) {
+        let Some(obj) = val.as_object() else {
+            return;
         };
-        let mangled = obj
-            .get("mangledName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let signature = node_type_str(node).to_string();
-        let key_hash = canonical_json_sha256(&(&qualified_name, &mangled, &signature))?;
-        let canonical_id = format!("clang:{key_hash}");
-        out.push(CollectedFn {
-            json_id: jid,
-            canonical_id,
-            qualified_name,
-            mangled,
-            signature,
-            node,
-        });
-        return Ok(());
-    }
-    if let Some(inner) = obj.get("inner").and_then(Value::as_array) {
-        for child in inner {
-            collect_functions(child, ns, default_file, locations, out)?;
+        if let Some(exp) = obj.get("expansionLoc") {
+            if let Some(sp) = obj.get("spellingLoc") {
+                advance_bare(sp, ctx);
+            }
+            advance_bare(exp, ctx);
+            return;
+        }
+        if !obj.contains_key("offset") {
+            return;
+        }
+        if let Some(f) = obj.get("file").and_then(Value::as_str) {
+            if ctx.file != f {
+                ctx.file.clear();
+                ctx.file.push_str(f);
+            }
+        }
+        if let Some(l) = obj.get("line").and_then(Value::as_u64) {
+            ctx.line = l as u32;
         }
     }
-    Ok(())
+
+    fn resolve_bare(val: &Value, ctx: &mut WalkCtx<'_, '_>) -> Option<IrSourceLoc> {
+        let obj = val.as_object()?;
+        if let Some(exp) = obj.get("expansionLoc") {
+            if let Some(sp) = obj.get("spellingLoc") {
+                advance_bare(sp, ctx);
+            }
+            return resolve_bare(exp, ctx);
+        }
+        if !obj.contains_key("offset") {
+            return None;
+        }
+        if let Some(f) = obj.get("file").and_then(Value::as_str) {
+            if ctx.file != f {
+                ctx.file.clear();
+                ctx.file.push_str(f);
+            }
+        }
+        if let Some(l) = obj.get("line").and_then(Value::as_u64) {
+            ctx.line = l as u32;
+        }
+        let col = obj.get("col").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let offset = obj.get("offset").and_then(Value::as_u64).unwrap_or(0) as u32;
+        Some(IrSourceLoc {
+            file: ctx.file.clone(),
+            line: ctx.line,
+            column: col,
+            offset,
+        })
+    }
+
+    fn resolve_node_span(
+        obj: &serde_json::Map<String, Value>,
+        ctx: &mut WalkCtx<'_, '_>,
+    ) -> Option<IrSourceSpan> {
+        let loc_pt = obj.get("loc").and_then(|v| resolve_bare(v, ctx));
+        let range_span = obj.get("range").and_then(|r| {
+            let begin = r.get("begin").and_then(|b| resolve_bare(b, ctx));
+            let end = r.get("end").and_then(|e| resolve_bare(e, ctx));
+            match (begin, end) {
+                (Some(b), Some(e)) => Some(IrSourceSpan { begin: b, end: e }),
+                (Some(b), None) => Some(IrSourceSpan {
+                    begin: b.clone(),
+                    end: b,
+                }),
+                _ => None,
+            }
+        });
+        range_span.or_else(|| {
+            loc_pt.map(|p| IrSourceSpan {
+                begin: p.clone(),
+                end: p,
+            })
+        })
+    }
+
+    fn advance_node_locs(obj: &serde_json::Map<String, Value>, ctx: &mut WalkCtx<'_, '_>) {
+        if let Some(v) = obj.get("loc") {
+            advance_bare(v, ctx);
+        }
+        if let Some(r) = obj.get("range") {
+            if let Some(b) = r.get("begin") {
+                advance_bare(b, ctx);
+            }
+            if let Some(e) = r.get("end") {
+                advance_bare(e, ctx);
+            }
+        }
+    }
+
+    fn walk<'s, 'a>(
+        val: &'a Value,
+        ns: &mut Vec<String>,
+        record_spans: bool,
+        collect_decls: bool,
+        ctx: &mut WalkCtx<'s, 'a>,
+    ) -> Result<(), CppFrontendError> {
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                walk(item, ns, record_spans, collect_decls, ctx)?;
+            }
+            return Ok(());
+        }
+        let Some(obj) = val.as_object() else {
+            return Ok(());
+        };
+
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+
+        if collect_decls && kind == "FunctionDecl" {
+            let span = resolve_node_span(obj, ctx);
+            let is_implicit = obj.get("isImplicit").and_then(Value::as_bool) == Some(true);
+            let file_matches = span
+                .as_ref()
+                .is_some_and(|sp| sp.begin.file == ctx.source_file);
+            let keep = !is_implicit && (file_matches || ctx.source_file.is_empty());
+
+            let child_record = record_spans || keep;
+            if child_record {
+                if let (Some(id), Some(sp)) = (obj.get("id").and_then(Value::as_str), span) {
+                    ctx.spans.insert(id.to_string(), sp);
+                }
+            }
+            if keep {
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                if !name.is_empty() {
+                    let jid = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let qualified_name = if ns.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{}::{name}", ns.join("::"))
+                    };
+                    let mangled = obj
+                        .get("mangledName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let signature = node_type_str(val).to_string();
+                    let key_hash = canonical_json_sha256(&(&qualified_name, &mangled, &signature))?;
+                    let canonical_id = format!("clang:{key_hash}");
+                    ctx.collected.push(CollectedFn {
+                        json_id: jid,
+                        canonical_id,
+                        qualified_name,
+                        mangled,
+                        signature,
+                        node: val,
+                    });
+                }
+            }
+            for (k, child) in obj {
+                if k == "loc" || k == "range" || k == "includedFrom" {
+                    continue;
+                }
+                walk(child, ns, child_record, false, ctx)?;
+            }
+            return Ok(());
+        }
+
+        if record_spans {
+            if let (Some(id), Some(sp)) = (
+                obj.get("id").and_then(Value::as_str),
+                resolve_node_span(obj, ctx),
+            ) {
+                ctx.spans.insert(id.to_string(), sp);
+            }
+        } else {
+            advance_node_locs(obj, ctx);
+        }
+
+        if collect_decls && kind == "NamespaceDecl" {
+            let pushed = match obj.get("name").and_then(Value::as_str) {
+                Some(name) if !name.is_empty() => {
+                    ns.push(name.to_string());
+                    true
+                }
+                _ => false,
+            };
+            for (k, child) in obj {
+                if k == "loc" || k == "range" || k == "includedFrom" {
+                    continue;
+                }
+                walk(child, ns, record_spans, k == "inner", ctx)?;
+            }
+            if pushed {
+                ns.pop();
+            }
+            return Ok(());
+        }
+
+        for (k, child) in obj {
+            if k == "loc" || k == "range" || k == "includedFrom" {
+                continue;
+            }
+            let next_collect = collect_decls && k == "inner";
+            walk(child, ns, record_spans, next_collect, ctx)?;
+        }
+        Ok(())
+    }
+
+    let mut ctx = WalkCtx {
+        source_file,
+        file: source_file.to_string(),
+        line: 1,
+        spans: BTreeMap::new(),
+        collected: Vec::new(),
+    };
+    let mut ns = Vec::new();
+    walk(ast, &mut ns, false, true, &mut ctx)?;
+    Ok((ExpandedAstLocations { spans: ctx.spans }, ctx.collected))
 }
 
 /// Lower all non-implicit `FunctionDecl` entries belonging to `source_file` in a
@@ -1288,9 +1447,7 @@ fn lower_functions(ast: &Value, source_file: &str) -> Result<Vec<IrFunction>, Cp
             "lower_clang_ast_json expects a TranslationUnitDecl JSON root".to_string(),
         ));
     }
-    let locations = expand_ast_json_locations(ast, source_file);
-    let mut collected = Vec::new();
-    collect_functions(ast, &[], source_file, &locations, &mut collected)?;
+    let (locations, collected) = collect_target_functions_and_locations(ast, source_file)?;
 
     let mut fn_id_by_json_id: BTreeMap<String, String> = BTreeMap::new();
     for cf in &collected {
@@ -1488,4 +1645,143 @@ pub fn extract_scalar_ir_from_file(
     };
     validate_ir_report(&report)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filtered_location_walk_skips_header_bodies_and_preserves_elided_lines() {
+        let ast = json!({
+            "id": "0x0",
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {
+                    "id": "0x10",
+                    "kind": "FunctionDecl",
+                    "name": "header_helper",
+                    "type": { "qualType": "int (int)" },
+                    "loc": { "file": "/usr/include/sys.hh", "line": 40, "col": 5, "offset": 100 },
+                    "range": {
+                        "begin": { "col": 1, "offset": 96 },
+                        "end": { "line": 42, "col": 1, "offset": 150 }
+                    },
+                    "inner": [
+                        {
+                            "id": "0x11",
+                            "kind": "ParmVarDecl",
+                            "name": "h",
+                            "type": { "qualType": "int" },
+                            "loc": { "line": 40, "col": 23, "offset": 118 }
+                        },
+                        {
+                            "id": "0x12",
+                            "kind": "CompoundStmt",
+                            "range": {
+                                "begin": { "line": 40, "col": 26, "offset": 121 },
+                                "end": { "line": 42, "col": 1, "offset": 150 }
+                            },
+                            "inner": [
+                                {
+                                    "id": "0x13",
+                                    "kind": "ReturnStmt",
+                                    "range": {
+                                        "begin": { "line": 41, "col": 3, "offset": 130 },
+                                        "end": { "line": 41, "col": 12, "offset": 139 }
+                                    },
+                                    "inner": [
+                                        {
+                                            "id": "0x14",
+                                            "kind": "IntegerLiteral",
+                                            "type": { "qualType": "int" },
+                                            "value": "7",
+                                            "range": {
+                                                "begin": { "line": 41, "col": 10, "offset": 137 },
+                                                "end": { "line": 42, "col": 1, "offset": 150 }
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "0x20",
+                    "kind": "FunctionDecl",
+                    "name": "target_fn",
+                    "mangledName": "_Z9target_fnv",
+                    "type": { "qualType": "int () noexcept" },
+                    // Elides `line`! Must inherit line 42 from the preceding header node.
+                    "loc": { "file": "src/target.cc", "col": 5, "offset": 200 },
+                    "range": {
+                        "begin": { "col": 1, "offset": 196 },
+                        "end": { "col": 30, "offset": 225 }
+                    },
+                    "inner": [
+                        {
+                            "id": "0x21",
+                            "kind": "CompoundStmt",
+                            "range": {
+                                "begin": { "col": 17, "offset": 212 },
+                                "end": { "col": 30, "offset": 225 }
+                            },
+                            "inner": [
+                                {
+                                    "id": "0x22",
+                                    "kind": "ReturnStmt",
+                                    "range": {
+                                        "begin": { "col": 19, "offset": 214 },
+                                        "end": { "col": 28, "offset": 223 }
+                                    },
+                                    "inner": [
+                                        {
+                                            "id": "0x23",
+                                            "kind": "IntegerLiteral",
+                                            "type": { "qualType": "int" },
+                                            "value": "99",
+                                            "range": {
+                                                "begin": { "col": 26, "offset": 221 },
+                                                "end": { "col": 27, "offset": 222 }
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (locations, collected) =
+            collect_target_functions_and_locations(&ast, "src/target.cc").unwrap();
+
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].qualified_name, "target_fn");
+
+        // Header body nodes must NEVER be indexed in `locations.spans`.
+        for header_id in ["0x10", "0x11", "0x12", "0x13", "0x14"] {
+            assert!(
+                !locations.spans.contains_key(header_id),
+                "header AST node {header_id} should not be indexed"
+            );
+        }
+
+        // Target function nodes ARE indexed with the exact elided line inherited from the header.
+        assert_eq!(locations.spans.len(), 4);
+        let full_locations = expand_ast_json_locations(&ast, "src/target.cc");
+        for target_id in ["0x20", "0x21", "0x22", "0x23"] {
+            assert_eq!(locations.spans.get(target_id), full_locations.spans.get(target_id));
+            assert_eq!(locations.spans[target_id].begin.file, "src/target.cc");
+            assert_eq!(locations.spans[target_id].begin.line, 42);
+        }
+
+        let funcs = lower_clang_ast_json(&ast, "src/target.cc").unwrap();
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].extraction_status, ExtractionStatus::Extracted);
+        assert_eq!(funcs[0].closure_status, ExtractionStatus::Extracted);
+    }
 }

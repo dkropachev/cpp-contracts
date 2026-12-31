@@ -17,7 +17,7 @@ use contracts_schema::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -286,22 +286,37 @@ fn posix_dirname(relpath: &str) -> &str {
 }
 
 /// Return `true` if any component along `rel` is a symlink OR the target path exists under `root`.
-fn candidate_exists_or_symlink(root: &Path, rel: &str) -> bool {
+fn candidate_exists_or_symlink(
+    root: &Path,
+    rel: &str,
+    mut cache: Option<&mut HashMap<String, bool>>,
+) -> bool {
     if !is_normalized_relpath(rel) {
         return false;
     }
+    if let Some(ref map) = cache {
+        if let Some(&exists) = map.get(rel) {
+            return exists;
+        }
+    }
     let mut cur = root.to_path_buf();
+    let mut exists = true;
     for part in rel.split('/') {
         cur.push(part);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
-                return true;
+                exists = true;
+                break;
             }
         } else {
-            return false;
+            exists = false;
+            break;
         }
     }
-    true
+    if let Some(ref mut map) = cache {
+        map.insert(rel.to_owned(), exists);
+    }
+    exists
 }
 
 fn resolve_include_target(
@@ -309,6 +324,7 @@ fn resolve_include_target(
     current_relpath: &str,
     directive: &IncludeDirective,
     include_dirs: &[String],
+    mut exists_cache: Option<&mut HashMap<String, bool>>,
 ) -> Result<Option<String>, SidecarError> {
     let target = directive.target.trim();
     if target.is_empty() {
@@ -344,7 +360,7 @@ fn resolve_include_target(
             }
             match normalize_posix_relpath(&combined) {
                 Some(norm) => {
-                    if candidate_exists_or_symlink(repo_root, &norm) {
+                    if candidate_exists_or_symlink(repo_root, &norm, exists_cache.as_deref_mut()) {
                         return Ok(Some(norm));
                     }
                 }
@@ -369,7 +385,11 @@ fn resolve_include_target(
                 };
                 match normalize_posix_relpath(&candidate_raw) {
                     Some(norm) => {
-                        if candidate_exists_or_symlink(repo_root, &norm) {
+                        if candidate_exists_or_symlink(
+                            repo_root,
+                            &norm,
+                            exists_cache.as_deref_mut(),
+                        ) {
                             return Ok(Some(norm));
                         }
                     }
@@ -402,7 +422,11 @@ fn resolve_include_target(
                 };
                 match normalize_posix_relpath(&candidate_raw) {
                     Some(norm) => {
-                        if candidate_exists_or_symlink(repo_root, &norm) {
+                        if candidate_exists_or_symlink(
+                            repo_root,
+                            &norm,
+                            exists_cache.as_deref_mut(),
+                        ) {
                             return Ok(Some(norm));
                         }
                     }
@@ -435,8 +459,11 @@ pub fn trace_transitive_includes(
 }
 
 /// Trace all repo-contained transitive `#include` headers starting from one or more
-/// root source/header paths, enforcing `strict_contained_path` + `open_regular_no_symlink`
-/// on every visited file and handling cycles cleanly.
+/// root source/header paths, enforcing `strict_contained_path` + regular-file no-symlink
+/// reads on every visited file and handling cycles cleanly.
+///
+/// Uses a per-walk cache so each unique root/header file is read from disk and parsed for
+/// `#include` directives at most once per walk.
 pub fn trace_transitive_includes_many(
     repo_root: &Path,
     source_relpaths: &[String],
@@ -448,20 +475,20 @@ pub fn trace_transitive_includes_many(
         repo_root,
         source_relpaths.iter().map(String::as_str),
         include_dirs,
-        |current, candidate, path, _| {
+        true,
+        |rel, bytes| {
+            pinned.insert(
+                rel.to_owned(),
+                PinnedHeader {
+                    relpath: rel.to_owned(),
+                    sha256: sha256_bytes(bytes),
+                    size_bytes: bytes.len() as u64,
+                },
+            );
+        },
+        |current, candidate, _| {
             if candidate != current {
                 included_by_any.insert(candidate.to_owned());
-            }
-            // An input root is already visited but can still need its first pin.
-            if let Entry::Vacant(entry) = pinned.entry(candidate.to_owned()) {
-                let bytes = read_regular_bytes(path)?;
-                entry.insert(PinnedHeader {
-                    relpath: candidate.to_owned(),
-                    sha256: sha256_bytes(&bytes),
-                    size_bytes: bytes.len() as u64,
-                });
-            } else {
-                open_regular_no_symlink(path)?;
             }
             Ok(())
         },
@@ -507,8 +534,16 @@ pub fn any_transitive_include_matches(
         repo_root,
         [source_relpath],
         include_dirs,
-        |current, candidate, path, first_visit| {
-            open_regular_no_symlink(path)?;
+        false,
+        |_, _| {},
+        |current, candidate, first_visit| {
+            // Re-verify repeat edges live because the caller's `matches` predicate
+            // runs during traversal. First-visit files were just read via
+            // `strict_contained_path` + `read_regular_bytes`.
+            if !first_visit {
+                let cand_full = strict_contained_path(repo_root, candidate)?;
+                open_regular_no_symlink(&cand_full)?;
+            }
             if !found
                 && (first_visit
                     || (!tested_root && candidate == source_relpath && candidate != current))
@@ -522,11 +557,35 @@ pub fn any_transitive_include_matches(
     Ok(found)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static INCLUDE_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INCLUDE_DIRECTIVE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_and_parse_once(
+    repo_root: &Path,
+    relpath: &str,
+    on_read: &mut impl FnMut(&str, &[u8]),
+) -> Result<Vec<IncludeDirective>, SidecarError> {
+    let full = strict_contained_path(repo_root, relpath)?;
+    let bytes = read_regular_bytes(&full)?;
+    #[cfg(test)]
+    INCLUDE_FILE_READS.with(|c| c.set(c.get() + 1));
+    on_read(relpath, &bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    #[cfg(test)]
+    INCLUDE_DIRECTIVE_PARSES.with(|c| c.set(c.get() + 1));
+    Ok(parse_include_directives(&text))
+}
+
 fn walk_include_edges<'a>(
     repo_root: &Path,
     source_relpaths: impl IntoIterator<Item = &'a str>,
     include_dirs: &[String],
-    mut visit: impl FnMut(&str, &str, &Path, bool) -> Result<(), SidecarError>,
+    cache_path_existence: bool,
+    mut on_read: impl FnMut(&str, &[u8]),
+    mut visit: impl FnMut(&str, &str, bool) -> Result<(), SidecarError>,
 ) -> Result<(), SidecarError> {
     reject_symlink_ancestors(repo_root, None)?;
     let root_meta = fs::symlink_metadata(repo_root).map_err(|e| SidecarError::Integrity {
@@ -550,7 +609,8 @@ fn walk_include_edges<'a>(
     };
 
     let mut visited = BTreeSet::new();
-    let mut stack = Vec::new();
+    let mut stack: Vec<(String, Vec<IncludeDirective>)> = Vec::new();
+    let mut exists_cache = cache_path_existence.then(HashMap::new);
 
     for src in source_relpaths {
         if !is_normalized_relpath(src) {
@@ -560,34 +620,120 @@ fn walk_include_edges<'a>(
                     .to_string(),
             });
         }
-        // Fail closed if root is missing, symlinked, or escapes repo_root.
-        let full = strict_contained_path(repo_root, src)?;
-        open_regular_no_symlink(&full)?;
         if visited.insert(src.to_owned()) {
-            stack.push(src.to_owned());
+            // Fail closed if root is missing, symlinked, or escapes repo_root,
+            // reading and parsing its directives once for the entire walk.
+            let directives = read_and_parse_once(repo_root, src, &mut on_read)?;
+            if let Some(ref mut map) = exists_cache {
+                map.insert(src.to_owned(), true);
+            }
+            stack.push((src.to_owned(), directives));
         }
     }
 
-    while let Some(current) = stack.pop() {
-        let full = strict_contained_path(repo_root, &current)?;
-        let bytes = read_regular_bytes(&full)?;
-        let text = String::from_utf8_lossy(&bytes);
-
-        for dir in parse_include_directives(&text) {
-            if let Some(cand_rel) =
-                resolve_include_target(repo_root, &current, &dir, &effective_inc_dirs)?
-            {
-                // The visitor must open every edge safely, even after a match or on a
-                // repeat visit. Only a new pin needs the contents before expansion.
-                let cand_full = strict_contained_path(repo_root, &cand_rel)?;
+    while let Some((current, directives)) = stack.pop() {
+        for dir in &directives {
+            if let Some(cand_rel) = resolve_include_target(
+                repo_root,
+                &current,
+                dir,
+                &effective_inc_dirs,
+                exists_cache.as_mut(),
+            )? {
                 let first_visit = visited.insert(cand_rel.clone());
-                visit(&current, &cand_rel, &cand_full, first_visit)?;
                 if first_visit {
-                    stack.push(cand_rel);
+                    let cand_directives = read_and_parse_once(repo_root, &cand_rel, &mut on_read)?;
+                    visit(&current, &cand_rel, true)?;
+                    stack.push((cand_rel, cand_directives));
+                } else {
+                    visit(&current, &cand_rel, false)?;
                 }
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn per_walk_cache_reads_and_parses_each_unique_file_once_on_diamonds_and_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("include/demo")).unwrap();
+        fs::write(
+            root.join("include/demo/root.hh"),
+            "#include \"a.hh\"\n#include \"b.hh\"\n#include \"a.hh\"\n#include <vector>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("include/demo/a.hh"),
+            "#include \"shared.hh\"\n#include \"b.hh\"\n#include <vector>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("include/demo/b.hh"),
+            "#include \"shared.hh\"\n#include \"root.hh\"\n#include <vector>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("include/demo/shared.hh"),
+            "#include \"a.hh\"\n#include \"shared.hh\"\nint shared();\n",
+        )
+        .unwrap();
+
+        let inc_dirs = vec!["include".to_string()];
+
+        INCLUDE_FILE_READS.with(|c| c.set(0));
+        INCLUDE_DIRECTIVE_PARSES.with(|c| c.set(0));
+        let trace = trace_transitive_includes(root, "include/demo/root.hh", &inc_dirs).unwrap();
+        let reads = INCLUDE_FILE_READS.with(|c| c.get());
+        let parses = INCLUDE_DIRECTIVE_PARSES.with(|c| c.get());
+
+        // 4 unique files (root.hh, a.hh, b.hh, shared.hh): each read and parsed exactly once.
+        assert_eq!(reads, 4, "expected 1 read per unique file");
+        assert_eq!(parses, 4, "expected 1 directive parse per unique file");
+
+        let headers: Vec<&str> = trace.headers.iter().map(|h| h.relpath.as_str()).collect();
+        assert_eq!(
+            headers,
+            vec![
+                "include/demo/a.hh",
+                "include/demo/b.hh",
+                "include/demo/root.hh",
+                "include/demo/shared.hh",
+            ]
+        );
+        let external: Vec<&str> = trace
+            .external_headers
+            .iter()
+            .map(|h| h.relpath.as_str())
+            .collect();
+        assert_eq!(
+            external,
+            vec![
+                "include/demo/a.hh",
+                "include/demo/b.hh",
+                "include/demo/shared.hh",
+            ]
+        );
+
+        // any_transitive_include_matches also reads/parses each unique file at most once.
+        INCLUDE_FILE_READS.with(|c| c.set(0));
+        INCLUDE_DIRECTIVE_PARSES.with(|c| c.set(0));
+        let found = any_transitive_include_matches(
+            root,
+            "include/demo/root.hh",
+            &inc_dirs,
+            |rel| rel == "include/demo/shared.hh",
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(INCLUDE_FILE_READS.with(|c| c.get()), 4);
+        assert_eq!(INCLUDE_DIRECTIVE_PARSES.with(|c| c.get()), 4);
+    }
 }

@@ -54,10 +54,17 @@ struct Token {
     line: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LEX_RUST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Lex Rust source into tokens while accurately skipping line/nested-block
 /// comments, string literals, raw strings (`r#"..."#`), byte/c strings, and
 /// char literals so `#[cfg(...)]` scanning never triggers false positives.
 fn lex_rust(src: &str) -> Vec<Token> {
+    #[cfg(test)]
+    LEX_RUST_CALLS.with(|c| c.set(c.get() + 1));
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -2774,8 +2781,14 @@ fn fallback() { let _ = option_env!("CARGO_FEATURE_LIVE"); }"#,
         )
         .unwrap();
 
+        LEX_RUST_CALLS.with(|c| c.set(0));
         let support = analyze_crate_cfg_support(tmp.path(), "demo", tmp.path()).unwrap();
         assert_eq!(support.source_files_scanned, 3);
+        assert_eq!(
+            LEX_RUST_CALLS.with(|c| c.get()),
+            3,
+            "each package source file must be tokenized exactly once"
+        );
         assert_eq!(support.active_lib_features, ["live"]);
         assert_eq!(support.negated_lib_features, ["live"]);
         assert_eq!(support.test_only_features, ["test_flag"]);

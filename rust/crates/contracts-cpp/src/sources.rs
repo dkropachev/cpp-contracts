@@ -13,8 +13,8 @@ use contracts_exec::llvm_ir::extract::{
     compiler_command, discover_compiler, probe_compiler_identity, CompilerIdentity,
 };
 use contracts_frontend_cpp::{
-    deleted::{extract_from_reader as extract_deleted, DeletedDeclaration},
-    members::{extract_with_primary_methods as extract_members, Member, PureVirtual, Read},
+    deleted::{DeletedDeclaration, DeletedExtractor},
+    members::{Member, MemberBatch, MemberExtractor, PureVirtual, Read},
     probe::{dependencies, snapshot_include, IncludeProbe},
 };
 use contracts_incremental::obligations::{Evidence, Fact, Kind};
@@ -29,7 +29,7 @@ use contracts_verify::members::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io::BufReader,
+    io::{BufRead, BufReader},
     path::Path,
     process::Stdio,
     sync::Mutex,
@@ -111,6 +111,47 @@ struct TuOutput {
     dispatch: BTreeMap<String, PureVirtual>,
 }
 
+/// Stream a single Clang `-ast-dump=json` output once and feed each top-level
+/// declaration chunk to both the deleted-declaration and member extractors when
+/// a translation unit has targets of both kinds.
+fn extract_tu_ast_stream<R: BufRead>(
+    root: &Path,
+    mut reader: R,
+    del_targets: &[&TargetBlock],
+    mem_targets: &[&TargetBlock],
+) -> Result<(BTreeMap<String, DeletedDeclaration>, MemberBatch), CppError> {
+    let mut del_ext = (!del_targets.is_empty()).then(|| DeletedExtractor::new(root, del_targets));
+    let mut mem_ext = (!mem_targets.is_empty()).then(|| MemberExtractor::new(root, mem_targets));
+    let mut chunk = String::new();
+    loop {
+        let start = chunk.len();
+        if reader.read_line(&mut chunk).map_err(fail)? == 0 {
+            break;
+        }
+        let line = &chunk[start..];
+        if line == "}\n" || line == "}" {
+            if let Some(ext) = del_ext.as_mut() {
+                ext.feed_chunk(&chunk)?;
+            }
+            if let Some(ext) = mem_ext.as_mut() {
+                ext.feed_chunk(&chunk).map_err(fail)?;
+            }
+            chunk.clear();
+        }
+    }
+    if !chunk.trim().is_empty() {
+        if let Some(ext) = del_ext.as_mut() {
+            ext.feed_chunk(&chunk)?;
+        }
+        if let Some(ext) = mem_ext.as_mut() {
+            ext.feed_chunk(&chunk).map_err(fail)?;
+        }
+    }
+    let deleted = del_ext.map(DeletedExtractor::finish).unwrap_or_default();
+    let batch = mem_ext.map(MemberExtractor::finish).unwrap_or_default();
+    Ok((deleted, batch))
+}
+
 fn run_tu(
     root: &Path,
     project: &CppProjectConfig,
@@ -122,10 +163,13 @@ fn run_tu(
     let rel = &task.sc.source_relpath;
     let include = source_probe_inputs(root, project, compiler, flags, rel)?;
 
-    let tmp = tempfile::tempdir().map_err(fail)?;
-    let run_ast = |tag: &str,
-                   consume: &mut dyn FnMut(std::process::ChildStdout) -> Result<(), CppError>|
-     -> Result<_, CppError> {
+    let mut deleted = BTreeMap::new();
+    let mut batch = MemberBatch::default();
+    let mut tu_deps = BTreeMap::new();
+
+    if !task.del_targets.is_empty() || !task.mem_targets.is_empty() {
+        let tmp = tempfile::tempdir().map_err(fail)?;
+        let tag = "src_tu";
         let probe = tmp.path().join(format!("{tag}.cc"));
         let dep = tmp.path().join(format!("{tag}.d"));
         let stderr_path = tmp.path().join(format!("{tag}.stderr"));
@@ -158,9 +202,14 @@ fn run_tu(
             .stdout
             .take()
             .ok_or_else(|| fail("failed to capture source TU Clang AST stdout"))?;
-        let extraction = consume(stdout);
+        let extraction = extract_tu_ast_stream(
+            root,
+            BufReader::new(stdout),
+            &task.del_targets,
+            &task.mem_targets,
+        );
         let status = child.wait().map_err(fail)?;
-        extraction?;
+        let (del_out, mem_out) = extraction?;
         if !status.success() {
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             return Err(fail(format!(
@@ -173,35 +222,19 @@ fn run_tu(
                 "dependencies changed during extraction of {rel} in {profile}"
             )));
         }
-        Ok((probe, deps))
-    };
-
-    let mut deleted = BTreeMap::new();
-    let mut batch = contracts_frontend_cpp::members::MemberBatch::default();
-    let mut tu_deps = BTreeMap::new();
-
-    if !task.del_targets.is_empty() {
-        let (_, deps) = run_ast("src_del", &mut |stdout| {
-            deleted = extract_deleted(root, BufReader::new(stdout), &task.del_targets)?;
-            Ok(())
-        })?;
-        tu_deps = deps;
-    }
-    if !task.mem_targets.is_empty() {
-        let (probe, deps) = run_ast("src_mem", &mut |stdout| {
-            batch = extract_members(root, BufReader::new(stdout), &task.mem_targets)
-                .map_err(fail)?;
-            Ok(())
-        })?;
-        crate::dispatch::resolve(
-            &mut batch,
-            root,
-            &probe,
-            profile,
-            flags,
-            &["", "include", "src"],
-            &deps,
-        )?;
+        deleted = del_out;
+        batch = mem_out;
+        if !task.mem_targets.is_empty() {
+            crate::dispatch::resolve(
+                &mut batch,
+                root,
+                &probe,
+                profile,
+                flags,
+                &["", "include", "src"],
+                &deps,
+            )?;
+        }
         tu_deps = deps;
     }
 
@@ -802,6 +835,79 @@ mod tests {
         bad = report;
         bad["deleted_targets"] = json!([]);
         assert!(checked_probes(&bad).is_err());
+    }
+
+    #[test]
+    fn mixed_tu_ast_stream_extracts_deleted_and_members_in_single_pass() {
+        let root = Path::new("/repo");
+        let file = "src/mixed.cc";
+        let abs_file = root.join(file).display().to_string();
+
+        let sidecar_src = format!(
+            r#"// generated
+#pragma once
+namespace cpp_contract_sidecars {{
+
+//@ target demo::box::box(const box&)
+//@ status ready
+//@ bind {{"id":"clang:del1","canonical_signature":"void (const demo::box &)","owner":{{"file":"{file}","line":5,"column":3,"offset":100}},"ownership":"definition","qualifiers":{{"const":false,"static":false,"ref":"none","exception_specification":0}},"template_context":[],"template_parameters":[],"profiles":{{"c++23-dev":{{"signature":"void (const demo::box &)"}}}}}}
+//@ requires false
+//@ ensures false
+//@ throws false
+//@ modifies nothing
+void del_contract();
+
+//@ target demo::box::value() const
+//@ status ready
+//@ bind {{"id":"clang:mem1","canonical_signature":"int () const","owner":{{"file":"{file}","line":6,"column":7,"offset":200}},"ownership":"definition","qualifiers":{{"const":true,"static":false,"ref":"none","exception_specification":0}},"template_context":[],"template_parameters":[],"profiles":{{"c++23-dev":{{"signature":"int () const"}}}}}}
+//@ pure
+//@ requires true
+//@ ensures result == self._v
+//@ throws false
+//@ modifies nothing
+int mem_contract();
+
+}}
+"#
+        );
+        let sidecar = contracts_sidecar::parse_sidecar_str(
+            "src/mixed.cc.contracts.hpp",
+            &sidecar_src,
+            Some(file),
+        )
+        .unwrap();
+        let del_target = &sidecar.target_blocks[0];
+        let mem_target = &sidecar.target_blocks[1];
+
+        let ast_stream = format!(
+            "{{\n  \"id\": \"0x1\",\n  \"kind\": \"CXXRecordDecl\",\n  \"name\": \"box\",\n  \"loc\": {{ \"file\": \"{abs_file}\", \"line\": 4, \"col\": 8, \"offset\": 50 }},\n  \"inner\": [\n    {{\n      \"id\": \"0x2\",\n      \"kind\": \"FieldDecl\",\n      \"name\": \"_v\",\n      \"type\": {{ \"qualType\": \"int\" }}\n    }},\n    {{\n      \"id\": \"0x3\",\n      \"kind\": \"CXXConstructorDecl\",\n      \"name\": \"box\",\n      \"explicitlyDeleted\": true,\n      \"type\": {{ \"qualType\": \"void (const box &)\" }},\n      \"loc\": {{ \"line\": 5, \"col\": 3, \"offset\": 100 }}\n    }},\n    {{\n      \"id\": \"0x4\",\n      \"kind\": \"CXXMethodDecl\",\n      \"name\": \"value\",\n      \"type\": {{ \"qualType\": \"int () const\" }},\n      \"loc\": {{ \"line\": 6, \"col\": 7, \"offset\": 200 }},\n      \"inner\": [\n        {{\n          \"id\": \"0x5\",\n          \"kind\": \"CompoundStmt\",\n          \"inner\": [\n            {{\n              \"id\": \"0x6\",\n              \"kind\": \"ReturnStmt\",\n              \"inner\": [\n                {{\n                  \"id\": \"0x7\",\n                  \"kind\": \"ImplicitCastExpr\",\n                  \"castKind\": \"LValueToRValue\",\n                  \"type\": {{ \"qualType\": \"int\" }},\n                  \"inner\": [\n                    {{\n                      \"id\": \"0x8\",\n                      \"kind\": \"MemberExpr\",\n                      \"name\": \"_v\",\n                      \"isArrow\": true,\n                      \"type\": {{ \"qualType\": \"const int\" }},\n                      \"referencedMemberDecl\": \"0x2\",\n                      \"inner\": [\n                        {{\n                          \"id\": \"0x9\",\n                          \"kind\": \"CXXThisExpr\",\n                          \"type\": {{ \"qualType\": \"const demo::box *\" }}\n                        }}\n                      ]\n                    }}\n                  ]\n                }}\n              ]\n            }}\n          ]\n        }}\n      ]\n    }}\n  ]\n}}\n"
+        );
+
+        let (deleted, batch) = extract_tu_ast_stream(
+            root,
+            std::io::Cursor::new(ast_stream.as_bytes()),
+            &[del_target],
+            &[mem_target],
+        )
+        .unwrap();
+
+        let sep_deleted = contracts_frontend_cpp::deleted::extract_from_reader(
+            root,
+            std::io::Cursor::new(ast_stream.as_bytes()),
+            &[del_target],
+        )
+        .unwrap();
+        let sep_batch = contracts_frontend_cpp::members::extract_with_primary_methods(
+            root,
+            std::io::Cursor::new(ast_stream.as_bytes()),
+            &[mem_target],
+        )
+        .unwrap();
+
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted, sep_deleted);
+        assert_eq!(batch.members.len(), 1);
+        assert_eq!(batch.members, sep_batch.members);
     }
 
     #[test]
