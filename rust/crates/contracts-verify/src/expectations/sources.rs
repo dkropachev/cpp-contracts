@@ -98,6 +98,13 @@ impl CompilationInputs {
 }
 
 impl Record {
+    pub fn sites(&self, method: &Method) -> Result<mutations::Sites, String> {
+        let definition = self.definition(method)?;
+        let mut sites = mutations::Sites::discover(&self.text, definition);
+        sites.constructors(&self.text, definition, &self.definitions);
+        Ok(sites)
+    }
+
     pub fn definition(&self, method: &Method) -> Result<&Value, String> {
         let mut targets = self
             .targets
@@ -194,8 +201,7 @@ impl Record {
     ) -> Result<(), ScalarError> {
         let mut work = vec![];
         for method in binding.methods.values() {
-            let definition = self.definition(method)?;
-            for edit in mutations::Sites::discover(&self.text, definition).edits {
+            for edit in self.sites(method)?.edits {
                 if !self
                     .compiled
                     .contains_key(&(method.symbol.clone(), edit.clone()))
@@ -269,5 +275,64 @@ impl Record {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn constructor_edits_follow_the_copy_overload_and_const_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resource.cc");
+        let source = r#"struct Resource {
+    bool busy() const noexcept { return true; }
+    bool write() { return true; }
+    bool check(int) const { return true; }
+    struct Ref {
+        Resource *ptr;
+        Ref(const Ref& other) : ptr(other.ptr) {}
+        Ref(Ref&& previous) noexcept : ptr(previous.ptr) { previous.ptr = nullptr; }
+    };
+};"#;
+        fs::write(&file, source).unwrap();
+        let output = Command::new("clang++")
+            .args([
+                "-std=c++20",
+                "-fsyntax-only",
+                "-Xclang",
+                "-ast-dump=json",
+                "-Xclang",
+                "-ast-dump-filter=Resource",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let root = serde_json::from_slice(&output.stdout).unwrap();
+        let mut methods = vec![];
+        collect(&root, "Resource", &mut methods);
+        let mut sites = mutations::Sites::default();
+        for (_, method) in &methods {
+            sites.constructors(source, method, &methods);
+        }
+        assert_eq!(sites.edits.len(), 2, "{sites:?}");
+        for edit in sites.edits {
+            match edit.operator {
+                "guard-pointer-copy" => assert!(edit.after.contains("->busy()")),
+                "delegate-move-to-copy" => assert_eq!(edit.after, ": Ref(previous) {}"),
+                other => panic!("unexpected operator {other}"),
+            }
+            let changed = dir.path().join("mutant.cc");
+            fs::write(&changed, edit.apply(source).unwrap()).unwrap();
+            assert!(Command::new("clang++")
+                .args(["-std=c++20", "-fsyntax-only"])
+                .arg(changed)
+                .status()
+                .unwrap()
+                .success());
+        }
     }
 }

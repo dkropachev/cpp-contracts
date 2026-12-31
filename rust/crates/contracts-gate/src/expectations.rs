@@ -2,7 +2,7 @@
 use contracts_schema::{expectations::*, read_regular_to_string, ProfileConfig};
 use contracts_sidecar::expectations::ReviewBindings;
 use contracts_verify::expectations::{
-    mutations::{Outcome, Sites, OPERATOR_VERSION},
+    mutations::{Outcome, OPERATOR_VERSION},
     CompilationInputs, ScalarError,
 };
 use serde::{Deserialize, Serialize};
@@ -674,10 +674,7 @@ pub fn assess_with_databases(
                                         let mut skipped = BTreeSet::new();
                                         let mut observations = vec![];
                                         for (op, method) in &i.methods {
-                                            let sites = Sites::discover(
-                                                &record.text,
-                                                record.definition(method)?,
-                                            );
+                                            let sites = record.sites(method)?;
                                             if sites.edits.is_empty() {
                                                 skipped
                                                     .insert(format!("{op} has no supported sites"));
