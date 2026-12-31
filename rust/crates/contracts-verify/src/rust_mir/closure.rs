@@ -910,6 +910,31 @@ pub fn verify_iterator_error_progress(
     violated_count
 }
 
+// Display paths are useful in diagnostics, but not as proof edges. Missing
+// hashes, indirect calls and incomplete child graphs leave the boundary open.
+fn collect_proof_edges<'a>(mir: &'a Value, info: &mut FunctionClosureInfo<'a>) -> Option<()> {
+    if mir["is_acyclic"] != true || mir["drop_glue_info"]["has_external_drop"] != false {
+        return None;
+    }
+    for hash in mir["delegated_def_hashes"].as_array()? {
+        info.unresolved_callees.insert(hash.as_str()?);
+    }
+    let glue = &mir["drop_glue_info"];
+    let drops = glue["local_drop_hashes"].as_array()?;
+    if drops.len() != glue["local_drops"].as_array()?.len() {
+        return None;
+    }
+    for hash in drops {
+        info.local_drops.insert(hash.as_str()?);
+    }
+    for key in ["closures", "coroutine_bodies"] {
+        for child in mir[key].as_array()? {
+            collect_proof_edges(&child["mir_safety"], info)?;
+        }
+    }
+    Some(())
+}
+
 /// Apply sound bottom-up SCC/topological call-graph & drop closure across one or more
 /// verified Rust crates. Returns the number of `Conditional` verdicts promoted to `Proved`.
 pub fn apply_workspace_call_graph_closure(
@@ -921,30 +946,46 @@ pub fn apply_workspace_call_graph_closure(
     }
 
     let mut graph = Graph::new();
+    let mut definitions = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
     for report in extractions {
-        for raw in &report.extraction.functions {
-            if !raw.mir_safety.is_object() {
-                continue;
-            }
-            let mut info = FunctionClosureInfo {
-                is_acyclic: true,
-                ..Default::default()
+        for unit in &report.units {
+            let Some(raw) = report.extraction.functions.get(unit.function_index) else {
+                return 0;
             };
-            collect_closure_info(&raw.mir_safety, &mut info);
-            graph.insert(&raw.qualified_name, info);
+            let hash = raw.def_hash.as_str();
+            if definitions.insert(unit.id.as_str(), raw).is_some() {
+                return 0;
+            }
+            let mut info = FunctionClosureInfo::default();
+            info.is_acyclic = collect_proof_edges(&raw.mir_safety, &mut info).is_some();
+            if graph.insert(hash, info).is_some() {
+                ambiguous.insert(hash);
+            }
         }
     }
+    graph.retain(|hash, _| !ambiguous.contains(hash));
 
-    // Preserve every verdict index for duplicate names. Seed proofs even when
-    // there is no local MIR summary or the function participates in a cycle.
     let mut proved = BTreeSet::new();
+    let mut terminating = BTreeSet::new();
     for (idx, v) in verdicts.iter().enumerate() {
+        let Some(raw) = definitions.get(v.target_id.as_str()) else {
+            continue;
+        };
+        let hash = raw.def_hash.as_str();
+        let Some(info) = graph.get_mut(hash) else {
+            continue;
+        };
+        if v.qualified_name != raw.qualified_name || v.source_file != raw.source.begin.file {
+            continue;
+        }
         if v.proof_status == ProofStatus::Proved && v.active_boundaries.is_empty() {
-            proved.insert(v.qualified_name.clone());
-        } else if is_candidate(v) {
-            if let Some(info) = graph.get_mut(v.qualified_name.as_str()) {
-                info.candidates.push(idx);
+            proved.insert(hash);
+            if v.progress.outcome == ProofStatus::Proved {
+                terminating.insert(hash);
             }
+        } else if is_candidate(v) {
+            info.candidates.push(idx);
         }
     }
 
@@ -958,19 +999,27 @@ pub fn apply_workspace_call_graph_closure(
         {
             continue;
         }
-        proved.insert(name.to_owned());
+        proved.insert(name);
+        let dependencies_terminate = info.dependencies().all(|dep| terminating.contains(dep));
         for &idx in &info.candidates {
+            let raw = definitions[verdicts[idx].target_id.as_str()];
             let v = &mut verdicts[idx];
             v.active_boundaries.clear();
             v.proof_status = ProofStatus::Proved;
             // C-3 (#504) Tier 0: Acyclic synchronous function whose entire call graph is
             // acyclic & proved terminating achieves unconditional Tier 0 termination
             // (independently proved from CFG + call-graph acyclicity; discharged_by_safety == false).
-            if v.progress.outcome == ProofStatus::Unproved && v.progress.premises.is_empty() {
+            if dependencies_terminate
+                && !raw.is_async
+                && raw.coroutines.is_empty()
+                && v.progress.outcome == ProofStatus::Unproved
+                && v.progress.premises.is_empty()
+            {
                 if let Ok(prog) =
                     crate::classify::build_progress_record(ProofStatus::Proved, Vec::new())
                 {
                     v.progress = prog;
+                    terminating.insert(name);
                 }
             }
             let extra = format!(
@@ -1052,6 +1101,21 @@ mod tests {
     }
 
     fn mk_report(crate_name: &str, fns: Vec<RawRustFunction>) -> RustExtractionReport {
+        let units = fns
+            .iter()
+            .enumerate()
+            .map(
+                |(function_index, raw)| contracts_frontend_rust::RustDefinition {
+                    function_index,
+                    id: format!("rustc:{}", raw.qualified_name),
+                    source_sha256: None,
+                    annotation: None,
+                    translation: contracts_frontend_rust::Translation::Unsupported {
+                        reason: String::new(),
+                    },
+                },
+            )
+            .collect();
         RustExtractionReport {
             schema_version: 1,
             kind: "rust-driver-extraction".into(),
@@ -1080,7 +1144,7 @@ mod tests {
                 proc_macros: Vec::new(),
                 missing_error_sources: Vec::new(),
             },
-            units: Vec::new(),
+            units,
         }
     }
 
@@ -1139,33 +1203,67 @@ mod tests {
         assert_eq!(acyclic_order(&graph), ["leaf", "caller"]);
     }
 
+    fn edges(calls: &[&str], drops: &[&str]) -> Value {
+        json!({
+            "is_acyclic": true,
+            "delegated_def_hashes": calls,
+            "closures": [],
+            "coroutine_bodies": [],
+            "drop_glue_info": {
+                "has_external_drop": false,
+                "local_drops": drops,
+                "local_drop_hashes": drops,
+            }
+        })
+    }
+
+    #[test]
+    fn same_display_path_does_not_discharge_another_definition_or_progress() {
+        let mut mir = edges(&["other_hash"], &[]);
+        mir["callee_qualified_names"] = json!(["leaf"]);
+        let mut report = mk_report(
+            "demo",
+            vec![mk_raw_fn("caller", mir), mk_raw_fn("leaf", edges(&[], &[]))],
+        );
+        let mut verdicts = vec![
+            mk_verdict(
+                "caller",
+                ProofStatus::Conditional,
+                Some(DELEGATED_BOUNDARY_ID),
+            ),
+            mk_verdict("leaf", ProofStatus::Proved, None),
+        ];
+        assert_eq!(
+            apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
+            0
+        );
+        report.extraction.functions[0].mir_safety["delegated_def_hashes"] = Value::Null;
+        assert_eq!(
+            apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
+            0
+        );
+        report.extraction.functions[0].mir_safety["delegated_def_hashes"] = json!(["h_leaf"]);
+        assert_eq!(
+            apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
+            1
+        );
+        assert_eq!(verdicts[0].progress.outcome, ProofStatus::Unproved);
+    }
+
     #[test]
     fn caller_first_chain_promotes_duplicates_but_never_extra_boundaries_or_cycles() {
         let report = mk_report(
             "demo",
             vec![
-                mk_raw_fn(
-                    "outer",
-                    json!({
-                        "is_acyclic": true,
-                        "closures": [{"mir_safety": {
-                            "is_acyclic": true, "callee_qualified_names": ["inner"]
-                        }}]
-                    }),
-                ),
-                mk_raw_fn(
-                    "inner",
-                    json!({
-                        "is_acyclic": true, "drop_glue_info": {"local_drops": ["drop"]}
-                    }),
-                ),
-                mk_raw_fn("drop", json!({"is_acyclic": true, "callees": ["leaf"]})),
-                mk_raw_fn(
-                    "recursive",
-                    json!({
-                        "is_acyclic": true, "drop_glue_info": {"local_drops": ["recursive"]}
-                    }),
-                ),
+                mk_raw_fn("outer", {
+                    let mut mir = edges(&[], &[]);
+                    mir["closures"] = json!([{"mir_safety": edges(&["h_inner"], &[])}]);
+                    mir
+                }),
+                mk_raw_fn("inner", edges(&[], &["h_drop"])),
+                mk_raw_fn("drop", edges(&["h_leaf"], &[])),
+                mk_raw_fn("leaf", edges(&[], &[])),
+                mk_raw_fn("recursive", edges(&[], &["h_recursive"])),
             ],
         );
         let candidate =
@@ -1185,6 +1283,7 @@ mod tests {
             mk_verdict("recursive", ProofStatus::Proved, None),
         ];
 
+        verdicts[5].progress.outcome = ProofStatus::Proved;
         assert_eq!(
             apply_workspace_call_graph_closure(&mut verdicts, &[&report]),
             4
@@ -1248,12 +1347,7 @@ mod tests {
             vec![
                 mk_raw_fn(
                     "crate_b::caller_pure",
-                    json!({
-                        "is_acyclic": true,
-                        "callee_qualified_names": ["crate_a::leaf", "core::num::NonZeroU16::get"],
-                        "verified_sysroot_callees": ["core::num::NonZeroU16::get"],
-                        "drop_glue_info": {"local_drops": ["crate_a::Handle::drop"], "has_external_drop": false}
-                    }),
+                    edges(&["h_crate_a::leaf"], &["h_crate_a::Handle::drop"]),
                 ),
                 mk_raw_fn(
                     "crate_b::caller_indirect",
