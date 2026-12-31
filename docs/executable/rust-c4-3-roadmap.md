@@ -11,10 +11,16 @@ beyond C-4 (`contracts exec rust` acyclic-leaf M2 translation validation).
 - Post-optimization LLVM IR partition observation (`CPP_CONTRACTS_RUST_LLVM=1` + `rust_m2::llvm`)
 - `.rlib` archive and ELF64 object inspection + x86-64 leaf decoding (`rust_m2::linkage` + `rust_m2::machine`)
 - Coroutine frame, LSDA unwind table, and atomic fence / coherence event extraction (`rust_m2::events`)
-- Honest non-promotion: eligible loop-free leaves receive `executable=conditional`, while
-  functions outside the translatable subset (vectorized loops, heap/allocator code, inlined
-  cross-crate async state machines, C FFI, dynamic linkage) remain explicitly
-  `executable=unproved` under `#341`.
+
+The `rust-m2-artifact-accounting-receipt` records an upper bound on the
+number of candidates to inspect. The bound is the smaller of the eligible
+MIR count and the larger of the LLVM and machine function counts. These
+observations provide no mapping between definitions and emitted instructions.
+The accounting certificate checks the totals. Every MIR entry remains
+`executable=unproved` under #341. The scorecard tracks the sum of each
+package’s minimum profile bound in `rust_m2_candidate_ceiling_per_profile_min`.
+This metric has a separate regression check and contributes zero to
+`l4_source_and_preservation`.
 
 ## Why Whole-Crate Preservation Cannot Be Done with Simple Leaf TV
 

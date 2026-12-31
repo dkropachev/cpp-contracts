@@ -319,6 +319,23 @@ pub fn run<W1: Write, W2: Write>(
         }))
     };
 
+    if let Some(matrix) = &matrix_val {
+        let receipts = match matrix["kind"].as_str() {
+            Some("rust-m2-matrix-bundle") => matrix["receipts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            Some("rust-m2-artifact-accounting-receipt") => std::slice::from_ref(matrix),
+            _ => &[],
+        };
+        for item in receipts {
+            if let Err(e) = crate::exec_cmd::validate_rust_accounting(item) {
+                let _ = writeln!(err, "contracts scorecard: invalid artifact accounting: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
+
     let mut project_name = args.project.clone();
     let mut language = args.lang.clone();
     let mut spec_richness = None;
