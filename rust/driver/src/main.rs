@@ -47,6 +47,7 @@ use rustc_span::{def_id::LocalDefId, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self, Command};
 
@@ -92,56 +93,120 @@ impl Json {
         }
     }
 
-    fn to_string(&self) -> String {
-        let mut out = String::new();
-        self.write_to(&mut out);
-        out
+    fn write_string(out: &mut impl Write, value: &str) -> io::Result<()> {
+        out.write_all(b"\"")?;
+        let bytes = value.as_bytes();
+        let mut start = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            // Only ASCII needs escaping, so every split is a UTF-8 boundary.
+            if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+                continue;
+            }
+            out.write_all(&bytes[start..i])?;
+            match byte {
+                b'"' => out.write_all(b"\\\"")?,
+                b'\\' => out.write_all(b"\\\\")?,
+                b'\n' => out.write_all(b"\\n")?,
+                b'\r' => out.write_all(b"\\r")?,
+                b'\t' => out.write_all(b"\\t")?,
+                _ => write!(out, "\\u{byte:04x}")?,
+            }
+            start = i + 1;
+        }
+        out.write_all(&bytes[start..])?;
+        out.write_all(b"\"")
     }
 
-    fn write_to(&self, out: &mut String) {
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
         match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Int(n) => out.push_str(&n.to_string()),
-            Json::Uint(n) => out.push_str(&n.to_string()),
-            Json::Str(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
+            Json::Null => out.write_all(b"null"),
+            Json::Bool(b) => out.write_all(if *b { b"true" } else { b"false" }),
+            Json::Int(n) => write!(out, "{n}"),
+            Json::Uint(n) => write!(out, "{n}"),
+            Json::Str(s) => Self::write_string(out, s),
             Json::Arr(items) => {
-                out.push('[');
+                out.write_all(b"[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_all(b",")?;
                     }
-                    item.write_to(out);
+                    item.write_to(out)?;
                 }
-                out.push(']');
+                out.write_all(b"]")
             }
             Json::Obj(map) => {
-                out.push('{');
+                out.write_all(b"{")?;
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_all(b",")?;
                     }
-                    Json::Str(k.clone()).write_to(out);
-                    out.push(':');
-                    v.write_to(out);
+                    Self::write_string(out, k)?;
+                    out.write_all(b":")?;
+                    v.write_to(out)?;
                 }
-                out.push('}');
+                out.write_all(b"}")
             }
         }
+    }
+
+    fn write_receipt(&self, writer: impl Write) -> io::Result<()> {
+        let mut out = io::BufWriter::with_capacity(64 * 1024, writer);
+        self.write_to(&mut out)?;
+        out.write_all(b"\n")?;
+        // A failed flush must prevent publication of the temporary file.
+        out.flush()
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn compact_receipt_preserves_order_escapes_and_integer_widths() {
+        let payload = Json::obj(vec![
+            ("z", Json::Arr(vec![Json::Int(i128::MIN), Json::Uint(u128::MAX)])),
+            ("a\"", Json::Arr(vec![
+                Json::Null, Json::Bool(true), Json::Bool(false),
+                Json::Str("λ\\\n\r\t\x00\x08\x0c\x1f🦀".into()), Json::obj(vec![]),
+            ])),
+        ]);
+        let mut bytes = Vec::new();
+        payload.write_receipt(&mut bytes).unwrap();
+        let expected = concat!(
+            r#"{"a\"":[null,true,false,"λ\\\n\r\t\u0000\u0008\u000c\u001f🦀",{}],"#,
+            r#""z":[-170141183460469231731687303715884105728,340282366920938463463374607431768211455]}"#,
+            "\n",
+        );
+        assert_eq!(bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn receipt_propagates_flush_errors() {
+        struct FailFlush;
+        impl Write for FailFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush failed"))
+            }
+        }
+        assert_eq!(Json::Null.write_receipt(FailFlush).unwrap_err().to_string(), "flush failed");
+    }
+
+    #[test]
+    fn long_strings_and_short_writes() {
+        let value = "α".repeat(70_000);
+        let mut bytes = Vec::new();
+        let payload = Json::Str(value.clone());
+        payload.write_receipt(&mut bytes).unwrap();
+        assert_eq!(bytes, format!("\"{value}\"\n").as_bytes());
+        assert_eq!(
+            payload.write_receipt(&mut [0u8; 8][..]).unwrap_err().kind(),
+            io::ErrorKind::WriteZero,
+        );
     }
 }
 
@@ -5413,7 +5478,8 @@ impl Callbacks for ExtractCallbacks {
             let _ = fs::create_dir_all(parent);
         }
         let tmp = self.out_path.with_extension("json.tmp");
-        if let Err(err) = fs::write(&tmp, payload.to_string() + "\n") {
+        let written = fs::File::create(&tmp).and_then(|file| payload.write_receipt(file));
+        if let Err(err) = written {
             eprintln!("cpp-contracts-rustc-driver: failed to write extraction output: {err}");
             process::exit(2);
         }

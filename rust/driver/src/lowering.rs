@@ -498,7 +498,13 @@ fn inline_sites<'tcx>(tcx: TyCtxt<'tcx>, selected: ty::Instance<'tcx>) -> (Json,
             }
         }
     }
-    sites.sort_by_cached_key(Json::to_string);
-    inventory.sort_by_cached_key(Json::to_string);
+    // Keep the same lexicographic order as the compact JSON text.
+    let sort_key = |value: &Json| {
+        let mut bytes = Vec::new();
+        value.write_to(&mut bytes).expect("writing JSON to Vec");
+        bytes
+    };
+    sites.sort_by_cached_key(sort_key);
+    inventory.sort_by_cached_key(sort_key);
     (Json::Arr(inventory), Json::Arr(sites))
 }
