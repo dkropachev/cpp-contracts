@@ -317,6 +317,7 @@ fn test_project(tmp: &TempDir) -> (AnTTRunner, AnTTProjectInput) {
     // Valid mock `antt` emitting a real-format `.oantt` with ATB2 magic and 0 axioms/holes.
     let antt_script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
+  echo version >> "$0.versions"
   echo "antt 0.0.0 (mock-test)"
   exit 0
 fi
@@ -404,6 +405,75 @@ fn project_cache_shares_only_identical_successes_within_one_run() {
     runner.verify_project(&input).unwrap();
     runner.verify_project(&input).unwrap();
     assert_eq!(checks(), 9);
+    // Every actual check, including failures, runs its own version probe.
+    let versions = fs::read_to_string(tmp.path().join("mock-antt.versions")).unwrap();
+    assert_eq!(versions.lines().count(), checks());
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_binary_probes_retry_errors_and_reject_tool_replacement() {
+    let tmp = TempDir::new().unwrap();
+    let (runner, mut input) = test_project(&tmp);
+    let shared = runner.clone().with_project_cache();
+    let core = &runner.toolchain().antt_core_bin;
+    let saved = tmp.path().join("saved-core");
+    fs::rename(core, &saved).unwrap();
+    assert!(matches!(
+        shared.verify_project(&input),
+        Err(AnTTError::Schema(_))
+    ));
+    fs::rename(&saved, core).unwrap();
+    let original = shared.verify_project(&input).unwrap();
+
+    input.files.get_mut("src/Lib.antt").unwrap().push('\n');
+    fs::rename(core, &saved).unwrap();
+    symlink(&saved, core).unwrap();
+    assert!(matches!(
+        shared.verify_project(&input),
+        Err(AnTTError::Schema(_))
+    ));
+    fs::remove_file(core).unwrap();
+    fs::copy(&saved, core).unwrap();
+    fs::write(core, fs::read_to_string(core).unwrap().replace("42", "43")).unwrap();
+    assert!(matches!(
+        shared.verify_project(&input),
+        Err(AnTTError::Toolchain(reason)) if reason.contains("executable changed")
+    ));
+
+    let expected = sha256_file(core).unwrap();
+    assert_ne!(expected, original.tools.antt_core_sha256);
+    let digest = |runner: &AnTTRunner, input: &AnTTProjectInput| {
+        runner.verify_project(input).unwrap().tools.antt_core_sha256
+    };
+    assert_eq!(
+        digest(&shared.clone().with_project_cache(), &input),
+        expected
+    );
+    assert_eq!(digest(&runner, &input), expected);
+    input.extra_mounts.insert("extra".into(), tmp.path().into());
+    assert_eq!(digest(&shared, &input), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_check_rejects_edits_during_verification() {
+    let tmp = TempDir::new().unwrap();
+    let (runner, input) = test_project(&tmp);
+    let core = &runner.toolchain().antt_core_bin;
+    let script = fs::read_to_string(core).unwrap();
+    fs::write(
+        core,
+        script.replace("exit 0", "echo '# changed' >> \"$0\"\nexit 0"),
+    )
+    .unwrap();
+    let shared = runner.with_project_cache();
+    for _ in 0..2 {
+        assert!(matches!(
+            shared.verify_project(&input),
+            Err(AnTTError::Toolchain(reason)) if reason.contains("executable changed")
+        ));
+    }
 }
 
 #[cfg(unix)]
@@ -422,6 +492,13 @@ fn runner_end_to_end_with_mock_tools_and_adversarial_rejection() {
     let mut tampered = receipt.clone();
     tampered.allow_axioms_used = true;
     assert!(tampered.verify_integrity().is_err());
+
+    let mut stale = receipt.clone();
+    stale.tools.antt_version.push_str(" changed");
+    assert!(matches!(
+        stale.verify_integrity(),
+        Err(AnTTError::ReceiptIntegrity(reason)) if reason.contains("receipt_sha256 mismatch")
+    ));
 
     // Axiom-injected source is blocked BEFORE running mock binaries!
     let mut bad_input = AnTTProjectInput::new("obligations");

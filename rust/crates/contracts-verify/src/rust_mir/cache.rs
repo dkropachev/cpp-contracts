@@ -25,6 +25,7 @@ use contracts_schema::{
     reject_symlink_ancestors, ProofStatus,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,10 +71,10 @@ impl RustMirCacheStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RustMirCacheEntry {
+struct RustMirCacheEntry<K = String, V = TargetVerdict> {
     schema_version: u32,
-    cache_key: String,
-    verdict: TargetVerdict,
+    cache_key: K,
+    verdict: V,
     record_sha256: String,
 }
 
@@ -84,12 +85,12 @@ struct RustMirCacheEntryPayload<'a> {
     verdict: &'a TargetVerdict,
 }
 
-impl RustMirCacheEntry {
+impl<K: AsRef<str>, V: Borrow<TargetVerdict>> RustMirCacheEntry<K, V> {
     fn compute_sha256(&self) -> Result<String, VerifyError> {
         let payload = RustMirCacheEntryPayload {
-            cache_key: &self.cache_key,
+            cache_key: self.cache_key.as_ref(),
             schema_version: self.schema_version,
-            verdict: &self.verdict,
+            verdict: self.verdict.borrow(),
         };
         Ok(canonical_json_sha256(&payload)?)
     }
@@ -101,7 +102,7 @@ struct RustMirCacheKeyPayload<'a> {
     boundary_registry_sha256: &'a str,
     crate_name: &'a str,
     debug_assertions: bool,
-    extra_cfgs: Vec<(&'a str, Option<&'a str>)>,
+    extra_cfgs: &'a [(&'a str, Option<&'a str>)],
     library_manifest_sha256: &'a str,
     opt_level: &'a str,
     overflow_checks: bool,
@@ -114,6 +115,16 @@ struct RustMirCacheKeyPayload<'a> {
     target_triple: &'a str,
     toolchain_digest: &'a str,
     translation_sha256: &'a str,
+}
+
+pub(super) fn non_feature_cfgs(report: &RustExtractionReport) -> Vec<(&str, Option<&str>)> {
+    report
+        .extraction
+        .cfg
+        .iter()
+        .filter(|(k, _)| k != "feature")
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect()
 }
 
 /// Fail-closed, thread-safe content-addressed cache for Rust MIR verification verdicts.
@@ -174,6 +185,15 @@ impl RustMirProofCache {
         def: &RustDefinition,
         report: &RustExtractionReport,
     ) -> Result<String, VerifyError> {
+        self.compute_key_with_cfgs(def, report, &non_feature_cfgs(report))
+    }
+
+    pub(super) fn compute_key_with_cfgs(
+        &self,
+        def: &RustDefinition,
+        report: &RustExtractionReport,
+        extra_cfgs: &[(&str, Option<&str>)],
+    ) -> Result<String, VerifyError> {
         let raw = report.extraction.functions.get(def.function_index).ok_or_else(|| {
             VerifyError::RustMir(format!(
                 "definition `{}` references out-of-bounds function index {}",
@@ -228,13 +248,6 @@ impl RustMirProofCache {
         let raw_function_sha256 = canonical_json_sha256(&norm_raw)?;
         let translation_sha256 = canonical_json_sha256(&norm_translation)?;
         let annotation_sha256 = canonical_json_sha256(&def.annotation)?;
-        let extra_cfgs: Vec<(&str, Option<&str>)> = report
-            .extraction
-            .cfg
-            .iter()
-            .filter(|(k, _)| k != "feature")
-            .map(|(k, v)| (k.as_str(), v.as_deref()))
-            .collect();
         let payload = RustMirCacheKeyPayload {
             annotation_sha256: &annotation_sha256,
             boundary_registry_sha256: &self.boundary_registry_sha256,
@@ -297,6 +310,8 @@ impl RustMirProofCache {
                 path.display()
             ))
         })?;
+        // TargetVerdict::deserialize validates the verdict and any AnTT receipt.
+        // The cache-specific checks below cover the enclosing record separately.
         let entry: RustMirCacheEntry = serde_json::from_str(&text).map_err(|e| {
             VerifyError::IntegrityViolation(format!(
                 "corrupt Rust MIR cache entry `{}`: {e}",
@@ -337,10 +352,6 @@ impl RustMirProofCache {
                 path.display()
             )));
         }
-        validate_target_verdict(&entry.verdict)?;
-        if let Some(ref receipt) = entry.verdict.antt_receipt {
-            receipt.verify_integrity()?;
-        }
         Ok(Some(entry.verdict))
     }
 
@@ -350,9 +361,6 @@ impl RustMirProofCache {
             return Ok(());
         }
         validate_target_verdict(verdict)?;
-        if let Some(ref receipt) = verdict.antt_receipt {
-            receipt.verify_integrity()?;
-        }
         let path = self.entry_path(key)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -365,8 +373,8 @@ impl RustMirProofCache {
         }
         let mut entry = RustMirCacheEntry {
             schema_version: RUST_MIR_CACHE_SCHEMA_VERSION,
-            cache_key: key.to_string(),
-            verdict: verdict.clone(),
+            cache_key: key,
+            verdict,
             record_sha256: String::new(),
         };
         entry.record_sha256 = entry.compute_sha256()?;

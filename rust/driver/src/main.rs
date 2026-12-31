@@ -80,9 +80,11 @@ impl Json {
     fn number_nodes(&mut self, next: &mut usize) {
         match self {
             Json::Obj(map) => {
-                if map.contains_key("op") && map.contains_key("id") {
-                    map.insert("id".into(), Json::Str(format!("m{next}")));
-                    *next += 1;
+                if map.contains_key("op") {
+                    if let Some(id) = map.get_mut("id") {
+                        *id = Json::Str(format!("m{next}"));
+                        *next += 1;
+                    }
                 }
                 for value in map.values_mut() { value.number_nodes(next); }
             }
@@ -179,6 +181,31 @@ mod receipt_tests {
             "\n",
         );
         assert_eq!(bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn numbering_distinguishes_cloned_nodes_and_keeps_slot_references() {
+        let node = Json::obj(vec![
+            ("id", Json::Str(String::new())),
+            ("op", Json::Str("literal".into())),
+        ]);
+        let mut nodes = Json::Arr(vec![
+            node.clone(),
+            Json::obj(vec![("id", Json::Str("p0".into()))]),
+            Json::obj(vec![
+                ("op", Json::Str("call-result".into())),
+                ("slot", Json::Str("m7".into())),
+            ]),
+            node,
+        ]);
+        nodes.number_nodes(&mut 0);
+        let mut bytes = Vec::new();
+        nodes.write_to(&mut bytes).unwrap();
+        assert_eq!(bytes, concat!(
+            r#"[{"id":"m0","op":"literal"},{"id":"p0"},"#,
+            r#"{"op":"call-result","slot":"m7"},"#,
+            r#"{"id":"m1","op":"literal"}]"#,
+        ).as_bytes());
     }
 
     #[test]
@@ -642,7 +669,14 @@ struct MirLowerer<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
-    fn fresh_id(&mut self) -> String {
+    // number_nodes assigns final IDs after lowering can duplicate or discard
+    // nodes. Still reserve each position because call slots share this counter.
+    fn pending_id(&mut self) -> String {
+        self.next_id += 1;
+        String::new()
+    }
+
+    fn fresh_slot(&mut self) -> String {
         let id = format!("m{}", self.next_id);
         self.next_id += 1;
         id
@@ -661,14 +695,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         let Json::Obj(ref node) = yes else { unreachable!() };
         let ty = node["type"].clone();
         let condition = Json::obj(vec![
-            ("id", Json::Str(self.fresh_id())),
+            ("id", Json::Str(self.pending_id())),
             ("op", Json::Str("binary".into())),
             ("source", span_to_json(self.tcx, span)),
             ("type", bool_ty.clone()),
             ("operator", Json::Str("==".into())),
             ("left", index.clone()),
             ("right", Json::obj(vec![
-                ("id", Json::Str(self.fresh_id())),
+                ("id", Json::Str(self.pending_id())),
                 ("op", Json::Str("literal".into())),
                 ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
                 ("source", span_to_json(self.tcx, span)),
@@ -683,7 +717,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
         ]);
         Json::obj(vec![
-            ("id", Json::Str(self.fresh_id())),
+            ("id", Json::Str(self.pending_id())),
             ("op", Json::Str("conditional".into())),
             ("type", ty),
             ("source", span_to_json(self.tcx, span)),
@@ -858,7 +892,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     if let Some(SymVal::CheckedTuple { op, left, right, ty, span: tspan, guarded }) = env.get(&place.local) {
                         if field_idx.index() == 0 && *guarded {
                             return Ok(Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("binary".into())),
                                 ("source", span_to_json(self.tcx, *tspan)),
                                 ("type", ty.clone()),
@@ -899,7 +933,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
         }
         if let Some((param_id, param_ty)) = self.param_map.get(&place.local).cloned() {
-            let id = self.fresh_id();
+            let id = self.pending_id();
             return Ok(Json::obj(vec![
                 ("id", Json::Str(id)),
                 ("op", Json::Str("parameter".into())),
@@ -927,7 +961,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         };
         match (ty.kind(), val) {
             (TyKind::Bool, Some(bits)) => Ok(Json::obj(vec![
-                ("id", Json::Str(self.fresh_id())),
+                ("id", Json::Str(self.pending_id())),
                 ("op", Json::Str("literal".into())),
                 ("source", span_to_json(self.tcx, span)),
                 ("type", ty_to_json(self.tcx, ty)),
@@ -936,7 +970,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             (TyKind::Int(kind), Some(bits)) => {
                 let value = signed_value(self.tcx, *kind, bits);
                 Ok(Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("literal".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ty_to_json(self.tcx, ty)),
@@ -944,14 +978,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ]))
             }
             (TyKind::Uint(_), Some(bits)) => Ok(Json::obj(vec![
-                ("id", Json::Str(self.fresh_id())),
+                ("id", Json::Str(self.pending_id())),
                 ("op", Json::Str("literal".into())),
                 ("source", span_to_json(self.tcx, span)),
                 ("type", ty_to_json(self.tcx, ty)),
                 ("value", Json::Uint(bits)),
             ])),
             (_, Some(bits)) if enum_output(self.tcx, ty).is_some() => Ok(Json::obj(vec![
-                ("id", Json::Str(self.fresh_id())),
+                ("id", Json::Str(self.pending_id())),
                 ("op", Json::Str("literal".into())),
                 ("source", span_to_json(self.tcx, span)),
                 ("type", output_type(self.tcx, ty)),
@@ -1059,7 +1093,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 };
                 let bits = def.discriminant_for_variant(self.tcx, variant).val;
                 Ok(SymVal::Expr(Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("literal".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", output_type(self.tcx, target_ty)),
@@ -1076,7 +1110,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 let v_idx = variant.index();
                 let (bits, _, _) = info.variants.get(v_idx).ok_or("invalid enum variant")?;
                 let tag = Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("literal".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ty_to_json(self.tcx, info.discr_ty)),
@@ -1094,7 +1128,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 .ok_or("missing tagged enum payload operand")?;
                             self.eval_operand(op, env, span)?
                         } else {
-                            let id = self.fresh_id();
+                            let id = self.pending_id();
                             default_scalar_literal(self.tcx, *pty, id, span)
                         };
                         payload_fields.push((vname.clone(), val));
@@ -1127,7 +1161,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     payload_fields.push((fname, val));
                 }
                 let tag = Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("literal".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
@@ -1260,7 +1294,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 let ty_j = ty_to_json(self.tcx, target_ty);
                 if matches!(target_ty.kind(), TyKind::Bool) {
                     Ok(SymVal::Expr(Json::obj(vec![
-                        ("id", Json::Str(self.fresh_id())),
+                        ("id", Json::Str(self.pending_id())),
                         ("op", Json::Str("unary".into())),
                         ("source", span_to_json(self.tcx, span)),
                         ("type", ty_j.clone()),
@@ -1281,14 +1315,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     let width = kind.bit_width().unwrap_or(self.tcx.data_layout.pointer_size().bits());
                     let source = span_to_json(self.tcx, span);
                     let mask = Json::obj(vec![
-                        ("id", Json::Str(self.fresh_id())),
+                        ("id", Json::Str(self.pending_id())),
                         ("op", Json::Str("literal".into())),
                         ("source", source.clone()),
                         ("type", ty_j.clone()),
                         ("value", Json::Uint(u128::MAX >> (128 - width))),
                     ]);
                     Ok(SymVal::Expr(Json::obj(vec![
-                        ("id", Json::Str(self.fresh_id())),
+                        ("id", Json::Str(self.pending_id())),
                         ("op", Json::Str("binary".into())),
                         ("source", source),
                         ("type", ty_j.clone()),
@@ -1311,7 +1345,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 let operand = self.eval_operand(op, env, span)?;
                 let ty = ty_to_json(self.tcx, target_ty);
                 Ok(SymVal::Expr(Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("unary".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ty.clone()),
@@ -1369,7 +1403,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         // With overflow checking rustc emits *WithOverflow and a separate assert.
                         // A plain integer operation computes the low bits of the result.
                         Ok(SymVal::Expr(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_j.clone()),
@@ -1401,7 +1435,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let ty = ty_to_json(self.tcx, target_ty);
                         Ok(SymVal::Expr(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty.clone()),
@@ -1439,7 +1473,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let ty_j = ty_to_json(self.tcx, target_ty);
                         Ok(SymVal::Expr(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_j.clone()),
@@ -1466,7 +1500,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) && matches!(dest_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
                     let inner = self.eval_operand(op, env, span)?;
                     Ok(SymVal::Expr(Json::obj(vec![
-                        ("id", Json::Str(self.fresh_id())),
+                        ("id", Json::Str(self.pending_id())),
                         ("op", Json::Str("convert".into())),
                         ("source", span_to_json(self.tcx, span)),
                         ("type", ty_to_json(self.tcx, *dest_ty)),
@@ -1609,7 +1643,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 };
                                 let bits = def.discriminant_for_variant(self.tcx, variant).val;
                                 local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
-                                    ("id", Json::Str(self.fresh_id())),
+                                    ("id", Json::Str(self.pending_id())),
                                     ("op", Json::Str("literal".into())),
                                     ("source", span_to_json(self.tcx, stmt.source_info.span)),
                                     ("type", output_type(self.tcx, target_ty)),
@@ -1622,7 +1656,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     if *place == Place::from(mir::RETURN_PLACE) && target_ty.is_unit()
                         && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
                         local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, stmt.source_info.span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
@@ -1684,7 +1718,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     (self.eval_place(&ret_place, &local_env, term.source_info.span)?, None)
                 };
                 let mut result = vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("return".into())),
                     ("source", span_to_json(self.tcx, term.source_info.span)),
                     ("type", output_type(self.tcx, self.body.return_ty())),
@@ -1765,14 +1799,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             _ => Json::Uint(bits),
                         };
                         let condition = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
                             ("operator", Json::Str("==".into())),
                             ("left", value.clone()),
                             ("right", Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("literal".into())),
                                 ("type", ty_to_json(self.tcx, discr_ty)),
                                 ("source", span_to_json(self.tcx, span)),
@@ -1787,7 +1821,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                         ]);
                         cases = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("if".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", output_type(self.tcx, self.body.return_ty())),
@@ -1831,7 +1865,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     };
                     let else_stmt = self.lower_block(else_bb, local_env, visiting)?;
                     Ok(Json::obj(vec![
-                        ("id", Json::Str(self.fresh_id())),
+                        ("id", Json::Str(self.pending_id())),
                         ("op", Json::Str("if".into())),
                         ("source", span_to_json(self.tcx, term.source_info.span)),
                         ("type", output_type(self.tcx, self.body.return_ty())),
@@ -1858,7 +1892,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         *guarded = true;
                         Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("fits".into())),
                             ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
                             ("source", span_to_json(self.tcx, term.source_info.span)),
@@ -1876,7 +1910,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let test = self.eval_operand(cond, &local_env, term.source_info.span)?;
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("unary".into())),
                             ("source", span_to_json(self.tcx, term.source_info.span)),
                             ("type", bool_ty.clone()),
@@ -1895,7 +1929,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 };
                 let next = self.lower_block(*target, local_env, visiting)?;
                 Ok(Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("assert".into())),
                     ("source", span_to_json(self.tcx, term.source_info.span)),
                     ("type", output_type(self.tcx, self.body.return_ty())),
@@ -1930,7 +1964,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         self.cleanups.push(ownership::destroy(self.tcx, &mut local_env, owner, term.source_info.span, true)?);
                         if !destination.projection.is_empty() { return Err("projected drop destination".into()); }
                         local_env.insert(destination.local, SymVal::Expr(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, term.source_info.span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
@@ -1986,14 +2020,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         let zero = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
                             ("value", Json::Uint(0)),
                         ]);
                         let eq = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
@@ -2020,14 +2054,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let length = Self::slice_length(&args[0].node, &local_env)?;
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         let zero = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
                             ("value", Json::Uint(0)),
                         ]);
                         let eq = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
@@ -2083,14 +2117,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         let eq = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
                             ("operator", Json::Str("==".into())),
                             ("left", tag_expr),
                             ("right", Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("literal".into())),
                                 ("source", span_to_json(self.tcx, span)),
                                 ("type", tag_ty),
@@ -2144,14 +2178,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         let cond = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
                             ("operator", Json::Str("==".into())),
                             ("left", tag_expr),
                             ("right", Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("literal".into())),
                                 ("source", span_to_json(self.tcx, span)),
                                 ("type", tag_ty),
@@ -2167,7 +2201,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         ]);
                         let dest_ty = output_type(self.tcx, self.body.local_decls[destination.local].ty);
                         let expr = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("conditional".into())),
                             ("type", dest_ty),
                             ("source", span_to_json(self.tcx, span)),
@@ -2192,20 +2226,20 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let discr_j = ty_to_json(self.tcx, info.discr_ty);
                         let (b0, b1) = (info.variants[0].0, info.variants[1].0);
                         let tag = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("conditional".into())),
                             ("type", discr_j.clone()),
                             ("source", span_to_json(self.tcx, span)),
                             ("condition", cond),
                             ("then", Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("literal".into())),
                                 ("source", span_to_json(self.tcx, span)),
                                 ("type", discr_j.clone()),
                                 ("value", discriminant_json(self.tcx, dest_ty, b1)),
                             ])),
                             ("else", Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("literal".into())),
                                 ("source", span_to_json(self.tcx, span)),
                                 ("type", discr_j),
@@ -2229,14 +2263,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let span = term.source_info.span;
                         let secs = self.eval_operand(&args[0].node, &local_env, span)?;
                         let nanos = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.u32)),
                             ("value", Json::Uint(0)),
                         ]);
                         let tag = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
@@ -2262,7 +2296,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 let rhs = self.eval_operand(&args[1].node, &local_env, term.source_info.span)?;
                                 let ty_j = ty_to_json(self.tcx, dest_ty);
                                 let expr = Json::obj(vec![
-                                    ("id", Json::Str(self.fresh_id())),
+                                    ("id", Json::Str(self.pending_id())),
                                     ("op", Json::Str("binary".into())),
                                     ("source", span_to_json(self.tcx, term.source_info.span)),
                                     ("type", ty_j.clone()),
@@ -2323,7 +2357,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             let rhs = eval_ref_scalar(self, &args[1].node, span)?;
                             let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                             let expr = Json::obj(vec![
-                                ("id", Json::Str(self.fresh_id())),
+                                ("id", Json::Str(self.pending_id())),
                                 ("op", Json::Str("binary".into())),
                                 ("source", span_to_json(self.tcx, span)),
                                 ("type", bool_ty.clone()),
@@ -2358,7 +2392,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         let op_str = if callee_path.ends_with("::min") { "<=" } else { ">=" };
                         let cond = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("binary".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", bool_ty.clone()),
@@ -2374,7 +2408,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                         ]);
                         let expr = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("conditional".into())),
                             ("type", dest_ty),
                             ("source", span_to_json(self.tcx, span)),
@@ -2402,7 +2436,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let inner = self.eval_operand(&args[0].node, &local_env, span)?;
                         let dest_ty = self.body.local_decls[destination.local].ty;
                         let expr = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("convert".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, dest_ty)),
@@ -2428,7 +2462,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             return Err("projected call result requires an effect model".into());
                         }
                         let span = term.source_info.span;
-                        let slot = self.fresh_id();
+                        let slot = self.fresh_slot();
                         let ty = output_type(self.tcx, self.body.local_decls[destination.local].ty);
                         let values = args
                             .iter()
@@ -2483,14 +2517,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let ret_ty = self.body.return_ty();
                         let ret_j = output_type(self.tcx, ret_ty);
                         let mut ret_entries = vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("return".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ret_j.clone()),
                             (
                                 "value",
                                 Json::obj(vec![
-                                    ("id", Json::Str(self.fresh_id())),
+                                    ("id", Json::Str(self.pending_id())),
                                     ("op", Json::Str("literal".into())),
                                     ("source", span_to_json(self.tcx, span)),
                                     ("type", ret_j.clone()),
@@ -2507,7 +2541,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             rf.push((
                                 "tag".to_string(),
                                 Json::obj(vec![
-                                    ("id", Json::Str(self.fresh_id())),
+                                    ("id", Json::Str(self.pending_id())),
                                     ("op", Json::Str("literal".into())),
                                     ("source", span_to_json(self.tcx, span)),
                                     ("type", ret_j.clone()),
@@ -2519,7 +2553,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 rf.push((
                                     fname,
                                     Json::obj(vec![
-                                        ("id", Json::Str(self.fresh_id())),
+                                        ("id", Json::Str(self.pending_id())),
                                         ("op", Json::Str("literal".into())),
                                         ("source", span_to_json(self.tcx, span)),
                                         ("type", fj),
@@ -2538,14 +2572,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         }
                         let ret_stmt = Json::obj(ret_entries);
                         let false_lit = Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
                             ("value", Json::Bool(false)),
                         ]);
                         Ok(Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("assert".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ret_j),
@@ -2588,14 +2622,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     _ => Json::Uint(0),
                 };
                 let ret_stmt = Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("return".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ret_j.clone()),
                     (
                         "value",
                         Json::obj(vec![
-                            ("id", Json::Str(self.fresh_id())),
+                            ("id", Json::Str(self.pending_id())),
                             ("op", Json::Str("literal".into())),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ret_j.clone()),
@@ -2604,14 +2638,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ),
                 ]);
                 let false_lit = Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("literal".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
                     ("value", Json::Bool(false)),
                 ]);
                 Ok(Json::obj(vec![
-                    ("id", Json::Str(self.fresh_id())),
+                    ("id", Json::Str(self.pending_id())),
                     ("op", Json::Str("assert".into())),
                     ("source", span_to_json(self.tcx, span)),
                     ("type", ret_j),
@@ -4218,20 +4252,34 @@ fn is_compiler_exhaustive_unreachable<'tcx>(
     })
 }
 
+struct BodyFacts {
+    has_unsafe_block: bool,
+    has_uninhabited_param: bool,
+}
+
+impl BodyFacts {
+    fn collect<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId, body: &Body<'tcx>) -> Self {
+        Self {
+            has_unsafe_block: body_contains_unsafe(tcx, local_def_id),
+            has_uninhabited_param: body
+                .args_iter()
+                .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty)),
+        }
+    }
+}
+
 fn extract_mir_safety<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
     body: &Body<'tcx>,
+    facts: BodyFacts,
     contract_docs: &[String],
     sysroot_cache: &mut HashMap<rustc_span::def_id::DefId, bool>,
     extern_contracts: &safety_analysis::ExternContractTable,
 ) -> Json {
     use std::collections::{BTreeSet, VecDeque};
 
-    let has_unsafe_block = body_contains_unsafe(tcx, local_def_id);
-    let has_uninhabited_param = body
-        .args_iter()
-        .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty));
+    let BodyFacts { has_unsafe_block, has_uninhabited_param } = facts;
     let typing_env = ty::TypingEnv::post_analysis(tcx, local_def_id);
     let exit_states = analyze_mir_intervals(tcx, local_def_id, body, contract_docs);
     let is_acyclic = safety_analysis::cfg_is_acyclic(body);
@@ -4483,10 +4531,12 @@ fn extract_mir_safety<'tcx>(
                     ("missing", Json::Bool(true)),
                 ])
             } else {
+                let body = mir.borrow();
                 let child = extract_mir_safety(
                     tcx,
                     local,
-                    &mir.borrow(),
+                    &body,
+                    BodyFacts::collect(tcx, local, &body),
                     &[],
                     sysroot_cache,
                     extern_contracts,
@@ -5225,9 +5275,7 @@ fn extract_function<'tcx>(
     // An async constructor alone does not describe calls in the future's poll body.
     let mut deps_json = collect_all_callees(tcx, &body);
 
-    let has_uninhabited_param = body
-        .args_iter()
-        .any(|arg| ty_is_trivially_uninhabited(tcx, body.local_decls[arg].ty));
+    let facts = BodyFacts::collect(tcx, local_def_id, &body);
     if is_async {
         extraction_status = "unsupported";
         unsupported_reason = Some("async functions are outside the scalar fragment".into());
@@ -5237,11 +5285,11 @@ fn extract_function<'tcx>(
     } else if is_generic {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
-    } else if has_uninhabited_param {
+    } else if facts.has_uninhabited_param {
         extraction_status = "unsupported";
         unsupported_reason = Some("uninhabited parameter types are verified via structural vacuous totality".into());
     } else {
-        if body_contains_unsafe(tcx, local_def_id) {
+        if facts.has_unsafe_block {
             extraction_status = "unsupported";
             unsupported_reason = Some("unsafe block inside function body is outside the scalar fragment".into());
 
@@ -5281,7 +5329,7 @@ fn extract_function<'tcx>(
                         }
                     }
                     body_json = Json::obj(vec![
-                        ("id", Json::Str("m0".into())),
+                        ("id", Json::Str(String::new())),
                         ("op", Json::Str("scope".into())),
                         ("source", span_to_json(tcx, span)),
                         ("type", ret_ty_json.clone()),
@@ -5327,7 +5375,7 @@ fn extract_function<'tcx>(
         ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("reader_paths", reader::inspect(tcx, sig, &body).unwrap_or(Json::Null)),
         ("effects", effects::inspect(tcx, &body).unwrap_or(Json::Null)),
-        ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
+        ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !facts.has_unsafe_block {
             Json::obj(vec![
                 ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
                 ("mir", lowering::stage(tcx, &body, MIR_STAGE).unwrap_or(Json::Null)),
@@ -5335,7 +5383,7 @@ fn extract_function<'tcx>(
         } else {
             Json::Null
         }),
-        ("exits", if exits && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
+        ("exits", if exits && !is_unsafe && !is_generic && !is_async && !facts.has_unsafe_block {
             effects::exits(tcx, &body).unwrap_or(Json::Null)
         } else {
             Json::Null
@@ -5357,6 +5405,7 @@ fn extract_function<'tcx>(
                 tcx,
                 local_def_id,
                 &body,
+                facts,
                 &contracts,
                 sysroot_cache,
                 extern_contracts,

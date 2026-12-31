@@ -214,9 +214,12 @@ impl Selection {
             let plan = build_driver_plan(&cfg, driver.clone(), output, nonce)
                 .map_err(|e| e.to_string())?;
             let report = execute_driver_plan(&plan, profile).map_err(|e| format!("{name}: {e}"))?;
+            let published = report
+                .inventory_artifact()
+                .map_err(|e| format!("{name}: {e}"))?;
             let artifact = format!("rustc-{tag}.json");
             manager
-                .add_artifact(&artifact, &report)
+                .add_artifact(&artifact, &published)
                 .map_err(|e| e.to_string())?;
             let translated = report
                 .units
@@ -224,8 +227,17 @@ impl Selection {
                 .filter(|row| matches!(&row.translation, Translation::Shared { .. }))
                 .count();
             count += report.units.len();
-            rows.insert(name,json!({"artifact":artifact, "fingerprint":report.fingerprint, "functions":report.units.len(),
-                "translated":translated,"unsupported":report.units.len()-translated,"proof_status":report.proof_status}));
+            rows.insert(
+                name,
+                json!({
+                    "artifact": artifact,
+                    "fingerprint": published.fingerprint(),
+                    "functions": report.units.len(),
+                    "translated": translated,
+                    "unsupported": report.units.len() - translated,
+                    "proof_status": report.proof_status,
+                }),
+            );
         }
         Ok((count, json!(rows)))
     }

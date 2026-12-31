@@ -20,15 +20,11 @@ use contracts_frontend_rust::{ContractMetadata, RawRustFunction};
 use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
 use serde_json::Value;
 
-use crate::classify::{
-    attach_registry_boundaries, build_progress_record, classify_with_boundaries,
-};
+use super::source::MirBatch;
+use crate::classify::{build_progress_record, classify_with_boundaries};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
-use crate::model::{
-    ActiveBoundary, ObligationSpec, ScalarExpr, TargetVerdict, VerificationDomain,
-    VerificationTarget,
-};
+use crate::model::{ActiveBoundary, TargetVerdict, VerificationDomain};
 use crate::stateful::{verify_opaque_sibling_field_frame, OpaqueSiblingFieldSpec};
 
 /// Canonical identifier for each of the 7 `#499` functional specification families.
@@ -1101,32 +1097,9 @@ fn functional_verdict_to_target<E: AnTTExecutor>(
     fv: FunctionalVerdict,
     raw: &RawRustFunction,
     domain: VerificationDomain,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> TargetVerdict {
-    let mut active_boundaries = fv.active_boundaries;
-    if let Some((reg, repo_root)) = engine.boundaries() {
-        let probe = VerificationTarget {
-            id: fv.target_id.clone(),
-            qualified_name: raw.qualified_name.clone(),
-            source_file: raw.source.begin.file.clone(),
-            domain,
-            annotation_status: AnnotationStatus::Ready,
-            obligation: ObligationSpec::ScalarEval {
-                expr: ScalarExpr::Literal { value: 0 },
-                env_default: 0,
-                expected: 0,
-                guard_expr: None,
-            },
-            active_boundaries: Vec::new(),
-            internal_dependencies: Vec::new(),
-            async_progress: None,
-        };
-        for b in attach_registry_boundaries(&probe, reg, repo_root) {
-            if !active_boundaries.iter().any(|ab| ab.boundary_id == b.boundary_id) {
-                active_boundaries.push(b);
-            }
-        }
-    }
+    let active_boundaries = batch.active_boundaries(raw, &fv.target_id, fv.active_boundaries);
     let proof_status = classify_with_boundaries(fv.proof_status, &active_boundaries);
     TargetVerdict {
         target_id: fv.target_id,
@@ -1156,6 +1129,16 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
     meta: &ContractMetadata,
     engine: &VerificationEngine<E>,
 ) -> Result<Option<TargetVerdict>, VerifyError> {
+    try_verify_in_batch(raw, target_id, meta, &MirBatch::new(engine))
+}
+
+pub(super) fn try_verify_in_batch<E: AnTTExecutor>(
+    raw: &RawRustFunction,
+    target_id: &str,
+    meta: &ContractMetadata,
+    batch: &MirBatch<'_, E>,
+) -> Result<Option<TargetVerdict>, VerifyError> {
+    let engine = batch.engine;
     if meta.exits.is_some() {
         return Ok(None);
     }
@@ -1215,7 +1198,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                 fv,
                 raw,
                 VerificationDomain::AsyncConditionalProgress,
-                engine,
+                batch,
             )));
         }
     }
@@ -1272,7 +1255,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                 fv,
                 raw,
                 VerificationDomain::Structured,
-                engine,
+                batch,
             )));
         }
     }
@@ -1303,7 +1286,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                     fv,
                     raw,
                     VerificationDomain::Scalar,
-                    engine,
+                    batch,
                 )));
             }
         }
@@ -1340,7 +1323,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Collections,
-                        engine,
+                        batch,
                     )));
                 }
             }
@@ -1377,7 +1360,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                     fv,
                     raw,
                     VerificationDomain::Collections,
-                    engine,
+                    batch,
                 )));
             }
         }
@@ -1411,7 +1394,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                     fv,
                     raw,
                     VerificationDomain::Specialization,
-                    engine,
+                    batch,
                 )));
             }
         }
@@ -1442,7 +1425,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                     fv,
                     raw,
                     VerificationDomain::Scalar,
-                    engine,
+                    batch,
                 )));
             }
             if let Some(nums) = parse_u64_list_inside(ens, "codec_roundtrip_tagged(") {
@@ -1463,7 +1446,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Scalar,
-                        engine,
+                        batch,
                     )));
                 }
             }
@@ -1503,7 +1486,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Collections,
-                        engine,
+                        batch,
                     )));
                 }
             }
@@ -1535,7 +1518,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Collections,
-                        engine,
+                        batch,
                     )));
                 }
             }
@@ -1573,7 +1556,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Collections,
-                        engine,
+                        batch,
                     )));
                 }
             }
@@ -1604,7 +1587,7 @@ pub fn try_verify_functional_mir_rust_function<E: AnTTExecutor>(
                         fv,
                         raw,
                         VerificationDomain::Collections,
-                        engine,
+                        batch,
                     )));
                 }
             }

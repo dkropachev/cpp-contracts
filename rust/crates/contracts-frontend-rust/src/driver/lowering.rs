@@ -1,11 +1,11 @@
 //! A deliberately small, total translation for pure, scalar MIR bodies.
 //! Unsupported cases retain their entire compiler record in the report.
 
-use super::receipt::{coordinates, ContractMetadata, RawRustFunction, Translation};
+use super::receipt::{observation_file, ContractMetadata, RawRustFunction, Translation};
 use crate::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, RustFrontendError as Error,
     SharedContract, SharedExpr, SharedLanguage, SharedParameter, SharedType,
-    SharedVerificationUnit, SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
+    SharedVerificationUnit, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
 };
 use contracts_schema::AnnotationStatus;
 use serde::Deserialize;
@@ -334,7 +334,7 @@ impl Body<'_> {
             }
             self.next += 1;
         }
-        coordinates(&SourceSpan::deserialize(&n["source"])?)?;
+        observation_file(&n["source"])?;
         Ok(())
     }
 
@@ -405,7 +405,7 @@ impl Body<'_> {
     fn stmt(&mut self, n: &Value, result: &SharedType) -> Result<SharedExpr> {
         if n["op"].as_str() == Some("invoke") {
             fields(n, "op callee slot arguments source type then")?;
-            coordinates(&SourceSpan::deserialize(&n["source"])?)?;
+            observation_file(&n["source"])?;
             let callee_hash = n["callee"]
                 .as_str()
                 .ok_or_else(|| malformed("invoke callee"))?;

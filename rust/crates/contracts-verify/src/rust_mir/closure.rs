@@ -336,7 +336,6 @@ mod tests {
                 events: serde_json::Value::Null,
             },
             units: Vec::new(),
-            fingerprint: "1".repeat(64),
         }
     }
 

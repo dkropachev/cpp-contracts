@@ -9,22 +9,63 @@
 //!   constructive `Scalar.antt` + Rattle `.rt` dual-traversal, real dual-kernel AnTT,
 //!   `#219` boundary enforcement, and `progress.discharged_by_safety == false`).
 
-use contracts_frontend_rust::{ContractMetadata, RustDefinition, RustExtractionReport, Translation};
+use contracts_boundaries::BoundaryMatcher;
+use contracts_frontend_rust::{
+    ContractMetadata, RawRustFunction, RustDefinition, RustExtractionReport, Translation,
+};
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
-use super::cache::RustMirProofCache;
-use crate::classify::{build_progress_record, validate_target_verdict};
+use super::cache::{non_feature_cfgs, RustMirProofCache};
+use crate::classify::{
+    build_progress_record, match_active_boundaries, validate_target_verdict,
+    validate_verdict_structure,
+};
 use crate::engine::{AnTTExecutor, VerificationEngine};
 use crate::error::VerifyError;
 use crate::evidence::VerificationReceipt;
-use crate::model::{DomainFamily, TargetVerdict, VerificationDomain};
+use crate::model::{ActiveBoundary, DomainFamily, TargetVerdict, VerificationDomain};
+
+/// Share registry preparation across the workers of one extraction. Cache hits
+/// and definitions which need no boundary matching leave the matcher unbuilt.
+pub(super) struct MirBatch<'a, E: AnTTExecutor> {
+    pub(super) engine: &'a VerificationEngine<E>,
+    matcher: OnceLock<BoundaryMatcher<'a>>,
+}
+
+impl<'a, E: AnTTExecutor> MirBatch<'a, E> {
+    pub(super) fn new(engine: &'a VerificationEngine<E>) -> Self {
+        Self {
+            engine,
+            matcher: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn active_boundaries(
+        &self,
+        raw: &RawRustFunction,
+        target_id: &str,
+        existing: Vec<ActiveBoundary>,
+    ) -> Vec<ActiveBoundary> {
+        let Some((registry, root)) = self.engine.boundaries() else {
+            return existing;
+        };
+        let matcher = self.matcher.get_or_init(|| BoundaryMatcher::new(registry));
+        match_active_boundaries(
+            matcher,
+            root,
+            &[raw.qualified_name.clone(), target_id.to_string()],
+            std::slice::from_ref(&raw.source.begin.file),
+            &existing,
+        )
+    }
+}
 
 fn verify_one_definition<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<TargetVerdict, VerifyError> {
     let raw = &report.extraction.functions[def.function_index];
     let source_file = raw.source.begin.file.clone();
@@ -65,21 +106,19 @@ fn verify_one_definition<E: AnTTExecutor>(
                     &def.id,
                     meta,
                     report.extraction.pointer_width,
-                    engine,
+                    batch.engine,
                 )? {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
                 }
                 if let Some(verdict) =
-                    super::functional::try_verify_functional_mir_rust_function(
-                        raw, &def.id, meta, engine,
-                    )?
+                    super::functional::try_verify_in_batch(raw, &def.id, meta, batch)?
                 {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
                 }
                 if let Some(verdict) =
-                    super::structural::try_verify_structural_rust_function(raw, &def.id, meta, engine)?
+                    super::structural::try_verify_in_batch(raw, &def.id, meta, batch)?
                 {
                     validate_target_verdict(&verdict)?;
                     return Ok(verdict);
@@ -105,7 +144,7 @@ fn verify_one_definition<E: AnTTExecutor>(
             Ok(verdict)
         }
         Translation::Shared { unit } => {
-            let shared = engine.verify_shared_unit(unit, None)?;
+            let shared = batch.engine.verify_shared_unit(unit, None)?;
             let theorem_names = shared.theorem_name.into_iter().collect();
             let verdict = TargetVerdict {
                 target_id: shared.target_id,
@@ -131,29 +170,30 @@ fn verify_one_definition<E: AnTTExecutor>(
 fn verify_one_with_cache<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
     cache: Option<&RustMirProofCache>,
+    extra_cfgs: &[(&str, Option<&str>)],
 ) -> Result<TargetVerdict, VerifyError> {
     if let Some(store) = cache {
         // Pending definitions always produce a fresh Unproved verdict. Invalid
         // indices still go through compute_key's checked error path.
         if def.annotation.is_none() && def.function_index < report.extraction.functions.len() {
-            let verdict = verify_one_definition(def, report, engine)?;
+            let verdict = verify_one_definition(def, report, batch)?;
             store.record_miss();
             return Ok(verdict);
         }
-        let key = store.compute_key(def, report)?;
+        let key = store.compute_key_with_cfgs(def, report, extra_cfgs)?;
         if let Some(mut cached) = store.lookup(&key)? {
             cached.target_id = def.id.clone();
             store.record_hit();
             return Ok(cached);
         }
-        let verdict = verify_one_definition(def, report, engine)?;
+        let verdict = verify_one_definition(def, report, batch)?;
         store.record_miss();
         store.store(&key, &verdict)?;
         return Ok(verdict);
     }
-    verify_one_definition(def, report, engine)
+    verify_one_definition(def, report, batch)
 }
 
 /// Verify all compiler-extracted definitions in a `RustExtractionReport` through
@@ -204,8 +244,10 @@ pub fn verify_rust_extraction_verdicts<E: AnTTExecutor + Sync>(
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
     let verdicts = verify_definitions(report, engine, target_filter, cache, false)?;
+    // Fresh verdicts and cache hits have checked receipts. Local closure
+    // changes classification and boundaries, leaving those receipts intact.
     for verdict in &verdicts {
-        validate_target_verdict(verdict)?;
+        validate_verdict_structure(verdict)?;
     }
     Ok(verdicts)
 }
@@ -223,8 +265,10 @@ pub fn verify_dep_extraction_verdicts<E: AnTTExecutor + Sync>(
     cache: Option<&RustMirProofCache>,
 ) -> Result<Vec<TargetVerdict>, VerifyError> {
     let verdicts = verify_definitions(report, engine, target_filter, cache, true)?;
+    // Each dependency verdict has already passed full validation. Closure
+    // leaves its receipt intact, so recheck the post-closure fields only.
     for verdict in &verdicts {
-        validate_target_verdict(verdict)?;
+        validate_verdict_structure(verdict)?;
     }
     Ok(verdicts)
 }
@@ -256,10 +300,10 @@ fn synthetic_dep_meta(unwind: bool) -> ContractMetadata {
 fn verify_one_dep_definition<E: AnTTExecutor>(
     def: &RustDefinition,
     report: &RustExtractionReport,
-    engine: &VerificationEngine<E>,
+    batch: &MirBatch<'_, E>,
 ) -> Result<TargetVerdict, VerifyError> {
     if def.annotation.is_some() {
-        return verify_one_definition(def, report, engine);
+        return verify_one_definition(def, report, batch);
     }
     let raw = &report.extraction.functions[def.function_index];
     let source_file = raw.source.begin.file.clone();
@@ -304,12 +348,9 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
     // dependency body contains runtime panics/asserts, fall back to safe unwind-only
     // UB-freedom verification (`exits(unwind)`). Both emit real dual-kernel AnTT receipts.
     let panic_free_meta = synthetic_dep_meta(false);
-    if let Some(verdict) = super::structural::try_verify_structural_rust_function(
-        raw,
-        &def.id,
-        &panic_free_meta,
-        engine,
-    )? {
+    if let Some(verdict) =
+        super::structural::try_verify_in_batch(raw, &def.id, &panic_free_meta, batch)?
+    {
         if matches!(
             verdict.proof_status,
             ProofStatus::Proved | ProofStatus::Conditional
@@ -319,12 +360,9 @@ fn verify_one_dep_definition<E: AnTTExecutor>(
         }
     }
     let unwind_meta = synthetic_dep_meta(true);
-    if let Some(verdict) = super::structural::try_verify_structural_rust_function(
-        raw,
-        &def.id,
-        &unwind_meta,
-        engine,
-    )? {
+    if let Some(verdict) =
+        super::structural::try_verify_in_batch(raw, &def.id, &unwind_meta, batch)?
+    {
         if matches!(
             verdict.proof_status,
             ProofStatus::Proved | ProofStatus::Conditional
@@ -414,11 +452,17 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
         max_workers.min(selected.len())
     };
 
+    let extra_cfgs = if cache.is_some() && !is_dep_crate && annotated_count > 0 {
+        non_feature_cfgs(report)
+    } else {
+        Vec::new()
+    };
+    let batch = MirBatch::new(engine);
     let run_one = |def: &RustDefinition| -> Result<TargetVerdict, VerifyError> {
         if is_dep_crate {
-            verify_one_dep_definition(def, report, engine)
+            verify_one_dep_definition(def, report, &batch)
         } else {
-            verify_one_with_cache(def, report, engine, cache)
+            verify_one_with_cache(def, report, &batch, cache, &extra_cfgs)
         }
     };
 
@@ -468,6 +512,7 @@ fn verify_definitions<E: AnTTExecutor + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rust_mir::{functional, structural};
     use contracts_antt::{
         audit_antt_source, AnTTCheckSummary, AnTTCoreSummary, AnTTError, AnTTProjectInput,
         AnTTReceipt, AnTTToolIdentity, DualKernelVerdict, ModuleCheckLine, OanttReceiptEntry,
@@ -830,6 +875,114 @@ mod tests {
     }
 
     #[test]
+    fn parallel_mir_dispatch_shares_rules_but_matches_each_target_separately() {
+        let mut registry = contracts_boundaries::parse_registry_toml(include_str!(
+            "../../../contracts-boundaries/tests/fixtures/native-boundaries.toml"
+        ))
+        .unwrap();
+        let report = mixed_report("a1b2c3d4e5f60708");
+        let mut raw = report.extraction.functions[2].clone();
+        // Both paths must attach boundaries even when verification fails
+        // before invoking the executor.
+        raw.mir_safety = json!({"has_unsafe_block": true, "functional_facts": {}});
+        let mut by_name = registry.entries[0].clone();
+        by_name.id = "ffi/name".into();
+        by_name.target_patterns = vec![raw.qualified_name.clone()];
+        registry.entries.push(by_name);
+        let engine =
+            VerificationEngine::new(StubPassingExecutor).with_boundaries(registry, ".".into());
+        let batch = MirBatch::new(&engine);
+        let strict = synthetic_dep_meta(false);
+        let mut functional = strict.clone();
+        functional.ensures = vec!["result.is_ok()".into()];
+        assert!(batch.matcher.get().is_none());
+
+        let (structural_verdict, functional_verdict) = std::thread::scope(|scope| {
+            let structural = scope.spawn(|| {
+                structural::try_verify_in_batch(&raw, "demo::tls::send", &strict, &batch)
+                    .unwrap()
+                    .unwrap()
+            });
+            let functional =
+                functional::try_verify_in_batch(&raw, "unrelated", &functional, &batch)
+                    .unwrap()
+                    .unwrap();
+            (structural.join().unwrap(), functional)
+        });
+        assert!(batch.matcher.get().is_some());
+        assert_eq!(structural_verdict.proof_status, ProofStatus::Violated);
+        assert_eq!(functional_verdict.proof_status, ProofStatus::Violated);
+        assert_eq!(structural_verdict.active_boundaries.len(), 2);
+        assert_eq!(
+            structural_verdict.active_boundaries[0].boundary_id,
+            "ffi/openssl-tls"
+        );
+        assert_eq!(
+            structural_verdict.active_boundaries[1].boundary_id,
+            "ffi/name"
+        );
+        assert_eq!(
+            functional_verdict.active_boundaries,
+            structural_verdict.active_boundaries[1..]
+        );
+
+        // Existing assumptions win duplicate IDs, then whole-file matches
+        // append in registry order. A later miss must not inherit either.
+        let mut existing = functional_verdict.active_boundaries;
+        existing[0].reason = "explicit".into();
+        raw.qualified_name = "other".into();
+        raw.source.begin.file = "src/tls.cc".into();
+        let merged = batch.active_boundaries(&raw, "other", existing.clone());
+        assert_eq!(
+            merged,
+            [
+                existing[0].clone(),
+                structural_verdict.active_boundaries[0].clone()
+            ]
+        );
+        raw.source.begin.file = "src/other.rs".into();
+        assert!(batch.active_boundaries(&raw, "other", vec![]).is_empty());
+    }
+
+    #[test]
+    fn aggregate_verdicts_reject_corrupt_receipts_before_and_after_closure() {
+        struct CorruptExecutor;
+        impl AnTTExecutor for CorruptExecutor {
+            fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+                let mut receipt = StubPassingExecutor.execute(project)?;
+                receipt.tools.antt_version.push_str("-tampered");
+                Ok(receipt)
+            }
+        }
+        let report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(CorruptExecutor);
+        for result in [
+            verify_rust_extraction_verdicts(&report, &engine, None, None),
+            verify_dep_extraction_verdicts(&report, &engine, None, None),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VerifyError::AnTT(AnTTError::ReceiptIntegrity(_)))
+            ));
+        }
+
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let mut verdicts =
+            verify_rust_extraction_verdicts(&report, &engine, Some("good_inc"), None).unwrap();
+        verdicts[0]
+            .antt_receipt
+            .as_mut()
+            .unwrap()
+            .tools
+            .antt_version
+            .push_str("-tampered");
+        assert!(matches!(
+            VerificationReceipt::build("workspace", "dev", verdicts),
+            Err(VerifyError::AnTT(AnTTError::ReceiptIntegrity(_)))
+        ));
+    }
+
+    #[test]
     fn collection_returns_the_first_selected_error() {
         let mut report = mixed_report("a1b2c3d4e5f60708");
         let engine = VerificationEngine::new(StubPassingExecutor);
@@ -893,9 +1046,83 @@ mod tests {
             .unwrap()
             .clone();
         def.function_index = report.extraction.functions.len();
-        let err = verify_one_with_cache(&def, &report, &engine, Some(&cache)).unwrap_err();
+        let err = verify_one_with_cache(&def, &report, &MirBatch::new(&engine), Some(&cache), &[])
+            .unwrap_err();
         assert!(matches!(err, VerifyError::RustMir(msg) if msg.contains("out-of-bounds")));
         assert_eq!(cache.stats(0).total_targets, 0);
+    }
+
+    #[test]
+    fn batch_cache_keys_track_non_feature_cfgs_per_report() {
+        let mut report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+
+        let check_batch = |report: &RustExtractionReport, hits| {
+            cache.reset_stats();
+            verify_rust_extraction_verdicts(report, &engine, None, Some(&cache)).unwrap();
+            assert_eq!(cache.stats(0).cache_hits, hits);
+            for def in report.units.iter().filter(|def| def.annotation.is_some()) {
+                let key = cache.compute_key(def, report).unwrap();
+                assert!(cache.lookup(&key).unwrap().is_some());
+            }
+        };
+
+        check_batch(&report, 0);
+        report
+            .extraction
+            .cfg
+            .push(("feature".into(), Some("extra".into())));
+        check_batch(&report, 3);
+        report.extraction.cfg.push(("custom".into(), None));
+        check_batch(&report, 0);
+        report
+            .extraction
+            .cfg
+            .push(("custom".into(), Some("value".into())));
+        check_batch(&report, 0);
+    }
+
+    #[test]
+    fn cache_rejects_invalid_receipts_on_store_and_inside_resealed_records() {
+        let report = mixed_report("a1b2c3d4e5f60708");
+        let engine = VerificationEngine::new(StubPassingExecutor);
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = RustMirProofCache::open(
+            tmp.path(),
+            sha256_bytes(b"driver+antt+antt-core"),
+            engine.boundary_registry_sha256().unwrap(),
+        )
+        .unwrap();
+        let key = cache.compute_key(&report.units[0], &report).unwrap();
+        verify_rust_extraction_verdicts(&report, &engine, Some("good_inc"), Some(&cache)).unwrap();
+        let mut verdict = cache.lookup(&key).unwrap().unwrap();
+        verdict.antt_receipt.as_mut().unwrap().receipt_sha256 = sha256_bytes(b"corrupted");
+        assert!(matches!(
+            cache.store(&key, &verdict),
+            Err(VerifyError::AnTT(_))
+        ));
+        assert!(cache.lookup(&key).unwrap().is_some());
+
+        let hex = key.strip_prefix("rmc:v1:").unwrap();
+        let path = cache
+            .store_dir()
+            .join(&hex[..2])
+            .join(format!("{hex}.json"));
+        let mut record = json!({"cache_key": key, "schema_version": 1, "verdict": verdict});
+        let digest = contracts_schema::canonical_json_sha256(&record).unwrap();
+        record["record_sha256"] = json!(digest);
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            cache.lookup(&key),
+            Err(VerifyError::IntegrityViolation(msg)) if msg.contains("receipt_sha256 mismatch")
+        ));
     }
 
     #[test]
@@ -1016,6 +1243,17 @@ mod tests {
             .join(&hex[..2])
             .join(format!("{hex}.json"));
         let mut text = std::fs::read_to_string(&entry_file).unwrap();
+        // A valid outer record digest cannot authorize a corrupt inner receipt
+        // when aggregating unsealed verdicts from the cache.
+        let mut entry: Value = serde_json::from_str(&text).unwrap();
+        entry["verdict"]["antt_receipt"]["tools"]["antt_version"] = json!("tampered");
+        entry.as_object_mut().unwrap().remove("record_sha256");
+        entry["record_sha256"] = json!(contracts_schema::canonical_json_sha256(&entry).unwrap());
+        std::fs::write(&entry_file, serde_json::to_vec(&entry).unwrap()).unwrap();
+        assert!(matches!(
+            verify_rust_extraction_verdicts(&rep_dev, &engine, None, Some(&cache)),
+            Err(VerifyError::IntegrityViolation(msg)) if msg.contains("receipt_sha256 mismatch")
+        ));
         text = text.replace("demo::good_inc", "demo::tampered_inc");
         std::fs::write(&entry_file, text).unwrap();
         let err = verify_rust_extraction_report_with_cache(

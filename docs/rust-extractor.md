@@ -97,6 +97,13 @@ digest covers the function text when rustc supplied it. The parser never reads
 paths from a receipt. To check freshness against a checkout, regenerate the
 receipt with a fresh nonce.
 
+Inventory calls `RustExtractionReport::inventory_artifact()` to compute the
+aggregate fingerprint once for both the published artifact and its summary row.
+Manifest verification uses the validated report directly. It removes each
+private primary receipt file after successful extraction, with temporary
+directory cleanup as a fallback. Dependency receipts and published inventory
+files keep their existing lifetimes.
+
 Only `Translation::Shared` carries a shared verification unit. The native
 translator handles pure scalar returns and branches over booleans and machine
 integers, including typed literals, comparisons, integer casts, wrapping

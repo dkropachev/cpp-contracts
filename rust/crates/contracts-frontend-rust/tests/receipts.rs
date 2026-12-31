@@ -47,6 +47,82 @@ fn real_driver_extracts_evidence_without_proof_credit() {
 }
 
 #[test]
+fn inventory_publishes_the_complete_report_and_canonical_fingerprint() {
+    use contracts_schema::to_pretty_canonical_json_string;
+
+    let report = parse(RECEIPT);
+    let artifact = report.inventory_artifact().unwrap();
+    let digest = canonical_json_sha256(&(
+        1,
+        "rust-driver-extraction",
+        "dev",
+        ProofStatus::Unproved,
+        sha256_bytes(RECEIPT.as_bytes()),
+        &report.units,
+    ))
+    .unwrap();
+    assert_eq!(artifact.fingerprint(), digest);
+    let expected = json!({
+        "schema_version": 1,
+        "kind": "rust-driver-extraction",
+        "profile": "dev",
+        "proof_status": "unproved",
+        "receipt_sha256": report.receipt_sha256,
+        "extraction": fixture(),
+        "units": report.units,
+        "fingerprint": digest,
+    });
+    assert_eq!(
+        to_pretty_canonical_json_string(&artifact).unwrap(),
+        to_pretty_canonical_json_string(&expected).unwrap(),
+    );
+}
+
+#[test]
+fn observation_paths_must_be_bound_and_coordinates_well_formed() {
+    let mut raw = fixture();
+    let path = raw["source_files"][0].clone();
+    let mut span = raw["functions"][0]["source"].clone();
+    // Imported code can have an absolute sysroot path. The receipt's source
+    // table binds it even when the containing function cannot be lowered.
+    span["begin"]["file"] = path.clone();
+    span["end"]["file"] = path.clone();
+    raw["functions"][1]["effects"] = json!({"observations": [span]});
+    parse(&raw.to_string());
+
+    let mut sequence = span.clone();
+    let b = &span["begin"];
+    sequence["begin"] = json!([path, b["line"], b["column"], b["offset"]]);
+    raw["functions"][1]["effects"]["observations"][0] = sequence;
+    parse(&raw.to_string());
+
+    for (object, field, value) in [
+        ("", "begin", json!({"file": path})),
+        ("", "begin", json!([path, 0, b["column"], b["offset"]])),
+        ("", "end", Value::Null),
+        ("", "extra", json!(0)),
+        ("/end", "file", json!("src/lib.rs")),
+        ("/end", "line", json!(0)),
+        ("/end", "column", json!(0)),
+        ("/end", "offset", json!(u64::MAX)),
+        ("/end", "offset", b["offset"].clone()),
+        ("/end", "extra", json!(0)),
+    ] {
+        let mut invalid = span.clone();
+        invalid.pointer_mut(object).unwrap()[field] = value;
+        raw["functions"][1]["effects"]["observations"][0] = invalid;
+        assert!(
+            parse_driver_output(&raw.to_string(), NONCE, "dev").is_err(),
+            "accepted invalid {object}/{field}"
+        );
+    }
+    raw["functions"][1]["effects"]["observations"][0] = span;
+    raw["source_files"].as_array_mut().unwrap().remove(0);
+    let err = parse_driver_output(&raw.to_string(), NONCE, "dev").unwrap_err();
+    assert!(err.to_string().contains("unbound compiler observation"));
+}
+
+#[test]
 fn deferred_rows_keep_order_and_canonical_ids_and_surface_late_errors() {
     let mut raw = fixture();
     let leaf = raw["functions"][0].clone();
@@ -214,7 +290,11 @@ fn retains_unresolved_annotations_and_binds_the_full_receipt() {
         panic!()
     };
     assert_eq!(unit.contract.annotation_status, AnnotationStatus::Pending);
-    assert_ne!(before.fingerprint, pending.fingerprint);
+    let original = before.inventory_artifact().unwrap();
+    assert_ne!(
+        original.fingerprint(),
+        pending.inventory_artifact().unwrap().fingerprint()
+    );
     let doc = STANDARD.encode(
         json!({"schema_version":1,"macro_version":"0.1.0","requires":[],
         "ensures":["unknown(x)"],"modifies":[]})
@@ -237,7 +317,10 @@ fn retains_unresolved_annotations_and_binds_the_full_receipt() {
         before.units[1].source_sha256,
         changed.units[1].source_sha256
     );
-    assert_ne!(before.fingerprint, changed.fingerprint);
+    assert_ne!(
+        original.fingerprint(),
+        changed.inventory_artifact().unwrap().fingerprint()
+    );
     let Translation::Shared { unit } = &changed.units[0].translation else {
         panic!()
     };

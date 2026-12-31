@@ -41,8 +41,9 @@ pub use driver::{
     read_coverage_directory, verify_driver_toolchain_match, verify_toolchain, ContractMetadata,
     CoveragePlanExecution, CoverageReceiptFile, Dependency, DriverConfig, DriverInvocationPlan, DriverMode,
     ExcludedDeriveSpec, FrontendIdentity, Parameter, PinnedDriver, ProgressClauseSpec,
-    RawDriverExtraction, RawRustFunction, RustDefinition, RustExtractionReport, RustTargetKind,
-    ToolchainInfo, Translation, UnsafeBoundarySpec, PINNED_NIGHTLY, RUST_FRONTEND_VERSION,
+    RawDriverExtraction, RawRustFunction, RustDefinition, RustExtractionReport, RustInventoryArtifact,
+    RustTargetKind, ToolchainInfo, Translation, UnsafeBoundarySpec, PINNED_NIGHTLY,
+    RUST_FRONTEND_VERSION,
 };
 pub use error::RustFrontendError;
 pub use features::{
