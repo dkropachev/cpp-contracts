@@ -1933,6 +1933,18 @@ pub(crate) fn classify_sysroot_callee_mir<'tcx>(
             | TerminatorKind::SwitchInt { .. }
             | TerminatorKind::FalseEdge { .. }
             | TerminatorKind::FalseUnwind { .. } => {}
+            // A division guard can survive sysroot optimization even
+            // when its divisor is a concrete nonzero constant. Keep the
+            // distinct signed overflow guard and all dynamic checks.
+            TerminatorKind::Assert {
+                msg,
+                expected: false,
+                ..
+            } if matches!(**msg, mir::AssertKind::DivisionByZero(ref divisor)
+                    | mir::AssertKind::RemainderByZero(ref divisor)
+                    if matches!(divisor, mir::Operand::Constant(_))
+                        && crate::eval_operand_interval(tcx, body, &Default::default(), divisor)
+                            .is_some_and(|iv| iv.lo > 0 || iv.hi < 0)) => {}
             TerminatorKind::Assert { .. } => {
                 cache.insert(callee_id, SysrootCalleeClass::KnownMayPanic);
                 return SysrootCalleeClass::KnownMayPanic;

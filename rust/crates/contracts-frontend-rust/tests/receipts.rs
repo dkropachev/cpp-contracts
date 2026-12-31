@@ -708,6 +708,15 @@ fn real_cargo_wrapper() {
         pub fn maybe_zero(x: usize, divisor: usize) -> usize {
             x % divisor
         }
+        fn quotient(_q: usize) {}
+        pub fn division_bounds(x: usize, d: usize) {
+            if x < 40 || x > 99 || d < 2 || d > 5 { return; }
+            quotient(x / d);
+        }
+        pub fn division_guard(x: usize) {
+            if x < 4096usize / 32 { quotient(x); }
+        }
+        pub fn division_dynamic(x: usize, d: usize) { quotient(x / d); }
         pub fn tagged_guard(n: u8) -> Option<u8> {
             if n >= 17 { return None; }
             Some(n)
@@ -892,6 +901,20 @@ fn real_cargo_wrapper() {
                 "{name}: {violations}"
             );
         }
+        for (name, low, high) in [
+            ("division_bounds", "8", "49"),
+            ("division_guard", "0", "127"),
+        ] {
+            let facts = safety(name);
+            assert_eq!(
+                facts["call_sites"][0]["args"][0]["interval"],
+                json!([low, high]),
+                "{facts}"
+            );
+        }
+        assert!(safety("division_dynamic")["asserts"]
+            .to_string()
+            .contains("DivisionByZero"));
         let ordered = &safety("ordered")["call_sites"];
         assert_eq!(ordered[0]["arg_rels"], json!([[0, 1, 1]]), "{ordered}");
         for (name, positive) in [
