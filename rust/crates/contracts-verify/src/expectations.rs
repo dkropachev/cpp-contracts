@@ -1,4 +1,5 @@
 //! Live expectation verification for total scalar functions.
+pub mod mutations;
 use crate::vc::*;
 use contracts_antt::AnTTRunner;
 use contracts_frontend_cpp::{compile_commands::CompileDatabase, exits::CppExitSummary};
@@ -348,6 +349,9 @@ fn extract(
     })?;
     if !status.success() {
         let stderr = std::fs::read(&diagnostics).map_err(|e| e.to_string())?;
+        if status.code() != Some(1) || String::from_utf8_lossy(&stderr).contains("PLEASE submit a bug report") {
+            return Err(ScalarError::Invalid(format!("Clang process failed: {status}")));
+        }
         return Err(ScalarError::Failed(format!(
             "compilation failed: {}",
             String::from_utf8_lossy(&stderr)

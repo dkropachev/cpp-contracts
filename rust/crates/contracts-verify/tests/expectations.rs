@@ -415,3 +415,65 @@ fn profile_dialect_and_mode_match_explicit_flags_with_and_without_database() {
     assert!(c.iter().any(|flag| flag == "-std=gnu11"));
     assert!(c.iter().any(|flag| flag == "-DNDEBUG"));
 }
+
+#[test]
+fn automatic_campaign_reextracts_the_selected_definition() {
+    use contracts_verify::expectations::mutations::Outcome;
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        return;
+    }
+    let (repo, e) = example();
+    let source = repo.path().join("limit.cc");
+    let text = "int limit(int x) { return x; }\nint other(int x) { return x; }\n";
+    fs::write(&source, text).unwrap();
+    let run = || CompilationInputs::default().automatic_mutations(repo.path(), &e, "dev", &[]);
+    let campaign = run().unwrap();
+    let [site] = campaign.observations.as_slice() else {
+        panic!("{campaign:?}")
+    };
+    assert_eq!(site.outcome, Outcome::Detected);
+    assert!(site.evidence["result"]["conditions"].is_array());
+    assert_eq!(
+        site.edit.apply(text).unwrap(),
+        "int limit(int x) { return 0; }\nint other(int x) { return x; }\n"
+    );
+    assert!(site
+        .edit
+        .apply(&text.replace("return x", "return y"))
+        .is_err());
+    assert_eq!(
+        serde_json::to_value(&campaign).unwrap(),
+        serde_json::to_value(run().unwrap()).unwrap()
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), text);
+    fs::write(&source, text.replace("return x", "return 0")).unwrap();
+    assert!(matches!(run(), Err(ScalarError::Failed(_))));
+}
+
+#[test]
+fn automatic_campaign_distinguishes_surviving_and_detected_edits() {
+    use contracts_verify::expectations::mutations::Outcome;
+    if contracts_antt::AnTTRunner::discover().is_err() {
+        return;
+    }
+    let (repo, e) = example();
+    let text = "int limit(int x) { if (x > 0) return x; return 0; }\n";
+    fs::write(repo.path().join("limit.cc"), text).unwrap();
+    let campaign = CompilationInputs::default()
+        .automatic_mutations(repo.path(), &e, "dev", &[])
+        .unwrap();
+    assert!(
+        campaign
+            .observations
+            .iter()
+            .any(|o| o.outcome == Outcome::Detected && o.edit.operator == "invert-condition"),
+        "{campaign:?}"
+    );
+    assert!(
+        campaign
+            .observations
+            .iter()
+            .any(|o| o.outcome == Outcome::Survived && o.edit.before == "0"),
+        "{campaign:?}"
+    );
+}
