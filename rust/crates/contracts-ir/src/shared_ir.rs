@@ -89,6 +89,7 @@ impl SourceSpan {
 #[serde(rename_all = "kebab-case")]
 pub enum ArithmeticDomain {
     Machine,
+    Mathematical,
     NonArithmetic,
 }
 
@@ -522,13 +523,80 @@ pub enum SharedExpr {
         #[serde(rename = "type")]
         ty: SharedType,
     },
+    /// Function return value reference (`result`) in postconditions.
+    Result {
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Pre-state snapshot expression (`old(expr)`).
+    Old {
+        expr: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Pointer dereference (`*ptr` or base of `ptr->field`).
+    Deref {
+        pointer: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Array/slice/buffer element indexing (`base[index]`).
+    Index {
+        base: Box<SharedExpr>,
+        index: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Slice/collection/buffer length projection (`buf.len()` / `pkt.size()`).
+    SliceLen {
+        expr: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Compile-time type size expression (`sizeof(T)`).
+    SizeOf {
+        target_type: SharedType,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Logical implication (`antecedent ==> consequent`).
+    Implies {
+        antecedent: Box<SharedExpr>,
+        consequent: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Bounded universal quantifier (`forall var in lower..upper: body` or `lower..=upper`).
+    Forall {
+        var: String,
+        var_type: SharedType,
+        lower: Box<SharedExpr>,
+        upper: Box<SharedExpr>,
+        #[serde(default)]
+        inclusive: bool,
+        body: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
+    /// Bounded existential quantifier (`exists var in lower..upper: body` or `lower..=upper`).
+    Exists {
+        var: String,
+        var_type: SharedType,
+        lower: Box<SharedExpr>,
+        upper: Box<SharedExpr>,
+        #[serde(default)]
+        inclusive: bool,
+        body: Box<SharedExpr>,
+        #[serde(rename = "type")]
+        ty: SharedType,
+    },
 }
 
 const ARITHMETIC_OPS: &[&str] = &["+", "-", "*", "/", "%"];
 const SHIFT_OPS: &[&str] = &["<<", ">>"];
 const BITWISE_OPS: &[&str] = &["&", "|", "^"];
 const COMPARISON_OPS: &[&str] = &["==", "!=", "<", "<=", ">", ">="];
-const LOGICAL_OPS: &[&str] = &["&&", "||"];
+const LOGICAL_OPS: &[&str] = &["&&", "||", "==>"];
 const UNARY_OPS: &[&str] = &["!", "-", "+", "~"];
 const CONVERT_RULES: &[&str] = &[
     "nonzero",
@@ -570,20 +638,146 @@ impl SharedExpr {
             | Self::StructUpdate { ty, .. }
             | Self::CursorSplit { ty, .. }
             | Self::CollectionOp { ty, .. }
-            | Self::AsyncTransition { ty, .. } => ty,
+            | Self::AsyncTransition { ty, .. }
+            | Self::Result { ty }
+            | Self::Old { ty, .. }
+            | Self::Deref { ty, .. }
+            | Self::Index { ty, .. }
+            | Self::SliceLen { ty, .. }
+            | Self::SizeOf { ty, .. }
+            | Self::Implies { ty, .. }
+            | Self::Forall { ty, .. }
+            | Self::Exists { ty, .. } => ty,
         }
     }
 
-    pub fn validate(&self, label: &str) -> Result<(), IrError> {
+    /// Return true if this expression contains a `SharedExpr::Old` node anywhere.
+    pub fn contains_old(&self) -> bool {
         match self {
-            Self::Literal { ty, .. } => ty.validate(false, &format!("{label}.type")),
+            Self::Old { .. } => true,
+            Self::Literal { .. }
+            | Self::Parameter { .. }
+            | Self::Result { .. }
+            | Self::SizeOf { .. } => false,
+            Self::Unary { operand, .. } | Self::Convert { operand, .. } => operand.contains_old(),
+            Self::Binary { left, right, .. } | Self::BinaryFits { left, right, .. } => {
+                left.contains_old() || right.contains_old()
+            }
+            Self::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+                ..
+            } => condition.contains_old() || then_expr.contains_old() || else_expr.contains_old(),
+            Self::Fits { value, .. } => value.contains_old(),
+            Self::Guard {
+                condition, body, ..
+            } => condition.contains_old() || body.contains_old(),
+            Self::Call { args, .. } => args.iter().any(Self::contains_old),
+            Self::FieldProject { receiver, .. } => receiver.contains_old(),
+            Self::StructUpdate { base, value, .. } => base.contains_old() || value.contains_old(),
+            Self::CursorSplit { buffer, offset, .. } => {
+                buffer.contains_old() || offset.contains_old()
+            }
+            Self::CollectionOp { receiver, args, .. } => {
+                receiver.contains_old() || args.iter().any(Self::contains_old)
+            }
+            Self::AsyncTransition { guard, .. } => {
+                guard.as_ref().is_some_and(|g| g.contains_old())
+            }
+            Self::Deref { pointer, .. } => pointer.contains_old(),
+            Self::Index { base, index, .. } => base.contains_old() || index.contains_old(),
+            Self::SliceLen { expr, .. } => expr.contains_old(),
+            Self::Implies {
+                antecedent,
+                consequent,
+                ..
+            } => antecedent.contains_old() || consequent.contains_old(),
+            Self::Forall {
+                lower, upper, body, ..
+            }
+            | Self::Exists {
+                lower, upper, body, ..
+            } => lower.contains_old() || upper.contains_old() || body.contains_old(),
+        }
+    }
+
+    /// Return true if this expression contains a `SharedExpr::Result` node anywhere.
+    pub fn contains_result(&self) -> bool {
+        match self {
+            Self::Result { .. } => true,
+            Self::Literal { .. } | Self::Parameter { .. } | Self::SizeOf { .. } => false,
+            Self::Old { expr, .. } | Self::SliceLen { expr, .. } => expr.contains_result(),
+            Self::Unary { operand, .. } | Self::Convert { operand, .. } => {
+                operand.contains_result()
+            }
+            Self::Binary { left, right, .. } | Self::BinaryFits { left, right, .. } => {
+                left.contains_result() || right.contains_result()
+            }
+            Self::Conditional {
+                condition,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                condition.contains_result()
+                    || then_expr.contains_result()
+                    || else_expr.contains_result()
+            }
+            Self::Fits { value, .. } => value.contains_result(),
+            Self::Guard {
+                condition, body, ..
+            } => condition.contains_result() || body.contains_result(),
+            Self::Call { args, .. } => args.iter().any(Self::contains_result),
+            Self::FieldProject { receiver, .. } => receiver.contains_result(),
+            Self::StructUpdate { base, value, .. } => {
+                base.contains_result() || value.contains_result()
+            }
+            Self::CursorSplit { buffer, offset, .. } => {
+                buffer.contains_result() || offset.contains_result()
+            }
+            Self::CollectionOp { receiver, args, .. } => {
+                receiver.contains_result() || args.iter().any(Self::contains_result)
+            }
+            Self::AsyncTransition { guard, .. } => {
+                guard.as_ref().is_some_and(|g| g.contains_result())
+            }
+            Self::Deref { pointer, .. } => pointer.contains_result(),
+            Self::Index { base, index, .. } => base.contains_result() || index.contains_result(),
+            Self::Implies {
+                antecedent,
+                consequent,
+                ..
+            } => antecedent.contains_result() || consequent.contains_result(),
+            Self::Forall {
+                lower, upper, body, ..
+            }
+            | Self::Exists {
+                lower, upper, body, ..
+            } => lower.contains_result() || upper.contains_result() || body.contains_result(),
+        }
+    }
+
+    /// Validate a source machine-IR expression (`MathematicalInteger` forbidden).
+    pub fn validate(&self, label: &str) -> Result<(), IrError> {
+        self.validate_with_math(false, label)
+    }
+
+    /// Validate a contract specification expression (`MathematicalInteger` permitted).
+    pub fn validate_contract_expr(&self, label: &str) -> Result<(), IrError> {
+        self.validate_with_math(true, label)
+    }
+
+    pub fn validate_with_math(&self, allow_math: bool, label: &str) -> Result<(), IrError> {
+        match self {
+            Self::Literal { ty, .. } => ty.validate(allow_math, &format!("{label}.type")),
             Self::Parameter { name, ty } => {
                 if name.trim().is_empty() {
                     return Err(IrError::InvalidIr(format!(
                         "{label}.name must be non-empty"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))
+                ty.validate(allow_math, &format!("{label}.type"))
             }
             Self::Unary {
                 operator,
@@ -595,8 +789,8 @@ impl SharedExpr {
                         "{label}: unsupported unary operator {operator:?}"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                operand.validate(&format!("{label}.operand"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                operand.validate_with_math(allow_math, &format!("{label}.operand"))
             }
             Self::Binary {
                 operator,
@@ -607,46 +801,76 @@ impl SharedExpr {
                 requires,
                 outcomes,
             } => {
-                ty.validate(false, &format!("{label}.type"))?;
-                domain.ty.validate(false, &format!("{label}.domain.type"))?;
-                left.validate(&format!("{label}.left"))?;
-                right.validate(&format!("{label}.right"))?;
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                domain
+                    .ty
+                    .validate(allow_math, &format!("{label}.domain.type"))?;
+                left.validate_with_math(allow_math, &format!("{label}.left"))?;
+                right.validate_with_math(allow_math, &format!("{label}.right"))?;
                 if outcomes.is_empty() {
                     return Err(IrError::InvalidIr(format!(
                         "{label}: binary expression must declare at least one outcome"
                     )));
                 }
+                if domain.arithmetic == ArithmeticDomain::Mathematical && !allow_math {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}: mathematical arithmetic domain is forbidden in source machine IR"
+                    )));
+                }
                 if ARITHMETIC_OPS.contains(&operator.as_str()) {
-                    if domain.arithmetic != ArithmeticDomain::Machine {
-                        return Err(IrError::InvalidIr(format!(
-                            "{label}: arithmetic operator {operator:?} requires machine arithmetic domain"
-                        )));
-                    }
-                    if matches!(operator.as_str(), "+" | "-" | "*")
-                        && domain.overflow == OverflowMode::NotApplicable
-                    {
-                        return Err(IrError::InvalidIr(format!(
-                            "{label}: arithmetic operator {operator:?} cannot omit overflow semantics"
-                        )));
-                    }
-                    if matches!(operator.as_str(), "/" | "%")
-                        && !outcomes.iter().any(|o| o.is_abnormal())
-                        && requires.is_empty()
-                    {
-                        return Err(IrError::InvalidIr(format!(
-                            "{label}: division/remainder operator {operator:?} must declare an abnormal outcome or non-empty guard (e.g. nonzero-divisor)"
-                        )));
-                    }
-                    if matches!(
-                        domain.overflow,
-                        OverflowMode::PanicOnOverflow | OverflowMode::Trap | OverflowMode::Undefined
-                    ) && !outcomes.iter().any(|o| o.is_abnormal())
-                        && requires.is_empty()
-                    {
-                        return Err(IrError::InvalidIr(format!(
-                            "{label}: non-wrapping arithmetic ({:?}) must declare an abnormal outcome or guard",
-                            domain.overflow
-                        )));
+                    if domain.arithmetic == ArithmeticDomain::Mathematical {
+                        if domain.ty != SharedType::MathematicalInteger {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: mathematical arithmetic requires mathematical-integer domain type"
+                            )));
+                        }
+                        if domain.overflow != OverflowMode::NotApplicable {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: mathematical arithmetic must use overflow mode not-applicable"
+                            )));
+                        }
+                        if matches!(operator.as_str(), "/" | "%")
+                            && !outcomes.iter().any(|o| o.is_abnormal())
+                            && requires.is_empty()
+                        {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: division/remainder operator {operator:?} must declare an abnormal outcome or non-empty guard (e.g. nonzero-divisor)"
+                            )));
+                        }
+                    } else {
+                        if domain.arithmetic != ArithmeticDomain::Machine {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: arithmetic operator {operator:?} requires machine arithmetic domain"
+                            )));
+                        }
+                        if matches!(operator.as_str(), "+" | "-" | "*")
+                            && domain.overflow == OverflowMode::NotApplicable
+                        {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: arithmetic operator {operator:?} cannot omit overflow semantics"
+                            )));
+                        }
+                        if matches!(operator.as_str(), "/" | "%")
+                            && !outcomes.iter().any(|o| o.is_abnormal())
+                            && requires.is_empty()
+                        {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: division/remainder operator {operator:?} must declare an abnormal outcome or non-empty guard (e.g. nonzero-divisor)"
+                            )));
+                        }
+                        if matches!(
+                            domain.overflow,
+                            OverflowMode::PanicOnOverflow
+                                | OverflowMode::Trap
+                                | OverflowMode::Undefined
+                        ) && !outcomes.iter().any(|o| o.is_abnormal())
+                            && requires.is_empty()
+                        {
+                            return Err(IrError::InvalidIr(format!(
+                                "{label}: non-wrapping arithmetic ({:?}) must declare an abnormal outcome or guard",
+                                domain.overflow
+                            )));
+                        }
                     }
                 } else if SHIFT_OPS.contains(&operator.as_str()) {
                     if domain.arithmetic != ArithmeticDomain::Machine
@@ -672,8 +896,8 @@ impl SharedExpr {
                         "{label}: unsupported convert rule {rule:?}"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                operand.validate(&format!("{label}.operand"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                operand.validate_with_math(allow_math, &format!("{label}.operand"))
             }
             Self::Conditional {
                 condition,
@@ -681,19 +905,19 @@ impl SharedExpr {
                 else_expr,
                 ty,
             } => {
-                ty.validate(false, &format!("{label}.type"))?;
-                condition.validate(&format!("{label}.condition"))?;
-                then_expr.validate(&format!("{label}.then_expr"))?;
-                else_expr.validate(&format!("{label}.else_expr"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                condition.validate_with_math(allow_math, &format!("{label}.condition"))?;
+                then_expr.validate_with_math(allow_math, &format!("{label}.then_expr"))?;
+                else_expr.validate_with_math(allow_math, &format!("{label}.else_expr"))
             }
             Self::Fits {
                 value,
                 target_type,
                 ty,
             } => {
-                ty.validate(false, &format!("{label}.type"))?;
-                target_type.validate(false, &format!("{label}.target_type"))?;
-                value.validate(&format!("{label}.value"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                target_type.validate(allow_math, &format!("{label}.target_type"))?;
+                value.validate_with_math(allow_math, &format!("{label}.value"))
             }
             Self::BinaryFits {
                 operator,
@@ -707,19 +931,19 @@ impl SharedExpr {
                         "{label}: unsupported binary-fits operator {operator:?}"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                machine_type.validate(false, &format!("{label}.machine_type"))?;
-                left.validate(&format!("{label}.left"))?;
-                right.validate(&format!("{label}.right"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                machine_type.validate(allow_math, &format!("{label}.machine_type"))?;
+                left.validate_with_math(allow_math, &format!("{label}.left"))?;
+                right.validate_with_math(allow_math, &format!("{label}.right"))
             }
             Self::Guard {
                 condition,
                 body,
                 ty,
             } => {
-                ty.validate(false, &format!("{label}.type"))?;
-                condition.validate(&format!("{label}.condition"))?;
-                body.validate(&format!("{label}.body"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                condition.validate_with_math(allow_math, &format!("{label}.condition"))?;
+                body.validate_with_math(allow_math, &format!("{label}.body"))
             }
             Self::Call {
                 target_id,
@@ -732,9 +956,9 @@ impl SharedExpr {
                         "{label}.target_id must be non-empty"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
+                ty.validate(allow_math, &format!("{label}.type"))?;
                 for (i, arg) in args.iter().enumerate() {
-                    arg.validate(&format!("{label}.args[{i}]"))?;
+                    arg.validate_with_math(allow_math, &format!("{label}.args[{i}]"))?;
                 }
                 Ok(())
             }
@@ -754,8 +978,8 @@ impl SharedExpr {
                         "{label}.opaque_siblings must not contain empty names"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                receiver.validate(&format!("{label}.receiver"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                receiver.validate_with_math(allow_math, &format!("{label}.receiver"))
             }
             Self::StructUpdate {
                 base,
@@ -774,14 +998,14 @@ impl SharedExpr {
                         "{label}.preserved_opaque_fields must not contain empty names"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                base.validate(&format!("{label}.base"))?;
-                value.validate(&format!("{label}.value"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                base.validate_with_math(allow_math, &format!("{label}.base"))?;
+                value.validate_with_math(allow_math, &format!("{label}.value"))
             }
             Self::CursorSplit { buffer, offset, ty } => {
-                ty.validate(false, &format!("{label}.type"))?;
-                buffer.validate(&format!("{label}.buffer"))?;
-                offset.validate(&format!("{label}.offset"))
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                buffer.validate_with_math(allow_math, &format!("{label}.buffer"))?;
+                offset.validate_with_math(allow_math, &format!("{label}.offset"))
             }
             Self::CollectionOp {
                 op_name,
@@ -794,10 +1018,10 @@ impl SharedExpr {
                         "{label}: unsupported collection op {op_name:?}"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
-                receiver.validate(&format!("{label}.receiver"))?;
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                receiver.validate_with_math(allow_math, &format!("{label}.receiver"))?;
                 for (i, arg) in args.iter().enumerate() {
-                    arg.validate(&format!("{label}.args[{i}]"))?;
+                    arg.validate_with_math(allow_math, &format!("{label}.args[{i}]"))?;
                 }
                 Ok(())
             }
@@ -812,11 +1036,99 @@ impl SharedExpr {
                         "{label}: async transition requires non-empty from_state and to_state"
                     )));
                 }
-                ty.validate(false, &format!("{label}.type"))?;
+                ty.validate(allow_math, &format!("{label}.type"))?;
                 if let Some(g) = guard {
-                    g.validate(&format!("{label}.guard"))?;
+                    g.validate_with_math(allow_math, &format!("{label}.guard"))?;
                 }
                 Ok(())
+            }
+            Self::Result { ty } => ty.validate(allow_math, &format!("{label}.type")),
+            Self::Old { expr, ty } => {
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                if expr.contains_old() {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}: nested old(...) expression is forbidden"
+                    )));
+                }
+                if expr.contains_result() {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}: `result` is forbidden inside old(...)"
+                    )));
+                }
+                expr.validate_with_math(allow_math, &format!("{label}.expr"))
+            }
+            Self::Deref { pointer, ty } => {
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                pointer.validate_with_math(allow_math, &format!("{label}.pointer"))
+            }
+            Self::Index { base, index, ty } => {
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                base.validate_with_math(allow_math, &format!("{label}.base"))?;
+                index.validate_with_math(allow_math, &format!("{label}.index"))
+            }
+            Self::SliceLen { expr, ty } => {
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                expr.validate_with_math(allow_math, &format!("{label}.expr"))
+            }
+            Self::SizeOf { target_type, ty } => {
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                target_type.validate(allow_math, &format!("{label}.target_type"))
+            }
+            Self::Implies {
+                antecedent,
+                consequent,
+                ty,
+            } => {
+                if !matches!(ty, SharedType::Bool { .. }) {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}: implies expression must have bool type"
+                    )));
+                }
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                antecedent.validate_with_math(allow_math, &format!("{label}.antecedent"))?;
+                consequent.validate_with_math(allow_math, &format!("{label}.consequent"))
+            }
+            Self::Forall {
+                var,
+                var_type,
+                lower,
+                upper,
+                body,
+                ty,
+                ..
+            }
+            | Self::Exists {
+                var,
+                var_type,
+                lower,
+                upper,
+                body,
+                ty,
+                ..
+            } => {
+                if var.trim().is_empty() {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}.var must be non-empty"
+                    )));
+                }
+                if !matches!(
+                    var_type,
+                    SharedType::Integer { .. } | SharedType::MathematicalInteger
+                ) {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}.var_type must be an integer or mathematical-integer type"
+                    )));
+                }
+                if !matches!(ty, SharedType::Bool { .. }) {
+                    return Err(IrError::InvalidIr(format!(
+                        "{label}: quantifier expression must have bool type"
+                    )));
+                }
+                ty.validate(allow_math, &format!("{label}.type"))?;
+                var_type.validate(allow_math, &format!("{label}.var_type"))?;
+                lower.validate_with_math(allow_math, &format!("{label}.lower"))?;
+                upper.validate_with_math(allow_math, &format!("{label}.upper"))?;
+                body.validate_with_math(allow_math, &format!("{label}.body"))
             }
         }
     }
@@ -1222,5 +1534,136 @@ mod tests {
             source_type: None,
         };
         assert!(bad_async.validate(false, "bad_async").is_err());
+    }
+
+    #[test]
+    fn contract_expr_shared_ir_nodes_roundtrip_and_fail_closed() {
+        let u64_ty = SharedType::integer(64, false, Some("u64".into()));
+        let u8_ty = SharedType::integer(8, false, Some("u8".into()));
+        let buf_ty = SharedType::Collection {
+            element: Box::new(u8_ty.clone()),
+            kind_tag: "slice".into(),
+            source_type: Some("&[u8]".into()),
+        };
+
+        let forall_expr = SharedExpr::Forall {
+            var: "i".into(),
+            var_type: u64_ty.clone(),
+            lower: Box::new(SharedExpr::Literal {
+                value: json!(0),
+                ty: u64_ty.clone(),
+            }),
+            upper: Box::new(SharedExpr::SliceLen {
+                expr: Box::new(SharedExpr::Parameter {
+                    name: "buf".into(),
+                    ty: buf_ty.clone(),
+                }),
+                ty: u64_ty.clone(),
+            }),
+            inclusive: false,
+            body: Box::new(SharedExpr::Implies {
+                antecedent: Box::new(SharedExpr::Binary {
+                    operator: ">".into(),
+                    left: Box::new(SharedExpr::SizeOf {
+                        target_type: u64_ty.clone(),
+                        ty: u64_ty.clone(),
+                    }),
+                    right: Box::new(SharedExpr::Literal {
+                        value: json!(0),
+                        ty: u64_ty.clone(),
+                    }),
+                    ty: SharedType::bool_type(),
+                    domain: ExprDomain {
+                        arithmetic: ArithmeticDomain::NonArithmetic,
+                        ty: SharedType::bool_type(),
+                        overflow: OverflowMode::NotApplicable,
+                    },
+                    requires: Vec::new(),
+                    outcomes: vec![OutcomeKind::Normal],
+                }),
+                consequent: Box::new(SharedExpr::Binary {
+                    operator: "==".into(),
+                    left: Box::new(SharedExpr::Index {
+                        base: Box::new(SharedExpr::Parameter {
+                            name: "buf".into(),
+                            ty: buf_ty.clone(),
+                        }),
+                        index: Box::new(SharedExpr::Parameter {
+                            name: "i".into(),
+                            ty: u64_ty.clone(),
+                        }),
+                        ty: u8_ty.clone(),
+                    }),
+                    right: Box::new(SharedExpr::Old {
+                        expr: Box::new(SharedExpr::Index {
+                            base: Box::new(SharedExpr::Parameter {
+                                name: "buf".into(),
+                                ty: buf_ty,
+                            }),
+                            index: Box::new(SharedExpr::Parameter {
+                                name: "i".into(),
+                                ty: u64_ty.clone(),
+                            }),
+                            ty: u8_ty.clone(),
+                        }),
+                        ty: u8_ty,
+                    }),
+                    ty: SharedType::bool_type(),
+                    domain: ExprDomain {
+                        arithmetic: ArithmeticDomain::NonArithmetic,
+                        ty: SharedType::bool_type(),
+                        overflow: OverflowMode::NotApplicable,
+                    },
+                    requires: Vec::new(),
+                    outcomes: vec![OutcomeKind::Normal],
+                }),
+                ty: SharedType::bool_type(),
+            }),
+            ty: SharedType::bool_type(),
+        };
+
+        assert!(forall_expr.validate_contract_expr("forall").is_ok());
+        assert!(forall_expr.contains_old());
+        assert!(!forall_expr.contains_result());
+
+        // Round-trip through JSON with deny_unknown_fields.
+        let serialized = serde_json::to_string(&forall_expr).expect("serialize");
+        let decoded: SharedExpr = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(forall_expr, decoded);
+
+        // Reject unknown field on SharedExpr JSON.
+        let mut val = serde_json::to_value(&forall_expr).expect("to_value");
+        val.as_object_mut()
+            .unwrap()
+            .insert("rogue".into(), json!(1));
+        assert!(serde_json::from_value::<SharedExpr>(val).is_err());
+
+        // Reject nested old(old(x)).
+        let nested_old = SharedExpr::Old {
+            expr: Box::new(SharedExpr::Old {
+                expr: Box::new(SharedExpr::Parameter {
+                    name: "x".into(),
+                    ty: u64_ty.clone(),
+                }),
+                ty: u64_ty.clone(),
+            }),
+            ty: u64_ty.clone(),
+        };
+        assert!(nested_old.validate_contract_expr("nested_old").is_err());
+
+        // Reject old(result).
+        let old_res = SharedExpr::Old {
+            expr: Box::new(SharedExpr::Result { ty: u64_ty.clone() }),
+            ty: u64_ty.clone(),
+        };
+        assert!(old_res.validate_contract_expr("old_res").is_err());
+
+        // MathematicalInteger is allowed in contract validation but forbidden in source machine IR.
+        let math_lit = SharedExpr::Literal {
+            value: json!(42),
+            ty: SharedType::MathematicalInteger,
+        };
+        assert!(math_lit.validate_contract_expr("contract_lit").is_ok());
+        assert!(math_lit.validate("machine_lit").is_err());
     }
 }

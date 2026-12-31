@@ -759,6 +759,7 @@ fn lint_sidecar_with_matcher(
                 ClauseKind::Model
                     | ClauseKind::Requires
                     | ClauseKind::Ensures
+                    | ClauseKind::EnsuresOnThrow
                     | ClauseKind::Throws
                     | ClauseKind::Invariant
             ) {
@@ -1009,7 +1010,10 @@ fn lint_sidecar_with_matcher(
 
         for clause in &tgt.clauses {
             let expr = match clause.kind {
-                ClauseKind::Requires | ClauseKind::Ensures | ClauseKind::Invariant => {
+                ClauseKind::Requires
+                | ClauseKind::Ensures
+                | ClauseKind::EnsuresOnThrow
+                | ClauseKind::Invariant => {
                     clause.text.as_str()
                 }
                 ClauseKind::Throws => strip_throws_prefix(&clause.text),

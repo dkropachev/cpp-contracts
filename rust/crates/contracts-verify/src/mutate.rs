@@ -400,7 +400,16 @@ impl Mutator {
                 | SharedExpr::StructUpdate { .. }
                 | SharedExpr::CursorSplit { .. }
                 | SharedExpr::CollectionOp { .. }
-                | SharedExpr::AsyncTransition { .. } => false,
+                | SharedExpr::AsyncTransition { .. }
+                | SharedExpr::Result { .. }
+                | SharedExpr::Old { .. }
+                | SharedExpr::Deref { .. }
+                | SharedExpr::Index { .. }
+                | SharedExpr::SliceLen { .. }
+                | SharedExpr::SizeOf { .. }
+                | SharedExpr::Implies { .. }
+                | SharedExpr::Forall { .. }
+                | SharedExpr::Exists { .. } => false,
             }
         }
 

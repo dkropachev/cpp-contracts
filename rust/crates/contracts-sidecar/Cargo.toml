@@ -7,6 +7,7 @@ description = "Native Rust C++ sidecar parser, hygiene linter, scaffolding, back
 
 [dependencies]
 contracts-boundaries.workspace = true
+contracts-ir.workspace = true
 contracts-schema.workspace = true
 hex.workspace = true
 rayon.workspace = true

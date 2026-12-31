@@ -1,6 +1,7 @@
 //! Native Rust C++ sidecar parser, hygiene linter, non-destructive scaffolding,
 //! parallel backlog scanner, and transitive `#include` closure engine (`#293`).
 
+pub mod contract_expr;
 pub mod error;
 pub mod expressions;
 pub mod hygiene;
@@ -11,6 +12,11 @@ pub mod scaffold;
 pub mod scanner;
 pub mod source;
 
+pub use contract_expr::{
+    parse_contract_expr, parse_modifies_clause, parse_target_contract, ClausePhase, ContractEnv,
+    ContractExprDomain, ContractExprError, PureFunctionInfo, RecordInfo, RecordMethodInfo,
+    SourcePos,
+};
 pub use error::SidecarError;
 pub use expressions::{
     parse_contract_expression, BinaryOp, ContractPhase, ExprContext, ExprDomainMode, ExprLocation,

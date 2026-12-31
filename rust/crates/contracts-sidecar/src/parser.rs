@@ -28,6 +28,7 @@ use crate::error::SidecarError;
 pub enum ClauseKind {
     Requires,
     Ensures,
+    EnsuresOnThrow,
     Throws,
     Modifies,
     Ghost,
@@ -44,6 +45,7 @@ impl ClauseKind {
         match self {
             Self::Requires => "requires",
             Self::Ensures => "ensures",
+            Self::EnsuresOnThrow => "ensures_on_throw",
             Self::Throws => "throws",
             Self::Modifies => "modifies",
             Self::Ghost => "ghost",
@@ -377,6 +379,10 @@ impl TargetBlock {
         self.clauses_of(ClauseKind::Ensures).collect()
     }
 
+    pub fn ensures_on_throw(&self) -> Vec<&ContractClause> {
+        self.clauses_of(ClauseKind::EnsuresOnThrow).collect()
+    }
+
     pub fn throws(&self) -> Vec<&ContractClause> {
         self.clauses_of(ClauseKind::Throws).collect()
     }
@@ -446,6 +452,7 @@ impl TargetBlock {
                     c.kind,
                     ClauseKind::Requires
                         | ClauseKind::Ensures
+                        | ClauseKind::EnsuresOnThrow
                         | ClauseKind::Invariant
                         | ClauseKind::LoopInvariant
                 )
@@ -1628,8 +1635,8 @@ pub fn parse_sidecar_str(
             }
             match key {
                 "type" | "target" | "profiles" | "bind" | "status" | "pure" | "modifies"
-                | "throws" | "requires" | "ensures" | "ghost" | "antt" | "invariant"
-                | "model" | "loop-invariant" | "decreases" | "progress" | "proof" => {
+                | "throws" | "requires" | "ensures" | "ensures_on_throw" | "ghost" | "antt"
+                | "invariant" | "model" | "loop-invariant" | "decreases" | "progress" | "proof" => {
                     grouped.entry(key).or_default().push((val, ann.line));
                 }
                 unknown => {
@@ -1660,6 +1667,7 @@ pub fn parse_sidecar_str(
                 "bind",
                 "requires",
                 "ensures",
+                "ensures_on_throw",
                 "throws",
                 "modifies",
                 "pure",
@@ -2179,6 +2187,11 @@ pub fn parse_sidecar_str(
                 }),
                 "ensures" => clauses.push(ContractClause {
                     kind: ClauseKind::Ensures,
+                    text: val.to_string(),
+                    line: ann.line,
+                }),
+                "ensures_on_throw" => clauses.push(ContractClause {
+                    kind: ClauseKind::EnsuresOnThrow,
                     text: val.to_string(),
                     line: ann.line,
                 }),

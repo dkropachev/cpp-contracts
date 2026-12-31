@@ -382,6 +382,7 @@ name = "contracts-sidecar"
 version = "0.1.0"
 dependencies = [
  "contracts-boundaries",
+ "contracts-ir",
  "contracts-schema",
  "hex",
  "rayon",
