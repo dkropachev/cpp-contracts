@@ -4118,7 +4118,8 @@ mod tests {
                 && e.qualified_name.contains("::operator ")
                 && e.facts.contains_key(&Kind::Exit)
         }));
-        if std::env::var_os("SEASTAR_EXITS_ALL").is_some() && builds.is_some() {
+        // Only the full inventory needs a build directory for generated files.
+        if std::env::var_os("SEASTAR_EXITS_ALL").is_none() || builds.is_some() {
             assert_eq!(
                 missing.len(),
                 0,
