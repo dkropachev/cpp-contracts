@@ -657,6 +657,56 @@ fn real_cargo_wrapper() {
             safety("bad_window")
         );
     }
+    let bound = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        r#"{"invariant":"self.id < 16 && self.period.as_nanos() > 0 && self.factor.is_finite()"}"#,
+    );
+    fs::write(root.join("src/lib.rs"), r#"
+        use std::time::Duration;
+        #[derive(Clone)]
+        #[doc = "cpp-contracts-invariant:v1:BOUND"]
+        pub struct Settings { id: u8, period: Duration, factor: f64, other: u8 }
+        impl Settings {
+            pub fn nested_copy(&self) -> Self {
+                Self { id: self.id.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+            pub fn wrong_copy(&self) -> Self {
+                Self { id: self.other.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+            pub fn merged_copy(&self, condition: bool) -> Self {
+                let src = if condition { &self.id } else { &self.other };
+                Self { id: src.clone(), period: self.period.clone(), factor: self.factor.clone(), other: 0 }
+            }
+        }
+    "#.replace("BOUND", &bound)).unwrap();
+    for mode in [DriverMode::Build, DriverMode::Check] {
+        let cfg = DriverConfig {
+            mode,
+            ..cfg.clone()
+        };
+        let plan =
+            build_driver_plan(&cfg, pinned.clone(), root.join("result.json"), NONCE).unwrap();
+        let report = execute_driver_plan(&plan, "dev").unwrap();
+        for (name, expected) in [
+            ("::clone", true),
+            ("::nested_copy", true),
+            ("::wrong_copy", false),
+            ("::merged_copy", false),
+        ] {
+            let function = report
+                .extraction
+                .functions
+                .iter()
+                .find(|f| f.def_path.ends_with(name))
+                .unwrap();
+            let violations = &function.mir_safety["invariant_exit_violations"];
+            assert_eq!(
+                violations.as_array().unwrap().is_empty(),
+                expected,
+                "{name}: {violations}"
+            );
+        }
+    }
 }
 
 fn check_live_receipt(report: &RustExtractionReport) {
