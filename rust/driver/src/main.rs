@@ -6859,6 +6859,7 @@ fn projected_inputs<'tcx>(
     def_id: rustc_hir::def_id::DefId,
     ty: Ty<'tcx>,
     name: &str,
+    generic_record: bool,
 ) -> Option<Projection<'tcx>> {
     let (shared, is_mut_ref, inner) = match ty.kind() {
         TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, false, *pointee),
@@ -7029,6 +7030,12 @@ fn projected_inputs<'tcx>(
                     let slot = fields.len();
                     fields.push((format!("{name}.{}", field.name), scalar_ty));
                     field_slots.push(Some(slot));
+                } else if generic_record
+                    && matches!(field_ty.kind(), TyKind::Ref(_, _, mode) if !mode.is_mut())
+                {
+                    // No symbol is allocated for the borrow. Every read of
+                    // this slot fails during projection lowering.
+                    field_slots.push(None);
                 } else if shared && is_shared_slice(field_ty) {
                     // A shared slice exposes metadata only. No element, pointer,
                     // or whole-field expression can be read through this slot.
@@ -7154,6 +7161,37 @@ fn independent_literal_result(body: &mir::Body<'_>) -> bool {
             if !c.const_.has_non_region_param() && !c.const_.has_aliases())
 }
 
+/// Reading scalar fields of an owned record is independent of the referents
+/// of its shared borrows. No callbacks, drop glue or generic arithmetic is
+/// allowed. The normal MIR lowerer rejects reads of unprojected fields and
+/// constants which cannot be evaluated without a substitution.
+fn generic_record_input<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
+    if body.arg_count != 1
+        || !matches!(body.return_ty().kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+        || !body.basic_blocks.iter().all(|bb| matches!(bb.terminator().kind,
+            TerminatorKind::Goto { .. } | TerminatorKind::SwitchInt { .. }
+            | TerminatorKind::Return | TerminatorKind::Assert { .. }
+            | TerminatorKind::Unreachable))
+    {
+        return false;
+    }
+    let TyKind::Adt(def, args) = body.local_decls[Local::from_usize(1)].ty.kind() else {
+        return false;
+    };
+    if !def.is_struct() || def.has_dtor(tcx) {
+        return false;
+    }
+    let mut scalar = false;
+    for field in &def.non_enum_variant().fields {
+        match field.ty(tcx, args).skip_norm_wip().kind() {
+            TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_) => scalar = true,
+            TyKind::Ref(_, _, mode) if !mode.is_mut() => {}
+            _ => return false,
+        }
+    }
+    scalar
+}
+
 fn extract_function<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
@@ -7189,6 +7227,7 @@ fn extract_function<'tcx>(
     let arg_idents = tcx.fn_arg_idents(def_id);
 
     let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
+    let generic_record = is_generic && generic_record_input(tcx, &body);
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
@@ -7211,7 +7250,7 @@ fn extract_function<'tcx>(
             ]));
             continue;
         }
-        if !is_generic && !name.is_empty() {
+        if (!is_generic || generic_record) && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
                 _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
@@ -7269,7 +7308,7 @@ fn extract_function<'tcx>(
                         field_variants: HashMap::new(),
                     })
                 }
-                _ => projected_inputs(tcx, def_id, *ty, &name),
+                _ => projected_inputs(tcx, def_id, *ty, &name, generic_record),
             };
             if let Some(Projection {
                 shared,
@@ -7481,7 +7520,9 @@ fn extract_function<'tcx>(
     } else if is_unsafe {
         extraction_status = "unsupported";
         unsupported_reason = Some("unsafe functions are outside the scalar fragment".into());
-    } else if is_generic && (atomic_word.is_some() || !independent_literal_result(&body)) {
+    } else if is_generic && (atomic_word.is_some()
+        || (!(generic_record && projections.len() == 1) && !independent_literal_result(&body)))
+    {
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
     } else if facts.has_uninhabited_param {
