@@ -2023,7 +2023,15 @@ pub fn compare_scorecards(
             "breadth.checked_targets regressed by {checked_targets_delta}"
         ));
     }
-    if l1_exits_delta < 0 {
+    // Rust assigns a checked target to exactly one depth bucket. Replacing
+    // an exit-only proof with a functional proof moves it out of L1. Accept
+    // that shift only when every target retains checked safety evidence.
+    // rust::compare separately enforces the unconditional safety floor.
+    let upgraded_exits = !baseline.rust_profiles.is_empty()
+        && current.rust_profiles.keys().eq(baseline.rust_profiles.keys())
+        && current.rust_profiles.values().all(|p| p.counts.safety.outstanding == 0)
+        && l3_source_contracts_delta >= -l1_exits_delta;
+    if l1_exits_delta < 0 && !upgraded_exits {
         regressions.push(format!("depth.l1_exits regressed by {l1_exits_delta}"));
     }
     if let Some(d) = l2_concrete_functional_delta {

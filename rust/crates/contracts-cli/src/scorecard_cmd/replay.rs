@@ -159,6 +159,16 @@ mod tests {
             .all(|p| p.targets.is_empty()));
         validate_baseline(&mut baseline).unwrap();
         assert!(compare_scorecards(&card, &baseline).passed);
+        // A change in depth buckets must retain independent safety evidence.
+        let mut shifted = card.clone();
+        shifted.depth.l1_exits -= 1;
+        assert!(!compare_scorecards(&shifted, &baseline).passed);
+        shifted.depth.l3_source_contracts += 1;
+        assert!(compare_scorecards(&shifted, &baseline).passed);
+        let dims = &mut shifted.rust_profiles.values_mut().next().unwrap().counts;
+        dims.safety.proved -= 1;
+        dims.safety.outstanding += 1;
+        assert!(!compare_scorecards(&shifted, &baseline).passed);
         baseline
             .rust_profiles
             .values_mut()

@@ -466,6 +466,10 @@ all configured profiles and stores the counts, target denominators and
 digests of the full target tables. Keep the complete scorecard with the
 raw CI reports. A compact baseline can only be used for comparison.
 Rust comparisons check the baseline fingerprint and all five denominators.
+Upgrading an exit-only contract to a functional proof lowers the exit-only
+count. The gate accepts this shift only if functional proofs cover the
+difference and safety remains checked for every target in every profile.
+Unconditional proof counts still have their own regression checks.
 
 Each target carries the compiler definition hash and crate hash for its
 delegated calls and destructors, including those in nested bodies.
