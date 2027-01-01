@@ -46,6 +46,7 @@ pub struct Block {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
+    pub methods: BTreeSet<String>,
     pub initial: BTreeMap<String, bool>,
     pub entry: usize,
     pub blocks: Vec<Block>,
@@ -63,6 +64,7 @@ fn children(node: &Value) -> &[Value] {
 // this receiver by its declaration before recording its stable name.
 #[derive(Default)]
 pub struct Receiver {
+    methods: BTreeSet<String>,
     names: BTreeMap<String, String>,
     initial: BTreeMap<String, bool>,
     gaps: BTreeSet<String>,
@@ -80,6 +82,21 @@ impl Receiver {
             receiver
                 .gaps
                 .insert("unsupported receiver layout or lifetime".into());
+        }
+        for member in children(record).iter().filter(|n| n["isImplicit"] != true) {
+            match member["kind"].as_str() {
+                Some("CXXMethodDecl") if member["mangledName"].is_string() => {
+                    receiver
+                        .methods
+                        .insert(member["mangledName"].as_str().unwrap().to_owned());
+                }
+                Some("CXXRecordDecl" | "FieldDecl" | "FullComment" | "AccessSpecDecl") => (),
+                _ => {
+                    receiver
+                        .gaps
+                        .insert(format!("unsupported receiver member {}", member["kind"]));
+                }
+            }
         }
         for field in children(record).iter().filter(|n| n["kind"] == "FieldDecl") {
             if let (Some(id), Some(name), [init]) = (
@@ -165,6 +182,7 @@ impl Receiver {
 
     pub fn lower(&self, method: &Value) -> Flow {
         let mut graph = Flow {
+            methods: self.methods.clone(),
             initial: self.initial.clone(),
             gaps: self.gaps.clone(),
             entry: 0,

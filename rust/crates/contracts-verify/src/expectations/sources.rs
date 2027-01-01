@@ -7,10 +7,16 @@ pub struct Record {
     targets: Vec<TargetBlock>,
     flows: BTreeMap<String, Flow>,
     definitions: Vec<(String, Value)>,
-    pub text: String,
-    pub source_sha256: String,
-    pub inputs: String,
-    pub compiled: BTreeMap<(String, mutations::Edit), Value>,
+    pub(super) text: String,
+    pub(super) source_sha256: String,
+    pub(super) inputs: String,
+    pub(super) profile: String,
+    source: String,
+    sidecar: String,
+    scope: String,
+    flags: Vec<String>,
+    edited: bool,
+    pub(super) compiled: BTreeMap<(String, mutations::Edit), Value>,
 }
 
 fn collect(
@@ -100,6 +106,12 @@ impl CompilationInputs {
             .collect();
         Ok(Record {
             compiled: BTreeMap::new(),
+            profile: profile.to_owned(),
+            source: binding.source.clone(),
+            sidecar: binding.sidecar.clone(),
+            scope: binding.record.clone(),
+            flags: flags.to_vec(),
+            edited: edit.is_some(),
             targets,
             flows,
             definitions,
@@ -111,6 +123,34 @@ impl CompilationInputs {
 }
 
 impl Record {
+    pub(super) fn check_binding(&self, binding: &Implementation) -> Result<(), String> {
+        if self.source != binding.source
+            || self.sidecar != binding.sidecar
+            || self.scope != binding.record
+        {
+            return Err("receiver binding differs from extracted source".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_profile(&self, e: &Expectation) -> Result<(), String> {
+        if self.edited || !e.profiles.contains(&self.profile) {
+            return Err("receiver proof requires a live source and a declared profile".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_baseline(&self, profile: &str, flags: &[String]) -> Result<(), String> {
+        if self.edited || self.profile != profile || self.flags != flags {
+            return Err("edited source or changed receiver compilation profile".into());
+        }
+        Ok(())
+    }
+
+    pub fn compiled(&self) -> &BTreeMap<(String, mutations::Edit), Value> {
+        &self.compiled
+    }
+
     pub fn sites(&self, method: &Method) -> Result<mutations::Sites, String> {
         let definition = self.definition(method)?;
         let mut sites = mutations::Sites::discover(&self.text, definition);
@@ -118,7 +158,7 @@ impl Record {
         Ok(sites)
     }
 
-    pub fn definition(&self, method: &Method) -> Result<&Value, String> {
+    pub(super) fn target(&self, method: &Method) -> Result<&TargetBlock, String> {
         let mut targets = self
             .targets
             .iter()
@@ -129,6 +169,11 @@ impl Record {
                 t.status == contracts_schema::AnnotationStatus::Ready && targets.next().is_none()
             })
             .ok_or_else(|| format!("missing or ambiguous ready target {}", method.target_id))?;
+        Ok(target)
+    }
+
+    pub fn definition(&self, method: &Method) -> Result<&Value, String> {
+        let target = self.target(method)?;
         let owner = &target.bind.owner;
         let offset = owner.offset.ok_or("missing owner offset")?;
         let column = owner.column.ok_or("missing owner column")?;
@@ -175,6 +220,7 @@ impl Record {
     }
 
     pub fn evidence(&self, binding: &Implementation) -> Result<Value, String> {
+        self.check_binding(binding)?;
         let mut methods = BTreeMap::new();
         for (op, method) in &binding.methods {
             let node = self.definition(method)?;
@@ -221,6 +267,60 @@ fn describe(node: &Value) -> Value {
 }
 
 impl Record {
+    // Earlier edits move later declarations. Rebind each sibling in the
+    // new AST by ABI identity, type, scope and the adjusted source offset.
+    fn edited_peers(
+        &self,
+        original: &Record,
+        method: &Method,
+        edit: &mutations::Edit,
+    ) -> Result<Value, String> {
+        let mut peers = BTreeMap::new();
+        for symbol in &original.flow(method)?.methods {
+            if symbol == &method.symbol {
+                continue;
+            }
+            let mut prior = original
+                .definitions
+                .iter()
+                .filter(|(_, n)| n["mangledName"] == *symbol);
+            let Some((name, node)) = prior.next().filter(|_| prior.next().is_none()) else {
+                continue;
+            };
+            let Some(old) = node["loc"]["offset"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            let offset = if old < edit.offset {
+                old
+            } else {
+                let Some(adjusted) = old
+                    .checked_sub(edit.before.len())
+                    .and_then(|x| x.checked_add(edit.after.len()))
+                else {
+                    continue;
+                };
+                adjusted
+            };
+            let mut matches = self.definitions.iter().filter(|(q, n)| {
+                q == name
+                    && n["mangledName"] == *symbol
+                    && n["type"] == node["type"]
+                    && n["loc"]["offset"] == offset
+                    && n["loc"].get("includedFrom").is_none()
+                    && n["loc"].get("file").is_none()
+            });
+            if let Some((_, decl)) = matches.next().filter(|_| matches.next().is_none()) {
+                if let Some(flow) = decl["id"].as_str().and_then(|id| self.flows.get(id)) {
+                    peers.insert(symbol, flow);
+                }
+            }
+        }
+        Ok(json!(peers))
+    }
+
     /// Compile distinct edits once per extraction, even when several
     /// expectations observe the same operation. These are source receipts.
     /// Only an independent postcondition check can establish a violation.
@@ -232,6 +332,8 @@ impl Record {
         profile: &str,
         flags: &[String],
     ) -> Result<(), ScalarError> {
+        self.check_binding(binding)?;
+        self.check_baseline(profile, flags)?;
         let mut work = vec![];
         for method in binding.methods.values() {
             for edit in self.sites(method)?.edits {
@@ -248,6 +350,7 @@ impl Record {
             .min(4);
         let text = &self.text;
         for batch in work.chunks(width) {
+            let baseline = &*self;
             let results = std::thread::scope(|scope| {
                 let tasks = batch
                     .iter()
@@ -271,6 +374,10 @@ impl Record {
                                             .map_err(|e| e.to_string())?
                                     );
                                     receipt["flow"] = record.flow_receipt(method)?;
+                                    if record.flow(method)?.gaps.is_empty() {
+                                        receipt["peers"] =
+                                            record.edited_peers(baseline, method, edit)?;
+                                    }
                                     receipt["inputs"] = json!(record.inputs);
                                     receipt["compiled"] = json!(true);
                                 }

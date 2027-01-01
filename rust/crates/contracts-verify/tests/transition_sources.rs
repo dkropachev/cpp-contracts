@@ -59,8 +59,8 @@ int c_limit(int x);
     record
         .compile_sites(&mut inputs, root, &binding, "dev", &[])
         .unwrap();
-    assert_eq!(record.compiled.len(), 5);
-    for ((symbol, edit), receipt) in &record.compiled {
+    assert_eq!(record.compiled().len(), 5);
+    for ((symbol, edit), receipt) in record.compiled() {
         assert_eq!(symbol, &binding.methods["query"].symbol);
         assert_eq!(receipt["compiled"], true);
         assert_eq!(
@@ -72,11 +72,11 @@ int c_limit(int x);
             evidence["methods"]["query"]["ast_sha256"]
         );
     }
-    let first = record.compiled.clone();
+    let first = record.compiled().clone();
     record
         .compile_sites(&mut inputs, root, &binding, "dev", &[])
         .unwrap();
-    assert_eq!(record.compiled, first);
+    assert_eq!(record.compiled(), &first);
     assert_eq!(fs::read_to_string(root.join("limit.cc")).unwrap(), source);
     inputs.verify_live().unwrap();
 }
@@ -86,29 +86,7 @@ fn receiver_flow_retains_early_exits_effects_and_exception_gaps() {
     use contracts_frontend_cpp::transitions::{Edge, Predicate};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let source = "struct Bit {\n  bool on = false;\n  bool set() noexcept { if(on) return false; on=true; return true; }\n};\n";
-    fs::write(root.join("bit.cc"), source).unwrap();
-    fs::write(root.join("bit.cc.contracts.hpp"),r#"
-//@ target Bit::set()
-//@ bind {"canonical_signature":"bool () noexcept","id":"clang:set","owner":{"column":8,"file":"bit.cc","line":3,"offset":39},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
-//@ status ready
-//@ requires true
-//@ ensures next_on && (returned == !on)
-//@ throws false
-//@ modifies on
-bool c_set() noexcept;
-"#).unwrap();
-    let method = Method {
-        target_id: "clang:set".into(),
-        symbol: "_ZN3Bit3setEv".into(),
-        signature: "bool () noexcept".into(),
-    };
-    let binding = Implementation {
-        source: "bit.cc".into(),
-        sidecar: "bit.cc.contracts.hpp".into(),
-        record: "Bit".into(),
-        methods: [("activate".into(), method.clone())].into(),
-    };
+    let (source, binding, method) = bit(root);
     let mut inputs = CompilationInputs::default();
     let mut baseline = inputs
         .record_methods(root, &binding, "dev", &[], None)
@@ -167,11 +145,122 @@ bool c_set() noexcept;
     baseline
         .compile_sites(&mut inputs, root, &binding, "dev", &[])
         .unwrap();
-    assert!(!baseline.compiled.is_empty());
-    for receipt in baseline.compiled.values() {
+    assert!(!baseline.compiled().is_empty());
+    for receipt in baseline.compiled().values() {
         assert_eq!(receipt["compiled"], true);
         assert!(receipt["flow"]["graph"]["blocks"].is_array());
         assert_ne!(digest, &receipt["flow"]["cfg_sha256"]);
     }
     inputs.verify_live().unwrap();
+}
+
+fn bit(root: &std::path::Path) -> (&'static str, Implementation, Method) {
+    let source = "struct Bit {\n  bool on = false;\n  bool set() noexcept { if(on) return false; on=true; return true; }\n};\n";
+    fs::write(root.join("bit.cc"), source).unwrap();
+    fs::write(root.join("bit.cc.contracts.hpp"),r#"
+//@ target Bit::set()
+//@ bind {"canonical_signature":"bool () noexcept","id":"clang:set","owner":{"column":8,"file":"bit.cc","line":3,"offset":39},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ invariant true
+//@ ensures next_on && (returned == !on)
+//@ throws false
+//@ modifies on
+bool c_set() noexcept;
+"#).unwrap();
+    let method = Method {
+        target_id: "clang:set".into(),
+        symbol: "_ZN3Bit3setEv".into(),
+        signature: "bool () noexcept".into(),
+    };
+    let binding = Implementation {
+        source: "bit.cc".into(),
+        sidecar: "bit.cc.contracts.hpp".into(),
+        record: "Bit".into(),
+        methods: [("activate".into(), method.clone())].into(),
+    };
+    (source, binding, method)
+}
+
+fn requirement(binding: &Implementation) -> contracts_schema::expectations::Expectation {
+    serde_json::from_value(serde_json::json!({
+        "id":"set","behavior":"activation succeeds exactly once","profiles":["dev"],
+        "assumptions":[],"exclusions":[],"evidence":["spec.md"],"require_executable":false,
+        "trigger":"true","property":"next_on && (returned == !on)",
+        "binding":{"kind":"transition","variables":{"on":"bool","next_on":"bool","returned":"bool"},
+        "operations":["activate"],"fairness":[],"implementation":binding}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn receiver_safety_needs_preservation_implication_and_reachability() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (source, binding, _) = bit(root);
+    let e = requirement(&binding);
+    let proof = |e| {
+        CompilationInputs::default()
+            .record_methods(root, &binding, "dev", &[], None)
+            .unwrap()
+            .receiver_proof(e)
+            .unwrap()
+    };
+    if contracts_antt::AnTTRunner::discover().is_ok() {
+        let result = proof(&e);
+        assert_eq!(result["passed"], true, "{}", result["gaps"]);
+        assert_eq!(result["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(result["steps"][1]["predecessor"], 0);
+        assert_eq!(
+            result["kernel"]["dual_kernel"]["axioms_none_count"],
+            result["conditions"].as_array().unwrap().len()
+        );
+    }
+    let path = root.join("bit.cc.contracts.hpp");
+    let contract = fs::read_to_string(&path).unwrap();
+    for (from, to, role) in [
+        ("invariant true", "invariant !on", "preservation"),
+        ("invariant true", "invariant on", "initial"),
+        (
+            "ensures next_on && (returned == !on)",
+            "ensures next_on",
+            "implication",
+        ),
+        ("requires true", "requires !on", "domain"),
+    ] {
+        fs::write(&path, contract.replace(from, to)).unwrap();
+        let result = proof(&e);
+        assert!(result["kernel"].is_null());
+        assert!(result["gaps"].to_string().contains(role), "{result}");
+    }
+    fs::write(&path, contract).unwrap();
+    fs::write(root.join("bit.cc"), source.replace("on=true;", "on=false;")).unwrap();
+    let mut unreachable = e.clone();
+    unreachable.trigger = "on".into();
+    let result = proof(&unreachable);
+    assert!(result["gaps"].to_string().contains("no reachable trigger"));
+}
+
+#[test]
+fn proof_cannot_relabel_an_extraction_or_use_an_overlay_as_the_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (source, binding, _) = bit(root);
+    let mut inputs = CompilationInputs::default();
+    let mut record = inputs
+        .record_methods(root, &binding, "dev", &[], None)
+        .unwrap();
+    let mut other = binding.clone();
+    other.source = "different.cc".into();
+    assert!(record.receiver_proof(&requirement(&other)).is_err());
+    let mut e = requirement(&binding);
+    e.profiles = vec!["release".into()];
+    assert!(record.receiver_proof(&e).is_err());
+    assert!(record
+        .compile_sites(&mut inputs, root, &binding, "dev", &["-DOTHER".into()])
+        .is_err());
+    let overlay = inputs
+        .record_methods(root, &binding, "dev", &[], Some(source))
+        .unwrap();
+    assert!(overlay.receiver_proof(&requirement(&binding)).is_err());
 }

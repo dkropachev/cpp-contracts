@@ -121,3 +121,39 @@ An opaque edge records where extraction stopped understanding the operation.
 Its continuation gives the lexical successor only. A missing return, throw,
 unmodeled lifetime, call or other unsupported effect prevents complete
 correspondence. A graph or a changed digest alone earns no proof credit.
+
+### Checked receiver safety
+
+A finite receiver proof starts with a default-constructed object and follows
+serial calls to its reviewed methods within each method's contract domain.
+This scope excludes arbitrary external field writes, concurrent access,
+aggregate initialization with different values and external lifetime effects.
+It supports at most six Boolean fields, eight methods and 512 conditions per
+proof. All nonimplicit methods must be present. An omitted declaration,
+unsupported path or exhausted budget blocks credit.
+
+Each field `x` contributes Boolean variables `x` and `next_x`. The method
+result is `returned`. The trigger, assumptions, preconditions and invariants
+use only the pre-state. Require sidecar clauses for postconditions, an
+explicit frame (`modifies nothing` or one field per clause), `throws false`
+and a shared invariant. Conjoin the declared invariants across methods.
+Fields outside the frame must remain unchanged. The verifier checks the
+initial invariant, explores the reachable states to closure, and requires a
+reachable trigger for each operation. It checks the implementation, domain,
+contract implication and invariant preservation separately. An alternate
+observation at a reachable pre-state must violate the property.
+
+The profile receipt stores each predecessor, path, pre-state, post-state,
+return value and the corresponding verification conditions. Both kernels
+check the obligations. For each isolated edit the verifier rebinds shifted
+sibling declarations and recomputes reachability from the changed graphs.
+A detection includes the refuted original condition and the kernel proof
+of its negation on the violating path. An edit that satisfies the property
+can survive even when it changes behavior. The mutation and release stages
+both retain that gap. Temporal claims and unmodeled ownership effects still
+require separate proofs.
+
+For conditional responses, a model control must challenge each declared
+fairness premise on the same response, retaining exactly the others. The
+baseline must pass and each omission must produce a model counterexample.
+These controls do not establish source-level progress.
