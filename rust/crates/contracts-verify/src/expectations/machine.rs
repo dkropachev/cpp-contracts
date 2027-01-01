@@ -161,6 +161,9 @@ impl Machine {
         {
             return Err("operation set differs from receiver binding".into());
         }
+        if binding.resource_model.is_some() {
+            return Err("resource model requires a separate correspondence proof".into());
+        }
         if !fairness.is_empty() {
             return Err("temporal correspondence requires a separate progress proof".into());
         }

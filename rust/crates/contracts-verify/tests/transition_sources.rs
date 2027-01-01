@@ -25,6 +25,7 @@ int c_limit(int x);
     let binding = Implementation {
         source: "limit.cc".into(),
         sidecar: "limit.cc.contracts.hpp".into(),
+        resource_model: None,
         record: "Limit".into(),
         methods: [("query".into(), method.clone())].into(),
     };
@@ -176,6 +177,7 @@ bool c_set() noexcept;
     let binding = Implementation {
         source: "bit.cc".into(),
         sidecar: "bit.cc.contracts.hpp".into(),
+        resource_model: None,
         record: "Bit".into(),
         methods: [("activate".into(), method.clone())].into(),
     };
@@ -324,4 +326,81 @@ fn equivalence_checks_every_reachable_output_even_outside_the_trigger() {
     assert_ne!(step["original"]["post"], step["edited"]["post"]);
     assert_eq!(fs::read_to_string(root.join("bit.cc")).unwrap(), source);
     inputs.verify_live().unwrap();
+}
+
+#[test]
+fn object_program_follows_utility_declarations_and_live_helper_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = r#"#include <utility>
+namespace demo {
+struct Queue {
+    unsigned long pending = 0;
+    struct Link {
+        Queue *item;
+        Queue *detach() noexcept { return std::exchange(item, nullptr); }
+        Link(Link&& prev) noexcept : item(std::move(prev).detach()) {}
+    };
+};
+}
+"#;
+    let method = Method {
+        target_id: "clang:transfer".into(),
+        symbol: "_ZN4demo5Queue4LinkC1EOS1_".into(),
+        signature: "void (Link &&) noexcept".into(),
+    };
+    let binding = Implementation {
+        source: "queue.cc".into(),
+        sidecar: "queue.cc.contracts.hpp".into(),
+        record: "demo::Queue".into(),
+        resource_model: Some("projection.json".into()),
+        methods: [("relocate".into(), method.clone())].into(),
+    };
+    let extract = |source: &str| {
+        fs::write(root.join(&binding.source), source).unwrap();
+        let offset = source.find("Link(Link&&").unwrap();
+        let line = source[..offset].lines().count();
+        let spec=r#"
+//@ target demo::Queue::Link::Link(demo::Queue::Link &&) noexcept
+//@ bind {"canonical_signature":"void (Link &&) noexcept","id":"clang:transfer","owner":{"column":9,"file":"queue.cc","line":LINE,"offset":OFFSET},"ownership":"definition","profiles":{"dev":{}},"qualifiers":{"const":false,"exception_specification":4,"ref":"none","static":false},"template_context":[],"template_parameters":[]}
+//@ status ready
+//@ requires true
+//@ ensures true
+//@ throws false
+//@ modifies item
+void c_transfer() noexcept;
+"#.replace("LINE",&line.to_string()).replace("OFFSET",&offset.to_string());
+        fs::write(root.join(&binding.sidecar), spec).unwrap();
+        let record = CompilationInputs::default()
+            .record_methods(root, &binding, "dev", &["-std=c++20".into()], None)
+            .unwrap();
+        let p = record.program(&method).unwrap();
+        assert!(p.gaps.is_empty(), "{:?}", p.gaps);
+        assert_eq!(p.fields["demo::Queue::pending"].ty, "unsigned long");
+        assert_eq!(p.functions[&method.symbol].offset, offset as u64);
+        serde_json::to_value(p).unwrap()
+    };
+    let before = extract(original);
+    assert_eq!(before, extract(original));
+    let body = before["functions"].to_string();
+    assert!(body.contains("exchange") && body.contains("standard") && body.contains("move"));
+    let shifted = extract(&format!("\n\n{original}"));
+    assert_ne!(before, shifted);
+    assert_eq!(
+        before["functions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        shifted["functions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>()
+    );
+    let changed = extract(&original.replace("std::move(prev).detach()", "prev.item"));
+    assert_eq!(changed["functions"].as_object().unwrap().len(), 1);
+    let alias=extract(&original.replace("namespace demo {","namespace demo { template<class T> T exchange(T& a, decltype(nullptr)) {return a;}").replace("std::exchange(item","demo::exchange(item"));
+    let helper = &alias["functions"]["_ZN4demo5Queue4Link6detachEv"];
+    assert!(helper.to_string().contains("external-call"), "{helper}");
 }

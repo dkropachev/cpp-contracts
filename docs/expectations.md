@@ -170,3 +170,22 @@ When the reachable set closes with no differences, both kernels must also
 prove the paired paths give identical outputs and next states. Only then
 does the edit count as equivalent. It stays visible in the inventory and
 contributes to neither detections nor the required mutation count.
+
+### Object effects
+
+Each transition flow includes an `effects` program for the selected entry
+and the definitions it calls in the same record or a nested record. The
+extractor uses Clang declaration identities to resolve calls, fields,
+initializers, parameters and local references. The receipt keeps qualified
+field names, ABI symbols, source offsets and typed expression trees. It
+records unresolved external calls separately. Neither these trees nor a
+difference between their digests establishes a behavioral violation.
+
+An implementation may reference a reviewed `resource_model` file listed in
+the expectation's evidence. In this mode the verifier also appends a
+declaration probe to an isolated Clang overlay. It recognizes standard
+move and exchange calls only when their resolved template declarations
+match the global standard library in that translation unit. The source
+digest covers the actual file or isolated edit. The compilation identity
+also binds the probe and included files. Missing semantic support for a
+resource model leaves the expectation unproved.

@@ -90,6 +90,9 @@ pub struct Implementation {
     pub source: String,
     pub sidecar: String,
     pub record: String,
+    /// Reviewed object projection. Its content is part of the evidence graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_model: Option<String>,
     #[serde(deserialize_with = "unique_bindings")]
     pub methods: BTreeMap<String, Method>,
 }
