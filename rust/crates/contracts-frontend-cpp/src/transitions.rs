@@ -1,5 +1,6 @@
 //! Lower in-class definitions to acyclic control flow. Keep unknown effects
 //! explicit even when a later statement returns a supported value.
+pub mod effects;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,10 +1,15 @@
 //! Bind semantic operations to live in-class definitions. This inventory
 //! deliberately retains unmodeled calls and exceptional paths as proof gaps.
 use super::*;
-use contracts_frontend_cpp::transitions::{Flow, Receiver};
+use contracts_frontend_cpp::transitions::{
+    effects::{Index, Program},
+    Flow, Receiver,
+};
 
 pub struct Record {
     targets: Vec<TargetBlock>,
+    programs: BTreeMap<String, Program>,
+    model: Option<String>,
     flows: BTreeMap<String, Flow>,
     definitions: Vec<(String, Value)>,
     pub(super) text: String,
@@ -17,6 +22,70 @@ pub struct Record {
     flags: Vec<String>,
     edited: bool,
     pub(super) compiled: BTreeMap<(String, mutations::Edit), Value>,
+}
+
+// Resolve reference utilities in the very translation unit supplying the
+// methods. Appending the probe in the overlay keeps every source offset
+// intact. No generated declarations are used as implementation bodies.
+fn provider_probe(scope: &str) -> Result<(String, String), String> {
+    let mut segments = scope.split("::").collect::<Vec<_>>();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Err("invalid resource scope".into());
+    }
+    let probe = format!(
+        "{}_contracts_providers",
+        segments.pop().ok_or("missing scope")?
+    );
+    let mut suffix = String::from("\n#include <utility>\n");
+    for part in &segments {
+        suffix.push_str(&format!("namespace {part} {{ "));
+    }
+    suffix.push_str(&format!(
+        "namespace {probe} {{ using ::std::move; using ::std::exchange; }}"
+    ));
+    suffix.push_str(&"}".repeat(segments.len()));
+    suffix.push('\n');
+    Ok((probe, suffix))
+}
+
+fn standard_providers(probe: &Value) -> Result<BTreeSet<(String, String)>, String> {
+    let mut current = None;
+    let mut ids = BTreeSet::new();
+    for n in probe["inner"].as_array().into_iter().flatten() {
+        match n["kind"].as_str() {
+            Some("UsingDecl") => {
+                current = n["name"].as_str().and_then(|s| s.strip_prefix("::std::"))
+            }
+            Some("UsingShadowDecl") => {
+                let target = &n["target"];
+                let name = target["name"].as_str().ok_or("unresolved provider")?;
+                if current != Some(name)
+                    || !matches!(name, "move" | "exchange")
+                    || target["kind"] != "FunctionTemplateDecl"
+                {
+                    return Err("unrecognized resource provider".into());
+                }
+                ids.insert((
+                    name.into(),
+                    target["id"]
+                        .as_str()
+                        .ok_or("missing provider ID")?
+                        .to_owned(),
+                ));
+            }
+            _ => return Err("unexpected provider declaration".into()),
+        }
+    }
+    if !["move", "exchange"]
+        .iter()
+        .all(|name| ids.iter().any(|(n, _)| n == name))
+    {
+        return Err("missing standard reference providers".into());
+    }
+    Ok(ids)
 }
 
 fn collect(
@@ -69,7 +138,16 @@ impl CompilationInputs {
         self.record(&spec, &sc.sha256)?;
         let text = read(&src)?;
         self.record(&src, &contracts_schema::sha256_bytes(text.as_bytes()))?;
-        let ((definitions, flows), source_sha256, inputs) = ast(
+        let original = edit.unwrap_or(&text);
+        let probe = binding
+            .resource_model
+            .as_ref()
+            .map(|_| provider_probe(&binding.record))
+            .transpose()?;
+        let input = probe
+            .as_ref()
+            .map(|(_, suffix)| format!("{original}{suffix}"));
+        let ((definitions, flows, programs), extracted_sha256, inputs) = ast(
             Compile {
                 inputs: self,
                 root: &root,
@@ -78,11 +156,14 @@ impl CompilationInputs {
                 flags,
                 sidecar_sha: &sc.sha256,
             },
-            edit,
+            input.as_deref().or(edit),
             Some(&binding.record),
             |reader| {
                 let mut definitions = vec![];
                 let mut flows = BTreeMap::new();
+                let mut programs = BTreeMap::new();
+                let mut records = vec![];
+                let mut provider = None;
                 for node in serde_json::Deserializer::from_reader(reader).into_iter::<Value>() {
                     let node = node.map_err(|e| e.to_string())?;
                     if node["kind"] == "CXXRecordDecl"
@@ -90,12 +171,52 @@ impl CompilationInputs {
                         && node["loc"]["file"].as_str() == src.to_str()
                         && node["name"].as_str() == binding.record.rsplit("::").next()
                     {
-                        collect(&node, &binding.record, &mut definitions, &mut flows);
+                        records.push(node);
+                    } else if node["kind"] == "NamespaceDecl"
+                        && probe
+                            .as_ref()
+                            .is_some_and(|(name, _)| node["name"] == *name)
+                    {
+                        if node["loc"]["offset"]
+                            .as_u64()
+                            .is_none_or(|o| o < original.len() as u64)
+                            || provider.is_some()
+                        {
+                            return Err("ambiguous resource provider namespace".into());
+                        }
+                        provider = Some(node);
                     }
                 }
-                Ok((definitions, flows))
+                let providers = match provider {
+                    Some(n) => standard_providers(&n)?,
+                    None if probe.is_some() => {
+                        return Err("missing resource provider namespace".into())
+                    }
+                    None => BTreeSet::new(),
+                };
+                for node in &records {
+                    let first = definitions.len();
+                    collect(node, &binding.record, &mut definitions, &mut flows);
+                    let index = Index::new(node, &binding.record, providers.clone());
+                    for (_, method) in &definitions[first..] {
+                        if let Some(id) = method["id"].as_str() {
+                            programs.insert(id.into(), index.program(method));
+                        }
+                    }
+                }
+                Ok((definitions, flows, programs))
             },
         )?;
+        let source_sha256 = contracts_schema::sha256_bytes(original.as_bytes());
+        let inputs = if let Some((_, suffix)) = probe {
+            contracts_schema::canonical_json_sha256(&(inputs, suffix))
+                .map_err(|err| err.to_string())?
+        } else {
+            if source_sha256 != extracted_sha256 {
+                return Err("mismatched extraction".to_owned().into());
+            }
+            inputs
+        };
         let targets = sc
             .target_blocks
             .into_iter()
@@ -106,6 +227,8 @@ impl CompilationInputs {
             .collect();
         Ok(Record {
             compiled: BTreeMap::new(),
+            model: binding.resource_model.clone(),
+            programs,
             profile: profile.to_owned(),
             source: binding.source.clone(),
             sidecar: binding.sidecar.clone(),
@@ -127,6 +250,7 @@ impl Record {
         if self.source != binding.source
             || self.sidecar != binding.sidecar
             || self.scope != binding.record
+            || self.model != binding.resource_model
         {
             return Err("receiver binding differs from extracted source".into());
         }
@@ -207,16 +331,25 @@ impl Record {
             .ok_or_else(|| format!("missing control flow for {}", method.target_id))
     }
 
+    pub fn program(&self, method: &Method) -> Result<&Program, String> {
+        self.definition(method)?["id"]
+            .as_str()
+            .and_then(|id| self.programs.get(id))
+            .ok_or_else(|| format!("missing object program for {}", method.target_id))
+    }
+
     fn flow_receipt(&self, method: &Method) -> Result<Value, String> {
         let flow = self.flow(method)?;
+        let effects = self.program(method)?;
         let digest = contracts_schema::canonical_json_sha256(&(
             &self.inputs,
             &self.source_sha256,
             method,
             flow,
+            effects,
         ))
         .map_err(|err| err.to_string())?;
-        Ok(json!({"cfg_sha256":digest,"graph":flow}))
+        Ok(json!({"cfg_sha256":digest,"graph":flow,"effects":effects}))
     }
 
     pub fn evidence(&self, binding: &Implementation) -> Result<Value, String> {

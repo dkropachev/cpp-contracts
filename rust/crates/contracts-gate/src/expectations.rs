@@ -692,7 +692,7 @@ pub(crate) fn assess_inputs(
                                 continue;
                             };
                             let record = records
-                                .entry((profile, &i.source, &i.sidecar, &i.record))
+                                .entry((profile, &i.source, &i.sidecar, &i.record, &i.resource_model))
                                 .or_insert_with(|| {
                                     inputs.record_methods(root, i, profile, flags, None)
                                 });
